@@ -212,6 +212,7 @@ fn base_rte(
         relation_oid: relation.oid,
         relkind: relation.relkind,
         columns,
+        subquery: None,
     })
 }
 
@@ -276,10 +277,11 @@ fn analyze_from_items(
     catalog: &Catalog,
     items: &[FromItem],
     rtable: &mut Vec<RangeTblEntry>,
+    outer: &[&[RangeTblEntry]],
 ) -> Result<JoinTree, PlannerError> {
     let mut tree = JoinTree::Empty;
     for item in items {
-        let item_tree = analyze_from_item(catalog, item, rtable)?;
+        let item_tree = analyze_from_item(catalog, item, rtable, outer)?;
         tree = match tree {
             JoinTree::Empty => item_tree,
             left => JoinTree::Join(Box::new(JoinNode {
@@ -298,10 +300,11 @@ fn analyze_from_item(
     catalog: &Catalog,
     item: &FromItem,
     rtable: &mut Vec<RangeTblEntry>,
+    outer: &[&[RangeTblEntry]],
 ) -> Result<JoinTree, PlannerError> {
-    let mut tree = analyze_from_relation(catalog, &item.relation, rtable)?;
+    let mut tree = analyze_from_relation(catalog, &item.relation, rtable, outer)?;
     for join in &item.joins {
-        let right = analyze_from_relation(catalog, &join.relation, rtable)?;
+        let right = analyze_from_relation(catalog, &join.relation, rtable, outer)?;
         let join_type = match join.kind {
             JoinKind::Inner => JoinType::Inner,
             JoinKind::Left => JoinType::Left,
@@ -314,7 +317,8 @@ fn analyze_from_item(
         match &join.constraint {
             JoinConstraint::None => {}
             JoinConstraint::On(expr) => {
-                let analyzed = analyze_expr(expr, rtable, false)?;
+                let ctx = Ctx::new(catalog, rtable, outer);
+                let analyzed = analyze_expr(expr, &ctx, false)?;
                 quals.push(analyze_boolean(analyzed, expr.span, "JOIN/ON")?);
             }
             JoinConstraint::Using(idents) => {
@@ -363,6 +367,7 @@ fn analyze_from_relation(
     catalog: &Catalog,
     relation: &FromRelation,
     rtable: &mut Vec<RangeTblEntry>,
+    outer: &[&[RangeTblEntry]],
 ) -> Result<JoinTree, PlannerError> {
     match relation {
         FromRelation::Table { name, alias } => {
@@ -376,10 +381,48 @@ fn analyze_from_relation(
             push_rte(rtable, rte, position)?;
             Ok(JoinTree::RangeTblRef(index))
         }
-        FromRelation::Subquery { query, .. } => Err(PlannerError::Unsupported {
-            feature: "subqueries in FROM".to_owned(),
-            position: position(query.span),
-        }),
+        FromRelation::Subquery { query, alias } => {
+            let Some(alias) = alias else {
+                return Err(PlannerError::Syntax {
+                    message: "subquery in FROM must have an alias".to_owned(),
+                    position: position(query.span),
+                });
+            };
+            let subquery = analyze_select_levels(catalog, query, outer)?;
+            if query_has_outer_refs(&subquery) {
+                return Err(PlannerError::Unsupported {
+                    feature: "LATERAL / correlated subquery in FROM".to_owned(),
+                    position: position(query.span),
+                });
+            }
+            let index = rtable.len() + 1;
+            let columns: Vec<ResolvedColumn> = subquery
+                .target_list
+                .iter()
+                .enumerate()
+                .map(|(offset, entry)| ResolvedColumn {
+                    name: entry.name.clone(),
+                    attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                    type_oid: entry.type_oid(),
+                    not_null: false,
+                    hidden_from_star: false,
+                })
+                .collect();
+            let mut rte = RangeTblEntry {
+                rte_index: index,
+                alias: alias.name.value.clone(),
+                relation_name: alias.name.value.clone(),
+                namespace_name: String::new(),
+                relation_oid: rusty_catalog::Oid::INVALID,
+                relkind: RelKind::Table,
+                columns,
+                subquery: Some(Box::new(subquery)),
+            };
+            apply_alias(&mut rte, alias)?;
+            let position = position(alias.span);
+            push_rte(rtable, rte, position)?;
+            Ok(JoinTree::RangeTblRef(index))
+        }
     }
 }
 
@@ -402,6 +445,7 @@ fn resolve_in_rtes(
                     varattno: column.attnum,
                     name: column.name.clone(),
                     var_type: column.type_oid,
+                    varlevelsup: 0,
                 });
             }
         }
@@ -435,10 +479,79 @@ fn hide_column(rtable: &mut [RangeTblEntry], indexes: &[usize], name: &str) {
 // Column references
 // ---------------------------------------------------------------------------
 
-fn resolve_column_ref(
+/// Analysis context: the catalog plus the stack of range tables, innermost
+/// first. The stack is what makes correlated subquery references
+/// (`varlevelsup > 0`) resolvable.
+struct Ctx<'a> {
+    catalog: &'a Catalog,
+    levels: Vec<&'a [RangeTblEntry]>,
+}
+
+impl<'a> Ctx<'a> {
+    /// Context for one query with `outer` enclosing range tables.
+    fn new(
+        catalog: &'a Catalog,
+        rtable: &'a [RangeTblEntry],
+        outer: &[&'a [RangeTblEntry]],
+    ) -> Self {
+        let mut levels = Vec::with_capacity(outer.len() + 1);
+        levels.push(rtable);
+        levels.extend_from_slice(outer);
+        Self { catalog, levels }
+    }
+
+    /// Context with no range table (for example `INSERT ... VALUES`).
+    fn empty(catalog: &'a Catalog) -> Self {
+        Self {
+            catalog,
+            levels: Vec::new(),
+        }
+    }
+
+    /// The innermost range table.
+    fn rtable(&self) -> &[RangeTblEntry] {
+        self.levels.first().copied().unwrap_or(&[])
+    }
+}
+
+fn resolve_column_ref(ctx: &Ctx<'_>, column_ref: &ColumnRef) -> Result<Var, PlannerError> {
+    for (level, rtable) in ctx.levels.iter().enumerate() {
+        if let Some(mut var) = resolve_at_level(rtable, column_ref)? {
+            var.varlevelsup = level;
+            return Ok(var);
+        }
+    }
+    let parts = &column_ref.parts;
+    let position = parts.first().and_then(|part| position(part.span));
+    match parts.len() {
+        1 => Err(PlannerError::UndefinedColumn {
+            name: parts[0].value.clone(),
+            position,
+        }),
+        2 => Err(PlannerError::UndefinedTable {
+            name: parts[0].value.clone(),
+            position,
+        }),
+        3 => Err(PlannerError::UndefinedTable {
+            name: format!("{}.{}", parts[0].value, parts[1].value),
+            position,
+        }),
+        _ => Err(PlannerError::Syntax {
+            message: "improper qualified name (too many dotted names)".to_owned(),
+            position,
+        }),
+    }
+}
+
+/// Resolves a column reference against one range table.
+///
+/// Returns `Ok(None)` when the name is not present at this level, so the
+/// caller can look in an enclosing query. Ambiguity and a known qualifier with
+/// an unknown column are errors at this level.
+fn resolve_at_level(
     rtable: &[RangeTblEntry],
     column_ref: &ColumnRef,
-) -> Result<Var, PlannerError> {
+) -> Result<Option<Var>, PlannerError> {
     let parts = &column_ref.parts;
     let position = parts.first().and_then(|part| position(part.span));
     match parts.len() {
@@ -454,16 +567,14 @@ fn resolve_column_ref(
                             varattno: column.attnum,
                             name: column.name.clone(),
                             var_type: column.type_oid,
+                            varlevelsup: 0,
                         });
                     }
                 }
             }
             match matches.len() {
-                0 => Err(PlannerError::UndefinedColumn {
-                    name: name.clone(),
-                    position,
-                }),
-                1 => Ok(matches.remove(0)),
+                0 => Ok(None),
+                1 => Ok(matches.pop()),
                 _ => Err(PlannerError::AmbiguousColumn {
                     name: name.clone(),
                     position,
@@ -478,10 +589,7 @@ fn resolve_column_ref(
                 .filter(|rte| rte.alias == *qualifier)
                 .collect();
             match matching.len() {
-                0 => Err(PlannerError::UndefinedTable {
-                    name: qualifier.clone(),
-                    position,
-                }),
+                0 => Ok(None),
                 1 => {
                     let rte = matching[0];
                     rte.column(name)
@@ -491,7 +599,9 @@ fn resolve_column_ref(
                             varattno: column.attnum,
                             name: column.name.clone(),
                             var_type: column.type_oid,
+                            varlevelsup: 0,
                         })
+                        .map(Some)
                         .ok_or_else(|| PlannerError::UndefinedColumn {
                             name: name.clone(),
                             position,
@@ -512,10 +622,7 @@ fn resolve_column_ref(
                 .filter(|rte| rte.alias == *qualifier && rte.namespace_name == *schema)
                 .collect();
             match matching.len() {
-                0 => Err(PlannerError::UndefinedTable {
-                    name: format!("{schema}.{qualifier}"),
-                    position,
-                }),
+                0 => Ok(None),
                 1 => {
                     let rte = matching[0];
                     rte.column(name)
@@ -525,7 +632,9 @@ fn resolve_column_ref(
                             varattno: column.attnum,
                             name: column.name.clone(),
                             var_type: column.type_oid,
+                            varlevelsup: 0,
                         })
+                        .map(Some)
                         .ok_or_else(|| PlannerError::UndefinedColumn {
                             name: name.clone(),
                             position,
@@ -550,18 +659,18 @@ fn resolve_column_ref(
 
 fn analyze_expr(
     expr: &SqlExpr,
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     allow_aggregates: bool,
 ) -> Result<Expr, PlannerError> {
     match &expr.kind {
-        ExprKind::ColumnRef(column_ref) => Ok(Expr::Var(resolve_column_ref(rtable, column_ref)?)),
+        ExprKind::ColumnRef(column_ref) => Ok(Expr::Var(resolve_column_ref(ctx, column_ref)?)),
         ExprKind::Literal(literal) => Ok(literal_expr(literal)),
         ExprKind::Parameter(number) => Ok(Expr::Param(Param {
             number: *number,
             param_type: OID_UNKNOWN,
         })),
         ExprKind::Unary { op, expr: inner } => {
-            let analyzed = analyze_expr(inner, rtable, allow_aggregates)?;
+            let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
             match op {
                 sql::UnaryOp::Plus | sql::UnaryOp::Minus => {
                     let kind = if matches!(op, sql::UnaryOp::Plus) {
@@ -583,13 +692,13 @@ fn analyze_expr(
             }
         }
         ExprKind::Binary { op, left, right } => {
-            analyze_binary(op, left, right, expr.span, rtable, allow_aggregates)
+            analyze_binary(op, left, right, expr.span, ctx, allow_aggregates)
         }
         ExprKind::IsNull {
             expr: inner,
             negated,
         } => Ok(Expr::IsNull {
-            expr: Box::new(analyze_expr(inner, rtable, allow_aggregates)?),
+            expr: Box::new(analyze_expr(inner, ctx, allow_aggregates)?),
             negated: *negated,
         }),
         ExprKind::IsBool {
@@ -597,7 +706,7 @@ fn analyze_expr(
             value,
             negated,
         } => {
-            let analyzed = analyze_expr(inner, rtable, allow_aggregates)?;
+            let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
             let analyzed = coerce_to(analyzed, OID_BOOL, position(inner.span))?;
             Ok(Expr::IsBool {
                 expr: Box::new(analyzed),
@@ -610,8 +719,8 @@ fn analyze_expr(
             right,
             negated,
         } => {
-            let left = analyze_expr(left, rtable, allow_aggregates)?;
-            let right = analyze_expr(right, rtable, allow_aggregates)?;
+            let left = analyze_expr(left, ctx, allow_aggregates)?;
+            let right = analyze_expr(right, ctx, allow_aggregates)?;
             let (left, right, _) = coerce_pair(left, right, position(expr.span))?;
             Ok(Expr::IsDistinctFrom {
                 left: Box::new(left),
@@ -626,9 +735,9 @@ fn analyze_expr(
             negated,
             symmetric,
         } => {
-            let inner = analyze_expr(inner, rtable, allow_aggregates)?;
-            let low = analyze_expr(low, rtable, allow_aggregates)?;
-            let high = analyze_expr(high, rtable, allow_aggregates)?;
+            let inner = analyze_expr(inner, ctx, allow_aggregates)?;
+            let low = analyze_expr(low, ctx, allow_aggregates)?;
+            let high = analyze_expr(high, ctx, allow_aggregates)?;
             let (inner, low, common) = coerce_pair(inner, low, position(expr.span))?;
             let high = coerce_to(high, common, position(expr.span))?;
             Ok(Expr::Between {
@@ -650,10 +759,10 @@ fn analyze_expr(
                     position: position(expr.span),
                 });
             }
-            let mut analyzed = analyze_expr(inner, rtable, allow_aggregates)?;
+            let mut analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
             let mut items = Vec::with_capacity(list.len());
             for item in list {
-                items.push(analyze_expr(item, rtable, allow_aggregates)?);
+                items.push(analyze_expr(item, ctx, allow_aggregates)?);
             }
             let mut common = analyzed.expr_type();
             for item in &items {
@@ -692,8 +801,8 @@ fn analyze_expr(
                     position: position(expr.span),
                 });
             }
-            let inner = analyze_expr(inner, rtable, allow_aggregates)?;
-            let pattern = analyze_expr(pattern, rtable, allow_aggregates)?;
+            let inner = analyze_expr(inner, ctx, allow_aggregates)?;
+            let pattern = analyze_expr(pattern, ctx, allow_aggregates)?;
             let inner = coerce_to(inner, OID_TEXT, position(expr.span))?;
             let pattern = coerce_to(pattern, OID_TEXT, position(expr.span))?;
             Ok(Expr::Like {
@@ -703,20 +812,20 @@ fn analyze_expr(
                 negated: *negated,
             })
         }
-        ExprKind::Case(case) => analyze_case(case, rtable, allow_aggregates),
+        ExprKind::Case(case) => analyze_case(case, ctx, allow_aggregates),
         ExprKind::Cast {
             expr: inner,
             type_name,
         } => {
-            let analyzed = analyze_expr(inner, rtable, allow_aggregates)?;
+            let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
             let target = resolve_type_name(type_name)?;
             Ok(crate::types::coerce_explicit(analyzed, target))
         }
-        ExprKind::Function(call) => analyze_function(call, rtable, allow_aggregates),
+        ExprKind::Function(call) => analyze_function(call, ctx, allow_aggregates),
         ExprKind::Coalesce(args) => {
             let args = args
                 .iter()
-                .map(|arg| analyze_expr(arg, rtable, allow_aggregates))
+                .map(|arg| analyze_expr(arg, ctx, allow_aggregates))
                 .collect::<Result<Vec<_>, _>>()?;
             let result_type = common_type_of(&args, expr.span)?;
             let args = args
@@ -726,8 +835,8 @@ fn analyze_expr(
             Ok(Expr::Coalesce { args, result_type })
         }
         ExprKind::NullIf { left, right } => {
-            let left = analyze_expr(left, rtable, allow_aggregates)?;
-            let right = analyze_expr(right, rtable, allow_aggregates)?;
+            let left = analyze_expr(left, ctx, allow_aggregates)?;
+            let right = analyze_expr(right, ctx, allow_aggregates)?;
             let (left, right, result_type) = coerce_pair(left, right, position(expr.span))?;
             Ok(Expr::NullIf {
                 left: Box::new(left),
@@ -738,7 +847,7 @@ fn analyze_expr(
         ExprKind::Greatest(args) => {
             let args = args
                 .iter()
-                .map(|arg| analyze_expr(arg, rtable, allow_aggregates))
+                .map(|arg| analyze_expr(arg, ctx, allow_aggregates))
                 .collect::<Result<Vec<_>, _>>()?;
             let result_type = common_type_of(&args, expr.span)?;
             let args = args
@@ -750,7 +859,7 @@ fn analyze_expr(
         ExprKind::Least(args) => {
             let args = args
                 .iter()
-                .map(|arg| analyze_expr(arg, rtable, allow_aggregates))
+                .map(|arg| analyze_expr(arg, ctx, allow_aggregates))
                 .collect::<Result<Vec<_>, _>>()?;
             let result_type = common_type_of(&args, expr.span)?;
             let args = args
@@ -762,7 +871,7 @@ fn analyze_expr(
         ExprKind::Array(elements) => {
             let elements = elements
                 .iter()
-                .map(|element| analyze_expr(element, rtable, allow_aggregates))
+                .map(|element| analyze_expr(element, ctx, allow_aggregates))
                 .collect::<Result<Vec<_>, _>>()?;
             let element_type = if elements.is_empty() {
                 OID_UNKNOWN
@@ -781,36 +890,65 @@ fn analyze_expr(
         ExprKind::Row(items) => Ok(Expr::Row(
             items
                 .iter()
-                .map(|item| analyze_expr(item, rtable, allow_aggregates))
+                .map(|item| analyze_expr(item, ctx, allow_aggregates))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        ExprKind::Nested(inner) => analyze_expr(inner, rtable, allow_aggregates),
+        ExprKind::Nested(inner) => analyze_expr(inner, ctx, allow_aggregates),
         ExprKind::Default => Ok(Expr::Default),
-        ExprKind::InSubquery { .. } => Err(PlannerError::Unsupported {
-            feature: "IN (subquery)".to_owned(),
-            position: position(expr.span),
-        }),
-        ExprKind::Subquery(_) => Err(PlannerError::Unsupported {
-            feature: "scalar subqueries".to_owned(),
-            position: position(expr.span),
-        }),
-        ExprKind::Exists(_) => Err(PlannerError::Unsupported {
-            feature: "EXISTS subqueries".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::InSubquery {
+            expr: inner,
+            subquery,
+            negated,
+        } => {
+            let left = analyze_expr(inner, ctx, allow_aggregates)?;
+            let mut sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            if sub.target_list.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: "subquery has too many columns".to_owned(),
+                    position: position(subquery.span),
+                });
+            }
+            let common =
+                common_type(left.expr_type(), sub.target_list[0].type_oid()).ok_or_else(|| {
+                    PlannerError::TypeMismatch {
+                        message: format!(
+                            "IN types {} and {} cannot be matched",
+                            type_name(left.expr_type()),
+                            type_name(sub.target_list[0].type_oid())
+                        ),
+                        position: position(expr.span),
+                    }
+                })?;
+            let left = coerce_to(left, common, position(expr.span))?;
+            let entry = sub.target_list[0].expr.clone();
+            sub.target_list[0].expr = coerce_to(entry, common, position(expr.span))?;
+            Ok(Expr::InSubquery {
+                expr: Box::new(left),
+                subquery: Box::new(sub),
+                negated: *negated,
+            })
+        }
+        ExprKind::Subquery(subquery) => {
+            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            if sub.target_list.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: "subquery must return only one column".to_owned(),
+                    position: position(subquery.span),
+                });
+            }
+            Ok(Expr::ScalarSubquery(Box::new(sub)))
+        }
+        ExprKind::Exists(subquery) => {
+            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            Ok(Expr::Exists(Box::new(sub)))
+        }
         ExprKind::ArraySubquery(_) => Err(PlannerError::Unsupported {
             feature: "ARRAY(subquery)".to_owned(),
             position: position(expr.span),
         }),
-        ExprKind::AnyAll(any_all) => Err(PlannerError::Unsupported {
-            feature: format!(
-                "ANY/ALL {} expressions",
-                match any_all.quantifier {
-                    sql::Quantifier::Any => "ANY",
-                    sql::Quantifier::All => "ALL",
-                    sql::Quantifier::Some => "SOME",
-                }
-            ),
+        ExprKind::AnyAll(_) => Err(PlannerError::Unsupported {
+            feature: "ANY/ALL comparisons (the parse tree does not retain the left operand)"
+                .to_owned(),
             position: position(expr.span),
         }),
         ExprKind::Subscript { .. } => Err(PlannerError::Unsupported {
@@ -876,11 +1014,11 @@ fn analyze_binary(
     left: &SqlExpr,
     right: &SqlExpr,
     span: Span,
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     allow_aggregates: bool,
 ) -> Result<Expr, PlannerError> {
-    let left_expr = analyze_expr(left, rtable, allow_aggregates)?;
-    let right_expr = analyze_expr(right, rtable, allow_aggregates)?;
+    let left_expr = analyze_expr(left, ctx, allow_aggregates)?;
+    let right_expr = analyze_expr(right, ctx, allow_aggregates)?;
     match op {
         sql::BinaryOp::And | sql::BinaryOp::Or => {
             let bool_op = if matches!(op, sql::BinaryOp::And) {
@@ -1001,16 +1139,16 @@ fn common_type_of(exprs: &[Expr], span: Span) -> Result<u32, PlannerError> {
 
 fn analyze_case(
     case: &sql::CaseExpr,
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     allow_aggregates: bool,
 ) -> Result<Expr, PlannerError> {
     let operand = match &case.operand {
-        Some(operand) => Some(analyze_expr(operand, rtable, allow_aggregates)?),
+        Some(operand) => Some(analyze_expr(operand, ctx, allow_aggregates)?),
         None => None,
     };
     let mut whens = Vec::with_capacity(case.whens.len());
     for when in &case.whens {
-        let condition = analyze_expr(&when.condition, rtable, allow_aggregates)?;
+        let condition = analyze_expr(&when.condition, ctx, allow_aggregates)?;
         let condition = match &operand {
             Some(operand) => {
                 let (_, condition, _) =
@@ -1019,11 +1157,11 @@ fn analyze_case(
             }
             None => analyze_boolean(condition, when.condition.span, "CASE/WHEN")?,
         };
-        let result = analyze_expr(&when.result, rtable, allow_aggregates)?;
+        let result = analyze_expr(&when.result, ctx, allow_aggregates)?;
         whens.push((condition, result));
     }
     let else_result = match &case.else_result {
-        Some(else_result) => Some(analyze_expr(else_result, rtable, allow_aggregates)?),
+        Some(else_result) => Some(analyze_expr(else_result, ctx, allow_aggregates)?),
         None => None,
     };
     let mut result_type = OID_UNKNOWN;
@@ -1118,7 +1256,7 @@ fn scalar_function_type(name: &str, args: &[Expr]) -> Option<u32> {
 
 fn analyze_function(
     call: &sql::FunctionCall,
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     allow_aggregates: bool,
 ) -> Result<Expr, PlannerError> {
     let name = function_basename(&call.name);
@@ -1150,7 +1288,7 @@ fn analyze_function(
             for arg in &call.args {
                 match arg {
                     FunctionArg::Expr(arg) => {
-                        args.push(analyze_expr(arg, rtable, false)?);
+                        args.push(analyze_expr(arg, ctx, false)?);
                     }
                 }
             }
@@ -1182,7 +1320,7 @@ fn analyze_function(
         }
         let filter = match &call.filter {
             Some(filter) => {
-                let analyzed = analyze_expr(filter, rtable, false)?;
+                let analyzed = analyze_expr(filter, ctx, false)?;
                 Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
             }
             None => None,
@@ -1202,7 +1340,7 @@ fn analyze_function(
     let mut args = Vec::new();
     for arg in &call.args {
         match arg {
-            FunctionArg::Expr(arg) => args.push(analyze_expr(arg, rtable, allow_aggregates)?),
+            FunctionArg::Expr(arg) => args.push(analyze_expr(arg, ctx, allow_aggregates)?),
         }
     }
     if call.star {
@@ -1225,7 +1363,7 @@ fn analyze_function(
     }
     let result_type =
         scalar_function_type(&name, &args).ok_or_else(|| PlannerError::Unsupported {
-            feature: format!("function \"{name}\" (no catalog function lookup yet)"),
+            feature: format!("function \"{name}\" (no catalog function lookup)"),
             position,
         })?;
     Ok(Expr::Func {
@@ -1239,7 +1377,7 @@ fn analyze_function(
 ///
 /// Built-in PostgreSQL spellings are recognized directly. Names outside this
 /// table are rejected until type lookup through the catalog is threaded into
-/// expression analysis. Array dimensions are not supported yet.
+/// expression analysis. Array dimensions are not supported.
 fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
     if !type_name.array_dims.is_empty() {
         return Err(PlannerError::Unsupported {
@@ -1284,45 +1422,49 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
 // ---------------------------------------------------------------------------
 
 fn analyze_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<SelectQuery, PlannerError> {
-    let simple = match &stmt.body {
-        SelectBody::Simple(simple) => simple.as_ref(),
-        SelectBody::Nested(inner)
-            if stmt.order_by.is_empty() && stmt.limit.is_none() && stmt.offset.is_none() =>
-        {
-            return analyze_select(catalog, inner);
-        }
-        SelectBody::Nested(inner) => {
-            return Err(PlannerError::Unsupported {
-                feature: "parenthesized query with its own ORDER BY/LIMIT/OFFSET".to_owned(),
-                position: position(inner.span),
-            });
-        }
-        SelectBody::SetOp(op) => {
-            return Err(PlannerError::Unsupported {
-                feature: "set operations (UNION/INTERSECT/EXCEPT)".to_owned(),
-                position: position(op.span),
-            });
-        }
+    analyze_select_levels(catalog, stmt, &[])
+}
+
+fn analyze_select_levels(
+    catalog: &Catalog,
+    stmt: &SelectStmt,
+    outer: &[&[RangeTblEntry]],
+) -> Result<SelectQuery, PlannerError> {
+    let mut query = match &stmt.body {
+        SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer)?,
+        SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer)?,
+        SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer)?,
     };
+    apply_select_tail(catalog, stmt, &mut query, outer)?;
+    Ok(query)
+}
 
+/// Analyzes one `SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ...`
+/// body, without the trailing `ORDER BY`/`LIMIT`/`OFFSET`.
+fn analyze_simple_query(
+    catalog: &Catalog,
+    simple: &sql::SimpleSelect,
+    outer: &[&[RangeTblEntry]],
+) -> Result<SelectQuery, PlannerError> {
     let mut rtable = Vec::new();
-    let jointree = analyze_from_items(catalog, &simple.from, &mut rtable)?;
+    let jointree = analyze_from_items(catalog, &simple.from, &mut rtable, outer)?;
+    let ctx = Ctx::new(catalog, &rtable, outer);
 
-    let target_list = analyze_target_list(&simple.targets, &rtable, true)?;
+    let target_list = analyze_target_list(&simple.targets, &ctx, true)?;
 
     let where_clause = match &simple.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &rtable, false)?;
+            let analyzed = analyze_expr(selection, &ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let group_by = analyze_group_by(&simple.group_by, &rtable, &target_list)?;
+    let group_by = analyze_group_by(&simple.group_by, &ctx, &target_list)?;
 
     let having = match &simple.having {
         Some(having) => {
-            let analyzed = analyze_expr(having, &rtable, true)?;
+            let analyzed = analyze_expr(having, &ctx, true)?;
             Some(analyze_boolean(analyzed, having.span, "HAVING")?)
         }
         None => None,
@@ -1330,19 +1472,14 @@ fn analyze_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<SelectQuery, P
 
     validate_grouping(&target_list, &having, &group_by, &rtable)?;
 
-    let sort_clause = analyze_order_by(&stmt.order_by, &rtable, &target_list)?;
-
-    let limit = stmt.limit.as_ref().map(analyze_limit).transpose()?;
-    let offset = stmt.offset.as_ref().map(analyze_limit).transpose()?;
-
+    let mut distinct_on = Vec::new();
     let distinct = match &simple.distinct {
         None => false,
         Some(distinct) => {
-            if distinct.on.is_some() {
-                return Err(PlannerError::Unsupported {
-                    feature: "DISTINCT ON".to_owned(),
-                    position: position(distinct.span),
-                });
+            if let Some(exprs) = &distinct.on {
+                for expr in exprs {
+                    distinct_on.push(analyze_expr(expr, &ctx, false)?);
+                }
             }
             true
         }
@@ -1355,26 +1492,142 @@ fn analyze_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<SelectQuery, P
         where_clause,
         group_by,
         having,
-        sort_clause,
-        limit,
-        offset,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
         distinct,
+        distinct_on,
+        set_op: None,
     })
+}
+
+/// Analyzes the trailing `ORDER BY`/`LIMIT`/`OFFSET` of a select statement
+/// and validates `DISTINCT ON` against the sort keys.
+fn apply_select_tail(
+    catalog: &Catalog,
+    stmt: &SelectStmt,
+    query: &mut SelectQuery,
+    outer: &[&[RangeTblEntry]],
+) -> Result<(), PlannerError> {
+    let ctx = Ctx::new(catalog, &query.rtable, outer);
+    let sort_clause = analyze_order_by(&stmt.order_by, &ctx, &query.target_list)?;
+    if !query.distinct_on.is_empty() {
+        let matches_prefix = sort_clause.len() >= query.distinct_on.len()
+            && query
+                .distinct_on
+                .iter()
+                .zip(&sort_clause)
+                .all(|(on, sort)| *on == sort.expr);
+        if !matches_prefix {
+            return Err(PlannerError::InvalidColumnReference {
+                message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
+                    .to_owned(),
+                position: stmt.order_by.first().and_then(|item| position(item.span)),
+            });
+        }
+    }
+    query.sort_clause = sort_clause;
+    query.limit = stmt.limit.as_ref().map(analyze_limit).transpose()?;
+    query.offset = stmt.offset.as_ref().map(analyze_limit).transpose()?;
+    Ok(())
+}
+
+/// Analyzes a `UNION`/`INTERSECT`/`EXCEPT` body.
+fn analyze_set_operation(
+    catalog: &Catalog,
+    operation: &sql::SetOperation,
+    outer: &[&[RangeTblEntry]],
+) -> Result<SelectQuery, PlannerError> {
+    let left = analyze_select_body(catalog, &operation.left, outer)?;
+    let mut right = analyze_select_body(catalog, &operation.right, outer)?;
+    if left.target_list.len() != right.target_list.len() {
+        return Err(PlannerError::Syntax {
+            message: format!(
+                "each {} query must have the same number of columns",
+                set_operation_name(operation.op)
+            ),
+            position: position(operation.span),
+        });
+    }
+    let mut target_list = left.target_list.clone();
+    for (left_entry, right_entry) in target_list.iter_mut().zip(right.target_list.iter_mut()) {
+        let common =
+            common_type(left_entry.type_oid(), right_entry.type_oid()).ok_or_else(|| {
+                PlannerError::TypeMismatch {
+                    message: format!(
+                        "{} types {} and {} cannot be matched",
+                        set_operation_name(operation.op),
+                        type_name(left_entry.type_oid()),
+                        type_name(right_entry.type_oid())
+                    ),
+                    position: position(operation.span),
+                }
+            })?;
+        left_entry.expr = coerce_to(left_entry.expr.clone(), common, None)?;
+        right_entry.expr = coerce_to(right_entry.expr.clone(), common, None)?;
+    }
+    let op = match operation.op {
+        sql::SetOperator::Union => crate::query::SetOperationKind::Union,
+        sql::SetOperator::Intersect => crate::query::SetOperationKind::Intersect,
+        sql::SetOperator::Except => crate::query::SetOperationKind::Except,
+    };
+    let mut left = left;
+    left.target_list = target_list.clone();
+    Ok(SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list: target_list.clone(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: Some(Box::new(crate::query::SetOperation {
+            op,
+            all: operation.all,
+            left: Box::new(left),
+            right: Box::new(right),
+            target_list,
+        })),
+    })
+}
+
+fn analyze_select_body(
+    catalog: &Catalog,
+    body: &sql::SelectBody,
+    outer: &[&[RangeTblEntry]],
+) -> Result<SelectQuery, PlannerError> {
+    match body {
+        sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer),
+        sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer),
+        sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer),
+    }
+}
+
+fn set_operation_name(op: sql::SetOperator) -> &'static str {
+    match op {
+        sql::SetOperator::Union => "UNION",
+        sql::SetOperator::Intersect => "INTERSECT",
+        sql::SetOperator::Except => "EXCEPT",
+    }
 }
 
 fn analyze_target_list(
     items: &[SelectItem],
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     allow_aggregates: bool,
 ) -> Result<Vec<TargetEntry>, PlannerError> {
     let mut entries = Vec::new();
     for item in items {
         match &item.kind {
             SelectItemKind::Wildcard { qualifier } => {
-                expand_star(qualifier, rtable, &mut entries)?;
+                expand_star(qualifier, ctx.rtable(), &mut entries)?;
             }
             SelectItemKind::Expr(expr) => {
-                let analyzed = analyze_expr(expr, rtable, allow_aggregates)?;
+                let analyzed = analyze_expr(expr, ctx, allow_aggregates)?;
                 let name = match &item.alias {
                     Some(alias) => alias.value.clone(),
                     None => output_name(&analyzed),
@@ -1459,6 +1712,7 @@ fn expand_star(
                     varattno: column.attnum,
                     name: column.name.clone(),
                     var_type: column.type_oid,
+                    varlevelsup: 0,
                 }),
             });
         }
@@ -1478,7 +1732,7 @@ fn output_name(expr: &Expr) -> String {
 
 fn analyze_group_by(
     group_by: &[SqlExpr],
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     target_list: &[TargetEntry],
 ) -> Result<Vec<Expr>, PlannerError> {
     let mut result = Vec::with_capacity(group_by.len());
@@ -1495,7 +1749,7 @@ fn analyze_group_by(
                 continue;
             }
         }
-        let analyzed = match analyze_expr(item, rtable, false) {
+        let analyzed = match analyze_expr(item, ctx, false) {
             Ok(analyzed) => analyzed,
             Err(error @ PlannerError::UndefinedColumn { .. }) => {
                 match output_alias(item, target_list) {
@@ -1514,6 +1768,32 @@ fn analyze_group_by(
         result.push(analyzed);
     }
     Ok(result)
+}
+
+/// Returns `true` when a query's own expressions reference an enclosing
+/// query. Used to reject correlated `FROM` subqueries, which SQL only allows
+/// with `LATERAL`.
+fn query_has_outer_refs(query: &SelectQuery) -> bool {
+    let mut vars = Vec::new();
+    for entry in &query.target_list {
+        entry.expr.collect_vars(&mut vars);
+    }
+    if let Some(where_clause) = &query.where_clause {
+        where_clause.collect_vars(&mut vars);
+    }
+    for expr in &query.group_by {
+        expr.collect_vars(&mut vars);
+    }
+    if let Some(having) = &query.having {
+        having.collect_vars(&mut vars);
+    }
+    for clause in &query.sort_clause {
+        clause.expr.collect_vars(&mut vars);
+    }
+    for expr in &query.distinct_on {
+        expr.collect_vars(&mut vars);
+    }
+    vars.iter().any(|var| var.varlevelsup > 0)
 }
 
 fn output_alias(expr: &SqlExpr, target_list: &[TargetEntry]) -> Option<Expr> {
@@ -1542,7 +1822,8 @@ fn validate_grouping(
         .iter()
         .any(|entry| entry.expr.contains_aggregate())
         || having.as_ref().is_some_and(Expr::contains_aggregate);
-    if group_by.is_empty() && !has_aggregate {
+    let has_grouping = !group_by.is_empty() || has_aggregate || having.is_some();
+    if !has_grouping {
         return Ok(());
     }
     let mut grouped: HashSet<(usize, i16)> = HashSet::new();
@@ -1578,7 +1859,7 @@ fn validate_grouping(
 
 fn analyze_order_by(
     items: &[sql::OrderByItem],
-    rtable: &[RangeTblEntry],
+    ctx: &Ctx<'_>,
     target_list: &[TargetEntry],
 ) -> Result<Vec<SortGroupClause>, PlannerError> {
     let mut result = Vec::with_capacity(items.len());
@@ -1598,7 +1879,7 @@ fn analyze_order_by(
         } else if let Some(expr) = output_alias(&item.expr, target_list) {
             expr
         } else {
-            analyze_expr(&item.expr, rtable, true)?
+            analyze_expr(&item.expr, ctx, true)?
         };
         let ascending = !matches!(item.order, Some(sql::SortOrder::Desc));
         let nulls_first = match item.nulls {
@@ -1718,8 +1999,9 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                     });
                 }
                 let mut analyzed_row = Vec::with_capacity(row.len());
+                let ctx = Ctx::empty(catalog);
                 for (expr, column) in row.iter().zip(&columns) {
-                    let analyzed = analyze_expr(expr, &[], false)?;
+                    let analyzed = analyze_expr(expr, &ctx, false)?;
                     let analyzed = if matches!(analyzed, Expr::Default) {
                         analyzed
                     } else {
@@ -1761,7 +2043,8 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         });
     }
 
-    let returning = analyze_target_list(&stmt.returning, std::slice::from_ref(&rte), false)?;
+    let returning_ctx = Ctx::new(catalog, std::slice::from_ref(&rte), &[]);
+    let returning = analyze_target_list(&stmt.returning, &returning_ctx, false)?;
 
     Ok(InsertQuery {
         relation: rte,
@@ -1779,7 +2062,7 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable)?;
+    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable, &[])?;
     let jointree = if matches!(from_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -1792,10 +2075,11 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
         }))
     };
 
+    let ctx = Ctx::new(catalog, &rtable, &[]);
     let mut assignments = Vec::with_capacity(stmt.assignments.len());
     for assignment in &stmt.assignments {
         let column = resolve_target_column(&target_column, &assignment.target)?;
-        let value = analyze_expr(&assignment.value, &rtable, false)?;
+        let value = analyze_expr(&assignment.value, &ctx, false)?;
         let value = if matches!(value, Expr::Default) {
             value
         } else {
@@ -1806,13 +2090,13 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
 
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &rtable, false)?;
+            let analyzed = analyze_expr(selection, &ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let returning = analyze_target_list(&stmt.returning, &rtable, false)?;
+    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
 
     Ok(UpdateQuery {
         relation: rtable[0].clone(),
@@ -1831,7 +2115,7 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         target.alias = alias.value.clone();
     }
     let mut rtable = vec![target];
-    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable)?;
+    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable, &[])?;
     let jointree = if matches!(using_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -1844,15 +2128,16 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         }))
     };
 
+    let ctx = Ctx::new(catalog, &rtable, &[]);
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &rtable, false)?;
+            let analyzed = analyze_expr(selection, &ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let returning = analyze_target_list(&stmt.returning, &rtable, false)?;
+    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
 
     Ok(DeleteQuery {
         relation: rtable[0].clone(),
@@ -1977,18 +2262,18 @@ mod tests {
     }
 
     #[test]
-    fn subquery_in_from_is_rejected() {
+    fn subquery_in_from_is_analyzed() {
         let catalog = catalog();
-        let err = analyze_statement(&catalog, "SELECT * FROM (SELECT 1) s").unwrap_err();
-        assert_eq!(err.code(), "0A000");
-        assert!(err.to_string().contains("subquer"));
+        let query = select(&catalog, "SELECT * FROM (SELECT 1) s");
+        assert_eq!(query.rtable.len(), 1);
+        assert!(query.rtable[0].subquery.is_some());
     }
 
     #[test]
-    fn scalar_subquery_is_rejected() {
+    fn scalar_subquery_is_analyzed() {
         let catalog = catalog();
-        let err = analyze_statement(&catalog, "SELECT (SELECT 1) FROM users").unwrap_err();
-        assert_eq!(err.code(), "0A000");
+        let query = select(&catalog, "SELECT (SELECT 1) FROM users");
+        assert!(matches!(query.target_list[0].expr, Expr::ScalarSubquery(_)));
     }
 
     #[test]

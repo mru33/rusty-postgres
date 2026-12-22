@@ -1,16 +1,15 @@
 //! The cost model: constants, selectivity defaults and cardinality estimates.
 //!
 //! The numbers follow PostgreSQL's `costsize.c` defaults. They are not tuned
-//! for this engine yet; they are the calibration points that later benchmarks
-//! will adjust.
+//! for this engine; they are the calibration points that benchmarks adjust.
 //!
 //! ## Relation statistics
 //!
-//! `rusty_catalog` does not model `pg_class.relpages`/`reltuples` yet, so
+//! `rusty_catalog` does not model `pg_class.relpages`/`reltuples`, so
 //! [`RelationStats::placeholder`] supplies calibrated placeholders:
 //! [`DEFAULT_TABLE_PAGES`] pages of [`DEFAULT_TABLE_TUPLES`] tuples each, with a
-//! row width derived from the column type OIDs. When real statistics land in
-//! the catalog, only that constructor changes.
+//! row width derived from the column type OIDs. When statistics are available
+//! in the catalog, only that constructor changes.
 //!
 //! ## Selectivity defaults
 //!
@@ -30,8 +29,8 @@
 //! ## Join cardinality
 //!
 //! For an equality join the planner assumes `ndistinct = rows` (no statistics
-//! yet) and multiplies `1 / max(ndistinct_left, ndistinct_right)` for each
-//! equality pair. Without an equality the join selectivity is
+//! are available) and multiplies `1 / max(ndistinct_left, ndistinct_right)` for
+//! each equality pair. Without an equality the join selectivity is
 //! [`DEFAULT_INEQ_SEL`], and a cross product is `1.0`.
 
 use rusty_catalog::Relation;
@@ -150,7 +149,7 @@ impl RelationStats {
         }
     }
 
-    /// Builds explicit statistics, for tests and future catalog statistics.
+    /// Builds explicit statistics, for tests and explicit catalog statistics.
     #[must_use]
     pub const fn new(pages: f64, tuples: f64, width: u32) -> Self {
         Self {
@@ -209,6 +208,12 @@ pub struct CostModel {
     pub cpu_operator_cost: f64,
     /// Cost of one index tuple.
     pub cpu_index_tuple_cost: f64,
+    /// Whether sequential scans may be chosen.
+    pub enable_seqscan: bool,
+    /// Whether plain index scans may be chosen.
+    pub enable_indexscan: bool,
+    /// Whether bitmap index scans may be chosen.
+    pub enable_bitmapscan: bool,
 }
 
 impl CostModel {
@@ -221,7 +226,31 @@ impl CostModel {
             cpu_tuple_cost: CPU_TUPLE_COST,
             cpu_operator_cost: CPU_OPERATOR_COST,
             cpu_index_tuple_cost: CPU_INDEX_TUPLE_COST,
+            enable_seqscan: true,
+            enable_indexscan: true,
+            enable_bitmapscan: true,
         }
+    }
+
+    /// Enables or disables sequential scans.
+    #[must_use]
+    pub const fn with_seqscan(mut self, enabled: bool) -> Self {
+        self.enable_seqscan = enabled;
+        self
+    }
+
+    /// Enables or disables index scans.
+    #[must_use]
+    pub const fn with_indexscan(mut self, enabled: bool) -> Self {
+        self.enable_indexscan = enabled;
+        self
+    }
+
+    /// Enables or disables bitmap scans.
+    #[must_use]
+    pub const fn with_bitmapscan(mut self, enabled: bool) -> Self {
+        self.enable_bitmapscan = enabled;
+        self
     }
 
     /// Costs a sequential scan that returns `tuples * selectivity` rows.
@@ -233,6 +262,96 @@ impl CostModel {
         let cpu = stats.tuples * self.cpu_tuple_cost
             + stats.tuples * selectivity * self.cpu_operator_cost;
         Cost::new(page_cost, page_cost + cpu.max(rows * self.cpu_tuple_cost))
+    }
+
+    /// Number of index pages touched for a scan with `selectivity`.
+    ///
+    /// The index's own `pg_class` statistics are not modeled, so the index
+    /// is assumed to take 10% of the heap's pages, at least one.
+    #[must_use]
+    pub fn index_pages(&self, stats: RelationStats, selectivity: f64) -> f64 {
+        let index_pages = (stats.pages * 0.1).max(1.0);
+        (index_pages * clamp_selectivity(selectivity))
+            .ceil()
+            .max(1.0)
+    }
+
+    /// Number of heap pages touched for a scan with `selectivity`.
+    #[must_use]
+    pub fn heap_pages(&self, stats: RelationStats, selectivity: f64) -> f64 {
+        (stats.pages * clamp_selectivity(selectivity))
+            .ceil()
+            .max(1.0)
+    }
+
+    /// Costs a plain index scan.
+    ///
+    /// * index access: `index pages * random_page_cost` plus
+    ///   `cpu_index_tuple_cost` per fetched tuple;
+    /// * heap access: with correlation `c` the planner pays
+    ///   `c * heap_pages * seq_page_cost` for the clustered part and
+    ///   `(1 - c) * tuples * random_page_cost` for the scattered part;
+    /// * CPU: `cpu_tuple_cost` + `cpu_operator_cost` per tuple.
+    #[must_use]
+    pub fn index_scan(&self, stats: RelationStats, selectivity: f64, correlation: f64) -> Cost {
+        let selectivity = clamp_selectivity(selectivity);
+        let tuples = stats.tuples * selectivity;
+        let index_pages = self.index_pages(stats, selectivity);
+        let index_cost = index_pages * self.random_page_cost + tuples * self.cpu_index_tuple_cost;
+        let correlation = correlation.clamp(0.0, 1.0);
+        let heap_pages = self.heap_pages(stats, selectivity);
+        let heap_cost = correlation * heap_pages * self.seq_page_cost
+            + (1.0 - correlation) * tuples * self.random_page_cost;
+        let cpu = tuples * (self.cpu_tuple_cost + self.cpu_operator_cost);
+        Cost::new(index_cost, index_cost + heap_cost + cpu)
+    }
+
+    /// Costs an index-only scan: no heap page fetches, only heap visibility
+    /// checks for tuples not marked all-visible (assumed 10%).
+    #[must_use]
+    pub fn index_only_scan(&self, stats: RelationStats, selectivity: f64) -> Cost {
+        let selectivity = clamp_selectivity(selectivity);
+        let tuples = stats.tuples * selectivity;
+        let index_pages = self.index_pages(stats, selectivity);
+        let index_cost = index_pages * self.random_page_cost + tuples * self.cpu_index_tuple_cost;
+        let visibility = tuples * 0.1 * self.cpu_tuple_cost;
+        let cpu = tuples * (self.cpu_tuple_cost + self.cpu_operator_cost);
+        Cost::new(index_cost, index_cost + visibility + cpu)
+    }
+
+    /// Costs the index half of a bitmap scan.
+    #[must_use]
+    pub fn bitmap_index(&self, stats: RelationStats, selectivity: f64) -> Cost {
+        let selectivity = clamp_selectivity(selectivity);
+        let tuples = stats.tuples * selectivity;
+        let index_pages = self.index_pages(stats, selectivity);
+        let total = index_pages * self.random_page_cost
+            + tuples * self.cpu_index_tuple_cost
+            + tuples * self.cpu_operator_cost;
+        Cost::new(index_pages * self.random_page_cost, total)
+    }
+
+    /// Costs the heap half of a bitmap scan.
+    ///
+    /// Bitmap scans visit each heap page once, so correlation only reduces the
+    /// per-page cost from random to sequential; there is no per-tuple random
+    /// fetch. Rechecking costs `cpu_operator_cost` per tuple.
+    #[must_use]
+    pub fn bitmap_heap(
+        &self,
+        bitmap: Cost,
+        stats: RelationStats,
+        selectivity: f64,
+        correlation: f64,
+    ) -> Cost {
+        let selectivity = clamp_selectivity(selectivity);
+        let tuples = stats.tuples * selectivity;
+        let correlation = correlation.clamp(0.0, 1.0);
+        let heap_pages = self.heap_pages(stats, selectivity);
+        let page_cost = heap_pages
+            * (self.random_page_cost - (self.random_page_cost - self.seq_page_cost) * correlation);
+        let cpu = tuples * (self.cpu_tuple_cost + self.cpu_operator_cost);
+        Cost::new(bitmap.startup, bitmap.total + page_cost + cpu)
     }
 
     /// Costs sorting `rows` tuples.
@@ -403,6 +522,8 @@ pub fn selectivity(expr: &Expr) -> f64 {
         | Expr::Greatest { .. }
         | Expr::Least { .. } => DEFAULT_FUNCTION_SEL,
         Expr::Var(_) | Expr::Param(_) => DEFAULT_UNKNOWN_SEL,
+        Expr::ScalarSubquery(_) | Expr::Exists(_) => DEFAULT_UNKNOWN_SEL,
+        Expr::InSubquery { .. } => DEFAULT_EQ_SEL,
         Expr::Unary { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Row(_) | Expr::Array { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Default => 1.0,
@@ -478,6 +599,7 @@ mod tests {
             relation: "t".to_owned(),
             name: "x".to_owned(),
             var_type: OID_INT4,
+            varlevelsup: 0,
         })
     }
 

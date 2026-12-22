@@ -1,5 +1,5 @@
-import { Component, computed, input, output, signal } from '@angular/core';
-import { NewProfile } from '../../core/models';
+import { Component, computed, effect, input, output, signal } from '@angular/core';
+import { ConnectionProfile, ProfileDraft } from '../../core/models';
 
 @Component({
   selector: 'app-profile-form',
@@ -7,9 +7,10 @@ import { NewProfile } from '../../core/models';
   styleUrl: './profile-form.css',
 })
 export class ProfileForm {
+  readonly editing = input<ConnectionProfile | null>(null);
   readonly saving = input(false);
   readonly error = input<string | null>(null);
-  readonly create = output<NewProfile>();
+  readonly save = output<ProfileDraft>();
 
   protected readonly name = signal('');
   protected readonly host = signal('127.0.0.1');
@@ -18,6 +19,8 @@ export class ProfileForm {
   protected readonly database = signal('postgres');
   protected readonly password = signal('');
   protected readonly readOnly = signal(true);
+
+  protected readonly isEditing = computed(() => this.editing() !== null);
 
   protected readonly canSave = computed(
     () =>
@@ -30,6 +33,28 @@ export class ProfileForm {
       !this.saving(),
   );
 
+  constructor() {
+    effect(() => {
+      const profile = this.editing();
+      this.password.set('');
+      if (profile) {
+        this.name.set(profile.name);
+        this.host.set(profile.host);
+        this.port.set(profile.port);
+        this.user.set(profile.user);
+        this.database.set(profile.database);
+        this.readOnly.set(profile.read_only);
+      } else {
+        this.name.set('');
+        this.host.set('127.0.0.1');
+        this.port.set(5432);
+        this.user.set('postgres');
+        this.database.set('postgres');
+        this.readOnly.set(true);
+      }
+    });
+  }
+
   protected setPort(value: string): void {
     const port = Number.parseInt(value, 10);
     this.port.set(Number.isNaN(port) ? 0 : port);
@@ -40,13 +65,14 @@ export class ProfileForm {
     if (!this.canSave()) {
       return;
     }
-    this.create.emit({
+    this.save.emit({
+      id: this.editing()?.id ?? null,
       name: this.name().trim(),
       host: this.host().trim(),
       port: this.port(),
       user: this.user().trim(),
       database: this.database().trim(),
-      password: this.password() || undefined,
+      password: this.isEditing() ? undefined : this.password() || undefined,
       read_only: this.readOnly(),
     });
   }

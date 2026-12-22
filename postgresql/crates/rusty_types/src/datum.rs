@@ -3,6 +3,8 @@
 use std::fmt;
 
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use crate::json::{JsonError, JsonValue};
+use crate::jsonb::Jsonb;
 use crate::numeric::Numeric;
 use crate::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
@@ -47,9 +49,17 @@ pub enum Datum {
     TimestampTz(TimestampTz),
     /// `interval`.
     Interval(Interval),
-    /// `json`.
+    /// `json`, stored as its JSON text.
+    ///
+    /// The text-based representation is kept for compatibility with existing
+    /// consumers. Use [`Datum::json`] to build it from a [`JsonValue`] and
+    /// [`Datum::as_json`] to parse it.
     Json(String),
-    /// `jsonb`.
+    /// `jsonb`, stored as canonical JSON text.
+    ///
+    /// The text-based representation is kept for compatibility with existing
+    /// consumers. Use [`Datum::jsonb`] to build it from a [`Jsonb`] and
+    /// [`Datum::as_jsonb`] to parse it.
     Jsonb(String),
     /// An array of datums.
     Array(Vec<Datum>),
@@ -111,6 +121,58 @@ impl Datum {
             Self::Array(_) => "array",
         }
     }
+
+    /// Builds a `json` datum from a parsed JSON value.
+    pub fn json(value: &JsonValue) -> Self {
+        Self::Json(value.to_string())
+    }
+
+    /// Builds a `jsonb` datum from a canonical JSON value.
+    pub fn jsonb(value: &Jsonb) -> Self {
+        Self::Jsonb(value.to_string())
+    }
+
+    /// Parses the stored JSON text.
+    ///
+    /// Returns `Ok(None)` for SQL [`Datum::Null`], matching NULL propagation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonError::Unsupported`] for non-JSON datums and
+    /// [`JsonError::Parse`] for invalid stored text.
+    pub fn as_json(&self) -> Result<Option<JsonValue>, JsonError> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Json(text) | Self::Jsonb(text) => JsonValue::parse(text).map(Some),
+            _ => Err(JsonError::Unsupported),
+        }
+    }
+
+    /// Parses and normalizes the stored JSON text as `jsonb`.
+    ///
+    /// Returns `Ok(None)` for SQL [`Datum::Null`], matching NULL propagation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonError::Unsupported`] for non-JSON datums and a
+    /// [`JsonError`] for invalid stored text.
+    pub fn as_jsonb(&self) -> Result<Option<Jsonb>, JsonError> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Json(text) | Self::Jsonb(text) => Jsonb::parse(text).map(Some),
+            _ => Err(JsonError::Unsupported),
+        }
+    }
+
+    /// Converts this datum to `jsonb` using PostgreSQL's `to_jsonb` rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JsonError`] when stored JSON text is invalid or a number
+    /// cannot be normalized.
+    pub fn to_jsonb(&self) -> Result<Jsonb, JsonError> {
+        crate::jsonb::to_jsonb(self)
+    }
 }
 
 impl fmt::Display for Datum {
@@ -137,7 +199,11 @@ impl fmt::Display for Datum {
             Self::Timestamp(value) => write!(f, "{value}"),
             Self::TimestampTz(value) => write!(f, "{value}"),
             Self::Interval(value) => write!(f, "{value}"),
-            Self::Json(value) | Self::Jsonb(value) => f.write_str(value),
+            Self::Json(value) => f.write_str(value),
+            Self::Jsonb(value) => match Jsonb::parse(value) {
+                Ok(value) => write!(f, "{value}"),
+                Err(_) => f.write_str(value),
+            },
             Self::Array(values) => write_array(f, values),
         }
     }

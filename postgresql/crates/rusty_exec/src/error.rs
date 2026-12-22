@@ -31,7 +31,7 @@ pub enum ExecError {
         /// The configured budget, when one was set.
         limit: Option<usize>,
     },
-    /// The feature is recognized but not implemented yet.
+    /// The feature is recognized but not supported by the executor.
     Unsupported(String),
     /// An underlying storage or I/O operation failed.
     Io(io::Error),

@@ -47,7 +47,7 @@ pub enum SqlState {
     GroupingError,
     /// `42P10`: invalid column reference (for example a bad ordinal).
     InvalidColumnReference,
-    /// `0A000`: the feature is not implemented by this planner yet.
+    /// `0A000`: the feature is not implemented by this planner.
     FeatureNotSupported,
     /// `42601`: malformed statement.
     SyntaxError,
@@ -158,7 +158,7 @@ pub enum PlannerError {
         /// 1-based source position, when known.
         position: Option<usize>,
     },
-    /// The construct is valid SQL but not implemented by this planner yet.
+    /// The construct is valid SQL but not implemented by this planner.
     Unsupported {
         /// The feature that is missing.
         feature: String,

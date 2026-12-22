@@ -17,6 +17,10 @@ pub enum IndexKind {
     Hash,
     /// A block-range summary index.
     Brin,
+    /// An inverted index with posting lists.
+    Gin,
+    /// A generalised search tree.
+    Gist,
 }
 
 impl IndexKind {
@@ -27,6 +31,8 @@ impl IndexKind {
             Self::BTree => "btree",
             Self::Hash => "hash",
             Self::Brin => "brin",
+            Self::Gin => "gin",
+            Self::Gist => "gist",
         }
     }
 }

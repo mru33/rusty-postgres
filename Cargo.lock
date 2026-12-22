@@ -7,6 +7,7 @@ name = "pgadmin_server"
 version = "0.1.0"
 dependencies = [
  "rusty_client",
+ "rusty_crypto",
  "rusty_pgwire",
 ]
 
@@ -44,6 +45,17 @@ name = "rusty_crypto"
 version = "0.1.0"
 
 [[package]]
+name = "rusty_dump"
+version = "0.1.0"
+dependencies = [
+ "rusty_client",
+]
+
+[[package]]
+name = "rusty_encoding"
+version = "0.1.0"
+
+[[package]]
 name = "rusty_exec"
 version = "0.1.0"
 dependencies = [
@@ -58,6 +70,8 @@ dependencies = [
 name = "rusty_funcs"
 version = "0.1.0"
 dependencies = [
+ "rusty_encoding",
+ "rusty_regex",
  "rusty_types",
 ]
 
@@ -113,20 +127,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_plpgsql"
+version = "0.1.0"
+dependencies = [
+ "rusty_catalog",
+ "rusty_funcs",
+ "rusty_sql",
+ "rusty_types",
+]
+
+[[package]]
 name = "rusty_psql"
 version = "0.1.0"
 dependencies = [
  "rusty_client",
+ "rusty_pgwire",
+]
+
+[[package]]
+name = "rusty_regex"
+version = "0.1.0"
+
+[[package]]
+name = "rusty_replication"
+version = "0.1.0"
+dependencies = [
+ "rusty_pgwire",
+ "rusty_storage",
+ "rusty_wal",
 ]
 
 [[package]]
 name = "rusty_server"
 version = "0.1.0"
 dependencies = [
+ "rusty_catalog",
  "rusty_client",
+ "rusty_exec",
+ "rusty_funcs",
+ "rusty_heap",
+ "rusty_initdb",
+ "rusty_mvcc",
  "rusty_pgwire",
+ "rusty_planner",
  "rusty_sql",
+ "rusty_storage",
  "rusty_types",
+ "rusty_wal",
 ]
 
 [[package]]
@@ -151,8 +198,27 @@ name = "rusty_testkit"
 version = "0.1.0"
 
 [[package]]
+name = "rusty_tls"
+version = "0.1.0"
+dependencies = [
+ "rusty_crypto",
+]
+
+[[package]]
 name = "rusty_types"
 version = "0.1.0"
+
+[[package]]
+name = "rusty_vacuum"
+version = "0.1.0"
+dependencies = [
+ "rusty_heap",
+ "rusty_index",
+ "rusty_mvcc",
+ "rusty_storage",
+ "rusty_types",
+ "rusty_wal",
+]
 
 [[package]]
 name = "rusty_wal"

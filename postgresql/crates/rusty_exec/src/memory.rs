@@ -64,6 +64,11 @@ impl MemoryAccount {
     pub fn used(&self) -> usize {
         self.context.total_bytes()
     }
+
+    /// Releases every reservation while keeping the configured limit.
+    pub fn reset(&mut self) {
+        self.context.reset();
+    }
 }
 
 /// Estimates the in-memory width of one datum.

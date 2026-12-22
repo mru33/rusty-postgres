@@ -233,6 +233,7 @@ fn var_expr(varno: usize, varattno: i16, name: &str, var_type: u32) -> Expr {
         relation: String::new(),
         name: name.to_owned(),
         var_type,
+        varlevelsup: 0,
     })
 }
 
@@ -1223,14 +1224,17 @@ impl<'a> ExprCompiler<'a> {
                 self.registry(),
             )),
             Expr::Row(_) => Err(ExecError::Unsupported(
-                "row constructors are not executable yet".into(),
+                "row constructors are not supported".into(),
             )),
             Expr::Array { .. } => Err(ExecError::Unsupported(
-                "array constructors are not executable yet".into(),
+                "array constructors are not supported".into(),
             )),
             Expr::Default => Err(ExecError::Unsupported(
                 "DEFAULT is only valid in INSERT and UPDATE assignments".into(),
             )),
+            Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => Err(
+                ExecError::Unsupported("subquery expressions are not executable here".into()),
+            ),
         }
     }
 
@@ -1397,6 +1401,7 @@ mod tests {
             relation: "t".into(),
             name: name.into(),
             var_type: ty,
+            varlevelsup: 0,
         })
     }
 

@@ -1,0 +1,12 @@
+[package]
+name = "rusty_replication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Physical replication slots, WAL sender and receiver, base backup and synchronous replication policy for Rusty PostgreSQL."
+
+[dependencies]
+rusty_pgwire = { path = "../rusty_pgwire" }
+rusty_storage = { path = "../rusty_storage" }
+rusty_wal = { path = "../rusty_wal" }

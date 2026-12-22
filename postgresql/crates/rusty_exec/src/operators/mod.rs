@@ -10,6 +10,7 @@ pub(crate) mod result;
 pub(crate) mod scan;
 pub(crate) mod sort;
 pub(crate) mod values;
+pub(crate) mod window;
 
 use rusty_types::datum::Datum;
 

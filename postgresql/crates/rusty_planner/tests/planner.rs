@@ -1,7 +1,10 @@
 //! End-to-end planner tests: analysis, planning and `EXPLAIN` rendering.
 
-use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, Oid, PUBLIC_NAMESPACE, RelKind};
-use rusty_planner::{Plan, PlannerError, Query, analyze_statement, explain, plan_query};
+use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, IndexEntry, Oid, PUBLIC_NAMESPACE, RelKind};
+use rusty_planner::{
+    CostModel, IndexDescriptor, IndexRegistry, JoinType, Plan, Planner, PlannerError, Query,
+    analyze_statement, explain, plan_query,
+};
 use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_NUMERIC, OID_TEXT};
 
 fn add_table(catalog: &mut Catalog, name: &str, columns: &[(&str, u32)]) {
@@ -76,6 +79,15 @@ fn count_joins(plan: &Plan) -> usize {
         count += count_joins(child);
     }
     count
+}
+
+fn plan_contains(plan: &Plan, predicate: impl Fn(&Plan) -> bool + Copy) -> bool {
+    if predicate(plan) {
+        return true;
+    }
+    plan.children()
+        .iter()
+        .any(|child| plan_contains(child, predicate))
 }
 
 fn hash_joins_balanced(plan: &Plan) -> bool {
@@ -262,28 +274,37 @@ fn error_where_is_not_boolean() {
 }
 
 #[test]
-fn error_subquery_in_from() {
-    let err = error("SELECT * FROM (SELECT 1) s");
-    assert_eq!(err.code(), "0A000");
-    assert!(err.to_string().contains("subquer"));
+fn subquery_in_from_is_planned() {
+    let plan = plan("SELECT * FROM (SELECT 1 AS x) s");
+    assert!(matches!(plan, Plan::Project(_)));
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::SubqueryScan(_)
+    )));
 }
 
 #[test]
-fn error_scalar_subquery() {
-    assert_eq!(error("SELECT (SELECT 1)").code(), "0A000");
+fn scalar_subquery_makes_an_init_plan() {
+    let plan = plan("SELECT (SELECT 1)");
+    let Plan::InitPlan(init) = &plan else {
+        panic!("expected InitPlan, got {}", plan.node_name());
+    };
+    assert!(matches!(*init.parent, Plan::Project(_)));
 }
 
 #[test]
-fn error_exists_subquery() {
-    assert_eq!(error("SELECT EXISTS (SELECT 1)").code(), "0A000");
+fn exists_subquery_makes_an_init_plan() {
+    let plan = plan("SELECT EXISTS (SELECT 1)");
+    assert!(matches!(plan, Plan::InitPlan(_)));
 }
 
 #[test]
-fn error_in_subquery() {
-    assert_eq!(
-        error("SELECT id FROM users WHERE id IN (SELECT id FROM orders)").code(),
-        "0A000"
-    );
+fn in_subquery_becomes_a_semi_join() {
+    let plan = plan("SELECT id FROM users WHERE id IN (SELECT id FROM orders)");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::HashJoin(join) if join.join_type == rusty_planner::JoinType::Semi
+    )));
 }
 
 #[test]
@@ -602,4 +623,380 @@ Project  (cost=31.67..53.33 rows=333 width=32)
                     Filter: (o.total > (10)::numeric)
 ";
     assert_eq!(explain(&plan), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Index paths
+// ---------------------------------------------------------------------------
+
+fn plan_indexed(
+    sql: &str,
+    columns: &[i16],
+    correlation: f64,
+    configure: impl Fn(&mut CostModel),
+) -> Plan {
+    let mut catalog = test_catalog();
+    let relation = catalog.relation("users").unwrap().oid;
+    let index_oid = catalog.allocate_oid().unwrap();
+    let entry = IndexEntry::new(
+        index_oid,
+        "users_idx",
+        PUBLIC_NAMESPACE,
+        relation,
+        Oid::INVALID,
+    )
+    .unwrap()
+    .with_columns(columns.to_vec());
+    catalog.add_index(entry).unwrap();
+    let descriptor =
+        IndexDescriptor::from_entry(&catalog, catalog.index_by_oid(index_oid).unwrap())
+            .unwrap()
+            .with_correlation(correlation);
+    let mut registry = IndexRegistry::new();
+    registry.add(descriptor);
+    let mut model = CostModel::new();
+    configure(&mut model);
+    let query = analyze_statement(&catalog, sql).unwrap();
+    Planner::with_indexes_and_cost_model(&catalog, &registry, model)
+        .plan(&query)
+        .unwrap()
+}
+
+fn has_node(plan: &Plan, name: &str) -> bool {
+    plan_contains(plan, |node| node.node_name() == name)
+}
+
+fn find_seq_scan_filter(plan: &Plan, alias: &str) -> Option<rusty_planner::Expr> {
+    if let Plan::SeqScan(scan) = plan {
+        if scan.alias == alias {
+            return scan.filter.clone();
+        }
+    }
+    plan.children()
+        .iter()
+        .find_map(|child| find_seq_scan_filter(child, alias))
+}
+
+fn find_subquery_scan(plan: &Plan) -> Option<&rusty_planner::plan::SubqueryScan> {
+    if let Plan::SubqueryScan(scan) = plan {
+        return Some(scan);
+    }
+    plan.children()
+        .iter()
+        .find_map(|child| find_subquery_scan(child))
+}
+
+#[test]
+fn no_index_means_sequential_scan() {
+    let plan = plan("SELECT id FROM users WHERE id = 1");
+    assert!(has_node(&plan, "Seq Scan"));
+    assert!(!has_node(&plan, "Index Scan"));
+}
+
+#[test]
+fn correlated_index_produces_index_only_scan() {
+    let plan = plan_indexed("SELECT id FROM users WHERE id = 1", &[1], 1.0, |_| {});
+    assert!(has_node(&plan, "Index Only Scan"));
+}
+
+#[test]
+fn uncorrelated_index_prefers_bitmap_for_uncovered_columns() {
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |_| {});
+    assert!(has_node(&plan, "Bitmap Heap Scan"));
+    assert!(has_node(&plan, "Bitmap Index Scan"));
+}
+
+#[test]
+fn correlated_index_beats_bitmap() {
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 1.0, |_| {});
+    assert!(has_node(&plan, "Index Scan"));
+    assert!(!has_node(&plan, "Bitmap Heap Scan"));
+}
+
+#[test]
+fn range_and_in_list_use_indexes() {
+    let range = plan_indexed("SELECT id FROM users WHERE id > 500", &[1], 1.0, |_| {});
+    assert!(has_node(&range, "Index Only Scan"));
+    let in_list = plan_indexed(
+        "SELECT id FROM users WHERE id IN (1, 2, 3)",
+        &[1],
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&in_list, "Index Only Scan"));
+}
+
+#[test]
+fn multi_column_index_requires_a_leading_column() {
+    let plan = plan_indexed(
+        "SELECT name FROM users WHERE name = 'x'",
+        &[1, 2],
+        1.0,
+        |_| {},
+    );
+    assert!(!has_node(&plan, "Index Scan"));
+    assert!(!has_node(&plan, "Index Only Scan"));
+    assert!(!has_node(&plan, "Bitmap Heap Scan"));
+}
+
+#[test]
+fn index_toggles_disable_paths() {
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 1.0, |model| {
+        model.enable_indexscan = false;
+        model.enable_bitmapscan = false;
+    });
+    assert!(has_node(&plan, "Seq Scan"));
+
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 1.0, |model| {
+        model.enable_seqscan = false;
+    });
+    assert!(!has_node(&plan, "Seq Scan"));
+}
+
+#[test]
+fn index_order_avoids_a_sort() {
+    let indexed = plan_indexed(
+        "SELECT id FROM users WHERE id > 500 ORDER BY id",
+        &[1],
+        1.0,
+        |_| {},
+    );
+    assert!(!has_node(&indexed, "Sort"));
+
+    let unindexed = plan("SELECT id FROM users WHERE id > 500 ORDER BY id");
+    assert!(has_node(&unindexed, "Sort"));
+}
+
+#[test]
+fn equality_prefix_exposes_later_index_columns_as_pathkeys() {
+    let plan = plan_indexed(
+        "SELECT name FROM users WHERE id = 1 ORDER BY name",
+        &[1, 2],
+        1.0,
+        |_| {},
+    );
+    assert!(!has_node(&plan, "Sort"));
+}
+
+// ---------------------------------------------------------------------------
+// Subqueries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn uncorrelated_scalar_is_an_init_plan() {
+    let plan = plan("SELECT (SELECT 1)");
+    assert!(matches!(plan, Plan::InitPlan(_)));
+}
+
+#[test]
+fn correlated_scalar_is_a_subplan() {
+    let plan = plan(
+        "SELECT u.name FROM users u \
+         WHERE u.id = (SELECT max(o.user_id) FROM orders o WHERE o.user_id = u.id)",
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::SubPlan(_)
+    )));
+}
+
+#[test]
+fn correlated_exists_is_a_subplan() {
+    let plan = plan(
+        "SELECT u.name FROM users u \
+         WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)",
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::SubPlan(_)
+    )));
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::Project(_)
+    )));
+}
+
+#[test]
+fn uncorrelated_exists_is_an_init_plan() {
+    let plan = plan("SELECT EXISTS (SELECT 1 FROM orders)");
+    assert!(matches!(plan, Plan::InitPlan(_)));
+}
+
+#[test]
+fn predicate_is_pushed_into_a_plain_from_subquery() {
+    let plan = plan("SELECT * FROM (SELECT id, name FROM users WHERE active) s WHERE s.id = 1");
+    let filter = find_seq_scan_filter(&plan, "users").expect("users scan with filter");
+    let mut vars = Vec::new();
+    filter.collect_vars(&mut vars);
+    assert!(vars.iter().any(|var| var.name == "id"));
+    assert!(vars.iter().any(|var| var.name == "active"));
+}
+
+#[test]
+fn pushdown_stops_at_a_limited_subquery() {
+    let plan = plan("SELECT * FROM (SELECT id FROM users LIMIT 5) s WHERE s.id = 1");
+    let scan = find_subquery_scan(&plan).expect("subquery scan");
+    assert!(scan.filter.is_some());
+}
+
+#[test]
+fn where_is_not_pushed_below_an_outer_join() {
+    let plan =
+        plan("SELECT * FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE o.total > 10");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::NestedLoopJoin(join) if join.join_type == JoinType::Left
+    )));
+    assert!(plan_contains(&plan, |node| matches!(node, Plan::Filter(_))));
+    assert!(find_seq_scan_filter(&plan, "u").is_none());
+}
+
+#[test]
+fn inner_join_where_is_pushed_to_the_scan() {
+    let plan = plan("SELECT * FROM users u JOIN orders o ON u.id = o.user_id WHERE u.id = 1");
+    assert!(find_seq_scan_filter(&plan, "u").is_some());
+}
+
+#[test]
+fn any_all_is_rejected_clearly() {
+    let err = error("SELECT id FROM users WHERE id = ANY (SELECT id FROM orders)");
+    assert_eq!(err.code(), "0A000");
+    assert!(err.to_string().contains("ANY/ALL"));
+}
+
+// ---------------------------------------------------------------------------
+// Set operations, DISTINCT ON, HAVING
+// ---------------------------------------------------------------------------
+
+#[test]
+fn union_all_is_an_append() {
+    let plan = plan("SELECT id FROM users UNION ALL SELECT id FROM orders");
+    let Plan::Append(append) = &plan else {
+        panic!("expected Append, got {}", plan.node_name());
+    };
+    assert_eq!(append.inputs.len(), 2);
+}
+
+#[test]
+fn union_deduplicates_with_setop() {
+    let plan = plan("SELECT id FROM users UNION SELECT id FROM orders");
+    let Plan::SetOp(set_op) = &plan else {
+        panic!("expected SetOp, got {}", plan.node_name());
+    };
+    assert_eq!(set_op.op, rusty_planner::query::SetOperationKind::Union);
+    assert!(!set_op.all);
+    assert!(set_op.stats.rows <= 2000.0);
+}
+
+#[test]
+fn intersect_and_except_use_setop() {
+    for (sql, expected) in [
+        (
+            "SELECT id FROM users INTERSECT SELECT id FROM orders",
+            rusty_planner::query::SetOperationKind::Intersect,
+        ),
+        (
+            "SELECT id FROM users EXCEPT SELECT id FROM orders",
+            rusty_planner::query::SetOperationKind::Except,
+        ),
+    ] {
+        let plan = plan(sql);
+        let Plan::SetOp(set_op) = &plan else {
+            panic!("expected SetOp for {sql}");
+        };
+        assert_eq!(set_op.op, expected);
+    }
+}
+
+#[test]
+fn union_coerces_column_types() {
+    let catalog = test_catalog();
+    let query = analyze_statement(
+        &catalog,
+        "SELECT id FROM users UNION SELECT total FROM orders",
+    )
+    .unwrap();
+    let Query::Select(select) = query else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(select.target_list[0].type_oid(), OID_NUMERIC);
+}
+
+#[test]
+fn union_column_count_mismatch_is_42601() {
+    let err = error("SELECT id, name FROM users UNION SELECT id FROM orders");
+    assert_eq!(err.code(), "42601");
+}
+
+#[test]
+fn union_type_mismatch_is_42804() {
+    let err = error("SELECT id FROM users UNION SELECT active FROM users");
+    assert_eq!(err.code(), "42804");
+}
+
+#[test]
+fn distinct_on_sorts_then_deduplicates() {
+    let plan = plan("SELECT DISTINCT ON (active) active, id FROM users ORDER BY active, id");
+    assert!(matches!(plan, Plan::Unique(_)));
+    assert!(has_node(&plan, "Sort"));
+}
+
+#[test]
+fn distinct_on_must_match_the_order_by_prefix() {
+    let err = error("SELECT DISTINCT ON (active) active, id FROM users ORDER BY id");
+    assert_eq!(err.code(), "42P10");
+}
+
+#[test]
+fn having_without_group_by_is_a_single_group_aggregate() {
+    let plan = plan("SELECT count(*) FROM users HAVING count(*) > 0");
+    assert!(has_node(&plan, "HashAggregate"));
+    assert!(has_node(&plan, "Filter"));
+}
+
+#[test]
+fn having_without_group_by_rejects_ungrouped_columns() {
+    let err = error("SELECT id FROM users HAVING id > 1");
+    assert_eq!(err.code(), "42803");
+}
+
+#[test]
+fn grouping_sets_are_rejected_by_the_front_end() {
+    let err = error("SELECT id, count(*) FROM users GROUP BY GROUPING SETS ((id))");
+    assert!(matches!(err.code(), "42601" | "0A000"));
+}
+
+#[test]
+fn explain_golden_index_only_scan() {
+    let plan = plan_indexed("SELECT id FROM users WHERE id = 1", &[1], 1.0, |_| {});
+    let expected = "\
+Project  (cost=4.03..4.16 rows=5 width=4)
+  Output: users.id
+  ->  Index Only Scan using users_idx on users  (cost=4.03..4.11 rows=5 width=61)
+        Index Cond: (users.id = 1)
+        Heap Fetches: 1
+";
+    assert_eq!(explain(&plan), expected);
+}
+
+#[test]
+fn explain_renders_new_nodes() {
+    let index_plan = plan_indexed("SELECT id FROM users WHERE id = 1", &[1], 1.0, |_| {});
+    let text = explain(&index_plan);
+    assert!(text.contains("Index Only Scan using users_idx on users"));
+    assert!(text.contains("Index Cond: (users.id = 1)"));
+
+    let semi = explain(&plan(
+        "SELECT id FROM users WHERE id IN (SELECT id FROM orders)",
+    ));
+    assert!(semi.contains("Hash Semi Join"));
+    assert!(semi.contains("Hash Cond:"));
+
+    let union = explain(&plan(
+        "SELECT id FROM users UNION ALL SELECT id FROM orders",
+    ));
+    assert!(union.contains("Append"));
+
+    let subquery = explain(&plan("SELECT (SELECT 1)"));
+    assert!(subquery.contains("InitPlan 1"));
 }

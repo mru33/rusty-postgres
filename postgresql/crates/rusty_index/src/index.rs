@@ -165,8 +165,7 @@ fn compare_separators<C: KeyComparator>(a: &Separator, b: &Separator) -> std::cm
 ///
 /// `C` supplies the key order. The default [`OrdComparator`] compares keys as
 /// unsigned lexicographic byte strings. All mutating operations take
-/// `&mut self`, making the type a single-writer index; see the crate docs for
-/// the planned Lehman-Yao crabbing extension.
+/// `&mut self`, making the type a single-writer index.
 pub struct BTreeIndex<C: KeyComparator = OrdComparator> {
     pub(crate) store: Store,
     pub(crate) meta: Meta,

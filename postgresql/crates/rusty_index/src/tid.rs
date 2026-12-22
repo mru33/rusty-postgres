@@ -5,8 +5,8 @@ use std::fmt;
 /// A heap tuple identifier: an opaque 64-bit value owned by the heap.
 ///
 /// The index never interprets the value; it only stores it and returns it to
-/// callers. A future heap can pack a block number and an offset number into
-/// these bits the way PostgreSQL packs `ItemPointerData`.
+/// callers. The heap may pack a block number and an offset number into these
+/// bits the way PostgreSQL packs `ItemPointerData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Tid(u64);
 

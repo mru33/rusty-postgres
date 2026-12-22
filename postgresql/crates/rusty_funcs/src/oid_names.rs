@@ -6,6 +6,12 @@ use rusty_types::oid::{
     OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID,
 };
 
+/// `text[]`, the array type used by JSON path and key-set arguments.
+pub const OID_TEXT_ARRAY: u32 = 1009;
+
+/// `jsonb[]`, the array type returned by the jsonb set-returning stubs.
+pub const OID_JSONB_ARRAY: u32 = 3807;
+
 /// The SQL name of a type OID, as shown in PostgreSQL error messages.
 ///
 /// Unknown OIDs render as `unknown`, matching how PostgreSQL names the
@@ -32,6 +38,8 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_INTERVAL => "interval",
         OID_NUMERIC => "numeric",
         OID_UUID => "uuid",
+        OID_TEXT_ARRAY => "text[]",
+        OID_JSONB_ARRAY => "jsonb[]",
         OID_INVALID => "unknown",
         _ => "unknown",
     }

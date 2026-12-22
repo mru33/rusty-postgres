@@ -113,6 +113,13 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         description: "Display format for dates and times.",
     },
     GucDef {
+        name: "default_table_access_method",
+        default_value: "heap",
+        kind: GucKind::Enum(&["heap", "rustycolumnar"]),
+        context: GucContext::User,
+        description: "Table access method used by CREATE TABLE.",
+    },
+    GucDef {
         name: "default_transaction_isolation",
         default_value: "read committed",
         kind: GucKind::Enum(&[
@@ -247,6 +254,13 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         kind: GucKind::String,
         context: GucContext::Postmaster,
         description: "Directories in which Unix-domain sockets are created.",
+    },
+    GucDef {
+        name: "vectorized_batch_size",
+        default_value: "1024",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Rows per batch produced by the vectorized executor.",
     },
 ];
 

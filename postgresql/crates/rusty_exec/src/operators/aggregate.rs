@@ -8,6 +8,12 @@
 //! A scalar aggregate over an empty input still produces one row
 //! (`count(*) = 0`, `sum = NULL`), matching PostgreSQL. Grouped aggregation
 //! over empty input produces no rows.
+//!
+//! [`Aggregator`] is the reusable core: the pull [`AggregateNode`] feeds it from
+//! an [`ExecNode`], and the push [`crate::push::AggregateSink`] feeds it from a
+//! pipeline. Both paths share the same accumulation and finalization code and
+//! the same `work_mem` accounting; the hash table cannot spill, so exceeding
+//! the budget returns [`ExecError::OutOfMemory`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,112 +40,130 @@ struct GroupState {
     aggregates: Vec<AggregateSlot>,
 }
 
-/// Consumes its input into groups, then emits one row per group.
-struct AggregateNode {
-    schema: Vec<PlanColumn>,
-    types: Vec<u32>,
-    input: Box<dyn ExecNode>,
+/// Reusable hash-aggregation core.
+pub(crate) struct Aggregator {
     group_expressions: Vec<CompiledExpr>,
     aggregates: Vec<CompiledAggregate>,
     no_group: bool,
     groups: Vec<GroupState>,
     index: HashMap<Vec<HashKey>, usize>,
-    drained: bool,
-    output: Vec<Vec<Datum>>,
-    position: usize,
-    batch_size: usize,
     memory: MemoryAccount,
+    finished: bool,
 }
 
-impl AggregateNode {
-    /// Drains the input and finalizes every group.
-    fn consume(&mut self) -> Result<(), ExecError> {
-        loop {
-            let batch = match self.input.next_batch() {
-                Some(Ok(batch)) => batch,
-                Some(Err(error)) => return Err(error),
-                None => break,
-            };
-            let group_vectors = self
-                .group_expressions
-                .iter()
-                .map(|expression| expression.eval(&batch))
-                .collect::<Result<Vec<_>, _>>()?;
-            let argument_vectors = self
-                .aggregates
-                .iter()
-                .map(|aggregate| {
-                    aggregate
-                        .args
-                        .iter()
-                        .map(|arg| arg.eval(&batch))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let filter_vectors = self
-                .aggregates
-                .iter()
-                .map(|aggregate| {
-                    aggregate
-                        .filter
-                        .as_ref()
-                        .map(|filter| filter.eval(&batch))
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+impl Aggregator {
+    /// Creates an aggregator over compiled grouping and aggregate expressions.
+    pub fn new(
+        group_expressions: Vec<CompiledExpr>,
+        aggregates: Vec<CompiledAggregate>,
+        no_group: bool,
+        memory: MemoryAccount,
+    ) -> Self {
+        Self {
+            group_expressions,
+            aggregates,
+            no_group,
+            groups: Vec::new(),
+            index: HashMap::new(),
+            memory,
+            finished: false,
+        }
+    }
 
-            for row in 0..batch.len() {
-                let key: Vec<HashKey> = group_vectors
+    /// Folds one batch into the groups.
+    pub fn push_batch(&mut self, batch: &Batch) -> Result<(), ExecError> {
+        if self.finished {
+            return Err(ExecError::Plan(
+                "aggregate received a batch after finishing".into(),
+            ));
+        }
+        let group_vectors = self
+            .group_expressions
+            .iter()
+            .map(|expression| expression.eval(batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        let argument_vectors = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .args
                     .iter()
-                    .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
-                    .collect();
-                let existing = self.index.get(&key).copied();
-                let group = match existing {
-                    Some(group) => group,
-                    None => {
-                        let values: Vec<Datum> = group_vectors
-                            .iter()
-                            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                            .collect();
-                        let bytes: usize = values.iter().map(datum_width).sum::<usize>() + 64;
-                        self.memory.reserve(bytes)?;
-                        let aggregates = self
-                            .aggregates
-                            .iter()
-                            .map(|aggregate| AggregateSlot {
-                                state: AggregateState::init(aggregate.kind),
-                                seen: aggregate.distinct.then(HashSet::new),
-                            })
-                            .collect();
-                        self.groups.push(GroupState { values, aggregates });
-                        let group = self.groups.len() - 1;
-                        self.index.insert(key, group);
-                        group
-                    }
-                };
+                    .map(|arg| arg.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let filter_vectors = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .filter
+                    .as_ref()
+                    .map(|filter| filter.eval(batch))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-                for aggregate_index in 0..self.aggregates.len() {
-                    if let Some(filter) = &filter_vectors[aggregate_index] {
-                        match filter.get(row).unwrap_or(Datum::Null) {
-                            Datum::Bool(true) => {}
-                            _ => continue,
-                        }
-                    }
-                    let args: Vec<Datum> = argument_vectors[aggregate_index]
+        for row in 0..batch.len() {
+            let key: Vec<HashKey> = group_vectors
+                .iter()
+                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
+                .collect();
+            let existing = self.index.get(&key).copied();
+            let group = match existing {
+                Some(group) => group,
+                None => {
+                    let values: Vec<Datum> = group_vectors
                         .iter()
                         .map(|vector| vector.get(row).unwrap_or(Datum::Null))
                         .collect();
-                    let slot = &mut self.groups[group].aggregates[aggregate_index];
-                    if let Some(seen) = &mut slot.seen {
-                        if !seen.insert(HashKey::from_row(&args)) {
-                            continue;
-                        }
-                    }
-                    slot.state.accumulate(&args).map_err(ExecError::Function)?;
+                    let bytes: usize = values.iter().map(datum_width).sum::<usize>() + 64;
+                    self.memory.reserve(bytes)?;
+                    let aggregates = self
+                        .aggregates
+                        .iter()
+                        .map(|aggregate| AggregateSlot {
+                            state: AggregateState::init(aggregate.kind),
+                            seen: aggregate.distinct.then(HashSet::new),
+                        })
+                        .collect();
+                    self.groups.push(GroupState { values, aggregates });
+                    let group = self.groups.len() - 1;
+                    self.index.insert(key, group);
+                    group
                 }
+            };
+
+            for aggregate_index in 0..self.aggregates.len() {
+                if let Some(filter) = &filter_vectors[aggregate_index] {
+                    match filter.get(row).unwrap_or(Datum::Null) {
+                        Datum::Bool(true) => {}
+                        _ => continue,
+                    }
+                }
+                let args: Vec<Datum> = argument_vectors[aggregate_index]
+                    .iter()
+                    .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                    .collect();
+                let slot = &mut self.groups[group].aggregates[aggregate_index];
+                if let Some(seen) = &mut slot.seen {
+                    if !seen.insert(HashKey::from_row(&args)) {
+                        continue;
+                    }
+                }
+                slot.state.accumulate(&args).map_err(ExecError::Function)?;
             }
         }
+        Ok(())
+    }
 
+    /// Finalizes every group and returns the result rows.
+    pub fn finish(&mut self) -> Result<Vec<Vec<Datum>>, ExecError> {
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        self.finished = true;
         if self.no_group && self.groups.is_empty() {
             let aggregates = self
                 .aggregates
@@ -155,6 +179,7 @@ impl AggregateNode {
             });
         }
 
+        let mut output = Vec::with_capacity(self.groups.len());
         for group in std::mem::take(&mut self.groups) {
             let mut row = group.values;
             for (slot, aggregate) in group.aggregates.into_iter().zip(&self.aggregates) {
@@ -167,10 +192,21 @@ impl AggregateNode {
                 }
                 row.push(value);
             }
-            self.output.push(row);
+            output.push(row);
         }
-        Ok(())
+        Ok(output)
     }
+}
+
+/// Consumes its input into groups, then emits one row per group.
+struct AggregateNode {
+    schema: Vec<PlanColumn>,
+    types: Vec<u32>,
+    input: Box<dyn ExecNode>,
+    aggregator: Aggregator,
+    output: Option<Vec<Vec<Datum>>>,
+    position: usize,
+    batch_size: usize,
 }
 
 impl ExecNode for AggregateNode {
@@ -179,38 +215,50 @@ impl ExecNode for AggregateNode {
     }
 
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
-        if !self.drained {
-            self.drained = true;
-            if let Err(error) = self.consume() {
-                return Some(Err(error));
+        if self.output.is_none() {
+            loop {
+                match self.input.next_batch() {
+                    Some(Ok(batch)) => {
+                        if let Err(error) = self.aggregator.push_batch(&batch) {
+                            return Some(Err(error));
+                        }
+                    }
+                    Some(Err(error)) => return Some(Err(error)),
+                    None => break,
+                }
+            }
+            match self.aggregator.finish() {
+                Ok(rows) => self.output = Some(rows),
+                Err(error) => return Some(Err(error)),
             }
         }
-        if self.position >= self.output.len() {
+        let rows = self.output.as_ref()?;
+        if self.position >= rows.len() {
             return None;
         }
         let end = self
             .position
             .saturating_add(self.batch_size)
-            .min(self.output.len());
-        let rows = &self.output[self.position..end];
+            .min(rows.len());
+        let chunk = &rows[self.position..end];
         self.position = end;
         let columns = self
             .types
             .iter()
             .enumerate()
             .map(|(column, type_oid)| {
-                let values: Vec<Datum> = rows.iter().map(|row| row[column].clone()).collect();
+                let values: Vec<Datum> = chunk.iter().map(|row| row[column].clone()).collect();
                 Vector::try_from_datums(&values, *type_oid)
             })
             .collect::<Result<Vec<_>, _>>();
-        match columns.and_then(|columns| Batch::try_new_with_len(columns, rows.len())) {
+        match columns.and_then(|columns| Batch::try_new_with_len(columns, chunk.len())) {
             Ok(batch) => Some(Ok(batch)),
             Err(error) => Some(Err(error)),
         }
     }
 }
 
-/// Compiles a [`HashAggregate`].
+/// Compiles a [`HashAggregate`] into a pull node.
 pub(crate) fn compile(
     compiler: &Compiler,
     node: &HashAggregate,
@@ -222,37 +270,19 @@ pub(crate) fn compile(
         .iter()
         .map(|expression| compiler.expr(&layout, expression))
         .collect::<Result<Vec<_>, _>>()?;
-    let aggregates = node
-        .aggregates
-        .iter()
-        .map(|aggregate| match aggregate {
-            rusty_planner::query::Expr::Aggregate(aggregate) => {
-                compiler.aggregate(&layout, aggregate)
-            }
-            other => Err(ExecError::Plan(format!(
-                "HashAggregate expected an aggregate, got {}",
-                other_label(other)
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let aggregates = compiler.aggregates(&node.aggregates, &layout)?;
     Ok(Box::new(AggregateNode {
         schema: node.schema.clone(),
         types: node.schema.iter().map(|column| column.type_oid).collect(),
         input,
-        group_expressions,
-        aggregates,
-        no_group: node.group_by.is_empty(),
-        groups: Vec::new(),
-        index: HashMap::new(),
-        drained: false,
-        output: Vec::new(),
+        aggregator: Aggregator::new(
+            group_expressions,
+            aggregates,
+            node.group_by.is_empty(),
+            MemoryAccount::new("hash aggregate", compiler.work_mem()),
+        ),
+        output: None,
         position: 0,
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("hash aggregate", compiler.work_mem()),
     }))
-}
-
-/// A short label for an expression in error messages.
-fn other_label(expr: &rusty_planner::query::Expr) -> String {
-    format!("{:?}", expr.expr_type())
 }

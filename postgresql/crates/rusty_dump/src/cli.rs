@@ -1,0 +1,857 @@
+//! Command-line parsing for `pg_dump` and `pg_restore`.
+//!
+//! Parsing is pure: it takes the arguments after the program name and never
+//! reads the environment. Connection defaults are filled in separately by
+//! [`ConnectionOptions::resolve`], which takes an environment lookup so it can
+//! be tested without touching the process environment.
+
+use std::fmt;
+use std::path::PathBuf;
+
+/// Connection settings shared by both commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionOptions {
+    /// `-h`/`--host`.
+    pub host: Option<String>,
+    /// `-p`/`--port`.
+    pub port: Option<u16>,
+    /// `-U`/`--username`.
+    pub user: Option<String>,
+    /// `-d`/`--dbname`.
+    pub database: Option<String>,
+}
+
+/// Connection settings after applying environment defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionParams {
+    /// Server host or Unix socket path.
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Role name.
+    pub user: String,
+    /// Database name.
+    pub database: String,
+    /// Password from `PGPASSWORD`, if any.
+    pub password: Option<String>,
+}
+
+impl ConnectionOptions {
+    /// Fills unset options from `env`, using libpq-style variable names.
+    #[must_use]
+    pub fn resolve<F>(&self, env: F) -> ConnectionParams
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let user = self
+            .user
+            .clone()
+            .or_else(|| env("PGUSER"))
+            .or_else(|| env("USER"))
+            .or_else(|| env("USERNAME"))
+            .unwrap_or_else(|| "postgres".to_owned());
+        let database = self
+            .database
+            .clone()
+            .or_else(|| env("PGDATABASE"))
+            .unwrap_or_else(|| user.clone());
+        ConnectionParams {
+            host: self
+                .host
+                .clone()
+                .or_else(|| env("PGHOST"))
+                .unwrap_or_else(|| "127.0.0.1".to_owned()),
+            port: self
+                .port
+                .or_else(|| env("PGPORT").and_then(|value| value.parse().ok()))
+                .unwrap_or(5432),
+            user,
+            database,
+            password: env("PGPASSWORD"),
+        }
+    }
+}
+
+/// A command-line syntax error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// An option name was not recognised.
+    UnknownOption(String),
+    /// An option that needs a value was the last argument.
+    MissingValue(String),
+    /// A value could not be parsed.
+    InvalidValue {
+        /// The option name.
+        option: String,
+        /// The offending value.
+        value: String,
+        /// What was expected.
+        expected: &'static str,
+    },
+    /// A non-option argument was given where none is allowed.
+    UnexpectedArgument(String),
+    /// Options that cannot be combined were given together.
+    Conflict(&'static str),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownOption(option) => write!(f, "unrecognized option '{option}'"),
+            Self::MissingValue(option) => write!(f, "option '{option}' requires an argument"),
+            Self::InvalidValue {
+                option,
+                value,
+                expected,
+            } => write!(
+                f,
+                "invalid value '{value}' for option '{option}': expected {expected}"
+            ),
+            Self::UnexpectedArgument(argument) => write!(f, "unexpected argument '{argument}'"),
+            Self::Conflict(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+/// Output format for `pg_dump`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    /// Plain SQL text.
+    #[default]
+    Plain,
+    /// The Rusty custom archive.
+    Custom,
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain => f.write_str("plain"),
+            Self::Custom => f.write_str("custom"),
+        }
+    }
+}
+
+/// Parsed `pg_dump` command line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DumpOptions {
+    /// Connection settings.
+    pub connection: ConnectionOptions,
+    /// Output format.
+    pub format: Format,
+    /// `-f`/`--file`; `None` writes to standard output.
+    pub file: Option<PathBuf>,
+    /// `-s`/`--schema-only`.
+    pub schema_only: bool,
+    /// `-a`/`--data-only`.
+    pub data_only: bool,
+    /// `-t`/`--table`, repeatable.
+    pub tables: Vec<String>,
+    /// `--inserts`.
+    pub inserts: bool,
+    /// `--column-inserts`.
+    pub column_inserts: bool,
+    /// `--on-conflict-do-nothing`.
+    pub on_conflict_do_nothing: bool,
+    /// `-O`/`--no-owner`.
+    pub no_owner: bool,
+    /// `-x`/`--no-acl`.
+    pub no_acl: bool,
+    /// `-c`/`--clean`.
+    pub clean: bool,
+    /// `--if-exists`.
+    pub if_exists: bool,
+    /// `-C`/`--create`.
+    pub create: bool,
+    /// `-E`/`--encoding`.
+    pub encoding: Option<String>,
+    /// `-v`/`--verbose`.
+    pub verbose: bool,
+    /// `--help`.
+    pub help: bool,
+    /// `--version`.
+    pub version: bool,
+}
+
+impl DumpOptions {
+    /// Parses arguments that follow the program name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CliError`] for unknown options, missing values, bad ports or
+    /// formats, unexpected positional arguments, and conflicting option
+    /// combinations.
+    pub fn parse_from<I, S>(arguments: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let arguments: Vec<String> = arguments.into_iter().map(Into::into).collect();
+        let mut options = Self::default();
+        let mut index = 0;
+        let mut positional = false;
+        while index < arguments.len() {
+            let argument = &arguments[index];
+            index += 1;
+            if argument == "--" && !positional {
+                positional = true;
+                continue;
+            }
+            if !positional {
+                if let Some(long) = argument.strip_prefix("--") {
+                    if long.is_empty() {
+                        positional = true;
+                        continue;
+                    }
+                    let (name, inline) = split_long(long);
+                    options.apply_long(name, inline, &arguments, &mut index)?;
+                    continue;
+                }
+                if argument.len() > 1 && argument.starts_with('-') {
+                    options.apply_short(argument, &arguments, &mut index)?;
+                    continue;
+                }
+            }
+            if options.connection.database.is_some() {
+                return Err(CliError::UnexpectedArgument(argument.clone()));
+            }
+            options.connection.database = Some(argument.clone());
+        }
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), CliError> {
+        if self.schema_only && self.data_only {
+            return Err(CliError::Conflict(
+                "options -s/--schema-only and -a/--data-only cannot be used together",
+            ));
+        }
+        if self.if_exists && !self.clean {
+            return Err(CliError::Conflict(
+                "option --if-exists requires option -c/--clean",
+            ));
+        }
+        if self.on_conflict_do_nothing && !(self.inserts || self.column_inserts) {
+            return Err(CliError::Conflict(
+                "option --on-conflict-do-nothing requires --inserts or --column-inserts",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_long(
+        &mut self,
+        name: &str,
+        inline: Option<String>,
+        arguments: &[String],
+        index: &mut usize,
+    ) -> Result<(), CliError> {
+        let option = format!("--{name}");
+        match name {
+            "host" => self.connection.host = Some(take_value(inline, arguments, index, &option)?),
+            "port" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.connection.port = Some(parse_port(&option, &value)?);
+            }
+            "username" => {
+                self.connection.user = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "dbname" => {
+                self.connection.database = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "format" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.format = parse_format(&option, &value)?;
+            }
+            "file" => {
+                self.file = Some(PathBuf::from(take_value(
+                    inline, arguments, index, &option,
+                )?))
+            }
+            "table" => self
+                .tables
+                .push(take_value(inline, arguments, index, &option)?),
+            "encoding" => self.encoding = Some(take_value(inline, arguments, index, &option)?),
+            "schema-only" => {
+                reject_inline(inline, &option)?;
+                self.schema_only = true;
+            }
+            "data-only" => {
+                reject_inline(inline, &option)?;
+                self.data_only = true;
+            }
+            "inserts" => {
+                reject_inline(inline, &option)?;
+                self.inserts = true;
+            }
+            "column-inserts" => {
+                reject_inline(inline, &option)?;
+                self.column_inserts = true;
+            }
+            "on-conflict-do-nothing" => {
+                reject_inline(inline, &option)?;
+                self.on_conflict_do_nothing = true;
+            }
+            "no-owner" => {
+                reject_inline(inline, &option)?;
+                self.no_owner = true;
+            }
+            "no-acl" => {
+                reject_inline(inline, &option)?;
+                self.no_acl = true;
+            }
+            "clean" => {
+                reject_inline(inline, &option)?;
+                self.clean = true;
+            }
+            "if-exists" => {
+                reject_inline(inline, &option)?;
+                self.if_exists = true;
+            }
+            "create" => {
+                reject_inline(inline, &option)?;
+                self.create = true;
+            }
+            "verbose" => {
+                reject_inline(inline, &option)?;
+                self.verbose = true;
+            }
+            "help" => {
+                reject_inline(inline, &option)?;
+                self.help = true;
+            }
+            "version" => {
+                reject_inline(inline, &option)?;
+                self.version = true;
+            }
+            other => return Err(CliError::UnknownOption(format!("--{other}"))),
+        }
+        Ok(())
+    }
+
+    fn apply_short(
+        &mut self,
+        argument: &str,
+        arguments: &[String],
+        index: &mut usize,
+    ) -> Result<(), CliError> {
+        let chars: Vec<char> = argument[1..].chars().collect();
+        let mut position = 0;
+        while position < chars.len() {
+            let flag = chars[position];
+            position += 1;
+            let option = format!("-{flag}");
+            match flag {
+                's' => self.schema_only = true,
+                'a' => self.data_only = true,
+                'O' => self.no_owner = true,
+                'x' => self.no_acl = true,
+                'c' => self.clean = true,
+                'C' => self.create = true,
+                'v' => self.verbose = true,
+                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'E' => {
+                    let attached: String = chars[position..].iter().collect();
+                    let value = if attached.is_empty() {
+                        take_next(arguments, index, &option)?
+                    } else {
+                        position = chars.len();
+                        attached
+                    };
+                    match flag {
+                        'h' => self.connection.host = Some(value),
+                        'p' => self.connection.port = Some(parse_port(&option, &value)?),
+                        'U' => self.connection.user = Some(value),
+                        'd' => self.connection.database = Some(value),
+                        'F' => self.format = parse_format(&option, &value)?,
+                        'f' => self.file = Some(PathBuf::from(value)),
+                        't' => self.tables.push(value),
+                        'E' => self.encoding = Some(value),
+                        _ => unreachable!(),
+                    }
+                }
+                other => return Err(CliError::UnknownOption(format!("-{other}"))),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parsed `pg_restore` command line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// Connection settings; `-d` selects restore through a client.
+    pub connection: ConnectionOptions,
+    /// Positional archive path; `None` or `-` reads standard input.
+    pub input: Option<PathBuf>,
+    /// `-f`/`--file` output for emitted SQL.
+    pub file: Option<PathBuf>,
+    /// `-l`/`--list`.
+    pub list: bool,
+    /// `-t`/`--table`, repeatable.
+    pub tables: Vec<String>,
+    /// `-s`/`--schema-only`.
+    pub schema_only: bool,
+    /// `-a`/`--data-only`.
+    pub data_only: bool,
+    /// `-c`/`--clean`.
+    pub clean: bool,
+    /// `--if-exists`.
+    pub if_exists: bool,
+    /// `-O`/`--no-owner`.
+    pub no_owner: bool,
+    /// `-x`/`--no-acl`.
+    pub no_acl: bool,
+    /// `-C`/`--create`.
+    pub create: bool,
+    /// `--help`.
+    pub help: bool,
+    /// `--version`.
+    pub version: bool,
+}
+
+impl RestoreOptions {
+    /// Parses arguments that follow the program name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CliError`] for unknown options, missing values, bad ports,
+    /// unexpected positional arguments, and conflicting option combinations.
+    pub fn parse_from<I, S>(arguments: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let arguments: Vec<String> = arguments.into_iter().map(Into::into).collect();
+        let mut options = Self::default();
+        let mut index = 0;
+        let mut positional = false;
+        while index < arguments.len() {
+            let argument = &arguments[index];
+            index += 1;
+            if argument == "--" && !positional {
+                positional = true;
+                continue;
+            }
+            if !positional {
+                if let Some(long) = argument.strip_prefix("--") {
+                    if long.is_empty() {
+                        positional = true;
+                        continue;
+                    }
+                    let (name, inline) = split_long(long);
+                    options.apply_long(name, inline, &arguments, &mut index)?;
+                    continue;
+                }
+                if argument.len() > 1 && argument.starts_with('-') && argument != "-" {
+                    options.apply_short(argument, &arguments, &mut index)?;
+                    continue;
+                }
+            }
+            if options.input.is_some() {
+                return Err(CliError::UnexpectedArgument(argument.clone()));
+            }
+            options.input = Some(PathBuf::from(argument));
+        }
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), CliError> {
+        if self.schema_only && self.data_only {
+            return Err(CliError::Conflict(
+                "options -s/--schema-only and -a/--data-only cannot be used together",
+            ));
+        }
+        if self.if_exists && !self.clean {
+            return Err(CliError::Conflict(
+                "option --if-exists requires option -c/--clean",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_long(
+        &mut self,
+        name: &str,
+        inline: Option<String>,
+        arguments: &[String],
+        index: &mut usize,
+    ) -> Result<(), CliError> {
+        let option = format!("--{name}");
+        match name {
+            "host" => self.connection.host = Some(take_value(inline, arguments, index, &option)?),
+            "port" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.connection.port = Some(parse_port(&option, &value)?);
+            }
+            "username" => {
+                self.connection.user = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "dbname" => {
+                self.connection.database = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "file" => {
+                self.file = Some(PathBuf::from(take_value(
+                    inline, arguments, index, &option,
+                )?))
+            }
+            "table" => self
+                .tables
+                .push(take_value(inline, arguments, index, &option)?),
+            "list" => {
+                reject_inline(inline, &option)?;
+                self.list = true;
+            }
+            "schema-only" => {
+                reject_inline(inline, &option)?;
+                self.schema_only = true;
+            }
+            "data-only" => {
+                reject_inline(inline, &option)?;
+                self.data_only = true;
+            }
+            "clean" => {
+                reject_inline(inline, &option)?;
+                self.clean = true;
+            }
+            "if-exists" => {
+                reject_inline(inline, &option)?;
+                self.if_exists = true;
+            }
+            "no-owner" => {
+                reject_inline(inline, &option)?;
+                self.no_owner = true;
+            }
+            "no-acl" => {
+                reject_inline(inline, &option)?;
+                self.no_acl = true;
+            }
+            "create" => {
+                reject_inline(inline, &option)?;
+                self.create = true;
+            }
+            "help" => {
+                reject_inline(inline, &option)?;
+                self.help = true;
+            }
+            "version" => {
+                reject_inline(inline, &option)?;
+                self.version = true;
+            }
+            other => return Err(CliError::UnknownOption(format!("--{other}"))),
+        }
+        Ok(())
+    }
+
+    fn apply_short(
+        &mut self,
+        argument: &str,
+        arguments: &[String],
+        index: &mut usize,
+    ) -> Result<(), CliError> {
+        let chars: Vec<char> = argument[1..].chars().collect();
+        let mut position = 0;
+        while position < chars.len() {
+            let flag = chars[position];
+            position += 1;
+            let option = format!("-{flag}");
+            match flag {
+                'l' => self.list = true,
+                's' => self.schema_only = true,
+                'a' => self.data_only = true,
+                'c' => self.clean = true,
+                'O' => self.no_owner = true,
+                'x' => self.no_acl = true,
+                'C' => self.create = true,
+                'h' | 'p' | 'U' | 'd' | 'f' | 't' => {
+                    let attached: String = chars[position..].iter().collect();
+                    let value = if attached.is_empty() {
+                        take_next(arguments, index, &option)?
+                    } else {
+                        position = chars.len();
+                        attached
+                    };
+                    match flag {
+                        'h' => self.connection.host = Some(value),
+                        'p' => self.connection.port = Some(parse_port(&option, &value)?),
+                        'U' => self.connection.user = Some(value),
+                        'd' => self.connection.database = Some(value),
+                        'f' => self.file = Some(PathBuf::from(value)),
+                        't' => self.tables.push(value),
+                        _ => unreachable!(),
+                    }
+                }
+                other => return Err(CliError::UnknownOption(format!("-{other}"))),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn split_long(long: &str) -> (&str, Option<String>) {
+    match long.split_once('=') {
+        Some((name, value)) => (name, Some(value.to_owned())),
+        None => (long, None),
+    }
+}
+
+fn take_next(arguments: &[String], index: &mut usize, option: &str) -> Result<String, CliError> {
+    let value = arguments
+        .get(*index)
+        .cloned()
+        .ok_or_else(|| CliError::MissingValue(option.to_owned()))?;
+    *index += 1;
+    Ok(value)
+}
+
+fn take_value(
+    inline: Option<String>,
+    arguments: &[String],
+    index: &mut usize,
+    option: &str,
+) -> Result<String, CliError> {
+    match inline {
+        Some(value) => Ok(value),
+        None => take_next(arguments, index, option),
+    }
+}
+
+fn reject_inline(inline: Option<String>, option: &str) -> Result<(), CliError> {
+    match inline {
+        Some(value) => Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value,
+            expected: "no value",
+        }),
+        None => Ok(()),
+    }
+}
+
+fn parse_port(option: &str, value: &str) -> Result<u16, CliError> {
+    value.parse().map_err(|_| CliError::InvalidValue {
+        option: option.to_owned(),
+        value: value.to_owned(),
+        expected: "a port number between 0 and 65535",
+    })
+}
+
+fn parse_format(option: &str, value: &str) -> Result<Format, CliError> {
+    match value {
+        "plain" | "p" => Ok(Format::Plain),
+        "custom" | "c" => Ok(Format::Custom),
+        other => Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value: other.to_owned(),
+            expected: "plain or custom",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dump(arguments: &[&str]) -> Result<DumpOptions, CliError> {
+        DumpOptions::parse_from(arguments.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    fn restore(arguments: &[&str]) -> Result<RestoreOptions, CliError> {
+        RestoreOptions::parse_from(arguments.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn dump_defaults() {
+        let options = dump(&[]).unwrap();
+        assert_eq!(options, DumpOptions::default());
+        assert_eq!(options.format, Format::Plain);
+        let params = options.connection.resolve(no_env);
+        assert_eq!(params.host, "127.0.0.1");
+        assert_eq!(params.port, 5432);
+        assert_eq!(params.user, "postgres");
+        assert_eq!(params.database, "postgres");
+    }
+
+    #[test]
+    fn dump_connection_options() {
+        let options =
+            dump(&["-h", "db.example", "-p", "6543", "-U", "alice", "-d", "app"]).unwrap();
+        assert_eq!(options.connection.host.as_deref(), Some("db.example"));
+        assert_eq!(options.connection.port, Some(6543));
+        assert_eq!(options.connection.user.as_deref(), Some("alice"));
+        assert_eq!(options.connection.database.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn dump_positional_database() {
+        let options = dump(&["app"]).unwrap();
+        assert_eq!(options.connection.database.as_deref(), Some("app"));
+        assert_eq!(
+            dump(&["app", "other"]).unwrap_err(),
+            CliError::UnexpectedArgument("other".to_owned())
+        );
+    }
+
+    #[test]
+    fn dump_output_modes() {
+        let options = dump(&[
+            "--format=custom",
+            "--file=out.dump",
+            "--schema-only",
+            "--clean",
+            "--if-exists",
+            "--create",
+            "--no-owner",
+            "--no-acl",
+            "--encoding=LATIN1",
+        ])
+        .unwrap();
+        assert_eq!(options.format, Format::Custom);
+        assert_eq!(options.file, Some(PathBuf::from("out.dump")));
+        assert!(options.schema_only);
+        assert!(options.clean);
+        assert!(options.if_exists);
+        assert!(options.create);
+        assert!(options.no_owner);
+        assert!(options.no_acl);
+        assert_eq!(options.encoding.as_deref(), Some("LATIN1"));
+        assert_eq!(dump(&["-Fp"]).unwrap().format, Format::Plain);
+        assert_eq!(dump(&["-F", "c"]).unwrap().format, Format::Custom);
+    }
+
+    #[test]
+    fn dump_tables_repeat() {
+        let options = dump(&["-t", "a", "--table=b", "-t", "public.c"]).unwrap();
+        assert_eq!(options.tables, ["a", "b", "public.c"]);
+    }
+
+    #[test]
+    fn dump_insert_modes() {
+        let options = dump(&["--inserts", "--on-conflict-do-nothing", "--data-only"]).unwrap();
+        assert!(options.inserts);
+        assert!(options.on_conflict_do_nothing);
+        assert!(options.data_only);
+        let columns = dump(&["--column-inserts"]).unwrap();
+        assert!(columns.column_inserts);
+    }
+
+    #[test]
+    fn dump_conflicts() {
+        assert!(matches!(dump(&["-s", "-a"]), Err(CliError::Conflict(_))));
+        assert!(matches!(dump(&["--if-exists"]), Err(CliError::Conflict(_))));
+        assert!(matches!(
+            dump(&["--on-conflict-do-nothing"]),
+            Err(CliError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn dump_bad_values() {
+        assert!(matches!(
+            dump(&["-p", "x"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            dump(&["-F", "tar"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+        assert_eq!(
+            dump(&["-h"]).unwrap_err(),
+            CliError::MissingValue("-h".to_owned())
+        );
+        assert_eq!(
+            dump(&["--nope"]).unwrap_err(),
+            CliError::UnknownOption("--nope".to_owned())
+        );
+    }
+
+    #[test]
+    fn restore_options() {
+        let options = restore(&[
+            "-l",
+            "-t",
+            "users",
+            "--table=public.orders",
+            "-s",
+            "-c",
+            "--if-exists",
+            "-O",
+            "-x",
+            "-C",
+            "archive.dump",
+        ])
+        .unwrap();
+        assert!(options.list);
+        assert_eq!(options.tables, ["users", "public.orders"]);
+        assert!(options.schema_only);
+        assert!(options.clean);
+        assert!(options.if_exists);
+        assert!(options.no_owner);
+        assert!(options.no_acl);
+        assert!(options.create);
+        assert_eq!(options.input, Some(PathBuf::from("archive.dump")));
+    }
+
+    #[test]
+    fn restore_database_and_output() {
+        let options = restore(&[
+            "-d", "app", "-h", "db", "-p", "6000", "-U", "alice", "-f", "out.sql",
+        ])
+        .unwrap();
+        assert_eq!(options.connection.database.as_deref(), Some("app"));
+        assert_eq!(options.connection.host.as_deref(), Some("db"));
+        assert_eq!(options.connection.port, Some(6000));
+        assert_eq!(options.connection.user.as_deref(), Some("alice"));
+        assert_eq!(options.file, Some(PathBuf::from("out.sql")));
+    }
+
+    #[test]
+    fn restore_conflicts() {
+        assert!(matches!(restore(&["-s", "-a"]), Err(CliError::Conflict(_))));
+        assert!(matches!(
+            restore(&["--if-exists"]),
+            Err(CliError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn environment_fills_connection_defaults() {
+        let env = |name: &str| match name {
+            "PGHOST" => Some("envhost".to_owned()),
+            "PGPORT" => Some("7777".to_owned()),
+            "PGUSER" => Some("envuser".to_owned()),
+            "PGDATABASE" => Some("envdb".to_owned()),
+            "PGPASSWORD" => Some("secret".to_owned()),
+            _ => None,
+        };
+        let params = ConnectionOptions::default().resolve(env);
+        assert_eq!(params.host, "envhost");
+        assert_eq!(params.port, 7777);
+        assert_eq!(params.user, "envuser");
+        assert_eq!(params.database, "envdb");
+        assert_eq!(params.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn explicit_connection_options_win() {
+        let options = dump(&["-h", "cli", "-p", "1111", "-U", "me", "-d", "mydb"]).unwrap();
+        let env = |name: &str| match name {
+            "PGHOST" => Some("envhost".to_owned()),
+            "PGPORT" => Some("7777".to_owned()),
+            "PGUSER" => Some("envuser".to_owned()),
+            "PGDATABASE" => Some("envdb".to_owned()),
+            _ => None,
+        };
+        let params = options.connection.resolve(env);
+        assert_eq!(params.host, "cli");
+        assert_eq!(params.port, 1111);
+        assert_eq!(params.user, "me");
+        assert_eq!(params.database, "mydb");
+    }
+}

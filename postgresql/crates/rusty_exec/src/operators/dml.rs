@@ -5,8 +5,8 @@
 //! reports as stored (inserted, updated or deleted), using the target
 //! relation's layout.
 //!
-//! `DEFAULT` in an assignment is currently written as SQL `NULL`: the
-//! executor has no column-default catalog interface yet.
+//! `DEFAULT` in an assignment is written as SQL `NULL`: the executor has no
+//! column-default catalog interface.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

@@ -30,14 +30,14 @@ pub enum FunctionKind {
     Scalar,
     /// An aggregate folding many rows into one value.
     Aggregate,
-    /// A window function (recognized, not executed yet).
+    /// A window function (recognized, not executed).
     Window,
 }
 
 /// A window function recognized by the registry.
 ///
 /// Window functions need a frame and a partition, which the executor does not
-/// provide yet, so calling one returns [`FuncError::Unsupported`].
+/// provide, so calling one returns [`FuncError::Unsupported`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowKind {
     /// `row_number() OVER (...)`.

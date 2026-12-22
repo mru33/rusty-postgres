@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use crate::plan::{Plan, PlanColumn};
-use crate::query::{Expr, UnaryKind};
+use crate::query::{Expr, JoinType, UnaryKind};
 use crate::types::{OID_UNKNOWN, type_name};
 
 /// Renders a plan as `EXPLAIN` output.
@@ -54,6 +54,26 @@ fn detail_indent(depth: usize) -> String {
 }
 
 fn render(plan: &Plan, depth: usize, out: &mut String) {
+    match plan {
+        Plan::InitPlan(node) => {
+            let _ = writeln!(
+                out,
+                "{}InitPlan {} (returns $0)",
+                detail_indent(depth),
+                node.id
+            );
+            render(&node.subplan, depth + 1, out);
+            render(&node.parent, depth, out);
+            return;
+        }
+        Plan::SubPlan(node) => {
+            let _ = writeln!(out, "{}SubPlan {}", detail_indent(depth), node.id);
+            render(&node.subplan, depth + 1, out);
+            render(&node.parent, depth, out);
+            return;
+        }
+        _ => {}
+    }
     let _ = writeln!(
         out,
         "{}{}  (cost={:.2}..{:.2} rows={} width={})",
@@ -97,11 +117,32 @@ fn node_label(plan: &Plan) -> String {
             }
         }
         Plan::Filter(_) => "Filter".to_owned(),
+        Plan::IndexScan(node) => {
+            format!("Index Scan using {} on {}", node.index_name, node.alias)
+        }
+        Plan::IndexOnlyScan(node) => {
+            format!(
+                "Index Only Scan using {} on {}",
+                node.index_name, node.alias
+            )
+        }
+        Plan::BitmapIndexScan(node) => format!("Bitmap Index Scan on {}", node.index_name),
+        Plan::BitmapHeapScan(node) => format!("Bitmap Heap Scan on {}", node.alias),
+        Plan::SubqueryScan(node) => format!("Subquery Scan on {}", node.alias),
+        Plan::Unique(_) => "Unique".to_owned(),
+        Plan::SetOp(node) => format!("SetOp {}", node.op.as_str()),
+        Plan::Append(_) => "Append".to_owned(),
+        Plan::SubPlan(_) => "SubPlan".to_owned(),
+        Plan::InitPlan(_) => "InitPlan".to_owned(),
         Plan::Project(_) => "Project".to_owned(),
         Plan::Sort(_) => "Sort".to_owned(),
         Plan::Limit(_) => "Limit".to_owned(),
         Plan::NestedLoopJoin(_) => "Nested Loop".to_owned(),
-        Plan::HashJoin(_) => "Hash Join".to_owned(),
+        Plan::HashJoin(node) => match node.join_type {
+            JoinType::Semi => "Hash Semi Join".to_owned(),
+            JoinType::Anti => "Hash Anti Join".to_owned(),
+            _ => "Hash Join".to_owned(),
+        },
         Plan::HashAggregate(_) => "HashAggregate".to_owned(),
         Plan::Result(_) => "Result".to_owned(),
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
@@ -118,6 +159,44 @@ fn node_details(plan: &Plan) -> Vec<String> {
             .as_ref()
             .map(|filter| vec![format!("Filter: {}", render_expr(filter))])
             .unwrap_or_default(),
+        Plan::IndexScan(node) => index_details(&node.index_cond, node.filter.as_ref()),
+        Plan::IndexOnlyScan(node) => {
+            let mut details = index_details(&node.index_cond, node.filter.as_ref());
+            details.push(format!("Heap Fetches: {}", format_rows(node.heap_fetches)));
+            details
+        }
+        Plan::BitmapIndexScan(node) => vec![format!(
+            "Index Cond: {}",
+            node.index_cond
+                .iter()
+                .map(render_expr)
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        )],
+        Plan::BitmapHeapScan(node) => {
+            let mut details = Vec::new();
+            if let Some(recheck) = &node.recheck_cond {
+                details.push(format!("Recheck Cond: {}", render_expr(recheck)));
+            }
+            if let Some(filter) = &node.filter {
+                details.push(format!("Filter: {}", render_expr(filter)));
+            }
+            details
+        }
+        Plan::SubqueryScan(node) => node
+            .filter
+            .as_ref()
+            .map(|filter| vec![format!("Filter: {}", render_expr(filter))])
+            .unwrap_or_default(),
+        Plan::Unique(node) => vec![format!(
+            "Sort Key: {}",
+            node.keys
+                .iter()
+                .map(render_sort_key)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )],
+        Plan::SetOp(_) | Plan::Append(_) | Plan::SubPlan(_) | Plan::InitPlan(_) => Vec::new(),
         Plan::Filter(node) => vec![format!("Filter: {}", render_expr(&node.predicate))],
         Plan::Project(node) => vec![format!(
             "Output: {}",
@@ -199,6 +278,24 @@ fn node_details(plan: &Plan) -> Vec<String> {
         }
         Plan::Delete(node) => returning_details(&node.returning),
     }
+}
+
+fn index_details(index_cond: &[Expr], filter: Option<&Expr>) -> Vec<String> {
+    let mut details = Vec::new();
+    if !index_cond.is_empty() {
+        details.push(format!(
+            "Index Cond: {}",
+            index_cond
+                .iter()
+                .map(render_expr)
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        ));
+    }
+    if let Some(filter) = filter {
+        details.push(format!("Filter: {}", render_expr(filter)));
+    }
+    details
 }
 
 fn returning_details(returning: &[crate::query::TargetEntry]) -> Vec<String> {
@@ -417,6 +514,13 @@ pub fn render_expr(expr: &Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Expr::ScalarSubquery(_) => "(SubPlan)".to_owned(),
+        Expr::Exists(_) => "(SubPlan)".to_owned(),
+        Expr::InSubquery { expr, negated, .. } => format!(
+            "({} {} (SubPlan))",
+            render_expr(expr),
+            if *negated { "NOT IN" } else { "IN" }
+        ),
         Expr::Default => "DEFAULT".to_owned(),
     }
 }
@@ -479,6 +583,7 @@ mod tests {
             relation: "t".to_owned(),
             name: "a".to_owned(),
             var_type: OID_INT4,
+            varlevelsup: 0,
         });
         let constant = Expr::Const(Const {
             value: ConstValue::Number("10".to_owned()),

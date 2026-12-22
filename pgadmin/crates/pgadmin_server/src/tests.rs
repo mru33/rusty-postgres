@@ -11,13 +11,13 @@ use std::time::Duration;
 use rusty_pgwire as pgwire;
 
 use crate::app::{App, AppServices};
+use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::http::{Headers, Method, Query, Request, Response, Version, read_request};
 use crate::json::{self, Value};
-use crate::profiles::{
-    InMemoryProfileStore, NewProfile, PlaceholderCipher, ProfileStore, SecretCipher,
-};
+use crate::profiles::{InMemoryProfileStore, NewProfile, ProfileStore, SecretCipher};
 use crate::router::Router;
+use crate::ui::UiAssets;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -165,10 +165,24 @@ fn run_query(app: &App, cookie: &str, csrf: &str, profile: &str, sql: &str) -> R
 }
 
 fn app_with_connector(config: ConnectorConfig) -> App {
-    let cipher: Arc<dyn SecretCipher> = Arc::new(PlaceholderCipher);
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
     let mut services = AppServices::new();
     services.profiles = Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher)));
     services.connector = Arc::new(PgConnector::new(cipher, config));
+    App::with_services(services)
+}
+
+fn app_with_cipher() -> App {
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
+    let mut services = AppServices::new();
+    services.profiles = Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher)));
+    services.connector = Arc::new(PgConnector::new(cipher, ConnectorConfig::default()));
+    App::with_services(services)
+}
+
+fn embedded_app() -> App {
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::embedded());
     App::with_services(services)
 }
 
@@ -527,7 +541,7 @@ fn router_matches_head_to_get() {
 
 #[test]
 fn security_headers_are_present_on_every_response() {
-    let app = App::new();
+    let app = embedded_app();
     let response = send(&app, "GET", "/api/health", &[], "");
     assert_eq!(
         header(&response, "Content-Security-Policy"),
@@ -547,7 +561,7 @@ fn security_headers_are_present_on_every_response() {
 
 #[test]
 fn security_headers_are_present_on_errors() {
-    let app = App::new();
+    let app = embedded_app();
     let response = send(&app, "GET", "/missing", &[], "");
     assert_eq!(response.status, 404);
     assert_eq!(
@@ -559,7 +573,7 @@ fn security_headers_are_present_on_errors() {
 
 #[test]
 fn static_assets_are_served() {
-    let app = App::new();
+    let app = embedded_app();
     let index = send(&app, "GET", "/", &[], "");
     assert_eq!(index.status, 200);
     assert_eq!(
@@ -725,7 +739,7 @@ fn csrf_accepts_matching_token() {
 
 #[test]
 fn password_is_never_serialized() {
-    let app = App::new();
+    let app = app_with_cipher();
     let (cookie, csrf) = login(&app);
     let secret = "hunter2-super-secret";
     let created = create_server(&app, &cookie, &csrf, "Secret", Some(secret));
@@ -1208,6 +1222,66 @@ fn transfer_encoding_smuggling_is_rejected_and_closes() {
 }
 
 // ---------------------------------------------------------------------------
+// Angular build serving and CSP
+// ---------------------------------------------------------------------------
+
+fn temp_ui_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pgadmin-app-ui-{}", crate::random::token(8)));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn angular_build_is_served_with_spa_fallback() {
+    let dir = temp_ui_dir();
+    std::fs::write(dir.join("index.html"), b"ANGULAR INDEX").expect("index");
+    std::fs::write(dir.join("main.js"), b"console.log(1)").expect("script");
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::from_directory(&dir));
+    let app = App::with_services(services);
+
+    let root = send(&app, "GET", "/", &[], "");
+    assert_eq!(root.status, 200);
+    assert_eq!(root.body, b"ANGULAR INDEX");
+
+    let route = send(&app, "GET", "/dashboard/settings", &[], "");
+    assert_eq!(route.status, 200);
+    assert_eq!(route.body, b"ANGULAR INDEX");
+
+    let script = send(&app, "GET", "/main.js", &[], "");
+    assert_eq!(script.status, 200);
+    assert_eq!(
+        header(&script, "Content-Type"),
+        Some("text/javascript; charset=utf-8")
+    );
+
+    let missing = send(&app, "GET", "/missing.js", &[], "");
+    assert_eq!(missing.status, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn angular_build_uses_the_tightened_csp() {
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::from_directory(std::env::temp_dir()));
+    let app = App::with_services(services);
+    let response = send(&app, "GET", "/api/health", &[], "");
+    let csp = header(&response, "Content-Security-Policy").expect("csp");
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("img-src 'self' data:"));
+    assert!(csp.contains("font-src 'self'"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("base-uri 'self'"));
+    assert!(csp.contains("form-action 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("unsafe-eval"));
+    assert_eq!(header(&response, "X-Frame-Options"), Some("DENY"));
+}
+
+// ---------------------------------------------------------------------------
 // Optional integration test against a reference PostgreSQL server
 // ---------------------------------------------------------------------------
 
@@ -1257,7 +1331,7 @@ fn queries_a_reference_postgres() {
     };
     let (host, port, user, database, password) =
         parse_reference_dsn(&dsn).expect("RUSTY_REF_DSN must be a valid DSN");
-    let cipher: Arc<dyn SecretCipher> = Arc::new(PlaceholderCipher);
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
     let store = InMemoryProfileStore::new(Arc::clone(&cipher));
     let profile = store
         .create(NewProfile {

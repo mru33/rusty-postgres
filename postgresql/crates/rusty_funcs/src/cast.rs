@@ -11,6 +11,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::FuncError;
+use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::OID_ANY;
 use crate::type_name;
 
@@ -57,6 +58,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_INTERVAL => to_interval(value),
         OID_JSON | OID_JSONB => to_json(value, target_oid),
         OID_BYTEA => to_bytea(value),
+        OID_TEXT_ARRAY => to_text_array(value),
         _ => Err(undefined_cast(value, target_oid)),
     }
 }
@@ -357,16 +359,51 @@ fn to_interval(value: &Datum) -> Result<Datum, FuncError> {
 }
 
 /// Converts a value to `json` or `jsonb`.
+///
+/// `json` keeps the input text (validated); `jsonb` normalizes it.
 fn to_json(value: &Datum, target: u32) -> Result<Datum, FuncError> {
-    let text = match value {
+    let source_text = match value {
         Datum::Json(text) | Datum::Jsonb(text) | Datum::Text(text) => text.clone(),
-        other => other.to_string(),
+        other => rusty_types::jsonb::to_jsonb(other)
+            .map_err(|_| invalid_json(other))?
+            .to_string(),
     };
-    Ok(if target == OID_JSON {
-        Datum::Json(text)
-    } else {
-        Datum::Jsonb(text)
-    })
+    if target == OID_JSON {
+        rusty_types::json::JsonValue::parse(&source_text).map_err(|_| invalid_json(value))?;
+        return Ok(Datum::Json(source_text));
+    }
+    let jsonb = rusty_types::jsonb::Jsonb::parse(&source_text).map_err(|_| invalid_json(value))?;
+    Ok(Datum::Jsonb(jsonb.to_string()))
+}
+
+/// Builds PostgreSQL's invalid-JSON-input error.
+fn invalid_json(value: &Datum) -> FuncError {
+    FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{value}\""))
+}
+
+/// Converts a value to `text[]`: an existing text array or a PostgreSQL array
+/// literal.
+fn to_text_array(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Array(items) => {
+            if items.iter().all(|item| matches!(item, Datum::Text(_))) {
+                Ok(value.clone())
+            } else {
+                Err(FuncError::InvalidArgument(
+                    "text[] elements must be text".into(),
+                ))
+            }
+        }
+        Datum::Text(path) => {
+            let elements = rusty_types::jsonb::parse_path(path).map_err(|_| {
+                FuncError::InvalidArgument(format!("malformed array literal: \"{path}\""))
+            })?;
+            Ok(Datum::Array(
+                elements.into_iter().map(Datum::Text).collect(),
+            ))
+        }
+        other => Err(undefined_cast(other, OID_TEXT_ARRAY)),
+    }
 }
 
 /// Converts a value to `bytea`.

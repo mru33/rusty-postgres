@@ -1,8 +1,8 @@
-//! Numeric helpers that `rusty_types::Numeric` does not provide yet.
+//! Numeric helpers that `rusty_types::Numeric` does not provide.
 //!
 //! The upstream type implements addition, subtraction, multiplication and
-//! negation. Division and modulo live here until they move into
-//! `rusty_types`.
+//! negation. Division and modulo live here because `rusty_types` does not
+//! expose them.
 
 use rusty_types::numeric::Numeric;
 

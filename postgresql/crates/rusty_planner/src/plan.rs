@@ -8,6 +8,7 @@
 use rusty_catalog::Oid;
 
 use crate::cost::Cost;
+use crate::index::PathKey;
 use crate::query::{Assignment, Expr, JoinType, SortGroupClause, TargetEntry};
 
 /// One column of a plan node's output.
@@ -65,6 +66,184 @@ pub struct SeqScan {
     /// Output schema (all visible columns).
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// An index scan over one relation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexScan {
+    /// 1-based range-table index.
+    pub rte_index: usize,
+    /// Effective alias.
+    pub alias: String,
+    /// Catalog relation name.
+    pub relation_name: String,
+    /// Relation OID.
+    pub relation_oid: Oid,
+    /// Index name.
+    pub index_name: String,
+    /// Index OID.
+    pub index_oid: Oid,
+    /// Conditions evaluated by the index.
+    pub index_cond: Vec<Expr>,
+    /// Residual filter evaluated after the index fetch.
+    pub filter: Option<Expr>,
+    /// Ordering produced by the index.
+    pub pathkeys: Vec<PathKey>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// An index-only scan: every referenced column comes from the index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexOnlyScan {
+    /// 1-based range-table index.
+    pub rte_index: usize,
+    /// Effective alias.
+    pub alias: String,
+    /// Catalog relation name.
+    pub relation_name: String,
+    /// Relation OID.
+    pub relation_oid: Oid,
+    /// Index name.
+    pub index_name: String,
+    /// Index OID.
+    pub index_oid: Oid,
+    /// Conditions evaluated by the index.
+    pub index_cond: Vec<Expr>,
+    /// Residual filter.
+    pub filter: Option<Expr>,
+    /// Ordering produced by the index.
+    pub pathkeys: Vec<PathKey>,
+    /// Estimated heap fetches for tuple visibility.
+    pub heap_fetches: f64,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// The index half of a bitmap scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitmapIndexScan {
+    /// Index name.
+    pub index_name: String,
+    /// Index OID.
+    pub index_oid: Oid,
+    /// Conditions evaluated by the index.
+    pub index_cond: Vec<Expr>,
+    /// Cost and cardinality of the produced bitmap entries.
+    pub stats: NodeStats,
+}
+
+/// The heap half of a bitmap scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitmapHeapScan {
+    /// The bitmap index scan producing tuple locations.
+    pub input: Box<Plan>,
+    /// Effective alias.
+    pub alias: String,
+    /// Catalog relation name.
+    pub relation_name: String,
+    /// Relation OID.
+    pub relation_oid: Oid,
+    /// Conditions rechecked against the heap tuple.
+    pub recheck_cond: Option<Expr>,
+    /// Residual filter.
+    pub filter: Option<Expr>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A scan over a subquery in `FROM`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubqueryScan {
+    /// Effective alias.
+    pub alias: String,
+    /// The subquery's plan.
+    pub subplan: Box<Plan>,
+    /// Predicate applied to the subquery output.
+    pub filter: Option<Expr>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A deduplication node used by `DISTINCT ON`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unique {
+    /// Input plan, expected to be sorted on `keys`.
+    pub input: Box<Plan>,
+    /// Deduplication keys.
+    pub keys: Vec<SortGroupClause>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A set operation node (`UNION`/`INTERSECT`/`EXCEPT`, with or without `ALL`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOpPlan {
+    /// Which set operation.
+    pub op: crate::query::SetOperationKind,
+    /// Whether duplicates are kept.
+    pub all: bool,
+    /// Left input.
+    pub left: Box<Plan>,
+    /// Right input.
+    pub right: Box<Plan>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// An append node used for `UNION ALL`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppendPlan {
+    /// Input plans in order.
+    pub inputs: Vec<Plan>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A correlated subplan attached to a parent plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubPlan {
+    /// 1-based subplan number.
+    pub id: usize,
+    /// What the subplan computes.
+    pub kind: crate::query::SubPlanKind,
+    /// The subquery plan.
+    pub subplan: Box<Plan>,
+    /// Outer variables passed into the subplan.
+    pub params: Vec<crate::query::Var>,
+    /// The plan that uses the subplan's result.
+    pub parent: Box<Plan>,
+    /// Cost and cardinality (that of the parent).
+    pub stats: NodeStats,
+}
+
+/// An uncorrelated subplan evaluated once before its parent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitPlan {
+    /// 1-based subplan number.
+    pub id: usize,
+    /// What the subplan computes.
+    pub kind: crate::query::SubPlanKind,
+    /// The subquery plan.
+    pub subplan: Box<Plan>,
+    /// The plan that uses the subplan's result.
+    pub parent: Box<Plan>,
+    /// Cost and cardinality (that of the parent).
     pub stats: NodeStats,
 }
 
@@ -253,6 +432,26 @@ pub struct DeletePlan {
 pub enum Plan {
     /// Sequential scan.
     SeqScan(SeqScan),
+    /// Index scan.
+    IndexScan(IndexScan),
+    /// Index-only scan.
+    IndexOnlyScan(IndexOnlyScan),
+    /// Bitmap index scan.
+    BitmapIndexScan(BitmapIndexScan),
+    /// Bitmap heap scan.
+    BitmapHeapScan(BitmapHeapScan),
+    /// Scan over a subquery in `FROM`.
+    SubqueryScan(SubqueryScan),
+    /// `DISTINCT ON` deduplication.
+    Unique(Unique),
+    /// Set operation.
+    SetOp(SetOpPlan),
+    /// Append (`UNION ALL`).
+    Append(AppendPlan),
+    /// Correlated subplan.
+    SubPlan(SubPlan),
+    /// Uncorrelated subplan.
+    InitPlan(InitPlan),
     /// Standalone filter.
     Filter(Filter),
     /// Projection.
@@ -285,6 +484,16 @@ impl Plan {
     pub fn schema(&self) -> &[PlanColumn] {
         match self {
             Self::SeqScan(node) => &node.schema,
+            Self::IndexScan(node) => &node.schema,
+            Self::IndexOnlyScan(node) => &node.schema,
+            Self::BitmapIndexScan(_) => &[],
+            Self::BitmapHeapScan(node) => &node.schema,
+            Self::SubqueryScan(node) => &node.schema,
+            Self::Unique(node) => &node.schema,
+            Self::SetOp(node) => &node.schema,
+            Self::Append(node) => &node.schema,
+            Self::SubPlan(node) => node.parent.schema(),
+            Self::InitPlan(node) => node.parent.schema(),
             Self::Filter(node) => &node.schema,
             Self::Project(node) => &node.schema,
             Self::Sort(node) => &node.schema,
@@ -335,6 +544,16 @@ impl Plan {
     pub fn stats(&self) -> NodeStats {
         match self {
             Self::SeqScan(node) => node.stats,
+            Self::IndexScan(node) => node.stats,
+            Self::IndexOnlyScan(node) => node.stats,
+            Self::BitmapIndexScan(node) => node.stats,
+            Self::BitmapHeapScan(node) => node.stats,
+            Self::SubqueryScan(node) => node.stats,
+            Self::Unique(node) => node.stats,
+            Self::SetOp(node) => node.stats,
+            Self::Append(node) => node.stats,
+            Self::SubPlan(node) => node.stats,
+            Self::InitPlan(node) => node.stats,
             Self::Filter(node) => node.stats,
             Self::Project(node) => node.stats,
             Self::Sort(node) => node.stats,
@@ -355,6 +574,16 @@ impl Plan {
     pub const fn node_name(&self) -> &'static str {
         match self {
             Self::SeqScan(_) => "Seq Scan",
+            Self::IndexScan(_) => "Index Scan",
+            Self::IndexOnlyScan(_) => "Index Only Scan",
+            Self::BitmapIndexScan(_) => "Bitmap Index Scan",
+            Self::BitmapHeapScan(_) => "Bitmap Heap Scan",
+            Self::SubqueryScan(_) => "Subquery Scan",
+            Self::Unique(_) => "Unique",
+            Self::SetOp(_) => "SetOp",
+            Self::Append(_) => "Append",
+            Self::SubPlan(_) => "SubPlan",
+            Self::InitPlan(_) => "InitPlan",
             Self::Filter(_) => "Filter",
             Self::Project(_) => "Project",
             Self::Sort(_) => "Sort",
@@ -374,10 +603,20 @@ impl Plan {
     #[must_use]
     pub fn children(&self) -> Vec<&Plan> {
         match self {
-            Self::SeqScan(_) | Self::Result(_) | Self::Values(_) | Self::Insert(_) => match self {
-                Self::Insert(node) => vec![&node.source],
-                _ => Vec::new(),
-            },
+            Self::SeqScan(_)
+            | Self::IndexScan(_)
+            | Self::IndexOnlyScan(_)
+            | Self::BitmapIndexScan(_)
+            | Self::Result(_)
+            | Self::Values(_) => Vec::new(),
+            Self::BitmapHeapScan(node) => vec![&node.input],
+            Self::SubqueryScan(node) => vec![&node.subplan],
+            Self::Unique(node) => vec![&node.input],
+            Self::SetOp(node) => vec![&node.left, &node.right],
+            Self::Append(node) => node.inputs.iter().collect(),
+            Self::SubPlan(node) => vec![&node.subplan, &node.parent],
+            Self::InitPlan(node) => vec![&node.subplan, &node.parent],
+            Self::Insert(node) => vec![&node.source],
             Self::Filter(node) => vec![&node.input],
             Self::Project(node) => vec![&node.input],
             Self::Sort(node) => vec![&node.input],
@@ -387,6 +626,37 @@ impl Plan {
             Self::HashAggregate(node) => vec![&node.input],
             Self::Update(node) => vec![&node.input],
             Self::Delete(node) => vec![&node.input],
+        }
+    }
+
+    /// Returns the ordering this plan node produces, if any.
+    #[must_use]
+    pub fn pathkeys(&self) -> Vec<PathKey> {
+        match self {
+            Self::IndexScan(node) => node.pathkeys.clone(),
+            Self::IndexOnlyScan(node) => node.pathkeys.clone(),
+            Self::Sort(node) => node
+                .sort_keys
+                .iter()
+                .map(PathKey::from_sort_clause)
+                .collect(),
+            Self::Unique(node) => node.keys.iter().map(PathKey::from_sort_clause).collect(),
+            Self::HashAggregate(node) => node
+                .group_by
+                .iter()
+                .map(|expr| PathKey::ascending(expr.clone()))
+                .collect(),
+            Self::Filter(node) => node.input.pathkeys(),
+            Self::Limit(node) => node.input.pathkeys(),
+            Self::Project(node)
+                if node
+                    .target_list
+                    .iter()
+                    .all(|entry| matches!(entry.expr, Expr::Var(_) | Expr::Const(_))) =>
+            {
+                node.input.pathkeys()
+            }
+            _ => Vec::new(),
         }
     }
 }

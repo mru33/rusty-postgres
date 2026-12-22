@@ -1,24 +1,20 @@
 //! View and rule rewriting.
 //!
-//! PostgreSQL rewrites a query before planning: `SELECT * FROM view` is
-//! expanded into the view's defining query, and rules (`CREATE RULE`) can
-//! replace one query with several. This module is the seam where that will
-//! happen.
+//! PostgreSQL rewrites a query before planning: `SELECT * FROM view` expands
+//! into the view's defining query, and rules (`CREATE RULE`) can replace one
+//! query with several. This module is the seam where that work belongs.
 //!
-//! **Current status:** views are *not* expanded yet. [`rewrite`] walks the
-//! range table and reports a clear `0A000` error when it meets a view or
+//! **Current behavior:** views are not expanded. [`rewrite`] walks the range
+//! table and reports a clear `0A000` error when it meets a view or
 //! materialized view, instead of silently planning against the view's (empty)
 //! storage. Plain tables pass through unchanged.
 //!
-//! The intended future implementation, matching PostgreSQL's
-//! `QueryRewrite`:
-//!
-//! 1. look up `pg_rewrite` rows for every range-table entry;
-//! 2. substitute each view reference with the view's stored `SELECT` query,
-//!    pulling up its range table, target list and quals;
-//! 3. apply `_RETURN` rules for views and user rules for tables, including
-//!    `INSTEAD` rules that turn a `SELECT` into several statements;
-//! 4. recurse until no rule remains, with a depth limit to stop cycles.
+//! A complete implementation follows PostgreSQL's `QueryRewrite`: look up
+//! `pg_rewrite` rows for every range-table entry, substitute each view
+//! reference with the view's stored `SELECT` query (pulling up its range
+//! table, target list and quals), apply `_RETURN` rules for views and user
+//! rules for tables including `INSTEAD` rules, and recurse with a depth limit
+//! to stop cycles.
 
 use crate::error::PlannerError;
 use crate::query::Query;
@@ -26,7 +22,7 @@ use crate::query::Query;
 /// The result of rewriting one query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RewriteOutcome {
-    /// The rewritten query (currently always the input).
+    /// The rewritten query (unchanged when no rule applies).
     pub query: Query,
     /// Whether any rule or view was expanded.
     pub rewritten: bool,
@@ -36,10 +32,9 @@ pub struct RewriteOutcome {
 ///
 /// # Errors
 ///
-/// Currently returns [`PlannerError::Unsupported`] (`0A000`) when the query
-/// references a view or materialized view, because expansion is not
-/// implemented yet. Future versions return errors for rule recursion or
-/// missing rule definitions here.
+/// Returns [`PlannerError::Unsupported`] (`0A000`) when the query references
+/// a view or materialized view, because expansion is not implemented. Rule
+/// recursion and missing rule definitions will report errors here as well.
 pub fn rewrite(query: Query) -> Result<RewriteOutcome, PlannerError> {
     for entry in query.rtable() {
         if matches!(
@@ -79,6 +74,7 @@ mod tests {
                 not_null: false,
                 hidden_from_star: false,
             }],
+            subquery: None,
         }
     }
 
@@ -94,6 +90,8 @@ mod tests {
             limit: None,
             offset: None,
             distinct: false,
+            distinct_on: Vec::new(),
+            set_op: None,
         })
     }
 

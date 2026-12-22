@@ -1,0 +1,738 @@
+//! End-to-end tests of the vacuum driver, freezing, index vacuum, analyze,
+//! autovacuum and bloat estimation.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusty_heap::{
+    FreeSpaceMap, HeapTable, PageStore, Tid, fork_path, heap::FSM_FORK_SUFFIX, page::redirect_item,
+};
+use rusty_index::{BTreeIndex, GinIndex, HashIndex, IndexError};
+use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
+use rusty_storage::{PAGE_SIZE, Page, RelationFile};
+use rusty_types::Datum;
+
+use crate::autovacuum::{
+    AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumTask, TableActivity,
+};
+use crate::bloat::estimate_bloat;
+use crate::driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
+use crate::error::VacuumError;
+use crate::index_vacuum::{IndexVacuum, index_tid, vacuum_indexes};
+use crate::test_support::TempDir;
+
+fn xid(raw: u32) -> TransactionId {
+    TransactionId::from_u32(raw)
+}
+
+fn cid(raw: u32) -> CommandId {
+    CommandId::from_u32(raw)
+}
+
+fn snapshot(xmin: u32, xmax: u32, xip: &[u32], curcid: u32) -> Snapshot {
+    Snapshot::new(
+        xid(xmin),
+        xid(xmax),
+        xip.iter().copied().map(xid).collect(),
+        cid(curcid),
+    )
+}
+
+fn visible_snapshot() -> Snapshot {
+    snapshot(1, 100_000, &[], 100)
+}
+
+fn insert(table: &mut HeapTable, clog: &mut Clog, xmin: u32, values: &[Datum]) -> Tid {
+    let tid = table
+        .insert(HeapTupleHeader::new(xid(xmin), cid(0)), values)
+        .unwrap();
+    clog.set_status(xid(xmin), TransactionStatus::Committed)
+        .unwrap();
+    tid
+}
+
+fn vacuum(
+    path: &Path,
+    snap: &Snapshot,
+    clog: &Clog,
+    oldest: u32,
+    options: VacuumOptions,
+) -> VacuumOutcome {
+    VacuumDriver::new(path, options)
+        .vacuum(&VacuumParams::new(
+            snap,
+            clog,
+            TransactionId::INVALID,
+            xid(oldest),
+        ))
+        .unwrap()
+}
+
+fn task(table_id: u32) -> AutoVacuumTask {
+    AutoVacuumTask {
+        table_id,
+        actions: vec![AutoVacuumAction::Vacuum],
+        activity: TableActivity::new(table_id, xid(10)),
+    }
+}
+
+#[test]
+fn vacuum_reclaims_dead_tuple_space() {
+    let dir = TempDir::new("reclaim");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Text("x".repeat(200))]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    let before = table.free_space(0);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert_eq!(outcome.stats.pages_scanned, 1);
+    assert_eq!(outcome.stats.tuples_removed, 1);
+    assert!(outcome.stats.bytes_reclaimed > 0);
+
+    let mut table = HeapTable::open(&path).unwrap();
+    assert!(table.free_space(0) > before);
+    let tid = table
+        .insert(
+            HeapTupleHeader::new(xid(30), cid(0)),
+            &[Datum::Text("y".repeat(200))],
+        )
+        .unwrap();
+    assert_eq!(tid.block(), 0, "the reclaimed space is reused");
+    assert_eq!(table.nblocks(), 1);
+}
+
+#[test]
+fn empty_pages_at_the_tail_are_truncated() {
+    let dir = TempDir::new("truncate");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    for index in 0..800u32 {
+        insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[
+                Datum::Int4(index as i32),
+                Datum::Text(format!("row-{index:05}")),
+            ],
+        );
+    }
+    let blocks = table.nblocks();
+    assert!(blocks >= 3, "800 rows must span several pages");
+    let snap = visible_snapshot();
+    let tids = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    let last_block = blocks - 1;
+    let doomed: Vec<Tid> = tids
+        .iter()
+        .filter(|tuple| tuple.tid.block() == last_block)
+        .map(|tuple| tuple.tid)
+        .collect();
+    assert!(!doomed.is_empty());
+    let remaining = tids.len() - doomed.len();
+    for tid in doomed {
+        assert!(table.delete(tid, xid(90), cid(0)).unwrap());
+    }
+    clog.set_status(xid(90), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert_eq!(outcome.stats.pages_scanned, u64::from(blocks));
+    assert!(outcome.stats.pages_truncated >= 1);
+    assert!(
+        outcome.stats.bytes_reclaimed
+            >= u64::from(outcome.stats.pages_truncated) * PAGE_SIZE as u64
+    );
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(table.nblocks(), last_block);
+    assert_eq!(
+        table
+            .scan(&snap, &clog, TransactionId::INVALID)
+            .unwrap()
+            .len(),
+        remaining
+    );
+}
+
+#[test]
+fn freeze_horizon_advances_and_old_xids_become_frozen() {
+    let dir = TempDir::new("freeze");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(7)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_freeze_min_age(900)
+        .with_relfrozenxid(xid(3));
+    let outcome = vacuum(&path, &snap, &clog, 1000, options);
+    assert_eq!(outcome.stats.tuples_frozen, 1);
+    assert!(outcome.stats.horizon_advanced);
+    assert_eq!(outcome.relfrozenxid, xid(1000));
+    assert!(outcome.visibility_map.is_visible(0));
+
+    let table = HeapTable::open(&path).unwrap();
+    let rows = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].header.is_frozen());
+}
+
+#[test]
+fn relfrozenxid_never_moves_backward() {
+    let dir = TempDir::new("relfrozen");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_freeze_min_age(0)
+        .with_relfrozenxid(xid(5000));
+    let outcome = vacuum(&path, &snap, &clog, 1000, options);
+    assert_eq!(outcome.relfrozenxid, xid(5000));
+    assert!(!outcome.stats.horizon_advanced);
+}
+
+#[test]
+fn vacuum_updates_the_free_space_map() {
+    let dir = TempDir::new("fsm");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Text("z".repeat(300))]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    let fsm = FreeSpaceMap::open_or_create(fork_path(&path, FSM_FORK_SUFFIX), 1).unwrap();
+    assert!(fsm.get(0) > 0);
+    assert_eq!(fsm.find(1000), Some(0));
+}
+
+#[test]
+fn vacuum_updates_the_visibility_map() {
+    let dir = TempDir::new("vm");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert!(outcome.visibility_map.is_visible(0));
+
+    let blocked = TempDir::new("vm_in_progress");
+    let blocked_path = blocked.join("heap");
+    let mut table = HeapTable::create(&blocked_path).unwrap();
+    let mut clog = Clog::in_memory();
+    let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    assert!(table.delete(tid, xid(20), cid(0)).unwrap());
+    table.flush().unwrap();
+    drop(table);
+    let outcome = vacuum(
+        &blocked_path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert!(!outcome.visibility_map.is_visible(0));
+}
+
+#[test]
+fn btree_index_entries_for_dead_tuples_are_removed() {
+    let dir = TempDir::new("btree");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let live = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let mut btree: BTreeIndex = BTreeIndex::create(dir.join("btree"), false).unwrap();
+    btree.insert(b"live", index_tid(live)).unwrap();
+    btree.insert(b"dead", index_tid(dead)).unwrap();
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default().with_truncate(false);
+    let mut indexes: [&mut dyn IndexVacuum; 1] = [&mut btree];
+    let outcome = VacuumDriver::new(&path, options)
+        .vacuum_with_indexes(
+            &VacuumParams::new(&snap, &clog, TransactionId::INVALID, xid(1000)),
+            &mut indexes,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(outcome.dead_tids.len(), 1);
+    assert_eq!(outcome.indexes_vacuumed, 1);
+    assert!(btree.search(b"dead").unwrap().is_empty());
+    assert_eq!(btree.search(b"live").unwrap(), vec![index_tid(live)]);
+}
+
+#[test]
+fn hash_index_entries_for_dead_tuples_are_removed() {
+    let dir = TempDir::new("hash");
+    let mut hash = HashIndex::create(dir.join("hash"), false).unwrap();
+    let live = index_tid(Tid::new(0, 1));
+    let dead = index_tid(Tid::new(0, 2));
+    hash.insert(b"live", live).unwrap();
+    hash.insert(b"dead", dead).unwrap();
+    let dead_set: BTreeSet<_> = [dead].into_iter().collect();
+    let hints = vec![b"live".to_vec(), b"dead".to_vec()];
+    let mut indexes: [&mut dyn IndexVacuum; 1] = [&mut hash];
+    let removed = vacuum_indexes(&mut indexes, &dead_set, &hints).unwrap();
+    assert_eq!(removed, 1);
+    assert!(hash.search(b"dead").unwrap().is_empty());
+    assert_eq!(hash.search(b"live").unwrap(), vec![live]);
+}
+
+#[test]
+fn gin_vacuum_is_a_documented_stub() {
+    let dir = TempDir::new("gin");
+    let mut gin = GinIndex::create(dir.join("gin"), false).unwrap();
+    let mut indexes: [&mut dyn IndexVacuum; 1] = [&mut gin];
+    let error = vacuum_indexes(&mut indexes, &BTreeSet::new(), &[]).unwrap_err();
+    match error {
+        VacuumError::Index(IndexError::Unsupported(message)) => {
+            assert!(message.contains("GIN"));
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn analyze_refresh_updates_table_statistics() {
+    let dir = TempDir::new("analyze");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default()
+            .with_truncate(false)
+            .with_analyze(true),
+    );
+    let stats = outcome.table_stats.expect("analyze runs after vacuum");
+    assert_eq!(stats.row_count, 1);
+    assert_eq!(stats.columns.len(), 1);
+    assert_eq!(stats.columns[0].null_fraction, 0.0);
+
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default()
+            .with_truncate(false)
+            .with_analyze(false),
+    );
+    assert!(outcome.table_stats.is_none());
+}
+
+#[test]
+fn autovacuum_thresholds_select_the_right_tables() {
+    let config = AutoVacuumConfig {
+        vacuum_threshold: 5,
+        vacuum_scale_factor: 0.1,
+        analyze_threshold: 10,
+        analyze_scale_factor: 0.0,
+        ..AutoVacuumConfig::default()
+    };
+    let autovacuum = AutoVacuum::new(config.clone()).unwrap();
+    let now = xid(1000);
+    let quiet = TableActivity::new(1, xid(900))
+        .with_live_tuples(100)
+        .with_dead_tuples(14);
+    let busy = TableActivity::new(2, xid(900))
+        .with_live_tuples(100)
+        .with_dead_tuples(16);
+    let stale = TableActivity::new(3, xid(900))
+        .with_live_tuples(0)
+        .with_modifications_since_analyze(12);
+
+    assert_eq!(config.effective_vacuum_threshold(100), 15.0);
+    assert!(!config.vacuum_needed(&quiet));
+    assert!(config.vacuum_needed(&busy));
+    assert!(autovacuum.queue_table(&quiet, now).is_none());
+    let queued = autovacuum.queue_table(&busy, now).unwrap();
+    assert_eq!(queued.table_id, 2);
+    assert!(queued.includes(AutoVacuumAction::Vacuum));
+    let queued = autovacuum.queue_table(&stale, now).unwrap();
+    assert_eq!(queued.table_id, 3);
+    assert!(queued.includes(AutoVacuumAction::Analyze));
+    assert!(!queued.includes(AutoVacuumAction::Vacuum));
+    assert_eq!(autovacuum.pending(), 2);
+}
+
+#[test]
+fn autovacuum_insert_threshold_triggers_a_vacuum() {
+    let config = AutoVacuumConfig {
+        insert_threshold: 10,
+        insert_scale_factor: 0.5,
+        ..AutoVacuumConfig::default()
+    };
+    let activity = TableActivity::new(4, xid(900))
+        .with_live_tuples(100)
+        .with_inserts_since_vacuum(59);
+    assert!(!config.insert_vacuum_needed(&activity));
+    let activity = activity.with_inserts_since_vacuum(60);
+    assert!(config.insert_vacuum_needed(&activity));
+    assert_eq!(config.effective_insert_threshold(100), 60.0);
+    assert!(
+        config
+            .actions_for(&activity, xid(1000))
+            .contains(&AutoVacuumAction::Vacuum)
+    );
+}
+
+#[test]
+fn autovacuum_forces_freezing_for_old_relfrozenxid() {
+    let config = AutoVacuumConfig {
+        freeze_max_age: 100,
+        ..AutoVacuumConfig::default()
+    };
+    let activity = TableActivity::new(7, xid(10)).with_live_tuples(1);
+    assert!(config.freeze_needed(&activity, xid(110)));
+    assert!(!config.freeze_needed(&activity, xid(109)));
+    assert!(
+        config
+            .actions_for(&activity, xid(110))
+            .contains(&AutoVacuumAction::Freeze)
+    );
+}
+
+#[test]
+fn queue_is_first_in_first_out() {
+    let mut queue = AutoVacuumQueue::new();
+    assert!(queue.is_empty());
+    for table in 0..3 {
+        queue.push(task(table));
+    }
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.pop().unwrap().table_id, 0);
+    assert_eq!(queue.pop().unwrap().table_id, 1);
+    let rest = queue.drain();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].table_id, 2);
+    assert!(queue.is_empty());
+    assert!(queue.pop().is_none());
+}
+
+#[test]
+fn workers_shut_down_promptly() {
+    let config = AutoVacuumConfig {
+        naptime: Duration::from_secs(3_600),
+        max_workers: 2,
+        ..AutoVacuumConfig::default()
+    };
+    let mut autovacuum = AutoVacuum::new(config).unwrap();
+    autovacuum.start_workers();
+    assert_eq!(autovacuum.worker_count(), 2);
+    autovacuum.start_workers();
+    assert_eq!(autovacuum.worker_count(), 2, "the pool is started once");
+    let start = Instant::now();
+    autovacuum.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(autovacuum.is_shutdown());
+    assert_eq!(autovacuum.worker_count(), 0);
+}
+
+#[test]
+fn workers_process_the_queue_up_to_the_limit() {
+    let config = AutoVacuumConfig {
+        naptime: Duration::from_millis(5),
+        max_workers: 2,
+        ..AutoVacuumConfig::default()
+    };
+    let mut autovacuum = AutoVacuum::new(config).unwrap();
+    autovacuum.start_workers();
+    for table in 0..5 {
+        autovacuum.enqueue(task(table));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while autovacuum.completed().len() < 5 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let completed = autovacuum.completed();
+    assert_eq!(completed.len(), 5);
+    let ids: BTreeSet<u32> = completed.iter().map(|task| task.table_id).collect();
+    assert_eq!(ids, (0..5).collect());
+    autovacuum.shutdown();
+}
+
+#[test]
+fn bloat_estimation_splits_live_dead_and_free() {
+    let dir = TempDir::new("bloat");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Text("a".repeat(100))]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Text("b".repeat(100))]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    let blocks = table.nblocks();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let stats = estimate_bloat(&path, &snap, &clog, TransactionId::INVALID, xid(1000)).unwrap();
+    assert_eq!(stats.relation_blocks, blocks);
+    assert_eq!(stats.total_bytes, u64::from(blocks) * PAGE_SIZE as u64);
+    assert_eq!(stats.live_tuples, 1);
+    assert_eq!(stats.dead_tuples, 1);
+    assert!(stats.live_bytes > 0);
+    assert!(stats.dead_bytes > 0);
+    assert!(stats.free_bytes > 0);
+    assert!(stats.dead_tuple_percent() > 0.0);
+    assert!(stats.dead_tuple_percent() < 100.0);
+    assert!(stats.bloat_percent() >= stats.dead_tuple_percent());
+    assert_eq!(stats.dead_tuple_ratio(), 0.5);
+}
+
+#[test]
+fn a_corrupt_page_is_reported_not_panicked() {
+    let dir = TempDir::new("corrupt");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let mut relation = RelationFile::open(&path).unwrap();
+    let mut page = Page::new();
+    page.as_bytes_mut().fill(0xFF);
+    relation.write_block(0, &page).unwrap();
+    drop(relation);
+
+    let snap = visible_snapshot();
+    let result = VacuumDriver::new(&path, VacuumOptions::default()).vacuum(&VacuumParams::new(
+        &snap,
+        &clog,
+        TransactionId::INVALID,
+        xid(1000),
+    ));
+    assert!(matches!(result, Err(VacuumError::Storage(_))));
+}
+
+#[test]
+fn vacuum_prunes_redirects_to_dead_tuples() {
+    let dir = TempDir::new("redirect");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let target = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    assert!(table.delete(target, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let mut store = PageStore::open(&path).unwrap();
+    let mut page = store.read(0).unwrap();
+    redirect_item(&mut page, 0, usize::from(target.offset())).unwrap();
+    store.write(0, &page).unwrap();
+    drop(store);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert_eq!(outcome.stats.tuples_removed, 1);
+    assert_eq!(outcome.stats.pages_truncated, 1);
+    let store = PageStore::open(&path).unwrap();
+    assert_eq!(store.nblocks().unwrap(), 0);
+}
+
+#[test]
+fn xmax_newer_than_the_horizon_keeps_the_tuple() {
+    let dir = TempDir::new("horizon");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    assert!(table.delete(tid, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_truncate(false)
+        .with_freeze_min_age(0);
+    let outcome = vacuum(&path, &snap, &clog, 5, options);
+    assert_eq!(
+        outcome.stats.tuples_removed, 0,
+        "a snapshot may still need it"
+    );
+    let outcome = vacuum(&path, &snap, &clog, 30, options);
+    assert_eq!(outcome.stats.tuples_removed, 1, "now it is provably dead");
+}
+
+#[test]
+fn snapshot_xip_protects_a_committed_deleter() {
+    let dir = TempDir::new("xip");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    assert!(table.delete(tid, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = snapshot(1, 100_000, &[20], 100);
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default()
+            .with_truncate(false)
+            .with_freeze_min_age(0),
+    );
+    assert_eq!(outcome.stats.tuples_removed, 0);
+}
+
+#[test]
+fn aborted_inserts_are_removed() {
+    let dir = TempDir::new("aborted");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    table
+        .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(1)])
+        .unwrap();
+    clog.set_status(xid(10), TransactionStatus::Aborted)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert_eq!(outcome.stats.tuples_removed, 1);
+    let table = HeapTable::open(&path).unwrap();
+    assert!(
+        table
+            .scan(&snap, &clog, TransactionId::INVALID)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn in_progress_deleters_keep_the_tuple() {
+    let dir = TempDir::new("in_progress");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    assert!(table.delete(tid, xid(20), cid(0)).unwrap());
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = snapshot(1, 100_000, &[20], 100);
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert_eq!(outcome.stats.tuples_removed, 0);
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(
+        table
+            .scan(&snap, &clog, TransactionId::INVALID)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn empty_relation_vacuums_to_zero() {
+    let dir = TempDir::new("empty");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let clog = Clog::in_memory();
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert_eq!(outcome.stats.pages_scanned, 0);
+    assert_eq!(outcome.stats.tuples_removed, 0);
+    assert_eq!(outcome.stats.tuples_frozen, 0);
+    assert!(outcome.dead_tids.is_empty());
+    assert!(outcome.visibility_map.is_empty());
+    assert!(outcome.table_stats.is_none());
+}

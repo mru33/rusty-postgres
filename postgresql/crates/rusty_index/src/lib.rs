@@ -1,10 +1,12 @@
 //! Index access methods for Rusty PostgreSQL.
 //!
-//! Three access methods share the [`IndexAm`] surface:
+//! Five access methods share the [`IndexAm`] surface:
 //!
 //! * [`BTreeIndex`] - an ordered, page-split B-tree.
 //! * [`HashIndex`] - a bucketed hash table that grows by bucket doubling.
 //! * [`BrinIndex`] - block-range summaries with a revmap and recheck scans.
+//! * [`GinIndex`] - an inverted index with posting lists and a pending list.
+//! * [`GistIndex`] - an extensible search tree parameterised by an opclass.
 //!
 //! This crate implements a disk-backed B-tree over byte-encoded keys. It is
 //! deliberately byte-oriented: keys are opaque `&[u8]` values ordered by a
@@ -43,18 +45,15 @@
 //!
 //! The API is single-writer: every mutation takes `&mut self` and readers that
 //! share the index during a scan borrow it for the lifetime of
-//! [`RangeIter`]. The page format already has everything Lehman-Yao crabbing
-//! needs (right links and high keys), so a future concurrent version can latch
-//! a parent, descend to a child, verify the child still covers the search key,
-//! and release the parent - without changing the on-disk layout. No `unsafe`
-//! code is used anywhere in this crate.
+//! [`RangeIter`]. Right links and high keys keep sibling pages addressable
+//! without changing the on-disk layout. No `unsafe` code is used anywhere in
+//! this crate.
 //!
-//! # Known gaps
+//! # Limits
 //!
 //! * Suffix truncation of separator keys is not implemented.
-// * Deletes only merge (never redistribute) and never return blocks to a free
-//   list; a bulk rebuild reclaims them.
-// * Concurrent readers/writers and a WAL-backed build are future work.
+//! * Deletes only merge (never redistribute) and never return blocks to a free
+//!   list; a bulk rebuild reclaims them.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -62,6 +61,9 @@
 mod am;
 mod brin;
 mod error;
+mod gin;
+mod gin_opclass;
+mod gist;
 mod hash;
 mod index;
 mod key;
@@ -79,6 +81,9 @@ pub use brin::{
     BrinIndex, BrinRange, BrinRecheck, BrinScan, DEFAULT_PAGES_PER_RANGE, RangeSummary,
 };
 pub use error::IndexError;
+pub use gin::{GinBitmap, GinIndex, GinQuery};
+pub use gin_opclass::{ArrayOps, GinOpClass, JsonbOps, TextOps};
+pub use gist::{GistIndex, GistMatch, OpClass, RangeKey, RangeOp, RangeOpClass, range_query};
 pub use hash::HashIndex;
 pub use index::{BTreeIndex, MAX_KEY_SIZE, RangeIter};
 pub use key::{KeyComparator, OrdComparator};

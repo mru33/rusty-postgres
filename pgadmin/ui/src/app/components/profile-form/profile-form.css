@@ -8,8 +8,25 @@
   gap: 0.65rem;
 }
 
+.panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
 .panel-head h2 {
   font-size: 0.95rem;
+}
+
+.editing-badge {
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: #fff1ea;
+  color: var(--accent-strong);
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
 }
 
 .grid {
@@ -56,8 +73,19 @@ label span {
   font-size: 0.78rem;
 }
 
+.note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.buttons {
+  display: flex;
+  justify-content: flex-end;
+}
+
 button[type='submit'] {
-  padding: 0.5rem 0.8rem;
+  padding: 0.5rem 0.9rem;
   border: 0;
   border-radius: 0.45rem;
   background: var(--accent);

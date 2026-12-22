@@ -13,7 +13,7 @@ use crate::types::OID_RECORD;
 
 /// One entry of a query's range table: a relation in the `FROM`/`USING`
 /// clause with its effective alias and resolved columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RangeTblEntry {
     /// 1-based range-table index used by [`Var::varno`].
     pub rte_index: usize,
@@ -29,6 +29,8 @@ pub struct RangeTblEntry {
     pub relkind: RelKind,
     /// Columns visible through this entry, in attribute-number order.
     pub columns: Vec<ResolvedColumn>,
+    /// When this entry is a subquery in `FROM`, its analyzed query.
+    pub subquery: Option<Box<SelectQuery>>,
 }
 
 impl RangeTblEntry {
@@ -68,6 +70,9 @@ pub struct Var {
     pub name: String,
     /// Type OID of the column.
     pub var_type: u32,
+    /// Number of query levels up this reference points: `0` for the current
+    /// query, `1` for the immediately enclosing query, and so on.
+    pub varlevelsup: usize,
 }
 
 /// The value of a literal constant.
@@ -391,6 +396,19 @@ pub enum Expr {
         /// type OIDs are modeled).
         element_type: u32,
     },
+    /// A scalar subquery `(SELECT ...)`.
+    ScalarSubquery(Box<SelectQuery>),
+    /// `EXISTS (SELECT ...)`.
+    Exists(Box<SelectQuery>),
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// The subquery.
+        subquery: Box<SelectQuery>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
 }
@@ -423,6 +441,11 @@ impl Expr {
             | Self::Between { .. }
             | Self::InList { .. }
             | Self::Like { .. } => OID_BOOL,
+            Self::ScalarSubquery(query) => query
+                .target_list
+                .first()
+                .map_or(crate::types::OID_UNKNOWN, TargetEntry::type_oid),
+            Self::Exists(_) | Self::InSubquery { .. } => OID_BOOL,
             Self::Default => crate::types::OID_UNKNOWN,
         }
     }
@@ -472,6 +495,8 @@ impl Expr {
                 left.contains_aggregate() || right.contains_aggregate()
             }
             Self::Array { elements, .. } => elements.iter().any(Self::contains_aggregate),
+            Self::InSubquery { expr, .. } => expr.contains_aggregate(),
+            Self::ScalarSubquery(_) | Self::Exists(_) => false,
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => false,
         }
     }
@@ -557,6 +582,8 @@ impl Expr {
                     element.collect_vars(out);
                 }
             }
+            Self::InSubquery { expr, .. } => expr.collect_vars(out),
+            Self::ScalarSubquery(_) | Self::Exists(_) => {}
             Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -631,8 +658,99 @@ impl Expr {
                     element.collect_non_aggregate_vars(out);
                 }
             }
+            Self::InSubquery { expr, .. } => expr.collect_non_aggregate_vars(out),
+            Self::ScalarSubquery(_) | Self::Exists(_) => {}
             Self::Var(var) => out.push(var.clone()),
             Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+
+    /// Appends every subquery in the expression to `out`, tagged with what the
+    /// subplan computes. Nested subqueries inside a collected subquery are not
+    /// descended into; they belong to that subquery's plan.
+    pub fn collect_subqueries<'a>(&'a self, out: &mut Vec<(&'a SelectQuery, SubPlanKind)>) {
+        match self {
+            Self::ScalarSubquery(query) => out.push((query, SubPlanKind::Scalar)),
+            Self::Exists(query) => out.push((query, SubPlanKind::Exists)),
+            Self::InSubquery { expr, subquery, .. } => {
+                expr.collect_subqueries(out);
+                out.push((subquery, SubPlanKind::In));
+            }
+            Self::Op { left, right, .. } => {
+                left.collect_subqueries(out);
+                right.collect_subqueries(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.collect_subqueries(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_subqueries(out);
+                right.collect_subqueries(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_subqueries(out);
+                low.collect_subqueries(out);
+                high.collect_subqueries(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_subqueries(out);
+                for item in list {
+                    item.collect_subqueries(out);
+                }
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.collect_subqueries(out);
+                pattern.collect_subqueries(out);
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_subqueries(out);
+                }
+            }
+            Self::Aggregate(aggregate) => {
+                for arg in &aggregate.args {
+                    arg.collect_subqueries(out);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    filter.collect_subqueries(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_subqueries(out);
+                }
+                for (when, then) in whens {
+                    when.collect_subqueries(out);
+                    then.collect_subqueries(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_subqueries(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_subqueries(out);
+                right.collect_subqueries(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_subqueries(out);
+                }
+            }
+            Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
 
@@ -729,6 +847,8 @@ impl Expr {
                     element.collect_aggregates(out);
                 }
             }
+            Self::InSubquery { expr, .. } => expr.collect_aggregates(out),
+            Self::ScalarSubquery(_) | Self::Exists(_) => {}
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -777,6 +897,10 @@ pub enum JoinType {
     Full,
     /// `CROSS JOIN` or a comma-separated `FROM` list.
     Cross,
+    /// Semi join used for `IN`/`EXISTS`.
+    Semi,
+    /// Anti join used for `NOT IN`/`NOT EXISTS`.
+    Anti,
 }
 
 impl JoinType {
@@ -789,6 +913,8 @@ impl JoinType {
             Self::Right => "RIGHT JOIN",
             Self::Full => "FULL JOIN",
             Self::Cross => "CROSS JOIN",
+            Self::Semi => "SEMI JOIN",
+            Self::Anti => "ANTI JOIN",
         }
     }
 
@@ -870,6 +996,63 @@ pub struct SelectQuery {
     pub offset: Option<i64>,
     /// Whether plain `DISTINCT` was written.
     pub distinct: bool,
+    /// Expressions of `DISTINCT ON (...)`.
+    pub distinct_on: Vec<Expr>,
+    /// Set operation producing this query's rows, when it is a set operation.
+    pub set_op: Option<Box<SetOperation>>,
+}
+
+/// A resolved set operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOperation {
+    /// Which operation.
+    pub op: SetOperationKind,
+    /// Whether `ALL` was written (duplicates kept).
+    pub all: bool,
+    /// Left input.
+    pub left: Box<SelectQuery>,
+    /// Right input.
+    pub right: Box<SelectQuery>,
+    /// Output target list (names and common types from the left input).
+    pub target_list: Vec<TargetEntry>,
+}
+
+/// The kind of a set operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperationKind {
+    /// `UNION`
+    Union,
+    /// `INTERSECT`
+    Intersect,
+    /// `EXCEPT`
+    Except,
+}
+
+impl SetOperationKind {
+    /// Returns the SQL keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Union => "UNION",
+            Self::Intersect => "INTERSECT",
+            Self::Except => "EXCEPT",
+        }
+    }
+}
+
+/// What a subplan computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubPlanKind {
+    /// A scalar subquery.
+    Scalar,
+    /// `EXISTS (...)`.
+    Exists,
+    /// `x IN (SELECT ...)`.
+    In,
+    /// `x = ANY (SELECT ...)`.
+    Any,
+    /// `x = ALL (SELECT ...)`.
+    All,
 }
 
 /// Where an `INSERT` gets its rows.
@@ -984,6 +1167,7 @@ mod tests {
             relation: "t".to_owned(),
             name: "id".to_owned(),
             var_type: OID_INT4,
+            varlevelsup: 0,
         })
     }
 

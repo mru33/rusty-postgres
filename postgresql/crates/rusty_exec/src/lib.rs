@@ -6,18 +6,18 @@
 //!
 //! # Execution model
 //!
-//! The executor implemented here is **pull based**: every node implements
-//! [`ExecNode::next_batch`], which returns the next [`Batch`] or `None` when the
-//! node is exhausted. The root node is drained by [`Executor::execute`].
+//! Two execution styles share the same operators. The **pull** path is the
+//! compatibility API: every node implements [`ExecNode::next_batch`], which
+//! returns the next [`Batch`] or `None` when the node is exhausted, and the
+//! root is drained by [`Executor::execute`].
 //!
-//! A future **push-based** pipeline will invert this: a node will be handed a
-//! downstream consumer and push batches into it as they are produced. The
-//! [`ExecNode`] boundary is deliberately narrow (`next_batch` + `schema`) so a
-//! push adapter can wrap a pull node (drain it into the consumer) without
-//! changing any operator. Push execution pays off for pipelined plans
-//! (scan/filter/project) and for parallel workers, where a shared queue feeds
-//! many consumers; blocking operators (sort, hash join build, aggregation) stay
-//! pull-style internally either way.
+//! The **push** path drives a plan segment instead: [`Executor::pipeline`]
+//! compiles streaming nodes (`Filter`, `Project`) into [`Pipeline`] stages and
+//! a `HashAggregate` into an aggregate [`PushSink`], so `scan -> filter ->
+//! project -> aggregate` runs without materializing intermediate batches.
+//! Blocking operators form pipeline boundaries and remain pull sources whose
+//! output is pushed onward. [`Executor::execute_push`] runs a plan through this
+//! path; both paths produce identical results.
 //!
 //! # Batches and vectors
 //!
@@ -35,24 +35,26 @@
 //!
 //! # Memory
 //!
-//! Blocking operators (sort, hash join, aggregation, distinct) account their
-//! state against a `work_mem`-style budget through [`rusty_mem::MemoryContext`].
-//! When the budget is exceeded they return [`ExecError::OutOfMemory`] instead
-//! of aborting the process.
+//! Blocking operators (sort, hash join, aggregation, distinct, window) account
+//! their state against a `work_mem`-style budget through
+//! [`rusty_mem::MemoryContext`]. Sort writes sorted runs to temporary files and
+//! merges them when the budget is exceeded; hash tables cannot spill and return
+//! [`ExecError::OutOfMemory`] instead of aborting the process.
 //!
-//! # Current limitations
+//! # Supported surface
 //!
 //! * [`Vector`] models the core scalar types. `date`, `time`, `timestamp`,
-//!   `interval`, `json` and arrays are carried as their PostgreSQL text output
-//!   until dedicated vectors exist.
-//! * `ROW(...)` and `ARRAY[...]` constructors are not executable yet.
+//!   `interval`, `json` and arrays are carried as their PostgreSQL text output.
+//! * `ROW(...)` and `ARRAY[...]` constructors return
+//!   [`ExecError::Unsupported`].
 //! * `DEFAULT` in an `UPDATE` assignment is written as SQL `NULL`; the
 //!   executor has no column-default catalog interface.
-//! * Sort is fully in-memory. Spilling to disk is a documented extension point
-//!   (see the sort operator docs), not implemented.
 //! * `ORDER BY` on a column that the projection below the sort does not output
-//!   cannot be resolved; the current planner places `Sort` above `Project`.
-//! * Window functions are recognized by `rusty_funcs` but not executed.
+//!   cannot be resolved; the planner places `Sort` above `Project`.
+//! * Window expressions are executed through [`Executor::execute_window`]
+//!   because the planner's plan tree has no window node.
+//! * `RANGE` window frames support unbounded and current-row bounds; offset
+//!   bounds return [`ExecError::Unsupported`].
 //! * A DML statement without `RETURNING` produces no batches; the command tag
 //!   and row count are the caller's responsibility.
 //!
@@ -83,9 +85,15 @@ mod expr;
 mod memory;
 mod operators;
 mod provider;
+mod push;
+mod spill;
 mod vector;
 
 pub use error::ExecError;
 pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
+pub use operators::window::{
+    FrameBound, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
+};
 pub use provider::{InMemoryTable, TableCursor, TableProvider, TableSink};
+pub use push::{CollectSink, Pipeline, PushSink};
 pub use vector::{Batch, Vector};

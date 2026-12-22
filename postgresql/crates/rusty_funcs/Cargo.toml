@@ -6,4 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rusty_encoding = { path = "../rusty_encoding" }
+rusty_regex = { path = "../rusty_regex" }
 rusty_types = { path = "../rusty_types" }

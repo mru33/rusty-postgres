@@ -1,5 +1,5 @@
-import { Component, computed, input, model, output } from '@angular/core';
-import { ConnectionProfile } from '../../core/models';
+import { Component, input, output } from '@angular/core';
+import { QueryContext } from '../../core/models';
 
 @Component({
   selector: 'app-sql-editor',
@@ -7,14 +7,18 @@ import { ConnectionProfile } from '../../core/models';
   styleUrl: './sql-editor.css',
 })
 export class SqlEditor {
-  readonly sql = model.required<string>();
-  readonly server = input<ConnectionProfile | null>(null);
+  readonly sql = input.required<string>();
   readonly running = input(false);
-  readonly run = output<void>();
+  readonly canRun = input(false);
+  readonly context = input<QueryContext | null>(null);
 
-  protected readonly canRun = computed(
-    () => this.server() !== null && this.sql().trim().length > 0 && !this.running(),
-  );
+  readonly sqlChange = output<string>();
+  readonly run = output<void>();
+  readonly cancel = output<void>();
+
+  protected onInput(event: Event): void {
+    this.sqlChange.emit((event.target as HTMLTextAreaElement).value);
+  }
 
   protected onKeydown(event: KeyboardEvent): void {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -24,7 +28,7 @@ export class SqlEditor {
   }
 
   protected trigger(): void {
-    if (this.canRun()) {
+    if (this.canRun() && !this.running()) {
       this.run.emit();
     }
   }

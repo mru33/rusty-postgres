@@ -5,19 +5,19 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::assets;
 use crate::auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::error::{Error, Result};
 use crate::http::{Method, Request, Response, read_request};
 use crate::json::Value;
 use crate::middleware::{Csrf, Middleware, RequestId, SecurityHeaders, SessionMiddleware};
 use crate::profiles::{
-    ConnectionProfile, InMemoryProfileStore, NewProfile, PlaceholderCipher, ProfileStore,
-    SecretCipher,
+    ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore, SecretCipher,
 };
 use crate::router::Router;
 use crate::session::{Session, SessionStore};
+use crate::ui::UiAssets;
 
 /// Login credentials checked by `POST /api/session`.
 #[derive(Clone)]
@@ -59,21 +59,25 @@ pub struct AppServices {
     pub verifier: Arc<dyn PasswordVerifier>,
     /// Credentials to check, or `None` for the permissive login stub.
     pub credentials: Option<Credentials>,
+    /// UI asset source (Angular build or embedded shell).
+    pub ui: Arc<UiAssets>,
     /// Instant the process started, used for uptime reporting.
     pub started: Instant,
 }
 
 impl AppServices {
     /// Creates the default service set: in-memory profiles, the
-    /// `rusty_client` connector, a PBKDF2 verifier and no fixed credentials.
+    /// `rusty_client` connector, an authenticated profile cipher, a PBKDF2
+    /// verifier and no fixed credentials.
     pub fn new() -> Self {
-        let cipher: Arc<dyn SecretCipher> = Arc::new(PlaceholderCipher);
+        let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::from_env());
         Self {
             sessions: Arc::new(SessionStore::with_default_ttl()),
             profiles: Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher))),
             connector: Arc::new(PgConnector::new(cipher, ConnectorConfig::default())),
             verifier: Arc::new(Pbkdf2Verifier::default()),
             credentials: None,
+            ui: Arc::new(UiAssets::from_env()),
             started: Instant::now(),
         }
     }
@@ -109,13 +113,10 @@ impl App {
 
     /// Builds the app with caller-provided services.
     pub fn with_services(services: AppServices) -> Self {
+        let angular = services.ui.is_directory();
         let mut router = Router::new();
-        router.add(Method::Get, "/", |_request, _services| {
-            Ok(Response::html(assets::INDEX_HTML))
-        });
-        router.add(Method::Get, "/static/:name", |request, _services| {
-            static_asset(request)
-        });
+        router.add(Method::Get, "/", serve_ui);
+        router.add(Method::Get, "/static/:name", serve_ui);
         router.add(Method::Get, "/api/health", |_request, services| {
             health(services)
         });
@@ -143,7 +144,7 @@ impl App {
             router,
             middlewares: vec![
                 Box::new(RequestId::new()),
-                Box::new(SecurityHeaders),
+                Box::new(SecurityHeaders::new(angular)),
                 Box::new(SessionMiddleware),
                 Box::new(Csrf),
             ],
@@ -176,7 +177,17 @@ impl App {
             Some(response) => response,
             None => match self.router.dispatch(&mut request, &self.services) {
                 Ok(response) => response,
-                Err(error) => self.error_response(error),
+                Err(error) => {
+                    if error.status() == 404
+                        && matches!(request.method, Method::Get | Method::Head)
+                        && !request.path.starts_with("/api")
+                        && let Some(asset) = self.services.ui.serve(&request.path)
+                    {
+                        Response::text(200, asset.content_type, asset.body)
+                    } else {
+                        self.error_response(error)
+                    }
+                }
             },
         };
 
@@ -209,7 +220,7 @@ impl App {
         for (name, value) in error.headers() {
             response.set_header(name.clone(), value.clone());
         }
-        for (name, value) in crate::middleware::security_headers() {
+        for (name, value) in crate::middleware::security_headers(self.services.ui.is_directory()) {
             if !response.has_header(name) {
                 response.set_header(name, value);
             }
@@ -397,11 +408,12 @@ fn profile_id(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-fn static_asset(request: &Request) -> Result<Response> {
-    let name = request.params.get("name").map(String::as_str).unwrap_or("");
-    let (content_type, body) =
-        assets::get(name).ok_or_else(|| Error::not_found("asset not found"))?;
-    Ok(Response::text(200, content_type, body))
+fn serve_ui(request: &Request, services: &AppServices) -> Result<Response> {
+    let asset = services
+        .ui
+        .serve(&request.path)
+        .ok_or_else(|| Error::not_found("asset not found"))?;
+    Ok(Response::text(200, asset.content_type, asset.body))
 }
 
 fn parse_json_body(request: &Request) -> Result<Value> {

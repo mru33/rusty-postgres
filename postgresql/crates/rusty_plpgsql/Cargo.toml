@@ -1,0 +1,12 @@
+[package]
+name = "rusty_plpgsql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusty_catalog = { path = "../rusty_catalog" }
+rusty_funcs = { path = "../rusty_funcs" }
+rusty_sql = { path = "../rusty_sql" }
+rusty_types = { path = "../rusty_types" }

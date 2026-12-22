@@ -1,38 +1,103 @@
 <div class="workbench">
   <aside class="sidebar">
-    <div class="sidebar-head">
-      <span>Signed in as <strong>{{ session.username() }}</strong></span>
-      @if (loadingServers()) {
-        <span class="loading">loading…</span>
+    <section class="connection">
+      <label class="connection-label" for="profile-select">Connection</label>
+      <div class="connection-row">
+        <select
+          #profileSelect
+          id="profile-select"
+          [value]="profiles.activeProfileId() ?? ''"
+          (change)="connect(profileSelect.value)"
+        >
+          <option value="">Select a profile…</option>
+          @for (server of profiles.servers(); track server.id) {
+            <option [value]="server.id">{{ server.name }} ({{ server.database }})</option>
+          }
+        </select>
+
+        @if (profiles.connected()) {
+          <button type="button" class="disconnect" (click)="profiles.disconnect()">
+            Disconnect
+          </button>
+        }
+      </div>
+      @if (profiles.error(); as error) {
+        <p class="connection-error" role="alert">{{ error.message }}</p>
       }
+    </section>
+
+    <app-object-browser />
+
+    <div class="history-head">
+      <button
+        type="button"
+        class="history-toggle"
+        (click)="queries.toggleHistory()"
+        [attr.aria-expanded]="queries.historyOpen()"
+      >
+        {{ queries.historyOpen() ? 'Hide' : 'Show' }} history ({{ queries.history().length }})
+      </button>
     </div>
 
-    <app-profile-list
-      [servers]="servers()"
-      [selectedId]="selectedId()"
-      (selectServer)="selectedId.set($event)"
-    />
-
-    <app-profile-form
-      [saving]="savingProfile()"
-      [error]="profileError()"
-      (create)="createProfile($event)"
-    />
+    @if (queries.historyOpen()) {
+      <app-query-history
+        [entries]="queries.history()"
+        (reuse)="queries.reuseHistory($event)"
+        (clear)="queries.clearHistory()"
+      />
+    }
   </aside>
 
   <section class="workspace">
-    @if (queryError(); as error) {
-      <p class="banner error" role="alert">{{ error }}</p>
+    <div class="tabs" role="tablist" aria-label="Query tabs">
+      @for (tab of queries.tabs(); track tab.id) {
+        <div
+          class="tab"
+          [class.active]="tab.id === queries.activeId()"
+          role="presentation"
+        >
+          <button
+            type="button"
+            class="tab-label"
+            role="tab"
+            [attr.aria-selected]="tab.id === queries.activeId()"
+            (click)="queries.activate(tab.id)"
+          >
+            {{ tab.title }}
+            @if (tab.running) {
+              <span class="running" aria-label="running">●</span>
+            }
+          </button>
+          <button
+            type="button"
+            class="tab-close"
+            (click)="closeTab($event, tab.id)"
+            [attr.aria-label]="'Close ' + tab.title"
+          >
+            ×
+          </button>
+        </div>
+      }
+      <button type="button" class="tab-add" (click)="queries.addTab()" aria-label="New query tab">
+        +
+      </button>
+    </div>
+
+    @if (activeTab(); as tab) {
+      <app-sql-editor
+        [sql]="tab.sql"
+        [running]="tab.running"
+        [canRun]="canRun()"
+        [context]="tab.context"
+        (sqlChange)="updateSql($event)"
+        (run)="run()"
+        (cancel)="cancel()"
+      />
+
+      <app-query-error [error]="tab.error" />
+
+      <app-result-grid [result]="tab.result" />
     }
-
-    <app-sql-editor
-      [(sql)]="sql"
-      [server]="selectedServer()"
-      [running]="running()"
-      (run)="runQuery()"
-    />
-
-    <app-result-table [result]="result()" />
   </section>
 </div>
 

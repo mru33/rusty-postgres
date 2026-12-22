@@ -6,8 +6,11 @@ use crate::aggregate;
 use crate::arithmetic;
 use crate::compare;
 use crate::datetime;
+use crate::encoding;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
+use crate::jsonb;
+use crate::pattern;
 use crate::registry::Registry;
 use crate::text;
 
@@ -15,8 +18,11 @@ use crate::text;
 pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     arithmetic::register(registry)?;
     text::register(registry)?;
+    encoding::register(registry)?;
+    pattern::register(registry)?;
     compare::register(registry)?;
     datetime::register(registry)?;
+    jsonb::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
     Ok(())

@@ -26,17 +26,18 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use rusty_pgwire::{
-    FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
+    CopyFormat, FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
     TransactionStatus, authentication_ok, backend_key_data, bind_complete, close_complete,
-    command_complete, data_row, empty_query_response, error_response, no_data,
-    parameter_description, parameter_status, parse_complete, portal_suspended,
-    read_frontend_message, read_startup, ready_for_query, row_description,
+    command_complete, copy_in_response, copy_out_response, data_row, empty_query_response,
+    error_response, no_data, parameter_description, parameter_status, parse_complete,
+    portal_suspended, read_frontend_message, read_startup, ready_for_query, row_description,
 };
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
 use rusty_types::Datum;
 
 use crate::dispatch::{self, QueryResult};
+use crate::engine::{Engine, TxnContext};
 use crate::error::{DbError, sqlstate};
 use crate::guc::GucSource;
 use crate::server::ServerState;
@@ -149,8 +150,21 @@ pub fn run<Stream: Read + Write>(
     stream.write_all(&out)?;
     stream.flush()?;
 
+    let repeatable_read = matches!(
+        state
+            .gucs
+            .get("default_transaction_isolation")
+            .unwrap_or("read committed"),
+        "repeatable read" | "serializable"
+    );
     let mut session = Session {
+        engine: shared.engine(),
+        txn: TxnContext {
+            repeatable_read,
+            ..TxnContext::default()
+        },
         state,
+        copy_in: None,
         prepared: BTreeMap::new(),
         portals: BTreeMap::new(),
         extended_error: false,
@@ -195,6 +209,11 @@ pub fn run<Stream: Read + Write>(
         if terminate {
             break;
         }
+    }
+
+    // An open transaction is rolled back when the connection ends.
+    if let Some(engine) = session.engine.clone() {
+        let _ = engine.rollback(&mut session.txn);
     }
 
     if session.state.gucs.get("log_connections") == Some("on") {
@@ -311,9 +330,18 @@ struct BindData {
     result_formats: Vec<i16>,
 }
 
+/// A `COPY ... FROM STDIN` operation waiting for its data.
+struct CopyInState {
+    statement: rusty_sql::ast::CopyStmt,
+    data: Vec<u8>,
+}
+
 /// The state of one connection after startup.
 struct Session {
     state: SessionState,
+    engine: Option<Arc<Engine>>,
+    txn: TxnContext,
+    copy_in: Option<CopyInState>,
     prepared: BTreeMap<String, PreparedStatement>,
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
@@ -333,6 +361,9 @@ impl Session {
                 _ => {}
             }
             return false;
+        }
+        if self.copy_in.is_some() {
+            return self.handle_copy_message(message, out);
         }
 
         match message {
@@ -412,6 +443,16 @@ impl Session {
             return;
         }
         for statement in statements {
+            if let Statement::Copy(copy) = &statement {
+                match self.start_copy(copy, out) {
+                    Ok(true) => return,
+                    Ok(false) => continue,
+                    Err(error) => {
+                        self.report_error(out, &error);
+                        break;
+                    }
+                }
+            }
             match self.execute_statement(&statement) {
                 Ok(result) => encode_result(out, &result, true),
                 Err(error) => {
@@ -421,6 +462,87 @@ impl Session {
             }
         }
         out.extend(ready_for_query(self.state.tx_status));
+    }
+
+    // -- COPY ---------------------------------------------------------------
+
+    /// Starts a COPY operation. Returns `true` when it is waiting for
+    /// `CopyData`/`CopyDone` from the client.
+    fn start_copy(
+        &mut self,
+        copy: &rusty_sql::ast::CopyStmt,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, DbError> {
+        use rusty_sql::ast::{CopyDirection, CopyTarget};
+
+        let engine = self
+            .engine
+            .clone()
+            .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
+        match (&copy.direction, &copy.target) {
+            (CopyDirection::From, CopyTarget::Stdin) => {
+                let columns = engine.copy_columns(copy)?;
+                out.extend(copy_in_response(CopyFormat::Text, &vec![0; columns]));
+                self.copy_in = Some(CopyInState {
+                    statement: copy.clone(),
+                    data: Vec::new(),
+                });
+                Ok(true)
+            }
+            (CopyDirection::To, CopyTarget::Stdout) => {
+                let columns = engine.copy_columns(copy)?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                out.extend(copy_out_response(CopyFormat::Text, &vec![0; columns]));
+                for chunk in data.chunks(COPY_CHUNK) {
+                    out.extend(copy_data(chunk));
+                }
+                out.extend(copy_done());
+                out.extend(command_complete(&format!("COPY {count}")));
+                Ok(false)
+            }
+            _ => Err(DbError::feature_not_supported("COPY to a file or program")),
+        }
+    }
+
+    fn handle_copy_message(&mut self, message: FrontendMessage, out: &mut Vec<u8>) -> bool {
+        match message {
+            FrontendMessage::CopyData(data) => {
+                if let Some(copy) = self.copy_in.as_mut() {
+                    copy.data.extend_from_slice(&data);
+                }
+            }
+            FrontendMessage::CopyDone => {
+                let Some(copy) = self.copy_in.take() else {
+                    return false;
+                };
+                let result = match &self.engine {
+                    Some(engine) => engine.copy_from(&mut self.txn, &copy.statement, &copy.data),
+                    None => Err(DbError::feature_not_supported(
+                        "COPY without a data directory",
+                    )),
+                };
+                match result {
+                    Ok(count) => out.extend(command_complete(&format!("COPY {count}"))),
+                    Err(error) => self.report_error(out, &error),
+                }
+                out.extend(ready_for_query(self.state.tx_status));
+            }
+            FrontendMessage::CopyFail(reason) => {
+                self.copy_in = None;
+                let error = DbError::new("57014", format!("COPY from stdin failed: {reason}"));
+                self.report_error(out, &error);
+                out.extend(ready_for_query(self.state.tx_status));
+            }
+            FrontendMessage::Terminate => return true,
+            _ => {
+                self.copy_in = None;
+                let error =
+                    DbError::protocol_violation("unexpected message during COPY FROM STDIN");
+                out.extend(error_response(&error.to_fields()));
+                out.extend(ready_for_query(self.state.tx_status));
+            }
+        }
+        false
     }
 
     // -- extended query ----------------------------------------------------
@@ -467,7 +589,10 @@ impl Session {
             }
         };
         let fields = match &statement {
-            Some(statement) => dispatch::describe(&self.state, statement)?,
+            Some(statement) => match &self.engine {
+                Some(engine) if engine_describes(statement) => engine.describe(statement)?,
+                _ => dispatch::describe(&self.state, statement)?,
+            },
             None => None,
         };
         self.prepared.insert(
@@ -662,7 +787,84 @@ impl Session {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
+        if let Some(engine) = self.engine.clone() {
+            if let Statement::Transaction(transaction) = statement {
+                return self.execute_transaction(&engine, transaction);
+            }
+            if needs_engine(statement) {
+                if matches!(statement, Statement::CreateTable(_)) {
+                    let method = self
+                        .state
+                        .gucs
+                        .get("default_table_access_method")
+                        .unwrap_or("heap");
+                    if method != "heap" {
+                        return Err(DbError::feature_not_supported(&format!(
+                            "access method {method}"
+                        )));
+                    }
+                }
+                let batch_size = self
+                    .state
+                    .gucs
+                    .get("vectorized_batch_size")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1024)
+                    .max(1);
+                return engine.execute(&mut self.txn, statement, batch_size);
+            }
+        }
         dispatch::execute(&mut self.state, statement)
+    }
+
+    fn execute_transaction(
+        &mut self,
+        engine: &Engine,
+        transaction: &rusty_sql::ast::TransactionStmt,
+    ) -> Result<QueryResult, DbError> {
+        use rusty_pgwire::TransactionStatus;
+        use rusty_sql::ast::TransactionKind;
+
+        let tag = match transaction.kind {
+            TransactionKind::Begin => {
+                if matches!(self.state.tx_status, TransactionStatus::Idle) {
+                    let mut repeatable_read = matches!(
+                        self.state
+                            .gucs
+                            .get("default_transaction_isolation")
+                            .unwrap_or("read committed"),
+                        "repeatable read" | "serializable"
+                    );
+                    for mode in &transaction.modes {
+                        if let rusty_sql::ast::TransactionMode::IsolationLevel(level) = mode {
+                            repeatable_read = matches!(
+                                level,
+                                rusty_sql::ast::IsolationLevel::RepeatableRead
+                                    | rusty_sql::ast::IsolationLevel::Serializable
+                            );
+                        }
+                    }
+                    engine.begin(&mut self.txn, repeatable_read);
+                    self.state.tx_status = TransactionStatus::InTransaction;
+                }
+                "BEGIN".to_owned()
+            }
+            TransactionKind::Commit => {
+                let failed = self.state.failed();
+                let tag = engine.commit(&mut self.txn, failed)?;
+                self.state.tx_status = TransactionStatus::Idle;
+                tag
+            }
+            TransactionKind::Rollback => {
+                engine.rollback(&mut self.txn)?;
+                self.state.tx_status = TransactionStatus::Idle;
+                "ROLLBACK".to_owned()
+            }
+            TransactionKind::Savepoint | TransactionKind::Release | TransactionKind::RollbackTo => {
+                return Err(DbError::feature_not_supported("savepoints"));
+            }
+        };
+        Ok(QueryResult::command(tag))
     }
 
     fn report_error(&mut self, out: &mut Vec<u8>, error: &DbError) {
@@ -692,6 +894,76 @@ impl Session {
             self.state.backend_pid, display
         );
     }
+}
+
+/// Whether `Describe` should ask the engine for the statement's row shape.
+fn engine_describes(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Select(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Explain(_)
+            | Statement::CreateTable(_)
+    )
+}
+
+/// Whether a statement needs the storage engine instead of the constant
+/// expression path.
+fn needs_engine(statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateTable(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Explain(_) => true,
+        Statement::Select(select) => select_needs_engine(select),
+        _ => false,
+    }
+}
+
+fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::SelectBody;
+
+    if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {
+        return true;
+    }
+    match &select.body {
+        SelectBody::Simple(simple) => {
+            !simple.from.is_empty()
+                || simple.selection.is_some()
+                || !simple.group_by.is_empty()
+                || simple.having.is_some()
+                || simple.distinct.is_some()
+        }
+        _ => true,
+    }
+}
+
+/// Chunk size for `CopyData` messages.
+const COPY_CHUNK: usize = 64 * 1024;
+
+/// Frames a backend message with its length prefix.
+fn copy_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.push(tag);
+    out.extend_from_slice(
+        &(i32::try_from(payload.len())
+            .unwrap_or(i32::MAX)
+            .saturating_add(4))
+        .to_be_bytes(),
+    );
+    out.extend_from_slice(payload);
+    out
+}
+
+fn copy_data(payload: &[u8]) -> Vec<u8> {
+    copy_frame(b'd', payload)
+}
+
+fn copy_done() -> Vec<u8> {
+    copy_frame(b'c', &[])
 }
 
 /// Serializes a result for the simple-query path (with `RowDescription`) or

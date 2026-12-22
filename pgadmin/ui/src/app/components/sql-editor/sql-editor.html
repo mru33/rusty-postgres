@@ -1,27 +1,37 @@
-<section class="editor panel">
-  <header class="panel-head">
-    <h2>SQL editor</h2>
-    @if (server(); as target) {
-      <span class="target">{{ target.name }}</span>
+<div class="editor">
+  <div class="context" aria-live="polite">
+    @if (context(); as ctx) {
+      <span class="chip">{{ ctx.database }}@if (ctx.schema) {<span>.{{ ctx.schema }}</span>}@if (ctx.object) {<span>.{{ ctx.object }}</span>}</span>
     } @else {
-      <span class="target muted">No connection selected</span>
+      <span class="chip muted">No object selected</span>
     }
-  </header>
+    <span class="shortcut">Ctrl/⌘ + Enter</span>
+  </div>
 
   <textarea
     #sqlInput
-    rows="8"
+    rows="10"
     spellcheck="false"
+    aria-label="SQL editor"
     placeholder="SELECT * FROM ..."
     [value]="sql()"
-    (input)="sql.set(sqlInput.value)"
+    (input)="onInput($event)"
     (keydown)="onKeydown($event)"
   ></textarea>
 
   <footer class="actions">
-    <span class="hint">Ctrl/⌘ + Enter to run</span>
-    <button type="button" (click)="trigger()" [disabled]="!canRun()">
-      {{ running() ? 'Running…' : 'Run query' }}
-    </button>
+    <span class="hint">
+      @if (!canRun() && !running()) {
+        Select a connection and enter SQL to run.
+      }
+    </span>
+    <div class="buttons">
+      @if (running()) {
+        <button type="button" class="secondary" (click)="cancel.emit()">Cancel</button>
+      }
+      <button type="button" (click)="trigger()" [disabled]="!canRun() || running()">
+        {{ running() ? 'Running…' : 'Run query' }}
+      </button>
+    </div>
   </footer>
-</section>
+</div>

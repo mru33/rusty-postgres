@@ -14,15 +14,18 @@
 //! * [`cast`] performs explicit conversions between the core
 //!   [`rusty_types::Datum`] types.
 //! * [`AggregateState`] is the init/accumulate/finalize state machine behind
-//!   `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and
-//!   `string_agg`.
+//!   `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
+//!   `string_agg` and `jsonb_agg`.
 //! * [`FuncError`] reports failures with PostgreSQL-style messages and
 //!   SQLSTATE codes.
 //!
 //! Scalar implementations cover integer, numeric and floating-point
 //! arithmetic (with overflow and division-by-zero checks), comparisons,
 //! boolean logic, the common text functions, and basic date/time arithmetic
-//! and field extraction.
+//! and field extraction. Pattern matching (`LIKE`, `ILIKE`, `SIMILAR TO` and
+//! the POSIX regex operators) is backed by `rusty_regex` and `rusty_encoding`,
+//! encoding conversion and case folding by `rusty_encoding`, and JSONB
+//! operators by `rusty_types`.
 //!
 //! ## Example
 //!
@@ -37,12 +40,17 @@
 //! assert!(registry.lookup("int4pl", &[OID_INT4, OID_INT4]).is_ok());
 //! ```
 //!
-//! ## Current gaps
+//! ## Limitations
 //!
-//! Window functions are recognized but not executed, `numeric` division keeps
-//! a fixed 16-digit scale rather than PostgreSQL's weight-dependent scale,
-//! and `age` approximates calendar borrowing instead of reproducing every
-//! edge case of PostgreSQL's `timestamp_age`.
+//! Window functions are recognized but not executed, and set-returning
+//! functions such as `regexp_matches` cannot be represented: `regexp_matches`
+//! returns [`FuncError::Unsupported`], while the JSONB set-returning functions
+//! return their whole result as one array. `numeric` division keeps a fixed
+//! 16-digit scale rather than PostgreSQL's weight-dependent scale, and `age`
+//! approximates calendar borrowing instead of reproducing every edge case of
+//! PostgreSQL's `timestamp_age`. Global `regexp_replace` searches the
+//! remaining suffix, so `^` anchors apply to each suffix rather than only to
+//! the start of the input.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -51,12 +59,16 @@ mod aggregate;
 mod arithmetic;
 mod builtins;
 mod cast;
+mod codec;
 mod compare;
 mod datetime;
+mod encoding;
 mod error;
 mod function;
+mod jsonb;
 mod numeric_ops;
 mod oid_names;
+mod pattern;
 mod registry;
 mod text;
 
@@ -64,5 +76,5 @@ pub use aggregate::{AggregateKind, AggregateState};
 pub use cast::cast;
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
-pub use oid_names::type_name;
+pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};

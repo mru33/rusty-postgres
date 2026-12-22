@@ -22,14 +22,16 @@ use rusty_catalog::Catalog;
 
 use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectivity, selectivity};
 use crate::error::PlannerError;
+use crate::index::{IndexDescriptor, IndexRegistry, index_pathkeys};
 use crate::plan::{
-    DeletePlan, Filter, HashAggregate, HashJoin, InsertPlan, Limit, NestedLoopJoin, NodeStats,
-    Plan, PlanColumn, Project, ResultPlan, SeqScan, Sort, UpdatePlan, ValuesPlan, concat_schema,
-    schema_width,
+    AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, HashAggregate, HashJoin,
+    IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, NestedLoopJoin, NodeStats, Plan,
+    PlanColumn, Project, ResultPlan, SeqScan, SetOpPlan, Sort, SubPlan, SubqueryScan, Unique,
+    UpdatePlan, ValuesPlan, concat_schema, schema_width,
 };
 use crate::query::{
-    Assignment, DeleteQuery, Expr, InsertQuery, InsertSource, JoinTree, JoinType, Query,
-    RangeTblEntry, SelectQuery, TargetEntry, UpdateQuery,
+    Assignment, DeleteQuery, Expr, InsertQuery, InsertSource, JoinTree, JoinType, OpKind, Query,
+    RangeTblEntry, SelectQuery, TargetEntry, UpdateQuery, Var,
 };
 
 /// A planner bound to one catalog and cost model.
@@ -37,28 +39,73 @@ use crate::query::{
 pub struct Planner<'a> {
     catalog: &'a Catalog,
     model: CostModel,
+    indexes: Option<&'a IndexRegistry>,
 }
 
 impl<'a> Planner<'a> {
     /// Creates a planner with the default cost model.
+    ///
+    /// Indexes are taken from the catalog on demand.
     #[must_use]
     pub fn new(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
             model: CostModel::new(),
+            indexes: None,
         }
     }
 
     /// Creates a planner with an explicit cost model.
     #[must_use]
     pub fn with_cost_model(catalog: &'a Catalog, model: CostModel) -> Self {
-        Self { catalog, model }
+        Self {
+            catalog,
+            model,
+            indexes: None,
+        }
+    }
+
+    /// Creates a planner that reads index metadata from `indexes` instead of
+    /// the catalog.
+    #[must_use]
+    pub fn with_indexes(catalog: &'a Catalog, indexes: &'a IndexRegistry) -> Self {
+        Self {
+            catalog,
+            model: CostModel::new(),
+            indexes: Some(indexes),
+        }
+    }
+
+    /// Creates a planner with explicit indexes and cost model.
+    #[must_use]
+    pub fn with_indexes_and_cost_model(
+        catalog: &'a Catalog,
+        indexes: &'a IndexRegistry,
+        model: CostModel,
+    ) -> Self {
+        Self {
+            catalog,
+            model,
+            indexes: Some(indexes),
+        }
     }
 
     /// Returns the cost model in use.
     #[must_use]
     pub const fn cost_model(&self) -> &CostModel {
         &self.model
+    }
+
+    /// Returns the index descriptors usable for `relation`.
+    fn indexes_for(&self, relation: rusty_catalog::Oid) -> Vec<IndexDescriptor> {
+        match self.indexes {
+            Some(registry) => registry.for_relation(relation).cloned().collect(),
+            None => self
+                .catalog
+                .indexes_on(relation)
+                .filter_map(|entry| IndexDescriptor::from_entry(self.catalog, entry))
+                .collect(),
+        }
     }
 
     /// Plans one analyzed query.
@@ -81,25 +128,54 @@ impl<'a> Planner<'a> {
     // -----------------------------------------------------------------------
 
     fn plan_select(&self, query: &SelectQuery) -> Result<Plan, PlannerError> {
-        let mut plan = self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause);
+        if let Some(set_op) = &query.set_op {
+            let mut plan = self.plan_set_operation(set_op)?;
+            if !query.sort_clause.is_empty() {
+                plan = self.plan_sort(plan, &query.sort_clause);
+            }
+            if query.limit.is_some() || query.offset.is_some() {
+                plan = self.plan_limit(plan, query.limit, query.offset.unwrap_or(0));
+            }
+            return self.wrap_subplans(plan, query, &None);
+        }
+        let needed = needed_columns(query);
+        let (where_clause, semi_joins) = extract_semi_joins(&query.where_clause);
+        let mut plan =
+            self.plan_from_where(&query.rtable, &query.jointree, &where_clause, Some(&needed))?;
+        for semi_join in &semi_joins {
+            plan = self.plan_semi_join(plan, semi_join)?;
+        }
 
         plan = self.plan_aggregation(plan, query);
 
-        if query.distinct {
+        if query.distinct && query.distinct_on.is_empty() {
             plan = self.plan_distinct(plan, &query.target_list);
         }
 
         plan = self.plan_project(plan, &query.target_list);
 
-        if !query.sort_clause.is_empty() {
-            plan = self.plan_sort(plan, &query.sort_clause);
+        if query.distinct_on.is_empty() {
+            if !query.sort_clause.is_empty()
+                && !crate::index::pathkeys_satisfy(&plan.pathkeys(), &query.sort_clause)
+            {
+                plan = self.plan_sort(plan, &query.sort_clause);
+            }
+        } else {
+            let sort_keys = distinct_sort_keys(query);
+            plan = self.plan_sort(plan, &sort_keys);
+            let unique_keys = sort_keys
+                .iter()
+                .take(query.distinct_on.len())
+                .cloned()
+                .collect::<Vec<_>>();
+            plan = self.plan_unique(plan, &unique_keys);
         }
 
         if query.limit.is_some() || query.offset.is_some() {
             plan = self.plan_limit(plan, query.limit, query.offset.unwrap_or(0));
         }
 
-        Ok(plan)
+        self.wrap_subplans(plan, query, &where_clause)
     }
 
     /// Builds the scan/join/filter part shared by `SELECT`, `UPDATE` and
@@ -109,29 +185,30 @@ impl<'a> Planner<'a> {
         rtable: &[RangeTblEntry],
         jointree: &JoinTree,
         where_clause: &Option<Expr>,
-    ) -> Plan {
+        needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+    ) -> Result<Plan, PlannerError> {
         let parts = self.classify(rtable, jointree, where_clause);
-        let scans = self.build_scans(rtable, &parts.scan_filters);
+        let scans = self.build_scans(rtable, &parts.scan_filters, needed)?;
 
         if rtable.is_empty() {
             let filter = combine_conjuncts(parts.top_filters);
             let rows = filter.as_ref().map_or(1.0, selectivity);
-            return Plan::Result(ResultPlan {
+            return Ok(Plan::Result(ResultPlan {
                 one_row: true,
                 filter,
                 target_list: Vec::new(),
                 schema: Vec::new(),
                 stats: NodeStats::new(Cost::new(0.0, self.model.cpu_tuple_cost * rows), rows, 0),
-            });
+            }));
         }
 
         if parts.has_outer {
             let base = self.plan_direct_tree(jointree, &scans);
-            return apply_filters(base, parts.top_filters, &self.model);
+            return Ok(apply_filters(base, parts.top_filters, &self.model));
         }
 
         let base = self.plan_inner_joins(&scans, &parts.join_predicates);
-        apply_filters(base, parts.top_filters, &self.model)
+        Ok(apply_filters(base, parts.top_filters, &self.model))
     }
 
     fn classify(
@@ -197,33 +274,300 @@ impl<'a> Planner<'a> {
         &self,
         rtable: &[RangeTblEntry],
         scan_filters: &BTreeMap<usize, Vec<Expr>>,
-    ) -> BTreeMap<usize, Plan> {
+        needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+    ) -> Result<BTreeMap<usize, Plan>, PlannerError> {
         let mut scans = BTreeMap::new();
         for rte in rtable {
-            let filter = scan_filters
+            let filters = scan_filters
                 .get(&rte.rte_index)
-                .and_then(|filters| combine_conjuncts(filters.clone()));
-            let relation_stats = self.relation_stats(rte);
-            let select = filter.as_ref().map_or(1.0, selectivity);
-            let cost = self.model.seq_scan(relation_stats, select);
-            let rows = relation_stats.tuples * select;
-            let schema: Vec<PlanColumn> = rte
-                .columns
-                .iter()
-                .map(|column| PlanColumn::new(&column.name, column.type_oid))
-                .collect();
-            let plan = Plan::SeqScan(SeqScan {
-                rte_index: rte.rte_index,
-                alias: rte.alias.clone(),
-                relation_name: rte.relation_name.clone(),
-                relation_oid: rte.relation_oid,
-                filter,
-                schema,
-                stats: NodeStats::new(cost, rows, relation_stats.width),
-            });
+                .cloned()
+                .unwrap_or_default();
+            let plan = self.best_scan(rte, filters, needed)?;
             scans.insert(rte.rte_index, plan);
         }
-        scans
+        Ok(scans)
+    }
+
+    /// Chooses the cheapest access path for one relation: sequential scan,
+    /// index scan, index-only scan or bitmap index + bitmap heap scan.
+    fn best_scan(
+        &self,
+        rte: &RangeTblEntry,
+        filters: Vec<Expr>,
+        needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+    ) -> Result<Plan, PlannerError> {
+        if rte.subquery.is_some() {
+            return self.subquery_scan(rte, filters);
+        }
+        let relation_stats = self.relation_stats(rte);
+        let schema: Vec<PlanColumn> = rte
+            .columns
+            .iter()
+            .map(|column| PlanColumn::new(&column.name, column.type_oid))
+            .collect();
+        let seq_filter = combine_conjuncts(filters.clone());
+        let seq_select = seq_filter.as_ref().map_or(1.0, selectivity);
+        let mut seq_cost = self.model.seq_scan(relation_stats, seq_select);
+        if !self.model.enable_seqscan {
+            seq_cost.total += DISABLE_PATH_COST;
+        }
+        let mut best_cost = seq_cost;
+        let mut best_plan = Plan::SeqScan(SeqScan {
+            rte_index: rte.rte_index,
+            alias: rte.alias.clone(),
+            relation_name: rte.relation_name.clone(),
+            relation_oid: rte.relation_oid,
+            filter: seq_filter,
+            schema: schema.clone(),
+            stats: NodeStats::new(
+                seq_cost,
+                relation_stats.tuples * seq_select,
+                relation_stats.width,
+            ),
+        });
+
+        for index in self.indexes_for(rte.relation_oid) {
+            // Partial indexes need their predicate proven first; until that is
+            // implemented they are ignored rather than used unsafely.
+            if index.predicate.is_some() {
+                continue;
+            }
+            let Some(matched) = match_index(&index, rte.rte_index, &filters) else {
+                continue;
+            };
+            let remaining: Vec<Expr> = filters
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !matched.used.contains(position))
+                .map(|(_, expr)| expr.clone())
+                .collect();
+            let residual = combine_conjuncts(remaining);
+            let residual_select = residual.as_ref().map_or(1.0, selectivity);
+            let index_rows = relation_stats.tuples * matched.selectivity;
+            let output_rows = index_rows * residual_select;
+            let pathkeys =
+                index_pathkeys(&index, rte.rte_index, &rte.alias, matched.equality_prefix);
+
+            if self.model.enable_indexscan {
+                let mut cost =
+                    self.model
+                        .index_scan(relation_stats, matched.selectivity, index.correlation);
+                cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
+                let plan = Plan::IndexScan(IndexScan {
+                    rte_index: rte.rte_index,
+                    alias: rte.alias.clone(),
+                    relation_name: rte.relation_name.clone(),
+                    relation_oid: rte.relation_oid,
+                    index_name: index.name.clone(),
+                    index_oid: index.oid,
+                    index_cond: matched.conditions.clone(),
+                    filter: residual.clone(),
+                    pathkeys: pathkeys.clone(),
+                    schema: schema.clone(),
+                    stats: NodeStats::new(cost, output_rows, relation_stats.width),
+                });
+                if cost.total < best_cost.total {
+                    best_cost = cost;
+                    best_plan = plan;
+                }
+
+                if index_covers(needed, rte.rte_index, &index) {
+                    let mut cost = self
+                        .model
+                        .index_only_scan(relation_stats, matched.selectivity);
+                    cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
+                    let plan = Plan::IndexOnlyScan(IndexOnlyScan {
+                        rte_index: rte.rte_index,
+                        alias: rte.alias.clone(),
+                        relation_name: rte.relation_name.clone(),
+                        relation_oid: rte.relation_oid,
+                        index_name: index.name.clone(),
+                        index_oid: index.oid,
+                        index_cond: matched.conditions.clone(),
+                        filter: residual.clone(),
+                        pathkeys,
+                        heap_fetches: index_rows * 0.1,
+                        schema: schema.clone(),
+                        stats: NodeStats::new(cost, output_rows, relation_stats.width),
+                    });
+                    if cost.total < best_cost.total {
+                        best_cost = cost;
+                        best_plan = plan;
+                    }
+                }
+            }
+
+            if self.model.enable_bitmapscan {
+                let bitmap_cost = self.model.bitmap_index(relation_stats, matched.selectivity);
+                let mut heap_cost = self.model.bitmap_heap(
+                    bitmap_cost,
+                    relation_stats,
+                    matched.selectivity,
+                    index.correlation,
+                );
+                heap_cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
+                let index_plan = Plan::BitmapIndexScan(BitmapIndexScan {
+                    index_name: index.name.clone(),
+                    index_oid: index.oid,
+                    index_cond: matched.conditions.clone(),
+                    stats: NodeStats::new(bitmap_cost, index_rows, 0),
+                });
+                let plan = Plan::BitmapHeapScan(BitmapHeapScan {
+                    input: Box::new(index_plan),
+                    alias: rte.alias.clone(),
+                    relation_name: rte.relation_name.clone(),
+                    relation_oid: rte.relation_oid,
+                    recheck_cond: combine_conjuncts(matched.conditions.clone()),
+                    filter: residual,
+                    schema: schema.clone(),
+                    stats: NodeStats::new(heap_cost, output_rows, relation_stats.width),
+                });
+                if heap_cost.total < best_cost.total {
+                    best_cost = heap_cost;
+                    best_plan = plan;
+                }
+            }
+        }
+        Ok(best_plan)
+    }
+
+    /// Plans a range-table entry that is a subquery in `FROM`.
+    ///
+    /// Predicates are pushed into the subquery only when it is a plain
+    /// `SELECT` (no set operation, grouping, `HAVING`, `DISTINCT`, `LIMIT` or
+    /// `OFFSET`), none of its target expressions is an aggregate, and the
+    /// predicate is a simple comparison/`IS NULL` on one of its output
+    /// columns. Otherwise the predicate is evaluated above the subquery.
+    fn subquery_scan(&self, rte: &RangeTblEntry, filters: Vec<Expr>) -> Result<Plan, PlannerError> {
+        let subquery = rte
+            .subquery
+            .as_ref()
+            .expect("subquery_scan is only called for subquery entries");
+        let (subquery, remaining) = pushdown_into_subquery(rte.rte_index, subquery, &filters);
+        let subplan = self.plan_select(&subquery)?;
+        let schema: Vec<PlanColumn> = rte
+            .columns
+            .iter()
+            .map(|column| PlanColumn::new(&column.name, column.type_oid))
+            .collect();
+        let width = schema_width(&schema).max(1);
+        let residual = combine_conjuncts(remaining);
+        let residual_select = residual.as_ref().map_or(1.0, selectivity);
+        let rows = subplan.rows() * residual_select;
+        let cost = Cost::new(
+            subplan.startup_cost(),
+            subplan.total_cost() + rows * self.model.cpu_tuple_cost,
+        );
+        Ok(Plan::SubqueryScan(SubqueryScan {
+            alias: rte.alias.clone(),
+            subplan: Box::new(subplan),
+            filter: residual,
+            schema,
+            stats: NodeStats::new(cost, rows, width),
+        }))
+    }
+
+    /// Turns an uncorrelated `IN (SELECT ...)`/`NOT IN (SELECT ...)` into a
+    /// hash semi/anti join.
+    ///
+    /// `NOT IN` becomes an anti join; this does not add the null-aware test a
+    /// full SQL implementation needs when the subquery can produce `NULL`.
+    fn plan_semi_join(&self, outer: Plan, semi_join: &SemiJoin) -> Result<Plan, PlannerError> {
+        let inner = self.plan_select(&semi_join.subquery)?;
+        let inner_key = semi_join.subquery.target_list[0].expr.clone();
+        let join_type = if semi_join.negated {
+            JoinType::Anti
+        } else {
+            JoinType::Semi
+        };
+        let match_fraction = (inner.rows() / outer.rows().max(1.0)).clamp(0.0, 1.0);
+        let rows = match join_type {
+            JoinType::Semi => outer.rows() * match_fraction,
+            _ => outer.rows() * (1.0 - match_fraction),
+        };
+        let selectivity = match_fraction.max(crate::cost::MIN_SELECTIVITY);
+        let cost = self.model.hash_join(
+            inner.cost(),
+            outer.cost(),
+            inner.rows(),
+            outer.rows(),
+            selectivity,
+        );
+        let schema = outer.schema().to_vec();
+        let width = outer.width();
+        Ok(Plan::HashJoin(HashJoin {
+            build: Box::new(inner),
+            probe: Box::new(outer),
+            join_type,
+            hash_condition: vec![(semi_join.left.clone(), inner_key)],
+            join_filter: None,
+            schema,
+            stats: NodeStats::new(cost, rows, width),
+        }))
+    }
+
+    /// Attaches uncorrelated subqueries as [`Plan::InitPlan`] and correlated
+    /// ones as [`Plan::SubPlan`] wrappers around the finished plan.
+    fn wrap_subplans(
+        &self,
+        mut plan: Plan,
+        query: &SelectQuery,
+        where_clause: &Option<Expr>,
+    ) -> Result<Plan, PlannerError> {
+        let mut subqueries: Vec<(&SelectQuery, crate::query::SubPlanKind)> = Vec::new();
+        for entry in &query.target_list {
+            entry.expr.collect_subqueries(&mut subqueries);
+        }
+        if let Some(where_clause) = where_clause {
+            where_clause.collect_subqueries(&mut subqueries);
+        }
+        if let Some(having) = &query.having {
+            having.collect_subqueries(&mut subqueries);
+        }
+        for clause in &query.sort_clause {
+            clause.expr.collect_subqueries(&mut subqueries);
+        }
+        for expr in &query.distinct_on {
+            expr.collect_subqueries(&mut subqueries);
+        }
+
+        for (index, (subquery, kind)) in subqueries.iter().enumerate().rev() {
+            let subplan = self.plan_select(subquery)?;
+            let (correlated, params) = subquery_correlation(subquery);
+            let multiplier = if correlated {
+                plan.rows().max(1.0)
+            } else {
+                1.0
+            };
+            let stats = NodeStats::new(
+                Cost::new(
+                    plan.startup_cost() + subplan.startup_cost(),
+                    plan.total_cost() + subplan.total_cost() * multiplier,
+                ),
+                plan.rows(),
+                plan.width(),
+            );
+            let id = index + 1;
+            plan = if correlated {
+                Plan::SubPlan(SubPlan {
+                    id,
+                    kind: *kind,
+                    subplan: Box::new(subplan),
+                    params,
+                    parent: Box::new(plan),
+                    stats,
+                })
+            } else {
+                Plan::InitPlan(InitPlan {
+                    id,
+                    kind: *kind,
+                    subplan: Box::new(subplan),
+                    parent: Box::new(plan),
+                    stats,
+                })
+            };
+        }
+        Ok(plan)
     }
 
     fn relation_stats(&self, rte: &RangeTblEntry) -> RelationStats {
@@ -547,7 +891,7 @@ impl<'a> Planner<'a> {
                     JoinType::Left => rows.max(left.rows()),
                     JoinType::Right => rows.max(right.rows()),
                     JoinType::Full => rows.max(left.rows().max(right.rows())),
-                    JoinType::Inner | JoinType::Cross => rows,
+                    JoinType::Inner | JoinType::Cross | JoinType::Semi | JoinType::Anti => rows,
                 };
                 let join_type = match node.join_type {
                     JoinType::Cross => JoinType::Inner,
@@ -616,6 +960,57 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn plan_set_operation(
+        &self,
+        set_op: &crate::query::SetOperation,
+    ) -> Result<Plan, PlannerError> {
+        let left = self.plan_select(&set_op.left)?;
+        let right = self.plan_select(&set_op.right)?;
+        let schema: Vec<PlanColumn> = set_op
+            .target_list
+            .iter()
+            .map(|entry| PlanColumn::new(entry.name.clone(), entry.type_oid()))
+            .collect();
+        let width = schema_width(&schema).max(1);
+        let input_rows = left.rows() + right.rows();
+        if set_op.op == crate::query::SetOperationKind::Union && set_op.all {
+            let rows = input_rows;
+            let cost = Cost::new(
+                left.startup_cost(),
+                left.total_cost() + right.total_cost() + rows * self.model.cpu_tuple_cost,
+            );
+            return Ok(Plan::Append(AppendPlan {
+                inputs: vec![left, right],
+                schema,
+                stats: NodeStats::new(cost, rows, width),
+            }));
+        }
+        let rows = match set_op.op {
+            crate::query::SetOperationKind::Union => {
+                estimate_groups(input_rows, set_op.target_list.len())
+            }
+            crate::query::SetOperationKind::Intersect => {
+                (left.rows().min(right.rows()) * 0.5).max(0.0)
+            }
+            crate::query::SetOperationKind::Except => (left.rows() * 0.5).max(0.0),
+        };
+        let cost = Cost::new(
+            left.startup_cost() + right.startup_cost(),
+            left.total_cost()
+                + right.total_cost()
+                + input_rows * self.model.cpu_operator_cost
+                + rows * self.model.cpu_tuple_cost,
+        );
+        Ok(Plan::SetOp(SetOpPlan {
+            op: set_op.op,
+            all: set_op.all,
+            left: Box::new(left),
+            right: Box::new(right),
+            schema,
+            stats: NodeStats::new(cost, rows, width),
+        }))
+    }
+
     fn plan_aggregation(&self, plan: Plan, query: &SelectQuery) -> Plan {
         let mut aggregates = Vec::new();
         for entry in &query.target_list {
@@ -625,11 +1020,8 @@ impl<'a> Planner<'a> {
             having.collect_aggregates(&mut aggregates);
         }
 
-        if query.group_by.is_empty() && aggregates.is_empty() {
-            return match &query.having {
-                Some(having) => apply_filters(plan, vec![having.clone()], &self.model),
-                None => plan,
-            };
+        if query.group_by.is_empty() && aggregates.is_empty() && query.having.is_none() {
+            return plan;
         }
 
         let groups = if query.group_by.is_empty() {
@@ -679,6 +1071,22 @@ impl<'a> Planner<'a> {
             aggregates: Vec::new(),
             schema,
             stats: NodeStats::new(cost, groups, width),
+        })
+    }
+
+    fn plan_unique(&self, plan: Plan, keys: &[crate::query::SortGroupClause]) -> Plan {
+        let rows = estimate_groups(plan.rows(), keys.len());
+        let cost = Cost::new(
+            plan.startup_cost(),
+            plan.total_cost() + plan.rows() * self.model.cpu_operator_cost,
+        );
+        let schema = plan.schema().to_vec();
+        let width = plan.width();
+        Plan::Unique(Unique {
+            input: Box::new(plan),
+            keys: keys.to_vec(),
+            schema,
+            stats: NodeStats::new(cost, rows, width),
         })
     }
 
@@ -778,7 +1186,8 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_update(&self, query: &UpdateQuery) -> Result<Plan, PlannerError> {
-        let input = self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause);
+        let input =
+            self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause, None)?;
         let rows = input.rows();
         let width = input.width();
         let cost = self.model.modify_table(input.cost(), rows);
@@ -794,7 +1203,8 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_delete(&self, query: &DeleteQuery) -> Result<Plan, PlannerError> {
-        let input = self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause);
+        let input =
+            self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause, None)?;
         let rows = input.rows();
         let width = input.width();
         let cost = self.model.modify_table(input.cost(), rows);
@@ -982,6 +1392,35 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
         Plan::SeqScan(scan) => {
             out.insert(scan.rte_index);
         }
+        Plan::IndexScan(scan) => {
+            out.insert(scan.rte_index);
+        }
+        Plan::IndexOnlyScan(scan) => {
+            out.insert(scan.rte_index);
+        }
+        Plan::BitmapIndexScan(_) => {}
+        Plan::BitmapHeapScan(node) => {
+            collect_plan_rtes(&node.input, out);
+        }
+        Plan::SubqueryScan(node) => collect_plan_rtes(&node.subplan, out),
+        Plan::Unique(node) => collect_plan_rtes(&node.input, out),
+        Plan::SetOp(node) => {
+            collect_plan_rtes(&node.left, out);
+            collect_plan_rtes(&node.right, out);
+        }
+        Plan::Append(node) => {
+            for input in &node.inputs {
+                collect_plan_rtes(input, out);
+            }
+        }
+        Plan::SubPlan(node) => {
+            collect_plan_rtes(&node.subplan, out);
+            collect_plan_rtes(&node.parent, out);
+        }
+        Plan::InitPlan(node) => {
+            collect_plan_rtes(&node.subplan, out);
+            collect_plan_rtes(&node.parent, out);
+        }
         Plan::Filter(node) => collect_plan_rtes(&node.input, out),
         Plan::Project(node) => collect_plan_rtes(&node.input, out),
         Plan::Sort(node) => collect_plan_rtes(&node.input, out),
@@ -1000,6 +1439,387 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
         Plan::Delete(node) => collect_plan_rtes(&node.input, out),
         Plan::Result(_) | Plan::Values(_) => {}
     }
+}
+
+/// Sort keys for `DISTINCT ON`: the query's `ORDER BY` when present (which
+/// analysis has already validated to start with the `DISTINCT ON`
+/// expressions), otherwise the `DISTINCT ON` expressions in ascending order.
+fn distinct_sort_keys(query: &SelectQuery) -> Vec<crate::query::SortGroupClause> {
+    if !query.sort_clause.is_empty() {
+        return query.sort_clause.clone();
+    }
+    query
+        .distinct_on
+        .iter()
+        .map(|expr| crate::query::SortGroupClause {
+            expr: expr.clone(),
+            ascending: true,
+            nulls_first: false,
+        })
+        .collect()
+}
+
+const DISABLE_PATH_COST: f64 = 1.0e10;
+
+/// Columns referenced by a query, as `(range-table index, attribute number)`.
+fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
+    let mut vars = Vec::new();
+    for entry in &query.target_list {
+        entry.expr.collect_vars(&mut vars);
+    }
+    if let Some(where_clause) = &query.where_clause {
+        where_clause.collect_vars(&mut vars);
+    }
+    for expr in &query.group_by {
+        expr.collect_vars(&mut vars);
+    }
+    if let Some(having) = &query.having {
+        having.collect_vars(&mut vars);
+    }
+    for clause in &query.sort_clause {
+        clause.expr.collect_vars(&mut vars);
+    }
+    for expr in &query.distinct_on {
+        expr.collect_vars(&mut vars);
+    }
+    vars.into_iter()
+        .map(|var| (var.varno, var.varattno))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexOpClass {
+    Equality,
+    Range,
+}
+
+struct IndexMatch {
+    conditions: Vec<Expr>,
+    used: Vec<usize>,
+    equality_prefix: usize,
+    selectivity: f64,
+}
+
+/// Matches `filters` against the leading columns of `index`.
+///
+/// Equality conditions are consumed first, then `IN` lists, then one range
+/// condition; matching stops at the first column without a condition.
+fn match_index(index: &IndexDescriptor, rte_index: usize, filters: &[Expr]) -> Option<IndexMatch> {
+    let mut used = Vec::new();
+    let mut conditions = Vec::new();
+    let mut selectivity = 1.0;
+    let mut equality_prefix = 0;
+
+    for column in &index.columns {
+        if let Some(found) = find_index_filter(
+            filters,
+            &used,
+            rte_index,
+            column.attnum,
+            IndexOpClass::Equality,
+        ) {
+            used.push(found);
+            conditions.push(filters[found].clone());
+            selectivity *= crate::cost::DEFAULT_EQ_SEL;
+            equality_prefix += 1;
+            continue;
+        }
+        if let Some((found, count)) = find_in_list(filters, &used, rte_index, column.attnum) {
+            used.push(found);
+            conditions.push(filters[found].clone());
+            selectivity *= (count as f64 * crate::cost::DEFAULT_EQ_SEL).min(1.0);
+            equality_prefix += 1;
+            continue;
+        }
+        if let Some(found) = find_index_filter(
+            filters,
+            &used,
+            rte_index,
+            column.attnum,
+            IndexOpClass::Range,
+        ) {
+            used.push(found);
+            conditions.push(filters[found].clone());
+            selectivity *= crate::cost::DEFAULT_INEQ_SEL;
+            break;
+        }
+        break;
+    }
+
+    if conditions.is_empty() {
+        None
+    } else {
+        Some(IndexMatch {
+            conditions,
+            used,
+            equality_prefix,
+            selectivity: crate::cost::clamp_selectivity(selectivity),
+        })
+    }
+}
+
+fn find_index_filter(
+    filters: &[Expr],
+    used: &[usize],
+    rte_index: usize,
+    attnum: i16,
+    class: IndexOpClass,
+) -> Option<usize> {
+    filters
+        .iter()
+        .enumerate()
+        .find(|(position, expr)| {
+            !used.contains(position) && index_condition_matches(expr, rte_index, attnum, class)
+        })
+        .map(|(position, _)| position)
+}
+
+fn index_condition_matches(
+    expr: &Expr,
+    rte_index: usize,
+    attnum: i16,
+    class: IndexOpClass,
+) -> bool {
+    let Expr::Op {
+        op, left, right, ..
+    } = expr
+    else {
+        return false;
+    };
+    let operator_ok = match class {
+        IndexOpClass::Equality => *op == OpKind::Eq,
+        IndexOpClass::Range => matches!(op, OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq),
+    };
+    operator_ok
+        && ((is_column(left, rte_index, attnum) && is_constant_like(right))
+            || (is_column(right, rte_index, attnum) && is_constant_like(left)))
+}
+
+fn find_in_list(
+    filters: &[Expr],
+    used: &[usize],
+    rte_index: usize,
+    attnum: i16,
+) -> Option<(usize, usize)> {
+    filters.iter().enumerate().find_map(|(position, expr)| {
+        if used.contains(&position) {
+            return None;
+        }
+        match expr {
+            Expr::InList { expr, list, .. }
+                if is_column(expr, rte_index, attnum) && !list.is_empty() =>
+            {
+                Some((position, list.len()))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn is_column(expr: &Expr, rte_index: usize, attnum: i16) -> bool {
+    matches!(
+        expr,
+        Expr::Var(var) if var.varlevelsup == 0 && var.varno == rte_index && var.varattno == attnum
+    )
+}
+
+/// A condition operand usable as an index key: it must not depend on any
+/// relation (a constant, parameter or immutable expression).
+fn is_constant_like(expr: &Expr) -> bool {
+    expr.referenced_rtes().is_empty()
+}
+
+fn index_covers(
+    needed: Option<&BTreeSet<(usize, i16)>>,
+    rte_index: usize,
+    index: &IndexDescriptor,
+) -> bool {
+    let Some(needed) = needed else {
+        return false;
+    };
+    needed
+        .iter()
+        .filter(|(rte, _)| *rte == rte_index)
+        .all(|(_, attnum)| index.columns.iter().any(|column| column.attnum == *attnum))
+}
+
+/// An `IN (SELECT ...)` predicate converted into a semi/anti join.
+struct SemiJoin {
+    left: Expr,
+    subquery: SelectQuery,
+    negated: bool,
+}
+
+/// Splits `IN (SELECT ...)` conjuncts that can become semi/anti joins out of
+/// the `WHERE` clause.
+fn extract_semi_joins(where_clause: &Option<Expr>) -> (Option<Expr>, Vec<SemiJoin>) {
+    let Some(where_clause) = where_clause else {
+        return (None, Vec::new());
+    };
+    let mut kept = Vec::new();
+    let mut joins = Vec::new();
+    for conjunct in split_conjuncts(where_clause.clone()) {
+        match &conjunct {
+            Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
+                joins.push(SemiJoin {
+                    left: (**expr).clone(),
+                    subquery: (**subquery).clone(),
+                    negated: *negated,
+                });
+            }
+            _ => kept.push(conjunct),
+        }
+    }
+    (combine_conjuncts(kept), joins)
+}
+
+/// Returns `true` when an `IN` subquery is a single-relation, single-column,
+/// ungrouped, unlimited plain select.
+fn semi_joinable(query: &SelectQuery) -> bool {
+    query.set_op.is_none()
+        && query.group_by.is_empty()
+        && query.having.is_none()
+        && !query.distinct
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && query.rtable.len() == 1
+        && query.target_list.len() == 1
+        && matches!(query.jointree, JoinTree::RangeTblRef(_))
+        && query
+            .target_list
+            .iter()
+            .all(|entry| !entry.expr.contains_aggregate())
+}
+
+/// Returns whether a subquery references an enclosing query, and the
+/// level-1 parameters it needs.
+///
+/// Only the subquery's own expressions are inspected; nested subqueries are
+/// planned on their own and report their own parameters.
+fn subquery_correlation(query: &SelectQuery) -> (bool, Vec<Var>) {
+    let mut vars = Vec::new();
+    for entry in &query.target_list {
+        entry.expr.collect_vars(&mut vars);
+    }
+    if let Some(where_clause) = &query.where_clause {
+        where_clause.collect_vars(&mut vars);
+    }
+    for expr in &query.group_by {
+        expr.collect_vars(&mut vars);
+    }
+    if let Some(having) = &query.having {
+        having.collect_vars(&mut vars);
+    }
+    for clause in &query.sort_clause {
+        clause.expr.collect_vars(&mut vars);
+    }
+    for expr in &query.distinct_on {
+        expr.collect_vars(&mut vars);
+    }
+    let correlated = vars.iter().any(|var| var.varlevelsup > 0);
+    let mut params: Vec<Var> = vars
+        .into_iter()
+        .filter(|var| var.varlevelsup == 1)
+        .collect();
+    params.sort_by_key(|var| (var.varno, var.varattno));
+    params.dedup_by_key(|var| (var.varno, var.varattno));
+    (correlated, params)
+}
+
+/// Pushes simple predicates into a plain subquery, returning the rewritten
+/// subquery plus the predicates that could not be pushed.
+fn pushdown_into_subquery(
+    rte_index: usize,
+    subquery: &SelectQuery,
+    filters: &[Expr],
+) -> (SelectQuery, Vec<Expr>) {
+    let mut subquery = subquery.clone();
+    let simple = subquery.set_op.is_none()
+        && subquery.group_by.is_empty()
+        && subquery.having.is_none()
+        && !subquery.distinct
+        && subquery.limit.is_none()
+        && subquery.offset.is_none()
+        && subquery
+            .target_list
+            .iter()
+            .all(|entry| !entry.expr.contains_aggregate());
+    if !simple {
+        return (subquery, filters.to_vec());
+    }
+    let mut remaining = Vec::new();
+    for filter in filters {
+        match pushdown_simple_filter(filter, rte_index, &subquery.target_list) {
+            Some(pushed) => {
+                subquery.where_clause = Some(match subquery.where_clause.take() {
+                    Some(existing) => Expr::Bool {
+                        op: crate::query::BoolOp::And,
+                        args: vec![existing, pushed],
+                    },
+                    None => pushed,
+                });
+            }
+            None => remaining.push(filter.clone()),
+        }
+    }
+    (subquery, remaining)
+}
+
+/// Substitutes one output column of a subquery into a simple predicate.
+fn pushdown_simple_filter(
+    filter: &Expr,
+    rte_index: usize,
+    target_list: &[TargetEntry],
+) -> Option<Expr> {
+    match filter {
+        Expr::Op {
+            op,
+            left,
+            right,
+            result_type,
+        } => {
+            if let Some(replacement) = var_replacement(left, rte_index, target_list) {
+                return Some(Expr::Op {
+                    op: *op,
+                    left: Box::new(replacement),
+                    right: right.clone(),
+                    result_type: *result_type,
+                });
+            }
+            if let Some(replacement) = var_replacement(right, rte_index, target_list) {
+                return Some(Expr::Op {
+                    op: *op,
+                    left: left.clone(),
+                    right: Box::new(replacement),
+                    result_type: *result_type,
+                });
+            }
+            None
+        }
+        Expr::IsNull { expr, negated } => {
+            var_replacement(expr, rte_index, target_list).map(|replacement| Expr::IsNull {
+                expr: Box::new(replacement),
+                negated: *negated,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn var_replacement(expr: &Expr, rte_index: usize, target_list: &[TargetEntry]) -> Option<Expr> {
+    let Expr::Var(var) = expr else {
+        return None;
+    };
+    if var.varno != rte_index || var.varlevelsup != 0 || var.varattno <= 0 {
+        return None;
+    }
+    target_list
+        .get((var.varattno as usize) - 1)
+        .map(|entry| entry.expr.clone())
 }
 
 fn split_conjuncts(expr: Expr) -> Vec<Expr> {

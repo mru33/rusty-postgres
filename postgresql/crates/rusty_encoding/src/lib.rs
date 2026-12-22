@@ -1,0 +1,43 @@
+//! Character encodings, collations, pattern matching and case conversion for
+//! Rusty PostgreSQL.
+//!
+//! This crate is written with the Rust standard library only: no third-party
+//! crates and no `unsafe` code.
+//!
+//! The main pieces are:
+//!
+//! - [`Encoding`] describes a client or database encoding and provides
+//!   conversion to and from UTF-8, validity checks, length measurement,
+//!   byte/character clipping and identifier truncation.
+//! - [`Collation`] abstracts string comparison. [`C`], [`Posix`],
+//!   [`DefaultCollation`] and [`CaseInsensitive`] are provided, and
+//!   [`CollationRegistry`] resolves names the way `pg_collation` does.
+//! - [`like`] and [`like_escape`] implement SQL `LIKE`/`ILIKE` matching with a
+//!   linear dynamic program, so no pattern can cause catastrophic
+//!   backtracking.
+//! - [`lower`], [`upper`] and [`initcap`] provide case conversion.
+//!
+//! ```
+//! use rusty_encoding::{Encoding, convert_from_utf8, convert_to_utf8};
+//!
+//! let bytes = convert_from_utf8("café", Encoding::Latin1).unwrap();
+//! assert_eq!(bytes, b"caf\xe9");
+//! assert_eq!(convert_to_utf8(&bytes, Encoding::Latin1).unwrap(), "café");
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod case;
+mod collation;
+mod encoding;
+mod like;
+
+pub use case::{initcap, lower, upper};
+pub use collation::{C, CaseInsensitive, Collation, CollationRegistry, DefaultCollation, Posix};
+pub use encoding::{
+    Encoding, EncodingError, MAX_IDENTIFIER_BYTES, NAMEDATALEN, char_length, char_length_in,
+    clip_to_bytes, clip_to_chars, convert_from_utf8, convert_to_utf8, is_valid, octet_length,
+    truncate_identifier,
+};
+pub use like::{like, like_escape};

@@ -103,6 +103,7 @@ fn var(varno: usize, attno: i16, name: &str, type_oid: u32) -> Expr {
         relation: format!("r{varno}"),
         name: name.to_owned(),
         var_type: type_oid,
+        varlevelsup: 0,
     })
 }
 
@@ -1232,3 +1233,5 @@ fn missing_provider_is_a_plan_error() {
     let plan = scan(main_oid(), 1, &main_schema());
     assert!(matches!(plan_error(&executor, &plan), ExecError::Plan(_)));
 }
+
+mod extra;

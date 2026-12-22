@@ -1,0 +1,64 @@
+<section class="panel">
+  <header class="panel-head">
+    <h2>Object browser</h2>
+    @if (store.loading()) {
+      <span class="loading" role="status">loading…</span>
+    }
+  </header>
+
+  @if (!store.hasProfile()) {
+    <p class="empty">Connect a profile to browse its database.</p>
+  } @else if (store.error(); as error) {
+    <div class="error-box" role="alert">
+      <p>{{ error.message }}</p>
+      @if (error.sqlstate) {
+        <p class="sqlstate">SQLSTATE {{ error.sqlstate }}</p>
+      }
+      <button type="button" class="retry" (click)="store.refresh()">Retry</button>
+    </div>
+  }
+
+  <ul class="tree" role="tree" aria-label="Database objects">
+    @for (node of store.visibleNodes(); track node.id) {
+      <li
+        role="treeitem"
+        [attr.aria-level]="node.depth + 1"
+        [attr.aria-selected]="node.id === store.selectedId()"
+        [attr.aria-expanded]="node.hasChildren ? node.expanded : null"
+        [attr.aria-busy]="node.loading"
+      >
+        <div class="row" [class.selected]="node.id === store.selectedId()">
+          @if (node.hasChildren) {
+            <button
+              type="button"
+              class="toggle"
+              (click)="store.toggle(node.id)"
+              [attr.aria-label]="(node.expanded ? 'Collapse ' : 'Expand ') + node.label"
+            >
+              {{ node.loading ? '…' : node.expanded ? '▾' : '▸' }}
+            </button>
+          } @else {
+            <span class="toggle spacer" aria-hidden="true"></span>
+          }
+
+          <button
+            type="button"
+            class="entry"
+            [style.padding-left.px]="node.depth * 10"
+            (click)="store.select(node.id)"
+          >
+            <span class="icon" [attr.data-kind]="node.kind" aria-hidden="true">{{ icon(node.kind) }}</span>
+            <span class="label">{{ node.label }}</span>
+            @if (node.detail) {
+              <span class="detail">({{ node.detail }})</span>
+            }
+          </button>
+        </div>
+      </li>
+    } @empty {
+      @if (store.hasProfile() && !store.loading()) {
+        <li class="empty">No objects found.</li>
+      }
+    }
+  </ul>
+</section>

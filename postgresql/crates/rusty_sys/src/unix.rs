@@ -39,6 +39,8 @@ pub const O_TRUNC: CInt = 0o1000;
 pub const O_APPEND: CInt = 0o2000;
 /// `O_CLOEXEC` (Linux).
 pub const O_CLOEXEC: CInt = 0o2000000;
+/// `O_NONBLOCK`
+pub const O_NONBLOCK: CInt = 0o4000;
 
 /// `PROT_READ`
 pub const PROT_READ: CInt = 1;

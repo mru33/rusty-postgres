@@ -1,0 +1,55 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Dashboard</h1>
+      <p class="subtitle">Server status at a glance.</p>
+    </div>
+
+    <div class="controls">
+      <span class="health" [class.ok]="healthy()" [class.bad]="!healthy()">
+        <span class="dot" aria-hidden="true"></span>
+        {{ healthy() ? 'healthy' : 'degraded' }}
+      </span>
+
+      <label class="interval">
+        <span>Refresh</span>
+        <select
+          #intervalSelect
+          [value]="intervalSeconds()"
+          (change)="setIntervalSeconds(intervalSelect.value)"
+          aria-label="Refresh interval"
+        >
+          <option value="5">5s</option>
+          <option value="15">15s</option>
+          <option value="30">30s</option>
+          <option value="60">60s</option>
+        </select>
+      </label>
+
+      <button type="button" (click)="refresh()" [disabled]="loading()">
+        {{ loading() ? 'Refreshing…' : 'Refresh' }}
+      </button>
+    </div>
+  </header>
+
+  @if (error(); as failure) {
+    <div class="error" role="alert">
+      <span>{{ failure.message }}</span>
+      @if (failure.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
+      }
+    </div>
+  }
+
+  <div class="cards">
+    @for (card of cards(); track card.label) {
+      <article class="card" [attr.data-tone]="card.tone ?? 'muted'">
+        <h2>{{ card.label }}</h2>
+        <p class="value">{{ card.value }}</p>
+        @if (card.hint) {
+          <p class="hint">{{ card.hint }}</p>
+        }
+      </article>
+    }
+  </div>
+</section>

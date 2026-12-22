@@ -1,0 +1,35 @@
+<section class="history">
+  <header>
+    <h2>Query history</h2>
+    <button type="button" (click)="clear.emit()" [disabled]="entries().length === 0">
+      Clear
+    </button>
+  </header>
+
+  @if (entries().length === 0) {
+    <p class="empty">Executed queries appear here (also kept in localStorage).</p>
+  } @else {
+    <ul>
+      @for (entry of entries(); track entry.id) {
+        <li>
+          <button type="button" class="entry" (click)="reuse.emit(entry)">
+            <span class="sql">{{ entry.sql }}</span>
+            <span class="meta">
+              <span class="state" [class.bad]="!entry.ok">{{ entry.ok ? 'ok' : 'error' }}</span>
+              @if (entry.command) {
+                <span>{{ entry.command }}</span>
+              }
+              @if (entry.elapsedMs !== undefined) {
+                <span>{{ entry.elapsedMs }} ms</span>
+              }
+              @if (entry.sqlstate) {
+                <span class="sqlstate">{{ entry.sqlstate }}</span>
+              }
+              <span class="time">{{ time(entry.at) }}</span>
+            </span>
+          </button>
+        </li>
+      }
+    </ul>
+  }
+</section>

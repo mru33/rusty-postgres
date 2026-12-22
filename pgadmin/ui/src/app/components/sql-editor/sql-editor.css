@@ -1,41 +1,43 @@
-.panel {
+.editor {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 0.7rem;
   padding: 0.9rem;
   display: flex;
   flex-direction: column;
+  gap: 0.55rem;
+}
+
+.context {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 0.6rem;
 }
 
-.panel-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.75rem;
-}
-
-h2 {
-  font-size: 0.95rem;
-}
-
-.target {
-  padding: 0.1rem 0.5rem;
+.chip {
+  padding: 0.12rem 0.5rem;
   border-radius: 999px;
   background: #fff1ea;
   color: var(--accent-strong);
+  font-family: var(--mono);
   font-size: 0.72rem;
   font-weight: 600;
 }
 
-.target.muted {
+.chip.muted {
   background: #f2f4f7;
   color: var(--muted);
   font-weight: 500;
 }
 
+.shortcut {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
 textarea {
-  min-height: 9rem;
+  min-height: 10rem;
   resize: vertical;
   font-family: var(--mono);
   font-size: 0.85rem;
@@ -55,8 +57,14 @@ textarea {
   font-size: 0.74rem;
 }
 
+.buttons {
+  display: inline-flex;
+  gap: 0.45rem;
+  margin-left: auto;
+}
+
 button {
-  padding: 0.5rem 1.1rem;
+  padding: 0.45rem 1rem;
   border: 0;
   border-radius: 0.45rem;
   background: var(--accent);
@@ -67,4 +75,14 @@ button {
 
 button:hover:not(:disabled) {
   background: var(--accent-strong);
+}
+
+button.secondary {
+  background: #fff;
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+button.secondary:hover {
+  background: #f4f6f9;
 }

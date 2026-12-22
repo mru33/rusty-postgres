@@ -25,7 +25,7 @@ export class Login {
     // Navigate as soon as the session signal flips after a successful login.
     effect(() => {
       if (this.session.authenticated()) {
-        void this.router.navigateByUrl('/workbench');
+        void this.router.navigateByUrl('/dashboard');
       }
     });
   }

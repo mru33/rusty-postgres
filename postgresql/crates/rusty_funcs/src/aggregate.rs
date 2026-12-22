@@ -38,6 +38,9 @@ pub enum AggregateKind {
     BoolOr,
     /// `string_agg(value, delimiter)`: concatenates non-`NULL` values.
     StringAgg,
+    /// `jsonb_agg(expr)`: builds a JSONB array, keeping SQL `NULL` as JSON
+    /// `null`.
+    JsonbAgg,
 }
 
 /// Registers the built-in aggregates.
@@ -248,6 +251,8 @@ enum State {
         first: bool,
         valid: bool,
     },
+    /// Collected JSON values.
+    Jsonb(Vec<rusty_types::json::JsonValue>),
 }
 
 /// A numeric accumulator that widens as needed.
@@ -277,6 +282,7 @@ impl AggregateState {
                 first: true,
                 valid: true,
             },
+            AggregateKind::JsonbAgg => State::Jsonb(Vec::new()),
         };
         Self { kind, state }
     }
@@ -378,6 +384,18 @@ impl AggregateState {
                 buffer.push_str(value);
                 *first = false;
             }
+            State::Jsonb(values) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                let json = rusty_types::jsonb::to_jsonb(value).map_err(|error| match error {
+                    rusty_types::JsonError::Unsupported => {
+                        FuncError::Unsupported("jsonb number is outside the supported range".into())
+                    }
+                    _ => FuncError::InvalidArgument(format!(
+                        "invalid input syntax for type json: \"{value}\""
+                    )),
+                })?;
+                values.push(json.into_value());
+            }
         }
         Ok(())
     }
@@ -419,6 +437,15 @@ impl AggregateState {
                     Ok(Datum::Null)
                 } else {
                     Ok(Datum::Text(buffer))
+                }
+            }
+            State::Jsonb(values) => {
+                if values.is_empty() {
+                    Ok(Datum::Null)
+                } else {
+                    Ok(Datum::Jsonb(
+                        rusty_types::json::JsonValue::Array(values).to_string(),
+                    ))
                 }
             }
         }

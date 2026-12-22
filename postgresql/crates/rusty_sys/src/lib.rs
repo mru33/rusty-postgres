@@ -9,10 +9,32 @@
 #![deny(missing_docs)]
 
 #[cfg(unix)]
+mod event;
+#[cfg(unix)]
+mod mem;
+#[cfg(unix)]
+mod net;
+#[cfg(unix)]
+mod signal;
+#[cfg(unix)]
+mod time;
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]
+pub use event::*;
+#[cfg(unix)]
+pub use mem::*;
+#[cfg(unix)]
+pub use net::*;
+#[cfg(unix)]
+pub use signal::*;
+#[cfg(unix)]
+pub use time::*;
+#[cfg(unix)]
 pub use unix::*;
+
+pub mod simd;
 
 #[cfg(not(unix))]
 compile_error!(

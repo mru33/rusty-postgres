@@ -103,6 +103,7 @@ fn main() -> ExitCode {
         settings,
         variables,
         history_path,
+        watch_limit: None,
     };
     let mut session = Session::new(client, options, config);
 
@@ -166,17 +167,8 @@ fn run_actions(
                     failed = true;
                 }
             },
-            rusty_psql::cli::Action::File(path) => match fs::read_to_string(path) {
-                Ok(contents) => {
-                    let mut cursor = io::Cursor::new(contents);
-                    match session.run_script(&mut cursor, out, err) {
-                        Ok(had_error) => failed |= had_error,
-                        Err(error) => {
-                            let _ = writeln!(err, "psql: error: {error}");
-                            failed = true;
-                        }
-                    }
-                }
+            rusty_psql::cli::Action::File(path) => match session.run_file(path, out, err) {
+                Ok(had_error) => failed |= had_error,
                 Err(error) => {
                     let _ = writeln!(
                         err,

@@ -1,18 +1,91 @@
-<header class="topbar">
-  <a class="brand" routerLink="/">
-    <span class="logo">RP</span>
-    <span>Rusty PostgreSQL</span>
-    <span class="tag">admin</span>
-  </a>
+<a class="skip-link" href="#main-content">Skip to content</a>
 
+<div class="shell" [class.authenticated]="session.authenticated()">
   @if (session.authenticated()) {
-    <div class="session">
-      <span class="user">{{ session.username() }}</span>
-      <button type="button" class="ghost" (click)="signOut()">Sign out</button>
-    </div>
-  }
-</header>
+    <aside id="sidebar" class="sidebar" [class.open]="sidebarOpen()" aria-label="Sidebar">
+      <nav class="nav" aria-label="Primary">
+        <a
+          routerLink="/dashboard"
+          routerLinkActive="active"
+          #dashboardLink="routerLinkActive"
+          [attr.aria-current]="dashboardLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">◧</span>
+          Dashboard
+        </a>
+        <a
+          routerLink="/workbench"
+          routerLinkActive="active"
+          #workbenchLink="routerLinkActive"
+          [attr.aria-current]="workbenchLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">⌘</span>
+          Query tool
+        </a>
+        <a
+          routerLink="/profiles"
+          routerLinkActive="active"
+          #profilesLink="routerLinkActive"
+          [attr.aria-current]="profilesLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">⛁</span>
+          Connections
+        </a>
+      </nav>
 
-<main class="app-main">
-  <router-outlet />
-</main>
+      <p class="sidebar-foot">
+        Rusty PostgreSQL admin
+      </p>
+    </aside>
+  }
+
+  <div class="content-col">
+    <header class="topbar">
+      @if (session.authenticated()) {
+        <button
+          type="button"
+          class="hamburger"
+          (click)="toggleSidebar()"
+          aria-controls="sidebar"
+          [attr.aria-expanded]="sidebarOpen()"
+          aria-label="Toggle navigation"
+        >
+          ☰
+        </button>
+      }
+
+      <a class="brand" routerLink="/">
+        <span class="logo">RP</span>
+        <span>Rusty PostgreSQL</span>
+        <span class="tag">admin</span>
+      </a>
+
+      @if (session.authenticated()) {
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+          <ol>
+            @for (crumb of crumbs(); track crumb.url; let last = $last) {
+              <li>
+                @if (last) {
+                  <span aria-current="page">{{ crumb.label }}</span>
+                } @else {
+                  <a [routerLink]="crumb.url">{{ crumb.label }}</a>
+                }
+              </li>
+            }
+          </ol>
+        </nav>
+
+        <div class="session">
+          <span class="user">{{ session.username() }}</span>
+          <button type="button" class="ghost" (click)="signOut()">Sign out</button>
+        </div>
+      }
+    </header>
+
+    <main id="main-content" class="app-main">
+      <router-outlet />
+    </main>
+  </div>
+</div>
+
+<app-toast-host />

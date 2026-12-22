@@ -24,6 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::engine::Engine;
 use crate::session::{self, ConnectionInfo};
 
 /// How often the accept loops check for shutdown while idle.
@@ -33,6 +34,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) struct ServerState {
     /// Server-wide configuration (each session clones its GUC map).
     pub(crate) config: Config,
+    /// Shared engine, present when the server runs over a data directory.
+    engine: Option<Arc<Engine>>,
     /// Set when the server should stop accepting connections.
     shutdown: Arc<AtomicBool>,
     /// Base for the `BackendKeyData` process id.
@@ -42,13 +45,19 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
-    fn new(config: Config, shutdown: Arc<AtomicBool>) -> Self {
+    fn new(config: Config, shutdown: Arc<AtomicBool>, engine: Option<Arc<Engine>>) -> Self {
         Self {
             config,
+            engine,
             shutdown,
             base_pid: (std::process::id() as i32) & 0x3fff_ffff,
             next_backend: AtomicI32::new(0),
         }
+    }
+
+    /// Returns the shared engine, if this server has a data directory.
+    pub(crate) fn engine(&self) -> Option<Arc<Engine>> {
+        self.engine.clone()
     }
 
     /// Whether a shutdown was requested.
@@ -188,12 +197,18 @@ impl Server {
     /// address cannot be bound, or an address cannot be parsed. Unix socket
     /// failures are logged and ignored (best effort).
     pub fn start(config: Config) -> io::Result<ServerHandle> {
-        if let Some(directory) = config.data_dir() {
-            std::fs::create_dir_all(&directory)?;
-        }
+        let engine = match config.data_dir() {
+            Some(directory) => {
+                std::fs::create_dir_all(&directory)?;
+                Some(Arc::new(
+                    Engine::open(directory).map_err(|error| io::Error::other(error.to_string()))?,
+                ))
+            }
+            None => None,
+        };
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(ServerState::new(config, Arc::clone(&shutdown)));
+        let state = Arc::new(ServerState::new(config, Arc::clone(&shutdown), engine));
         let mut threads = Vec::new();
         let mut local_addr = None;
         let mut port = state.config.port();

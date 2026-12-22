@@ -16,8 +16,10 @@
 //!   `404`/`405` handling.
 //! - [`middleware`]: request ids, security headers, sessions and CSRF checks.
 //! - [`session`]: in-memory sessions with `HttpOnly`/`SameSite=Strict` cookies.
-//! - [`auth`]: the [`PasswordVerifier`] trait and a local
-//!   PBKDF2-HMAC-SHA256 verifier.
+//! - [`auth`]: the [`PasswordVerifier`] trait and a PBKDF2-HMAC-SHA256
+//!   verifier backed by [`rusty_crypto`].
+//! - [`cipher`]: authenticated encryption for stored profile passwords.
+//! - [`ui`]: Angular-build or embedded-shell asset resolution.
 //! - [`connector`]: the [`DatabaseConnector`] seam and its `rusty_client`
 //!   implementation, [`PgConnector`].
 //! - [`profiles`]: connection profiles behind a [`ProfileStore`] trait.
@@ -41,6 +43,7 @@
 pub mod app;
 pub mod assets;
 pub mod auth;
+pub mod cipher;
 pub mod connector;
 pub mod error;
 pub mod hex;
@@ -54,12 +57,15 @@ pub mod router;
 pub mod session;
 #[cfg(test)]
 mod tests;
+pub mod ui;
 
 pub use app::{App, AppServices, Credentials};
 pub use auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+pub use cipher::AeadCipher;
 pub use connector::{ConnectorConfig, DatabaseConnector, PgConnector, QueryColumn, QueryResult};
 pub use error::{Error, Result};
 pub use http::{Method, Request, Response};
 pub use profiles::{ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore};
 pub use router::Router;
 pub use session::{Session, SessionStore};
+pub use ui::UiAssets;

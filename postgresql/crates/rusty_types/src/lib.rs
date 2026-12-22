@@ -8,6 +8,8 @@
 //! * [`oid`] - PostgreSQL type OID constants.
 //! * [`Numeric`] - an arbitrary-precision decimal placeholder backed by an
 //!   `i128` coefficient and an `i16` scale.
+//! * [`json`] - text JSON parsing and rendering.
+//! * [`jsonb`] - canonical JSON values and PostgreSQL JSON operators.
 //! * [`datetime`] - date, time, timestamp, timestamptz and interval values
 //!   using PostgreSQL's 2000-01-01 epoch.
 //! * [`TypeError`] - the error type returned by all fallible conversions.
@@ -20,10 +22,14 @@
 pub mod datetime;
 pub mod datum;
 pub mod error;
+pub mod json;
+pub mod jsonb;
 pub mod numeric;
 pub mod oid;
 
 pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 pub use datum::Datum;
 pub use error::TypeError;
+pub use json::{JsonError, JsonValue};
+pub use jsonb::Jsonb;
 pub use numeric::Numeric;

@@ -24,6 +24,13 @@ members = [
     "postgresql/crates/rusty_exec",
     "postgresql/crates/rusty_crypto",
     "postgresql/crates/rusty_bench",
+    "postgresql/crates/rusty_tls",
+    "postgresql/crates/rusty_regex",
+    "postgresql/crates/rusty_plpgsql",
+    "postgresql/crates/rusty_dump",
+    "postgresql/crates/rusty_encoding",
+    "postgresql/crates/rusty_replication",
+    "postgresql/crates/rusty_vacuum",
 ]
 
 [workspace.package]

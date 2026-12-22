@@ -63,18 +63,39 @@ impl Middleware for RequestId {
 
 /// Adds the baseline security headers to every response.
 ///
-/// - `Content-Security-Policy: default-src 'self'`
+/// - `Content-Security-Policy`
 /// - `X-Content-Type-Options: nosniff`
 /// - `Referrer-Policy: no-referrer`
 /// - `X-Frame-Options: DENY`
 ///
 /// No CORS headers are ever added.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SecurityHeaders;
+#[derive(Debug, Clone, Copy)]
+pub struct SecurityHeaders {
+    angular: bool,
+}
+
+impl SecurityHeaders {
+    /// Creates the middleware for either the embedded shell or the Angular
+    /// build.
+    pub fn new(angular: bool) -> Self {
+        Self { angular }
+    }
+
+    /// Whether the tightened Angular policy is used.
+    pub fn angular(&self) -> bool {
+        self.angular
+    }
+}
+
+impl Default for SecurityHeaders {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
 
 impl Middleware for SecurityHeaders {
     fn response(&self, _request: &Request, response: &mut Response) {
-        for (name, value) in security_headers() {
+        for (name, value) in security_headers(self.angular) {
             if !response.has_header(name) {
                 response.set_header(name, value);
             }
@@ -82,10 +103,36 @@ impl Middleware for SecurityHeaders {
     }
 }
 
+/// Content Security Policy for the embedded shell.
+pub const CSP_EMBEDDED: &str = "default-src 'self'";
+
+/// Content Security Policy for the Angular build.
+///
+/// Every directive is deliberate:
+///
+/// - `default-src 'self'`: fallback for unlisted directives, same origin only.
+/// - `script-src 'self'`: same-origin scripts only; no inline scripts, no
+///   `eval` and no `unsafe-eval`.
+/// - `style-src 'self' 'unsafe-inline'`: same-origin stylesheets plus the
+///   inline styles Angular injects for component views. Inline styles cannot
+///   execute script.
+/// - `img-src 'self' data:`: same-origin images plus small inline `data:` URIs.
+/// - `font-src 'self'`: icon and font files from the UI build.
+/// - `connect-src 'self'`: `fetch`/XHR only to this server's API.
+/// - `object-src 'none'`: no plugins or embedded objects.
+/// - `base-uri 'self'`: a injected `<base>` cannot retarget relative URLs.
+/// - `form-action 'self'`: forms may only submit back to this origin.
+/// - `frame-ancestors 'none'`: the UI cannot be framed, complementing
+///   `X-Frame-Options: DENY`.
+pub const CSP_ANGULAR: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 /// The security headers applied to every response.
-pub fn security_headers() -> [(&'static str, &'static str); 4] {
+pub fn security_headers(angular: bool) -> [(&'static str, &'static str); 4] {
     [
-        ("Content-Security-Policy", "default-src 'self'"),
+        (
+            "Content-Security-Policy",
+            if angular { CSP_ANGULAR } else { CSP_EMBEDDED },
+        ),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"),
         ("X-Frame-Options", "DENY"),

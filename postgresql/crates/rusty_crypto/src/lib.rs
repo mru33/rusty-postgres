@@ -16,6 +16,10 @@
 //!   [`hex_decode`], [`ct_eq`], [`random_bytes`], [`zeroize`].
 //! - SCRAM-SHA-256: [`ScramClient`], [`ScramServer`], [`saslprep`],
 //!   [`scram_sha256_verifier`] and the PostgreSQL verifier format.
+//! - Signatures: [`ed25519_sign`]/[`ed25519_verify`] (RFC 8032) and
+//!   [`ecdsa_p256_sign`]/[`ecdsa_p256_verify`] with RFC 6979 nonces.
+//! - Certificates: [`DerReader`], [`parse_certificate`], [`pem_decode`] and
+//!   [`Certificate::verify_self_signature`].
 //!
 //! # Security notes
 //!
@@ -37,28 +41,36 @@
 #![deny(missing_docs)]
 
 mod aead;
+mod bigint;
 mod chacha20;
 mod ct;
+mod der;
+mod ed25519;
 mod encoding;
 mod error;
 mod hmac;
 mod kdf;
 mod md5;
+mod p256;
 mod poly1305;
 mod random;
 mod scram;
 mod sha256;
 mod sha512;
+mod x509;
 mod zeroize;
 
 pub use aead::ChaCha20Poly1305;
 pub use chacha20::{ChaCha20, chacha20_block, chacha20_xor, chacha20_xor_in_place};
 pub use ct::ct_eq;
+pub use der::{DerReader, DerValue, der_sequence, der_tlv};
+pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use encoding::{base64_decode, base64_encode, hex_decode, hex_encode};
 pub use error::CryptoError;
 pub use hmac::{hmac_sha256, hmac_sha512};
 pub use kdf::{hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract, pbkdf2_hmac_sha256};
 pub use md5::Md5;
+pub use p256::{ecdsa_p256_public_key, ecdsa_p256_sign, ecdsa_p256_verify};
 pub use poly1305::poly1305;
 pub use random::{random_array, random_bytes};
 pub use scram::{
@@ -68,4 +80,8 @@ pub use scram::{
 };
 pub use sha256::Sha256;
 pub use sha512::Sha512;
+pub use x509::{
+    Certificate, KeyAlgorithm, Rdn, oid_to_string, parse_certificate, parse_certificate_pem,
+    pem_decode, rdn_value,
+};
 pub use zeroize::zeroize;

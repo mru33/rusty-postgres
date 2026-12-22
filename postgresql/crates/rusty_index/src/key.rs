@@ -1,8 +1,8 @@
 //! Key comparison.
 //!
-//! Index keys are stored as raw bytes so the on-page format matches future
+//! Index keys are stored as raw bytes so the on-page format matches
 //! PostgreSQL-style tuple keys. Ordering is supplied by a [`KeyComparator`]
-//! instead of being baked into the storage, which lets a later version plug in
+//! instead of being baked into the storage, which lets callers plug in
 //! collations or type-aware binary comparisons without changing the tree.
 
 use std::cmp::Ordering;

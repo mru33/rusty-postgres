@@ -45,7 +45,7 @@ impl Preservation {
                 left: true,
                 right: true,
             },
-            JoinType::Inner | JoinType::Cross => Self {
+            JoinType::Inner | JoinType::Cross | JoinType::Semi | JoinType::Anti => Self {
                 left: false,
                 right: false,
             },

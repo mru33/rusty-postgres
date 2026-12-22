@@ -1,0 +1,126 @@
+import { Component, computed, effect, inject, signal } from '@angular/core';
+import { forkJoin } from 'rxjs';
+import { ApiService } from '../../core/api.service';
+import { toQueryError } from '../../core/api-error';
+import { Health, QueryError, Status } from '../../core/models';
+
+interface Card {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: 'ok' | 'warn' | 'muted';
+}
+
+@Component({
+  selector: 'app-dashboard',
+  templateUrl: './dashboard.html',
+  styleUrl: './dashboard.css',
+})
+export class Dashboard {
+  private readonly api = inject(ApiService);
+
+  protected readonly status = signal<Status | null>(null);
+  protected readonly health = signal<Health | null>(null);
+  protected readonly error = signal<QueryError | null>(null);
+  protected readonly loading = signal(false);
+  protected readonly lastUpdated = signal<Date | null>(null);
+  protected readonly intervalSeconds = signal(15);
+
+  protected readonly healthy = computed(
+    () =>
+      this.health()?.status === 'ok' &&
+      this.status()?.database_connected === true &&
+      this.error() === null,
+  );
+
+  protected readonly cards = computed<Card[]>(() => {
+    const status = this.status();
+    const health = this.health();
+    return [
+      {
+        label: 'Service',
+        value: health?.status ?? 'unknown',
+        hint: health ? `v${health.version}` : 'no health response',
+        tone: health?.status === 'ok' ? 'ok' : 'warn',
+      },
+      {
+        label: 'Database',
+        value: status?.database_connected ? 'connected' : 'offline',
+        hint: status ? `${status.servers} saved profiles` : 'no status response',
+        tone: status?.database_connected ? 'ok' : 'warn',
+      },
+      {
+        label: 'Profiles',
+        value: String(status?.servers ?? 0),
+        hint: 'connection profiles on the server',
+        tone: 'muted',
+      },
+      {
+        label: 'Uptime',
+        value: formatUptime(status?.uptime_seconds ?? 0),
+        hint: 'since server start',
+        tone: 'muted',
+      },
+      {
+        label: 'API version',
+        value: status?.version ?? health?.version ?? '—',
+        hint: 'pgadmin_server',
+        tone: 'muted',
+      },
+      {
+        label: 'Last check',
+        value: this.lastUpdated()?.toLocaleTimeString() ?? 'never',
+        hint: `every ${this.intervalSeconds()}s`,
+        tone: 'muted',
+      },
+    ];
+  });
+
+  constructor() {
+    this.refresh();
+    // The effect owns the polling timer and clears it when the interval changes
+    // or the dashboard is destroyed.
+    effect((onCleanup) => {
+      const seconds = this.intervalSeconds();
+      const timer = setInterval(() => this.refresh(), seconds * 1000);
+      onCleanup(() => clearInterval(timer));
+    });
+  }
+
+  protected refresh(): void {
+    this.loading.set(true);
+    this.error.set(null);
+    forkJoin({ status: this.api.status(), health: this.api.health() }).subscribe({
+      next: ({ status, health }) => {
+        this.status.set(status);
+        this.health.set(health);
+        this.lastUpdated.set(new Date());
+        this.loading.set(false);
+      },
+      error: (error: unknown) => {
+        this.error.set(toQueryError(error));
+        this.loading.set(false);
+      },
+    });
+  }
+
+  protected setIntervalSeconds(value: string): void {
+    const seconds = Number.parseInt(value, 10);
+    if (!Number.isNaN(seconds) && seconds > 0) {
+      this.intervalSeconds.set(seconds);
+    }
+  }
+}
+
+function formatUptime(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${rest}s`;
+  }
+  return `${rest}s`;
+}

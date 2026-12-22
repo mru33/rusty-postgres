@@ -27,6 +27,7 @@ pub mod analyze;
 pub mod cost;
 pub mod error;
 pub mod explain;
+pub mod index;
 pub mod plan;
 pub mod planner;
 pub mod query;
@@ -37,6 +38,7 @@ pub use analyze::{analyze, analyze_statement};
 pub use cost::{Cost, CostModel, RelationStats, join_selectivity, selectivity};
 pub use error::{PlannerError, SqlState};
 pub use explain::{explain, explain_plan};
+pub use index::{IndexColumn, IndexDescriptor, IndexRegistry, PathKey, pathkeys_satisfy};
 pub use plan::{Plan, PlanColumn};
 pub use planner::{Planner, plan_query};
 pub use query::{

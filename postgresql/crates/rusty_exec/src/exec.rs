@@ -14,7 +14,10 @@ use rusty_types::datum::Datum;
 use crate::error::ExecError;
 use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
 use crate::operators;
+use crate::operators::aggregate::Aggregator;
+use crate::operators::window::WindowExpr;
 use crate::provider::{InMemoryTable, TableProvider, TableSink};
+use crate::push::{AggregateSink, CollectSink, Pipeline, PushSink, Stage};
 use crate::vector::Batch;
 
 /// The default target batch size: 1024 rows.
@@ -72,11 +75,11 @@ impl Default for ExecConfig {
 /// node is exhausted, or an error. After an error the node is considered
 /// finished; callers must not call it again.
 ///
-/// The interface is intentionally minimal so the future push-based pipeline
-/// can wrap any node: a push adapter repeatedly calls `next_batch` and forwards
-/// each batch to a downstream consumer. Blocking nodes (sort, hash join,
-/// aggregation) buffer their input internally regardless of which direction
-/// the pipeline runs.
+/// The interface is intentionally minimal: the push-based [`crate::Pipeline`]
+/// wraps any node by repeatedly calling `next_batch` and forwarding each batch
+/// through its stages to a [`crate::PushSink`]. Blocking nodes (sort, hash
+/// join, aggregation) buffer their input internally regardless of which
+/// direction the pipeline runs.
 pub trait ExecNode {
     /// Returns the schema of the batches this node produces.
     fn schema(&self) -> &[PlanColumn];
@@ -169,14 +172,18 @@ impl Executor {
     /// Returns [`ExecError`] when a relation is not registered, an expression
     /// cannot be resolved, or the plan is otherwise malformed.
     pub fn compile(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
-        let compiler = Compiler {
+        self.compiler().compile_plan(plan)
+    }
+
+    /// Builds the compilation context for this executor's configuration.
+    fn compiler(&self) -> Compiler<'_> {
+        Compiler {
             providers: &self.providers,
             sinks: &self.sinks,
             registry: Rc::clone(&self.registry),
             config: &self.config,
             params: &self.params,
-        };
-        compiler.compile_plan(plan)
+        }
     }
 
     /// Compiles and drains `plan`, collecting every output batch.
@@ -187,6 +194,120 @@ impl Executor {
     /// plan.
     pub fn execute(&self, plan: &Plan) -> Result<Vec<Batch>, ExecError> {
         let mut node = self.compile(plan)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
+    /// Compiles `plan` into a push-based [`Pipeline`] ending at `sink`.
+    ///
+    /// Streaming nodes at the top of the plan (`Filter`, `Project`) become
+    /// pipeline stages. A `HashAggregate` becomes an aggregate breaker: the
+    /// part of the plan below it runs as a pull source, and its finalized rows
+    /// are pushed into `sink`. Every other node runs as a pull source whose
+    /// output is pushed into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the plan cannot be compiled.
+    pub fn pipeline(&self, plan: &Plan, sink: Box<dyn PushSink>) -> Result<Pipeline, ExecError> {
+        let compiler = self.compiler();
+        let mut stages = Vec::new();
+        let mut current = plan;
+        loop {
+            match current {
+                Plan::Filter(node) => {
+                    let layout = compiler.layout_of(&node.input)?;
+                    stages.push(Stage::Filter(compiler.expr(&layout, &node.predicate)?));
+                    current = &node.input;
+                }
+                Plan::Project(node) => {
+                    let layout = compiler.layout_of(&node.input)?;
+                    let expressions = node
+                        .target_list
+                        .iter()
+                        .map(|target| compiler.expr(&layout, &target.expr))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    stages.push(Stage::Project(expressions));
+                    current = &node.input;
+                }
+                _ => break,
+            }
+        }
+        stages.reverse();
+        let (source, sink): (Box<dyn ExecNode>, Box<dyn PushSink>) = match current {
+            Plan::HashAggregate(node) => {
+                let source = compiler.compile_plan(&node.input)?;
+                let layout = compiler.layout_of(&node.input)?;
+                let group_expressions = node
+                    .group_by
+                    .iter()
+                    .map(|expression| compiler.expr(&layout, expression))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let aggregates = compiler.aggregates(&node.aggregates, &layout)?;
+                let aggregator = Aggregator::new(
+                    group_expressions,
+                    aggregates,
+                    node.group_by.is_empty(),
+                    crate::memory::MemoryAccount::new("hash aggregate (push)", compiler.work_mem()),
+                );
+                let types = node.schema.iter().map(|column| column.type_oid).collect();
+                (
+                    source,
+                    Box::new(AggregateSink::new(
+                        aggregator,
+                        sink,
+                        types,
+                        compiler.batch_size(),
+                    )),
+                )
+            }
+            other => (compiler.compile_plan(other)?, sink),
+        };
+        Ok(Pipeline::new(source, stages, sink))
+    }
+
+    /// Runs `plan` through the push pipeline and collects its output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised while compiling or running the
+    /// pipeline.
+    pub fn execute_push(&self, plan: &Plan) -> Result<Vec<Batch>, ExecError> {
+        let collector = CollectSink::new();
+        let mut pipeline = self.pipeline(plan, Box::new(collector.clone()))?;
+        pipeline.run()?;
+        Ok(collector.batches())
+    }
+
+    /// Compiles a [`WindowExpr`] list over `input`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the input plan or a window expression cannot
+    /// be compiled.
+    pub fn window(
+        &self,
+        input: &Plan,
+        windows: &[WindowExpr],
+    ) -> Result<Box<dyn ExecNode>, ExecError> {
+        self.compiler().compile_window(input, windows)
+    }
+
+    /// Runs window expressions over `input` and collects the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised while compiling or running the
+    /// window operator.
+    pub fn execute_window(
+        &self,
+        input: &Plan,
+        windows: &[WindowExpr],
+    ) -> Result<Vec<Batch>, ExecError> {
+        let mut node = self.window(input, windows)?;
         let mut batches = Vec::new();
         while let Some(batch) = node.next_batch() {
             batches.push(batch?);
@@ -227,6 +348,10 @@ impl Compiler<'_> {
             Plan::Insert(node) => operators::dml::compile_insert(self, node),
             Plan::Update(node) => operators::dml::compile_update(self, node),
             Plan::Delete(node) => operators::dml::compile_delete(self, node),
+            other => Err(ExecError::Unsupported(format!(
+                "plan node {} is not executable",
+                other.node_name()
+            ))),
         }
     }
 
@@ -243,6 +368,33 @@ impl Compiler<'_> {
     ) -> Result<CompiledAggregate, ExecError> {
         ExprCompiler::new(layout, Rc::clone(&self.registry), self.params)
             .compile_aggregate(aggregate)
+    }
+
+    /// Compiles a list of aggregate expressions against a layout.
+    pub fn aggregates(
+        &self,
+        aggregates: &[Expr],
+        layout: &Layout,
+    ) -> Result<Vec<CompiledAggregate>, ExecError> {
+        aggregates
+            .iter()
+            .map(|aggregate| match aggregate {
+                Expr::Aggregate(aggregate) => self.aggregate(layout, aggregate),
+                other => Err(ExecError::Plan(format!(
+                    "expected an aggregate expression, got type {}",
+                    other.expr_type()
+                ))),
+            })
+            .collect()
+    }
+
+    /// Compiles a window aggregate over `input`.
+    pub fn compile_window(
+        &self,
+        input: &Plan,
+        windows: &[WindowExpr],
+    ) -> Result<Box<dyn ExecNode>, ExecError> {
+        operators::window::compile(self, input, windows)
     }
 
     /// Returns the configured batch size, at least 1.
@@ -307,6 +459,10 @@ impl Compiler<'_> {
             Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Update(node) => self.layout_of(&node.input),
             Plan::Delete(node) => self.layout_of(&node.input),
+            other => Err(ExecError::Unsupported(format!(
+                "plan node {} is not executable",
+                other.node_name()
+            ))),
         }
     }
 

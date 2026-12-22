@@ -1,6 +1,9 @@
 <form class="panel" (submit)="submit($event)">
   <header class="panel-head">
-    <h2>New connection</h2>
+    <h2>{{ isEditing() ? 'Edit connection' : 'New connection' }}</h2>
+    @if (isEditing()) {
+      <span class="editing-badge">editing</span>
+    }
   </header>
 
   <div class="grid">
@@ -43,11 +46,18 @@
         type="password"
         autocomplete="new-password"
         [value]="password()"
+        [disabled]="isEditing()"
         (input)="password.set(passwordInput.value)"
-        placeholder="optional"
+        [placeholder]="isEditing() ? 'write-only (unchanged)' : 'optional'"
       />
     </label>
   </div>
+
+  @if (isEditing()) {
+    <p class="note">
+      Password is write-only and cannot be changed without a server update endpoint.
+    </p>
+  }
 
   <label class="check">
     <input
@@ -63,7 +73,9 @@
     <p class="error" role="alert">{{ message }}</p>
   }
 
-  <button type="submit" [disabled]="!canSave()">
-    {{ saving() ? 'Saving…' : 'Add connection' }}
-  </button>
+  <div class="buttons">
+    <button type="submit" [disabled]="!canSave()">
+      {{ saving() ? 'Saving…' : isEditing() ? 'Save changes' : 'Add connection' }}
+    </button>
+  </div>
 </form>

@@ -5,6 +5,8 @@
 //! The crate is split into small, independently testable pieces:
 //!
 //! * [`cli`] parses command-line options;
+//! * [`catalog`] generates the SQL behind the catalog meta-commands;
+//! * [`copy`] parses `\copy` and builds its `COPY` statement;
 //! * [`split`] accumulates input lines until a SQL statement is complete,
 //!   honouring quotes, dollar-quoting and comments;
 //! * [`format`] renders query results as aligned, unaligned, CSV or expanded
@@ -30,7 +32,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod catalog;
 pub mod cli;
+pub mod copy;
 pub mod error;
 pub mod format;
 pub mod history;

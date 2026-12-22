@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
+    OID_NUMERIC, OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ,
 };
 
 use crate::aggregate::AggregateKind;
@@ -176,7 +176,7 @@ impl Registry {
             }
             FunctionKind::Window => {
                 return Err(FuncError::Unsupported(format!(
-                    "window function {} is not supported yet",
+                    "window function {} is not supported",
                     def.name
                 )));
             }
@@ -320,6 +320,11 @@ pub(crate) fn cast_cost(source: u32, target: u32) -> Option<i32> {
         (OID_DATE, OID_TIMESTAMP) => 1,
         (OID_DATE, OID_TIMESTAMPTZ) => 2,
         (OID_TIMESTAMP, OID_TIMESTAMPTZ) => 1,
+        (OID_JSON, OID_JSONB) => 1,
+        (OID_JSONB, OID_JSON) => 1,
+        (OID_TEXT, OID_JSON) => 6,
+        (OID_TEXT, OID_JSONB) => 6,
+        (OID_TEXT, crate::oid_names::OID_TEXT_ARRAY) => 5,
         (_, OID_TEXT) => 10,
         _ => return None,
     };

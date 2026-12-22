@@ -48,6 +48,11 @@ export interface ServersResponse {
   servers: ConnectionProfile[];
 }
 
+/** Form payload for creating (id null) or editing a profile. */
+export interface ProfileDraft extends NewProfile {
+  id: number | null;
+}
+
 export interface QueryColumn {
   name: string;
   type_oid: number;
@@ -70,5 +75,58 @@ export interface QueryRequest {
 export interface ApiErrorBody {
   error: string;
   status: number;
+  sqlstate?: string;
+}
+
+/** Normalized API failure used by stores and error panels. */
+export interface QueryError {
+  message: string;
+  status?: number;
+  sqlstate?: string;
+}
+
+export type CatalogNodeKind = 'database' | 'schema' | 'table' | 'view' | 'function';
+
+/** One entry in the flat catalog tree. Children are found by parentId. */
+export interface CatalogNode {
+  id: string;
+  kind: CatalogNodeKind;
+  label: string;
+  detail?: string;
+  database: string;
+  schema?: string;
+  parentId: string | null;
+  depth: number;
+  hasChildren: boolean;
+  expanded: boolean;
+  loading: boolean;
+  loaded: boolean;
+}
+
+/** Editor context derived from the object browser selection. */
+export interface QueryContext {
+  database: string;
+  schema?: string;
+  object?: string;
+}
+
+export interface QueryTab {
+  id: string;
+  title: string;
+  sql: string;
+  context: QueryContext | null;
+  result: QueryResult | null;
+  error: QueryError | null;
+  running: boolean;
+}
+
+export interface QueryHistoryEntry {
+  id: string;
+  sql: string;
+  at: number;
+  ok: boolean;
+  command?: string;
+  elapsedMs?: number;
+  error?: string;
   sqlstate?: string;
 }

@@ -1,10 +1,13 @@
-//! Cross-access-method tests for the hash and BRIN indexes.
+//! Cross-access-method tests for the hash, BRIN, GIN and GiST indexes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::{BTreeIndex, BrinIndex, HashIndex, IndexAm, IndexError, IndexKind, MAX_KEY_SIZE, Tid};
+use crate::{
+    ArrayOps, BTreeIndex, BrinIndex, GinIndex, GinQuery, GistIndex, HashIndex, IndexAm, IndexError,
+    IndexKind, JsonbOps, MAX_KEY_SIZE, RangeKey, RangeOp, RangeOpClass, TextOps, Tid, range_query,
+};
 
 struct TempDir {
     path: PathBuf,
@@ -566,4 +569,575 @@ fn brin_rejects_unsorted_summarize_input() {
         index.summarize(&entries),
         Err(IndexError::Corrupt(_))
     ));
+}
+
+fn new_gin(tag: &str, fastupdate: bool) -> (TempDir, GinIndex) {
+    let dir = TempDir::new(tag);
+    let index = GinIndex::create(dir.join("gin"), fastupdate).unwrap();
+    (dir, index)
+}
+
+fn new_gist(tag: &str) -> (TempDir, GistIndex<RangeOpClass>) {
+    let dir = TempDir::new(tag);
+    let index = GistIndex::create(dir.join("gist")).unwrap();
+    (dir, index)
+}
+
+fn array_document(elements: &[&[u8]]) -> Vec<u8> {
+    let mut document = Vec::new();
+    for element in elements {
+        document.extend_from_slice(&(element.len() as u16).to_le_bytes());
+        document.extend_from_slice(element);
+    }
+    document
+}
+
+fn json_document(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut document = Vec::new();
+    for (path, value) in pairs {
+        document.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        document.extend_from_slice(path);
+        document.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        document.extend_from_slice(value);
+    }
+    document
+}
+
+#[test]
+fn gin_empty_index() {
+    let (_dir, mut index) = new_gin("gin_empty", false);
+    assert_eq!(index.kind(), IndexKind::Gin);
+    assert_eq!(index.pending_count(), 0);
+    assert_eq!(index.search(b"missing").unwrap(), Vec::new());
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_insert_and_search() {
+    let (_dir, mut index) = new_gin("gin_basic", false);
+    assert!(index.insert(b"a", Tid::new(1)).unwrap());
+    assert!(index.insert(b"b", Tid::new(2)).unwrap());
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1)]);
+    assert_eq!(index.search(b"b").unwrap(), vec![Tid::new(2)]);
+    assert_eq!(index.search(b"c").unwrap(), Vec::new());
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_multi_key_item_indexes_every_key() {
+    let (_dir, mut index) = new_gin("gin_multi", false);
+    assert!(
+        index
+            .insert_item(&[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()], Tid::new(7))
+            .unwrap()
+    );
+    for key in [b"a".as_slice(), b"b", b"c"] {
+        assert_eq!(index.search(key).unwrap(), vec![Tid::new(7)]);
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_multiple_tids_are_sorted() {
+    let (_dir, mut index) = new_gin("gin_tids", false);
+    for tid in [9, 2, 5] {
+        index.insert(b"k", Tid::new(tid)).unwrap();
+    }
+    assert_eq!(
+        index.search(b"k").unwrap(),
+        vec![Tid::new(2), Tid::new(5), Tid::new(9)]
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_delete_removes_one_pair() {
+    let (_dir, mut index) = new_gin("gin_delete", false);
+    index.insert(b"k", Tid::new(1)).unwrap();
+    index.insert(b"k", Tid::new(2)).unwrap();
+    assert!(!index.delete(b"k", Tid::new(9)).unwrap());
+    assert!(index.delete(b"k", Tid::new(1)).unwrap());
+    assert_eq!(index.search(b"k").unwrap(), vec![Tid::new(2)]);
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_pending_list_fastupdate_and_clean() {
+    let (_dir, mut index) = new_gin("gin_pending", true);
+    assert!(index.fastupdate());
+    index.insert(b"a", Tid::new(1)).unwrap();
+    index.insert(b"a", Tid::new(2)).unwrap();
+    index.insert(b"b", Tid::new(3)).unwrap();
+    assert_eq!(index.pending_count(), 3);
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1), Tid::new(2)]);
+    assert_eq!(index.gin_clean_pending_list().unwrap(), 3);
+    assert_eq!(index.pending_count(), 0);
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1), Tid::new(2)]);
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_bitmap_combines_keys_with_and_or() {
+    let (_dir, mut index) = new_gin("gin_bitmap", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    index.insert(b"a", Tid::new(2)).unwrap();
+    index.insert(b"b", Tid::new(2)).unwrap();
+    index.insert(b"b", Tid::new(3)).unwrap();
+    let a = b"a".to_vec();
+    let b = b"b".to_vec();
+    let contains = index
+        .search_bitmap(&GinQuery::Contains(vec![a.clone(), b.clone()]))
+        .unwrap();
+    assert_eq!(contains.to_tids(), vec![Tid::new(2)]);
+    let overlaps = index
+        .search_bitmap(&GinQuery::Overlaps(vec![a.clone(), b.clone()]))
+        .unwrap();
+    assert_eq!(
+        overlaps.to_tids(),
+        vec![Tid::new(1), Tid::new(2), Tid::new(3)]
+    );
+    assert_eq!(
+        index
+            .search_bitmap(&GinQuery::Exists(a.clone()))
+            .unwrap()
+            .to_tids(),
+        vec![Tid::new(1), Tid::new(2)]
+    );
+    assert_eq!(
+        index
+            .search_bitmap(&GinQuery::ExistsAny(vec![a.clone(), b.clone()]))
+            .unwrap()
+            .to_tids(),
+        vec![Tid::new(1), Tid::new(2), Tid::new(3)]
+    );
+    assert_eq!(
+        index
+            .search_bitmap(&GinQuery::ExistsAll(vec![a.clone(), b.clone()]))
+            .unwrap()
+            .to_tids(),
+        vec![Tid::new(2)]
+    );
+    assert_eq!(
+        index
+            .search_bitmap(&GinQuery::ContainedBy(vec![a, b]))
+            .unwrap()
+            .to_tids(),
+        vec![Tid::new(1), Tid::new(2), Tid::new(3)]
+    );
+    assert!(
+        index
+            .search_bitmap(&GinQuery::Contains(Vec::new()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn gin_array_ops_extracts_elements() {
+    let (_dir, mut index) = new_gin("gin_array", false);
+    let document = array_document(&[b"red", b"green", b"blue"]);
+    index
+        .insert_document(&ArrayOps, &document, Tid::new(11))
+        .unwrap();
+    assert_eq!(index.search(b"red").unwrap(), vec![Tid::new(11)]);
+    assert_eq!(index.search(b"green").unwrap(), vec![Tid::new(11)]);
+    assert_eq!(index.search(b"blue").unwrap(), vec![Tid::new(11)]);
+    assert_eq!(index.search(b"yellow").unwrap(), Vec::new());
+}
+
+#[test]
+fn gin_jsonb_ops_extracts_path_value_pairs() {
+    let (_dir, mut index) = new_gin("gin_jsonb", false);
+    let document = json_document(&[(b"user", b"alice"), (b"user.name", b"alice")]);
+    index
+        .insert_document(&JsonbOps, &document, Tid::new(12))
+        .unwrap();
+    assert_eq!(index.search(b"user\0alice").unwrap(), vec![Tid::new(12)]);
+    assert_eq!(
+        index.search(b"user.name\0alice").unwrap(),
+        vec![Tid::new(12)]
+    );
+}
+
+#[test]
+fn gin_text_ops_extracts_trigrams() {
+    let (_dir, mut index) = new_gin("gin_text", false);
+    index
+        .insert_document(&TextOps, b"hello", Tid::new(13))
+        .unwrap();
+    assert_eq!(index.search(b"ell").unwrap(), vec![Tid::new(13)]);
+    assert_eq!(index.search(b"hel").unwrap(), vec![Tid::new(13)]);
+    assert_eq!(index.search(b"xyz").unwrap(), Vec::new());
+}
+
+#[test]
+fn gin_vacuum_removes_dead_tids() {
+    let (_dir, mut index) = new_gin("gin_vacuum", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    index.insert(b"a", Tid::new(2)).unwrap();
+    index.insert(b"b", Tid::new(2)).unwrap();
+    index.insert(b"b", Tid::new(3)).unwrap();
+    let dead: BTreeSet<u64> = [2].into_iter().collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 2);
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1)]);
+    assert_eq!(index.search(b"b").unwrap(), vec![Tid::new(3)]);
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_large_posting_list_spans_pages() {
+    let (_dir, mut index) = new_gin("gin_large_posting", false);
+    for tid in 0..1200u64 {
+        index.insert(b"k", Tid::new(tid)).unwrap();
+    }
+    assert_eq!(index.search(b"k").unwrap().len(), 1200);
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_persists_across_reopen() {
+    let dir = TempDir::new("gin_persist");
+    let path = dir.join("gin");
+    {
+        let mut index = GinIndex::create(&path, true).unwrap();
+        for number in 0..100u32 {
+            index
+                .insert(&key(number), Tid::new(u64::from(number)))
+                .unwrap();
+        }
+        index.gin_clean_pending_list().unwrap();
+        index.check().unwrap();
+    }
+    let mut index = GinIndex::open(&path).unwrap();
+    for number in 0..100u32 {
+        assert_eq!(
+            index.search(&key(number)).unwrap(),
+            vec![Tid::new(u64::from(number))]
+        );
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_check_detects_corrupted_page() {
+    let (_dir, mut index) = new_gin("gin_corrupt", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    let head = index.entries.search(b"a").unwrap()[0];
+    let block = u32::try_from(head.raw()).unwrap();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    assert!(matches!(index.check(), Err(IndexError::Corrupt(_))));
+}
+
+#[test]
+fn gin_property_random_multi_key_operations_match_oracle() {
+    let (_dir, mut index) = new_gin("gin_prop", false);
+    let mut oracle: HashMap<Vec<u8>, BTreeSet<u64>> = HashMap::new();
+    let mut rng = Rng::new(0x0123_4567_89AB_CDEF);
+    for step in 0..2000 {
+        match rng.below(10) {
+            0..=4 => {
+                let tid = rng.below(40);
+                let count = 1 + rng.below(3) as usize;
+                let keys: Vec<Vec<u8>> = (0..count).map(|_| key(rng.below(60) as u32)).collect();
+                let expected = keys
+                    .iter()
+                    .any(|k| !oracle.get(k).is_some_and(|set| set.contains(&tid)));
+                assert_eq!(
+                    index.insert_item(&keys, Tid::new(tid)).unwrap(),
+                    expected,
+                    "insert at step {step}"
+                );
+                for k in keys {
+                    oracle.entry(k).or_default().insert(tid);
+                }
+            }
+            5..=7 => {
+                let k = key(rng.below(60) as u32);
+                let tid = rng.below(40);
+                let expected = match oracle.get_mut(&k) {
+                    Some(set) => set.remove(&tid),
+                    None => false,
+                };
+                if expected && oracle.get(&k).is_some_and(BTreeSet::is_empty) {
+                    oracle.remove(&k);
+                }
+                assert_eq!(
+                    index.delete(&k, Tid::new(tid)).unwrap(),
+                    expected,
+                    "delete at step {step}"
+                );
+            }
+            _ => {
+                let dead: BTreeSet<u64> = (0..40).filter(|_| rng.below(4) == 0).collect();
+                let expected: u64 = oracle
+                    .values()
+                    .map(|set| set.intersection(&dead).count() as u64)
+                    .sum();
+                assert_eq!(
+                    index.vacuum(&dead).unwrap(),
+                    expected,
+                    "vacuum at step {step}"
+                );
+                for set in oracle.values_mut() {
+                    for tid in &dead {
+                        set.remove(tid);
+                    }
+                }
+                oracle.retain(|_, set| !set.is_empty());
+            }
+        }
+        if step % 400 == 0 {
+            index.check().unwrap();
+        }
+    }
+    for number in 0..70u32 {
+        let k = key(number);
+        let expected: Vec<Tid> = oracle
+            .get(&k)
+            .map(|set| set.iter().copied().map(Tid::new).collect())
+            .unwrap_or_default();
+        assert_eq!(index.search(&k).unwrap(), expected);
+    }
+    index.check().unwrap();
+}
+
+fn range_key(lower: i32, upper: i32, inclusive: bool) -> RangeKey {
+    RangeKey::new(lower, upper, inclusive)
+}
+
+fn range_matches(op: RangeOp, indexed: &RangeKey, query: &RangeKey) -> bool {
+    match op {
+        RangeOp::Overlaps => indexed.overlaps(query),
+        RangeOp::Contains => indexed.contains_range(query),
+        RangeOp::Left => indexed.strictly_left_of(query),
+        RangeOp::Right => indexed.strictly_right_of(query),
+    }
+}
+
+#[test]
+fn gist_empty_index() {
+    let (_dir, mut index) = new_gist("gist_empty");
+    assert_eq!(index.kind(), IndexKind::Gist);
+    assert!(index.is_empty());
+    assert_eq!(index.level(), 0);
+    assert!(
+        index
+            .search_matches(&range_query(RangeOp::Overlaps, &range_key(1, 2, true)))
+            .unwrap()
+            .is_empty()
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_overlap_search() {
+    let (_dir, mut index) = new_gist("gist_overlap");
+    index
+        .insert_key(&range_key(0, 10, true), Tid::new(1))
+        .unwrap();
+    index
+        .insert_key(&range_key(5, 15, true), Tid::new(2))
+        .unwrap();
+    index
+        .insert_key(&range_key(20, 30, true), Tid::new(3))
+        .unwrap();
+    let matches = index
+        .search_matches(&range_query(RangeOp::Overlaps, &range_key(8, 12, true)))
+        .unwrap();
+    let tids: BTreeSet<u64> = matches.iter().map(|entry| entry.tid.raw()).collect();
+    assert_eq!(tids, [1, 2].into_iter().collect());
+    assert!(matches.iter().all(|entry| !entry.recheck));
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_containment_search() {
+    let (_dir, mut index) = new_gist("gist_contains");
+    index
+        .insert_key(&range_key(0, 10, true), Tid::new(1))
+        .unwrap();
+    index
+        .insert_key(&range_key(5, 15, true), Tid::new(2))
+        .unwrap();
+    let tids = index
+        .search(&range_query(RangeOp::Contains, &range_key(2, 8, true)))
+        .unwrap();
+    assert_eq!(tids, vec![Tid::new(1)]);
+}
+
+#[test]
+fn gist_left_and_right_search() {
+    let (_dir, mut index) = new_gist("gist_sides");
+    index
+        .insert_key(&range_key(0, 10, true), Tid::new(1))
+        .unwrap();
+    index
+        .insert_key(&range_key(20, 30, true), Tid::new(2))
+        .unwrap();
+    index
+        .insert_key(&range_key(40, 50, true), Tid::new(3))
+        .unwrap();
+    assert_eq!(
+        index
+            .search(&range_query(RangeOp::Left, &range_key(12, 19, true)))
+            .unwrap(),
+        vec![Tid::new(1)]
+    );
+    assert_eq!(
+        index
+            .search(&range_query(RangeOp::Right, &range_key(12, 19, true)))
+            .unwrap(),
+        vec![Tid::new(2), Tid::new(3)]
+    );
+}
+
+#[test]
+fn gist_duplicate_insert_is_rejected() {
+    let (_dir, mut index) = new_gist("gist_dup");
+    let range = range_key(1, 5, true);
+    assert!(index.insert_key(&range, Tid::new(1)).unwrap());
+    assert!(!index.insert_key(&range, Tid::new(1)).unwrap());
+    assert!(index.insert_key(&range, Tid::new(2)).unwrap());
+    assert_eq!(index.len(), 2);
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_split_many_keys() {
+    let (_dir, mut index) = new_gist("gist_split");
+    for number in 0..400i32 {
+        index
+            .insert_key(
+                &range_key(number, number + 2, true),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    assert!(index.level() >= 1);
+    let tids = index
+        .search(&range_query(RangeOp::Overlaps, &range_key(100, 101, true)))
+        .unwrap();
+    assert!(!tids.is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_delete_updates_the_tree() {
+    let (_dir, mut index) = new_gist("gist_delete");
+    for number in 0..30i32 {
+        index
+            .insert_key(
+                &range_key(number, number + 5, true),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    assert!(
+        index
+            .delete_key(&range_key(10, 15, true), Tid::new(10))
+            .unwrap()
+    );
+    assert!(
+        !index
+            .delete_key(&range_key(10, 15, true), Tid::new(10))
+            .unwrap()
+    );
+    let tids = index
+        .search(&range_query(RangeOp::Overlaps, &range_key(11, 12, true)))
+        .unwrap();
+    assert!(!tids.contains(&Tid::new(10)));
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_range_oracle_matches_brute_force() {
+    let (_dir, mut index) = new_gist("gist_prop");
+    let mut stored: Vec<(RangeKey, Tid)> = Vec::new();
+    let mut rng = Rng::new(0xFEDC_BA98_7654_3210);
+    let mut next_tid = 0u64;
+    for step in 0..900 {
+        if rng.below(3) != 0 || stored.len() < 4 {
+            let lower = rng.below(50) as i32;
+            let upper = lower + rng.below(30) as i32;
+            let range = range_key(lower, upper, rng.below(2) == 0);
+            let tid = Tid::new(next_tid);
+            next_tid += 1;
+            assert!(index.insert_key(&range, tid).unwrap());
+            stored.push((range, tid));
+        } else {
+            let lower = rng.below(50) as i32;
+            let upper = lower + rng.below(30) as i32;
+            let query = range_key(lower, upper, rng.below(2) == 0);
+            let op = match rng.below(4) {
+                0 => RangeOp::Overlaps,
+                1 => RangeOp::Contains,
+                2 => RangeOp::Left,
+                _ => RangeOp::Right,
+            };
+            let expected: BTreeSet<u64> = stored
+                .iter()
+                .filter(|(range, _)| range_matches(op, range, &query))
+                .map(|(_, tid)| tid.raw())
+                .collect();
+            let mut got = BTreeSet::new();
+            for entry in index.search_matches(&range_query(op, &query)).unwrap() {
+                let exact = stored
+                    .iter()
+                    .find(|(_, tid)| *tid == entry.tid)
+                    .is_some_and(|(range, _)| range_matches(op, range, &query));
+                if !entry.recheck || exact {
+                    got.insert(entry.tid.raw());
+                }
+            }
+            assert_eq!(got, expected, "query at step {step}");
+        }
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_persists_across_reopen() {
+    let dir = TempDir::new("gist_persist");
+    let path = dir.join("gist");
+    {
+        let mut index: GistIndex<RangeOpClass> = GistIndex::create(&path).unwrap();
+        for number in 0..50i32 {
+            index
+                .insert_key(
+                    &range_key(number, number + 4, true),
+                    Tid::new(number as u64),
+                )
+                .unwrap();
+        }
+        index.check().unwrap();
+    }
+    let mut index: GistIndex<RangeOpClass> = GistIndex::open(&path).unwrap();
+    assert_eq!(index.len(), 50);
+    let tids = index
+        .search(&range_query(RangeOp::Overlaps, &range_key(10, 11, true)))
+        .unwrap();
+    assert!(!tids.is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn gist_check_detects_corrupted_page() {
+    let (_dir, mut index) = new_gist("gist_corrupt");
+    for number in 0..20i32 {
+        index
+            .insert_key(
+                &range_key(number, number + 2, true),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let block = index.root_block();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    assert!(matches!(index.check(), Err(IndexError::Corrupt(_))));
 }

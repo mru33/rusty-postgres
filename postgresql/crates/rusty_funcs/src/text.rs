@@ -18,11 +18,6 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     let text_int_text = &[OID_TEXT, OID_INT4, OID_TEXT];
     let text_text_text = &[OID_TEXT, OID_TEXT, OID_TEXT];
 
-    scalar(registry, "length", text, OID_INT4, true, length)?;
-    scalar(registry, "char_length", text, OID_INT4, true, length)?;
-    scalar(registry, "octet_length", text, OID_INT4, true, octet_length)?;
-    scalar(registry, "lower", text, OID_TEXT, true, lower)?;
-    scalar(registry, "upper", text, OID_TEXT, true, upper)?;
     scalar(
         registry,
         "substring",
@@ -117,26 +112,6 @@ fn char_count(value: usize) -> Result<Datum, FuncError> {
     i32::try_from(value)
         .map(Datum::Int4)
         .map_err(|_| FuncError::Overflow)
-}
-
-/// `length(text)` and `char_length(text)`.
-fn length(args: &[Datum]) -> Result<Datum, FuncError> {
-    char_count(text_arg(args, 0)?.chars().count())
-}
-
-/// `octet_length(text)`.
-fn octet_length(args: &[Datum]) -> Result<Datum, FuncError> {
-    char_count(text_arg(args, 0)?.len())
-}
-
-/// `lower(text)`.
-fn lower(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Text(text_arg(args, 0)?.to_lowercase()))
-}
-
-/// `upper(text)`.
-fn upper(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Text(text_arg(args, 0)?.to_uppercase()))
 }
 
 /// `substring(text, start, length)`.

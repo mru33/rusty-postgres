@@ -3,8 +3,12 @@
 //! Four output formats are supported: aligned (the default, with padded
 //! columns), unaligned (`|`-separated), CSV (RFC 4180 quoting) and expanded
 //! (`\x`, one field per line). The default `NULL` representation is the empty
-//! string, exactly like psql's default `\pset null`; use
-//! [`PrintSettings::apply`] with `null=NULL` to show something else.
+//! string, exactly like psql's default `\pset null`; set `null=NULL` to show
+//! something else.
+//!
+//! In aligned mode the border style controls the framing: `0` has no rules,
+//! `1` has the header rule and column separators, and `2` draws a complete
+//! box. A title, when set, is centred above the table.
 //!
 //! The row-count footer is printed for aligned, unaligned and expanded output
 //! when it is enabled and tuples-only mode is off. CSV output never includes
@@ -30,13 +34,25 @@ pub enum OutputFormat {
 
 impl OutputFormat {
     /// Parses a `\pset format` value.
-    fn parse(value: &str) -> Option<Self> {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "aligned" => Some(Self::Aligned),
             "unaligned" => Some(Self::Unaligned),
             "csv" => Some(Self::Csv),
             "expanded" => Some(Self::Expanded),
             _ => None,
+        }
+    }
+
+    /// The name used by `\pset`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aligned => "aligned",
+            Self::Unaligned => "unaligned",
+            Self::Csv => "csv",
+            Self::Expanded => "expanded",
         }
     }
 }
@@ -57,6 +73,10 @@ pub struct PrintSettings {
     pub null: String,
     /// Whether the row-count footer is shown.
     pub footer: bool,
+    /// Aligned-mode border style: `0`, `1` or `2`.
+    pub border: i32,
+    /// Optional title printed above a table.
+    pub title: Option<String>,
 }
 
 impl Default for PrintSettings {
@@ -65,9 +85,11 @@ impl Default for PrintSettings {
             format: OutputFormat::Aligned,
             tuples_only: false,
             quiet: false,
-            pager: true,
+            pager: false,
             null: String::new(),
             footer: true,
+            border: 1,
+            title: None,
         }
     }
 }
@@ -75,14 +97,14 @@ impl Default for PrintSettings {
 impl PrintSettings {
     /// Applies a `-P key=value` or `\pset key value` setting.
     ///
-    /// Recognised keys are `pager`, `format`, `null`, `footer`, `tuples_only`
-    /// and `expanded`. Boolean values accept `on`/`off`, `true`/`false`,
-    /// `yes`/`no` and `1`/`0`.
+    /// Recognised keys are `pager`, `format`, `null`, `footer`, `border`,
+    /// `title`, `tuples_only` and `expanded`. Boolean values accept
+    /// `on`/`off`, `true`/`false`, `yes`/`no` and `1`/`0`.
     ///
     /// # Errors
     ///
     /// Returns a message for an unknown key, an unknown format name or an
-    /// invalid boolean.
+    /// invalid boolean or border.
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
             "pager" => self.pager = parse_bool(value)?,
@@ -92,6 +114,18 @@ impl PrintSettings {
             }
             "null" => self.null = value.to_owned(),
             "footer" => self.footer = parse_bool(value)?,
+            "border" => {
+                self.border = value
+                    .parse()
+                    .map_err(|_| format!("invalid border value \"{value}\""))?;
+            }
+            "title" => {
+                self.title = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_owned())
+                };
+            }
             "tuples_only" | "t" => self.tuples_only = parse_bool(value)?,
             "expanded" | "x" => {
                 self.format = if parse_bool(value)? {
@@ -103,6 +137,51 @@ impl PrintSettings {
             other => return Err(format!("unknown pset option \"{other}\"")),
         }
         Ok(())
+    }
+
+    /// Returns the current value of a `\pset` setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for an unknown key.
+    pub fn get(&self, key: &str) -> Result<String, String> {
+        match key {
+            "pager" => Ok(if self.pager { "on" } else { "off" }.to_owned()),
+            "format" => Ok(self.format.name().to_owned()),
+            "null" => Ok(self.null.clone()),
+            "footer" => Ok(if self.footer { "on" } else { "off" }.to_owned()),
+            "border" => Ok(self.border.to_string()),
+            "title" => Ok(self.title.clone().unwrap_or_default()),
+            "tuples_only" | "t" => Ok(if self.tuples_only { "on" } else { "off" }.to_owned()),
+            "expanded" | "x" => Ok(if self.format == OutputFormat::Expanded {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned()),
+            other => Err(format!("unknown pset option \"{other}\"")),
+        }
+    }
+
+    /// A multi-line summary used by `\pset` with no arguments.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "Output format is {}.", self.format.name());
+        let _ = writeln!(out, "Border style is {}.", self.border);
+        let _ = writeln!(
+            out,
+            "Tuples only is {}.",
+            if self.tuples_only { "on" } else { "off" }
+        );
+        let _ = writeln!(out, "Null display is \"{}\".", self.null);
+        let _ = writeln!(
+            out,
+            "Title is {}.",
+            self.title.as_deref().unwrap_or("unset")
+        );
+        let _ = writeln!(out, "Pager is {}.", if self.pager { "on" } else { "off" });
+        out
     }
 }
 
@@ -149,6 +228,12 @@ pub fn render(result: &QueryResult, settings: &PrintSettings) -> String {
     }
 }
 
+/// Formats an elapsed time the way psql's `\timing` does.
+#[must_use]
+pub fn format_timing(elapsed: std::time::Duration) -> String {
+    format!("Time: {:.3} ms", elapsed.as_secs_f64() * 1000.0)
+}
+
 fn render_aligned(
     result: &QueryResult,
     headers: &[String],
@@ -167,45 +252,131 @@ fn render_aligned(
         })
         .collect();
 
-    let mut out = String::new();
-    if !settings.tuples_only {
-        for (index, header) in headers.iter().enumerate() {
-            let _ = write!(out, " {} ", center(header, widths[index]));
-            if index + 1 < headers.len() {
-                out.push('|');
+    let border = settings.border.clamp(0, 2);
+    let numeric: Vec<bool> = result
+        .columns
+        .iter()
+        .map(|column| is_numeric_oid(column.type_oid))
+        .collect();
+    let mut body = String::new();
+
+    if border == 0 {
+        if !settings.tuples_only {
+            body.push_str(&aligned_line(headers, &widths, &numeric, true, "  ", None));
+        }
+        for row in rows {
+            body.push_str(&aligned_line(row, &widths, &numeric, false, "  ", None));
+        }
+    } else {
+        if border == 2 {
+            body.push_str(&box_rule(&widths));
+        }
+        if !settings.tuples_only {
+            body.push_str(&aligned_line(
+                headers,
+                &widths,
+                &numeric,
+                true,
+                "|",
+                Some(if border == 2 { '|' } else { ' ' }),
+            ));
+            if border == 2 {
+                body.push_str(&box_rule(&widths));
+            } else {
+                for (index, width) in widths.iter().enumerate() {
+                    body.push_str(&"-".repeat(width + 2));
+                    if index + 1 < widths.len() {
+                        body.push('+');
+                    }
+                }
+                body.push('\n');
             }
         }
-        out.push('\n');
-        for (index, width) in widths.iter().enumerate() {
-            out.push_str(&"-".repeat(width + 2));
-            if index + 1 < widths.len() {
-                out.push('+');
-            }
+        for row in rows {
+            body.push_str(&aligned_line(
+                row,
+                &widths,
+                &numeric,
+                false,
+                "|",
+                Some(if border == 2 { '|' } else { ' ' }),
+            ));
         }
-        out.push('\n');
+        if border == 2 {
+            body.push_str(&box_rule(&widths));
+        }
     }
 
-    for row in rows {
-        for (index, value) in row.iter().enumerate() {
-            let numeric = is_numeric_oid(result.columns[index].type_oid);
-            let cell = if numeric {
-                pad_left(value, widths[index])
-            } else {
-                pad_right(value, widths[index])
-            };
-            let _ = write!(out, " {cell} ");
-            if index + 1 < row.len() {
-                out.push('|');
-            }
-        }
-        out.push('\n');
+    let mut out = String::new();
+    if let Some(title) = &settings.title {
+        let width = body
+            .lines()
+            .map(display_width)
+            .max()
+            .unwrap_or_else(|| display_width(title));
+        let _ = writeln!(out, "{}", center(title, width));
     }
+    out.push_str(&body);
     push_footer(&mut out, result.row_count(), settings);
     out
 }
 
+/// Renders one aligned row.
+///
+/// `edge` is the character placed before the first and after the last cell;
+/// `None` means no outer padding.
+fn aligned_line(
+    cells: &[String],
+    widths: &[usize],
+    numeric: &[bool],
+    header: bool,
+    separator: &str,
+    edge: Option<char>,
+) -> String {
+    let mut line = String::new();
+    if edge == Some('|') {
+        line.push('|');
+    }
+    for (index, cell) in cells.iter().enumerate() {
+        let padded = if header {
+            center(cell, widths[index])
+        } else if numeric.get(index).copied().unwrap_or(false) {
+            pad_left(cell, widths[index])
+        } else {
+            pad_right(cell, widths[index])
+        };
+        if index > 0 {
+            line.push_str(separator);
+        }
+        if edge.is_some() {
+            let _ = write!(line, " {padded} ");
+        } else {
+            line.push_str(&padded);
+        }
+    }
+    if edge == Some('|') {
+        line.push('|');
+    }
+    line.push('\n');
+    line
+}
+
+fn box_rule(widths: &[usize]) -> String {
+    let mut line = String::new();
+    line.push('+');
+    for width in widths {
+        line.push_str(&"-".repeat(width + 2));
+        line.push('+');
+    }
+    line.push('\n');
+    line
+}
+
 fn render_unaligned(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings) -> String {
     let mut out = String::new();
+    if let Some(title) = &settings.title {
+        let _ = writeln!(out, "{title}");
+    }
     if !settings.tuples_only {
         out.push_str(&headers.join("|"));
         out.push('\n');
@@ -242,6 +413,9 @@ fn render_expanded(headers: &[String], rows: &[Vec<String>], settings: &PrintSet
         .max()
         .unwrap_or(0);
     let mut out = String::new();
+    if let Some(title) = &settings.title {
+        let _ = writeln!(out, "{title}");
+    }
     for (index, row) in rows.iter().enumerate() {
         let marker = format!("-[ RECORD {} ]", index + 1);
         let target = (name_width + 3 + value_width).max(marker.len());
@@ -459,6 +633,40 @@ mod tests {
     }
 
     #[test]
+    fn border_zero_has_no_rules() {
+        let result = result(
+            vec![column("a", 25), column("b", 25)],
+            &[&[Some("1"), Some("22")]],
+        );
+        let mut options = settings(OutputFormat::Aligned);
+        options.border = 0;
+        assert_eq!(render(&result, &options), "a  b \n1  22\n(1 row)\n");
+    }
+
+    #[test]
+    fn border_two_draws_a_box() {
+        let result = result(
+            vec![column("a", 25), column("b", 25)],
+            &[&[Some("1"), Some("22")]],
+        );
+        let mut options = settings(OutputFormat::Aligned);
+        options.border = 2;
+        assert_eq!(
+            render(&result, &options),
+            "+---+----+\n| a | b  |\n+---+----+\n| 1 | 22 |\n+---+----+\n(1 row)\n"
+        );
+    }
+
+    #[test]
+    fn title_is_centred_above_the_table() {
+        let result = result(vec![column("abcde", 25)], &[&[Some("1")]]);
+        let mut options = settings(OutputFormat::Aligned);
+        options.title = Some("T".to_owned());
+        let text = render(&result, &options);
+        assert!(text.starts_with("   T   \n abcde \n"), "{text}");
+    }
+
+    #[test]
     fn command_tag_only_result_renders_empty() {
         let result = QueryResult {
             command_tag: Some("CREATE TABLE".to_owned()),
@@ -479,6 +687,10 @@ mod tests {
         assert_eq!(options.null, "NULL");
         options.apply("footer", "off").unwrap();
         assert!(!options.footer);
+        options.apply("border", "2").unwrap();
+        assert_eq!(options.border, 2);
+        options.apply("title", "hello").unwrap();
+        assert_eq!(options.title.as_deref(), Some("hello"));
         options.apply("t", "on").unwrap();
         assert!(options.tuples_only);
         options.apply("x", "on").unwrap();
@@ -493,5 +705,34 @@ mod tests {
         assert!(options.apply("nope", "1").is_err());
         assert!(options.apply("format", "wide").is_err());
         assert!(options.apply("pager", "maybe").is_err());
+        assert!(options.apply("border", "wide").is_err());
+    }
+
+    #[test]
+    fn get_and_summary_report_settings() {
+        let mut options = PrintSettings::default();
+        options.apply("format", "unaligned").unwrap();
+        options.apply("border", "0").unwrap();
+        options.apply("null", "NULL").unwrap();
+        assert_eq!(options.get("format").unwrap(), "unaligned");
+        assert_eq!(options.get("border").unwrap(), "0");
+        assert_eq!(options.get("null").unwrap(), "NULL");
+        assert!(options.get("nope").is_err());
+        let summary = options.summary();
+        assert!(summary.contains("Output format is unaligned."));
+        assert!(summary.contains("Border style is 0."));
+        assert!(summary.contains("Null display is \"NULL\"."));
+    }
+
+    #[test]
+    fn timing_line_has_three_decimals() {
+        assert_eq!(
+            format_timing(std::time::Duration::from_micros(1234)),
+            "Time: 1.234 ms"
+        );
+        assert_eq!(
+            format_timing(std::time::Duration::from_millis(20)),
+            "Time: 20.000 ms"
+        );
     }
 }

@@ -1,0 +1,14 @@
+@if (error(); as failure) {
+  <div class="error-panel" role="alert">
+    <div class="head">
+      <strong>Query failed</strong>
+      @if (failure.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
+      }
+      @if (failure.status) {
+        <span class="status">HTTP {{ failure.status }}</span>
+      }
+    </div>
+    <p class="message">{{ failure.message }}</p>
+  </div>
+}

@@ -1,0 +1,86 @@
+<section class="panel">
+  @if (result(); as res) {
+    <header class="meta">
+      <div class="summary">
+        <span class="command">{{ res.command }}</span>
+        <span>{{ filteredRows().length }} / {{ rows().length }} rows</span>
+        <span>{{ res.elapsed_ms }} ms</span>
+      </div>
+
+      <div class="tools">
+        <input
+          #filterInput
+          type="search"
+          [value]="filter()"
+          (input)="setFilter(filterInput.value)"
+          placeholder="Filter rows…"
+          aria-label="Filter result rows"
+        />
+        <button type="button" (click)="copy('csv')" [disabled]="rows().length === 0">
+          Copy CSV
+        </button>
+        <button type="button" (click)="copy('json')" [disabled]="rows().length === 0">
+          Copy JSON
+        </button>
+      </div>
+    </header>
+
+    @if (columns().length > 0) {
+      <div class="table-wrap">
+        <table>
+          <caption class="sr-only">Query result</caption>
+          <thead>
+            <tr>
+              @for (column of columns(); track $index; let i = $index) {
+                <th
+                  scope="col"
+                  [attr.aria-sort]="sortColumn() === i ? (sortDirection() === 'asc' ? 'ascending' : 'descending') : 'none'"
+                >
+                  <button type="button" class="sort" (click)="sortBy(i)">
+                    <span class="column-name">{{ column.name }}</span>
+                    <span class="type">{{ typeLabel(column.type_oid) }}</span>
+                    <span class="marker" aria-hidden="true">{{ sortMarker(i) }}</span>
+                  </button>
+                </th>
+              }
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of pageRows(); track $index) {
+              <tr>
+                @for (cell of row; track $index) {
+                  <td [class.null]="cell === null">{{ cell ?? 'NULL' }}</td>
+                }
+              </tr>
+            } @empty {
+              <tr>
+                <td class="empty" [attr.colspan]="columns().length">No rows match.</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <footer class="pager">
+        <span>Rows {{ rangeStart() }}–{{ rangeEnd() }} of {{ filteredRows().length }}</span>
+        <div class="pager-buttons">
+          <button type="button" (click)="previousPage()" [disabled]="currentPage() === 0">
+            Previous
+          </button>
+          <span>Page {{ currentPage() + 1 }} / {{ pageCount() }}</span>
+          <button
+            type="button"
+            (click)="nextPage()"
+            [disabled]="currentPage() >= pageCount() - 1"
+          >
+            Next
+          </button>
+        </div>
+      </footer>
+    } @else {
+      <p class="placeholder">Command completed with no result set.</p>
+    }
+  } @else {
+    <p class="placeholder">Run a query to see results here.</p>
+  }
+</section>

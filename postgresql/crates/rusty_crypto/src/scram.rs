@@ -29,9 +29,11 @@ fn invalid(reason: impl Into<String>) -> CryptoError {
 
 /// Prepare a password according to a subset of SASLprep (RFC 4013).
 ///
-/// See the [module documentation](self) for exactly which steps are and are
-/// not implemented. Returns [`CryptoError::InvalidInput`] for prohibited
-/// characters or non-ASCII input.
+/// Non-ASCII space characters are mapped to a space and the RFC 3454 B.1
+/// characters are removed. ASCII control characters are prohibited. The NFKC
+/// normalization step is not implemented (this crate has no Unicode tables),
+/// and any other non-ASCII input is rejected. Returns
+/// [`CryptoError::InvalidInput`] for prohibited or unsupported input.
 pub fn saslprep(input: &str) -> Result<String, CryptoError> {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {

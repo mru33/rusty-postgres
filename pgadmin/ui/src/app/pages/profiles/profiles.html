@@ -1,0 +1,38 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Connection profiles</h1>
+      <p class="subtitle">
+        Connect a profile to use it in the object browser and query tool.
+      </p>
+    </div>
+    @if (store.connected()) {
+      <button type="button" class="disconnect" (click)="disconnect()">Disconnect</button>
+    }
+  </header>
+
+  <p class="notice">
+    The Rust API supports listing and creating profiles. Edits and deletions below are
+    applied to this session only until update/delete endpoints exist.
+  </p>
+
+  <div class="layout">
+    <app-profile-list
+      [servers]="store.servers()"
+      [activeId]="store.activeProfileId()"
+      [editingId]="editingId()"
+      (selectServer)="edit($event)"
+      (connect)="connect($event)"
+      (disconnect)="disconnect()"
+      (edit)="edit($event)"
+      (remove)="remove($event)"
+    />
+
+    <app-profile-form
+      [editing]="editingProfile()"
+      [saving]="store.saving()"
+      [error]="errorMessage()"
+      (save)="save($event)"
+    />
+  </div>
+</section>

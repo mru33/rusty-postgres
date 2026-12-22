@@ -1,9 +1,9 @@
 //! Connection profiles and the [`ProfileStore`] abstraction.
 //!
-//! Profiles are kept in memory for now. Passwords are passed through a
-//! [`SecretCipher`] seam before being stored; the bundled
-//! [`PlaceholderCipher`] is a clearly-marked placeholder, not encryption.
-//! A profile's password is never part of its JSON representation.
+//! Profiles are kept in memory. Passwords are passed through a
+//! [`SecretCipher`] before being stored; [`crate::cipher::AeadCipher`] is the
+//! authenticated implementation. A profile's password is never part of its
+//! JSON representation.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,26 +17,6 @@ pub trait SecretCipher: Send + Sync {
     fn seal(&self, plaintext: &str) -> Result<String>;
     /// Opens a sealed secret.
     fn open(&self, sealed: &str) -> Result<String>;
-}
-
-/// Cipher placeholder that performs no encryption.
-///
-/// It tags the value with a `placeholder:` prefix and stores it as-is. The
-/// server keeps profiles in memory only; nothing is written to disk.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PlaceholderCipher;
-
-impl SecretCipher for PlaceholderCipher {
-    fn seal(&self, plaintext: &str) -> Result<String> {
-        Ok(format!("placeholder:{plaintext}"))
-    }
-
-    fn open(&self, sealed: &str) -> Result<String> {
-        sealed
-            .strip_prefix("placeholder:")
-            .map(str::to_owned)
-            .ok_or_else(|| Error::internal("sealed secret has an unknown format"))
-    }
 }
 
 /// A stored connection profile.
@@ -256,11 +236,6 @@ impl InMemoryProfileStore {
         }
     }
 
-    /// Creates a store using the [`PlaceholderCipher`].
-    pub fn with_placeholder_cipher() -> Self {
-        Self::new(Arc::new(PlaceholderCipher))
-    }
-
     /// Returns the cipher used by this store.
     pub fn cipher(&self) -> &Arc<dyn SecretCipher> {
         &self.cipher
@@ -283,7 +258,7 @@ impl std::fmt::Debug for InMemoryProfileStore {
 
 impl Default for InMemoryProfileStore {
     fn default() -> Self {
-        Self::with_placeholder_cipher()
+        Self::new(Arc::new(crate::cipher::AeadCipher::from_env()))
     }
 }
 

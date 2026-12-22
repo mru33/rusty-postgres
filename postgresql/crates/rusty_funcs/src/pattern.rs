@@ -1,0 +1,507 @@
+//! Pattern-matching functions: `LIKE`, `SIMILAR TO` and POSIX regular
+//! expressions.
+
+use rusty_regex::{Captures, Regex, similar_to_regex_with_escape};
+use rusty_types::datum::Datum;
+use rusty_types::oid::{OID_BOOL, OID_TEXT};
+
+use crate::encoding::like_with_escape;
+use crate::error::FuncError;
+use crate::oid_names::OID_TEXT_ARRAY;
+use crate::registry::{Registry, scalar};
+
+/// Registers pattern-matching functions and operators.
+pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    let text_text = &[OID_TEXT, OID_TEXT];
+    let text_text_text = &[OID_TEXT, OID_TEXT, OID_TEXT];
+
+    scalar(registry, "like", text_text, OID_BOOL, true, like)?;
+    scalar(registry, "ilike", text_text, OID_BOOL, true, ilike)?;
+    scalar(
+        registry,
+        "like_escape",
+        text_text_text,
+        OID_BOOL,
+        true,
+        like_escape,
+    )?;
+    scalar(
+        registry,
+        "ilike_escape",
+        text_text_text,
+        OID_BOOL,
+        true,
+        ilike_escape,
+    )?;
+    scalar(
+        registry,
+        "similar_to",
+        text_text,
+        OID_BOOL,
+        true,
+        similar_to,
+    )?;
+    scalar(
+        registry,
+        "similar_to_escape",
+        text_text_text,
+        OID_BOOL,
+        true,
+        similar_to_escape,
+    )?;
+
+    for name in ["textregexeq", "~"] {
+        scalar(registry, name, text_text, OID_BOOL, true, textregexeq)?;
+    }
+    for name in ["texticregexeq", "~*"] {
+        scalar(registry, name, text_text, OID_BOOL, true, texticregexeq)?;
+    }
+    for name in ["textregexne", "!~"] {
+        scalar(registry, name, text_text, OID_BOOL, true, textregexne)?;
+    }
+    for name in ["texticregexne", "!~*"] {
+        scalar(registry, name, text_text, OID_BOOL, true, texticregexne)?;
+    }
+
+    let replace_args = &[OID_TEXT, OID_TEXT, OID_TEXT];
+    let replace_flags = &[OID_TEXT, OID_TEXT, OID_TEXT, OID_TEXT];
+    scalar(
+        registry,
+        "regexp_replace",
+        replace_args,
+        OID_TEXT,
+        true,
+        regexp_replace,
+    )?;
+    scalar(
+        registry,
+        "regexp_replace",
+        replace_flags,
+        OID_TEXT,
+        true,
+        regexp_replace_flags,
+    )?;
+
+    let match_args = &[OID_TEXT, OID_TEXT];
+    let match_flags = &[OID_TEXT, OID_TEXT, OID_TEXT];
+    scalar(
+        registry,
+        "regexp_match",
+        match_args,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_match,
+    )?;
+    scalar(
+        registry,
+        "regexp_match",
+        match_flags,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_match_flags,
+    )?;
+    scalar(
+        registry,
+        "regexp_matches",
+        match_args,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_matches,
+    )?;
+    scalar(
+        registry,
+        "regexp_matches",
+        match_flags,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_matches_flags,
+    )?;
+    scalar(
+        registry,
+        "regexp_split_to_array",
+        match_args,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_split_to_array,
+    )?;
+    scalar(
+        registry,
+        "regexp_split_to_array",
+        match_flags,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_split_to_array_flags,
+    )?;
+    scalar(
+        registry,
+        "substring",
+        text_text,
+        OID_TEXT,
+        true,
+        substring_pattern,
+    )?;
+    Ok(())
+}
+
+/// Extracts a text argument.
+fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
+    match args.get(index) {
+        Some(Datum::Text(value)) => Ok(value),
+        other => Err(wrong_type("text", other)),
+    }
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
+}
+
+/// Parses an optional escape argument: empty means no escape.
+fn escape_arg(args: &[Datum], index: usize) -> Result<Option<char>, FuncError> {
+    let text = text_arg(args, index)?;
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (None, _) => Ok(None),
+        (Some(escape), None) => Ok(Some(escape)),
+        _ => Err(FuncError::InvalidArgument("invalid escape string".into())),
+    }
+}
+
+/// Rejects a `LIKE`/`SIMILAR TO` pattern that ends with the escape character.
+fn check_trailing_escape(pattern: &str, escape: Option<char>) -> Result<(), FuncError> {
+    let Some(escape) = escape else {
+        return Ok(());
+    };
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        if character == escape && characters.next().is_none() {
+            return Err(FuncError::InvalidArgument(
+                "LIKE pattern must not end with escape character".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Matches with `LIKE`/`ILIKE`, optionally with a custom escape.
+fn like_impl(
+    args: &[Datum],
+    case_insensitive: bool,
+    explicit_escape: bool,
+) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let escape = if explicit_escape {
+        escape_arg(args, 2)?
+    } else {
+        Some('\\')
+    };
+    check_trailing_escape(pattern, escape)?;
+    Ok(Datum::Bool(like_with_escape(
+        text,
+        pattern,
+        escape,
+        case_insensitive,
+    )))
+}
+
+/// `like(text, pattern)`.
+fn like(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl(args, false, false)
+}
+
+/// `ilike(text, pattern)`.
+fn ilike(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl(args, true, false)
+}
+
+/// `like_escape(text, pattern, escape)`.
+fn like_escape(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl(args, false, true)
+}
+
+/// `ilike_escape(text, pattern, escape)`.
+fn ilike_escape(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl(args, true, true)
+}
+
+/// Matches with `SIMILAR TO`, optionally with a custom escape.
+fn similar_impl(args: &[Datum], explicit_escape: bool) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let escape = if explicit_escape {
+        escape_arg(args, 2)?
+    } else {
+        Some('\\')
+    };
+    let source = similar_to_regex_with_escape(pattern, escape)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let regex =
+        Regex::new(&source).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    Ok(Datum::Bool(regex.is_match(text)))
+}
+
+/// `similar_to(text, pattern)`.
+fn similar_to(args: &[Datum]) -> Result<Datum, FuncError> {
+    similar_impl(args, false)
+}
+
+/// `similar_to_escape(text, pattern, escape)`.
+fn similar_to_escape(args: &[Datum]) -> Result<Datum, FuncError> {
+    similar_impl(args, true)
+}
+
+/// Regular-expression flags parsed from the SQL flag string.
+#[derive(Clone, Copy, Debug, Default)]
+struct RegexFlags {
+    /// Replace every match (`g`).
+    global: bool,
+    /// Match case-insensitively (`i`).
+    ignore_case: bool,
+}
+
+/// Parses a PostgreSQL regular-expression flag string.
+fn parse_flags(flags: &str) -> Result<RegexFlags, FuncError> {
+    let mut parsed = RegexFlags::default();
+    for flag in flags.chars() {
+        match flag {
+            'g' => parsed.global = true,
+            'i' => parsed.ignore_case = true,
+            'n' | 'm' | 's' | 'x' => {
+                return Err(FuncError::Unsupported(format!(
+                    "regular expression option \"{flag}\" is not supported"
+                )));
+            }
+            other => {
+                return Err(FuncError::InvalidArgument(format!(
+                    "invalid regular expression option: \"{other}\""
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Compiles a pattern, mapping engine errors to function errors.
+fn compile(pattern: &str, ignore_case: bool) -> Result<Regex, FuncError> {
+    Regex::new_with_flags(pattern, ignore_case)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// Matches `text` against `pattern` (`~`, `~*`, `!~`, `!~*`).
+fn regex_is_match(args: &[Datum], ignore_case: bool, negate: bool) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let matched = compile(pattern, ignore_case)?.is_match(text);
+    Ok(Datum::Bool(matched != negate))
+}
+
+/// `textregexeq(text, pattern)` / `~`.
+fn textregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    regex_is_match(args, false, false)
+}
+
+/// `texticregexeq(text, pattern)` / `~*`.
+fn texticregexeq(args: &[Datum]) -> Result<Datum, FuncError> {
+    regex_is_match(args, true, false)
+}
+
+/// `textregexne(text, pattern)` / `!~`.
+fn textregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    regex_is_match(args, false, true)
+}
+
+/// `texticregexne(text, pattern)` / `!~*`.
+fn texticregexne(args: &[Datum]) -> Result<Datum, FuncError> {
+    regex_is_match(args, true, true)
+}
+
+/// Expands `\1`-style backreferences in a replacement string.
+fn expand_replacement(replacement: &str, captures: &Captures) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut characters = replacement.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('&') => out.push_str(captures.get(0).unwrap_or("")),
+            Some(digit @ '1'..='9') => {
+                let group = digit as usize - '0' as usize;
+                out.push_str(captures.get(group).unwrap_or(""));
+            }
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Replaces regular-expression matches in `text`.
+fn replace_impl(args: &[Datum], flags: RegexFlags) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let replacement = text_arg(args, 2)?;
+    let regex = compile(pattern, flags.ignore_case)?;
+    let mut out = String::new();
+    let mut position = 0;
+    while position <= text.len() {
+        let Some(found) = regex.find(&text[position..]) else {
+            break;
+        };
+        let start = position + found.start;
+        let end = position + found.end;
+        out.push_str(&text[position..start]);
+        let captures = regex.captures(&text[position..]).ok_or_else(|| {
+            FuncError::InvalidArgument("regular expression failed to match".into())
+        })?;
+        out.push_str(&expand_replacement(replacement, &captures));
+        if !flags.global {
+            position = end;
+            break;
+        }
+        if found.start == found.end {
+            if start == text.len() {
+                position = start;
+                break;
+            }
+            let character = text[start..].chars().next().unwrap_or(' ');
+            out.push_str(&text[start..start + character.len_utf8()]);
+            position = start + character.len_utf8();
+        } else {
+            position = end;
+        }
+    }
+    out.push_str(&text[position.min(text.len())..]);
+    Ok(Datum::Text(out))
+}
+
+/// `regexp_replace(text, pattern, replacement)`.
+fn regexp_replace(args: &[Datum]) -> Result<Datum, FuncError> {
+    replace_impl(args, RegexFlags::default())
+}
+
+/// `regexp_replace(text, pattern, replacement, flags)`.
+fn regexp_replace_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    let flags = parse_flags(text_arg(args, 3)?)?;
+    replace_impl(args, flags)
+}
+
+/// Builds the text array of captures PostgreSQL returns for `regexp_match`.
+fn captures_array(captures: &Captures) -> Datum {
+    let groups: Vec<usize> = if captures.len() <= 1 {
+        vec![0]
+    } else {
+        (1..captures.len()).collect()
+    };
+    Datum::Array(
+        groups
+            .into_iter()
+            .map(|group| match captures.get(group) {
+                Some(text) => Datum::Text(text.to_owned()),
+                None => Datum::Null,
+            })
+            .collect(),
+    )
+}
+
+/// Runs `regexp_match` and returns `NULL` when there is no match.
+fn match_impl(args: &[Datum], flags: RegexFlags) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let regex = compile(pattern, flags.ignore_case)?;
+    match regex.captures(text) {
+        Some(captures) => Ok(captures_array(&captures)),
+        None => Ok(Datum::Null),
+    }
+}
+
+/// `regexp_match(text, pattern)`.
+fn regexp_match(args: &[Datum]) -> Result<Datum, FuncError> {
+    match_impl(args, RegexFlags::default())
+}
+
+/// `regexp_match(text, pattern, flags)`.
+fn regexp_match_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    let flags = parse_flags(text_arg(args, 2)?)?;
+    match_impl(args, flags)
+}
+
+/// `regexp_matches(text, pattern)`: a set-returning function, which the
+/// scalar registry cannot represent.
+fn regexp_matches(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(unsupported_matches())
+}
+
+/// `regexp_matches(text, pattern, flags)`.
+fn regexp_matches_flags(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(unsupported_matches())
+}
+
+/// The error returned by the `regexp_matches` stub.
+fn unsupported_matches() -> FuncError {
+    FuncError::Unsupported(
+        "regexp_matches returns a set of rows, which the scalar registry cannot represent".into(),
+    )
+}
+
+/// Splits `text` by regular-expression matches.
+fn split_impl(args: &[Datum], flags: RegexFlags) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let parts: Vec<String> = if pattern.is_empty() {
+        text.chars().map(String::from).collect()
+    } else {
+        let regex = compile(pattern, flags.ignore_case)?;
+        let mut parts = Vec::new();
+        let mut last = 0;
+        for found in regex.find_iter(text) {
+            if found.start < last {
+                continue;
+            }
+            parts.push(text[last..found.start].to_owned());
+            last = found.end;
+        }
+        parts.push(text[last..].to_owned());
+        parts
+    };
+    Ok(Datum::Array(parts.into_iter().map(Datum::Text).collect()))
+}
+
+/// `regexp_split_to_array(text, pattern)`.
+fn regexp_split_to_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    split_impl(args, RegexFlags::default())
+}
+
+/// `regexp_split_to_array(text, pattern, flags)`.
+fn regexp_split_to_array_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    let flags = parse_flags(text_arg(args, 2)?)?;
+    split_impl(args, flags)
+}
+
+/// `substring(text from pattern)`: the first capture group, or the whole
+/// match when the pattern has no groups.
+fn substring_pattern(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let regex = compile(pattern, false)?;
+    match regex.captures(text) {
+        Some(captures) if captures.len() > 1 => Ok(captures
+            .get(1)
+            .map_or(Datum::Null, |group| Datum::Text(group.to_owned()))),
+        Some(captures) => Ok(captures
+            .get(0)
+            .map_or(Datum::Null, |group| Datum::Text(group.to_owned()))),
+        None => Ok(Datum::Null),
+    }
+}

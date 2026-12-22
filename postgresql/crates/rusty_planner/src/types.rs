@@ -2,7 +2,7 @@
 //!
 //! The numeric OIDs come from [`rusty_types::oid`] and match PostgreSQL's
 //! `pg_type.oid` assignments. A few PostgreSQL types that `rusty_types` does
-//! not define yet (`unknown`, `varchar`, `bpchar`, `record`) are declared here
+//! not define (`unknown`, `varchar`, `bpchar`, `record`) are declared here
 //! with their standard OIDs.
 //!
 //! Coercion is deliberately small: the planner only needs to know which type

@@ -8,3 +8,6 @@ description = "psql-compatible interactive terminal for Rusty PostgreSQL."
 
 [dependencies]
 rusty_client = { path = "../rusty_client" }
+
+[dev-dependencies]
+rusty_pgwire = { path = "../rusty_pgwire" }
