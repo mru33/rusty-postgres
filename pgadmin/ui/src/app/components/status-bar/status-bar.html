@@ -1,0 +1,17 @@
+<footer class="status-bar">
+  <span class="dot" [class.ok]="healthy()" [class.err]="error() !== null"></span>
+  <span class="state">{{ databaseState() }}</span>
+
+  @if (status(); as current) {
+    <span class="sep">·</span>
+    <span>server {{ current.version }}</span>
+    <span class="sep">·</span>
+    <span>{{ current.servers }} profile{{ current.servers === 1 ? '' : 's' }}</span>
+    <span class="sep">·</span>
+    <span>uptime {{ current.uptime_seconds }}s</span>
+  }
+
+  @if (error(); as message) {
+    <span class="error">{{ message }}</span>
+  }
+</footer>

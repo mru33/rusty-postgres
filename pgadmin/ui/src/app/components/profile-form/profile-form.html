@@ -1,0 +1,69 @@
+<form class="panel" (submit)="submit($event)">
+  <header class="panel-head">
+    <h2>New connection</h2>
+  </header>
+
+  <div class="grid">
+    <label class="wide">
+      <span>Name</span>
+      <input #nameInput [value]="name()" (input)="name.set(nameInput.value)" placeholder="Local dev" />
+    </label>
+
+    <label class="wide">
+      <span>Host</span>
+      <input #hostInput [value]="host()" (input)="host.set(hostInput.value)" />
+    </label>
+
+    <label>
+      <span>Port</span>
+      <input
+        #portInput
+        type="number"
+        min="1"
+        max="65535"
+        [value]="port()"
+        (input)="setPort(portInput.value)"
+      />
+    </label>
+
+    <label>
+      <span>User</span>
+      <input #userInput [value]="user()" (input)="user.set(userInput.value)" />
+    </label>
+
+    <label>
+      <span>Database</span>
+      <input #databaseInput [value]="database()" (input)="database.set(databaseInput.value)" />
+    </label>
+
+    <label>
+      <span>Password</span>
+      <input
+        #passwordInput
+        type="password"
+        autocomplete="new-password"
+        [value]="password()"
+        (input)="password.set(passwordInput.value)"
+        placeholder="optional"
+      />
+    </label>
+  </div>
+
+  <label class="check">
+    <input
+      #readOnlyInput
+      type="checkbox"
+      [checked]="readOnly()"
+      (change)="readOnly.set(readOnlyInput.checked)"
+    />
+    <span>Read-only connection</span>
+  </label>
+
+  @if (error(); as message) {
+    <p class="error" role="alert">{{ message }}</p>
+  }
+
+  <button type="submit" [disabled]="!canSave()">
+    {{ saving() ? 'Saving…' : 'Add connection' }}
+  </button>
+</form>

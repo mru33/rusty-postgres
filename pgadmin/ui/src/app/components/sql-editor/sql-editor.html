@@ -1,0 +1,27 @@
+<section class="editor panel">
+  <header class="panel-head">
+    <h2>SQL editor</h2>
+    @if (server(); as target) {
+      <span class="target">{{ target.name }}</span>
+    } @else {
+      <span class="target muted">No connection selected</span>
+    }
+  </header>
+
+  <textarea
+    #sqlInput
+    rows="8"
+    spellcheck="false"
+    placeholder="SELECT * FROM ..."
+    [value]="sql()"
+    (input)="sql.set(sqlInput.value)"
+    (keydown)="onKeydown($event)"
+  ></textarea>
+
+  <footer class="actions">
+    <span class="hint">Ctrl/⌘ + Enter to run</span>
+    <button type="button" (click)="trigger()" [disabled]="!canRun()">
+      {{ running() ? 'Running…' : 'Run query' }}
+    </button>
+  </footer>
+</section>

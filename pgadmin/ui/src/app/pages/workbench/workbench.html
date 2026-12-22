@@ -1,0 +1,39 @@
+<div class="workbench">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <span>Signed in as <strong>{{ session.username() }}</strong></span>
+      @if (loadingServers()) {
+        <span class="loading">loading…</span>
+      }
+    </div>
+
+    <app-profile-list
+      [servers]="servers()"
+      [selectedId]="selectedId()"
+      (selectServer)="selectedId.set($event)"
+    />
+
+    <app-profile-form
+      [saving]="savingProfile()"
+      [error]="profileError()"
+      (create)="createProfile($event)"
+    />
+  </aside>
+
+  <section class="workspace">
+    @if (queryError(); as error) {
+      <p class="banner error" role="alert">{{ error }}</p>
+    }
+
+    <app-sql-editor
+      [(sql)]="sql"
+      [server]="selectedServer()"
+      [running]="running()"
+      (run)="runQuery()"
+    />
+
+    <app-result-table [result]="result()" />
+  </section>
+</div>
+
+<app-status-bar />

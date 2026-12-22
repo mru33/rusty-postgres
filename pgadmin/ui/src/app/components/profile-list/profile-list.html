@@ -1,0 +1,33 @@
+<section class="panel">
+  <header class="panel-head">
+    <h2>Connections</h2>
+    <span class="count">{{ countLabel() }}</span>
+  </header>
+
+  @if (servers().length === 0) {
+    <p class="empty">No saved connections yet. Add one below.</p>
+  } @else {
+    <ul class="profiles">
+      @for (server of servers(); track server.id) {
+        <li>
+          <button
+            type="button"
+            class="profile"
+            [class.active]="server.id === selectedId()"
+            (click)="selectServer.emit(server.id)"
+          >
+            <span class="row">
+              <span class="name">{{ server.name }}</span>
+              @if (server.read_only) {
+                <span class="badge">read-only</span>
+              }
+            </span>
+            <span class="meta">
+              {{ server.user }}@{{ server.host }}:{{ server.port }}/{{ server.database }}
+            </span>
+          </button>
+        </li>
+      }
+    </ul>
+  }
+</section>

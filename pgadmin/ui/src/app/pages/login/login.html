@@ -1,0 +1,43 @@
+<div class="login-shell">
+  <form class="login-card" (submit)="submit($event)">
+    <div class="mark">RP</div>
+    <h1>Rusty PostgreSQL</h1>
+    <p class="subtitle">Sign in to the admin console</p>
+
+    <label>
+      <span>Username</span>
+      <input
+        #userInput
+        type="text"
+        autocomplete="username"
+        [value]="username()"
+        (input)="username.set(userInput.value)"
+        required
+      />
+    </label>
+
+    <label>
+      <span>Password</span>
+      <input
+        #passInput
+        type="password"
+        autocomplete="current-password"
+        [value]="password()"
+        (input)="password.set(passInput.value)"
+        required
+      />
+    </label>
+
+    @if (session.error(); as error) {
+      <p class="error" role="alert">{{ error }}</p>
+    }
+
+    <button type="submit" [disabled]="!canSubmit()">
+      {{ session.busy() ? 'Signing in…' : 'Sign in' }}
+    </button>
+
+    <p class="hint">
+      The development server accepts any non-empty username and password.
+    </p>
+  </form>
+</div>
