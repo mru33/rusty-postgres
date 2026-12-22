@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 
+use rusty_mvcc::MvccError;
 use rusty_storage::StorageError;
 
 /// Errors produced while encoding or, more commonly, decoding compressed data.
@@ -51,6 +52,8 @@ pub enum TableError {
     Codec(CodecError),
     /// The relation-file layer reported an error.
     Storage(StorageError),
+    /// The MVCC layer reported an error.
+    Mvcc(MvccError),
     /// A filesystem operation failed.
     Io(io::Error),
     /// On-disk metadata is inconsistent or damaged.
@@ -80,6 +83,7 @@ impl fmt::Display for TableError {
         match self {
             Self::Codec(err) => write!(f, "codec error: {err}"),
             Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::Mvcc(err) => write!(f, "MVCC error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Corrupt(message) => write!(f, "corrupt columnar data: {message}"),
             Self::InvalidRow(message) => write!(f, "invalid row: {message}"),
@@ -94,6 +98,7 @@ impl std::error::Error for TableError {
         match self {
             Self::Codec(err) => Some(err),
             Self::Storage(err) => Some(err),
+            Self::Mvcc(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -109,6 +114,12 @@ impl From<CodecError> for TableError {
 impl From<StorageError> for TableError {
     fn from(err: StorageError) -> Self {
         Self::Storage(err)
+    }
+}
+
+impl From<MvccError> for TableError {
+    fn from(err: MvccError) -> Self {
+        Self::Mvcc(err)
     }
 }
 

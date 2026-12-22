@@ -107,6 +107,16 @@ impl SegmentNaming {
         format!("{}.ready", self.file_name(segment))
     }
 
+    /// The `.sealed` name for a completed segment.
+    pub fn sealed_file_name(&self, segment: u64) -> String {
+        format!("{}.sealed", self.file_name(segment))
+    }
+
+    /// The `.tmp` name used while a segment is being promoted.
+    pub fn tmp_file_name(&self, segment: u64) -> String {
+        format!("{}.tmp", self.file_name(segment))
+    }
+
     /// Path of the active file for `segment` inside `dir`.
     pub fn path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
         dir.as_ref().join(self.file_name(segment))
@@ -115,6 +125,16 @@ impl SegmentNaming {
     /// Path of the `.ready` file for `segment` inside `dir`.
     pub fn ready_path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
         dir.as_ref().join(self.ready_file_name(segment))
+    }
+
+    /// Path of the `.sealed` file for `segment` inside `dir`.
+    pub fn sealed_path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
+        dir.as_ref().join(self.sealed_file_name(segment))
+    }
+
+    /// Path of the `.tmp` file for `segment` inside `dir`.
+    pub fn tmp_path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
+        dir.as_ref().join(self.tmp_file_name(segment))
     }
 
     /// Renames an active segment to its `.ready` archival name.

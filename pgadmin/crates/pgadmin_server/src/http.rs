@@ -229,6 +229,8 @@ pub struct Request {
     pub request_id: String,
     /// Session attached by middleware, when the cookie is valid.
     pub session: Option<Session>,
+    /// Peer address of the connection, used for rate limiting.
+    pub peer_addr: Option<std::net::SocketAddr>,
 }
 
 impl Request {
@@ -405,6 +407,7 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<Request>> {
         params: HashMap::new(),
         request_id: String::new(),
         session: None,
+        peer_addr: None,
     }))
 }
 
@@ -663,6 +666,7 @@ pub fn reason_phrase(status: u16) -> &'static str {
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",

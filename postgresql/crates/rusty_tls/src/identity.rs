@@ -1,5 +1,11 @@
 //! Identities presented by servers and expected by clients.
 
+use rusty_crypto::pem_decode;
+
+use crate::certificate::pem_blocks;
+use crate::error::TlsError;
+use crate::private_key::PrivateKey;
+
 /// Marker for peers that intentionally skip authentication.
 ///
 /// Anonymous mode still performs the X25519 key exchange, the full key
@@ -12,9 +18,9 @@ pub struct AnonymousIdentity;
 
 /// A certificate chain and the matching private key.
 ///
-/// The material is kept in DER form. Certificate-based authentication is
-/// unsupported: supplying this to [`crate::TlsAcceptor::accept`] returns
-/// [`crate::TlsError::Unsupported`].
+/// The chain is kept as DER certificates (leaf first) and the private key as a
+/// DER-encoded PKCS#8 object. Use [`CertificateKey::from_pem`] to load PEM
+/// input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CertificateKey {
     /// DER-encoded certificates, leaf first.
@@ -31,6 +37,37 @@ impl CertificateKey {
             private_key,
         }
     }
+
+    /// Build a certificate identity from PEM text.
+    ///
+    /// The chain may contain the leaf and any intermediates, leaf first. The
+    /// private key must be an unencrypted PKCS#8 block for Ed25519 or ECDSA
+    /// P-256.
+    pub fn from_pem(certificate_chain_pem: &str, private_key_pem: &str) -> Result<Self, TlsError> {
+        let mut certificate_chain = Vec::new();
+        for block in pem_blocks(certificate_chain_pem) {
+            certificate_chain.push(pem_decode(&block)?);
+        }
+        if certificate_chain.is_empty() {
+            return Err(TlsError::Unsupported(
+                "certificate chain contains no certificates".into(),
+            ));
+        }
+        let private_key = pem_decode(private_key_pem)?;
+        if !private_key_pem
+            .lines()
+            .any(|line| line.trim() == "-----BEGIN PRIVATE KEY-----")
+        {
+            return Err(TlsError::Unsupported(
+                "private key must be PKCS#8 PEM".into(),
+            ));
+        }
+        PrivateKey::parse_pkcs8_der(&private_key)?;
+        Ok(Self {
+            certificate_chain,
+            private_key,
+        })
+    }
 }
 
 /// The identity a server presents during the handshake.
@@ -38,7 +75,7 @@ impl CertificateKey {
 pub enum ServerIdentity {
     /// No authentication; see [`AnonymousIdentity`].
     Anonymous(AnonymousIdentity),
-    /// Certificate-based authentication, which is unsupported.
+    /// Certificate-based authentication with Ed25519 or ECDSA P-256.
     Certificate(CertificateKey),
 }
 

@@ -635,6 +635,55 @@ fn plan_indexed(
     correlation: f64,
     configure: impl Fn(&mut CostModel),
 ) -> Plan {
+    plan_indexed_custom(
+        sql,
+        |entry| entry.with_columns(columns.to_vec()),
+        correlation,
+        configure,
+    )
+}
+
+fn plan_indexed_custom(
+    sql: &str,
+    build_index: impl FnOnce(IndexEntry) -> IndexEntry,
+    correlation: f64,
+    configure: impl Fn(&mut CostModel),
+) -> Plan {
+    let mut catalog = test_catalog();
+    let relation = catalog.relation("users").unwrap().oid;
+    let index_oid = catalog.allocate_oid().unwrap();
+    let entry = build_index(
+        IndexEntry::new(
+            index_oid,
+            "users_idx",
+            PUBLIC_NAMESPACE,
+            relation,
+            Oid::INVALID,
+        )
+        .unwrap(),
+    );
+    catalog.add_index(entry).unwrap();
+    let descriptor =
+        IndexDescriptor::from_entry(&catalog, catalog.index_by_oid(index_oid).unwrap())
+            .unwrap()
+            .with_correlation(correlation);
+    let mut registry = IndexRegistry::new();
+    registry.add(descriptor);
+    let mut model = CostModel::new();
+    configure(&mut model);
+    let query = analyze_statement(&catalog, sql).unwrap();
+    Planner::with_indexes_and_cost_model(&catalog, &registry, model)
+        .plan(&query)
+        .unwrap()
+}
+
+fn plan_indexed_stats(
+    sql: &str,
+    columns: &[i16],
+    correlation: f64,
+    pages: f64,
+    tuples: f64,
+) -> Plan {
     let mut catalog = test_catalog();
     let relation = catalog.relation("users").unwrap().oid;
     let index_oid = catalog.allocate_oid().unwrap();
@@ -651,13 +700,12 @@ fn plan_indexed(
     let descriptor =
         IndexDescriptor::from_entry(&catalog, catalog.index_by_oid(index_oid).unwrap())
             .unwrap()
-            .with_correlation(correlation);
+            .with_correlation(correlation)
+            .with_statistics(pages, tuples);
     let mut registry = IndexRegistry::new();
     registry.add(descriptor);
-    let mut model = CostModel::new();
-    configure(&mut model);
     let query = analyze_statement(&catalog, sql).unwrap();
-    Planner::with_indexes_and_cost_model(&catalog, &registry, model)
+    Planner::with_indexes_and_cost_model(&catalog, &registry, CostModel::new())
         .plan(&query)
         .unwrap()
 }
@@ -684,6 +732,17 @@ fn find_subquery_scan(plan: &Plan) -> Option<&rusty_planner::plan::SubqueryScan>
     plan.children()
         .iter()
         .find_map(|child| find_subquery_scan(child))
+}
+
+fn find_hash_join(plan: &Plan, join_type: JoinType) -> Option<&rusty_planner::plan::HashJoin> {
+    if let Plan::HashJoin(join) = plan {
+        if join.join_type == join_type {
+            return Some(join);
+        }
+    }
+    plan.children()
+        .iter()
+        .find_map(|child| find_hash_join(child, join_type))
 }
 
 #[test]
@@ -999,4 +1058,244 @@ fn explain_renders_new_nodes() {
 
     let subquery = explain(&plan("SELECT (SELECT 1)"));
     assert!(subquery.contains("InitPlan 1"));
+}
+
+// ---------------------------------------------------------------------------
+// Partial indexes, expression indexes and ordering-only paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn partial_index_is_used_when_the_predicate_is_implied() {
+    let plan = plan_indexed_custom(
+        "SELECT id FROM users WHERE active AND id = 1",
+        |entry| entry.with_columns(vec![1]).with_predicate("active"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&plan, "Index Scan"));
+}
+
+#[test]
+fn partial_index_is_skipped_without_the_predicate() {
+    let plan = plan_indexed_custom(
+        "SELECT id FROM users WHERE id = 1",
+        |entry| entry.with_columns(vec![1]).with_predicate("active"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&plan, "Seq Scan"));
+    assert!(!has_node(&plan, "Index Scan"));
+}
+
+#[test]
+fn partial_index_or_predicate_needs_one_matching_branch() {
+    let used = plan_indexed_custom(
+        "SELECT id FROM users WHERE active AND id = 1",
+        |entry| {
+            entry
+                .with_columns(vec![1])
+                .with_predicate("active OR id > 0")
+        },
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&used, "Index Scan"));
+
+    let unused = plan_indexed_custom(
+        "SELECT id FROM users WHERE id = 1",
+        |entry| {
+            entry
+                .with_columns(vec![1])
+                .with_predicate("active OR id > 0")
+        },
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&unused, "Seq Scan"));
+}
+
+#[test]
+fn partial_index_range_implication_is_syntactic() {
+    let exact = plan_indexed_custom(
+        "SELECT id FROM users WHERE id > 0",
+        |entry| entry.with_columns(vec![1]).with_predicate("id > 0"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&exact, "Index Scan") || has_node(&exact, "Index Only Scan"));
+
+    let narrower = plan_indexed_custom(
+        "SELECT id FROM users WHERE id > 5",
+        |entry| entry.with_columns(vec![1]).with_predicate("id > 0"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&narrower, "Seq Scan"));
+}
+
+#[test]
+fn expression_index_matches_a_filter() {
+    let plan = plan_indexed_custom(
+        "SELECT id FROM users WHERE id + 1 = 10",
+        |entry| entry.with_columns(vec![0]).with_expression("id + 1"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&plan, "Index Scan"));
+    assert!(!has_node(&plan, "Sort"));
+}
+
+#[test]
+fn expression_index_provides_ordering() {
+    let plan = plan_indexed_custom(
+        "SELECT id FROM users ORDER BY id + 1",
+        |entry| entry.with_columns(vec![0]).with_expression("id + 1"),
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&plan, "Index Scan"));
+    assert!(!has_node(&plan, "Sort"));
+}
+
+#[test]
+fn ordering_only_index_replaces_a_sort() {
+    let plan = plan_indexed("SELECT id FROM users ORDER BY id", &[1], 1.0, |_| {});
+    assert!(has_node(&plan, "Index Only Scan"));
+    assert!(!has_node(&plan, "Sort"));
+}
+
+#[test]
+fn ordering_only_path_respects_indexscan_toggle() {
+    let plan = plan_indexed("SELECT id FROM users ORDER BY id", &[1], 1.0, |model| {
+        model.enable_indexscan = false;
+    });
+    assert!(has_node(&plan, "Sort"));
+}
+
+#[test]
+fn correlation_changes_the_chosen_path_and_cost() {
+    let scattered = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |_| {});
+    let clustered = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 1.0, |_| {});
+    assert!(has_node(&scattered, "Bitmap Heap Scan"));
+    assert!(has_node(&clustered, "Index Scan"));
+    assert!(clustered.total_cost() < scattered.total_cost());
+}
+
+#[test]
+fn explicit_index_statistics_change_the_cost() {
+    let tiny = plan_indexed_stats("SELECT name FROM users WHERE id = 1", &[1], 0.0, 1.0, 50.0);
+    let large = plan_indexed_stats(
+        "SELECT name FROM users WHERE id = 1",
+        &[1],
+        0.0,
+        200.0,
+        50_000.0,
+    );
+    assert!(large.total_cost() > tiny.total_cost());
+}
+
+#[test]
+fn bitmap_toggle_switches_between_bitmap_and_seq_scan() {
+    let with_bitmap = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |_| {});
+    assert!(has_node(&with_bitmap, "Bitmap Heap Scan"));
+
+    let without_bitmap = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |model| {
+        model.enable_bitmapscan = false
+    });
+    assert!(!has_node(&without_bitmap, "Bitmap Heap Scan"));
+}
+
+#[test]
+fn seqscan_toggle_forces_an_index_path() {
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |model| {
+        model.enable_seqscan = false;
+        model.enable_bitmapscan = false;
+    });
+    assert!(has_node(&plan, "Index Scan"));
+    assert!(!has_node(&plan, "Seq Scan"));
+}
+
+// ---------------------------------------------------------------------------
+// Null-aware anti join
+// ---------------------------------------------------------------------------
+
+#[test]
+fn not_in_uses_a_null_aware_anti_join() {
+    let plan = plan("SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)");
+    let anti = find_hash_join(&plan, JoinType::Anti).expect("anti join");
+    assert!(anti.null_aware);
+    assert!(anti.join_filter.is_some());
+}
+
+#[test]
+fn not_in_with_a_null_subquery_returns_no_rows() {
+    let plan = plan("SELECT id FROM users WHERE id NOT IN (SELECT NULL::int)");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::Filter(filter) if filter.stats.rows == 0.0
+    )));
+}
+
+#[test]
+fn not_in_that_cannot_be_a_join_stays_a_subplan() {
+    let plan = plan(
+        "SELECT id FROM users u \
+         WHERE u.id NOT IN (SELECT o.user_id FROM orders o WHERE o.user_id = u.id)",
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::SubPlan(_)
+    )));
+}
+
+#[test]
+fn in_subquery_semi_join_is_not_null_aware() {
+    let plan = plan("SELECT id FROM users WHERE id IN (SELECT user_id FROM orders)");
+    let semi = find_hash_join(&plan, JoinType::Semi).expect("semi join");
+    assert!(!semi.null_aware);
+}
+
+// ---------------------------------------------------------------------------
+// EXPLAIN for the refined nodes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explain_golden_bitmap_scan() {
+    let plan = plan_indexed("SELECT name FROM users WHERE id = 1", &[1], 0.0, |_| {});
+    let expected = "\
+Project  (cost=4.00..8.16 rows=5 width=32)
+  Output: users.name
+  ->  Bitmap Heap Scan on users  (cost=4.00..8.11 rows=5 width=61)
+        Recheck Cond: (users.id = 1)
+        ->  Bitmap Index Scan on users_idx  (cost=4.00..4.04 rows=5 width=0)
+              Index Cond: (users.id = 1)
+";
+    assert_eq!(explain(&plan), expected);
+}
+
+#[test]
+fn lateral_reports_a_precise_feature_error() {
+    let err = error("SELECT * FROM users, LATERAL (SELECT 1) s");
+    assert_eq!(err.code(), "0A000");
+    assert!(err.to_string().contains("LATERAL"));
+}
+
+#[test]
+fn explain_renders_null_aware_anti_join() {
+    let text = explain(&plan(
+        "SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)",
+    ));
+    assert!(text.contains("Hash Anti Join"));
+    assert!(text.contains("Join Filter:"));
+}
+
+#[test]
+fn explain_renders_setop_and_subquery_scan() {
+    let intersect = explain(&plan(
+        "SELECT id FROM users INTERSECT SELECT id FROM orders",
+    ));
+    assert!(intersect.contains("SetOp Intersect"));
+
+    let subquery = explain(&plan("SELECT * FROM (SELECT id FROM users) s"));
+    assert!(subquery.contains("Subquery Scan on s"));
 }

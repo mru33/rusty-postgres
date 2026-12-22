@@ -2,19 +2,25 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusty_crypto::{Sha256, random_array};
+use rusty_crypto::{Certificate, Sha256, parse_certificate, random_array};
 
+use crate::certificate::{
+    certificate_verify_content, parse_ca_bundle, verify_certificate_verify,
+    verify_server_certificate,
+};
 use crate::error::TlsError;
 use crate::handshake::{
-    ALPN_POSTGRESQL, CHACHA20_POLY1305_SHA256, CertificateMessage, CertificateVerify, ClientHello,
-    ECDSA_P256_SHA256, ED25519_SIGNATURE, EncryptedExtensions, Finished, KeyShareEntry,
-    MESSAGE_CERTIFICATE, MESSAGE_CERTIFICATE_VERIFY, MESSAGE_CLIENT_HELLO,
+    ALPN_POSTGRESQL, CHACHA20_POLY1305_SHA256, CertificateEntry, CertificateMessage,
+    CertificateVerify, ClientHello, ECDSA_P256_SHA256, ED25519_SIGNATURE, EncryptedExtensions,
+    Finished, KeyShareEntry, MESSAGE_CERTIFICATE, MESSAGE_CERTIFICATE_VERIFY, MESSAGE_CLIENT_HELLO,
     MESSAGE_ENCRYPTED_EXTENSIONS, MESSAGE_FINISHED, MESSAGE_SERVER_HELLO, ServerHello,
     TLS13_VERSION, X25519_GROUP,
 };
 use crate::identity::ServerIdentity;
 use crate::keyschedule::{KeySchedule, finished_verify_data, verify_finished};
+use crate::private_key::PrivateKey;
 use crate::record::{
     ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN, RecordKeys, decode_plaintext,
     encode_plaintext,
@@ -75,6 +81,63 @@ fn validate_server_name(name: &str) -> Result<(), TlsError> {
         ));
     }
     Ok(())
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Certificate material selected for one handshake.
+struct NegotiatedCertificate {
+    chain: Vec<Vec<u8>>,
+    key: PrivateKey,
+    scheme: u16,
+}
+
+/// Certificate chain and key loaded from a server identity.
+type LoadedCertificate = (Vec<Vec<u8>>, PrivateKey);
+
+fn load_server_certificate(
+    identity: &ServerIdentity,
+) -> Result<Option<LoadedCertificate>, TlsError> {
+    let ServerIdentity::Certificate(material) = identity else {
+        return Ok(None);
+    };
+    let chain = material.certificate_chain.clone();
+    if chain.is_empty() {
+        return Err(TlsError::Unsupported(
+            "server certificate chain is empty".into(),
+        ));
+    }
+    let leaf = parse_certificate(&chain[0])
+        .map_err(|error| TlsError::Unsupported(format!("server certificate: {error}")))?;
+    let key = PrivateKey::parse_pkcs8_der(&material.private_key)
+        .map_err(|error| TlsError::Unsupported(format!("server private key: {error}")))?;
+    let public_key = key
+        .public_key()
+        .map_err(|error| TlsError::Unsupported(format!("server private key: {error}")))?;
+    if public_key != leaf.public_key {
+        return Err(TlsError::Unsupported(
+            "server certificate does not match the private key".into(),
+        ));
+    }
+    Ok(Some((chain, key)))
+}
+
+fn negotiate_server_certificate(
+    material: Option<LoadedCertificate>,
+    client_schemes: &[u16],
+) -> Result<Option<NegotiatedCertificate>, TlsError> {
+    let Some((chain, key)) = material else {
+        return Ok(None);
+    };
+    let scheme = key.signature_scheme();
+    if !client_schemes.contains(&scheme) {
+        return Err(TlsError::Alert(40));
+    }
+    Ok(Some(NegotiatedCertificate { chain, key, scheme }))
 }
 
 /// A TLS connection over an underlying stream.
@@ -275,12 +338,7 @@ impl<S: Read + Write> TlsStream<S> {
     }
 
     fn server_handshake(&mut self, identity: &ServerIdentity) -> Result<(), TlsError> {
-        if let ServerIdentity::Certificate(_) = identity {
-            return Err(TlsError::Unsupported(
-                "certificate-based server authentication".into(),
-            ));
-        }
-
+        let certificate_material = load_server_certificate(identity)?;
         let mut transcript = Transcript::new();
         let (message_type, body, raw) = self.read_handshake_message()?;
         if message_type != MESSAGE_CLIENT_HELLO {
@@ -309,6 +367,8 @@ impl<S: Read + Write> TlsStream<S> {
         }
         let mut peer_public = [0u8; 32];
         peer_public.copy_from_slice(client_key);
+        let certificate =
+            negotiate_server_certificate(certificate_material, &hello.signature_algorithms)?;
 
         let private: [u8; 32] = random_array()?;
         let public = x25519_base(&private);
@@ -353,6 +413,34 @@ impl<S: Read + Write> TlsStream<S> {
         self.write_handshake(&raw)?;
         transcript.update(&raw);
 
+        if let Some(certificate) = &certificate {
+            let entries = certificate
+                .chain
+                .iter()
+                .map(|der| CertificateEntry {
+                    certificate: der.clone(),
+                    extensions: Vec::new(),
+                })
+                .collect();
+            let raw = CertificateMessage {
+                request_context: Vec::new(),
+                entries,
+            }
+            .encode();
+            self.write_handshake(&raw)?;
+            transcript.update(&raw);
+
+            let content = certificate_verify_content(&transcript.hash(), true);
+            let signature = certificate.key.sign(&content)?;
+            let raw = CertificateVerify {
+                algorithm: certificate.scheme,
+                signature,
+            }
+            .encode();
+            self.write_handshake(&raw)?;
+            transcript.update(&raw);
+        }
+
         let verify_data =
             finished_verify_data(handshake.server().finished_key(), &transcript.hash());
         let raw = Finished::new(verify_data).encode();
@@ -379,8 +467,16 @@ impl<S: Read + Write> TlsStream<S> {
         Ok(())
     }
 
-    fn client_handshake(&mut self, server_name: &str) -> Result<(), TlsError> {
+    fn client_handshake(
+        &mut self,
+        server_name: &str,
+        ca: Option<&[u8]>,
+        now: u64,
+    ) -> Result<(), TlsError> {
         validate_server_name(server_name)?;
+        if let Some(ca) = ca {
+            parse_ca_bundle(ca)?;
+        }
         let mut transcript = Transcript::new();
 
         let private: [u8; 32] = random_array()?;
@@ -455,46 +551,66 @@ impl<S: Read + Write> TlsStream<S> {
         }
         self.alpn_protocol = extensions.alpn_protocol.clone();
 
-        let (message_type, body, raw) = self.read_handshake_message()?;
-        match message_type {
-            MESSAGE_CERTIFICATE => {
-                transcript.update(&raw);
-                CertificateMessage::parse(&body)?;
-                Err(TlsError::Unsupported(
-                    "server certificate verification".into(),
-                ))
+        let (mut message_type, mut body, mut raw) = self.read_handshake_message()?;
+        let mut leaf_certificate: Option<Certificate> = None;
+        if message_type == MESSAGE_CERTIFICATE {
+            transcript.update(&raw);
+            let certificate = CertificateMessage::parse(&body)?;
+            if !certificate.request_context.is_empty() {
+                return Err(TlsError::Alert(42));
             }
-            MESSAGE_CERTIFICATE_VERIFY => {
-                transcript.update(&raw);
-                CertificateVerify::parse(&body)?;
-                Err(TlsError::Unsupported(
-                    "server certificate verification".into(),
-                ))
-            }
-            MESSAGE_FINISHED => {
-                let finished = Finished::parse(&body)?;
-                if !verify_finished(
-                    handshake.server().finished_key(),
-                    &transcript.hash(),
-                    &finished.verify_data,
-                ) {
-                    return Err(TlsError::Alert(51));
-                }
-                transcript.update(&raw);
+            let chain: Vec<Vec<u8>> = certificate
+                .entries
+                .into_iter()
+                .map(|entry| entry.certificate)
+                .collect();
+            let ca = ca.ok_or_else(|| {
+                TlsError::Unsupported("server certificate received without a CA bundle".into())
+            })?;
+            leaf_certificate = Some(verify_server_certificate(&chain, ca, server_name, now)?);
 
-                let application = schedule.application_secrets(&transcript.hash())?;
-                let verify_data =
-                    finished_verify_data(handshake.client().finished_key(), &transcript.hash());
-                let raw = Finished::new(verify_data).encode();
-                self.write_handshake(&raw)?;
-                transcript.update(&raw);
-
-                self.write_keys = Some(RecordKeys::from_traffic(application.client())?);
-                self.read_keys = Some(RecordKeys::from_traffic(application.server())?);
-                Ok(())
+            let (verify_type, verify_body, verify_raw) = self.read_handshake_message()?;
+            if verify_type != MESSAGE_CERTIFICATE_VERIFY {
+                return Err(TlsError::Alert(10));
             }
-            _ => Err(TlsError::Alert(10)),
+            let verify = CertificateVerify::parse(&verify_body)?;
+            if !hello.signature_algorithms.contains(&verify.algorithm) {
+                return Err(TlsError::Alert(47));
+            }
+            let content = certificate_verify_content(&transcript.hash(), true);
+            transcript.update(&verify_raw);
+            let leaf = leaf_certificate.as_ref().ok_or(TlsError::Alert(42))?;
+            verify_certificate_verify(leaf, verify.algorithm, &content, &verify.signature)?;
+
+            (message_type, body, raw) = self.read_handshake_message()?;
         }
+
+        if message_type != MESSAGE_FINISHED {
+            return Err(TlsError::Alert(10));
+        }
+        if ca.is_some() && leaf_certificate.is_none() {
+            return Err(TlsError::Alert(42));
+        }
+        let finished = Finished::parse(&body)?;
+        if !verify_finished(
+            handshake.server().finished_key(),
+            &transcript.hash(),
+            &finished.verify_data,
+        ) {
+            return Err(TlsError::Alert(51));
+        }
+        transcript.update(&raw);
+
+        let application = schedule.application_secrets(&transcript.hash())?;
+        let verify_data =
+            finished_verify_data(handshake.client().finished_key(), &transcript.hash());
+        let raw = Finished::new(verify_data).encode();
+        self.write_handshake(&raw)?;
+        transcript.update(&raw);
+
+        self.write_keys = Some(RecordKeys::from_traffic(application.client())?);
+        self.read_keys = Some(RecordKeys::from_traffic(application.server())?);
+        Ok(())
     }
 
     /// Read the next application data record.
@@ -593,9 +709,9 @@ pub struct TlsAcceptor;
 impl TlsAcceptor {
     /// Run the server side of a TLS 1.3 handshake over `stream`.
     ///
-    /// Only anonymous identities are supported; a
-    /// [`ServerIdentity::Certificate`] returns
-    /// [`TlsError::Unsupported`].
+    /// A [`ServerIdentity::Certificate`] sends the configured chain and signs
+    /// the transcript with its Ed25519 or ECDSA P-256 private key. A
+    /// [`ServerIdentity::Anonymous`] skips authentication.
     pub fn accept<S: Read + Write>(
         stream: S,
         identity: &ServerIdentity,
@@ -617,21 +733,29 @@ pub struct TlsConnector;
 impl TlsConnector {
     /// Run the client side of a TLS 1.3 handshake over `stream`.
     ///
-    /// `server_name` is sent as SNI. `ca` is certificate authority material
-    /// for verifying the server; because verification is unsupported,
-    /// passing `Some` returns [`TlsError::Unsupported`], and a server that
-    /// sends a certificate is rejected the same way. Pass `None` to connect
-    /// to a server using anonymous mode.
+    /// `server_name` is sent as SNI and checked against the certificate's
+    /// subjectAltName DNS entries. `ca` is a PEM bundle of trusted
+    /// certificates: when it is `Some`, the server must authenticate with a
+    /// certificate chain rooted in that bundle. When it is `None`, the server
+    /// must use anonymous mode.
     pub fn connect<S: Read + Write>(
         stream: S,
         server_name: &str,
         ca: Option<&[u8]>,
     ) -> Result<TlsStream<S>, TlsError> {
-        if ca.is_some() {
-            return Err(TlsError::Unsupported("certificate verification".into()));
-        }
+        Self::connect_at(stream, server_name, ca, SystemTime::now())
+    }
+
+    /// Like [`TlsConnector::connect`], with an explicit clock for certificate
+    /// validity checks.
+    pub fn connect_at<S: Read + Write>(
+        stream: S,
+        server_name: &str,
+        ca: Option<&[u8]>,
+        now: SystemTime,
+    ) -> Result<TlsStream<S>, TlsError> {
         let mut tls = TlsStream::new(stream);
-        match tls.client_handshake(server_name) {
+        match tls.client_handshake(server_name, ca, unix_seconds(now)) {
             Ok(()) => Ok(tls),
             Err(error) => {
                 tls.send_error_alert(&error);
@@ -640,3 +764,7 @@ impl TlsConnector {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

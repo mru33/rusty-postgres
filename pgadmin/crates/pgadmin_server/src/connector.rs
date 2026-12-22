@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use rusty_client::{Client, ClientError, ClientOptions, SslMode};
 
+use crate::cancel::CancelFlag;
 use crate::error::{Error, Result};
 use crate::json::Value;
 use crate::profiles::{ConnectionProfile, SecretCipher};
@@ -113,7 +114,18 @@ impl QueryResult {
 /// Implementations must be safe to share across request threads.
 pub trait DatabaseConnector: Send + Sync {
     /// Runs `sql` against the server described by `profile`.
-    fn execute(&self, profile: &ConnectionProfile, sql: &str) -> Result<QueryResult>;
+    ///
+    /// `cancel` is checked between result batches and while rows are
+    /// converted; a cancelled query returns SQLSTATE `57014`.
+    fn execute(
+        &self,
+        profile: &ConnectionProfile,
+        sql: &str,
+        cancel: &CancelFlag,
+    ) -> Result<QueryResult>;
+
+    /// Opens a short-lived connection and returns the server version string.
+    fn test_connection(&self, profile: &ConnectionProfile) -> Result<String>;
 }
 
 /// [`DatabaseConnector`] backed by `rusty_client`.
@@ -132,6 +144,22 @@ impl PgConnector {
     pub fn config(&self) -> ConnectorConfig {
         self.config
     }
+
+    fn options(&self, profile: &ConnectionProfile, timeout: Duration) -> Result<ClientOptions> {
+        let password = profile.reveal_password(self.cipher.as_ref())?;
+        let mut options = ClientOptions::new(profile.user())
+            .with_host(profile.host())
+            .with_port(profile.port())
+            .with_database(profile.database())
+            .with_application_name("pgadmin_server")
+            .with_connect_timeout(timeout)
+            // The client does not implement TLS; negotiate in plaintext.
+            .with_sslmode(SslMode::Disable);
+        if let Some(password) = password {
+            options = options.with_password(password);
+        }
+        Ok(options)
+    }
 }
 
 impl std::fmt::Debug for PgConnector {
@@ -143,31 +171,26 @@ impl std::fmt::Debug for PgConnector {
 }
 
 impl DatabaseConnector for PgConnector {
-    fn execute(&self, profile: &ConnectionProfile, sql: &str) -> Result<QueryResult> {
+    fn execute(
+        &self,
+        profile: &ConnectionProfile,
+        sql: &str,
+        cancel: &CancelFlag,
+    ) -> Result<QueryResult> {
         if profile.read_only() && !readonly::is_read_only(sql) {
             return Err(Error::bad_request(
                 "statement is not read-only; disable read-only mode on this profile to run it",
             ));
         }
 
-        let password = profile.reveal_password(self.cipher.as_ref())?;
-        let mut options = ClientOptions::new(profile.user())
-            .with_host(profile.host())
-            .with_port(profile.port())
-            .with_database(profile.database())
-            .with_application_name("pgadmin_server")
-            .with_connect_timeout(self.config.connect_timeout.min(self.config.query_timeout))
-            // The client does not implement TLS; negotiate in plaintext.
-            .with_sslmode(SslMode::Disable);
-        if let Some(password) = password {
-            options = options.with_password(password);
-        }
-
+        let timeout = self.config.connect_timeout.min(self.config.query_timeout);
+        let options = self.options(profile, timeout)?;
         let sql = sql.to_owned();
         let config = self.config;
+        let cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = sender.send(run_query(options, &sql, config));
+            let _ = sender.send(run_query(options, &sql, config, &cancel));
         });
 
         match receiver.recv_timeout(config.query_timeout) {
@@ -183,9 +206,26 @@ impl DatabaseConnector for PgConnector {
             }
         }
     }
+
+    fn test_connection(&self, profile: &ConnectionProfile) -> Result<String> {
+        let timeout = self.config.connect_timeout.min(Duration::from_secs(3));
+        let options = self.options(profile, timeout)?;
+        let client = Client::connect(options).map_err(map_test_error)?;
+        let version = client
+            .parameter("server_version")
+            .unwrap_or("unknown")
+            .to_owned();
+        let _ = client.close();
+        Ok(version)
+    }
 }
 
-fn run_query(options: ClientOptions, sql: &str, config: ConnectorConfig) -> Result<QueryResult> {
+fn run_query(
+    options: ClientOptions,
+    sql: &str,
+    config: ConnectorConfig,
+    cancel: &CancelFlag,
+) -> Result<QueryResult> {
     let mut client = Client::connect(options).map_err(map_client_error)?;
     let started = Instant::now();
     let results = match client.simple_query(sql) {
@@ -198,23 +238,25 @@ fn run_query(options: ClientOptions, sql: &str, config: ConnectorConfig) -> Resu
     let elapsed = started.elapsed();
     let _ = client.close();
 
-    // The simple query protocol can return several results. The API returns
-    // the last one that produced anything, matching the last statement in the
-    // editor.
-    let last = results
-        .into_iter()
-        .rev()
-        .find(|result| {
-            result.command_tag.is_some() || !result.columns.is_empty() || !result.rows.is_empty()
-        })
-        .unwrap_or_default();
-    build_result(last, elapsed, config)
+    // The simple query protocol can return several results. Cancellation is
+    // checked between batches, then the last non-empty result is converted.
+    let mut last = None;
+    for result in results {
+        if cancel.is_cancelled() {
+            return Err(query_cancelled());
+        }
+        if result.command_tag.is_some() || !result.columns.is_empty() || !result.rows.is_empty() {
+            last = Some(result);
+        }
+    }
+    build_result(last.unwrap_or_default(), elapsed, config, cancel)
 }
 
 fn build_result(
     result: rusty_client::QueryResult,
     elapsed: Duration,
     config: ConnectorConfig,
+    cancel: &CancelFlag,
 ) -> Result<QueryResult> {
     if result.rows.len() > config.max_rows {
         return Err(Error::bad_gateway(format!(
@@ -233,6 +275,9 @@ fn build_result(
     let mut bytes: usize = columns.iter().map(|column| column.name.len()).sum();
     let mut rows = Vec::with_capacity(result.rows.len());
     for row in result.rows {
+        if cancel.is_cancelled() {
+            return Err(query_cancelled());
+        }
         let mut converted = Vec::with_capacity(row.len());
         for cell in row {
             match cell {
@@ -259,6 +304,10 @@ fn build_result(
     })
 }
 
+fn query_cancelled() -> Error {
+    Error::new(400, "query cancelled").with_code("57014")
+}
+
 fn map_client_error(error: ClientError) -> Error {
     match error {
         ClientError::Db {
@@ -279,5 +328,22 @@ fn map_client_error(error: ClientError) -> Error {
         }
         ClientError::Timeout => Error::gateway_timeout("database operation timed out"),
         other => Error::bad_gateway(format!("database connection failed: {other}")),
+    }
+}
+
+/// Maps a connection-test failure to a message that cannot contain the
+/// password, a file path or other client internals.
+fn map_test_error(error: ClientError) -> Error {
+    match error {
+        ClientError::Timeout => Error::gateway_timeout("connection timed out"),
+        ClientError::Auth(_) => Error::bad_gateway("authentication failed"),
+        ClientError::Db { code, .. } => {
+            Error::bad_gateway("the database rejected the connection").with_code(code)
+        }
+        ClientError::Protocol(_) => Error::bad_gateway("invalid response from the database server"),
+        ClientError::Unsupported(_) => {
+            Error::bad_gateway("a connection option is not supported by the client")
+        }
+        _ => Error::bad_gateway("could not connect to the database"),
     }
 }

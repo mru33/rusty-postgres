@@ -8,6 +8,8 @@ pub mod sqlstate {
     pub const SYNTAX_ERROR: &str = "42601";
     /// `42703`: undefined column or variable.
     pub const UNDEFINED_COLUMN: &str = "42703";
+    /// `42883`: undefined function.
+    pub const UNDEFINED_FUNCTION: &str = "42883";
     /// `42804`: datatype mismatch.
     pub const DATATYPE_MISMATCH: &str = "42804";
     /// `22012`: division by zero.

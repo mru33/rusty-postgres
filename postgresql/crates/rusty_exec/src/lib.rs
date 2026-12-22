@@ -82,6 +82,7 @@
 mod error;
 mod exec;
 mod expr;
+mod index;
 mod memory;
 mod operators;
 mod provider;
@@ -91,6 +92,7 @@ mod vector;
 
 pub use error::ExecError;
 pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
+pub use index::{InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap};
 pub use operators::window::{
     FrameBound, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
 };

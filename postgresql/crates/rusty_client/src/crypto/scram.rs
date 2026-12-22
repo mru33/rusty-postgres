@@ -1,9 +1,10 @@
 //! SCRAM-SHA-256 client (RFC 5802, RFC 7677).
 //!
-//! Channel binding is not implemented yet: only the `SCRAM-SHA-256`
+//! Channel binding is not implemented: only the `SCRAM-SHA-256`
 //! mechanism is offered, never `SCRAM-SHA-256-PLUS`, and the GS2 header is
-//! `n,,` (no channel binding). `-PLUS` support (for example `tls-server-end-point`
-//! over TLS) can be added later without changing the message flow here.
+//! `n,,` (no channel binding). `-PLUS` support (for example
+//! `tls-server-end-point` over TLS) uses the same message flow with a different
+//! GS2 header and channel-binding input.
 //!
 //! PostgreSQL takes the user name from the startup packet, so the SCRAM
 //! client-first message carries an empty `n=` attribute, matching libpq.

@@ -19,10 +19,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_catalog::Catalog;
+use rusty_types::oid::OID_BOOL;
 
 use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectivity, selectivity};
 use crate::error::PlannerError;
-use crate::index::{IndexDescriptor, IndexRegistry, index_pathkeys};
+use crate::index::{IndexDescriptor, IndexRegistry, PathKey};
 use crate::plan::{
     AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, HashAggregate, HashJoin,
     IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, NestedLoopJoin, NodeStats, Plan,
@@ -30,8 +31,9 @@ use crate::plan::{
     UpdatePlan, ValuesPlan, concat_schema, schema_width,
 };
 use crate::query::{
-    Assignment, DeleteQuery, Expr, InsertQuery, InsertSource, JoinTree, JoinType, OpKind, Query,
-    RangeTblEntry, SelectQuery, TargetEntry, UpdateQuery, Var,
+    Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery, InsertSource, JoinTree,
+    JoinType, OpKind, Query, RangeTblEntry, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery,
+    Var,
 };
 
 /// A planner bound to one catalog and cost model.
@@ -140,8 +142,18 @@ impl<'a> Planner<'a> {
         }
         let needed = needed_columns(query);
         let (where_clause, semi_joins) = extract_semi_joins(&query.where_clause);
-        let mut plan =
-            self.plan_from_where(&query.rtable, &query.jointree, &where_clause, Some(&needed))?;
+        let required_sort = if query.sort_clause.is_empty() {
+            None
+        } else {
+            Some(query.sort_clause.as_slice())
+        };
+        let mut plan = self.plan_from_where(
+            &query.rtable,
+            &query.jointree,
+            &where_clause,
+            Some(&needed),
+            required_sort,
+        )?;
         for semi_join in &semi_joins {
             plan = self.plan_semi_join(plan, semi_join)?;
         }
@@ -186,9 +198,10 @@ impl<'a> Planner<'a> {
         jointree: &JoinTree,
         where_clause: &Option<Expr>,
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+        required_sort: Option<&[SortGroupClause]>,
     ) -> Result<Plan, PlannerError> {
         let parts = self.classify(rtable, jointree, where_clause);
-        let scans = self.build_scans(rtable, &parts.scan_filters, needed)?;
+        let scans = self.build_scans(rtable, &parts.scan_filters, needed, required_sort)?;
 
         if rtable.is_empty() {
             let filter = combine_conjuncts(parts.top_filters);
@@ -275,6 +288,7 @@ impl<'a> Planner<'a> {
         rtable: &[RangeTblEntry],
         scan_filters: &BTreeMap<usize, Vec<Expr>>,
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+        required_sort: Option<&[SortGroupClause]>,
     ) -> Result<BTreeMap<usize, Plan>, PlannerError> {
         let mut scans = BTreeMap::new();
         for rte in rtable {
@@ -282,7 +296,7 @@ impl<'a> Planner<'a> {
                 .get(&rte.rte_index)
                 .cloned()
                 .unwrap_or_default();
-            let plan = self.best_scan(rte, filters, needed)?;
+            let plan = self.best_scan(rte, filters, needed, required_sort)?;
             scans.insert(rte.rte_index, plan);
         }
         Ok(scans)
@@ -295,6 +309,7 @@ impl<'a> Planner<'a> {
         rte: &RangeTblEntry,
         filters: Vec<Expr>,
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
+        required_sort: Option<&[SortGroupClause]>,
     ) -> Result<Plan, PlannerError> {
         if rte.subquery.is_some() {
             return self.subquery_scan(rte, filters);
@@ -311,7 +326,16 @@ impl<'a> Planner<'a> {
         if !self.model.enable_seqscan {
             seq_cost.total += DISABLE_PATH_COST;
         }
-        let mut best_cost = seq_cost;
+        let seq_rows = relation_stats.tuples * seq_select;
+        let seq_effective = match required_sort {
+            Some(sort) if !sort.is_empty() => {
+                self.model
+                    .sort(seq_cost, seq_rows, relation_stats.width)
+                    .total
+            }
+            _ => seq_cost.total,
+        };
+        let mut best_effective = seq_effective;
         let mut best_plan = Plan::SeqScan(SeqScan {
             rte_index: rte.rte_index,
             alias: rte.alias.clone(),
@@ -327,12 +351,19 @@ impl<'a> Planner<'a> {
         });
 
         for index in self.indexes_for(rte.relation_oid) {
-            // Partial indexes need their predicate proven first; until that is
-            // implemented they are ignored rather than used unsafely.
-            if index.predicate.is_some() {
+            let Some(resolved) = self.resolve_index(rte, &index) else {
                 continue;
+            };
+            if let Some(predicate) = &resolved.predicate {
+                if !conjuncts_imply(&filters, predicate) {
+                    continue;
+                }
             }
-            let Some(matched) = match_index(&index, rte.rte_index, &filters) else {
+            let matched = match_index(&resolved, rte.rte_index, &filters).or_else(|| {
+                required_sort
+                    .and_then(|sort| match_order_only(&resolved, rte.rte_index, &rte.alias, sort))
+            });
+            let Some(matched) = matched else {
                 continue;
             };
             let remaining: Vec<Expr> = filters
@@ -343,40 +374,43 @@ impl<'a> Planner<'a> {
                 .collect();
             let residual = combine_conjuncts(remaining);
             let residual_select = residual.as_ref().map_or(1.0, selectivity);
-            let index_rows = relation_stats.tuples * matched.selectivity;
-            let output_rows = index_rows * residual_select;
-            let pathkeys =
-                index_pathkeys(&index, rte.rte_index, &rte.alias, matched.equality_prefix);
+            let index_pages = index.page_estimate(relation_stats.pages);
+            let index_tuples = index.tuple_estimate(relation_stats.tuples);
+            let index_rows = index_tuples * matched.selectivity;
+            let heap_rows = relation_stats.tuples * matched.selectivity;
+            let output_rows = heap_rows * residual_select;
+            let pathkeys = resolved_pathkeys(
+                &resolved,
+                rte.rte_index,
+                &rte.alias,
+                matched.equality_prefix,
+            );
+            let effective = |cost: Cost| -> f64 {
+                match required_sort {
+                    Some(sort)
+                        if !sort.is_empty() && !crate::index::pathkeys_satisfy(&pathkeys, sort) =>
+                    {
+                        self.model
+                            .sort(cost, output_rows, relation_stats.width)
+                            .total
+                    }
+                    _ => cost.total,
+                }
+            };
 
             if self.model.enable_indexscan {
-                let mut cost =
-                    self.model
-                        .index_scan(relation_stats, matched.selectivity, index.correlation);
-                cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
-                let plan = Plan::IndexScan(IndexScan {
-                    rte_index: rte.rte_index,
-                    alias: rte.alias.clone(),
-                    relation_name: rte.relation_name.clone(),
-                    relation_oid: rte.relation_oid,
-                    index_name: index.name.clone(),
-                    index_oid: index.oid,
-                    index_cond: matched.conditions.clone(),
-                    filter: residual.clone(),
-                    pathkeys: pathkeys.clone(),
-                    schema: schema.clone(),
-                    stats: NodeStats::new(cost, output_rows, relation_stats.width),
-                });
-                if cost.total < best_cost.total {
-                    best_cost = cost;
-                    best_plan = plan;
-                }
-
-                if index_covers(needed, rte.rte_index, &index) {
-                    let mut cost = self
-                        .model
-                        .index_only_scan(relation_stats, matched.selectivity);
-                    cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
-                    let plan = Plan::IndexOnlyScan(IndexOnlyScan {
+                let mut cost = self.model.index_scan(
+                    relation_stats,
+                    matched.selectivity,
+                    index.correlation,
+                    index_pages,
+                    index_tuples,
+                );
+                cost.total += heap_rows * residual_select * self.model.cpu_operator_cost;
+                let candidate = effective(cost);
+                if candidate < best_effective {
+                    best_effective = candidate;
+                    best_plan = Plan::IndexScan(IndexScan {
                         rte_index: rte.rte_index,
                         alias: rte.alias.clone(),
                         relation_name: rte.relation_name.clone(),
@@ -385,46 +419,71 @@ impl<'a> Planner<'a> {
                         index_oid: index.oid,
                         index_cond: matched.conditions.clone(),
                         filter: residual.clone(),
-                        pathkeys,
-                        heap_fetches: index_rows * 0.1,
+                        pathkeys: pathkeys.clone(),
                         schema: schema.clone(),
                         stats: NodeStats::new(cost, output_rows, relation_stats.width),
                     });
-                    if cost.total < best_cost.total {
-                        best_cost = cost;
-                        best_plan = plan;
+                }
+
+                if index_covers(needed, rte.rte_index, &resolved) {
+                    let mut cost = self.model.index_only_scan(
+                        relation_stats,
+                        matched.selectivity,
+                        index_pages,
+                        index_tuples,
+                    );
+                    cost.total += heap_rows * residual_select * self.model.cpu_operator_cost;
+                    let candidate = effective(cost);
+                    if candidate < best_effective {
+                        best_effective = candidate;
+                        best_plan = Plan::IndexOnlyScan(IndexOnlyScan {
+                            rte_index: rte.rte_index,
+                            alias: rte.alias.clone(),
+                            relation_name: rte.relation_name.clone(),
+                            relation_oid: rte.relation_oid,
+                            index_name: index.name.clone(),
+                            index_oid: index.oid,
+                            index_cond: matched.conditions.clone(),
+                            filter: residual.clone(),
+                            pathkeys: pathkeys.clone(),
+                            heap_fetches: heap_rows * 0.1,
+                            schema: schema.clone(),
+                            stats: NodeStats::new(cost, output_rows, relation_stats.width),
+                        });
                     }
                 }
             }
 
             if self.model.enable_bitmapscan {
-                let bitmap_cost = self.model.bitmap_index(relation_stats, matched.selectivity);
+                let bitmap_cost =
+                    self.model
+                        .bitmap_index(index_pages, index_tuples, matched.selectivity);
                 let mut heap_cost = self.model.bitmap_heap(
                     bitmap_cost,
                     relation_stats,
                     matched.selectivity,
                     index.correlation,
                 );
-                heap_cost.total += index_rows * residual_select * self.model.cpu_operator_cost;
-                let index_plan = Plan::BitmapIndexScan(BitmapIndexScan {
-                    index_name: index.name.clone(),
-                    index_oid: index.oid,
-                    index_cond: matched.conditions.clone(),
-                    stats: NodeStats::new(bitmap_cost, index_rows, 0),
-                });
-                let plan = Plan::BitmapHeapScan(BitmapHeapScan {
-                    input: Box::new(index_plan),
-                    alias: rte.alias.clone(),
-                    relation_name: rte.relation_name.clone(),
-                    relation_oid: rte.relation_oid,
-                    recheck_cond: combine_conjuncts(matched.conditions.clone()),
-                    filter: residual,
-                    schema: schema.clone(),
-                    stats: NodeStats::new(heap_cost, output_rows, relation_stats.width),
-                });
-                if heap_cost.total < best_cost.total {
-                    best_cost = heap_cost;
-                    best_plan = plan;
+                heap_cost.total += heap_rows * residual_select * self.model.cpu_operator_cost;
+                let candidate = effective(heap_cost);
+                if candidate < best_effective {
+                    best_effective = candidate;
+                    let index_plan = Plan::BitmapIndexScan(BitmapIndexScan {
+                        index_name: index.name.clone(),
+                        index_oid: index.oid,
+                        index_cond: matched.conditions.clone(),
+                        stats: NodeStats::new(bitmap_cost, index_rows, 0),
+                    });
+                    best_plan = Plan::BitmapHeapScan(BitmapHeapScan {
+                        input: Box::new(index_plan),
+                        alias: rte.alias.clone(),
+                        relation_name: rte.relation_name.clone(),
+                        relation_oid: rte.relation_oid,
+                        recheck_cond: combine_conjuncts(matched.conditions.clone()),
+                        filter: residual,
+                        schema: schema.clone(),
+                        stats: NodeStats::new(heap_cost, output_rows, relation_stats.width),
+                    });
                 }
             }
         }
@@ -470,21 +529,40 @@ impl<'a> Planner<'a> {
     /// Turns an uncorrelated `IN (SELECT ...)`/`NOT IN (SELECT ...)` into a
     /// hash semi/anti join.
     ///
-    /// `NOT IN` becomes an anti join; this does not add the null-aware test a
-    /// full SQL implementation needs when the subquery can produce `NULL`.
+    /// `NOT IN` uses a null-aware anti join: outer rows with a NULL key are
+    /// dropped and a NULL key on the inner side suppresses every result. When
+    /// the inner key is statically NULL the result is known to be empty.
     fn plan_semi_join(&self, outer: Plan, semi_join: &SemiJoin) -> Result<Plan, PlannerError> {
         let inner = self.plan_select(&semi_join.subquery)?;
         let inner_key = semi_join.subquery.target_list[0].expr.clone();
+        if semi_join.negated && is_null_const(&inner_key) {
+            let schema = outer.schema().to_vec();
+            let width = outer.width();
+            let cost = outer.cost();
+            return Ok(Plan::Filter(Filter {
+                input: Box::new(outer),
+                predicate: Expr::Const(Const {
+                    value: ConstValue::Boolean(false),
+                    const_type: OID_BOOL,
+                }),
+                schema,
+                stats: NodeStats::new(cost, 0.0, width),
+            }));
+        }
         let join_type = if semi_join.negated {
             JoinType::Anti
         } else {
             JoinType::Semi
         };
         let match_fraction = (inner.rows() / outer.rows().max(1.0)).clamp(0.0, 1.0);
-        let rows = match join_type {
+        let mut rows = match join_type {
             JoinType::Semi => outer.rows() * match_fraction,
             _ => outer.rows() * (1.0 - match_fraction),
         };
+        let null_aware = semi_join.negated;
+        if null_aware {
+            rows *= (1.0 - crate::cost::DEFAULT_NULL_FRACTION).powi(2);
+        }
         let selectivity = match_fraction.max(crate::cost::MIN_SELECTIVITY);
         let cost = self.model.hash_join(
             inner.cost(),
@@ -495,12 +573,21 @@ impl<'a> Planner<'a> {
         );
         let schema = outer.schema().to_vec();
         let width = outer.width();
+        let join_filter = if null_aware {
+            Some(Expr::IsNull {
+                expr: Box::new(inner_key.clone()),
+                negated: true,
+            })
+        } else {
+            None
+        };
         Ok(Plan::HashJoin(HashJoin {
             build: Box::new(inner),
             probe: Box::new(outer),
             join_type,
             hash_condition: vec![(semi_join.left.clone(), inner_key)],
-            join_filter: None,
+            join_filter,
+            null_aware,
             schema,
             stats: NodeStats::new(cost, rows, width),
         }))
@@ -840,6 +927,7 @@ impl<'a> Planner<'a> {
                             join_type: JoinType::Inner,
                             hash_condition,
                             join_filter: combine_conjuncts(join_filter),
+                            null_aware: false,
                             schema,
                             stats,
                         })
@@ -935,6 +1023,7 @@ impl<'a> Planner<'a> {
                         join_type,
                         hash_condition,
                         join_filter: combine_conjuncts(join_filter),
+                        null_aware: false,
                         schema,
                         stats: NodeStats::new(cost, rows, width),
                     })
@@ -1186,8 +1275,13 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_update(&self, query: &UpdateQuery) -> Result<Plan, PlannerError> {
-        let input =
-            self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause, None)?;
+        let input = self.plan_from_where(
+            &query.rtable,
+            &query.jointree,
+            &query.where_clause,
+            None,
+            None,
+        )?;
         let rows = input.rows();
         let width = input.width();
         let cost = self.model.modify_table(input.cost(), rows);
@@ -1203,8 +1297,13 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_delete(&self, query: &DeleteQuery) -> Result<Plan, PlannerError> {
-        let input =
-            self.plan_from_where(&query.rtable, &query.jointree, &query.where_clause, None)?;
+        let input = self.plan_from_where(
+            &query.rtable,
+            &query.jointree,
+            &query.where_clause,
+            None,
+            None,
+        )?;
         let rows = input.rows();
         let width = input.width();
         let cost = self.model.modify_table(input.cost(), rows);
@@ -1493,6 +1592,74 @@ enum IndexOpClass {
     Range,
 }
 
+/// One index column after resolving expression text against the relation.
+#[derive(Clone)]
+enum ResolvedIndexColumn {
+    Column {
+        attnum: i16,
+        name: String,
+        type_oid: u32,
+    },
+    Expression(Expr),
+}
+
+/// An index whose raw catalog metadata has been resolved.
+struct ResolvedIndex {
+    columns: Vec<ResolvedIndexColumn>,
+    predicate: Option<Expr>,
+}
+
+impl ResolvedIndex {
+    /// The expression an index column orders by.
+    fn pathkey_expr(&self, position: usize, rte_index: usize, relation: &str) -> Option<Expr> {
+        self.columns.get(position).map(|column| match column {
+            ResolvedIndexColumn::Column {
+                attnum,
+                name,
+                type_oid,
+            } => Expr::Var(Var {
+                varno: rte_index,
+                varattno: *attnum,
+                relation: relation.to_owned(),
+                name: name.clone(),
+                var_type: *type_oid,
+                varlevelsup: 0,
+            }),
+            ResolvedIndexColumn::Expression(expr) => expr.clone(),
+        })
+    }
+}
+
+impl Planner<'_> {
+    /// Resolves an index's expression columns and partial predicate against
+    /// one range-table entry. Returns `None` when the catalog text cannot be
+    /// analyzed, so the index is simply not considered.
+    fn resolve_index(&self, rte: &RangeTblEntry, index: &IndexDescriptor) -> Option<ResolvedIndex> {
+        let mut columns = Vec::with_capacity(index.columns.len());
+        for column in &index.columns {
+            match &column.expression {
+                Some(text) => {
+                    let expr =
+                        crate::analyze::analyze_index_expression(self.catalog, rte, text).ok()?;
+                    columns.push(ResolvedIndexColumn::Expression(expr));
+                }
+                None => columns.push(ResolvedIndexColumn::Column {
+                    attnum: column.attnum,
+                    name: column.name.clone(),
+                    type_oid: column.type_oid,
+                }),
+            }
+        }
+        let predicate = match &index.predicate {
+            Some(text) => {
+                Some(crate::analyze::analyze_index_expression(self.catalog, rte, text).ok()?)
+            }
+            None => None,
+        };
+        Some(ResolvedIndex { columns, predicate })
+    }
+}
+
 struct IndexMatch {
     conditions: Vec<Expr>,
     used: Vec<usize>,
@@ -1504,40 +1671,41 @@ struct IndexMatch {
 ///
 /// Equality conditions are consumed first, then `IN` lists, then one range
 /// condition; matching stops at the first column without a condition.
-fn match_index(index: &IndexDescriptor, rte_index: usize, filters: &[Expr]) -> Option<IndexMatch> {
+/// Expression columns are matched structurally against analyzed expressions,
+/// so the same coercion rules have already been applied to both sides.
+fn match_index(index: &ResolvedIndex, rte_index: usize, filters: &[Expr]) -> Option<IndexMatch> {
     let mut used = Vec::new();
     let mut conditions = Vec::new();
     let mut selectivity = 1.0;
     let mut equality_prefix = 0;
 
     for column in &index.columns {
-        if let Some(found) = find_index_filter(
-            filters,
-            &used,
-            rte_index,
-            column.attnum,
-            IndexOpClass::Equality,
-        ) {
+        if let Some(found) =
+            find_index_filter(filters, &used, rte_index, column, IndexOpClass::Equality)
+        {
             used.push(found);
             conditions.push(filters[found].clone());
             selectivity *= crate::cost::DEFAULT_EQ_SEL;
             equality_prefix += 1;
             continue;
         }
-        if let Some((found, count)) = find_in_list(filters, &used, rte_index, column.attnum) {
+        if let Some(found) = find_exact_match(filters, &used, column) {
+            used.push(found);
+            conditions.push(filters[found].clone());
+            selectivity *= crate::cost::DEFAULT_EQ_SEL;
+            equality_prefix += 1;
+            continue;
+        }
+        if let Some((found, count)) = find_in_list(filters, &used, rte_index, column) {
             used.push(found);
             conditions.push(filters[found].clone());
             selectivity *= (count as f64 * crate::cost::DEFAULT_EQ_SEL).min(1.0);
             equality_prefix += 1;
             continue;
         }
-        if let Some(found) = find_index_filter(
-            filters,
-            &used,
-            rte_index,
-            column.attnum,
-            IndexOpClass::Range,
-        ) {
+        if let Some(found) =
+            find_index_filter(filters, &used, rte_index, column, IndexOpClass::Range)
+        {
             used.push(found);
             conditions.push(filters[found].clone());
             selectivity *= crate::cost::DEFAULT_INEQ_SEL;
@@ -1558,26 +1726,82 @@ fn match_index(index: &IndexDescriptor, rte_index: usize, filters: &[Expr]) -> O
     }
 }
 
+/// Matches an index that orders by exactly the required sort keys, without
+/// consuming any filter. The scan reads the whole index.
+fn match_order_only(
+    index: &ResolvedIndex,
+    rte_index: usize,
+    relation: &str,
+    required: &[SortGroupClause],
+) -> Option<IndexMatch> {
+    if required.is_empty() {
+        return None;
+    }
+    let pathkeys: Vec<PathKey> = (0..index.columns.len())
+        .filter_map(|position| index.pathkey_expr(position, rte_index, relation))
+        .map(PathKey::ascending)
+        .collect();
+    if crate::index::pathkeys_satisfy(&pathkeys, required) {
+        Some(IndexMatch {
+            conditions: Vec::new(),
+            used: Vec::new(),
+            equality_prefix: 0,
+            selectivity: 1.0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Pathkeys produced by an index scan whose first `start` columns are pinned
+/// by equality conditions.
+fn resolved_pathkeys(
+    index: &ResolvedIndex,
+    rte_index: usize,
+    relation: &str,
+    start: usize,
+) -> Vec<PathKey> {
+    (start..index.columns.len())
+        .filter_map(|position| index.pathkey_expr(position, rte_index, relation))
+        .map(PathKey::ascending)
+        .collect()
+}
+
 fn find_index_filter(
     filters: &[Expr],
     used: &[usize],
     rte_index: usize,
-    attnum: i16,
+    column: &ResolvedIndexColumn,
     class: IndexOpClass,
 ) -> Option<usize> {
     filters
         .iter()
         .enumerate()
         .find(|(position, expr)| {
-            !used.contains(position) && index_condition_matches(expr, rte_index, attnum, class)
+            !used.contains(position) && index_condition_matches(expr, rte_index, column, class)
         })
+        .map(|(position, _)| position)
+}
+
+fn find_exact_match(
+    filters: &[Expr],
+    used: &[usize],
+    column: &ResolvedIndexColumn,
+) -> Option<usize> {
+    let ResolvedIndexColumn::Expression(expr) = column else {
+        return None;
+    };
+    filters
+        .iter()
+        .enumerate()
+        .find(|(position, filter)| !used.contains(position) && *filter == expr)
         .map(|(position, _)| position)
 }
 
 fn index_condition_matches(
     expr: &Expr,
     rte_index: usize,
-    attnum: i16,
+    column: &ResolvedIndexColumn,
     class: IndexOpClass,
 ) -> bool {
     let Expr::Op {
@@ -1591,15 +1815,22 @@ fn index_condition_matches(
         IndexOpClass::Range => matches!(op, OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq),
     };
     operator_ok
-        && ((is_column(left, rte_index, attnum) && is_constant_like(right))
-            || (is_column(right, rte_index, attnum) && is_constant_like(left)))
+        && ((column_side_matches(left, rte_index, column) && is_constant_like(right))
+            || (column_side_matches(right, rte_index, column) && is_constant_like(left)))
+}
+
+fn column_side_matches(expr: &Expr, rte_index: usize, column: &ResolvedIndexColumn) -> bool {
+    match column {
+        ResolvedIndexColumn::Column { attnum, .. } => is_column(expr, rte_index, *attnum),
+        ResolvedIndexColumn::Expression(index_expr) => expr == index_expr,
+    }
 }
 
 fn find_in_list(
     filters: &[Expr],
     used: &[usize],
     rte_index: usize,
-    attnum: i16,
+    column: &ResolvedIndexColumn,
 ) -> Option<(usize, usize)> {
     filters.iter().enumerate().find_map(|(position, expr)| {
         if used.contains(&position) {
@@ -1607,13 +1838,25 @@ fn find_in_list(
         }
         match expr {
             Expr::InList { expr, list, .. }
-                if is_column(expr, rte_index, attnum) && !list.is_empty() =>
+                if column_side_matches(expr, rte_index, column) && !list.is_empty() =>
             {
                 Some((position, list.len()))
             }
             _ => None,
         }
     })
+}
+
+/// Returns `true` for a literal `NULL` constant, possibly wrapped in casts.
+fn is_null_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Const(Const {
+            value: ConstValue::Null,
+            ..
+        }) => true,
+        Expr::Cast { expr, .. } => is_null_const(expr),
+        _ => false,
+    }
 }
 
 fn is_column(expr: &Expr, rte_index: usize, attnum: i16) -> bool {
@@ -1632,7 +1875,7 @@ fn is_constant_like(expr: &Expr) -> bool {
 fn index_covers(
     needed: Option<&BTreeSet<(usize, i16)>>,
     rte_index: usize,
-    index: &IndexDescriptor,
+    index: &ResolvedIndex,
 ) -> bool {
     let Some(needed) = needed else {
         return false;
@@ -1640,7 +1883,118 @@ fn index_covers(
     needed
         .iter()
         .filter(|(rte, _)| *rte == rte_index)
-        .all(|(_, attnum)| index.columns.iter().any(|column| column.attnum == *attnum))
+        .all(|(_, attnum)| {
+            index.columns.iter().any(|column| {
+                matches!(column, ResolvedIndexColumn::Column { attnum: indexed, .. } if indexed == attnum)
+            })
+        })
+}
+
+/// Returns `true` when the conjunction of `filters` provably implies
+/// `predicate`.
+///
+/// The implication check is deliberately conservative and purely syntactic:
+///
+/// * `AND` may be satisfied piecewise, an `OR` must be implied branch by
+///   branch, and a query `OR` implies a predicate only when every branch does;
+/// * equal comparisons imply themselves and `IS NOT NULL` on the same
+///   operand; `>` implies `>=` and `<` implies `<=`;
+/// * `IS NULL`/`IS NOT NULL` imply themselves;
+/// * no arithmetic, constant-range evaluation, transitive closure or
+///   cross-column reasoning is performed.
+fn conjuncts_imply(filters: &[Expr], predicate: &Expr) -> bool {
+    match combine_conjuncts(filters.to_vec()) {
+        Some(combined) => implies(&combined, predicate),
+        None => matches!(
+            predicate,
+            Expr::Const(Const {
+                value: ConstValue::Boolean(true),
+                ..
+            })
+        ),
+    }
+}
+
+fn implies(query: &Expr, required: &Expr) -> bool {
+    if query == required {
+        return true;
+    }
+    match required {
+        Expr::Bool {
+            op: BoolOp::And,
+            args,
+        } => args.iter().all(|arg| implies(query, arg)),
+        Expr::Bool {
+            op: BoolOp::Or,
+            args,
+        } => args.iter().any(|arg| implies(query, arg)),
+        _ => match query {
+            Expr::Bool {
+                op: BoolOp::And,
+                args,
+            } => args.iter().any(|arg| implies(arg, required)),
+            Expr::Bool {
+                op: BoolOp::Or,
+                args,
+            } => !args.is_empty() && args.iter().all(|arg| implies(arg, required)),
+            _ => implies_atom(query, required),
+        },
+    }
+}
+
+fn implies_atom(query: &Expr, required: &Expr) -> bool {
+    match (query, required) {
+        (
+            Expr::Op {
+                op: query_op,
+                left: query_left,
+                right: query_right,
+                ..
+            },
+            Expr::Op {
+                op: required_op,
+                left: required_left,
+                right: required_right,
+                ..
+            },
+        ) => {
+            let same_operands = (query_left == required_left && query_right == required_right)
+                || (query_left == required_right && query_right == required_left);
+            same_operands && range_implies(*query_op, *required_op)
+        }
+        (
+            Expr::Op {
+                op: OpKind::Eq,
+                left,
+                right,
+                ..
+            },
+            Expr::IsNull {
+                expr,
+                negated: true,
+            },
+        ) => left.as_ref() == expr.as_ref() || right.as_ref() == expr.as_ref(),
+        (
+            Expr::IsNull {
+                expr: query_expr,
+                negated: query_negated,
+            },
+            Expr::IsNull {
+                expr: required_expr,
+                negated: required_negated,
+            },
+        ) => query_expr == required_expr && (*query_negated || !*required_negated),
+        (Expr::Const(query), Expr::Const(required)) => query == required,
+        _ => false,
+    }
+}
+
+fn range_implies(query: OpKind, required: OpKind) -> bool {
+    query == required
+        || matches!(
+            (query, required),
+            (OpKind::Gt, OpKind::GtEq) | (OpKind::Lt, OpKind::LtEq)
+        )
 }
 
 /// An `IN (SELECT ...)` predicate converted into a semi/anti join.
@@ -1686,9 +2040,9 @@ fn semi_joinable(query: &SelectQuery) -> bool {
         && !query.distinct
         && query.limit.is_none()
         && query.offset.is_none()
-        && query.rtable.len() == 1
+        && query.rtable.len() <= 1
+        && (query.rtable.is_empty() || matches!(query.jointree, JoinTree::RangeTblRef(_)))
         && query.target_list.len() == 1
-        && matches!(query.jointree, JoinTree::RangeTblRef(_))
         && query
             .target_list
             .iter()

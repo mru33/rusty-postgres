@@ -9,5 +9,6 @@ rust-version.workspace = true
 rusty_catalog = { path = "../rusty_catalog" }
 rusty_funcs = { path = "../rusty_funcs" }
 rusty_mem = { path = "../rusty_mem" }
+rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_planner = { path = "../rusty_planner" }
 rusty_types = { path = "../rusty_types" }

@@ -2,37 +2,53 @@
 //!
 //! [`HeapTable`] stores MVCC tuples in slotted pages of a [`rusty_storage`]
 //! relation. It keeps a free space map so inserts reuse holes, a visibility map
-//! stub for vacuum, and a toast relation for large values.
+//! for vacuum, and a toast relation for large values.
 //!
-//! Every tuple mutation follows the same sequence: read the page, change it,
-//! optionally write a full page image to the WAL, then write the page through
-//! to the relation file. Readers resolve visibility with
-//! [`rusty_mvcc::HeapTupleHeader::visibility`] against a snapshot and the
-//! commit log.
+//! Operations take `&self`: the table is safe to share as an `Arc<HeapTable>`
+//! across sessions. Mutating a page goes through [`PageStore::modify`], which
+//! pins the buffer first and then takes the block's content latch. The FSM,
+//! visibility map, toast and WAL mutexes are leaves and are never held while
+//! waiting for a page latch. No latch is held across a scan filter callback.
+//!
+//! HOT updates insert the new version on the same page, preserve the old
+//! version at a history line pointer and turn the old line pointer into a
+//! redirect. An index entry that still points at the old line pointer stays
+//! valid: lookups follow the redirect and choose the newest version visible to
+//! their snapshot.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusty_mvcc::{
     Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
     VacuumStats, Visibility,
 };
-use rusty_storage::{ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, Page};
+use rusty_storage::{
+    ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, PAGE_HEADER_SIZE, Page,
+    StorageError,
+};
 use rusty_types::Datum;
-use rusty_wal::{PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
+use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
 
 use crate::error::HeapError;
 use crate::fsm::FreeSpaceMap;
-use crate::page::{init_page, prune_page, resolve_item, set_item_id, with_item_mut};
+use crate::page::{
+    compact_page_preserving_indexes, init_page, prune_page, redirect_chain, resolve_item,
+    set_item_id, set_redirect, with_item_mut,
+};
 use crate::store::{PageStore, fork_path};
 use crate::toast::ToastRelation;
 use crate::tuple::{decode_header, decode_tuple_with, encode_tuple_external, overwrite_header};
 use crate::vm::VisibilityMap;
+use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
 
 /// Suffix of the free space map fork.
 pub const FSM_FORK_SUFFIX: &str = ".fsm";
-/// Suffix of the visibility map fork (reserved; the stub is in memory only).
+/// Suffix of the visibility map fork (the map is in memory only).
 pub const VM_FORK_SUFFIX: &str = ".vm";
 /// Suffix of the toast fork.
 pub const TOAST_FORK_SUFFIX: &str = ".toast";
@@ -43,6 +59,18 @@ pub const DEFAULT_TOAST_THRESHOLD: usize = 1024;
 pub const MCV_LIMIT: usize = 5;
 /// Number of distinct values tracked while computing MCVs.
 const MCV_CANDIDATES: usize = 256;
+/// Retry bound for an insert that raced another session for page space.
+const INSERT_ATTEMPTS: usize = 1024;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn to_u16(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
 
 /// A tuple identifier: block number and line pointer index.
 ///
@@ -136,22 +164,22 @@ pub struct TableStats {
 /// A heap relation.
 pub struct HeapTable {
     path: PathBuf,
-    main: PageStore,
-    toast: ToastRelation,
-    fsm: FreeSpaceMap,
-    vm: VisibilityMap,
-    nblocks: u32,
-    toast_threshold: usize,
-    wal: Option<WalWriter>,
+    pub(crate) main: PageStore,
+    toast: Mutex<ToastRelation>,
+    fsm: Mutex<FreeSpaceMap>,
+    vm: Mutex<VisibilityMap>,
+    nblocks: AtomicU32,
+    toast_threshold: AtomicUsize,
+    wal: Mutex<Option<WalWriter>>,
 }
 
 impl fmt::Debug for HeapTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeapTable")
             .field("path", &self.path)
-            .field("nblocks", &self.nblocks)
-            .field("toast_threshold", &self.toast_threshold)
-            .field("wal", &self.wal.is_some())
+            .field("nblocks", &self.nblocks())
+            .field("toast_threshold", &self.toast_threshold())
+            .field("wal", &self.wal_write_lsn().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -171,19 +199,18 @@ impl HeapTable {
         Ok(Self {
             path,
             main,
-            toast,
-            fsm,
-            vm: VisibilityMap::new(),
-            nblocks: 0,
-            toast_threshold: DEFAULT_TOAST_THRESHOLD,
-            wal: None,
+            toast: Mutex::new(toast),
+            fsm: Mutex::new(fsm),
+            vm: Mutex::new(VisibilityMap::new()),
+            nblocks: AtomicU32::new(0),
+            toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
+            wal: Mutex::new(None),
         })
     }
 
     /// Opens an existing heap relation and its forks.
     ///
-    /// A missing FSM or toast fork is created. The visibility map is not
-    /// persisted yet and starts empty.
+    /// A missing FSM or toast fork is created. The visibility map starts empty.
     ///
     /// # Errors
     ///
@@ -200,13 +227,39 @@ impl HeapTable {
         Ok(Self {
             path,
             main,
-            toast,
-            fsm,
-            vm: VisibilityMap::new(),
-            nblocks,
-            toast_threshold: DEFAULT_TOAST_THRESHOLD,
-            wal: None,
+            toast: Mutex::new(toast),
+            fsm: Mutex::new(fsm),
+            vm: Mutex::new(VisibilityMap::new()),
+            nblocks: AtomicU32::new(nblocks),
+            toast_threshold: AtomicUsize::new(DEFAULT_TOAST_THRESHOLD),
+            wal: Mutex::new(None),
         })
+    }
+
+    /// Opens a heap and returns it wrapped in an [`Arc`] ready for sharing
+    /// between sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`HeapTable::open`].
+    pub fn with_shared(path: impl AsRef<Path>) -> Result<Arc<Self>, HeapError> {
+        Ok(Arc::new(Self::open(path)?))
+    }
+
+    /// Creates a heap and returns it wrapped in an [`Arc`] ready for sharing
+    /// between sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`HeapTable::create`].
+    pub fn with_shared_create(path: impl AsRef<Path>) -> Result<Arc<Self>, HeapError> {
+        Ok(Arc::new(Self::create(path)?))
+    }
+
+    /// Wraps an owned heap in an [`Arc`].
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
     }
 
     /// Returns the main relation path.
@@ -218,60 +271,63 @@ impl HeapTable {
     /// Returns the number of heap blocks.
     #[must_use]
     pub fn nblocks(&self) -> u32 {
-        self.nblocks
+        self.nblocks.load(AtomicOrdering::SeqCst)
     }
 
-    /// Returns the visibility map stub.
+    /// Returns a snapshot of the visibility map.
     #[must_use]
-    pub fn visibility_map(&self) -> &VisibilityMap {
-        &self.vm
+    pub fn visibility_map(&self) -> VisibilityMap {
+        lock(&self.vm).clone()
     }
 
     /// Returns the recorded free space of `block`.
     #[must_use]
     pub fn free_space(&self, block: u32) -> u16 {
-        self.fsm.get(block)
+        lock(&self.fsm).get(block)
+    }
+
+    /// Returns the number of toast pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Storage`] when the toast relation cannot be
+    /// inspected.
+    pub fn toast_blocks(&self) -> Result<u64, HeapError> {
+        lock(&self.toast).nblocks()
     }
 
     /// Returns the payload size above which values are stored out of line.
     #[must_use]
     pub fn toast_threshold(&self) -> usize {
-        self.toast_threshold
+        self.toast_threshold.load(AtomicOrdering::SeqCst)
     }
 
     /// Changes the toast threshold.
-    pub fn set_toast_threshold(&mut self, threshold: usize) {
-        self.toast_threshold = threshold;
+    pub fn set_toast_threshold(&self, threshold: usize) {
+        self.toast_threshold
+            .store(threshold, AtomicOrdering::SeqCst);
     }
 
-    /// Returns the toast relation.
-    #[must_use]
-    pub fn toast(&self) -> &ToastRelation {
-        &self.toast
-    }
-
-    /// Starts writing full page images to a WAL in `dir`.
-    ///
-    /// Every heap page write after this call is logged (and flushed) before
-    /// the page itself is written.
+    /// Starts writing WAL records to a WAL in `dir`.
     ///
     /// # Errors
     ///
     /// Returns [`HeapError::Wal`] when the WAL cannot be created.
-    pub fn enable_wal(&mut self, dir: impl AsRef<Path>) -> Result<(), HeapError> {
-        self.wal = Some(WalWriter::create(dir, WalConfig::default())?);
+    pub fn enable_wal(&self, dir: impl AsRef<Path>) -> Result<(), HeapError> {
+        let writer = WalWriter::create(dir, WalConfig::default())?;
+        *lock(&self.wal) = Some(writer);
         Ok(())
     }
 
     /// Stops writing WAL records.
-    pub fn disable_wal(&mut self) {
-        self.wal = None;
+    pub fn disable_wal(&self) {
+        *lock(&self.wal) = None;
     }
 
     /// Returns the WAL write position, or `None` when WAL is disabled.
     #[must_use]
-    pub fn wal_write_lsn(&self) -> Option<rusty_wal::Lsn> {
-        self.wal.as_ref().map(WalWriter::write_lsn)
+    pub fn wal_write_lsn(&self) -> Option<Lsn> {
+        lock(&self.wal).as_ref().map(WalWriter::write_lsn)
     }
 
     /// Flushes the FSM and any cached pages.
@@ -279,10 +335,10 @@ impl HeapTable {
     /// # Errors
     ///
     /// Returns [`HeapError`] when a fork cannot be written.
-    pub fn flush(&mut self) -> Result<(), HeapError> {
+    pub fn flush(&self) -> Result<(), HeapError> {
         self.main.flush()?;
-        self.toast.flush()?;
-        self.fsm.flush()?;
+        lock(&self.toast).flush()?;
+        lock(&self.fsm).flush()?;
         Ok(())
     }
 
@@ -297,32 +353,62 @@ impl HeapTable {
     /// Returns [`HeapError::TooLarge`] when the encoded tuple cannot fit on a
     /// page, [`HeapError::UnsupportedType`] for an unrepresentable datum and
     /// [`HeapError`] for storage, toast or WAL failures.
-    pub fn insert(&mut self, header: HeapTupleHeader, values: &[Datum]) -> Result<Tid, HeapError> {
-        let threshold = self.toast_threshold;
-        let encoded = encode_tuple_external(&header, values, threshold, &mut self.toast)?;
+    pub fn insert(&self, header: HeapTupleHeader, values: &[Datum]) -> Result<Tid, HeapError> {
+        let encoded = self.encode_values(&header, values)?;
+        self.insert_encoded(&header, &encoded)
+    }
+
+    fn encode_values(
+        &self,
+        header: &HeapTupleHeader,
+        values: &[Datum],
+    ) -> Result<Vec<u8>, HeapError> {
+        let threshold = self.toast_threshold();
+        let mut toast = lock(&self.toast);
+        encode_tuple_external(header, values, threshold, &mut *toast)
+    }
+
+    fn insert_encoded(&self, header: &HeapTupleHeader, encoded: &[u8]) -> Result<Tid, HeapError> {
         if encoded.len() > MAX_ITEM_SIZE {
             return Err(HeapError::TooLarge);
         }
         let needed = encoded.len() + ItemId::SIZE;
-        let block = self.find_or_extend(needed)?;
-        let mut page = self.main.read(block)?;
-        let index = page.insert_item(&encoded)?;
-        let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
-        self.write_page(block, &page, header.xmin())?;
-        self.fsm.set(block, free);
-        Ok(Tid::new(
-            block,
-            u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
-        ))
+        for _ in 0..INSERT_ATTEMPTS {
+            let block = self.find_or_extend(needed)?;
+            let outcome = self.main.modify(block, |page| {
+                let index = page.insert_item(encoded)?;
+                let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                let record =
+                    HeapRecord::insert(block, index, header.xmin().as_u32(), encoded.to_vec());
+                let lsn = self.log_heap_record(&record)?;
+                if let Some(lsn) = lsn {
+                    page.set_lsn(lsn.as_u64());
+                }
+                self.log_page_image(block, page, header.xmin())?;
+                Ok((index, page.free_space()))
+            });
+            match outcome {
+                Ok((index, free)) => {
+                    lock(&self.fsm).set(block, to_u16(free));
+                    return Ok(Tid::new(block, index));
+                }
+                Err(HeapError::Storage(StorageError::NoSpace)) => {
+                    let free = self.main.read(block)?.free_space();
+                    lock(&self.fsm).set(block, to_u16(free));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(HeapError::TooLarge)
     }
 
     /// Updates the tuple at `tid`: inserts a new version and marks the old one
     /// updated by `xmax` in command `cid`.
     ///
-    /// A HOT-style attempt is made first: when the old page still has room,
-    /// the new version is placed on the same page in a single page write.
-    /// Otherwise the old version is marked and the new one goes wherever the
-    /// free space map points.
+    /// When both versions fit on the old page the update is HOT: the old
+    /// version is preserved at a history line pointer and the old line pointer
+    /// becomes a redirect to the new version. Otherwise the old version is
+    /// marked and the new one goes wherever the free space map points.
     ///
     /// # Errors
     ///
@@ -330,65 +416,90 @@ impl HeapTable {
     /// [`HeapError::TooLarge`] when the new tuple cannot fit on a page and
     /// [`HeapError`] for storage, toast or WAL failures.
     pub fn update(
-        &mut self,
+        &self,
         tid: Tid,
         xmax: TransactionId,
         cid: CommandId,
         values: &[Datum],
     ) -> Result<Tid, HeapError> {
-        let mut page = self.main.read(tid.block)?;
-        let old_index = resolve_item(&page, usize::from(tid.offset))?;
-        let old_id = page.item_id(old_index)?;
-        if old_id.is_unused() {
-            return Err(HeapError::Corrupt(format!(
-                "update target {tid} is an unused line pointer"
-            )));
-        }
-        decode_header(page.get_item(old_index)?)?;
-
         let new_header = HeapTupleHeader::new(xmax, cid);
-        let threshold = self.toast_threshold;
-        let encoded = encode_tuple_external(&new_header, values, threshold, &mut self.toast)?;
+        let encoded = self.encode_values(&new_header, values)?;
         if encoded.len() > MAX_ITEM_SIZE {
             return Err(HeapError::TooLarge);
         }
-        let needed = encoded.len() + ItemId::SIZE;
+        let needed_new = encoded.len() + ItemId::SIZE;
 
-        if page.free_space() >= needed {
+        let hot = self.main.modify(tid.block, |page| {
+            let old_index = resolve_item(page, usize::from(tid.offset))?;
+            let old_id = page.item_id(old_index)?;
+            if old_id.is_unused() {
+                return Err(HeapError::Corrupt(format!(
+                    "update target {tid} is an unused line pointer"
+                )));
+            }
+            if old_id.flags() != LP_NORMAL {
+                return Ok(None);
+            }
+            let old_bytes = page.get_item(old_index)?.to_vec();
+            let needed_history = old_bytes.len() + ItemId::SIZE;
+            if page.free_space() < needed_new + needed_history {
+                return Ok(None);
+            }
+            let history_index = page.insert_item(&old_bytes)?;
             let new_index = page.insert_item(&encoded)?;
-            with_item_mut(&mut page, old_index, |bytes| {
+            with_item_mut(page, history_index, |bytes| {
                 let mut header = decode_header(bytes)?;
                 header.mark_updated(xmax, cid);
                 overwrite_header(bytes, &header)
             })?;
-            let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
-            self.write_page(tid.block, &page, xmax)?;
-            self.fsm.set(tid.block, free);
+            set_redirect(page, old_index, new_index, Some(history_index))?;
+            let record = HeapRecord::update_hot(
+                tid.block,
+                u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
+                u16::try_from(new_index).map_err(|_| HeapError::TooLarge)?,
+                u16::try_from(history_index).map_err(|_| HeapError::TooLarge)?,
+                xmax.as_u32(),
+                cid.as_u32(),
+                encoded.clone(),
+            );
+            let lsn = self.log_heap_record(&record)?;
+            if let Some(lsn) = lsn {
+                page.set_lsn(lsn.as_u64());
+            }
+            self.log_page_image(tid.block, page, xmax)?;
+            Ok(Some((new_index, page.free_space())))
+        })?;
+
+        if let Some((index, free)) = hot {
+            lock(&self.fsm).set(tid.block, to_u16(free));
             return Ok(Tid::new(
                 tid.block,
-                u16::try_from(new_index).map_err(|_| HeapError::TooLarge)?,
+                u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
             ));
         }
 
-        with_item_mut(&mut page, old_index, |bytes| {
-            let mut header = decode_header(bytes)?;
-            header.mark_updated(xmax, cid);
-            overwrite_header(bytes, &header)
+        self.main.modify(tid.block, |page| {
+            let old_index = resolve_item(page, usize::from(tid.offset))?;
+            with_item_mut(page, old_index, |bytes| {
+                let mut header = decode_header(bytes)?;
+                header.mark_updated(xmax, cid);
+                overwrite_header(bytes, &header)
+            })?;
+            let record = HeapRecord::mark_updated(
+                tid.block,
+                u16::try_from(old_index).map_err(|_| HeapError::TooLarge)?,
+                xmax.as_u32(),
+                xmax.as_u32(),
+                cid.as_u32(),
+            );
+            let lsn = self.log_heap_record(&record)?;
+            if let Some(lsn) = lsn {
+                page.set_lsn(lsn.as_u64());
+            }
+            self.log_page_image(tid.block, page, xmax)?;
+            Ok(())
         })?;
-        let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
-        self.write_page(tid.block, &page, xmax)?;
-        self.fsm.set(tid.block, free);
-
-        let block = self.find_or_extend(needed)?;
-        let mut page = self.main.read(block)?;
-        let index = page.insert_item(&encoded)?;
-        let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
-        self.write_page(block, &page, xmax)?;
-        self.fsm.set(block, free);
-        Ok(Tid::new(
-            block,
-            u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
-        ))
+        self.insert_encoded(&new_header, &encoded)
     }
 
     /// Marks the tuple at `tid` deleted by `xmax` in command `cid`.
@@ -400,33 +511,40 @@ impl HeapTable {
     ///
     /// Returns [`HeapError::Corrupt`] for an invalid `tid` and [`HeapError`]
     /// for storage or WAL failures.
-    pub fn delete(
-        &mut self,
-        tid: Tid,
-        xmax: TransactionId,
-        cid: CommandId,
-    ) -> Result<bool, HeapError> {
-        let mut page = self.main.read(tid.block)?;
-        let index = resolve_item(&page, usize::from(tid.offset))?;
-        let id = page.item_id(index)?;
-        if id.is_unused() {
-            return Ok(false);
-        }
-        let mut changed = false;
-        with_item_mut(&mut page, index, |bytes| {
-            let mut header = decode_header(bytes)?;
-            if header.has_xmax() {
-                return Ok(());
+    pub fn delete(&self, tid: Tid, xmax: TransactionId, cid: CommandId) -> Result<bool, HeapError> {
+        self.main.modify(tid.block, |page| {
+            let index = resolve_item(page, usize::from(tid.offset))?;
+            let id = page.item_id(index)?;
+            if id.is_unused() {
+                return Ok(false);
             }
-            header.mark_deleted(xmax, cid);
-            overwrite_header(bytes, &header)?;
-            changed = true;
-            Ok(())
-        })?;
-        if changed {
-            self.write_page(tid.block, &page, xmax)?;
-        }
-        Ok(changed)
+            let mut changed = false;
+            with_item_mut(page, index, |bytes| {
+                let mut header = decode_header(bytes)?;
+                if header.has_xmax() {
+                    return Ok(());
+                }
+                header.mark_deleted(xmax, cid);
+                overwrite_header(bytes, &header)?;
+                changed = true;
+                Ok(())
+            })?;
+            if changed {
+                let record = HeapRecord::mark_deleted(
+                    tid.block,
+                    u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+                    xmax.as_u32(),
+                    xmax.as_u32(),
+                    cid.as_u32(),
+                );
+                let lsn = self.log_heap_record(&record)?;
+                if let Some(lsn) = lsn {
+                    page.set_lsn(lsn.as_u64());
+                }
+                self.log_page_image(tid.block, page, xmax)?;
+            }
+            Ok(changed)
+        })
     }
 
     /// Sequentially scans the table with no projection or filter.
@@ -447,15 +565,16 @@ impl HeapTable {
     /// Sequentially scans the table, applying an optional filter and
     /// projection.
     ///
-    /// Only tuples whose MVCC visibility is
-    /// [`Visibility::Visible`] are returned. The filter runs on the full tuple;
-    /// the projection runs afterwards.
+    /// Only tuples whose MVCC visibility is [`Visibility::Visible`] are
+    /// returned. Redirect chains are followed: when the newest version is not
+    /// visible to the snapshot, a preserved older version is returned instead.
+    /// The filter runs on the full tuple; the projection runs afterwards.
     ///
     /// # Errors
     ///
     /// Returns [`HeapError::Corrupt`] when a page or tuple is malformed or a
-    /// projection index is out of range, and [`HeapError`] for toast or storage
-    /// failures.
+    /// projection index is out of range, and [`HeapError`] for toast or
+    /// storage failures.
     pub fn scan_with(
         &self,
         snapshot: &Snapshot,
@@ -464,27 +583,60 @@ impl HeapTable {
         options: &ScanOptions<'_>,
     ) -> Result<Vec<ScanTuple>, HeapError> {
         let mut tuples = Vec::new();
-        for block in 0..self.nblocks {
+        for block in 0..self.nblocks() {
             let page = self.main.read(block)?;
             page.validate()?;
+            let meta = RedirectMeta::collect(&page)?;
             let count = page.item_count();
             for index in 0..count {
                 let id = page.item_id(index)?;
-                if id.flags() != LP_NORMAL {
+                if id.is_unused() || meta.history.contains(&index) {
                     continue;
                 }
-                let bytes = page.get_item(index)?;
-                let (header, values) = decode_tuple_with(bytes, &self.toast)?;
-                if header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
+                let candidate = match id.flags() {
+                    LP_DEAD => None,
+                    LP_REDIRECT => {
+                        if meta.targets.contains(&index) {
+                            continue;
+                        }
+                        let chain = redirect_chain(&page, index)?.ok_or_else(|| {
+                            HeapError::Corrupt("redirect chain disappeared".into())
+                        })?;
+                        if self
+                            .visible_tuple_at(
+                                &page,
+                                block,
+                                chain.final_index,
+                                snapshot,
+                                clog,
+                                current_xid,
+                            )?
+                            .is_some()
+                        {
+                            // The final version is scanned at its own line
+                            // pointer; emitting it here would duplicate it.
+                            continue;
+                        }
+                        let mut found = None;
+                        for &history in chain.history.iter().rev() {
+                            if let Some(tuple) = self.visible_tuple_at(
+                                &page,
+                                block,
+                                history,
+                                snapshot,
+                                clog,
+                                current_xid,
+                            )? {
+                                found = Some(tuple);
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    _ => self.visible_tuple_at(&page, block, index, snapshot, clog, current_xid)?,
+                };
+                let Some(mut tuple) = candidate else {
                     continue;
-                }
-                let mut tuple = ScanTuple {
-                    tid: Tid::new(
-                        block,
-                        u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
-                    ),
-                    header,
-                    values,
                 };
                 if let Some(filter) = options.filter
                     && !filter(&tuple)
@@ -500,8 +652,46 @@ impl HeapTable {
         Ok(tuples)
     }
 
-    /// Vacuum pass: freezes old tuples, removes dead ones, compacts pages and
-    /// updates the visibility map stub.
+    /// Looks up one tuple by [`Tid`] the way an index scan does: redirects are
+    /// followed and the newest version visible to the snapshot is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the page or tuple is corrupt.
+    pub fn fetch_visible(
+        &self,
+        tid: Tid,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Result<Option<ScanTuple>, HeapError> {
+        let page = self.main.read(tid.block)?;
+        page.validate()?;
+        let index = usize::from(tid.offset);
+        if index >= page.item_count() {
+            return Ok(None);
+        }
+        let mut candidates = Vec::new();
+        match redirect_chain(&page, index)? {
+            Some(chain) => {
+                candidates.push(chain.final_index);
+                candidates.extend(chain.history.iter().rev().copied());
+            }
+            None => candidates.push(index),
+        }
+        for candidate in candidates {
+            if let Some(tuple) =
+                self.visible_tuple_at(&page, tid.block, candidate, snapshot, clog, current_xid)?
+            {
+                return Ok(Some(tuple));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Vacuum pass: freezes old tuples, removes dead ones, prunes redirect
+    /// chains, compacts pages, updates the visibility map and returns space to
+    /// the free space map.
     ///
     /// A tuple is dead when its inserting transaction aborted, or when its
     /// `xmax` committed and is older than `horizon.oldest_xmin()`.
@@ -510,64 +700,107 @@ impl HeapTable {
     ///
     /// Returns [`HeapError`] when a page is corrupt or a write fails.
     pub fn vacuum(
-        &mut self,
+        &self,
         horizon: &FreezeHorizon,
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<VacuumStats, HeapError> {
         let mut stats = VacuumStats::new();
-        for block in 0..self.nblocks {
+        for block in 0..self.nblocks() {
             stats.pages_scanned += 1;
-            let mut page = self.main.read(block)?;
-            page.validate()?;
-            let count = page.item_count();
-            let mut removed = 0u64;
-            for index in 0..count {
-                let id = page.item_id(index)?;
-                if id.flags() == LP_UNUSED || id.flags() == LP_REDIRECT {
-                    continue;
+            let (free, redirects_left, all_visible) = self.main.modify(block, |page| {
+                page.validate()?;
+                let count = page.item_count();
+                let mut removed = 0u64;
+                for index in 0..count {
+                    let id = page.item_id(index)?;
+                    if id.flags() == LP_UNUSED || id.flags() == LP_REDIRECT {
+                        continue;
+                    }
+                    stats.tuples_scanned += 1;
+                    let mut header = decode_header(page.get_item(index)?)?;
+                    let xmin_status = if header.is_frozen() {
+                        TransactionStatus::Committed
+                    } else {
+                        clog.get_status(header.xmin())
+                    };
+                    let dead = if xmin_status == TransactionStatus::Aborted {
+                        true
+                    } else if header.has_xmax() {
+                        clog.get_status(header.xmax()) == TransactionStatus::Committed
+                            && header.xmax().is_older_than(horizon.oldest_xmin())
+                    } else {
+                        false
+                    };
+                    if dead {
+                        let marker = ItemId::encode(id.offset(), id.length(), LP_DEAD)?;
+                        set_item_id(page, index, marker)?;
+                        removed += 1;
+                    } else if !header.is_frozen() && horizon.can_freeze(header.xmin()) {
+                        header.mark_frozen();
+                        with_item_mut(page, index, |bytes| overwrite_header(bytes, &header))?;
+                        stats.record_frozen();
+                    }
                 }
-                stats.tuples_scanned += 1;
-                let mut header = decode_header(page.get_item(index)?)?;
-                let xmin_status = if header.is_frozen() {
-                    TransactionStatus::Committed
-                } else {
-                    clog.get_status(header.xmin())
-                };
-                let dead = if xmin_status == TransactionStatus::Aborted {
-                    true
-                } else if header.has_xmax() {
-                    clog.get_status(header.xmax()) == TransactionStatus::Committed
-                        && header.xmax().is_older_than(horizon.oldest_xmin())
-                } else {
-                    false
-                };
-                if dead {
-                    let marker = ItemId::encode(id.offset(), id.length(), LP_DEAD)?;
-                    set_item_id(&mut page, index, marker)?;
-                    removed += 1;
-                } else if !header.is_frozen() && horizon.can_freeze(header.xmin()) {
-                    header.mark_frozen();
-                    with_item_mut(&mut page, index, |bytes| overwrite_header(bytes, &header))?;
-                    stats.record_frozen();
+
+                // Collapse redirect chains and forget history entries that
+                // were just marked dead.
+                for index in 0..count {
+                    let id = page.item_id(index)?;
+                    if id.flags() != LP_REDIRECT {
+                        continue;
+                    }
+                    let Some(chain) = redirect_chain(page, index)? else {
+                        continue;
+                    };
+                    let mut history = None;
+                    for &saved in chain.history.iter().rev() {
+                        let saved_id = page.item_id(saved)?;
+                        if !saved_id.is_unused() && saved_id.flags() != LP_DEAD {
+                            history = Some(saved);
+                            break;
+                        }
+                    }
+                    let target_offset = PAGE_HEADER_SIZE + chain.final_index * ItemId::SIZE;
+                    let needs_update = u16::try_from(target_offset)
+                        .map(|offset| offset != id.offset())
+                        .unwrap_or(true)
+                        || history.map_or(0, |saved| saved as u16 + 1) != id.length();
+                    if needs_update {
+                        set_redirect(page, index, chain.final_index, history)?;
+                    }
                 }
-            }
-            let pruned = prune_page(&mut page, |_| Ok(false))?;
-            stats.tuples_removed += removed + pruned.tuples_pruned;
-            stats.dead_item_ids_pruned += pruned.dead_items_removed;
-            let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
-            self.fsm.set(block, free);
-            let all_visible =
-                removed == 0 && pruned.dead_items_removed == 0 && pruned.redirects_removed == 0;
-            if all_visible {
-                self.vm.set_visible(block);
+
+                let pruned = prune_page(page, |_| Ok(false))?;
+                stats.tuples_removed += removed + pruned.tuples_pruned;
+                stats.dead_item_ids_pruned += pruned.dead_items_removed + pruned.redirects_removed;
+                let mut redirects_left = (0..page.item_count()).any(|index| {
+                    page.item_id(index)
+                        .map(|id| id.flags() == LP_REDIRECT)
+                        .unwrap_or(false)
+                });
+                if redirects_left {
+                    compact_page_preserving_indexes(page)?;
+                    redirects_left = (0..page.item_count()).any(|index| {
+                        page.item_id(index)
+                            .map(|id| id.flags() == LP_REDIRECT)
+                            .unwrap_or(false)
+                    });
+                }
+                let free = page.free_space();
+                self.log_page_image(block, page, current_xid)?;
+                let all_visible =
+                    removed == 0 && pruned.dead_items_removed == 0 && pruned.redirects_removed == 0;
+                Ok((free, redirects_left, all_visible))
+            })?;
+            lock(&self.fsm).set(block, to_u16(free));
+            let mut vm = lock(&self.vm);
+            if all_visible && !redirects_left {
+                vm.set_visible(block);
             } else {
-                self.vm.clear(block);
+                vm.clear(block);
             }
-            self.write_page(block, &page, current_xid)?;
         }
-        // Advancing the oldest-xmin horizon is the caller's decision; this
-        // stub never claims it moved.
         stats.horizon_advanced = false;
         Ok(stats)
     }
@@ -611,40 +844,152 @@ impl HeapTable {
         })
     }
 
-    fn find_or_extend(&mut self, needed: usize) -> Result<u32, HeapError> {
-        for _ in 0..=self.fsm.len() {
-            let Some(block) = self.fsm.find(needed) else {
+    /// Applies one heap WAL record during recovery.
+    pub(crate) fn apply_redo(&self, record: &HeapRecord, lsn: Lsn) -> Result<(), HeapError> {
+        self.ensure_block(record.block)?;
+        if record.new_block != record.block {
+            self.ensure_block(record.new_block)?;
+        }
+        let free = self.main.modify(record.block, |page| {
+            if page.lsn() != 0 && page.lsn() >= lsn.as_u64() {
+                return Ok(page.free_space());
+            }
+            apply_record_to_page(page, record)?;
+            page.set_lsn(lsn.as_u64());
+            Ok(page.free_space())
+        })?;
+        lock(&self.fsm).set(record.block, to_u16(free));
+        Ok(())
+    }
+
+    fn ensure_block(&self, block: u32) -> Result<(), HeapError> {
+        while self.nblocks() <= block {
+            let page = init_page();
+            let appended = self.main.append(&page)?;
+            self.nblocks.fetch_max(appended + 1, AtomicOrdering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn find_or_extend(&self, needed: usize) -> Result<u32, HeapError> {
+        let attempts = lock(&self.fsm).len() + 1;
+        for _ in 0..attempts {
+            let Some(block) = lock(&self.fsm).find(needed) else {
                 break;
             };
-            if block >= self.nblocks {
-                self.fsm.remove(block);
+            if block >= self.nblocks() {
+                lock(&self.fsm).remove(block);
                 continue;
             }
             let page = self.main.read(block)?;
             if page.free_space() >= needed {
                 return Ok(block);
             }
-            self.fsm
-                .set(block, u16::try_from(page.free_space()).unwrap_or(u16::MAX));
+            lock(&self.fsm).set(block, to_u16(page.free_space()));
         }
         let page = init_page();
         let block = self.main.append(&page)?;
-        self.nblocks = self.nblocks.checked_add(1).ok_or(HeapError::TooLarge)?;
-        self.fsm
-            .set(block, u16::try_from(page.free_space()).unwrap_or(u16::MAX));
+        self.nblocks.fetch_max(block + 1, AtomicOrdering::SeqCst);
+        lock(&self.fsm).set(block, to_u16(page.free_space()));
         Ok(block)
     }
 
-    fn write_page(&mut self, block: u32, page: &Page, xid: TransactionId) -> Result<(), HeapError> {
-        if let Some(wal) = self.wal.as_mut() {
-            let image = PageImage {
-                block,
-                page: page.as_bytes().to_vec(),
-            };
-            wal.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
-            wal.flush()?;
+    fn log_heap_record(&self, record: &HeapRecord) -> Result<Option<Lsn>, HeapError> {
+        let mut wal = lock(&self.wal);
+        let Some(writer) = wal.as_mut() else {
+            return Ok(None);
+        };
+        let payload = record.encode()?;
+        let lsn = writer.append(record.xid, HEAP_RMID, record.info(), &payload)?;
+        writer.flush()?;
+        Ok(Some(lsn))
+    }
+
+    fn log_page_image(&self, block: u32, page: &Page, xid: TransactionId) -> Result<(), HeapError> {
+        let mut wal = lock(&self.wal);
+        let Some(writer) = wal.as_mut() else {
+            return Ok(());
+        };
+        let image = PageImage {
+            block,
+            page: page.as_bytes().to_vec(),
+        };
+        writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn visible_tuple_at(
+        &self,
+        page: &Page,
+        block: u32,
+        index: usize,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Result<Option<ScanTuple>, HeapError> {
+        let id = page.item_id(index)?;
+        if id.is_unused() || id.flags() == LP_DEAD || id.flags() == LP_REDIRECT {
+            return Ok(None);
         }
-        self.main.write(block, page)
+        let bytes = page.get_item(index)?;
+        let (header, values) = {
+            let toast = lock(&self.toast);
+            decode_tuple_with(bytes, &*toast)?
+        };
+        if header.visibility(snapshot, clog, current_xid) != Visibility::Visible {
+            return Ok(None);
+        }
+        Ok(Some(ScanTuple {
+            tid: Tid::new(
+                block,
+                u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+            ),
+            header,
+            values,
+        }))
+    }
+}
+
+#[derive(Debug, Default)]
+struct RedirectMeta {
+    targets: BTreeSet<usize>,
+    history: BTreeSet<usize>,
+}
+
+impl RedirectMeta {
+    fn collect(page: &Page) -> Result<Self, HeapError> {
+        let mut meta = Self::default();
+        let count = page.item_count();
+        for index in 0..count {
+            let id = page.item_id(index)?;
+            if id.flags() != LP_REDIRECT {
+                continue;
+            }
+            let raw = usize::from(id.offset());
+            if raw < PAGE_HEADER_SIZE {
+                return Err(HeapError::Corrupt(
+                    "redirect target lies inside the page header".into(),
+                ));
+            }
+            let target = (raw - PAGE_HEADER_SIZE) / ItemId::SIZE;
+            if target >= count {
+                return Err(HeapError::Corrupt(format!(
+                    "redirect target {target} is out of range ({count} items)"
+                )));
+            }
+            meta.targets.insert(target);
+            if id.length() != 0 {
+                let history = usize::from(id.length() - 1);
+                if history >= count {
+                    return Err(HeapError::Corrupt(format!(
+                        "redirect history {history} is out of range ({count} items)"
+                    )));
+                }
+                meta.history.insert(history);
+            }
+        }
+        Ok(meta)
     }
 }
 
@@ -737,11 +1082,12 @@ impl ColumnAccumulator {
 mod tests {
     use super::{HeapTable, MCV_LIMIT, ScanOptions, Tid, compare_datums};
     use crate::error::HeapError;
+    use crate::page::redirect_chain;
     use crate::test_support::TempDir;
     use rusty_mvcc::{
         Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
     };
-    use rusty_storage::{ItemId, LP_NORMAL, MAX_ITEM_SIZE, Page, RelationFile};
+    use rusty_storage::{ItemId, LP_NORMAL, LP_REDIRECT, MAX_ITEM_SIZE, Page, RelationFile};
     use rusty_types::Datum;
     use rusty_types::datetime::{Date, Interval, Time, Timestamp};
     use rusty_types::numeric::Numeric;
@@ -877,7 +1223,7 @@ mod tests {
     #[test]
     fn snapshot_hides_in_progress_and_aborted_inserts() {
         let dir = TempDir::new("heap_visibility");
-        let mut table = table(&dir);
+        let table = table(&dir);
         let clog = clog_with(&[
             (10, TransactionStatus::Committed),
             (12, TransactionStatus::Aborted),
@@ -900,7 +1246,7 @@ mod tests {
     #[test]
     fn snapshot_xip_hides_a_committed_transaction() {
         let dir = TempDir::new("heap_xip");
-        let mut table = table(&dir);
+        let table = table(&dir);
         let clog = clog_with(&[(11, TransactionStatus::Committed)]);
         table
             .insert(HeapTupleHeader::new(xid(11), cid(0)), &[Datum::Int4(1)])
@@ -918,7 +1264,7 @@ mod tests {
     #[test]
     fn own_insert_obeys_the_command_boundary() {
         let dir = TempDir::new("heap_self");
-        let mut table = table(&dir);
+        let table = table(&dir);
         let clog = Clog::in_memory();
         table
             .insert(HeapTupleHeader::new(xid(10), cid(2)), &[Datum::Int4(1)])
@@ -1066,7 +1412,7 @@ mod tests {
     #[test]
     fn vacuum_removes_aborted_inserts() {
         let dir = TempDir::new("heap_aborted");
-        let mut table = table(&dir);
+        let table = table(&dir);
         let clog = clog_with(&[(10, TransactionStatus::Aborted)]);
         table
             .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(1)])
@@ -1147,7 +1493,7 @@ mod tests {
         let mut clog = Clog::in_memory();
         let text = "toast me ".repeat(2_000);
         insert(&mut table, &mut clog, 10, &[Datum::Text(text.clone())]);
-        assert!(table.toast().nblocks().unwrap() > 1);
+        assert!(table.toast_blocks().unwrap() > 1);
         let rows = table
             .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
             .unwrap();
@@ -1207,7 +1553,7 @@ mod tests {
     #[test]
     fn unsupported_types_are_reported() {
         let dir = TempDir::new("heap_unsupported");
-        let mut table = table(&dir);
+        let table = table(&dir);
         let err = table
             .insert(
                 HeapTupleHeader::new(xid(10), cid(0)),
@@ -1497,5 +1843,469 @@ mod tests {
         let id: ItemId = page.item_id(usize::from(tid.offset())).unwrap();
         assert_eq!(id.flags(), LP_NORMAL);
         assert!(id.length() as usize <= MAX_ITEM_SIZE);
+    }
+
+    fn committed_clog(xids: impl IntoIterator<Item = u32>) -> Clog {
+        let mut clog = Clog::in_memory();
+        for raw in xids {
+            clog.set_status(xid(raw), TransactionStatus::Committed)
+                .unwrap();
+        }
+        clog
+    }
+
+    fn all_pages(table: &HeapTable) -> Vec<Vec<u8>> {
+        (0..table.nblocks())
+            .map(|block| table.main.read(block).unwrap().as_bytes().to_vec())
+            .collect()
+    }
+
+    fn pages_crc(pages: &[Vec<u8>]) -> u32 {
+        let mut bytes = Vec::new();
+        for page in pages {
+            bytes.extend_from_slice(page);
+        }
+        rusty_storage::crc32c(&bytes)
+    }
+
+    fn replay_heap_wal(wal_dir: &std::path::Path, table: &std::sync::Arc<HeapTable>) {
+        use rusty_wal::ResourceManager;
+        let mut redo = crate::wal::HeapRedo::new(std::sync::Arc::clone(table));
+        let mut reader = WalReader::open(
+            wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == crate::wal::HEAP_RMID {
+                redo.redo(&record).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hot_update_creates_a_redirect_and_history() {
+        let dir = TempDir::new("heap_hot_redirect");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        assert_eq!(new.block(), root.block());
+        let page = table.main.read(root.block()).unwrap();
+        assert_eq!(
+            page.item_id(usize::from(root.offset())).unwrap().flags(),
+            LP_REDIRECT
+        );
+        let chain = redirect_chain(&page, usize::from(root.offset()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.final_index, usize::from(new.offset()));
+        assert_eq!(chain.history.len(), 1);
+        assert_eq!(page.item_id(chain.history[0]).unwrap().flags(), LP_NORMAL);
+    }
+
+    #[test]
+    fn hot_index_lookup_serves_both_snapshots() {
+        let dir = TempDir::new("heap_hot_lookup");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let old_snapshot = snapshot(5, 20, &[], 0);
+        let old = table
+            .fetch_visible(root, &old_snapshot, &clog, TransactionId::INVALID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.values, vec![Datum::Int4(1)]);
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let new = table
+            .fetch_visible(root, &visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.values, vec![Datum::Int4(2)]);
+        assert_eq!(new.tid.block(), root.block());
+    }
+
+    #[test]
+    fn sequential_scan_after_hot_update_returns_one_row() {
+        let dir = TempDir::new("heap_hot_scan");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let old_rows = table
+            .scan(&snapshot(5, 20, &[], 0), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(old_rows[0].values, vec![Datum::Int4(1)]);
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let new_rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(new_rows.len(), 1);
+        assert_eq!(new_rows[0].values, vec![Datum::Int4(2)]);
+    }
+
+    #[test]
+    fn two_hot_updates_form_one_chain() {
+        let dir = TempDir::new("heap_hot_chain");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let first = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let second = table
+            .update(first, xid(30), cid(2), &[Datum::Int4(3)])
+            .unwrap();
+        let page = table.main.read(root.block()).unwrap();
+        let chain = redirect_chain(&page, usize::from(root.offset()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain.final_index, usize::from(second.offset()));
+        assert_eq!(chain.history.len(), 2);
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        clog.set_status(xid(30), TransactionStatus::Committed)
+            .unwrap();
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Datum::Int4(3)]);
+    }
+
+    #[test]
+    fn vacuum_prunes_hot_history_and_keeps_the_index_entry() {
+        let dir = TempDir::new("heap_hot_vacuum");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let before = table.free_space(0);
+        let stats = table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert!(stats.tuples_removed >= 1);
+        let page = table.main.read(0).unwrap();
+        let chain = redirect_chain(&page, usize::from(root.offset()))
+            .unwrap()
+            .unwrap();
+        assert!(chain.history.is_empty(), "history version was pruned");
+        assert!(table.free_space(0) > before, "space returned to the FSM");
+        let row = table
+            .fetch_visible(root, &visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.values, vec![Datum::Int4(2)]);
+    }
+
+    #[test]
+    fn vacuum_removes_a_redirect_whose_target_is_dead() {
+        let dir = TempDir::new("heap_hot_redirect_dead");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        table.delete(new, xid(30), cid(2)).unwrap();
+        clog.set_status(xid(30), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(200), xid(150)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert!(
+            table
+                .fetch_visible(root, &visible_snapshot(), &clog, TransactionId::INVALID)
+                .unwrap()
+                .is_none()
+        );
+        let page = table.main.read(0).unwrap();
+        assert_eq!(page.item_count(), 0);
+    }
+
+    #[test]
+    fn shared_heap_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<HeapTable>();
+        let dir = TempDir::new("heap_send_sync");
+        let shared = HeapTable::with_shared_create(dir.join("heap")).unwrap();
+        assert_eq!(shared.nblocks(), 0);
+        let owned = HeapTable::open(dir.join("heap")).unwrap();
+        let shared_again = owned.into_shared();
+        assert_eq!(shared_again.nblocks(), 0);
+    }
+
+    #[test]
+    fn concurrent_inserts_produce_unique_tids() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_concurrent_insert");
+        let table = Arc::new(table(&dir));
+        let mut handles = Vec::new();
+        for thread in 0..8u32 {
+            let table = Arc::clone(&table);
+            handles.push(std::thread::spawn(move || {
+                for row in 0..50u32 {
+                    let raw = 1000 + thread * 50 + row;
+                    table
+                        .insert(
+                            HeapTupleHeader::new(xid(raw), cid(0)),
+                            &[Datum::Int4(thread as i32), Datum::Int4(row as i32)],
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let clog = committed_clog(1000..1400);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows.len(), 400);
+        let tids: HashSet<_> = rows.iter().map(|row| row.tid).collect();
+        assert_eq!(tids.len(), 400);
+        let pairs: HashSet<_> = rows
+            .iter()
+            .map(|row| match (&row.values[0], &row.values[1]) {
+                (Datum::Int4(a), Datum::Int4(b)) => (*a, *b),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(pairs.len(), 400);
+    }
+
+    #[test]
+    fn concurrent_readers_and_writers_make_progress() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let dir = TempDir::new("heap_concurrent_rw");
+        let table = Arc::new(table(&dir));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let table = Arc::clone(&table);
+            let done = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let clog = committed_clog(2000..2400);
+                let snapshot = visible_snapshot();
+                while !done.load(AtomicOrdering::Relaxed) {
+                    let rows = table
+                        .scan(&snapshot, &clog, TransactionId::INVALID)
+                        .unwrap();
+                    let tids: HashSet<_> = rows.iter().map(|row| row.tid).collect();
+                    assert_eq!(tids.len(), rows.len(), "a scan returned a duplicate tid");
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        let mut writers = Vec::new();
+        for thread in 0..4u32 {
+            let table = Arc::clone(&table);
+            writers.push(std::thread::spawn(move || {
+                for row in 0..25u32 {
+                    let raw = 2000 + thread * 25 + row;
+                    table
+                        .insert(
+                            HeapTupleHeader::new(xid(raw), cid(0)),
+                            &[Datum::Int4(thread as i32)],
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in writers {
+            handle.join().unwrap();
+        }
+        done.store(true, AtomicOrdering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+        let rows = table
+            .scan(
+                &visible_snapshot(),
+                &committed_clog(2000..2100),
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 100);
+    }
+
+    #[test]
+    fn wal_logs_tuple_records() {
+        use crate::wal::{HEAP_RMID, HeapRecord, HeapRecordKind};
+        let dir = TempDir::new("heap_wal_records");
+        let wal_dir = dir.join("wal");
+        let mut table = table(&dir);
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        table.delete(new, xid(30), cid(2)).unwrap();
+        drop(table);
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut kinds = Vec::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == HEAP_RMID {
+                kinds.push(HeapRecord::decode(&record.payload).unwrap().kind);
+            }
+        }
+        assert!(kinds.contains(&HeapRecordKind::Insert));
+        assert!(kinds.contains(&HeapRecordKind::UpdateHot));
+        assert!(kinds.contains(&HeapRecordKind::MarkDeleted));
+    }
+
+    #[test]
+    fn page_lsn_matches_the_last_heap_record() {
+        use crate::wal::HEAP_RMID;
+        let dir = TempDir::new("heap_page_lsn");
+        let wal_dir = dir.join("wal");
+        let mut table = table(&dir);
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let page_lsn = table.main.read(0).unwrap().lsn();
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut last = 0;
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == HEAP_RMID {
+                last = record.lsn.as_u64();
+            }
+        }
+        assert_eq!(page_lsn, last);
+    }
+
+    #[test]
+    fn wal_replay_reproduces_heap_bytes() {
+        let dir = TempDir::new("heap_wal_replay");
+        let wal_dir = dir.join("wal");
+        let path = dir.join("heap");
+        let mut table = HeapTable::create(&path).unwrap();
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        for index in 0..6u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32), Datum::Text(format!("v{index}"))],
+            );
+        }
+        let original = all_pages(&table);
+        let original_crc = pages_crc(&original);
+        drop(table);
+
+        let replay_path = dir.join("replay");
+        let replay = std::sync::Arc::new(HeapTable::create(&replay_path).unwrap());
+        replay_heap_wal(&wal_dir, &replay);
+        let replayed = all_pages(&replay);
+        assert_eq!(replayed, original, "replay must reproduce every page");
+        assert_eq!(pages_crc(&replayed), original_crc);
+
+        // Replaying the same WAL again must not change anything.
+        replay_heap_wal(&wal_dir, &replay);
+        assert_eq!(all_pages(&replay), original);
+    }
+
+    #[test]
+    fn wal_redo_replays_update_and_delete() {
+        let dir = TempDir::new("heap_wal_replay_dml");
+        let wal_dir = dir.join("wal");
+        let mut table = HeapTable::create(dir.join("heap")).unwrap();
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        table.delete(new, xid(30), cid(2)).unwrap();
+        let original = all_pages(&table);
+        drop(table);
+
+        let replay = std::sync::Arc::new(HeapTable::create(dir.join("replay")).unwrap());
+        replay_heap_wal(&wal_dir, &replay);
+        assert_eq!(all_pages(&replay), original);
+    }
+
+    #[test]
+    fn crash_simulation_replays_unflushed_pages() {
+        let dir = TempDir::new("heap_crash");
+        let wal_dir = dir.join("wal");
+        let path = dir.join("heap");
+        let mut table = HeapTable::create(&path).unwrap();
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        for index in 0..4u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32)],
+            );
+        }
+        drop(table);
+
+        // Simulate a crash that lost every data page: the relation is gone
+        // while the WAL survived.
+        RelationFile::create(&path).unwrap();
+
+        let table = std::sync::Arc::new(HeapTable::open(&path).unwrap());
+        assert_eq!(table.nblocks(), 0);
+        replay_heap_wal(&wal_dir, &table);
+        let clog = committed_clog(10..14);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        let values: Vec<i32> = rows
+            .iter()
+            .map(|row| match &row.values[0] {
+                Datum::Int4(value) => *value,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, vec![0, 1, 2, 3]);
     }
 }

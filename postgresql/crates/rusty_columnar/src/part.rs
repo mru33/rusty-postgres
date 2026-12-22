@@ -17,7 +17,7 @@ pub const PART_MAGIC: [u8; 8] = *b"RCPART01";
 /// Magic stored at the start of every part footer.
 pub const FOOTER_MAGIC: [u8; 8] = *b"RCLMNFTR";
 /// Current part format version.
-pub const PART_VERSION: u32 = 1;
+pub const PART_VERSION: u32 = 2;
 
 const STORAGE_HEADER_LEN: usize = 16;
 const CHECKSUM_LEN: usize = 4;
@@ -48,6 +48,49 @@ pub struct ChunkDescriptor {
     pub zone_map: ZoneMap,
 }
 
+/// Per-row MVCC metadata chunks of one row group.
+///
+/// The three arrays hold `xmin`, `xmax` and `cid` for every row in the group.
+/// They are ordinary column chunks encoded with the same recipe cascade as user
+/// columns: `xmin` usually forms long runs, `xmax` is mostly zero, and `cid` is
+/// small. At 8 bytes of raw input per array, a row group carries 24 bytes of
+/// raw MVCC metadata per row before compression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MvccChunks {
+    /// Inserting transaction id per row.
+    pub xmin: ChunkDescriptor,
+    /// Deleting or updating transaction id per row (0 when none).
+    pub xmax: ChunkDescriptor,
+    /// Command id of the last change per row.
+    pub cid: ChunkDescriptor,
+}
+
+impl MvccChunks {
+    /// The three descriptors in `xmin`, `xmax`, `cid` order.
+    #[must_use]
+    pub fn all(&self) -> [&ChunkDescriptor; 3] {
+        [&self.xmin, &self.xmax, &self.cid]
+    }
+
+    /// Raw logical bytes of the metadata.
+    #[must_use]
+    pub fn raw_bytes(&self) -> u64 {
+        self.all().iter().map(|chunk| chunk.raw_len).sum()
+    }
+
+    /// Encoded bytes before the LZ4 block stage.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> u64 {
+        self.all().iter().map(|chunk| chunk.encoded_len).sum()
+    }
+
+    /// Bytes actually stored after the LZ4 block stage.
+    #[must_use]
+    pub fn stored_bytes(&self) -> u64 {
+        self.all().iter().map(|chunk| chunk.stored_len).sum()
+    }
+}
+
 /// Directory entry for one row group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowGroupDirectory {
@@ -57,6 +100,8 @@ pub struct RowGroupDirectory {
     pub row_count: u64,
     /// One descriptor per column, ordered by column index.
     pub chunks: Vec<ChunkDescriptor>,
+    /// Per-row MVCC metadata, or `None` for a part without it.
+    pub mvcc: Option<MvccChunks>,
 }
 
 /// Everything stored at the end of a part.
@@ -68,10 +113,71 @@ pub struct PartFooter {
     pub column_count: u32,
     /// Total rows in the part, including deleted rows.
     pub total_rows: u64,
+    /// Oldest `xmin` at the last vacuum, or 0 when never vacuumed.
+    pub vacuum_horizon: u32,
     /// Row-group directory.
     pub row_groups: Vec<RowGroupDirectory>,
-    /// Deleted row positions.
+    /// Deleted row positions with their deleting transaction ids.
     pub delete_vector: DeleteVector,
+}
+
+fn write_descriptor(out: &mut Vec<u8>, chunk: &ChunkDescriptor) {
+    put_u32(out, chunk.column);
+    out.push(chunk.kind.tag());
+    out.push(chunk.recipe.tag());
+    out.push(u8::from(chunk.lz4));
+    put_u64(out, chunk.data_offset);
+    put_u64(out, chunk.raw_len);
+    put_u64(out, chunk.encoded_len);
+    put_u64(out, chunk.stored_len);
+    put_u64(out, chunk.null_count);
+    chunk.zone_map.encode(out);
+}
+
+fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescriptor, TableError> {
+    let column = reader.u32()?;
+    let kind = ColumnKind::from_tag(reader.u8()?)?;
+    let recipe = Recipe::from_tag(reader.u8()?)?;
+    let lz4 = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(TableError::corrupt("invalid LZ4 flag")),
+    };
+    let data_offset = reader.u64()?;
+    let raw_len = reader.u64()?;
+    let encoded_len = reader.u64()?;
+    let stored_len = reader.u64()?;
+    let null_count = reader.u64()?;
+    if null_count > row_count {
+        return Err(TableError::corrupt("chunk null count exceeds row count"));
+    }
+    if stored_len > encoded_len {
+        return Err(TableError::corrupt(
+            "stored chunk is larger than its encoding",
+        ));
+    }
+    if lz4 {
+        if stored_len >= encoded_len {
+            return Err(TableError::corrupt(
+                "LZ4 flag set without a smaller payload",
+            ));
+        }
+    } else if stored_len != encoded_len {
+        return Err(TableError::corrupt("stored length differs without LZ4"));
+    }
+    let zone_map = ZoneMap::decode(reader)?;
+    Ok(ChunkDescriptor {
+        column,
+        kind,
+        recipe,
+        lz4,
+        data_offset,
+        raw_len,
+        encoded_len,
+        stored_len,
+        null_count,
+        zone_map,
+    })
 }
 
 impl PartFooter {
@@ -83,26 +189,29 @@ impl PartFooter {
         put_u32(&mut out, self.version);
         put_u32(&mut out, self.column_count);
         put_u64(&mut out, self.total_rows);
+        put_u32(&mut out, self.vacuum_horizon);
         put_u32(&mut out, self.row_groups.len() as u32);
         for row_group in &self.row_groups {
             put_u64(&mut out, row_group.first_row);
             put_u64(&mut out, row_group.row_count);
             put_u32(&mut out, row_group.chunks.len() as u32);
             for chunk in &row_group.chunks {
-                put_u32(&mut out, chunk.column);
-                out.push(chunk.kind.tag());
-                out.push(chunk.recipe.tag());
-                out.push(u8::from(chunk.lz4));
-                put_u64(&mut out, chunk.data_offset);
-                put_u64(&mut out, chunk.raw_len);
-                put_u64(&mut out, chunk.encoded_len);
-                put_u64(&mut out, chunk.stored_len);
-                put_u64(&mut out, chunk.null_count);
-                chunk.zone_map.encode(&mut out);
+                write_descriptor(&mut out, chunk);
+            }
+            match &row_group.mvcc {
+                Some(mvcc) => {
+                    out.push(1);
+                    for chunk in mvcc.all() {
+                        write_descriptor(&mut out, chunk);
+                    }
+                }
+                None => out.push(0),
             }
         }
+        let delete = self.delete_vector.encode();
         write_u64(&mut out, self.delete_vector.len() as u64);
-        out.extend_from_slice(self.delete_vector.as_bytes());
+        write_u64(&mut out, delete.len() as u64);
+        out.extend_from_slice(&delete);
         out
     }
 
@@ -122,6 +231,7 @@ impl PartFooter {
         let column_count = reader.u32()? as usize;
         check_count(column_count)?;
         let total_rows = reader.u64()?;
+        let vacuum_horizon = reader.u32()?;
         let row_group_count = reader.u32()? as usize;
         check_count(row_group_count)?;
         let mut row_groups = Vec::with_capacity(row_group_count);
@@ -143,57 +253,26 @@ impl PartFooter {
             }
             let mut chunks = Vec::with_capacity(chunk_count);
             for index in 0..chunk_count {
-                let column = reader.u32()?;
-                if column as usize != index {
+                let chunk = read_descriptor(&mut reader, row_count)?;
+                if chunk.column as usize != index {
                     return Err(TableError::corrupt("chunk columns are out of order"));
                 }
-                let kind = ColumnKind::from_tag(reader.u8()?)?;
-                let recipe = Recipe::from_tag(reader.u8()?)?;
-                let lz4 = match reader.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(TableError::corrupt("invalid LZ4 flag")),
-                };
-                let data_offset = reader.u64()?;
-                let raw_len = reader.u64()?;
-                let encoded_len = reader.u64()?;
-                let stored_len = reader.u64()?;
-                let null_count = reader.u64()?;
-                if null_count > row_count {
-                    return Err(TableError::corrupt("chunk null count exceeds row count"));
-                }
-                if stored_len > encoded_len {
-                    return Err(TableError::corrupt(
-                        "stored chunk is larger than its encoding",
-                    ));
-                }
-                if lz4 {
-                    if stored_len >= encoded_len {
-                        return Err(TableError::corrupt(
-                            "LZ4 flag set without a smaller payload",
-                        ));
-                    }
-                } else if stored_len != encoded_len {
-                    return Err(TableError::corrupt("stored length differs without LZ4"));
-                }
-                let zone_map = ZoneMap::decode(&mut reader)?;
-                chunks.push(ChunkDescriptor {
-                    column,
-                    kind,
-                    recipe,
-                    lz4,
-                    data_offset,
-                    raw_len,
-                    encoded_len,
-                    stored_len,
-                    null_count,
-                    zone_map,
-                });
+                chunks.push(chunk);
             }
+            let mvcc = match reader.u8()? {
+                0 => None,
+                1 => Some(MvccChunks {
+                    xmin: read_descriptor(&mut reader, row_count)?,
+                    xmax: read_descriptor(&mut reader, row_count)?,
+                    cid: read_descriptor(&mut reader, row_count)?,
+                }),
+                _ => return Err(TableError::corrupt("invalid MVCC metadata flag")),
+            };
             row_groups.push(RowGroupDirectory {
                 first_row,
                 row_count,
                 chunks,
+                mvcc,
             });
         }
         if expected_first != total_rows {
@@ -207,8 +286,9 @@ impl PartFooter {
                 "delete vector length does not match row count",
             ));
         }
-        let delete_bytes = reader.bytes(delete_len.div_ceil(8))?;
-        let delete_vector = DeleteVector::from_bytes(delete_len, delete_bytes)?;
+        let delete_bytes_len = reader.varint_usize()?;
+        let delete_bytes = reader.bytes(delete_bytes_len)?;
+        let delete_vector = DeleteVector::decode(delete_len, delete_bytes)?;
         if !reader.is_empty() {
             return Err(TableError::corrupt("trailing bytes in part footer"));
         }
@@ -216,6 +296,7 @@ impl PartFooter {
             version,
             column_count: column_count as u32,
             total_rows,
+            vacuum_horizon,
             row_groups,
             delete_vector,
         })
@@ -238,6 +319,36 @@ impl PartFooter {
             .iter()
             .flat_map(|group| group.chunks.iter())
             .map(|chunk| chunk.stored_len)
+            .sum()
+    }
+
+    /// Raw bytes of the MVCC metadata arrays.
+    #[must_use]
+    pub fn mvcc_raw_bytes(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .filter_map(|group| group.mvcc.as_ref())
+            .map(MvccChunks::raw_bytes)
+            .sum()
+    }
+
+    /// Encoded bytes of the MVCC metadata arrays.
+    #[must_use]
+    pub fn mvcc_encoded_bytes(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .filter_map(|group| group.mvcc.as_ref())
+            .map(MvccChunks::encoded_bytes)
+            .sum()
+    }
+
+    /// Stored bytes of the MVCC metadata arrays.
+    #[must_use]
+    pub fn mvcc_stored_bytes(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .filter_map(|group| group.mvcc.as_ref())
+            .map(MvccChunks::stored_bytes)
             .sum()
     }
 }
@@ -387,6 +498,12 @@ pub struct PartStats {
     pub total_encoded_bytes: u64,
     /// Sum of compressed column bytes after the LZ4 block stage.
     pub total_compressed_bytes: u64,
+    /// Raw bytes of the MVCC metadata arrays.
+    pub mvcc_raw_bytes: u64,
+    /// Encoded bytes of the MVCC metadata arrays.
+    pub mvcc_encoded_bytes: u64,
+    /// Stored bytes of the MVCC metadata arrays.
+    pub mvcc_stored_bytes: u64,
     /// `total_raw_bytes / total_encoded_bytes`, or 1.0 when empty.
     pub compression_ratio: f64,
 }
@@ -457,6 +574,9 @@ impl PartStats {
         } else {
             1.0
         };
+        let mvcc_raw_bytes = footer.mvcc_raw_bytes();
+        let mvcc_encoded_bytes = footer.mvcc_encoded_bytes();
+        let mvcc_stored_bytes = footer.mvcc_stored_bytes();
         Self {
             stored_bytes,
             row_count: footer.total_rows,
@@ -465,7 +585,30 @@ impl PartStats {
             total_raw_bytes,
             total_encoded_bytes,
             total_compressed_bytes,
+            mvcc_raw_bytes,
+            mvcc_encoded_bytes,
+            mvcc_stored_bytes,
             compression_ratio,
+        }
+    }
+
+    /// Stored MVCC metadata bytes as a fraction of stored user-column bytes.
+    #[must_use]
+    pub fn metadata_overhead(&self) -> f64 {
+        if self.total_compressed_bytes > 0 {
+            self.mvcc_stored_bytes as f64 / self.total_compressed_bytes as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Stored MVCC metadata bytes per row.
+    #[must_use]
+    pub fn metadata_bytes_per_row(&self) -> f64 {
+        if self.row_count > 0 {
+            self.mvcc_stored_bytes as f64 / self.row_count as f64
+        } else {
+            0.0
         }
     }
 
@@ -523,7 +666,8 @@ pub fn parse_part_blob(blob: &[u8]) -> Result<ParsedPart, TableError> {
     }
     let footer = PartFooter::parse(&blob[footer_start..checksum_offset])?;
     for row_group in &footer.row_groups {
-        for chunk in &row_group.chunks {
+        let mvcc = row_group.mvcc.iter().flat_map(|mvcc| mvcc.all());
+        for chunk in row_group.chunks.iter().chain(mvcc) {
             let end = chunk
                 .data_offset
                 .checked_add(chunk.stored_len)
@@ -652,9 +796,11 @@ mod tests {
             version: PART_VERSION,
             column_count: 1,
             total_rows: 2,
+            vacuum_horizon: 0,
             row_groups: vec![RowGroupDirectory {
                 first_row: 0,
                 row_count: 2,
+                mvcc: None,
                 chunks: vec![ChunkDescriptor {
                     column: 0,
                     kind: ColumnKind::Int8,
@@ -678,7 +824,7 @@ mod tests {
     #[test]
     fn corrupted_recipe_tag_is_rejected() {
         let bytes = sample_footer().serialize();
-        let recipe_offset = FOOTER_MAGIC.len() + 4 + 4 + 8 + 4 + 8 + 8 + 4 + 4 + 1;
+        let recipe_offset = FOOTER_MAGIC.len() + 4 + 4 + 8 + 4 + 4 + 8 + 8 + 4 + 4 + 1;
         let mut corrupted = bytes;
         corrupted[recipe_offset] = 99;
         assert!(matches!(

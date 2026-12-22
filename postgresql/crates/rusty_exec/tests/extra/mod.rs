@@ -190,6 +190,7 @@ fn spill_executor(batch_size: usize, work_mem: Option<usize>) -> Executor {
     let mut executor = Executor::with_config(ExecConfig {
         batch_size,
         work_mem,
+        ..ExecConfig::default()
     });
     executor.add_in_memory_table(main_oid(), big_table());
     executor

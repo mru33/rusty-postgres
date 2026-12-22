@@ -224,7 +224,7 @@ impl VacuumDriver {
         let mut visibility = VisibilityMap::new();
         let mut oldest_unfrozen: Option<TransactionId> = None;
 
-        let mut store = PageStore::open(&self.path)?;
+        let store = PageStore::open(&self.path)?;
         let blocks = u32::try_from(store.nblocks()?)
             .map_err(|_| VacuumError::Config("relation has more than u32::MAX blocks".into()))?;
         let mut fsm = FreeSpaceMap::open_or_create(fork_path(&self.path, FSM_FORK_SUFFIX), blocks)?;

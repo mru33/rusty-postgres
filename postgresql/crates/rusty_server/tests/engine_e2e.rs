@@ -379,22 +379,118 @@ fn copy_roundtrips_text_and_csv() {
 }
 
 #[test]
-fn columnar_access_method_is_rejected() {
+fn access_method_guc_selects_storage() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
     let mut client = connect(&handle);
 
-    run(
-        &mut client,
-        "SET default_table_access_method = 'rustycolumnar'",
-    );
-    let error = client
-        .simple_query("CREATE TABLE columnar_table (id int)")
-        .expect_err("columnar is not available");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    let results = run(&mut client, "SHOW default_table_access_method");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("rustycolumnar"));
+
+    run(&mut client, "CREATE TABLE columnar_table (id int)");
+    run(&mut client, "INSERT INTO columnar_table VALUES (1)");
     run(&mut client, "SET default_table_access_method = 'heap'");
     run(&mut client, "CREATE TABLE heap_table (id int)");
+    run(&mut client, "INSERT INTO heap_table VALUES (2)");
+    let results = run(&mut client, "SELECT count(*) FROM columnar_table");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    let results = run(&mut client, "SELECT count(*) FROM heap_table");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
 
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+fn script_results(access_method: &str) -> Vec<String> {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(
+        &mut client,
+        &format!("SET default_table_access_method = '{access_method}'"),
+    );
+    let mut output = Vec::new();
+    for sql in [
+        "CREATE TABLE differential (id int, name text)",
+        "INSERT INTO differential VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'a')",
+        "SELECT id, name FROM differential WHERE id >= 2 ORDER BY id DESC LIMIT 2",
+        "SELECT count(*), sum(id) FROM differential",
+        "SELECT name, count(*) FROM differential GROUP BY name ORDER BY name",
+        "UPDATE differential SET name = 'changed' WHERE id = 2 RETURNING id, name",
+        "DELETE FROM differential WHERE id = 1 RETURNING id",
+        "SELECT * FROM differential ORDER BY id",
+        "BEGIN",
+        "INSERT INTO differential VALUES (9, 'rolled back')",
+        "ROLLBACK",
+        "SELECT count(*) FROM differential",
+    ] {
+        let results = run(&mut client, sql);
+        for result in results {
+            output.push(format!(
+                "{:?}|{:?}",
+                result.command_tag,
+                result
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|value| {
+                                value
+                                    .as_ref()
+                                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+    output
+}
+
+#[test]
+fn heap_and_columnar_agree_on_every_supported_statement() {
+    let columnar = script_results("rustycolumnar");
+    let heap = script_results("heap");
+    assert_eq!(columnar, heap);
+    assert!(!columnar.is_empty());
+}
+
+#[test]
+fn heap_access_method_supports_copy_and_restart() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(
+        &mut client,
+        "CREATE TABLE heap_persisted (id int, name text)",
+    );
+    run(
+        &mut client,
+        "INSERT INTO heap_persisted VALUES (1, 'one'), (2, 'two')",
+    );
+    run(
+        &mut client,
+        "UPDATE heap_persisted SET name = 'changed' WHERE id = 2",
+    );
+    run(&mut client, "DELETE FROM heap_persisted WHERE id = 1");
+    let out = client
+        .copy_out("COPY heap_persisted TO STDOUT")
+        .expect("copy out");
+    assert!(String::from_utf8(out.data).unwrap().contains("2\tchanged"));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let results = run(&mut client, "SELECT name FROM heap_persisted WHERE id = 2");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("changed"));
     client.close().expect("clean termination");
     handle.shutdown();
     handle.wait();

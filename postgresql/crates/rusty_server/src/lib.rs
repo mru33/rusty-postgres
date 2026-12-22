@@ -30,30 +30,43 @@
 //! - [`dispatch`] turns a parsed statement into a [`dispatch::QueryResult`].
 //! - `engine` owns the catalog, heap relations and transaction table, and
 //!   adapts them to `rusty_exec`'s table interfaces.
+//! - `auth` parses host-based rules and runs the password exchanges.
 //! - [`server`] binds listeners and spawns one thread per connection.
 //! - [`state`] holds per-session state.
 //! - [`version`] centralizes version strings.
 //!
-//! ## Current limits
+//! ## Table access methods
 //!
-//! The heap access method is the only one wired into the server.
-//! `rusty_columnar` has no MVCC integration, so update/delete visibility
-//! cannot be made correct with the current snapshot API; a request for
-//! `rustycolumnar` through `default_table_access_method` is rejected with
-//! `0A000`. The `CREATE TABLE` grammar has no `USING` clause, so the access
-//! method is selected by that parameter.
+//! `rustycolumnar` is the default, per ADR-0003. Both access methods share the
+//! same MVCC snapshot, transaction id and commit log: the heap uses
+//! `rusty_heap`'s tuple visibility and the columnar table uses
+//! `rusty_columnar`'s `scan_mvcc`/`insert_mvcc`/`update_mvcc`/`delete_mvcc`
+//! entry points. `default_table_access_method = 'heap'` selects the heap. The
+//! `CREATE TABLE` grammar has no `USING` clause, so that parameter is the only
+//! selector.
+//!
+//! ## Current limits
 //!
 //! Catalog changes made by `CREATE TABLE` are not undone by `ROLLBACK` and
 //! savepoints are rejected. `COPY ... FROM STDIN` and `COPY ... TO STDOUT`
 //! support text and CSV. Index scans, set operations, subqueries and window
 //! functions return `0A000`.
 //!
-//! ## Security posture
+//! ## Authentication and TLS
 //!
-//! Authentication is **trust**, restricted to local
-//! connections: the Unix socket and loopback TCP. Non-loopback TCP connections
-//! are refused because TLS is not implemented yet (see ADR-0006). Do not
-//! expose this server to a network.
+//! The server reads a `pg_hba.conf`-style rule table (`PGDATA/pg_hba.conf`
+//! unless `hba_file` names another path) and verifies SCRAM-SHA-256
+//! credentials stored in the catalog snapshot. Without a rule table, Unix
+//! sockets and loopback TCP default to `trust` and other addresses default to
+//! `scram-sha-256`.
+//!
+//! With `ssl = on` an `SSLRequest` is answered with `'S'` and the connection
+//! switches to TLS 1.3; otherwise the answer stays `'N'`. Non-loopback TCP
+//! connections require TLS. When `ssl_cert_file` and `ssl_key_file` are set the
+//! server presents that certificate; without them it uses an anonymous
+//! identity, which encrypts the channel but does not authenticate the server.
+//! Cleartext and MD5 are legacy methods available only through an explicit
+//! policy; MD5 is insecure and should not be used.
 //!
 //! ## Example
 //!
@@ -69,6 +82,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod auth;
 pub mod config;
 pub mod dispatch;
 mod engine;

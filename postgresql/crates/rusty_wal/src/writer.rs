@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,7 @@ use crate::error::WalError;
 use crate::fsutil::fsync_dir;
 use crate::lsn::Lsn;
 use crate::record::WalRecord;
+use crate::rotation::rotate_segment;
 use crate::segment::{DEFAULT_SEGMENT_SIZE, SegmentNaming};
 use crate::timeline::TimelineId;
 
@@ -30,6 +31,13 @@ pub struct WalConfig {
     pub segment_size: u64,
     /// Timeline written into segment names.
     pub timeline: TimelineId,
+    /// Whether completed segments are sealed with the crash-safe rotation
+    /// protocol.
+    ///
+    /// Sealing syncs a segment before the writer moves past it, which keeps at
+    /// most the current segment dirty.  It is required for the single
+    /// `fdatasync` barrier used by group commit.
+    pub seal_segments: bool,
 }
 
 impl Default for WalConfig {
@@ -37,6 +45,7 @@ impl Default for WalConfig {
         Self {
             segment_size: DEFAULT_SEGMENT_SIZE,
             timeline: TimelineId::FIRST,
+            seal_segments: false,
         }
     }
 }
@@ -53,6 +62,12 @@ impl WalConfig {
     /// Returns a copy of the configuration for another timeline.
     pub fn with_timeline(mut self, timeline: TimelineId) -> Self {
         self.timeline = timeline;
+        self
+    }
+
+    /// Returns a copy with segment sealing enabled or disabled.
+    pub fn with_sealing(mut self, seal_segments: bool) -> Self {
+        self.seal_segments = seal_segments;
         self
     }
 }
@@ -120,8 +135,9 @@ pub struct WalWriter {
     flushed_lsn: Lsn,
     prev_lsn: Lsn,
     current_segment: u64,
-    file: File,
+    file: Option<File>,
     file_offset: u64,
+    seal_segments: bool,
     dirty_segments: BTreeSet<u64>,
     commits: GroupCommitQueue,
     records_written: u64,
@@ -146,12 +162,59 @@ impl WalWriter {
             flushed_lsn: Lsn::ZERO,
             prev_lsn: Lsn::ZERO,
             current_segment: 0,
-            file,
+            file: Some(file),
             file_offset: 0,
+            seal_segments: config.seal_segments,
             dirty_segments: BTreeSet::new(),
             commits: GroupCommitQueue::new(),
             records_written: 0,
         })
+    }
+
+    /// Opens an existing WAL directory, rebuilding its record index from
+    /// disk and repairing a torn active tail.
+    ///
+    /// The writer is positioned at the end of the valid log.  The returned
+    /// [`WalIndex`] is a fresh scan; no state from before a crash is trusted.
+    pub fn open(
+        dir: impl AsRef<Path>,
+        config: WalConfig,
+    ) -> Result<(Self, crate::recovery::WalIndex), WalError> {
+        let dir = dir.as_ref().to_path_buf();
+        let naming = SegmentNaming::new(config.timeline, config.segment_size)?;
+        let index = crate::recovery::scan_directory(&dir, &naming)?;
+        let end_lsn = index.end_lsn();
+        let current_segment = naming.segment_number(end_lsn);
+        let file_offset = end_lsn.offset_in_segment(config.segment_size);
+        let path = naming.path(&dir, current_segment);
+        let mut file = if path.exists() {
+            OpenOptions::new().read(true).write(true).open(&path)?
+        } else {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            fsync_dir(&dir)?;
+            file
+        };
+        file.seek(SeekFrom::Start(file_offset))?;
+        let writer = Self {
+            dir,
+            naming,
+            write_lsn: end_lsn,
+            flushed_lsn: end_lsn,
+            prev_lsn: index.last_record_lsn(),
+            current_segment,
+            file: Some(file),
+            file_offset,
+            seal_segments: config.seal_segments,
+            dirty_segments: BTreeSet::new(),
+            commits: GroupCommitQueue::new(),
+            records_written: index.len() as u64,
+        };
+        Ok((writer, index))
     }
 
     /// The WAL directory.
@@ -231,7 +294,10 @@ impl WalWriter {
             let space = self.naming.segment_size() - self.file_offset;
             let take = usize::try_from(space.min(bytes.len() as u64))
                 .expect("chunk fits in the record size");
-            self.file.write_all(&bytes[..take])?;
+            self.file
+                .as_mut()
+                .expect("the writer always holds an open segment")
+                .write_all(&bytes[..take])?;
             self.dirty_segments.insert(self.current_segment);
             self.file_offset += take as u64;
             self.write_lsn += take as u64;
@@ -244,10 +310,28 @@ impl WalWriter {
     }
 
     fn rollover(&mut self) -> Result<(), WalError> {
-        self.current_segment += 1;
-        self.file = open_segment(&self.naming, &self.dir, self.current_segment)?;
+        let next = self.current_segment + 1;
+        if self.seal_segments {
+            let current = self
+                .file
+                .take()
+                .expect("the writer always holds an open segment");
+            let next_file = rotate_segment(
+                &self.dir,
+                &self.naming,
+                self.current_segment,
+                next,
+                current,
+                &mut |_step| Ok(()),
+            )?;
+            self.dirty_segments.remove(&self.current_segment);
+            self.file = Some(next_file);
+        } else {
+            self.file = Some(open_segment(&self.naming, &self.dir, next)?);
+            fsync_dir(&self.dir)?;
+        }
+        self.current_segment = next;
         self.file_offset = 0;
-        fsync_dir(&self.dir)?;
         Ok(())
     }
 
@@ -278,7 +362,7 @@ impl WalWriter {
         while let Some(&segment) = self.dirty_segments.iter().next() {
             let path = self.naming.path(&self.dir, segment);
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
-            rusty_sys::fsync(file.as_raw_fd())?;
+            rusty_sys::fdatasync(file.as_raw_fd())?;
             self.dirty_segments.remove(&segment);
         }
         self.flushed_lsn = lsn;

@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use rusty_mvcc::{
+    Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus, Visibility,
+};
 use rusty_storage::crc32c;
 use rusty_types::Datum;
 
@@ -10,12 +13,114 @@ use crate::bitmap::DeleteVector;
 use crate::column::{self, ColumnKind, ZoneMap, check_count, put_u32, put_u64};
 use crate::error::TableError;
 use crate::part::{
-    self, ChunkDescriptor, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
+    self, ChunkDescriptor, MvccChunks, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
 };
 use crate::predicate::Predicate;
 
 /// A table row: one datum per column.
 pub type Row = Vec<Datum>;
+
+/// One row version with its MVCC metadata.
+///
+/// A version is visible while its inserting transaction is visible and its
+/// deleting transaction is not. The same fields back row-store rows and the
+/// per-row-group metadata arrays in parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowVersion {
+    /// The row values.
+    pub row: Row,
+    /// Inserting transaction id.
+    pub xmin: TransactionId,
+    /// Deleting or updating transaction id, or [`TransactionId::INVALID`].
+    pub xmax: TransactionId,
+    /// Command id of the last change.
+    pub cid: CommandId,
+}
+
+impl RowVersion {
+    /// Creates a row version.
+    #[must_use]
+    pub fn new(row: Row, xmin: TransactionId, xmax: TransactionId, cid: CommandId) -> Self {
+        Self {
+            row,
+            xmin,
+            xmax,
+            cid,
+        }
+    }
+
+    /// Creates a version inserted by the non-MVCC API.
+    ///
+    /// Such a row is frozen, so it is visible to every snapshot.
+    #[must_use]
+    pub fn legacy(row: Row) -> Self {
+        Self {
+            row,
+            xmin: TransactionId::FROZEN,
+            xmax: TransactionId::INVALID,
+            cid: CommandId::FIRST,
+        }
+    }
+
+    /// Builds the equivalent heap tuple header.
+    ///
+    /// A frozen `xmin` sets the frozen flag. A valid `xmax` is recorded as a
+    /// deletion (updates and deletes have the same visibility rules).
+    #[must_use]
+    pub fn header(&self) -> HeapTupleHeader {
+        let mut header = HeapTupleHeader::new(self.xmin, self.cid);
+        if self.xmin == TransactionId::FROZEN {
+            header.mark_frozen();
+        }
+        if self.xmax.is_valid() {
+            header.mark_deleted(self.xmax, self.cid);
+        }
+        header
+    }
+}
+
+/// Snapshot and transaction status used by an MVCC scan.
+pub struct MvccScan<'a> {
+    /// Snapshot that decides which transactions are in progress.
+    pub snapshot: &'a Snapshot,
+    /// Commit log that decides committed versus aborted.
+    pub clog: &'a Clog,
+    /// Transaction performing the scan, or [`TransactionId::INVALID`].
+    pub current_xid: TransactionId,
+}
+
+impl<'a> MvccScan<'a> {
+    /// Creates a scan context.
+    #[must_use]
+    pub fn new(snapshot: &'a Snapshot, clog: &'a Clog, current_xid: TransactionId) -> Self {
+        Self {
+            snapshot,
+            clog,
+            current_xid,
+        }
+    }
+}
+
+/// Result of [`ColumnarTable::vacuum_mvcc`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MvccVacuumStats {
+    /// Row groups before vacuum.
+    pub row_groups_before: u64,
+    /// Row groups after vacuum.
+    pub row_groups_after: u64,
+    /// Rows removed as dead or aborted.
+    pub rows_removed: u64,
+    /// Rows whose `xmin` was frozen.
+    pub rows_frozen: u64,
+    /// Aborted `xmax` markers cleared.
+    pub xmax_cleared: u64,
+    /// Delete-vector entries removed.
+    pub delete_entries_removed: u64,
+    /// Stored bytes before vacuum.
+    pub bytes_before: u64,
+    /// Stored bytes after vacuum.
+    pub bytes_after: u64,
+}
 
 /// Identifier of one row.
 ///
@@ -259,13 +364,13 @@ pub struct CompactionStats {
 
 #[derive(Debug, Default)]
 struct RowStore {
-    rows: Vec<Option<Row>>,
+    rows: Vec<Option<RowVersion>>,
 }
 
 impl RowStore {
-    fn insert(&mut self, row: Row) -> u32 {
+    fn insert(&mut self, version: RowVersion) -> u32 {
         let index = self.rows.len() as u32;
-        self.rows.push(Some(row));
+        self.rows.push(Some(version));
         index
     }
 
@@ -279,19 +384,30 @@ impl RowStore {
         }
     }
 
-    fn live_rows(&self) -> impl Iterator<Item = (u32, &Row)> {
+    fn mark_deleted(&mut self, index: u32, xmax: TransactionId, cid: CommandId) -> bool {
+        match self.rows.get_mut(index as usize) {
+            Some(Some(version)) if !version.xmax.is_valid() => {
+                version.xmax = xmax;
+                version.cid = cid;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn versions(&self) -> impl Iterator<Item = (u32, &RowVersion)> {
         self.rows
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.as_ref().map(|row| (index as u32, row)))
+            .filter_map(|(index, version)| version.as_ref().map(|version| (index as u32, version)))
     }
 
     fn live_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.is_some()).count()
+        self.rows.iter().filter(|version| version.is_some()).count()
     }
 
     fn deleted_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.is_none()).count()
+        self.rows.iter().filter(|version| version.is_none()).count()
     }
 
     fn clear(&mut self) {
@@ -425,97 +541,138 @@ impl ColumnarTable {
         Ok(())
     }
 
-    fn write_part_rows(&mut self, rows: &[Row]) -> Result<usize, TableError> {
-        if rows.is_empty() {
-            return Ok(0);
+    fn create_part_versions(
+        &mut self,
+        versions: &[RowVersion],
+        vacuum_horizon: u32,
+    ) -> Result<Option<Part>, TableError> {
+        if versions.is_empty() {
+            return Ok(None);
         }
-        let (data, footer) = self.build_part(rows)?;
+        let (data, footer) = self.build_part(versions, vacuum_horizon)?;
         let blob = part::assemble_part(&data, &footer);
         let id = self.next_part_id;
         self.next_part_id += 1;
         let path = self.part_path(id);
         part::write_part_bytes(&path, &blob)?;
-        let stored = Part::open(id, &path)?;
-        self.parts.push(stored);
-        Ok(rows.len())
+        Ok(Some(Part::open(id, &path)?))
     }
 
-    fn build_part(&self, rows: &[Row]) -> Result<(Vec<u8>, PartFooter), TableError> {
+    fn write_part_versions(
+        &mut self,
+        versions: &[RowVersion],
+        vacuum_horizon: u32,
+    ) -> Result<usize, TableError> {
+        let Some(part) = self.create_part_versions(versions, vacuum_horizon)? else {
+            return Ok(0);
+        };
+        self.parts.push(part);
+        Ok(versions.len())
+    }
+
+    fn build_part(
+        &self,
+        versions: &[RowVersion],
+        vacuum_horizon: u32,
+    ) -> Result<(Vec<u8>, PartFooter), TableError> {
         let mut data = Vec::new();
         let mut row_groups = Vec::new();
         let mut first_row = 0u64;
-        for chunk_rows in rows.chunks(self.options.target_rows.max(1)) {
+        for chunk_versions in versions.chunks(self.options.target_rows.max(1)) {
             let mut chunks = Vec::with_capacity(self.column_count);
             for column in 0..self.column_count {
-                let values: Vec<Datum> = chunk_rows.iter().map(|row| row[column].clone()).collect();
+                let values: Vec<Datum> = chunk_versions
+                    .iter()
+                    .map(|version| version.row[column].clone())
+                    .collect();
                 let encoded = column::encode_chunk(&values)?;
-                let data_offset = data.len() as u64;
-                data.extend_from_slice(&encoded.payload);
-                chunks.push(ChunkDescriptor {
-                    column: column as u32,
-                    kind: encoded.kind,
-                    recipe: encoded.recipe,
-                    lz4: encoded.lz4,
-                    data_offset,
-                    raw_len: encoded.raw_len,
-                    encoded_len: encoded.encoded_len,
-                    stored_len: encoded.payload.len() as u64,
-                    null_count: encoded.null_count,
-                    zone_map: encoded.zone_map,
-                });
+                chunks.push(append_encoded(&mut data, column as u32, encoded));
             }
-            let row_count = chunk_rows.len() as u64;
+            let xmin: Vec<u32> = chunk_versions
+                .iter()
+                .map(|version| version.xmin.as_u32())
+                .collect();
+            let xmax: Vec<u32> = chunk_versions
+                .iter()
+                .map(|version| version.xmax.as_u32())
+                .collect();
+            let cid: Vec<u32> = chunk_versions
+                .iter()
+                .map(|version| version.cid.as_u32())
+                .collect();
+            let base = self.column_count as u32;
+            let mvcc = MvccChunks {
+                xmin: encode_meta(&mut data, base, &xmin)?,
+                xmax: encode_meta(&mut data, base + 1, &xmax)?,
+                cid: encode_meta(&mut data, base + 2, &cid)?,
+            };
+            let row_count = chunk_versions.len() as u64;
             row_groups.push(RowGroupDirectory {
                 first_row,
                 row_count,
                 chunks,
+                mvcc: Some(mvcc),
             });
             first_row += row_count;
+        }
+        let mut delete_vector = DeleteVector::new(versions.len());
+        for (index, version) in versions.iter().enumerate() {
+            if version.xmax.is_valid() {
+                delete_vector.mark(index, version.xmax.as_u32());
+            }
         }
         let footer = PartFooter {
             version: PART_VERSION,
             column_count: self.column_count as u32,
-            total_rows: rows.len() as u64,
+            total_rows: versions.len() as u64,
+            vacuum_horizon,
             row_groups,
-            delete_vector: DeleteVector::new(rows.len()),
+            delete_vector,
         };
         Ok((data, footer))
     }
 
-    /// Flushes every live row-store row into parts.
+    /// Flushes every row-store version into parts.
     pub fn flush(&mut self) -> Result<usize, TableError> {
-        let rows: Vec<Row> = self
+        let versions: Vec<RowVersion> = self
             .row_store
-            .live_rows()
-            .map(|(_, row)| row.clone())
+            .versions()
+            .map(|(_, version)| version.clone())
             .collect();
-        if rows.is_empty() {
+        if versions.is_empty() {
             self.row_store.clear();
             return Ok(0);
         }
-        let flushed = self.write_part_rows(&rows)?;
+        let flushed = self.write_part_versions(&versions, 0)?;
         self.row_store.clear();
         Ok(flushed)
     }
 
-    /// Merges all parts and row-store rows into fresh parts, dropping deleted
-    /// rows.
+    /// Merges all parts and row-store versions into fresh parts.
+    ///
+    /// Rows deleted through the non-MVCC API are dropped. Versions with a
+    /// real `xmax` are preserved so older snapshots keep seeing them; use
+    /// [`ColumnarTable::vacuum_mvcc`] to reclaim those.
     pub fn compact(&mut self) -> Result<CompactionStats, TableError> {
         self.flush()?;
         let parts_before = self.parts.len() as u64;
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
-        let mut rows = Vec::new();
+        let mut versions = Vec::new();
         for part in &self.parts {
-            rows.extend(read_part_rows(part, self.column_count, true)?);
+            versions.extend(read_part_versions(part, self.column_count)?);
         }
+        let kept: Vec<RowVersion> = versions
+            .into_iter()
+            .filter(|version| version.xmax != TransactionId::FROZEN)
+            .collect();
         for part in &self.parts {
             std::fs::remove_file(part.path())?;
         }
         self.parts.clear();
-        self.write_part_rows(&rows)?;
+        self.write_part_versions(&kept, 0)?;
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
-        let rows_after = rows.len() as u64;
+        let rows_after = kept.len() as u64;
         Ok(CompactionStats {
             parts_before,
             parts_after: self.parts.len() as u64,
@@ -527,18 +684,447 @@ impl ColumnarTable {
         })
     }
 
-    /// Appends rows directly to the row store without flushing.
-    fn append_row_store(&mut self, rows: &[Row]) -> Result<Vec<RowId>, TableError> {
-        let mut ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            self.validate_row(row)?;
-            let index = self.row_store.insert(row.clone());
+    /// Appends row versions directly to the row store without flushing.
+    fn append_row_store(&mut self, versions: &[RowVersion]) -> Result<Vec<RowId>, TableError> {
+        let mut ids = Vec::with_capacity(versions.len());
+        for version in versions {
+            self.validate_row(&version.row)?;
+            let index = self.row_store.insert(version.clone());
             ids.push(RowId {
                 part: RowId::ROW_STORE,
                 row: index,
             });
         }
         Ok(ids)
+    }
+
+    /// Starts an MVCC scan: only versions visible to `context` are returned.
+    ///
+    /// Delete-vector entries carry their `xmax`, so a row position is never
+    /// treated as dead without consulting the snapshot and commit log.
+    pub fn scan_mvcc(
+        &self,
+        request: &ScanRequest,
+        context: &MvccScan<'_>,
+    ) -> Result<Box<dyn TableScan + '_>, TableError> {
+        for &column in &request.columns {
+            if column >= self.column_count {
+                return Err(TableError::invalid_row(format!(
+                    "projected column {column} is out of range"
+                )));
+            }
+        }
+        for (column, _) in &request.predicates {
+            if *column >= self.column_count {
+                return Err(TableError::invalid_row(format!(
+                    "predicate column {column} is out of range"
+                )));
+            }
+        }
+        let batch_size = request.batch_size.max(1);
+        let mut batches: Vec<RowBatch> = Vec::new();
+        let mut stats = ScanStats::default();
+        let mut pending_rows: Vec<Row> = Vec::new();
+        let mut pending_ids: Vec<RowId> = Vec::new();
+
+        for part in &self.parts {
+            let blob = part.read_blob()?;
+            let footer = part.footer();
+            let mut row_base = 0u64;
+            for group in &footer.row_groups {
+                stats.row_groups_scanned += 1;
+                let mut pruned = false;
+                if let Some(filter) = &request.zone_filter {
+                    for &column in &request.columns {
+                        let Some(chunk) = group.chunks.get(column) else {
+                            return Err(TableError::corrupt("missing chunk in row group"));
+                        };
+                        if !filter(column, &chunk.zone_map) {
+                            pruned = true;
+                            break;
+                        }
+                    }
+                }
+                if pruned {
+                    stats.row_groups_pruned += 1;
+                    row_base += group.row_count;
+                    continue;
+                }
+                let mut decoded: Vec<Vec<Option<Datum>>> =
+                    Vec::with_capacity(request.columns.len());
+                for &column in &request.columns {
+                    let chunk = group
+                        .chunks
+                        .get(column)
+                        .ok_or_else(|| TableError::corrupt("missing chunk in row group"))?;
+                    let predicates: Vec<Predicate> = request
+                        .predicates
+                        .iter()
+                        .filter(|(target, _)| *target == column)
+                        .map(|(_, predicate)| predicate.clone())
+                        .collect();
+                    decoded.push(column::decode_chunk(
+                        column::ChunkMeta {
+                            column,
+                            kind: chunk.kind,
+                            recipe: chunk.recipe,
+                            block_lz4: chunk.lz4,
+                            null_count: chunk.null_count as usize,
+                            row_count: group.row_count as usize,
+                            payload: chunk_bytes(&blob, chunk)?,
+                        },
+                        request.value_filter.as_deref(),
+                        &predicates,
+                    )?);
+                    stats.chunks_decoded += 1;
+                    stats.columns_decoded.push(column);
+                }
+                let mvcc = group
+                    .mvcc
+                    .as_ref()
+                    .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+                let row_count = group.row_count as usize;
+                let xmin = decode_meta(&blob, &mvcc.xmin, row_count)?;
+                let xmax = decode_meta(&blob, &mvcc.xmax, row_count)?;
+                let cid = decode_meta(&blob, &mvcc.cid, row_count)?;
+                for row_index in 0..row_count {
+                    let global_row = row_base + row_index as u64;
+                    let mut xmax = TransactionId::from_u32(xmax[row_index]);
+                    if let Some(delete_xmax) = footer.delete_vector.xmax(global_row as usize) {
+                        if xmax.is_valid() && xmax.as_u32() != delete_xmax {
+                            return Err(TableError::corrupt(
+                                "delete vector xmax disagrees with row metadata",
+                            ));
+                        }
+                        if !xmax.is_valid() {
+                            xmax = TransactionId::from_u32(delete_xmax);
+                        }
+                    }
+                    let version = RowVersion::new(
+                        Vec::new(),
+                        TransactionId::from_u32(xmin[row_index]),
+                        xmax,
+                        CommandId::from_u32(cid[row_index]),
+                    );
+                    if !version_visible(&version, context) {
+                        stats.rows_filtered += 1;
+                        continue;
+                    }
+                    let mut values = Vec::with_capacity(request.columns.len());
+                    let mut keep = true;
+                    for column_values in &decoded {
+                        match &column_values[row_index] {
+                            Some(value) => values.push(value.clone()),
+                            None => {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !keep {
+                        stats.rows_filtered += 1;
+                        continue;
+                    }
+                    pending_rows.push(values);
+                    pending_ids.push(RowId {
+                        part: part.id(),
+                        row: global_row as u32,
+                    });
+                    if pending_rows.len() >= batch_size {
+                        stats.rows_returned += pending_rows.len() as u64;
+                        batches.push(RowBatch {
+                            columns: request.columns.clone(),
+                            rows: std::mem::take(&mut pending_rows),
+                            row_ids: std::mem::take(&mut pending_ids),
+                        });
+                    }
+                }
+                row_base += group.row_count;
+            }
+        }
+
+        for (index, version) in self.row_store.versions() {
+            if !version_visible(version, context) {
+                stats.rows_filtered += 1;
+                continue;
+            }
+            let mut values = Vec::with_capacity(request.columns.len());
+            let mut keep = true;
+            for &column in &request.columns {
+                let value = version
+                    .row
+                    .get(column)
+                    .ok_or_else(|| TableError::corrupt("row store row is too short"))?;
+                for (_, predicate) in request
+                    .predicates
+                    .iter()
+                    .filter(|(target, _)| *target == column)
+                {
+                    if !predicate.matches(value) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    break;
+                }
+                if let Some(filter) = &request.value_filter {
+                    if !filter(column, value) {
+                        keep = false;
+                        break;
+                    }
+                }
+                values.push(value.clone());
+            }
+            if !keep {
+                stats.rows_filtered += 1;
+                continue;
+            }
+            pending_rows.push(values);
+            pending_ids.push(RowId {
+                part: RowId::ROW_STORE,
+                row: index,
+            });
+            if pending_rows.len() >= batch_size {
+                stats.rows_returned += pending_rows.len() as u64;
+                batches.push(RowBatch {
+                    columns: request.columns.clone(),
+                    rows: std::mem::take(&mut pending_rows),
+                    row_ids: std::mem::take(&mut pending_ids),
+                });
+            }
+        }
+
+        if !pending_rows.is_empty() {
+            stats.rows_returned += pending_rows.len() as u64;
+            batches.push(RowBatch {
+                columns: request.columns.clone(),
+                rows: pending_rows,
+                row_ids: pending_ids,
+            });
+        }
+        Ok(Box::new(VecScan {
+            batches: batches.into_iter(),
+            stats,
+        }))
+    }
+
+    /// Returns the identifiers of rows visible to a snapshot.
+    ///
+    /// This is the index-integration entry point: an index can hand back
+    /// candidate tids, and this method decides which ones the snapshot sees.
+    pub fn visible_tids(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Result<Vec<RowId>, TableError> {
+        let context = MvccScan::new(snapshot, clog, current_xid);
+        let request = ScanRequest::project(&[]);
+        let mut scan = self.scan_mvcc(&request, &context)?;
+        let mut tids = Vec::new();
+        while let Some(batch) = scan.next_batch()? {
+            tids.extend(batch.row_ids);
+        }
+        Ok(tids)
+    }
+
+    /// Records `xid` as committed in the commit log.
+    pub fn commit(&mut self, xid: TransactionId, clog: &mut Clog) -> Result<(), TableError> {
+        clog.set_status(xid, TransactionStatus::Committed)?;
+        Ok(())
+    }
+
+    /// Records `xid` as aborted in the commit log.
+    pub fn abort(&mut self, xid: TransactionId, clog: &mut Clog) -> Result<(), TableError> {
+        clog.set_status(xid, TransactionStatus::Aborted)?;
+        Ok(())
+    }
+
+    /// Reclaims versions that are dead below `horizon`.
+    ///
+    /// A version is removed when its inserting transaction aborted, when it was
+    /// deleted by a committed transaction older than the horizon, or when it
+    /// carries a legacy committed deletion. Aborted `xmax` markers are cleared
+    /// instead, and committed versions older than the horizon with no deletion
+    /// are frozen. Row groups that become empty disappear with their part.
+    pub fn vacuum_mvcc(
+        &mut self,
+        horizon: TransactionId,
+        clog: &Clog,
+    ) -> Result<MvccVacuumStats, TableError> {
+        let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let mut stats = MvccVacuumStats {
+            bytes_before,
+            ..MvccVacuumStats::default()
+        };
+
+        for slot in &mut self.row_store.rows {
+            let Some(version) = slot else {
+                continue;
+            };
+            if clog.get_status(version.xmin) == TransactionStatus::Aborted {
+                *slot = None;
+                stats.rows_removed += 1;
+                continue;
+            }
+            if version.xmax.is_valid()
+                && version.xmax != TransactionId::FROZEN
+                && clog.get_status(version.xmax) == TransactionStatus::Aborted
+            {
+                version.xmax = TransactionId::INVALID;
+                stats.xmax_cleared += 1;
+            }
+        }
+
+        let mut index = 0;
+        while index < self.parts.len() {
+            let old = &self.parts[index];
+            stats.row_groups_before += old.footer().row_groups.len() as u64;
+            let old_delete_entries = old.footer().delete_vector.count_ones() as u64;
+            let versions = read_part_versions(old, self.column_count)?;
+            let mut kept = Vec::with_capacity(versions.len());
+            for mut version in versions {
+                let xmin_status = if version.xmin == TransactionId::FROZEN {
+                    TransactionStatus::Committed
+                } else {
+                    clog.get_status(version.xmin)
+                };
+                if xmin_status == TransactionStatus::Aborted {
+                    stats.rows_removed += 1;
+                    continue;
+                }
+                if version.xmax == TransactionId::FROZEN {
+                    stats.rows_removed += 1;
+                    continue;
+                }
+                if version.xmax.is_valid() {
+                    match clog.get_status(version.xmax) {
+                        TransactionStatus::Aborted => {
+                            version.xmax = TransactionId::INVALID;
+                            stats.xmax_cleared += 1;
+                        }
+                        TransactionStatus::Committed => {
+                            if version.xmax == horizon || version.xmax.is_older_than(horizon) {
+                                stats.rows_removed += 1;
+                                continue;
+                            }
+                        }
+                        TransactionStatus::InProgress | TransactionStatus::SubCommitted => {}
+                    }
+                }
+                if xmin_status == TransactionStatus::Committed
+                    && version.xmax == TransactionId::INVALID
+                    && (version.xmin == horizon || version.xmin.is_older_than(horizon))
+                {
+                    version.xmin = TransactionId::FROZEN;
+                    stats.rows_frozen += 1;
+                }
+                kept.push(version);
+            }
+            let old_path = old.path().to_path_buf();
+            std::fs::remove_file(&old_path)?;
+            self.parts.remove(index);
+            let new_part = self.create_part_versions(&kept, horizon.as_u32())?;
+            let new_delete_entries = kept
+                .iter()
+                .filter(|version| version.xmax.is_valid())
+                .count() as u64;
+            stats.delete_entries_removed += old_delete_entries.saturating_sub(new_delete_entries);
+            if let Some(part) = new_part {
+                self.parts.insert(index, part);
+                index += 1;
+            }
+        }
+
+        stats.row_groups_after = self
+            .parts
+            .iter()
+            .map(|part| part.footer().row_groups.len() as u64)
+            .sum();
+        stats.bytes_after = self.parts.iter().map(Part::stored_bytes).sum();
+        Ok(stats)
+    }
+
+    /// Inserts versions tagged with a transaction id and command id.
+    pub fn insert_mvcc(
+        &mut self,
+        xid: TransactionId,
+        cid: CommandId,
+        rows: &[Row],
+    ) -> Result<Vec<RowId>, TableError> {
+        if !xid.is_normal() {
+            return Err(TableError::invalid_row("insert requires a normal xid"));
+        }
+        let versions: Vec<RowVersion> = rows
+            .iter()
+            .map(|row| RowVersion::new(row.clone(), xid, TransactionId::INVALID, cid))
+            .collect();
+        self.append_row_store(&versions)
+    }
+
+    /// Marks versions deleted by `xid`, keeping their position for visibility.
+    pub fn delete_mvcc(
+        &mut self,
+        xid: TransactionId,
+        cid: CommandId,
+        ids: &[RowId],
+    ) -> Result<usize, TableError> {
+        if !xid.is_normal() {
+            return Err(TableError::invalid_row("delete requires a normal xid"));
+        }
+        let mut deleted = 0;
+        let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            if id.is_row_store() {
+                if self.row_store.mark_deleted(id.row, xid, cid) {
+                    deleted += 1;
+                }
+            } else {
+                per_part.entry(id.part).or_default().push(id.row);
+            }
+        }
+        for (part_id, rows) in per_part {
+            let index = self
+                .parts
+                .iter()
+                .position(|part| part.id() == part_id)
+                .ok_or_else(|| TableError::NotFound(format!("part {part_id}")))?;
+            {
+                let part = &mut self.parts[index];
+                let total = part.row_count() as usize;
+                let delete_vector = &mut part.footer_mut().delete_vector;
+                for row in rows {
+                    let row = row as usize;
+                    if row >= total {
+                        return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
+                    }
+                    if delete_vector.mark(row, xid.as_u32()) {
+                        deleted += 1;
+                    }
+                }
+            }
+            self.parts[index].rewrite_footer()?;
+        }
+        Ok(deleted)
+    }
+
+    /// Marks the old version deleted and inserts the new version for each
+    /// update, all tagged with `xid`.
+    pub fn update_mvcc(
+        &mut self,
+        xid: TransactionId,
+        cid: CommandId,
+        updates: &[(RowId, Row)],
+    ) -> Result<usize, TableError> {
+        for (_, row) in updates {
+            self.validate_row(row)?;
+        }
+        let ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
+        self.delete_mvcc(xid, cid, &ids)?;
+        let rows: Vec<Row> = updates.iter().map(|(_, row)| row.clone()).collect();
+        self.insert_mvcc(xid, cid, &rows)?;
+        Ok(updates.len())
     }
 }
 
@@ -665,7 +1251,8 @@ impl TableAm for ColumnarTable {
             }
         }
 
-        for (index, row) in self.row_store.live_rows() {
+        for (index, version) in self.row_store.versions() {
+            let row = &version.row;
             let mut values = Vec::with_capacity(request.columns.len());
             let mut keep = true;
             for &column in &request.columns {
@@ -727,7 +1314,8 @@ impl TableAm for ColumnarTable {
     }
 
     fn insert(&mut self, rows: &[Row]) -> Result<Vec<RowId>, TableError> {
-        self.append_row_store(rows)
+        let versions: Vec<RowVersion> = rows.iter().cloned().map(RowVersion::legacy).collect();
+        self.append_row_store(&versions)
     }
 
     fn update(&mut self, updates: &[(RowId, Row)]) -> Result<usize, TableError> {
@@ -736,8 +1324,11 @@ impl TableAm for ColumnarTable {
         }
         let ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
         self.delete(&ids)?;
-        let rows: Vec<Row> = updates.iter().map(|(_, row)| row.clone()).collect();
-        self.append_row_store(&rows)?;
+        let versions: Vec<RowVersion> = updates
+            .iter()
+            .map(|(_, row)| RowVersion::legacy(row.clone()))
+            .collect();
+        self.append_row_store(&versions)?;
         Ok(updates.len())
     }
 
@@ -768,8 +1359,7 @@ impl TableAm for ColumnarTable {
                     if row >= total {
                         return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
                     }
-                    if !delete_vector.get(row) {
-                        delete_vector.set(row, true);
+                    if delete_vector.mark(row, TransactionId::FROZEN.as_u32()) {
                         deleted += 1;
                     }
                 }
@@ -791,23 +1381,16 @@ impl TableAm for ColumnarTable {
             }
             let old = &self.parts[index];
             let deleted = old.footer().delete_vector.count_ones() as u64;
-            let rows = read_part_rows(old, self.column_count, true)?;
+            let versions = read_part_versions(old, self.column_count)?;
+            let kept: Vec<RowVersion> = versions
+                .into_iter()
+                .filter(|version| version.xmax != TransactionId::FROZEN)
+                .collect();
             let old_path = old.path().to_path_buf();
             std::fs::remove_file(&old_path)?;
-            let target = self.options.target_rows.max(1);
-            let mut new_parts = Vec::new();
-            for chunk in rows.chunks(target) {
-                let (data, footer) = self.build_part(chunk)?;
-                let blob = part::assemble_part(&data, &footer);
-                let id = self.next_part_id;
-                self.next_part_id += 1;
-                let path = self.part_path(id);
-                part::write_part_bytes(&path, &blob)?;
-                new_parts.push(Part::open(id, &path)?);
-            }
             self.parts.remove(index);
-            for (offset, part) in new_parts.into_iter().enumerate() {
-                self.parts.insert(index + offset, part);
+            if !kept.is_empty() {
+                self.write_part_versions(&kept, 0)?;
             }
             rewritten += 1;
             removed += deleted;
@@ -866,28 +1449,69 @@ impl TableAm for ColumnarTable {
     }
 }
 
-fn read_part_rows(
-    part: &Part,
-    column_count: usize,
-    skip_deleted: bool,
-) -> Result<Vec<Row>, TableError> {
+fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], TableError> {
+    let start = usize::try_from(chunk.data_offset)
+        .map_err(|_| TableError::corrupt("chunk offset does not fit"))?;
+    let len = usize::try_from(chunk.stored_len)
+        .map_err(|_| TableError::corrupt("chunk length does not fit"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| TableError::corrupt("chunk range overflow"))?;
+    blob.get(start..end)
+        .ok_or_else(|| TableError::corrupt("chunk range outside part"))
+}
+
+fn decode_meta(
+    blob: &[u8],
+    chunk: &ChunkDescriptor,
+    row_count: usize,
+) -> Result<Vec<u32>, TableError> {
+    let decoded = column::decode_chunk(
+        column::ChunkMeta {
+            column: chunk.column as usize,
+            kind: chunk.kind,
+            recipe: chunk.recipe,
+            block_lz4: chunk.lz4,
+            null_count: chunk.null_count as usize,
+            row_count,
+            payload: chunk_bytes(blob, chunk)?,
+        },
+        None,
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(row_count);
+    for value in decoded {
+        match value {
+            Some(Datum::Int8(raw)) => out.push(
+                u32::try_from(raw)
+                    .map_err(|_| TableError::corrupt("MVCC metadata does not fit u32"))?,
+            ),
+            Some(Datum::Null) | None => {
+                return Err(TableError::corrupt("null in MVCC metadata"));
+            }
+            Some(other) => {
+                return Err(TableError::corrupt(format!(
+                    "unexpected MVCC metadata type {}",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    if out.len() != row_count {
+        return Err(TableError::corrupt("MVCC metadata count mismatch"));
+    }
+    Ok(out)
+}
+
+fn read_part_versions(part: &Part, column_count: usize) -> Result<Vec<RowVersion>, TableError> {
     let blob = part.read_blob()?;
     let footer = part.footer();
-    let mut rows = Vec::new();
+    let mut versions = Vec::new();
     let mut row_base = 0u64;
     for group in &footer.row_groups {
+        let row_count = group.row_count as usize;
         let mut decoded = Vec::with_capacity(column_count);
         for chunk in &group.chunks {
-            let start = usize::try_from(chunk.data_offset)
-                .map_err(|_| TableError::corrupt("chunk offset does not fit"))?;
-            let len = usize::try_from(chunk.stored_len)
-                .map_err(|_| TableError::corrupt("chunk length does not fit"))?;
-            let end = start
-                .checked_add(len)
-                .ok_or_else(|| TableError::corrupt("chunk range overflow"))?;
-            let bytes = blob
-                .get(start..end)
-                .ok_or_else(|| TableError::corrupt("chunk range outside part"))?;
             decoded.push(column::decode_chunk(
                 column::ChunkMeta {
                     column: chunk.column as usize,
@@ -895,18 +1519,21 @@ fn read_part_rows(
                     recipe: chunk.recipe,
                     block_lz4: chunk.lz4,
                     null_count: chunk.null_count as usize,
-                    row_count: group.row_count as usize,
-                    payload: bytes,
+                    row_count,
+                    payload: chunk_bytes(&blob, chunk)?,
                 },
                 None,
                 &[],
             )?);
         }
-        for row_index in 0..group.row_count as usize {
-            let global = row_base + row_index as u64;
-            if skip_deleted && footer.delete_vector.get(global as usize) {
-                continue;
-            }
+        let mvcc = group
+            .mvcc
+            .as_ref()
+            .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+        let xmin = decode_meta(&blob, &mvcc.xmin, row_count)?;
+        let xmax = decode_meta(&blob, &mvcc.xmax, row_count)?;
+        let cid = decode_meta(&blob, &mvcc.cid, row_count)?;
+        for row_index in 0..row_count {
             let mut row = Vec::with_capacity(column_count);
             for values in &decoded {
                 row.push(
@@ -915,11 +1542,77 @@ fn read_part_rows(
                         .ok_or_else(|| TableError::corrupt("missing column value"))?,
                 );
             }
-            rows.push(row);
+            let global = row_base + row_index as u64;
+            let mut xmax = TransactionId::from_u32(xmax[row_index]);
+            if let Some(delete_xmax) = footer.delete_vector.xmax(global as usize) {
+                if xmax.is_valid() && xmax.as_u32() != delete_xmax {
+                    return Err(TableError::corrupt(
+                        "delete vector xmax disagrees with row metadata",
+                    ));
+                }
+                if !xmax.is_valid() {
+                    xmax = TransactionId::from_u32(delete_xmax);
+                }
+            }
+            versions.push(RowVersion::new(
+                row,
+                TransactionId::from_u32(xmin[row_index]),
+                xmax,
+                CommandId::from_u32(cid[row_index]),
+            ));
+            if versions.len() > crate::MAX_VALUES {
+                return Err(TableError::corrupt("too many row versions"));
+            }
         }
         row_base += group.row_count;
     }
-    Ok(rows)
+    Ok(versions)
+}
+
+fn version_visible(version: &RowVersion, context: &MvccScan<'_>) -> bool {
+    if version.xmax == TransactionId::FROZEN {
+        return false;
+    }
+    matches!(
+        version
+            .header()
+            .visibility(context.snapshot, context.clog, context.current_xid),
+        Visibility::Visible
+    )
+}
+
+fn append_encoded(
+    data: &mut Vec<u8>,
+    column: u32,
+    encoded: column::EncodedChunk,
+) -> ChunkDescriptor {
+    let data_offset = data.len() as u64;
+    data.extend_from_slice(&encoded.payload);
+    ChunkDescriptor {
+        column,
+        kind: encoded.kind,
+        recipe: encoded.recipe,
+        lz4: encoded.lz4,
+        data_offset,
+        raw_len: encoded.raw_len,
+        encoded_len: encoded.encoded_len,
+        stored_len: encoded.payload.len() as u64,
+        null_count: encoded.null_count,
+        zone_map: encoded.zone_map,
+    }
+}
+
+fn encode_meta(
+    data: &mut Vec<u8>,
+    column: u32,
+    values: &[u32],
+) -> Result<ChunkDescriptor, TableError> {
+    let datums: Vec<Datum> = values
+        .iter()
+        .map(|&value| Datum::Int8(i64::from(value)))
+        .collect();
+    let encoded = column::encode_chunk(&datums)?;
+    Ok(append_encoded(data, column, encoded))
 }
 
 fn part_id_from_name(name: &str) -> Option<u64> {

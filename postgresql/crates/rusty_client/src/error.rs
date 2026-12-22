@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use rusty_tls::TlsError;
+
 /// An error produced by the PostgreSQL client.
 #[derive(Debug)]
 pub enum ClientError {
@@ -30,6 +32,8 @@ pub enum ClientError {
     Timeout,
     /// The requested feature is not implemented by this client.
     Unsupported(String),
+    /// TLS negotiation, handshake or certificate verification failed.
+    Tls(String),
 }
 
 impl ClientError {
@@ -74,6 +78,7 @@ impl fmt::Display for ClientError {
             Self::Protocol(message) => write!(f, "protocol error: {message}"),
             Self::Timeout => f.write_str("operation timed out"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::Tls(message) => write!(f, "TLS error: {message}"),
         }
     }
 }
@@ -86,8 +91,15 @@ impl Error for ClientError {
             | Self::Db { .. }
             | Self::Protocol(_)
             | Self::Timeout
-            | Self::Unsupported(_) => None,
+            | Self::Unsupported(_)
+            | Self::Tls(_) => None,
         }
+    }
+}
+
+impl From<TlsError> for ClientError {
+    fn from(error: TlsError) -> Self {
+        Self::Tls(error.to_string())
     }
 }
 

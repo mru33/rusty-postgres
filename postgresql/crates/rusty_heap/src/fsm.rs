@@ -1,7 +1,7 @@
 //! The free space map.
 //!
 //! The map records, for every heap block, how many bytes are still free. It is
-//! kept in memory for fast lookups and persisted in a `*.fsm` fork so a later
+//! kept in memory for fast lookups and persisted in a `*.fsm` fork so a subsequent
 //! `open` can reuse space in old pages instead of always appending.
 //!
 //! Each fork page starts with an 8-byte header (magic and version) followed by

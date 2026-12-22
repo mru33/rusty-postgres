@@ -49,8 +49,17 @@ impl Default for RequestId {
 
 impl Middleware for RequestId {
     fn request(&self, request: &mut Request, _services: &AppServices) -> Result<Option<Response>> {
-        let sequence = self.counter.fetch_add(1, Ordering::Relaxed);
-        request.request_id = format!("{:016x}-{:016x}", self.prefix, sequence);
+        let supplied = request
+            .headers
+            .get("x-request-id")
+            .filter(|value| valid_request_id(value));
+        request.request_id = match supplied {
+            Some(value) => value.to_owned(),
+            None => {
+                let sequence = self.counter.fetch_add(1, Ordering::Relaxed);
+                format!("{:016x}-{:016x}", self.prefix, sequence)
+            }
+        };
         Ok(None)
     }
 
@@ -59,6 +68,14 @@ impl Middleware for RequestId {
             response.set_header("X-Request-Id", request.request_id.clone());
         }
     }
+}
+
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// Adds the baseline security headers to every response.

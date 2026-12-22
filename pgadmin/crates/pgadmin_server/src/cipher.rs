@@ -174,6 +174,20 @@ impl SecretCipher for AeadCipher {
         String::from_utf8(plaintext)
             .map_err(|_| Error::internal("stored password is not valid UTF-8"))
     }
+
+    fn validate(&self, sealed: &str) -> Result<()> {
+        let envelope = hex::decode(sealed)
+            .ok_or_else(|| Error::internal("stored password is not valid hexadecimal"))?;
+        if envelope.len() < MIN_ENVELOPE_LEN {
+            return Err(Error::internal("stored password envelope is truncated"));
+        }
+        if envelope[0] != FORMAT_VERSION {
+            return Err(Error::internal(
+                "stored password envelope has an unknown version",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Derives the 32-byte AEAD key for `secret` and `salt`.

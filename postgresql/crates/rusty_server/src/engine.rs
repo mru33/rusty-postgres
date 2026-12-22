@@ -3,9 +3,9 @@
 //! A server started with `-D <PGDATA>` opens a real data directory: it reads
 //! the catalog snapshot written by `initdb`, bootstraps the in-memory catalog,
 //! opens the commit log, the WAL and a shared buffer pool, and keeps one heap
-//! relation per user table. Sessions share this state through a mutex, so a
-//! statement from one session sees exactly the committed rows and the
-//! in-progress transactions of the others.
+//! or columnar relation per user table. Sessions share this state through a
+//! worker thread and a channel, so a statement from one session sees exactly
+//! the committed rows and the in-progress transactions of the others.
 //!
 //! ## Transactions
 //!
@@ -20,9 +20,10 @@
 //!
 //! ## Storage
 //!
-//! Each relation is a heap file under `PGDATA/base/<relation oid>`. Without a
-//! data directory the server keeps its original in-memory demo mode: constant
-//! expressions, `SHOW` and `SET` work, table storage reports
+//! A heap relation is stored under `PGDATA/base/<relation oid>`; a columnar
+//! relation uses the directory `PGDATA/base/<relation oid>_columnar`. Without
+//! a data directory the server keeps its original in-memory demo mode:
+//! constant expressions, `SHOW` and `SET` work, table storage reports
 //! [`crate::error::DbError::feature_not_supported`].
 
 use std::cell::RefCell;
@@ -37,7 +38,10 @@ use std::thread;
 
 use rusty_catalog::{
     Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, DatabaseEntry, Namespace, Oid, RelKind,
-    Relation, RoleEntry,
+    Relation, RelationOptions, RoleEntry,
+};
+use rusty_columnar::{
+    ColumnarTable, MvccScan, RowId, ScanRequest, TableOptions as ColumnarOptions,
 };
 use rusty_exec::{Batch, ExecConfig, ExecError, Executor, TableCursor, TableProvider, TableSink};
 use rusty_funcs::cast;
@@ -164,6 +168,7 @@ enum Request {
         context: TxnContext,
         statement: Statement,
         batch_size: usize,
+        access_method: String,
         reply: SyncSender<(TxnContext, Result<QueryResult, DbError>)>,
     },
 }
@@ -171,7 +176,7 @@ enum Request {
 struct EngineInner {
     data_dir: PathBuf,
     catalog: Catalog,
-    relations: BTreeMap<u32, HeapTable>,
+    relations: BTreeMap<u32, TableStorage>,
     clog: Clog,
     next_xid: TransactionId,
     active: BTreeSet<u32>,
@@ -241,13 +246,30 @@ impl Engine {
                         .map_err(catalog_error)?;
                 }
             }
-            let path = relation_path(&data_dir, oid);
-            let table = if path.exists() {
-                HeapTable::open(&path).map_err(heap_error)?
-            } else {
-                HeapTable::create(&path).map_err(heap_error)?
+            let method = AccessMethod::from_name(&relation.options.access_method);
+            let storage = match method {
+                AccessMethod::Heap => {
+                    let path = relation_path(&data_dir, oid);
+                    let table = if path.exists() {
+                        HeapTable::open(&path).map_err(heap_error)?
+                    } else {
+                        HeapTable::create(&path).map_err(heap_error)?
+                    };
+                    TableStorage::Heap(Box::new(table))
+                }
+                AccessMethod::Columnar => {
+                    let path = columnar_path(&data_dir, oid);
+                    let columns = relation.visible_attributes().count();
+                    let table = if path.exists() {
+                        ColumnarTable::open(&path).map_err(columnar_error)?
+                    } else {
+                        ColumnarTable::create(&path, columns, ColumnarOptions::default())
+                            .map_err(columnar_error)?
+                    };
+                    TableStorage::Columnar(Box::new(table))
+                }
             };
-            relations.insert(oid, table);
+            relations.insert(oid, storage);
         }
 
         let clog = Clog::open(data_dir.join("pg_xact")).map_err(mvcc_error)?;
@@ -429,12 +451,14 @@ impl Engine {
         context: &mut TxnContext,
         statement: &Statement,
         batch_size: usize,
+        access_method: &str,
     ) -> Result<QueryResult, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::Execute {
             context: context.clone(),
             statement: statement.clone(),
             batch_size,
+            access_method: access_method.to_owned(),
             reply: reply_tx,
         })?;
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
@@ -530,10 +554,13 @@ fn engine_loop(requests: Receiver<Request>) {
                 context,
                 statement,
                 batch_size,
+                access_method,
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
-                    Some(inner) => inner.run_context(context, statement, batch_size),
+                    Some(inner) => {
+                        inner.run_context(context, statement, batch_size, &access_method)
+                    }
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
@@ -590,17 +617,49 @@ fn describe_statement(
     }
 }
 
-/// Heap relations and the MVCC view of one statement, shared by the executor's
-/// scan providers and modification sinks.
+/// The table access methods the server knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessMethod {
+    Heap,
+    Columnar,
+}
+
+impl AccessMethod {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "rustycolumnar" | "columnar" => Self::Columnar,
+            _ => Self::Heap,
+        }
+    }
+
+    fn catalog_options(self) -> RelationOptions {
+        match self {
+            Self::Heap => RelationOptions::heap(),
+            Self::Columnar => RelationOptions::columnar(),
+        }
+    }
+}
+
+/// The storage of one relation.
+#[derive(Debug)]
+enum TableStorage {
+    Heap(Box<HeapTable>),
+    Columnar(Box<ColumnarTable>),
+}
+
+/// Heap or columnar relations and the MVCC view of one statement, shared by
+/// the executor's scan providers and modification sinks.
 struct HeapStore {
     data_dir: PathBuf,
-    relations: BTreeMap<u32, HeapTable>,
+    relations: BTreeMap<u32, TableStorage>,
     clog: Clog,
     snapshot: Snapshot,
     xid: TransactionId,
     command_id: CommandId,
     sink_oid: Oid,
     consumed: BTreeSet<Tid>,
+    consumed_row_ids: BTreeSet<RowId>,
+    dirty: BTreeSet<u32>,
     inserted: u64,
     updated: u64,
     deleted: u64,
@@ -615,11 +674,152 @@ struct Counts {
 }
 
 impl HeapStore {
+    /// Scans a relation through the heap or the columnar MVCC path.
+    fn scan_rows(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        column_count: usize,
+        batch_size: usize,
+    ) -> Result<Vec<Vec<Datum>>, DbError> {
+        match method {
+            AccessMethod::Heap => {
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Heap(table) = table else {
+                    return Err(wrong_storage());
+                };
+                let tuples = table
+                    .scan(&self.snapshot, &self.clog, self.xid)
+                    .map_err(heap_error)?;
+                Ok(tuples.into_iter().map(|tuple| tuple.values).collect())
+            }
+            AccessMethod::Columnar => {
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Columnar(table) = table else {
+                    return Err(wrong_storage());
+                };
+                let request = ScanRequest::all(column_count).with_batch_size(batch_size);
+                let context = MvccScan::new(&self.snapshot, &self.clog, self.xid);
+                let mut scan = table
+                    .scan_mvcc(&request, &context)
+                    .map_err(columnar_error)?;
+                let mut rows = Vec::new();
+                while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
+                    rows.extend(batch.rows);
+                }
+                Ok(rows)
+            }
+        }
+    }
+
+    fn insert_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        let xid = self.xid;
+        let command_id = self.command_id;
+        {
+            let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+            match table {
+                TableStorage::Heap(table) => {
+                    table
+                        .insert(HeapTupleHeader::new(xid, command_id), row)
+                        .map_err(heap_error)?;
+                }
+                TableStorage::Columnar(table) => {
+                    let rows = [row.to_vec()];
+                    table
+                        .insert_mvcc(xid, command_id, &rows)
+                        .map_err(columnar_error)?;
+                }
+            }
+        }
+        self.inserted += 1;
+        self.dirty.insert(oid.value());
+        Ok(())
+    }
+
+    fn update_row(
+        &mut self,
+        method: AccessMethod,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        match method {
+            AccessMethod::Heap => {
+                let tid = self.find_heap_tid(old)?;
+                let xid = self.xid;
+                let command_id = self.command_id;
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Heap(table) = table else {
+                    return Err(wrong_storage());
+                };
+                table
+                    .update(tid, xid, command_id, &new)
+                    .map_err(heap_error)?;
+            }
+            AccessMethod::Columnar => {
+                let row_id = self.find_columnar_row_id(old)?;
+                let xid = self.xid;
+                let command_id = self.command_id;
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Columnar(table) = table else {
+                    return Err(wrong_storage());
+                };
+                let updates = [(row_id, new)];
+                table
+                    .update_mvcc(xid, command_id, &updates)
+                    .map_err(columnar_error)?;
+            }
+        }
+        self.updated += 1;
+        self.dirty.insert(oid.value());
+        Ok(())
+    }
+
+    fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        match method {
+            AccessMethod::Heap => {
+                let tid = self.find_heap_tid(row)?;
+                let xid = self.xid;
+                let command_id = self.command_id;
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Heap(table) = table else {
+                    return Err(wrong_storage());
+                };
+                table.delete(tid, xid, command_id).map_err(heap_error)?;
+            }
+            AccessMethod::Columnar => {
+                let row_id = self.find_columnar_row_id(row)?;
+                let xid = self.xid;
+                let command_id = self.command_id;
+                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Columnar(table) = table else {
+                    return Err(wrong_storage());
+                };
+                table
+                    .delete_mvcc(xid, command_id, &[row_id])
+                    .map_err(columnar_error)?;
+            }
+        }
+        self.deleted += 1;
+        self.dirty.insert(oid.value());
+        Ok(())
+    }
+
     /// Finds the heap tuple a modification refers to, skipping rows already
     /// consumed by the same statement.
-    fn find_tid(&mut self, row: &[Datum]) -> Result<Tid, DbError> {
+    fn find_heap_tid(&mut self, row: &[Datum]) -> Result<Tid, DbError> {
         let tuples = {
-            let table = ensure_relation(&mut self.relations, &self.data_dir, self.sink_oid)?;
+            let table = ensure_storage(
+                &mut self.relations,
+                &self.data_dir,
+                self.sink_oid,
+                AccessMethod::Heap,
+            )?;
+            let TableStorage::Heap(table) = table else {
+                return Err(wrong_storage());
+            };
             table
                 .scan(&self.snapshot, &self.clog, self.xid)
                 .map_err(heap_error)?
@@ -631,20 +831,70 @@ impl HeapStore {
                 self.consumed.insert(tuple.tid);
                 tuple.tid
             })
-            .ok_or_else(|| {
-                DbError::new(
-                    sqlstate::INTERNAL_ERROR,
-                    "the modified row disappeared from the relation",
-                )
-            })
+            .ok_or_else(missing_row)
+    }
+
+    /// Finds the columnar row identifier for a visible row.
+    fn find_columnar_row_id(&mut self, row: &[Datum]) -> Result<RowId, DbError> {
+        let found = {
+            let table = ensure_storage(
+                &mut self.relations,
+                &self.data_dir,
+                self.sink_oid,
+                AccessMethod::Columnar,
+            )?;
+            let TableStorage::Columnar(table) = table else {
+                return Err(wrong_storage());
+            };
+            let request = ScanRequest::all(table.column_count());
+            let context = MvccScan::new(&self.snapshot, &self.clog, self.xid);
+            let mut scan = table
+                .scan_mvcc(&request, &context)
+                .map_err(columnar_error)?;
+            let mut found = None;
+            while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
+                for (candidate, id) in batch.rows.iter().zip(&batch.row_ids) {
+                    if candidate == row && !self.consumed_row_ids.contains(id) {
+                        found = Some(*id);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        };
+        match found {
+            Some(id) => {
+                self.consumed_row_ids.insert(id);
+                Ok(id)
+            }
+            None => Err(missing_row()),
+        }
     }
 }
 
-/// A [`TableProvider`] over one heap relation.
+fn wrong_storage() -> DbError {
+    DbError::new(
+        sqlstate::INTERNAL_ERROR,
+        "relation storage does not match its access method",
+    )
+}
+
+fn missing_row() -> DbError {
+    DbError::new(
+        sqlstate::INTERNAL_ERROR,
+        "the modified row disappeared from the relation",
+    )
+}
+
+/// A [`TableProvider`] over one relation.
 struct HeapProvider {
     store: Rc<RefCell<HeapStore>>,
     oid: Oid,
     schema: Vec<PlanColumn>,
+    method: AccessMethod,
 }
 
 impl TableProvider for HeapProvider {
@@ -654,14 +904,11 @@ impl TableProvider for HeapProvider {
 
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let heap = &mut *store;
-        let table =
-            ensure_relation(&mut heap.relations, &heap.data_dir, self.oid).map_err(exec_from_db)?;
-        let tuples = table
-            .scan(&heap.snapshot, &heap.clog, heap.xid)
-            .map_err(exec_from_heap)?;
+        let rows = store
+            .scan_rows(self.oid, self.method, self.schema.len(), batch_size)
+            .map_err(exec_from_db)?;
         Ok(Box::new(HeapCursor {
-            rows: tuples.into_iter().map(|tuple| tuple.values).collect(),
+            rows,
             types: self.schema.iter().map(|column| column.type_oid).collect(),
             position: 0,
             batch_size: batch_size.max(1),
@@ -669,7 +916,7 @@ impl TableProvider for HeapProvider {
     }
 }
 
-/// A [`TableCursor`] over materialized heap rows.
+/// A [`TableCursor`] over materialized relation rows.
 struct HeapCursor {
     rows: Vec<Vec<Datum>>,
     types: Vec<u32>,
@@ -692,11 +939,12 @@ impl TableCursor for HeapCursor {
     }
 }
 
-/// A [`TableSink`] that writes through the heap using the statement's MVCC
-/// identity.
+/// A [`TableSink`] that writes through the selected access method using the
+/// statement's MVCC identity.
 struct HeapSink {
     store: Rc<RefCell<HeapStore>>,
     schema: Vec<PlanColumn>,
+    method: AccessMethod,
 }
 
 impl TableSink for HeapSink {
@@ -706,43 +954,24 @@ impl TableSink for HeapSink {
 
     fn insert(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<Vec<Datum>>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let heap = &mut *store;
-        let mut stored = Vec::with_capacity(rows.len());
         for row in rows {
-            let table = ensure_relation(&mut heap.relations, &heap.data_dir, heap.sink_oid)
-                .map_err(exec_from_db)?;
-            table
-                .insert(HeapTupleHeader::new(heap.xid, heap.command_id), row)
-                .map_err(exec_from_heap)?;
-            heap.inserted += 1;
-            stored.push(row.clone());
+            store.insert_row(self.method, row).map_err(exec_from_db)?;
         }
-        Ok(stored)
+        Ok(rows.to_vec())
     }
 
     fn update(&mut self, old: &[Datum], new: Vec<Datum>) -> Result<Vec<Datum>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let heap = &mut *store;
-        let tid = heap.find_tid(old).map_err(exec_from_db)?;
-        let table = ensure_relation(&mut heap.relations, &heap.data_dir, heap.sink_oid)
+        let returned = new.clone();
+        store
+            .update_row(self.method, old, new)
             .map_err(exec_from_db)?;
-        table
-            .update(tid, heap.xid, heap.command_id, &new)
-            .map_err(exec_from_heap)?;
-        heap.updated += 1;
-        Ok(new)
+        Ok(returned)
     }
 
     fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let heap = &mut *store;
-        let tid = heap.find_tid(row).map_err(exec_from_db)?;
-        let table = ensure_relation(&mut heap.relations, &heap.data_dir, heap.sink_oid)
-            .map_err(exec_from_db)?;
-        table
-            .delete(tid, heap.xid, heap.command_id)
-            .map_err(exec_from_heap)?;
-        heap.deleted += 1;
+        store.delete_row(self.method, row).map_err(exec_from_db)?;
         Ok(row.to_vec())
     }
 }
@@ -755,6 +984,7 @@ impl EngineInner {
         mut context: TxnContext,
         statement: Statement,
         batch_size: usize,
+        access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
         let write = is_write(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
@@ -774,6 +1004,7 @@ impl EngineInner {
             current_xid,
             command_id,
             batch_size.max(1),
+            access_method,
         );
 
         self.end_statement(&mut context, implicit, result.is_ok());
@@ -877,9 +1108,10 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
         batch_size: usize,
+        access_method: &str,
     ) -> Result<QueryResult, DbError> {
         match statement {
-            Statement::CreateTable(create) => self.create_table(create),
+            Statement::CreateTable(create) => self.create_table(create, access_method),
             Statement::Select(_) => self.select(statement, snapshot, xid, batch_size),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
                 self.modify(statement, snapshot, xid, command_id, batch_size)
@@ -891,7 +1123,21 @@ impl EngineInner {
 
     // -- DDL ----------------------------------------------------------------
 
-    fn create_table(&mut self, create: &CreateTableStmt) -> Result<QueryResult, DbError> {
+    fn create_table(
+        &mut self,
+        create: &CreateTableStmt,
+        access_method: &str,
+    ) -> Result<QueryResult, DbError> {
+        let method = match access_method {
+            "heap" => AccessMethod::Heap,
+            "rustycolumnar" | "columnar" => AccessMethod::Columnar,
+            other => {
+                return Err(DbError::new(
+                    "22023",
+                    format!("unrecognized table access method \"{other}\""),
+                ));
+            }
+        };
         if create.temporary {
             return Err(DbError::feature_not_supported("TEMPORARY tables"));
         }
@@ -917,10 +1163,12 @@ impl EngineInner {
             Err(_) => {}
         }
 
-        let oid = self
-            .catalog
-            .create_relation(namespace, &name, RelKind::Table, BOOTSTRAP_SUPERUSER)
-            .map_err(catalog_error)?;
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let mut relation =
+            Relation::new(oid, &name, namespace, RelKind::Table, BOOTSTRAP_SUPERUSER)
+                .map_err(catalog_error)?;
+        relation.options = method.catalog_options();
+        self.catalog.add_relation(relation).map_err(catalog_error)?;
 
         for (index, column) in create.columns.iter().enumerate() {
             let type_oid = column_type_oid(&column.type_name.words)?;
@@ -946,9 +1194,20 @@ impl EngineInner {
                 .map_err(catalog_error)?;
         }
 
-        let path = relation_path(&self.data_dir, oid.value());
-        let table = HeapTable::create(&path).map_err(heap_error)?;
-        self.relations.insert(oid.value(), table);
+        let storage = match method {
+            AccessMethod::Heap => {
+                let path = relation_path(&self.data_dir, oid.value());
+                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+            }
+            AccessMethod::Columnar => {
+                let path = columnar_path(&self.data_dir, oid.value());
+                TableStorage::Columnar(Box::new(
+                    ColumnarTable::create(&path, create.columns.len(), ColumnarOptions::default())
+                        .map_err(columnar_error)?,
+                ))
+            }
+        };
+        self.relations.insert(oid.value(), storage);
         self.persist_relations()?;
         Ok(QueryResult::command("CREATE TABLE"))
     }
@@ -1077,6 +1336,8 @@ impl EngineInner {
             command_id,
             sink_oid: sink_oid.unwrap_or(Oid::INVALID),
             consumed: BTreeSet::new(),
+            consumed_row_ids: BTreeSet::new(),
+            dirty: BTreeSet::new(),
             inserted: 0,
             updated: 0,
             deleted: 0,
@@ -1098,6 +1359,11 @@ impl EngineInner {
             updated: heap.updated,
             deleted: heap.deleted,
         };
+        for oid in heap.dirty {
+            if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
+                table.flush().map_err(columnar_error)?;
+            }
+        }
         Ok((result?, counts))
     }
 
@@ -1161,17 +1427,34 @@ impl EngineInner {
         let text = std::str::from_utf8(data)
             .map_err(|_| DbError::new("22021", "COPY data is not valid UTF-8"))?;
         let records = parse_copy_records(text, options, columns.len())?;
+        let method = self.relation_method(relation_oid)?;
         let mut inserted = 0u64;
         for record in records {
             let mut full = vec![Datum::Null; visible_count];
             for (value, (position, type_oid, _)) in record.into_iter().zip(&columns) {
                 full[*position] = text_to_datum(value, *type_oid)?;
             }
-            let table = ensure_relation(&mut self.relations, &self.data_dir, relation_oid)?;
-            table
-                .insert(HeapTupleHeader::new(xid, command_id), &full)
-                .map_err(heap_error)?;
+            let table = ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
+            match table {
+                TableStorage::Heap(table) => {
+                    table
+                        .insert(HeapTupleHeader::new(xid, command_id), &full)
+                        .map_err(heap_error)?;
+                }
+                TableStorage::Columnar(table) => {
+                    let rows = [full];
+                    table
+                        .insert_mvcc(xid, command_id, &rows)
+                        .map_err(columnar_error)?;
+                }
+            }
             inserted += 1;
+        }
+        if inserted > 0
+            && let Some(TableStorage::Columnar(table)) =
+                self.relations.get_mut(&relation_oid.value())
+        {
+            table.flush().map_err(columnar_error)?;
         }
         Ok(inserted)
     }
@@ -1184,16 +1467,36 @@ impl EngineInner {
     ) -> Result<(Vec<u8>, u64), DbError> {
         let options = copy_options(statement)?;
         let (relation_oid, columns, _) = self.copy_shape(statement)?;
-        let tuples = {
-            let table = ensure_relation(&mut self.relations, &self.data_dir, relation_oid)?;
-            table.scan(snapshot, &self.clog, xid).map_err(heap_error)?
+        let method = self.relation_method(relation_oid)?;
+        let stored_rows: Vec<Vec<Datum>> = {
+            let table = ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
+            match table {
+                TableStorage::Heap(table) => table
+                    .scan(snapshot, &self.clog, xid)
+                    .map_err(heap_error)?
+                    .into_iter()
+                    .map(|tuple| tuple.values)
+                    .collect(),
+                TableStorage::Columnar(table) => {
+                    let request = ScanRequest::all(table.column_count());
+                    let context = MvccScan::new(snapshot, &self.clog, xid);
+                    let mut scan = table
+                        .scan_mvcc(&request, &context)
+                        .map_err(columnar_error)?;
+                    let mut rows = Vec::new();
+                    while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
+                        rows.extend(batch.rows);
+                    }
+                    rows
+                }
+            }
         };
-        let rows: Vec<Vec<Datum>> = tuples
+        let rows: Vec<Vec<Datum>> = stored_rows
             .into_iter()
-            .map(|tuple| {
+            .map(|values| {
                 columns
                     .iter()
-                    .map(|(position, _, _)| tuple.values[*position].clone())
+                    .map(|(position, _, _)| values[*position].clone())
                     .collect()
             })
             .collect();
@@ -1241,6 +1544,10 @@ impl EngineInner {
         Ok((relation.oid, columns, visible.len()))
     }
 
+    fn relation_method(&self, relation_oid: Oid) -> Result<AccessMethod, DbError> {
+        relation_access_method(&self.catalog, relation_oid)
+    }
+
     // -- catalog metadata persistence --------------------------------------
 
     fn persist_relations(&self) -> Result<(), DbError> {
@@ -1283,9 +1590,11 @@ fn run_executor(
     batch_size: usize,
     sink_oid: Option<Oid>,
 ) -> Result<Vec<Batch>, DbError> {
+    let snapshot = store.borrow().snapshot.clone();
     let mut executor = Executor::with_config(ExecConfig {
         batch_size: batch_size.max(1),
         work_mem: None,
+        snapshot,
     });
     let mut oids = BTreeSet::new();
     collect_relation_oids(plan, &mut oids);
@@ -1298,6 +1607,7 @@ fn run_executor(
                 store: Rc::clone(&store),
                 oid: relation_oid,
                 schema,
+                method: relation_access_method(catalog, relation_oid)?,
             },
         );
     }
@@ -1308,6 +1618,7 @@ fn run_executor(
             HeapSink {
                 store: Rc::clone(&store),
                 schema,
+                method: relation_access_method(catalog, sink_oid)?,
             },
         );
     }
@@ -1335,6 +1646,14 @@ fn relation_schema(catalog: &Catalog, relation_oid: Oid) -> Result<Vec<PlanColum
         .collect())
 }
 
+/// Returns the access method recorded for a relation.
+fn relation_access_method(catalog: &Catalog, relation_oid: Oid) -> Result<AccessMethod, DbError> {
+    let relation = catalog
+        .relation_by_oid(relation_oid)
+        .map_err(catalog_error)?;
+    Ok(AccessMethod::from_name(&relation.options.access_method))
+}
+
 /// Flattens executor batches into rows.
 fn batch_rows(batches: &[Batch]) -> Vec<Vec<Datum>> {
     let mut rows = Vec::new();
@@ -1348,8 +1667,11 @@ fn exec_from_db(error: DbError) -> ExecError {
     ExecError::Plan(error.message)
 }
 
-fn exec_from_heap(error: rusty_heap::HeapError) -> ExecError {
-    ExecError::Plan(format!("storage error: {error}"))
+fn columnar_error(error: rusty_columnar::TableError) -> DbError {
+    DbError::new(
+        sqlstate::INTERNAL_ERROR,
+        format!("columnar storage error: {error}"),
+    )
 }
 
 fn exec_error(error: ExecError) -> DbError {
@@ -1716,21 +2038,41 @@ fn relation_path(data_dir: &Path, oid: u32) -> PathBuf {
     data_dir.join("base").join(oid.to_string())
 }
 
-/// Opens (or creates) the heap storage of a relation.
-fn ensure_relation<'a>(
-    relations: &'a mut BTreeMap<u32, HeapTable>,
+fn columnar_path(data_dir: &Path, oid: u32) -> PathBuf {
+    data_dir.join("base").join(format!("{oid}_columnar"))
+}
+
+/// Opens (or creates) the storage of a relation using its access method.
+fn ensure_storage<'a>(
+    relations: &'a mut BTreeMap<u32, TableStorage>,
     data_dir: &Path,
     relation_oid: Oid,
-) -> Result<&'a mut HeapTable, DbError> {
+    method: AccessMethod,
+) -> Result<&'a mut TableStorage, DbError> {
     let oid = relation_oid.value();
     if let std::collections::btree_map::Entry::Vacant(entry) = relations.entry(oid) {
-        let path = relation_path(data_dir, oid);
-        let table = if path.exists() {
-            HeapTable::open(&path).map_err(heap_error)?
-        } else {
-            HeapTable::create(&path).map_err(heap_error)?
+        let storage = match method {
+            AccessMethod::Heap => {
+                let path = relation_path(data_dir, oid);
+                TableStorage::Heap(Box::new(if path.exists() {
+                    HeapTable::open(&path).map_err(heap_error)?
+                } else {
+                    HeapTable::create(&path).map_err(heap_error)?
+                }))
+            }
+            AccessMethod::Columnar => {
+                let path = columnar_path(data_dir, oid);
+                TableStorage::Columnar(Box::new(if path.exists() {
+                    ColumnarTable::open(&path).map_err(columnar_error)?
+                } else {
+                    return Err(DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        format!("columnar relation {oid} has no storage directory"),
+                    ));
+                }))
+            }
         };
-        entry.insert(table);
+        entry.insert(storage);
     }
     relations.get_mut(&oid).ok_or_else(|| {
         DbError::new(

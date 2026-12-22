@@ -8,11 +8,12 @@
 //!    `(relation, attnum, type OID)`, expands `*`, validates aliases and
 //!    ambiguity, resolves `GROUP BY`/`ORDER BY`, applies basic type coercion
 //!    using [`rusty_types`] OIDs and produces PostgreSQL-style errors.
-//! 2. **Rewriting** ([`rewrite`]) is where view and rule expansion will live.
-//!    It is currently a documented stub that rejects views.
-//! 3. **Planning** ([`planner`]) builds a [`Plan`] tree: sequential scans with
-//!    pushed-down filters, joins (nested loop or hash), aggregation, sorting,
-//!    limits and the data-modifying nodes.
+//! 2. **Rewriting** ([`rewrite`]) expands views and rules into the query
+//!    tree. It rejects views whose expansion is not available.
+//! 3. **Planning** ([`planner`]) builds a [`Plan`] tree: sequential, index,
+//!    index-only and bitmap scans with pushed-down filters, joins (nested
+//!    loop, hash, semi and anti), aggregation, set operations, sorting,
+//!    limits, subplans and the data-modifying nodes.
 //! 4. **Explanation** ([`explain`]) renders a plan in PostgreSQL's `EXPLAIN`
 //!    text format.
 //!
@@ -34,7 +35,7 @@ pub mod query;
 pub mod rewrite;
 pub mod types;
 
-pub use analyze::{analyze, analyze_statement};
+pub use analyze::{analyze, analyze_index_expression, analyze_statement};
 pub use cost::{Cost, CostModel, RelationStats, join_selectivity, selectivity};
 pub use error::{PlannerError, SqlState};
 pub use explain::{explain, explain_plan};

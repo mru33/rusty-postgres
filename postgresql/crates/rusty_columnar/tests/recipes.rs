@@ -354,7 +354,7 @@ fn corrupt_recipe_tag_is_rejected_on_open() {
     let path = part.path().to_path_buf();
     let mut blob = part.read_blob().expect("read");
     let parsed = part::parse_part_blob(&blob).expect("parse");
-    let recipe_offset = parsed.footer_start + 8 + 4 + 4 + 8 + 4 + 8 + 8 + 4 + 4 + 1;
+    let recipe_offset = parsed.footer_start + 8 + 4 + 4 + 8 + 4 + 4 + 8 + 8 + 4 + 4 + 1;
     blob[recipe_offset] = 99;
     part::write_part_bytes(&path, &blob).expect("write");
     drop(table);

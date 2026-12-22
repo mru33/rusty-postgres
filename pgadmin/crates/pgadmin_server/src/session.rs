@@ -1,8 +1,9 @@
 //! In-memory sessions with `HttpOnly` / `SameSite=Strict` cookies.
 //!
 //! Session tokens and per-session CSRF tokens are generated from the operating
-//! system random source (see [`crate::random`]). Sessions expire after a fixed
-//! time-to-live and expired entries are purged lazily on access.
+//! system random source (see [`crate::random`]). A session has both an absolute
+//! lifetime and an idle timeout; every lookup enforces both and refreshes the
+//! idle deadline. Expired entries are purged lazily on access.
 //!
 //! The cookie is `HttpOnly`, `SameSite=Strict` and scoped to `Path=/`. It is
 //! not marked `Secure` because the bundled server speaks plain HTTP; deploy it
@@ -20,6 +21,9 @@ pub const SESSION_COOKIE: &str = "pgadmin_session";
 /// Default session lifetime (30 minutes).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// Default idle timeout (15 minutes).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// An authenticated session.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -29,8 +33,10 @@ pub struct Session {
     pub csrf: String,
     /// Authenticated user name.
     pub user: String,
-    /// Instant at which the session stops being valid.
+    /// Instant at which the session stops being valid regardless of activity.
     pub expires_at: Instant,
+    /// Instant at which the session stops being valid without activity.
+    pub idle_expires_at: Instant,
 }
 
 impl Session {
@@ -48,9 +54,13 @@ impl Session {
         format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
     }
 
-    /// Returns the remaining lifetime, saturating at zero.
+    /// Returns the remaining lifetime, the shorter of the absolute and idle
+    /// deadlines, saturating at zero.
     pub fn remaining(&self) -> Duration {
-        self.expires_at.saturating_duration_since(Instant::now())
+        let now = Instant::now();
+        self.expires_at
+            .saturating_duration_since(now)
+            .min(self.idle_expires_at.saturating_duration_since(now))
     }
 }
 
@@ -59,52 +69,72 @@ impl Session {
 pub struct SessionStore {
     sessions: Mutex<HashMap<String, Session>>,
     ttl: Duration,
+    idle_timeout: Duration,
 }
 
 impl SessionStore {
-    /// Creates a store with the given session time-to-live.
+    /// Creates a store with the given absolute lifetime and an idle timeout of
+    /// the same length.
     pub fn new(ttl: Duration) -> Self {
+        Self::with_timeouts(ttl, ttl)
+    }
+
+    /// Creates a store with separate absolute and idle lifetimes.
+    pub fn with_timeouts(ttl: Duration, idle_timeout: Duration) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             ttl,
+            idle_timeout,
         }
     }
 
-    /// Creates a store with [`DEFAULT_TTL`].
+    /// Creates a store with [`DEFAULT_TTL`] and [`DEFAULT_IDLE_TIMEOUT`].
     pub fn with_default_ttl() -> Self {
-        Self::new(DEFAULT_TTL)
+        Self::with_timeouts(DEFAULT_TTL, DEFAULT_IDLE_TIMEOUT)
     }
 
-    /// Returns the configured time-to-live.
+    /// Returns the configured absolute time-to-live.
     pub fn ttl(&self) -> Duration {
         self.ttl
     }
 
+    /// Returns the configured idle timeout.
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Cookie lifetime: the shorter of the absolute and idle deadlines.
+    pub fn cookie_ttl(&self) -> Duration {
+        self.ttl.min(self.idle_timeout)
+    }
+
     /// Creates, stores and returns a new session for `user`.
     pub fn create(&self, user: &str) -> Session {
+        let now = Instant::now();
         let session = Session {
             token: random::token(32),
             csrf: random::token(32),
             user: user.to_owned(),
-            expires_at: Instant::now() + self.ttl,
+            expires_at: now + self.ttl,
+            idle_expires_at: now + self.idle_timeout,
         };
         let mut guard = self.lock();
         guard.insert(session.token.clone(), session.clone());
         session
     }
 
-    /// Looks up a session by token, purging it when expired.
+    /// Looks up a session by token, enforcing both deadlines, refreshing the
+    /// idle deadline, and purging the entry when expired.
     pub fn get(&self, token: &str) -> Option<Session> {
         let now = Instant::now();
         let mut guard = self.lock();
-        match guard.get(token) {
-            Some(session) if session.expires_at > now => Some(session.clone()),
-            Some(_) => {
-                guard.remove(token);
-                None
-            }
-            None => None,
+        let session = guard.get_mut(token)?;
+        if session.expires_at <= now || session.idle_expires_at <= now {
+            guard.remove(token);
+            return None;
         }
+        session.idle_expires_at = now + self.idle_timeout;
+        Some(session.clone())
     }
 
     /// Removes a session (logout). Returns whether it existed.
@@ -129,5 +159,35 @@ impl SessionStore {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_expiry_is_enforced() {
+        let store = SessionStore::with_timeouts(Duration::from_millis(20), Duration::from_secs(10));
+        let session = store.create("alice");
+        assert!(store.get(&session.token).is_some());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(store.get(&session.token).is_none());
+        assert!(store.is_empty(), "expired session is purged");
+    }
+
+    #[test]
+    fn idle_timeout_is_enforced_and_refreshed() {
+        let store = SessionStore::with_timeouts(Duration::from_secs(10), Duration::from_millis(30));
+        let session = store.create("alice");
+        assert!(store.get(&session.token).is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(store.get(&session.token).is_none());
+    }
+
+    #[test]
+    fn cookie_lifetime_uses_the_shorter_deadline() {
+        let store = SessionStore::with_timeouts(Duration::from_secs(60), Duration::from_secs(5));
+        assert_eq!(store.cookie_ttl(), Duration::from_secs(5));
     }
 }

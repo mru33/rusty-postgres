@@ -6,15 +6,13 @@
 //! directory `fsync`) and carries a CRC32C so a torn or damaged copy is
 //! detected instead of trusted.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusty_storage::crc32c;
 
 use crate::error::WalError;
-use crate::fsutil::fsync_dir;
+use crate::fsutil::write_atomic;
 use crate::lsn::Lsn;
 use crate::segment::SegmentNaming;
 use crate::timeline::TimelineId;
@@ -198,32 +196,7 @@ impl ControlFile {
     /// The data goes to `<name>.tmp`, is fsynced, renamed over the target and
     /// the parent directory is fsynced.
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<(), WalError> {
-        let path = path.as_ref();
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| WalError::InvalidConfig("control file path has no name".to_string()))?;
-        let tmp = parent.join(format!("{}.tmp", file_name.to_string_lossy()));
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            file.write_all(&self.encode())?;
-            file.flush()?;
-            rusty_sys::fsync(file.as_raw_fd())?;
-        }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(WalError::Io(err));
-        }
-        fsync_dir(parent)?;
-        Ok(())
+        write_atomic(path.as_ref(), &self.encode())
     }
 }
 

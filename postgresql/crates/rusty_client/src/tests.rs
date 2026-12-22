@@ -7,11 +7,16 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rusty_crypto::{base64_encode, der_sequence, der_tlv, ed25519_public_key, ed25519_sign};
 use rusty_pgwire as pgwire;
+use rusty_tls::{AnonymousIdentity, CertificateKey, ServerIdentity, TlsAcceptor, TlsStream};
 
+use crate::client::{load_ca_bundle, load_client_identity};
 use crate::crypto::{base64, hmac::hmac_sha256, md5, pbkdf2::pbkdf2_hmac_sha256, sha256};
 use crate::protocol::{
     self, copy_data, copy_done, describe, execute, parse, sasl_initial_response,
@@ -711,4 +716,475 @@ fn connects_over_a_unix_socket() {
     client.close().unwrap();
     server.join().unwrap();
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// TLS helpers and tests
+// ---------------------------------------------------------------------------
+
+const TIME_2020: &str = "200101000000Z";
+const TIME_2021: &str = "210101000000Z";
+const TIME_2030: &str = "300101000000Z";
+
+const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+#[derive(Clone, Copy)]
+struct TestKey {
+    seed: [u8; 32],
+}
+
+impl TestKey {
+    fn ed25519(seed: u8) -> Self {
+        Self { seed: [seed; 32] }
+    }
+
+    fn public_key(&self) -> Vec<u8> {
+        ed25519_public_key(&self.seed).unwrap().to_vec()
+    }
+
+    fn sign(&self, message: &[u8]) -> Vec<u8> {
+        ed25519_sign(&self.seed, message).unwrap().to_vec()
+    }
+
+    fn pkcs8_der(&self) -> Vec<u8> {
+        let inner = der_tlv(0x04, &self.seed);
+        der_sequence(&[
+            &der_tlv(0x02, &[0]),
+            &der_sequence(&[&der_tlv(0x06, OID_ED25519)]),
+            &der_tlv(0x04, &inner),
+        ])
+    }
+}
+
+struct CertSpec<'a> {
+    subject_cn: &'a str,
+    issuer_cn: &'a str,
+    not_before: &'a str,
+    not_after: &'a str,
+    san: Option<&'a [&'a str]>,
+}
+
+fn distinguished_name(common_name: &str) -> Vec<u8> {
+    let attribute = der_sequence(&[
+        &der_tlv(0x06, OID_CN),
+        &der_tlv(0x0c, common_name.as_bytes()),
+    ]);
+    der_sequence(&[&der_tlv(0x31, &attribute)])
+}
+
+fn algorithm_identifier() -> Vec<u8> {
+    der_sequence(&[&der_tlv(0x06, OID_ED25519)])
+}
+
+fn subject_public_key_info(key: TestKey) -> Vec<u8> {
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(&key.public_key());
+    der_sequence(&[&algorithm_identifier(), &der_tlv(0x03, &bits)])
+}
+
+fn extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut body = der_tlv(0x06, oid);
+    body.extend_from_slice(&der_tlv(0x04, value));
+    der_tlv(0x30, &body)
+}
+
+fn subject_alt_name(names: &[&str]) -> Vec<u8> {
+    let entries: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| der_tlv(0x82, name.as_bytes()))
+        .collect();
+    let refs: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+    extension(OID_SAN, &der_sequence(&refs))
+}
+
+fn build_certificate(subject: TestKey, issuer: TestKey, spec: &CertSpec<'_>) -> Vec<u8> {
+    let mut tbs_parts = vec![
+        der_tlv(0xa0, &der_tlv(0x02, &[2])),
+        der_tlv(0x02, &[1]),
+        algorithm_identifier(),
+        distinguished_name(spec.issuer_cn),
+        der_sequence(&[
+            &der_tlv(0x17, spec.not_before.as_bytes()),
+            &der_tlv(0x17, spec.not_after.as_bytes()),
+        ]),
+        distinguished_name(spec.subject_cn),
+        subject_public_key_info(subject),
+    ];
+    if let Some(names) = spec.san {
+        tbs_parts.push(der_tlv(0xa3, &der_sequence(&[&subject_alt_name(names)])));
+    }
+    let tbs_refs: Vec<&[u8]> = tbs_parts.iter().map(Vec::as_slice).collect();
+    let tbs = der_sequence(&tbs_refs);
+
+    let signature = issuer.sign(&tbs);
+    let mut signature_bits = vec![0u8];
+    signature_bits.extend_from_slice(&signature);
+    der_sequence(&[
+        &tbs,
+        &algorithm_identifier(),
+        &der_tlv(0x03, &signature_bits),
+    ])
+}
+
+fn build_ca(key: TestKey, common_name: &str) -> Vec<u8> {
+    build_certificate(
+        key,
+        key,
+        &CertSpec {
+            subject_cn: common_name,
+            issuer_cn: common_name,
+            not_before: TIME_2020,
+            not_after: TIME_2030,
+            san: None,
+        },
+    )
+}
+
+fn build_leaf(
+    key: TestKey,
+    issuer: TestKey,
+    issuer_cn: &str,
+    hostname: &str,
+    not_before: &str,
+    not_after: &str,
+) -> Vec<u8> {
+    let names = [hostname];
+    build_certificate(
+        key,
+        issuer,
+        &CertSpec {
+            subject_cn: hostname,
+            issuer_cn,
+            not_before,
+            not_after,
+            san: Some(&names),
+        },
+    )
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        base64_encode(der)
+    )
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempPem {
+    path: PathBuf,
+}
+
+impl TempPem {
+    fn new(contents: &str, suffix: &str) -> Self {
+        let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rusty_client_{}_{unique}_{suffix}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPem {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn spawn_tls_server<F>(identity: ServerIdentity, script: F) -> (u16, JoinHandle<bool>)
+where
+    F: FnOnce(&mut TlsStream<TcpStream>) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        read_ssl_request(&mut stream);
+        write_message(&mut stream, b"S");
+        match TlsAcceptor::accept(stream, &identity) {
+            Ok(mut tls) => {
+                script(&mut tls);
+                true
+            }
+            Err(_) => false,
+        }
+    });
+    (port, handle)
+}
+
+fn server_identity(leaf: &[u8], key: TestKey) -> ServerIdentity {
+    ServerIdentity::Certificate(CertificateKey::new(vec![leaf.to_vec()], key.pkcs8_der()))
+}
+
+#[test]
+fn sslmode_disable_never_sends_ssl_request() {
+    let (port, server) = spawn_server(|mut stream| {
+        // read_startup panics if the client sends SSLRequest instead.
+        let parameters = read_startup(&mut stream);
+        assert_eq!(parameter(&parameters, "user"), "alice");
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn tls_handshake_with_ed25519_certificate_and_query() {
+    let ca = TestKey::ed25519(1);
+    let leaf_key = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let identity = server_identity(&leaf_der, leaf_key);
+
+    let (port, server) = spawn_tls_server(identity, |tls| {
+        let parameters = read_startup(tls);
+        assert_eq!(parameter(&parameters, "user"), "alice");
+        finish_startup(tls);
+        assert_eq!(
+            read_frontend(tls),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(tls);
+        expect_terminate(tls);
+    });
+
+    let mut client = Client::connect(
+        ClientOptions::new("alice")
+            .with_host("localhost")
+            .with_port(port)
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(ca_pem.path()),
+    )
+    .unwrap();
+    let results = client.simple_query("SELECT 1").unwrap();
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.close().unwrap();
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn tls_anonymous_fallback_without_ca() {
+    let (port, server) = spawn_tls_server(ServerIdentity::Anonymous(AnonymousIdentity), |tls| {
+        let _ = read_startup(tls);
+        finish_startup(tls);
+        expect_terminate(tls);
+    });
+
+    let client = Client::connect(ClientOptions {
+        port,
+        host: "localhost".to_owned(),
+        sslmode: SslMode::Require,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    client.close().unwrap();
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn verify_full_rejects_wrong_hostname() {
+    let ca = TestKey::ed25519(3);
+    let leaf_key = TestKey::ed25519(4);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let (port, server) = spawn_tls_server(server_identity(&leaf_der, leaf_key), |_| {});
+
+    let error = Client::connect(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(ca_pem.path()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ClientError::Tls(_)), "got {error:?}");
+    let _ = server.join().unwrap();
+}
+
+#[test]
+fn verify_full_rejects_expired_certificate() {
+    let ca = TestKey::ed25519(5);
+    let leaf_key = TestKey::ed25519(6);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2021);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let (port, server) = spawn_tls_server(server_identity(&leaf_der, leaf_key), |_| {});
+
+    let error = Client::connect(
+        ClientOptions::new("alice")
+            .with_host("localhost")
+            .with_port(port)
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(ca_pem.path()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ClientError::Tls(_)), "got {error:?}");
+    let _ = server.join().unwrap();
+}
+
+#[test]
+fn verify_ca_rejects_untrusted_ca() {
+    let trusted = TestKey::ed25519(7);
+    let other = TestKey::ed25519(8);
+    let leaf_key = TestKey::ed25519(9);
+    let trusted_der = build_ca(trusted, "Trusted CA");
+    let leaf_der = build_leaf(
+        leaf_key,
+        other,
+        "Other CA",
+        "localhost",
+        TIME_2020,
+        TIME_2030,
+    );
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &trusted_der), "root");
+    let (port, server) = spawn_tls_server(server_identity(&leaf_der, leaf_key), |_| {});
+
+    let error = Client::connect(
+        ClientOptions::new("alice")
+            .with_host("localhost")
+            .with_port(port)
+            .with_sslmode(SslMode::VerifyCa)
+            .with_sslrootcert(ca_pem.path()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ClientError::Tls(_)), "got {error:?}");
+    let _ = server.join().unwrap();
+}
+
+#[test]
+fn verify_ca_accepts_trusted_chain() {
+    let ca = TestKey::ed25519(10);
+    let leaf_key = TestKey::ed25519(11);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let (port, server) = spawn_tls_server(server_identity(&leaf_der, leaf_key), |tls| {
+        let _ = read_startup(tls);
+        finish_startup(tls);
+        expect_terminate(tls);
+    });
+
+    let client = Client::connect(
+        ClientOptions::new("alice")
+            .with_host("localhost")
+            .with_port(port)
+            .with_sslmode(SslMode::VerifyCa)
+            .with_sslrootcert(ca_pem.path()),
+    )
+    .unwrap();
+    client.close().unwrap();
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn verify_modes_require_a_ca_bundle() {
+    for mode in [SslMode::VerifyCa, SslMode::VerifyFull] {
+        let (port, server) = spawn_server(|mut stream| {
+            read_ssl_request(&mut stream);
+            write_message(&mut stream, b"S");
+        });
+        let error = Client::connect(ClientOptions {
+            port,
+            host: "localhost".to_owned(),
+            sslmode: mode,
+            ..ClientOptions::new("alice")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Tls(ref message) if message.contains("requires sslrootcert")),
+            "unexpected error for {mode:?}: {error:?}"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn certificate_files_loaded_from_temp_pems() {
+    let ca = TestKey::ed25519(12);
+    let leaf_key = TestKey::ed25519(13);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let cert_pem = TempPem::new(&pem("CERTIFICATE", &leaf_der), "cert");
+    let key_pem = TempPem::new(&pem("PRIVATE KEY", &leaf_key.pkcs8_der()), "key");
+
+    let options = ClientOptions::new("alice")
+        .with_sslrootcert(ca_pem.path())
+        .with_sslcert(cert_pem.path())
+        .with_sslkey(key_pem.path());
+
+    let ca = load_ca_bundle(&options).unwrap().expect("CA bundle");
+    assert!(ca.starts_with(b"-----BEGIN CERTIFICATE-----"));
+
+    let identity = load_client_identity(&options).unwrap().expect("identity");
+    assert_eq!(identity.certificate_chain.len(), 1);
+    assert!(!identity.private_key.is_empty());
+}
+
+#[test]
+fn sslcert_without_sslkey_is_rejected() {
+    let options = ClientOptions::new("alice").with_sslcert("/nonexistent/client.pem");
+    let error = load_client_identity(&options).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Tls(ref message) if message.contains("must be set together")),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn missing_sslrootcert_file_is_reported() {
+    let options = ClientOptions::new("alice").with_sslrootcert("/nonexistent/root.pem");
+    let error = load_ca_bundle(&options).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Tls(ref message) if message.contains("sslrootcert")),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn prefer_falls_back_and_runs_query() {
+    let (port, server) = spawn_server(|mut stream| {
+        read_ssl_request(&mut stream);
+        write_message(&mut stream, b"N");
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Prefer,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let results = client.simple_query("SELECT 1").unwrap();
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
 }

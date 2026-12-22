@@ -252,6 +252,7 @@ fn hash_join(
         join_type,
         hash_condition: pairs,
         join_filter,
+        null_aware: false,
         schema,
         stats: stats(),
     })

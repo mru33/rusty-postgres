@@ -1,15 +1,21 @@
 //! Page access over relation files and the shared buffer pool.
 //!
 //! [`PageStore`] is the thin layer the heap uses to read and write blocks. It
-//! keeps a [`BufferPool`] in front of a [`RelationFile`]: reads go through the
-//! pool (loading on a miss), and writes update the pool and then write the page
-//! through to the relation file, so a completed mutation is already durable in
-//! the file and never lingers as a dirty buffer.
+//! keeps a [`BufferPool`] in front of a [`RelationFile`] and adds a per-block
+//! content latch for read-modify-write cycles.
+//!
+//! # Lock order
+//!
+//! A mutating operation first pins its buffer (the buffer latch), then takes
+//! the block's content latch, and only then touches the relation file. The FSM,
+//! visibility map, toast and WAL mutexes are leaves: they are never held while
+//! waiting for a page latch. No latch is held across a caller callback.
 
-use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusty_storage::{BufferPool, BufferStats, BufferTag, Page, RelationFile};
+use rusty_storage::{BufferId, BufferPool, BufferStats, BufferTag, Page, RelationFile};
 
 use crate::error::HeapError;
 
@@ -28,11 +34,19 @@ pub fn fork_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A buffered relation file.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A buffered relation file with per-block content latches.
 pub struct PageStore {
-    relation: RefCell<RelationFile>,
+    relation: Mutex<RelationFile>,
     pool: BufferPool,
     rel_id: u32,
+    latches: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
+    append_latch: Mutex<()>,
 }
 
 impl std::fmt::Debug for PageStore {
@@ -41,6 +55,18 @@ impl std::fmt::Debug for PageStore {
             .field("rel_id", &self.rel_id)
             .field("capacity", &self.pool.capacity())
             .finish_non_exhaustive()
+    }
+}
+
+/// Unpins a buffer when it goes out of scope.
+struct PinGuard<'a> {
+    pool: &'a BufferPool,
+    id: BufferId,
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.pool.unpin(self.id);
     }
 }
 
@@ -66,9 +92,11 @@ impl PageStore {
 
     fn from_relation(relation: RelationFile) -> Self {
         Self {
-            relation: RefCell::new(relation),
+            relation: Mutex::new(relation),
             pool: BufferPool::new(DEFAULT_BUFFERS),
             rel_id: 0,
+            latches: Mutex::new(HashMap::new()),
+            append_latch: Mutex::new(()),
         }
     }
 
@@ -78,7 +106,7 @@ impl PageStore {
     ///
     /// Returns [`HeapError::Storage`] when a segment cannot be inspected.
     pub fn nblocks(&self) -> Result<u64, HeapError> {
-        Ok(self.relation.borrow().nblocks()?)
+        Ok(lock(&self.relation).nblocks()?)
     }
 
     /// Reads one block through the buffer pool.
@@ -86,38 +114,84 @@ impl PageStore {
     /// # Errors
     ///
     /// Returns [`HeapError::Storage`] when the block is past the end of the
-    /// relation or the read fails, and [`HeapError::Storage`] with
-    /// `OutOfBuffers` when every buffer is pinned.
+    /// relation, the read fails or every buffer is pinned.
     pub fn read(&self, block: u32) -> Result<Page, HeapError> {
         let relation = &self.relation;
         let tag = BufferTag::new(self.rel_id, block);
         let id = self.pool.read(tag, move |tag| {
-            let mut relation = relation.borrow_mut();
+            let mut relation = lock(relation);
             let mut page = Page::new();
             relation.read_block(tag.block, &mut page)?;
             Ok(page)
         })?;
-        let page = self.pool.page(id)?;
-        self.pool.unpin(id)?;
+        let pin = PinGuard {
+            pool: &self.pool,
+            id,
+        };
+        let page = self.pool.page(pin.id)?;
         Ok(page)
     }
 
     /// Writes one block through the buffer pool and through to the relation
     /// file.
     ///
+    /// This is the low-level write. Read-modify-write cycles should use
+    /// [`modify`](Self::modify) so they hold the block's content latch.
+    ///
     /// # Errors
     ///
     /// Returns [`HeapError::Storage`] when the write fails or no buffer is
     /// available.
-    pub fn write(&mut self, block: u32, page: &Page) -> Result<(), HeapError> {
+    pub fn write(&self, block: u32, page: &Page) -> Result<(), HeapError> {
         let tag = BufferTag::new(self.rel_id, block);
         let id = self.pool.write(tag, page.clone())?;
         self.pool.unpin(id)?;
         let relation = &self.relation;
-        self.pool.flush_one(tag, |tag, page| {
-            relation.borrow_mut().write_block(tag.block, page)
-        })?;
+        self.pool
+            .flush_one(tag, |tag, page| lock(relation).write_block(tag.block, page))?;
         Ok(())
+    }
+
+    /// Reads a block, applies `f`, and writes it back while holding the
+    /// block's content latch.
+    ///
+    /// The buffer is pinned before the content latch is taken, so the lock
+    /// order is always buffer pin, then page content. `f` runs with both held
+    /// and must not call back into the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever `f` returns, or [`HeapError::Storage`] when the page
+    /// cannot be read or written.
+    pub fn modify<R>(
+        &self,
+        block: u32,
+        f: impl FnOnce(&mut Page) -> Result<R, HeapError>,
+    ) -> Result<R, HeapError> {
+        let tag = BufferTag::new(self.rel_id, block);
+        let relation = &self.relation;
+        let id = self.pool.read(tag, move |tag| {
+            let mut relation = lock(relation);
+            let mut page = Page::new();
+            relation.read_block(tag.block, &mut page)?;
+            Ok(page)
+        })?;
+        let pin = PinGuard {
+            pool: &self.pool,
+            id,
+        };
+        let latch = self.block_latch(block);
+        let guard = latch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut page = self.pool.page(pin.id)?;
+        let value = f(&mut page)?;
+        let write_id = self.pool.write(tag, page)?;
+        self.pool.unpin(write_id)?;
+        self.pool
+            .flush_one(tag, |tag, page| lock(relation).write_block(tag.block, page))?;
+        drop(guard);
+        Ok(value)
     }
 
     /// Appends `page` as a new block and returns its block number.
@@ -126,10 +200,14 @@ impl PageStore {
     ///
     /// Returns [`HeapError::TooLarge`] when the relation exceeds `u32::MAX`
     /// blocks and [`HeapError::Storage`] when the extension or write fails.
-    pub fn append(&mut self, page: &Page) -> Result<u32, HeapError> {
-        let block =
-            u32::try_from(self.relation.borrow().nblocks()?).map_err(|_| HeapError::TooLarge)?;
-        self.relation.borrow_mut().extend(1)?;
+    pub fn append(&self, page: &Page) -> Result<u32, HeapError> {
+        let _append = lock(&self.append_latch);
+        let block = {
+            let mut relation = lock(&self.relation);
+            let block = u32::try_from(relation.nblocks()?).map_err(|_| HeapError::TooLarge)?;
+            relation.extend(1)?;
+            block
+        };
         self.write(block, page)?;
         Ok(block)
     }
@@ -146,13 +224,22 @@ impl PageStore {
         let relation = &self.relation;
         Ok(self
             .pool
-            .flush(|tag, page| relation.borrow_mut().write_block(tag.block, page))?)
+            .flush(|tag, page| lock(relation).write_block(tag.block, page))?)
     }
 
     /// Returns a snapshot of the buffer pool counters.
     #[must_use]
     pub fn pool_stats(&self) -> BufferStats {
         self.pool.stats()
+    }
+
+    fn block_latch(&self, block: u32) -> Arc<Mutex<()>> {
+        let mut latches = lock(&self.latches);
+        Arc::clone(
+            latches
+                .entry(block)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 }
 
@@ -183,7 +270,7 @@ mod tests {
         page.init();
         page.set_lsn(1234);
         {
-            let mut store = PageStore::create(&path).unwrap();
+            let store = PageStore::create(&path).unwrap();
             assert_eq!(store.nblocks().unwrap(), 0);
             let block = store.append(&page).unwrap();
             assert_eq!(block, 0);
@@ -203,5 +290,30 @@ mod tests {
             store.read(0),
             Err(crate::error::HeapError::Storage(_))
         ));
+    }
+
+    #[test]
+    fn modify_serialises_read_modify_write() {
+        let dir = TempDir::new("store_modify");
+        let store = PageStore::create(dir.join("rel")).unwrap();
+        let mut page = Page::new();
+        page.init();
+        store.append(&page).unwrap();
+        store
+            .modify(0, |page| {
+                page.insert_item(b"first")?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .modify(0, |page| {
+                page.insert_item(b"second")?;
+                Ok(())
+            })
+            .unwrap();
+        let page = store.read(0).unwrap();
+        assert_eq!(page.item_count(), 2);
+        assert_eq!(page.get_item(0).unwrap(), b"first");
+        assert_eq!(page.get_item(1).unwrap(), b"second");
     }
 }

@@ -1,11 +1,11 @@
-//! The visibility map stub.
+//! The visibility map.
 //!
 //! PostgreSQL's visibility map has one bit per heap page for "all tuples are
 //! visible to every snapshot" and another for "the page contains no dead
 //! tuples". The heap uses the all-visible bit to let index-only scans skip the
-//! heap. This implementation keeps the all-visible bits in memory only: it is
-//! updated by vacuum and exposed for the executor, but not yet persisted in a
-//! `*.vm` fork.
+//! heap. This implementation keeps the all-visible bits in memory for the
+//! lifetime of the table handle: vacuum updates them and the executor can read
+//! them. No `*.vm` fork is written.
 
 use std::collections::BTreeSet;
 

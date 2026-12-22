@@ -225,7 +225,7 @@ impl MemorySpi {
 
         let mut projected: Vec<(Vec<Datum>, Vec<Datum>)> = Vec::new();
         for row in &source_rows {
-            let context = RowContext {
+            let mut context = RowContext {
                 columns: &columns,
                 values: row,
                 qualifier: qualifier.as_deref(),
@@ -233,14 +233,14 @@ impl MemorySpi {
                 registry: &self.registry,
             };
             if let Some(predicate) = &simple.selection {
-                if !crate::types::as_bool_or_false(&eval(predicate, &context)?)? {
+                if !crate::types::as_bool_or_false(&eval(predicate, &mut context)?)? {
                     continue;
                 }
             }
-            let output = self.project(&simple.targets, &context)?;
+            let output = self.project(&simple.targets, &mut context)?;
             let mut keys = Vec::with_capacity(select.order_by.len());
             for item in &select.order_by {
-                let value = match eval(&item.expr, &context) {
+                let value = match eval(&item.expr, &mut context) {
                     Ok(value) => value,
                     Err(error) => match output_alias(&item.expr, &simple.targets, &output) {
                         Some(value) => value,
@@ -322,17 +322,19 @@ impl MemorySpi {
             });
         }
 
-        let empty = EmptyContext {
+        let mut empty = EmptyContext {
             params,
             registry: &self.registry,
         };
         let offset = match &select.offset {
-            Some(expr) => usize::try_from(crate::types::as_i64(&eval(expr, &empty)?)?).unwrap_or(0),
+            Some(expr) => {
+                usize::try_from(crate::types::as_i64(&eval(expr, &mut empty)?)?).unwrap_or(0)
+            }
             None => 0,
         };
         let limit = match &select.limit {
             Some(expr) => {
-                Some(usize::try_from(crate::types::as_i64(&eval(expr, &empty)?)?).unwrap_or(0))
+                Some(usize::try_from(crate::types::as_i64(&eval(expr, &mut empty)?)?).unwrap_or(0))
             }
             None => None,
         };
@@ -349,7 +351,7 @@ impl MemorySpi {
     fn project(
         &self,
         targets: &[rusty_sql::ast::SelectItem],
-        context: &RowContext<'_>,
+        context: &mut RowContext<'_>,
     ) -> Result<Vec<Datum>, SpiError> {
         let mut output = Vec::new();
         for item in targets {
@@ -413,12 +415,12 @@ impl MemorySpi {
             }
         };
         let registry = &self.registry;
-        let empty = EmptyContext { params, registry };
+        let mut empty = EmptyContext { params, registry };
         let mut new_rows = Vec::new();
         for row in &values {
             let mut evaluated = Vec::with_capacity(row.len());
             for expr in row {
-                evaluated.push(eval(expr, &empty)?);
+                evaluated.push(eval(expr, &mut empty)?);
             }
             new_rows.push(evaluated);
         }
@@ -457,7 +459,7 @@ impl MemorySpi {
         let columns = table.columns.clone();
         let mut updated = 0u64;
         for row in &mut table.rows {
-            let context = RowContext {
+            let mut context = RowContext {
                 columns: &columns,
                 values: row.as_slice(),
                 qualifier: None,
@@ -465,7 +467,7 @@ impl MemorySpi {
                 registry: &registry,
             };
             if let Some(predicate) = &update.selection {
-                if !crate::types::as_bool_or_false(&eval(predicate, &context)?)? {
+                if !crate::types::as_bool_or_false(&eval(predicate, &mut context)?)? {
                     continue;
                 }
             }
@@ -476,7 +478,7 @@ impl MemorySpi {
                     .last()
                     .map(|ident| ident.value.clone())
                     .unwrap_or_default();
-                let value = eval(&assignment.value, &context)?;
+                let value = eval(&assignment.value, &mut context)?;
                 let index = columns
                     .iter()
                     .position(|(name, _)| *name == column)
@@ -513,7 +515,7 @@ impl MemorySpi {
         let mut kept = Vec::with_capacity(table.rows.len());
         let mut deleted = 0u64;
         for row in std::mem::take(&mut table.rows) {
-            let context = RowContext {
+            let mut context = RowContext {
                 columns: &columns,
                 values: row.as_slice(),
                 qualifier: None,
@@ -521,7 +523,7 @@ impl MemorySpi {
                 registry: &registry,
             };
             let matches = match &delete.selection {
-                Some(predicate) => crate::types::as_bool_or_false(&eval(predicate, &context)?)?,
+                Some(predicate) => crate::types::as_bool_or_false(&eval(predicate, &mut context)?)?,
                 None => true,
             };
             if matches {

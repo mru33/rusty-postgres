@@ -20,9 +20,12 @@
 //!
 //! ## TLS
 //!
-//! [`SslMode`] controls the `SSLRequest` negotiation, but TLS itself is not
-//! implemented: a server that answers `'S'` produces
-//! [`ClientError::Unsupported`].
+//! [`SslMode`] controls the `SSLRequest` negotiation. When the server accepts
+//! TLS, the connection is upgraded with `rusty_tls` before the startup packet
+//! and authentication exchange. A configured `sslrootcert` enables certificate
+//! validation; without one the connector uses its anonymous (unauthenticated)
+//! mode, which is only appropriate on an already-trusted channel.
+//! `verify-ca` and `verify-full` require a CA bundle.
 //!
 //! ## Example
 //!

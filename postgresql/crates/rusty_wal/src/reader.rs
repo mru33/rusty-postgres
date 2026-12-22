@@ -137,11 +137,14 @@ fn open_segment(
     dir: &Path,
     segment: u64,
 ) -> Result<Option<File>, WalError> {
-    match File::open(naming.path(dir, segment)) {
-        Ok(file) => Ok(Some(file)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(WalError::Io(err)),
+    for path in [naming.path(dir, segment), naming.sealed_path(dir, segment)] {
+        match File::open(path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(WalError::Io(err)),
+        }
     }
+    Ok(None)
 }
 
 /// Iterator over WAL records produced by [`WalReader::records`].

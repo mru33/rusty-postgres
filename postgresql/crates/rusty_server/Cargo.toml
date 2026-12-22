@@ -8,6 +8,8 @@ description = "The Rusty PostgreSQL server: listeners, sessions, GUCs and the ex
 
 [dependencies]
 rusty_catalog = { path = "../rusty_catalog" }
+rusty_columnar = { path = "../rusty_columnar" }
+rusty_crypto = { path = "../rusty_crypto" }
 rusty_exec = { path = "../rusty_exec" }
 rusty_funcs = { path = "../rusty_funcs" }
 rusty_heap = { path = "../rusty_heap" }
@@ -17,6 +19,7 @@ rusty_pgwire = { path = "../rusty_pgwire" }
 rusty_planner = { path = "../rusty_planner" }
 rusty_sql = { path = "../rusty_sql" }
 rusty_storage = { path = "../rusty_storage" }
+rusty_tls = { path = "../rusty_tls" }
 rusty_types = { path = "../rusty_types" }
 rusty_wal = { path = "../rusty_wal" }
 

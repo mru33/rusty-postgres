@@ -130,7 +130,14 @@ fn node_label(plan: &Plan) -> String {
         Plan::BitmapHeapScan(node) => format!("Bitmap Heap Scan on {}", node.alias),
         Plan::SubqueryScan(node) => format!("Subquery Scan on {}", node.alias),
         Plan::Unique(_) => "Unique".to_owned(),
-        Plan::SetOp(node) => format!("SetOp {}", node.op.as_str()),
+        Plan::SetOp(node) => format!(
+            "SetOp {}",
+            match node.op {
+                crate::query::SetOperationKind::Union => "Union",
+                crate::query::SetOperationKind::Intersect => "Intersect",
+                crate::query::SetOperationKind::Except => "Except",
+            }
+        ),
         Plan::Append(_) => "Append".to_owned(),
         Plan::SubPlan(_) => "SubPlan".to_owned(),
         Plan::InitPlan(_) => "InitPlan".to_owned(),

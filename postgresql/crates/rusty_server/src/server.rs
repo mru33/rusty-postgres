@@ -15,6 +15,7 @@
 //! programmatic handle and a `quit` line on stdin. Signal-driven graceful
 //! shutdown is not implemented yet.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rusty_tls::{AnonymousIdentity, CertificateKey, ServerIdentity};
+
+use crate::auth::{self, AuthConfig};
 use crate::config::Config;
 use crate::engine::Engine;
 use crate::session::{self, ConnectionInfo};
@@ -36,6 +40,12 @@ pub(crate) struct ServerState {
     pub(crate) config: Config,
     /// Shared engine, present when the server runs over a data directory.
     engine: Option<Arc<Engine>>,
+    /// Authentication rules and stored verifiers.
+    auth: AuthConfig,
+    /// Whether TLS is enabled.
+    ssl: bool,
+    /// Identity presented during a TLS handshake.
+    tls_identity: ServerIdentity,
     /// Set when the server should stop accepting connections.
     shutdown: Arc<AtomicBool>,
     /// Base for the `BackendKeyData` process id.
@@ -45,10 +55,20 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
-    fn new(config: Config, shutdown: Arc<AtomicBool>, engine: Option<Arc<Engine>>) -> Self {
+    fn new(
+        config: Config,
+        shutdown: Arc<AtomicBool>,
+        engine: Option<Arc<Engine>>,
+        auth: AuthConfig,
+        ssl: bool,
+        tls_identity: ServerIdentity,
+    ) -> Self {
         Self {
             config,
             engine,
+            auth,
+            ssl,
+            tls_identity,
             shutdown,
             base_pid: (std::process::id() as i32) & 0x3fff_ffff,
             next_backend: AtomicI32::new(0),
@@ -58,6 +78,21 @@ impl ServerState {
     /// Returns the shared engine, if this server has a data directory.
     pub(crate) fn engine(&self) -> Option<Arc<Engine>> {
         self.engine.clone()
+    }
+
+    /// Returns the authentication configuration.
+    pub(crate) fn auth(&self) -> &AuthConfig {
+        &self.auth
+    }
+
+    /// Whether TLS is enabled.
+    pub(crate) fn ssl_enabled(&self) -> bool {
+        self.ssl
+    }
+
+    /// Returns the identity to present during a TLS handshake.
+    pub(crate) fn tls_identity(&self) -> ServerIdentity {
+        self.tls_identity.clone()
     }
 
     /// Whether a shutdown was requested.
@@ -207,8 +242,18 @@ impl Server {
             None => None,
         };
 
+        let ssl = config.gucs().get("ssl") == Some("on");
+        let auth = load_auth_config(&config)?;
+        let tls_identity = load_tls_identity(&config)?;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(ServerState::new(config, Arc::clone(&shutdown), engine));
+        let state = Arc::new(ServerState::new(
+            config,
+            Arc::clone(&shutdown),
+            engine,
+            auth,
+            ssl,
+            tls_identity,
+        ));
         let mut threads = Vec::new();
         let mut local_addr = None;
         let mut port = state.config.port();
@@ -253,6 +298,61 @@ impl Server {
     }
 }
 
+/// Loads the HBA rule table and the stored password verifiers.
+fn load_auth_config(config: &Config) -> io::Result<AuthConfig> {
+    let explicit = config
+        .gucs()
+        .get("hba_file")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let path = explicit.or_else(|| config.data_dir().map(|dir| dir.join("pg_hba.conf")));
+    let rules = match path {
+        Some(path) if path.exists() => {
+            let text = std::fs::read_to_string(&path)?;
+            auth::parse_hba(&text).map_err(io::Error::other)?
+        }
+        _ => Vec::new(),
+    };
+    let credentials = match config.data_dir() {
+        Some(directory) => {
+            let snapshot = directory.join("global").join(rusty_initdb::SNAPSHOT_FILE);
+            if snapshot.exists() {
+                let snapshot = rusty_initdb::read_snapshot(&snapshot)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                snapshot
+                    .credentials
+                    .into_iter()
+                    .map(|credential| (credential.role, credential.verifier))
+                    .collect::<BTreeMap<_, _>>()
+            } else {
+                BTreeMap::new()
+            }
+        }
+        None => BTreeMap::new(),
+    };
+    Ok(AuthConfig { rules, credentials })
+}
+
+/// Loads the TLS identity from `ssl_cert_file`/`ssl_key_file`.
+fn load_tls_identity(config: &Config) -> io::Result<ServerIdentity> {
+    let certificate = config.gucs().get("ssl_cert_file").unwrap_or("");
+    let key = config.gucs().get("ssl_key_file").unwrap_or("");
+    match (certificate.is_empty(), key.is_empty()) {
+        (true, true) => Ok(ServerIdentity::Anonymous(AnonymousIdentity)),
+        (false, false) => {
+            let certificate_pem = std::fs::read_to_string(certificate)?;
+            let key_pem = std::fs::read_to_string(key)?;
+            CertificateKey::from_pem(&certificate_pem, &key_pem)
+                .map(ServerIdentity::Certificate)
+                .map_err(io::Error::other)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ssl_cert_file and ssl_key_file must be set together",
+        )),
+    }
+}
+
 /// Parses one `listen_addresses` entry.
 fn parse_listen_address(address: &str) -> io::Result<IpAddr> {
     match address {
@@ -277,7 +377,8 @@ fn accept_tcp(listener: TcpListener, state: Arc<ServerState>) {
             Ok((stream, address)) => {
                 let info = ConnectionInfo {
                     peer: address.to_string(),
-                    local: address.ip().is_loopback(),
+                    local: false,
+                    address: Some(address.ip()),
                 };
                 spawn_connection(stream, info, Arc::clone(&state));
             }
@@ -307,6 +408,7 @@ fn accept_unix(listener: std::os::unix::net::UnixListener, state: Arc<ServerStat
                 let info = ConnectionInfo {
                     peer: "unix socket".to_owned(),
                     local: true,
+                    address: None,
                 };
                 spawn_connection(stream, info, Arc::clone(&state));
             }

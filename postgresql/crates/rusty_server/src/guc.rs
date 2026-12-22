@@ -114,7 +114,7 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
     },
     GucDef {
         name: "default_table_access_method",
-        default_value: "heap",
+        default_value: "rustycolumnar",
         kind: GucKind::Enum(&["heap", "rustycolumnar"]),
         context: GucContext::User,
         description: "Table access method used by CREATE TABLE.",
@@ -130,6 +130,13 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         ]),
         context: GucContext::User,
         description: "Isolation level of each new transaction.",
+    },
+    GucDef {
+        name: "hba_file",
+        default_value: "",
+        kind: GucKind::String,
+        context: GucContext::Postmaster,
+        description: "Host-based authentication rules (defaults to PGDATA/pg_hba.conf).",
     },
     GucDef {
         name: "integer_datetimes",
@@ -221,6 +228,27 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         kind: GucKind::String,
         context: GucContext::User,
         description: "Role name used for this session.",
+    },
+    GucDef {
+        name: "ssl",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Postmaster,
+        description: "Whether the server accepts TLS connections.",
+    },
+    GucDef {
+        name: "ssl_cert_file",
+        default_value: "",
+        kind: GucKind::String,
+        context: GucContext::Postmaster,
+        description: "Path to the server certificate.",
+    },
+    GucDef {
+        name: "ssl_key_file",
+        default_value: "",
+        kind: GucKind::String,
+        context: GucContext::Postmaster,
+        description: "Path to the server private key.",
     },
     GucDef {
         name: "standard_conforming_strings",

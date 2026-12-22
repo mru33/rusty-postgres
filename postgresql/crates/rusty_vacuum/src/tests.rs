@@ -106,7 +106,7 @@ fn vacuum_reclaims_dead_tuple_space() {
     assert_eq!(outcome.stats.tuples_removed, 1);
     assert!(outcome.stats.bytes_reclaimed > 0);
 
-    let mut table = HeapTable::open(&path).unwrap();
+    let table = HeapTable::open(&path).unwrap();
     assert!(table.free_space(0) > before);
     let tid = table
         .insert(
@@ -596,7 +596,7 @@ fn vacuum_prunes_redirects_to_dead_tuples() {
     table.flush().unwrap();
     drop(table);
 
-    let mut store = PageStore::open(&path).unwrap();
+    let store = PageStore::open(&path).unwrap();
     let mut page = store.read(0).unwrap();
     redirect_item(&mut page, 0, usize::from(target.offset())).unwrap();
     store.write(0, &page).unwrap();
@@ -666,7 +666,7 @@ fn snapshot_xip_protects_a_committed_deleter() {
 fn aborted_inserts_are_removed() {
     let dir = TempDir::new("aborted");
     let path = dir.join("heap");
-    let mut table = HeapTable::create(&path).unwrap();
+    let table = HeapTable::create(&path).unwrap();
     let mut clog = Clog::in_memory();
     table
         .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(1)])
@@ -722,7 +722,7 @@ fn in_progress_deleters_keep_the_tuple() {
 fn empty_relation_vacuums_to_zero() {
     let dir = TempDir::new("empty");
     let path = dir.join("heap");
-    let mut table = HeapTable::create(&path).unwrap();
+    let table = HeapTable::create(&path).unwrap();
     table.flush().unwrap();
     drop(table);
 

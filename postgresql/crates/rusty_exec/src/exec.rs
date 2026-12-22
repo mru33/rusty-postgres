@@ -7,12 +7,14 @@ use std::rc::Rc;
 
 use rusty_catalog::Oid;
 use rusty_funcs::Registry;
+use rusty_mvcc::{CommandId, Snapshot, TransactionId};
 use rusty_planner::plan::{HashJoin, Plan, PlanColumn};
 use rusty_planner::query::Expr;
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
 use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
+use crate::index::IndexProvider;
 use crate::operators;
 use crate::operators::aggregate::Aggregator;
 use crate::operators::window::WindowExpr;
@@ -23,14 +25,30 @@ use crate::vector::Batch;
 /// The default target batch size: 1024 rows.
 pub const DEFAULT_BATCH_SIZE: usize = 1024;
 
+/// Returns the placeholder snapshot used when the caller supplies none.
+///
+/// It treats every ordinary transaction id below `i32::MAX` as finished. Real
+/// MVCC visibility comes from the snapshot passed through [`ExecConfig`].
+fn default_snapshot() -> Snapshot {
+    Snapshot::new(
+        TransactionId::INVALID,
+        TransactionId::from_u32(i32::MAX as u32),
+        Vec::new(),
+        CommandId::INVALID,
+    )
+}
+
 /// Runtime knobs for an [`Executor`].
 #[derive(Clone, Debug)]
 pub struct ExecConfig {
-    /// Target number of rows per batch. `1` is row mode.
+    /// Target number of rows per batch (`vectorized_batch_size`). `1` is row
+    /// mode.
     pub batch_size: usize,
     /// `work_mem`-style byte budget for blocking operators. `None` means
     /// unlimited.
     pub work_mem: Option<usize>,
+    /// MVCC snapshot used by index and heap access.
+    pub snapshot: Snapshot,
 }
 
 impl ExecConfig {
@@ -40,6 +58,7 @@ impl ExecConfig {
         Self {
             batch_size: 1,
             work_mem: None,
+            snapshot: default_snapshot(),
         }
     }
 
@@ -49,6 +68,7 @@ impl ExecConfig {
         Self {
             batch_size,
             work_mem: None,
+            snapshot: default_snapshot(),
         }
     }
 
@@ -58,6 +78,13 @@ impl ExecConfig {
         self.work_mem = Some(work_mem);
         self
     }
+
+    /// Returns a configuration using `snapshot` for MVCC visibility.
+    #[must_use]
+    pub fn with_snapshot(mut self, snapshot: Snapshot) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
 }
 
 impl Default for ExecConfig {
@@ -65,6 +92,7 @@ impl Default for ExecConfig {
         Self {
             batch_size: DEFAULT_BATCH_SIZE,
             work_mem: None,
+            snapshot: default_snapshot(),
         }
     }
 }
@@ -96,6 +124,7 @@ pub trait ExecNode {
 pub struct Executor {
     providers: HashMap<u32, Rc<dyn TableProvider>>,
     sinks: HashMap<u32, Rc<RefCell<dyn TableSink>>>,
+    indexes: HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
     registry: Rc<Registry>,
     config: ExecConfig,
     params: Vec<Datum>,
@@ -115,6 +144,7 @@ impl Executor {
         Self {
             providers: HashMap::new(),
             sinks: HashMap::new(),
+            indexes: HashMap::new(),
             registry: Rc::new(Registry::bootstrap()),
             config,
             params: Vec::new(),
@@ -158,6 +188,12 @@ impl Executor {
         self.sinks.insert(oid.value(), Rc::new(RefCell::new(sink)));
     }
 
+    /// Registers an index provider for an index OID.
+    pub fn register_index(&mut self, oid: Oid, index: impl IndexProvider + 'static) {
+        self.indexes
+            .insert(oid.value(), Rc::new(RefCell::new(index)));
+    }
+
     /// Registers an [`InMemoryTable`] as both scan source and modification
     /// target.
     pub fn add_in_memory_table(&mut self, oid: Oid, table: InMemoryTable) {
@@ -180,6 +216,7 @@ impl Executor {
         Compiler {
             providers: &self.providers,
             sinks: &self.sinks,
+            indexes: &self.indexes,
             registry: Rc::clone(&self.registry),
             config: &self.config,
             params: &self.params,
@@ -326,6 +363,7 @@ impl Default for Executor {
 pub(crate) struct Compiler<'a> {
     providers: &'a HashMap<u32, Rc<dyn TableProvider>>,
     sinks: &'a HashMap<u32, Rc<RefCell<dyn TableSink>>>,
+    indexes: &'a HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
     registry: Rc<Registry>,
     config: &'a ExecConfig,
     params: &'a [Datum],
@@ -336,6 +374,10 @@ impl Compiler<'_> {
     pub fn compile_plan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
         match plan {
             Plan::SeqScan(node) => operators::scan::compile(self, node),
+            Plan::IndexScan(node) => operators::index::compile_index_scan(self, node),
+            Plan::IndexOnlyScan(node) => operators::index::compile_index_only_scan(self, node),
+            Plan::BitmapIndexScan(node) => operators::index::compile_bitmap_index_scan(self, node),
+            Plan::BitmapHeapScan(node) => operators::index::compile_bitmap_heap_scan(self, node),
             Plan::Filter(node) => operators::filter::compile(self, node),
             Plan::Project(node) => operators::project::compile(self, node),
             Plan::Sort(node) => operators::sort::compile(self, node),
@@ -427,10 +469,27 @@ impl Compiler<'_> {
             .ok_or_else(|| ExecError::Plan(format!("no table sink registered for relation {oid}")))
     }
 
+    /// Looks up a registered index provider.
+    pub fn index(&self, oid: Oid) -> Result<Rc<RefCell<dyn IndexProvider>>, ExecError> {
+        self.indexes
+            .get(&oid.value())
+            .cloned()
+            .ok_or_else(|| ExecError::Plan(format!("no index provider registered for index {oid}")))
+    }
+
+    /// Returns the MVCC snapshot from the configuration.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.config.snapshot
+    }
+
     /// Computes the layout a plan node's output exposes to its parent.
     pub fn layout_of(&self, plan: &Plan) -> Result<Layout, ExecError> {
         match plan {
             Plan::SeqScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
+            Plan::IndexScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
+            Plan::IndexOnlyScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
+            Plan::BitmapIndexScan(_) => Ok(Layout::empty()),
+            Plan::BitmapHeapScan(node) => Ok(Layout::from_scan(1, &node.schema)),
             Plan::Filter(node) => self.layout_of(&node.input),
             Plan::Project(node) => Ok(Layout::from_project(&node.schema, &node.target_list)),
             Plan::Sort(node) => self.layout_of(&node.input),

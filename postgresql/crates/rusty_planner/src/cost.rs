@@ -82,6 +82,9 @@ pub const DEFAULT_FUNCTION_SEL: f64 = 1.0 / 3.0;
 /// Selectivity used when nothing more specific is known.
 pub const DEFAULT_UNKNOWN_SEL: f64 = 0.005;
 
+/// Assumed fraction of NULLs in a nullable column without statistics.
+pub const DEFAULT_NULL_FRACTION: f64 = 0.01;
+
 /// Lower bound applied to every selectivity so cardinalities never reach zero.
 pub const MIN_SELECTIVITY: f64 = 0.0001;
 
@@ -264,14 +267,11 @@ impl CostModel {
         Cost::new(page_cost, page_cost + cpu.max(rows * self.cpu_tuple_cost))
     }
 
-    /// Number of index pages touched for a scan with `selectivity`.
-    ///
-    /// The index's own `pg_class` statistics are not modeled, so the index
-    /// is assumed to take 10% of the heap's pages, at least one.
+    /// Number of index pages touched for a scan with `selectivity`, given the
+    /// index's estimated page count.
     #[must_use]
-    pub fn index_pages(&self, stats: RelationStats, selectivity: f64) -> f64 {
-        let index_pages = (stats.pages * 0.1).max(1.0);
-        (index_pages * clamp_selectivity(selectivity))
+    pub fn index_pages_fetched(&self, index_pages: f64, selectivity: f64) -> f64 {
+        (index_pages.max(1.0) * clamp_selectivity(selectivity))
             .ceil()
             .max(1.0)
     }
@@ -286,18 +286,27 @@ impl CostModel {
 
     /// Costs a plain index scan.
     ///
-    /// * index access: `index pages * random_page_cost` plus
-    ///   `cpu_index_tuple_cost` per fetched tuple;
+    /// * index access: `index pages fetched * random_page_cost` plus
+    ///   `cpu_index_tuple_cost` per fetched index tuple;
     /// * heap access: with correlation `c` the planner pays
     ///   `c * heap_pages * seq_page_cost` for the clustered part and
     ///   `(1 - c) * tuples * random_page_cost` for the scattered part;
     /// * CPU: `cpu_tuple_cost` + `cpu_operator_cost` per tuple.
     #[must_use]
-    pub fn index_scan(&self, stats: RelationStats, selectivity: f64, correlation: f64) -> Cost {
+    pub fn index_scan(
+        &self,
+        stats: RelationStats,
+        selectivity: f64,
+        correlation: f64,
+        index_pages: f64,
+        index_tuples: f64,
+    ) -> Cost {
         let selectivity = clamp_selectivity(selectivity);
         let tuples = stats.tuples * selectivity;
-        let index_pages = self.index_pages(stats, selectivity);
-        let index_cost = index_pages * self.random_page_cost + tuples * self.cpu_index_tuple_cost;
+        let index_tuples = index_tuples.max(0.0) * selectivity;
+        let index_pages = self.index_pages_fetched(index_pages, selectivity);
+        let index_cost =
+            index_pages * self.random_page_cost + index_tuples * self.cpu_index_tuple_cost;
         let correlation = correlation.clamp(0.0, 1.0);
         let heap_pages = self.heap_pages(stats, selectivity);
         let heap_cost = correlation * heap_pages * self.seq_page_cost
@@ -309,11 +318,19 @@ impl CostModel {
     /// Costs an index-only scan: no heap page fetches, only heap visibility
     /// checks for tuples not marked all-visible (assumed 10%).
     #[must_use]
-    pub fn index_only_scan(&self, stats: RelationStats, selectivity: f64) -> Cost {
+    pub fn index_only_scan(
+        &self,
+        stats: RelationStats,
+        selectivity: f64,
+        index_pages: f64,
+        index_tuples: f64,
+    ) -> Cost {
         let selectivity = clamp_selectivity(selectivity);
         let tuples = stats.tuples * selectivity;
-        let index_pages = self.index_pages(stats, selectivity);
-        let index_cost = index_pages * self.random_page_cost + tuples * self.cpu_index_tuple_cost;
+        let index_tuples = index_tuples.max(0.0) * selectivity;
+        let index_pages = self.index_pages_fetched(index_pages, selectivity);
+        let index_cost =
+            index_pages * self.random_page_cost + index_tuples * self.cpu_index_tuple_cost;
         let visibility = tuples * 0.1 * self.cpu_tuple_cost;
         let cpu = tuples * (self.cpu_tuple_cost + self.cpu_operator_cost);
         Cost::new(index_cost, index_cost + visibility + cpu)
@@ -321,13 +338,13 @@ impl CostModel {
 
     /// Costs the index half of a bitmap scan.
     #[must_use]
-    pub fn bitmap_index(&self, stats: RelationStats, selectivity: f64) -> Cost {
+    pub fn bitmap_index(&self, index_pages: f64, index_tuples: f64, selectivity: f64) -> Cost {
         let selectivity = clamp_selectivity(selectivity);
-        let tuples = stats.tuples * selectivity;
-        let index_pages = self.index_pages(stats, selectivity);
+        let index_tuples = index_tuples.max(0.0) * selectivity;
+        let index_pages = self.index_pages_fetched(index_pages, selectivity);
         let total = index_pages * self.random_page_cost
-            + tuples * self.cpu_index_tuple_cost
-            + tuples * self.cpu_operator_cost;
+            + index_tuples * self.cpu_index_tuple_cost
+            + index_tuples * self.cpu_operator_cost;
         Cost::new(index_pages * self.random_page_cost, total)
     }
 

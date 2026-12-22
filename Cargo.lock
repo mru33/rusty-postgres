@@ -29,13 +29,16 @@ dependencies = [
 name = "rusty_client"
 version = "0.1.0"
 dependencies = [
+ "rusty_crypto",
  "rusty_pgwire",
+ "rusty_tls",
 ]
 
 [[package]]
 name = "rusty_columnar"
 version = "0.1.0"
 dependencies = [
+ "rusty_mvcc",
  "rusty_storage",
  "rusty_types",
 ]
@@ -62,6 +65,7 @@ dependencies = [
  "rusty_catalog",
  "rusty_funcs",
  "rusty_mem",
+ "rusty_mvcc",
  "rusty_planner",
  "rusty_types",
 ]
@@ -163,6 +167,8 @@ version = "0.1.0"
 dependencies = [
  "rusty_catalog",
  "rusty_client",
+ "rusty_columnar",
+ "rusty_crypto",
  "rusty_exec",
  "rusty_funcs",
  "rusty_heap",
@@ -172,8 +178,24 @@ dependencies = [
  "rusty_planner",
  "rusty_sql",
  "rusty_storage",
+ "rusty_tls",
  "rusty_types",
  "rusty_wal",
+]
+
+[[package]]
+name = "rusty_spi"
+version = "0.1.0"
+dependencies = [
+ "rusty_catalog",
+ "rusty_exec",
+ "rusty_funcs",
+ "rusty_heap",
+ "rusty_mvcc",
+ "rusty_planner",
+ "rusty_plpgsql",
+ "rusty_sql",
+ "rusty_types",
 ]
 
 [[package]]

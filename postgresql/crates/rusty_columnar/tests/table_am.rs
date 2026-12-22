@@ -632,14 +632,16 @@ fn text_value_filter_works_after_flush() {
 #[test]
 fn footer_roundtrip_and_checksum() {
     let mut delete_vector = DeleteVector::new(3);
-    delete_vector.set(1, true);
+    delete_vector.mark(1, 123);
     let footer = PartFooter {
         version: part::PART_VERSION,
         column_count: 1,
         total_rows: 3,
+        vacuum_horizon: 0,
         row_groups: vec![RowGroupDirectory {
             first_row: 0,
             row_count: 3,
+            mvcc: None,
             chunks: vec![ChunkDescriptor {
                 column: 0,
                 kind: ColumnKind::Int8,

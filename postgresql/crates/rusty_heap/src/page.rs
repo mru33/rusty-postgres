@@ -102,6 +102,26 @@ pub fn with_item_mut<R>(
 /// Returns [`HeapError::Corrupt`] when either index is out of range or the
 /// encoded target offset does not fit the line pointer field.
 pub fn redirect_item(page: &mut Page, from: usize, to: usize) -> Result<(), HeapError> {
+    set_redirect(page, from, to, None)
+}
+
+/// Turns the line pointer at `from` into a redirect stub pointing at `to`,
+/// optionally recording the line pointer of a preserved older tuple version.
+///
+/// The history index is stored in the redirect's length field (`length - 1`),
+/// which PostgreSQL leaves at zero; this heap uses it to keep the previous
+/// version reachable for snapshots that cannot see the new one.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when an index is out of range, the source or
+/// target is unused, or the source would redirect to itself.
+pub fn set_redirect(
+    page: &mut Page,
+    from: usize,
+    to: usize,
+    history: Option<usize>,
+) -> Result<(), HeapError> {
     page.validate()?;
     let count = page.item_count();
     if from >= count || to >= count {
@@ -124,11 +144,109 @@ pub fn redirect_item(page: &mut Page, from: usize, to: usize) -> Result<(), Heap
             "cannot redirect to an unused line pointer".into(),
         ));
     }
+    if let Some(history) = history {
+        if history >= count {
+            return Err(HeapError::Corrupt(format!(
+                "redirect history {history} is out of range ({count} items)"
+            )));
+        }
+        if history == from || history == to {
+            return Err(HeapError::Corrupt(
+                "redirect history aliases the source or target".into(),
+            ));
+        }
+    }
     let target = PAGE_HEADER_SIZE + to * ItemId::SIZE;
     let target = u16::try_from(target)
         .map_err(|_| HeapError::Corrupt("redirect target does not fit 15 bits".into()))?;
-    let id = ItemId::encode(target, 0, LP_REDIRECT)?;
+    let length = history.map_or(0, |history| history as u16 + 1);
+    let id = ItemId::encode(target, length, LP_REDIRECT)?;
     set_item_id(page, from, id)
+}
+
+/// Returns the preserved older version recorded in a redirect, if any.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when the recorded history index is outside
+/// the page.
+pub fn redirect_history(page: &Page, index: usize) -> Result<Option<usize>, HeapError> {
+    let id = page.item_id(index)?;
+    if id.flags() != LP_REDIRECT || id.length() == 0 {
+        return Ok(None);
+    }
+    let history = usize::from(id.length() - 1);
+    if history >= page.item_count() {
+        return Err(HeapError::Corrupt(format!(
+            "redirect history {history} is out of range"
+        )));
+    }
+    Ok(Some(history))
+}
+
+/// A resolved redirect chain: its final tuple and the older versions along
+/// the way, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectChain {
+    /// The final non-redirect line pointer.
+    pub final_index: usize,
+    /// Preserved older versions, oldest first.
+    pub history: Vec<usize>,
+}
+
+/// Follows the redirect chain starting at `index`.
+///
+/// Returns `None` when `index` is not a redirect.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when a target or history pointer is out of
+/// range or the chain loops.
+pub fn redirect_chain(page: &Page, index: usize) -> Result<Option<RedirectChain>, HeapError> {
+    page.validate()?;
+    let count = page.item_count();
+    if index >= count {
+        return Err(HeapError::Corrupt(format!(
+            "line pointer {index} is out of range ({count} items)"
+        )));
+    }
+    if page.item_id(index)?.flags() != LP_REDIRECT {
+        return Ok(None);
+    }
+    let mut current = index;
+    let mut history = Vec::new();
+    for _ in 0..count {
+        let id = page.item_id(current)?;
+        if id.flags() != LP_REDIRECT {
+            return Ok(Some(RedirectChain {
+                final_index: current,
+                history,
+            }));
+        }
+        if id.length() != 0 {
+            let saved = usize::from(id.length() - 1);
+            if saved >= count {
+                return Err(HeapError::Corrupt(format!(
+                    "redirect history {saved} is out of range ({count} items)"
+                )));
+            }
+            history.push(saved);
+        }
+        let raw = usize::from(id.offset());
+        if raw < PAGE_HEADER_SIZE {
+            return Err(HeapError::Corrupt(
+                "redirect target lies inside the page header".into(),
+            ));
+        }
+        let target = (raw - PAGE_HEADER_SIZE) / ItemId::SIZE;
+        if target >= count {
+            return Err(HeapError::Corrupt(format!(
+                "redirect target {target} is out of range ({count} items)"
+            )));
+        }
+        current = target;
+    }
+    Err(HeapError::Corrupt("redirect chain loops".into()))
 }
 
 /// Follows redirect stubs starting at `index` and returns the final line
@@ -267,6 +385,68 @@ pub fn defragment_page(page: &mut Page) -> Result<usize, HeapError> {
     Ok(page.defragment()?)
 }
 
+/// Reclaims holes while preserving every line pointer index.
+///
+/// [`Page::defragment`] drops unused line pointers and renumbers the rest,
+/// which would invalidate TIDs and redirect targets. This helper rebuilds the
+/// page in index order instead: unused slots stay unused, redirect stubs keep
+/// their target offsets, and live payloads are packed together.
+///
+/// # Errors
+///
+/// Returns [`HeapError`] when the page is malformed.
+pub fn compact_page_preserving_indexes(page: &mut Page) -> Result<(), HeapError> {
+    page.validate()?;
+    enum Entry {
+        Unused,
+        Redirect(u16, u16),
+        Item(u8, Vec<u8>),
+    }
+    let count = page.item_count();
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let id = page.item_id(index)?;
+        match id.flags() {
+            LP_UNUSED => entries.push(Entry::Unused),
+            LP_REDIRECT => entries.push(Entry::Redirect(id.offset(), id.length())),
+            flags => entries.push(Entry::Item(flags, page.get_item(index)?.to_vec())),
+        }
+    }
+    let lsn = page.lsn();
+    let flags = page.flags();
+    let prune_xid = page.prune_xid();
+    page.init();
+    page.set_lsn(lsn);
+    page.set_flags(flags);
+    page.set_prune_xid(prune_xid);
+    for entry in entries {
+        match entry {
+            Entry::Unused => {
+                page.insert_item(&[])?;
+                let index = page.item_count() - 1;
+                set_item_id(page, index, ItemId::unused())?;
+            }
+            Entry::Redirect(offset, length) => {
+                page.insert_item(&[])?;
+                let index = page.item_count() - 1;
+                set_item_id(page, index, ItemId::encode(offset, length, LP_REDIRECT)?)?;
+            }
+            Entry::Item(flags, payload) => {
+                let index = page.insert_item(&payload)?;
+                if flags != LP_NORMAL {
+                    let id = page.item_id(index)?;
+                    set_item_id(
+                        page,
+                        index,
+                        ItemId::encode(id.offset(), id.length(), flags)?,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Free bytes left on the page.
 #[must_use]
 pub fn free_space(page: &Page) -> usize {
@@ -276,8 +456,8 @@ pub fn free_space(page: &Page) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        defragment_page, free_space, init_page, item_bytes, prune_page, redirect_item,
-        resolve_item, with_item_mut,
+        defragment_page, free_space, init_page, item_bytes, prune_page, redirect_chain,
+        redirect_history, redirect_item, resolve_item, set_item_id, set_redirect, with_item_mut,
     };
     use crate::error::HeapError;
     use crate::tuple::{decode_header, encode_tuple, overwrite_header};
@@ -414,6 +594,61 @@ mod tests {
         assert_eq!(page.item_id(0).unwrap().flags(), LP_UNUSED);
         assert!(matches!(
             with_item_mut(&mut page, 0, |_| Ok(())),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn redirect_history_is_recorded_and_followed() {
+        let mut page = page_with_tuples(3);
+        set_redirect(&mut page, 0, 2, Some(1)).unwrap();
+        assert_eq!(redirect_history(&page, 0).unwrap(), Some(1));
+        let chain = redirect_chain(&page, 0).unwrap().unwrap();
+        assert_eq!(chain.final_index, 2);
+        assert_eq!(chain.history, vec![1]);
+        assert!(redirect_chain(&page, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn redirect_chain_collects_nested_history() {
+        let mut page = page_with_tuples(5);
+        set_redirect(&mut page, 0, 2, Some(1)).unwrap();
+        set_redirect(&mut page, 2, 4, Some(3)).unwrap();
+        let chain = redirect_chain(&page, 0).unwrap().unwrap();
+        assert_eq!(chain.final_index, 4);
+        assert_eq!(chain.history, vec![1, 3]);
+    }
+
+    #[test]
+    fn bad_redirect_history_is_rejected() {
+        let mut page = page_with_tuples(3);
+        set_redirect(&mut page, 0, 2, Some(1)).unwrap();
+        let bad = rusty_storage::ItemId::encode(
+            page.item_id(2).unwrap().offset(),
+            99,
+            rusty_storage::LP_REDIRECT,
+        )
+        .unwrap();
+        set_item_id(&mut page, 0, bad).unwrap();
+        assert!(matches!(
+            redirect_chain(&page, 0),
+            Err(HeapError::Corrupt(_))
+        ));
+        assert!(matches!(
+            redirect_history(&page, 0),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn set_redirect_rejects_a_bad_history_pointer() {
+        let mut page = page_with_tuples(2);
+        assert!(matches!(
+            set_redirect(&mut page, 0, 1, Some(9)),
+            Err(HeapError::Corrupt(_))
+        ));
+        assert!(matches!(
+            set_redirect(&mut page, 0, 1, Some(0)),
             Err(HeapError::Corrupt(_))
         ));
     }

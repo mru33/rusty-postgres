@@ -1,6 +1,7 @@
 //! The connection and query API.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{Read, Write};
 use std::str;
 
@@ -8,6 +9,7 @@ use rusty_pgwire::{
     encode_cancel_request, encode_flush, encode_password, encode_query, encode_ssl_request,
     encode_startup, encode_sync, encode_terminate,
 };
+use rusty_tls::{CertificateKey, TlsConnector, TlsStream};
 
 use crate::crypto::md5;
 use crate::crypto::scram::{self, ScramClient, ScramError};
@@ -20,6 +22,65 @@ use crate::{ClientError, ClientOptions, SslMode};
 
 /// COPY data is written to the server in chunks of this size.
 const COPY_CHUNK: usize = 64 * 1024;
+
+/// The byte stream under a client connection: plaintext or TLS.
+enum Transport {
+    Plain(Connection),
+    Tls(Box<TlsStream<Connection>>),
+}
+
+impl fmt::Debug for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(connection) => f.debug_tuple("Plain").field(connection).finish(),
+            Self::Tls(_) => f.write_str("Tls(..)"),
+        }
+    }
+}
+
+impl Transport {
+    fn set_timeout(&self, timeout: Option<std::time::Duration>) -> Result<(), ClientError> {
+        match self {
+            Self::Plain(connection) => connection.set_timeout(timeout),
+            Self::Tls(stream) => stream.get_ref().set_timeout(timeout),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Plain(connection) => connection.shutdown(),
+            Self::Tls(stream) => {
+                let _ = stream.close();
+                stream.get_ref().shutdown();
+            }
+        }
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(connection) => connection.read(buffer),
+            Self::Tls(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(connection) => connection.write(buffer),
+            Self::Tls(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(connection) => connection.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
 
 /// Values needed to send a `CancelRequest` for this connection.
 ///
@@ -45,7 +106,7 @@ pub struct Statement {
 /// A connection to a PostgreSQL-compatible server.
 #[derive(Debug)]
 pub struct Client {
-    stream: Connection,
+    stream: Transport,
     target: Target,
     parameters: BTreeMap<String, String>,
     cancel_token: Option<CancelToken>,
@@ -55,15 +116,38 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects, negotiates optional SSL, starts up and authenticates.
+    /// Connects, negotiates optional TLS, starts up and authenticates.
     ///
     /// TCP is used unless `host` is an absolute path, which selects a
-    /// Unix-domain socket on Unix. `sslmode` controls the `SSLRequest`
-    /// handshake; TLS itself is not implemented, so a server that answers
-    /// `'S'` makes this return [`ClientError::Unsupported`].
+    /// Unix-domain socket on Unix. The startup parameters and authentication
+    /// exchange always happen after any TLS handshake.
+    ///
+    /// # TLS modes
+    ///
+    /// - [`SslMode::Disable`] never sends `SSLRequest`.
+    /// - [`SslMode::Prefer`] asks for TLS and continues in plaintext when the
+    ///   server answers `'N'`.
+    /// - [`SslMode::Require`] fails when the server answers `'N'`.
+    /// - [`SslMode::VerifyCa`] and [`SslMode::VerifyFull`] also fail on `'N'`
+    ///   and require [`ClientOptions::sslrootcert`].
+    ///
+    /// When the server answers `'S'` and a CA bundle is configured, the
+    /// server certificate chain and host name are validated. Without a CA
+    /// bundle the client uses `rusty_tls`'s anonymous fallback: the handshake
+    /// is still encrypted and integrity-protected, but the server is not
+    /// authenticated, so it is only appropriate on an already-trusted
+    /// channel. A certificate-bearing server needs a CA bundle.
+    ///
+    /// For Unix sockets the TLS server name is `localhost`; for TCP it is
+    /// [`ClientOptions::host`].
     pub fn connect(options: ClientOptions) -> Result<Self, ClientError> {
         let target = Target::from_options(&options);
-        let stream = target.connect()?;
+        let connection = target.connect()?;
+        if options.connect_timeout.is_some() {
+            connection.set_timeout(options.connect_timeout)?;
+        }
+        let stream = negotiate_tls(connection, &options)?;
+
         let mut client = Self {
             stream,
             target,
@@ -74,9 +158,6 @@ impl Client {
             notifications: Vec::new(),
         };
 
-        if options.connect_timeout.is_some() {
-            client.stream.set_timeout(options.connect_timeout)?;
-        }
         let startup = client.startup(&options);
         // The connect timeout only covers connection and startup, like libpq.
         let cleared = client.stream.set_timeout(None);
@@ -86,33 +167,6 @@ impl Client {
     }
 
     fn startup(&mut self, options: &ClientOptions) -> Result<(), ClientError> {
-        if options.sslmode != SslMode::Disable {
-            self.send(&encode_ssl_request())?;
-            let mut answer = [0u8; 1];
-            self.stream
-                .read_exact(&mut answer)
-                .map_err(ClientError::from_io)?;
-            match answer[0] {
-                b'N' => {
-                    if options.sslmode == SslMode::Require {
-                        return Err(ClientError::Unsupported(
-                            "sslmode=require but the server does not support SSL".to_owned(),
-                        ));
-                    }
-                }
-                b'S' => {
-                    return Err(ClientError::Unsupported(
-                        "the server requested TLS, which this client does not implement".to_owned(),
-                    ));
-                }
-                other => {
-                    return Err(ClientError::Protocol(format!(
-                        "invalid SSLRequest response byte {other:#04x}"
-                    )));
-                }
-            }
-        }
-
         let database = options.database.as_deref().unwrap_or(&options.user);
         let mut parameters = vec![("user", options.user.as_str()), ("database", database)];
         if let Some(application_name) = options.application_name.as_deref() {
@@ -735,6 +789,110 @@ impl Client {
 
     fn read_message(&mut self) -> Result<BackendMessage, ClientError> {
         protocol::read_backend_message(&mut self.stream)
+    }
+}
+
+/// Negotiates TLS according to `sslmode`, returning the transport to use.
+fn negotiate_tls(
+    mut connection: Connection,
+    options: &ClientOptions,
+) -> Result<Transport, ClientError> {
+    if options.sslmode == SslMode::Disable {
+        return Ok(Transport::Plain(connection));
+    }
+
+    connection
+        .write_all(&encode_ssl_request())
+        .map_err(ClientError::from_io)?;
+    connection.flush().map_err(ClientError::from_io)?;
+    let mut answer = [0u8; 1];
+    connection
+        .read_exact(&mut answer)
+        .map_err(ClientError::from_io)?;
+
+    match answer[0] {
+        b'N' => {
+            if options.sslmode == SslMode::Prefer {
+                Ok(Transport::Plain(connection))
+            } else {
+                Err(ClientError::Unsupported(format!(
+                    "sslmode={} but the server does not support SSL",
+                    sslmode_name(options.sslmode)
+                )))
+            }
+        }
+        b'S' => {
+            if matches!(options.sslmode, SslMode::VerifyCa | SslMode::VerifyFull)
+                && options.sslrootcert.is_none()
+            {
+                return Err(ClientError::Tls(format!(
+                    "sslmode={} requires sslrootcert",
+                    sslmode_name(options.sslmode)
+                )));
+            }
+            let ca = load_ca_bundle(options)?;
+            // The material is validated here; the connector has no client
+            // authentication parameter to send it with.
+            let _identity = load_client_identity(options)?;
+            let server_name = tls_server_name(options);
+            let stream = TlsConnector::connect(connection, &server_name, ca.as_deref())?;
+            Ok(Transport::Tls(Box::new(stream)))
+        }
+        other => Err(ClientError::Protocol(format!(
+            "invalid SSLRequest response byte {other:#04x}"
+        ))),
+    }
+}
+
+fn sslmode_name(mode: SslMode) -> &'static str {
+    match mode {
+        SslMode::Disable => "disable",
+        SslMode::Prefer => "prefer",
+        SslMode::Require => "require",
+        SslMode::VerifyCa => "verify-ca",
+        SslMode::VerifyFull => "verify-full",
+    }
+}
+
+/// The name sent as SNI and checked against the server certificate.
+fn tls_server_name(options: &ClientOptions) -> String {
+    if options.host.starts_with('/') {
+        "localhost".to_owned()
+    } else {
+        options.host.clone()
+    }
+}
+
+/// Reads the configured PEM CA bundle.
+pub(crate) fn load_ca_bundle(options: &ClientOptions) -> Result<Option<Vec<u8>>, ClientError> {
+    options
+        .sslrootcert
+        .as_deref()
+        .map(|path| {
+            std::fs::read(path)
+                .map_err(|error| ClientError::Tls(format!("cannot read sslrootcert: {error}")))
+        })
+        .transpose()
+}
+
+/// Loads and validates a client certificate chain and private key.
+pub(crate) fn load_client_identity(
+    options: &ClientOptions,
+) -> Result<Option<CertificateKey>, ClientError> {
+    match (&options.sslcert, &options.sslkey) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => {
+            let certificate = std::fs::read_to_string(cert)
+                .map_err(|error| ClientError::Tls(format!("cannot read sslcert: {error}")))?;
+            let key = std::fs::read_to_string(key)
+                .map_err(|error| ClientError::Tls(format!("cannot read sslkey: {error}")))?;
+            CertificateKey::from_pem(&certificate, &key)
+                .map(Some)
+                .map_err(ClientError::from)
+        }
+        _ => Err(ClientError::Tls(
+            "sslcert and sslkey must be set together".to_owned(),
+        )),
     }
 }
 

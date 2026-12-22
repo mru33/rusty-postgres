@@ -3,6 +3,7 @@
 pub(crate) mod aggregate;
 pub(crate) mod dml;
 pub(crate) mod filter;
+pub(crate) mod index;
 pub(crate) mod join;
 pub(crate) mod limit;
 pub(crate) mod project;

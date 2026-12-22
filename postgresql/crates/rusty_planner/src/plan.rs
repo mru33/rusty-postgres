@@ -331,6 +331,10 @@ pub struct HashJoin {
     pub hash_condition: Vec<(Expr, Expr)>,
     /// Conditions evaluated after the hash match.
     pub join_filter: Option<Expr>,
+    /// Whether this anti join implements the null-aware `NOT IN` test: drop
+    /// outer rows with a NULL key and return nothing when the inner side has
+    /// a NULL key.
+    pub null_aware: bool,
     /// Output schema.
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.

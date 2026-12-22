@@ -6,15 +6,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+use crate::cancel::QueryRegistry;
 use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::error::{Error, Result};
 use crate::http::{Method, Request, Response, read_request};
 use crate::json::Value;
 use crate::middleware::{Csrf, Middleware, RequestId, SecurityHeaders, SessionMiddleware};
+use crate::profile_file::FileProfileStore;
 use crate::profiles::{
     ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore, SecretCipher,
 };
+use crate::ratelimit::{LoginAuditLog, LoginRateLimiter};
 use crate::router::Router;
 use crate::session::{Session, SessionStore};
 use crate::ui::UiAssets;
@@ -61,23 +64,45 @@ pub struct AppServices {
     pub credentials: Option<Credentials>,
     /// UI asset source (Angular build or embedded shell).
     pub ui: Arc<UiAssets>,
+    /// Running queries that can be cancelled.
+    pub queries: Arc<QueryRegistry>,
+    /// Login attempt limiter.
+    pub login_limiter: Arc<LoginRateLimiter>,
+    /// Failed-login audit records.
+    pub login_audit: Arc<LoginAuditLog>,
     /// Instant the process started, used for uptime reporting.
     pub started: Instant,
 }
 
 impl AppServices {
-    /// Creates the default service set: in-memory profiles, the
-    /// `rusty_client` connector, an authenticated profile cipher, a PBKDF2
-    /// verifier and no fixed credentials.
+    /// Creates the default in-memory service set.
     pub fn new() -> Self {
         let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::from_env());
+        let profiles: Arc<dyn ProfileStore> =
+            Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher)));
+        Self::with_profiles(cipher, profiles)
+    }
+
+    /// Creates services backed by the file store selected by
+    /// `PGADMIN_PROFILES` (or the default file).
+    pub fn from_env() -> Result<Self> {
+        let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::from_env());
+        let profiles: Arc<dyn ProfileStore> =
+            Arc::new(FileProfileStore::from_env(Arc::clone(&cipher))?);
+        Ok(Self::with_profiles(cipher, profiles))
+    }
+
+    fn with_profiles(cipher: Arc<dyn SecretCipher>, profiles: Arc<dyn ProfileStore>) -> Self {
         Self {
             sessions: Arc::new(SessionStore::with_default_ttl()),
-            profiles: Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher))),
+            profiles,
             connector: Arc::new(PgConnector::new(cipher, ConnectorConfig::default())),
             verifier: Arc::new(Pbkdf2Verifier::default()),
             credentials: None,
             ui: Arc::new(UiAssets::from_env()),
+            queries: Arc::new(QueryRegistry::new()),
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+            login_audit: Arc::new(LoginAuditLog::default()),
             started: Instant::now(),
         }
     }
@@ -111,6 +136,12 @@ impl App {
         Self::with_services(AppServices::new())
     }
 
+    /// Builds the app with file-backed profile storage selected by the
+    /// environment.
+    pub fn from_env() -> Result<Self> {
+        Ok(Self::with_services(AppServices::from_env()?))
+    }
+
     /// Builds the app with caller-provided services.
     pub fn with_services(services: AppServices) -> Self {
         let angular = services.ui.is_directory();
@@ -135,8 +166,18 @@ impl App {
         router.add(Method::Post, "/api/servers", |request, services| {
             create_server(request, services)
         });
+        router.add(Method::Put, "/api/servers/:id", |request, services| {
+            update_server(request, services)
+        });
+        router.add(Method::Delete, "/api/servers/:id", |request, services| {
+            delete_server(request, services)
+        });
+        router.add(Method::Post, "/api/servers/:id/test", test_server);
         router.add(Method::Post, "/api/query", |request, services| {
             run_query(request, services)
+        });
+        router.add(Method::Post, "/api/query/cancel", |request, services| {
+            cancel_query(request, services)
         });
 
         Self {
@@ -317,23 +358,38 @@ fn login(request: &Request, services: &AppServices) -> Result<Response> {
     if username.is_empty() || password.is_empty() {
         return Err(Error::bad_request("username and password are required"));
     }
+    let ip = client_ip(request);
+    services.login_limiter.check(&ip, username)?;
+
     if let Some(credentials) = &services.credentials {
         let user_matches = constant_time_eq(username.as_bytes(), credentials.username.as_bytes());
         let password_matches = services
             .verifier
             .verify(password, &credentials.password_hash);
         if !(user_matches && password_matches) {
+            services
+                .login_audit
+                .record(&ip, username, "invalid credentials");
             return Err(Error::unauthorized("invalid credentials"));
         }
     }
+    services.login_limiter.record_success(&ip, username);
+
     let session = services.sessions.create(username);
-    let cookie = session.cookie_header(services.sessions.ttl());
+    let cookie = session.cookie_header(services.sessions.cookie_ttl());
     let value = Value::object([
         ("authenticated", Value::from(true)),
         ("csrf_token", Value::from(session.csrf.as_str())),
         ("expires_in", Value::from(session.remaining().as_secs())),
     ]);
     Ok(Response::json(200, &value).header("Set-Cookie", cookie))
+}
+
+fn client_ip(request: &Request) -> String {
+    request
+        .peer_addr
+        .map(|address| address.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn logout(request: &Request, services: &AppServices) -> Result<Response> {
@@ -356,34 +412,58 @@ fn list_servers(services: &AppServices) -> Result<Response> {
 
 fn create_server(request: &Request, services: &AppServices) -> Result<Response> {
     let body = parse_json_body(request)?;
-    let port = match body.get("port").and_then(Value::as_u64) {
-        Some(port) if (1..=65535).contains(&port) => port as u16,
-        Some(_) => return Err(Error::bad_request("port must be between 1 and 65535")),
-        None => 5432,
-    };
-    let profile = NewProfile {
-        name: required_str(&body, "name")?.to_owned(),
-        host: required_str(&body, "host")?.to_owned(),
-        port,
-        user: required_str(&body, "user")?.to_owned(),
-        database: required_str(&body, "database")?.to_owned(),
-        password: body
-            .get("password")
-            .and_then(Value::as_str)
-            .filter(|password| !password.is_empty())
-            .map(str::to_owned),
-        read_only: body
-            .get("read_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-    };
+    let profile = profile_from_body(&body)?;
     let stored = services.profiles.create(profile)?;
     Ok(Response::json(201, &stored.to_json()))
 }
 
+fn update_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let id = param_id(request)?;
+    let body = parse_json_body(request)?;
+    let profile = profile_from_body(&body)?;
+    let stored = services.profiles.update(id, profile)?;
+    Ok(Response::json(200, &stored.to_json()))
+}
+
+fn delete_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let id = param_id(request)?;
+    if services.profiles.delete(id)? {
+        Ok(Response::empty(204))
+    } else {
+        Err(Error::not_found("server profile not found"))
+    }
+}
+
+fn test_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let id = param_id(request)?;
+    let profile = services
+        .profiles
+        .get(id)
+        .ok_or_else(|| Error::not_found("server profile not found"))?;
+    match services.connector.test_connection(&profile) {
+        Ok(version) => Ok(Response::json(
+            200,
+            &Value::object([
+                ("ok", Value::from(true)),
+                ("server_version", Value::from(version)),
+            ]),
+        )),
+        Err(error) => {
+            let mut fields = vec![
+                ("ok".to_owned(), Value::from(false)),
+                ("error".to_owned(), Value::from(error.message())),
+            ];
+            if let Some(code) = error.code() {
+                fields.push(("sqlstate".to_owned(), Value::from(code)));
+            }
+            Ok(Response::json(error.status(), &Value::object(fields)))
+        }
+    }
+}
+
 fn run_query(request: &Request, services: &AppServices) -> Result<Response> {
     let body = parse_json_body(request)?;
-    let server_id = body
+    let profile_id = body
         .get("profile_id")
         .and_then(profile_id)
         .ok_or_else(|| Error::bad_request("profile_id is required"))?;
@@ -396,10 +476,71 @@ fn run_query(request: &Request, services: &AppServices) -> Result<Response> {
     }
     let profile = services
         .profiles
-        .get(server_id)
+        .get(profile_id)
         .ok_or_else(|| Error::not_found("server profile not found"))?;
-    let result = services.connector.execute(&profile, sql)?;
+    let user = request
+        .session
+        .as_ref()
+        .map(|session| session.user.clone())
+        .unwrap_or_default();
+    let cancel = services.queries.register(&request.request_id, &user);
+    let outcome = services.connector.execute(&profile, sql, &cancel);
+    services.queries.finish(&request.request_id, &user);
+    let result = outcome?;
     Ok(Response::json(200, &result.to_json()))
+}
+
+fn cancel_query(request: &Request, services: &AppServices) -> Result<Response> {
+    let body = parse_json_body(request)?;
+    let request_id = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::bad_request("request_id is required"))?;
+    let user = request
+        .session
+        .as_ref()
+        .map(|session| session.user.as_str())
+        .unwrap_or("");
+    if services.queries.cancel(request_id, user) {
+        Ok(Response::json(
+            200,
+            &Value::object([("cancelled", Value::from(true))]),
+        ))
+    } else {
+        Err(Error::not_found("query not found"))
+    }
+}
+
+fn profile_from_body(body: &Value) -> Result<NewProfile> {
+    let port = match body.get("port").and_then(Value::as_u64) {
+        Some(port) if (1..=65535).contains(&port) => port as u16,
+        Some(_) => return Err(Error::bad_request("port must be between 1 and 65535")),
+        None => 5432,
+    };
+    Ok(NewProfile {
+        name: required_str(body, "name")?.to_owned(),
+        host: required_str(body, "host")?.to_owned(),
+        port,
+        user: required_str(body, "user")?.to_owned(),
+        database: required_str(body, "database")?.to_owned(),
+        password: body
+            .get("password")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        read_only: body
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+fn param_id(request: &Request) -> Result<u64> {
+    request
+        .params
+        .get("id")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| Error::bad_request("invalid profile id"))
 }
 
 fn profile_id(value: &Value) -> Option<u64> {

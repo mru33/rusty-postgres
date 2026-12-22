@@ -17,6 +17,10 @@ pub trait SecretCipher: Send + Sync {
     fn seal(&self, plaintext: &str) -> Result<String>;
     /// Opens a sealed secret.
     fn open(&self, sealed: &str) -> Result<String>;
+    /// Checks that a sealed value is well formed without decrypting it.
+    fn validate(&self, sealed: &str) -> Result<()> {
+        self.open(sealed).map(|_| ())
+    }
 }
 
 /// A stored connection profile.
@@ -36,6 +40,29 @@ pub struct ConnectionProfile {
 }
 
 impl ConnectionProfile {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        id: u64,
+        name: String,
+        host: String,
+        port: u16,
+        user: String,
+        database: String,
+        sealed_password: Option<String>,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            host,
+            port,
+            user,
+            database,
+            sealed_password,
+            read_only,
+        }
+    }
+
     /// Numeric profile id.
     pub fn id(&self) -> u64 {
         self.id
@@ -217,6 +244,13 @@ pub trait ProfileStore: Send + Sync {
     fn get(&self, id: u64) -> Option<ConnectionProfile>;
     /// Validates, seals and stores a new profile.
     fn create(&self, profile: NewProfile) -> Result<ConnectionProfile>;
+    /// Replaces an existing profile.
+    ///
+    /// A `password` of `None` keeps the stored password, `Some("")` clears it
+    /// and a non-empty value replaces it.
+    fn update(&self, id: u64, profile: NewProfile) -> Result<ConnectionProfile>;
+    /// Deletes a profile, returning whether it existed.
+    fn delete(&self, id: u64) -> Result<bool>;
 }
 
 /// In-memory [`ProfileStore`] implementation.
@@ -273,6 +307,8 @@ impl ProfileStore for InMemoryProfileStore {
 
     fn create(&self, profile: NewProfile) -> Result<ConnectionProfile> {
         profile.validate()?;
+        let mut guard = self.lock();
+        ensure_unique_name(&guard, profile.name.trim(), None)?;
         let sealed_password = match &profile.password {
             Some(password) if !password.is_empty() => Some(self.cipher.seal(password)?),
             _ => None,
@@ -287,7 +323,66 @@ impl ProfileStore for InMemoryProfileStore {
             sealed_password,
             read_only: profile.read_only,
         };
-        self.lock().push(stored.clone());
+        guard.push(stored.clone());
         Ok(stored)
+    }
+
+    fn update(&self, id: u64, profile: NewProfile) -> Result<ConnectionProfile> {
+        profile.validate()?;
+        let mut guard = self.lock();
+        ensure_unique_name(&guard, profile.name.trim(), Some(id))?;
+        let index = guard
+            .iter()
+            .position(|existing| existing.id == id)
+            .ok_or_else(|| Error::not_found("server profile not found"))?;
+        let sealed_password = seal_update(&self.cipher, &profile, &guard[index])?;
+        let updated = ConnectionProfile {
+            id,
+            name: profile.name.trim().to_owned(),
+            host: profile.host.trim().to_owned(),
+            port: profile.port,
+            user: profile.user.trim().to_owned(),
+            database: profile.database.trim().to_owned(),
+            sealed_password,
+            read_only: profile.read_only,
+        };
+        guard[index] = updated.clone();
+        Ok(updated)
+    }
+
+    fn delete(&self, id: u64) -> Result<bool> {
+        let mut guard = self.lock();
+        let before = guard.len();
+        guard.retain(|profile| profile.id != id);
+        Ok(guard.len() != before)
+    }
+}
+
+pub(crate) fn ensure_unique_name(
+    profiles: &[ConnectionProfile],
+    name: &str,
+    except_id: Option<u64>,
+) -> Result<()> {
+    let conflict = profiles
+        .iter()
+        .any(|profile| Some(profile.id) != except_id && profile.name.eq_ignore_ascii_case(name));
+    if conflict {
+        return Err(Error::new(
+            409,
+            "a connection profile with that name already exists",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn seal_update(
+    cipher: &Arc<dyn SecretCipher>,
+    input: &NewProfile,
+    existing: &ConnectionProfile,
+) -> Result<Option<String>> {
+    match &input.password {
+        None => Ok(existing.sealed_password.clone()),
+        Some(password) if password.is_empty() => Ok(None),
+        Some(password) => cipher.seal(password).map(Some),
     }
 }

@@ -23,7 +23,11 @@
 //! - [`connector`]: the [`DatabaseConnector`] seam and its `rusty_client`
 //!   implementation, [`PgConnector`].
 //! - [`profiles`]: connection profiles behind a [`ProfileStore`] trait.
+//! - [`profile_file`]: file-backed profiles with atomic JSON writes.
 //! - [`app`]: the concrete [`App`] wiring the routes and middleware together.
+//!
+//! `App::new` uses in-memory profiles; `App::from_env` loads them from
+//! `PGADMIN_PROFILES` (or `pgadmin-profiles.json` in the working directory).
 //!
 //! ## Running the server
 //!
@@ -43,6 +47,7 @@
 pub mod app;
 pub mod assets;
 pub mod auth;
+pub mod cancel;
 pub mod cipher;
 pub mod connector;
 pub mod error;
@@ -50,8 +55,10 @@ pub mod hex;
 pub mod http;
 pub mod json;
 pub mod middleware;
+pub mod profile_file;
 pub mod profiles;
 pub mod random;
+pub mod ratelimit;
 pub mod readonly;
 pub mod router;
 pub mod session;
@@ -61,11 +68,14 @@ pub mod ui;
 
 pub use app::{App, AppServices, Credentials};
 pub use auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+pub use cancel::{CancelFlag, QueryRegistry};
 pub use cipher::AeadCipher;
 pub use connector::{ConnectorConfig, DatabaseConnector, PgConnector, QueryColumn, QueryResult};
 pub use error::{Error, Result};
 pub use http::{Method, Request, Response};
+pub use profile_file::FileProfileStore;
 pub use profiles::{ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore};
+pub use ratelimit::{LoginAuditLog, LoginAuditRecord, LoginRateLimiter};
 pub use router::Router;
 pub use session::{Session, SessionStore};
 pub use ui::UiAssets;

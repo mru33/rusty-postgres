@@ -22,11 +22,18 @@ pub(crate) trait EvalContext {
     fn parameter(&self, index: u32) -> Option<Datum>;
     /// The function registry used for operators and calls.
     fn registry(&self) -> &Registry;
+
+    /// Resolves and runs a function that the registry does not provide.
+    ///
+    /// Returns `None` when no resolver handles the call.
+    fn call_function(&mut self, name: &str, args: &[Datum]) -> Option<Result<Datum>> {
+        let _ = (name, args);
+        None
+    }
 }
 
 /// Evaluates an expression to a single datum.
-pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
-    let registry = context.registry();
+pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum> {
     match &expr.kind {
         ExprKind::ColumnRef(reference) => {
             let parts: Vec<String> = reference
@@ -50,7 +57,7 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
         }),
         ExprKind::Unary { op, expr } => {
             let value = eval(expr, context)?;
-            unary_op(*op, &value, registry)
+            unary_op(*op, &value, context.registry())
         }
         ExprKind::Binary { op, left, right } => binary_expr(op, left, right, context),
         ExprKind::IsNull { expr, negated } => {
@@ -90,7 +97,10 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
                 (Datum::Null, Datum::Null) => true,
                 (Datum::Null, _) | (_, Datum::Null) => false,
                 _ => matches!(
-                    registry.call("eq", &[left, right]).map_err(func_error)?,
+                    context
+                        .registry()
+                        .call("eq", &[left, right])
+                        .map_err(func_error)?,
                     Datum::Bool(true)
                 ),
             };
@@ -106,8 +116,10 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
             let value = eval(expr, context)?;
             let low = eval(low, context)?;
             let high = eval(high, context)?;
-            let lower = compare(registry, &value, &low)?.map(|order| order != Ordering::Less);
-            let upper = compare(registry, &value, &high)?.map(|order| order != Ordering::Greater);
+            let lower =
+                compare(context.registry(), &value, &low)?.map(|order| order != Ordering::Less);
+            let upper =
+                compare(context.registry(), &value, &high)?.map(|order| order != Ordering::Greater);
             let result = three_and(lower, upper).map(|inside| inside != *negated);
             Ok(option_bool(result))
         }
@@ -120,7 +132,7 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
             let mut saw_null = false;
             for item in list {
                 let candidate = eval(item, context)?;
-                match compare(registry, &value, &candidate)? {
+                match compare(context.registry(), &value, &candidate)? {
                     Some(Ordering::Equal) => return Ok(Datum::Bool(!*negated)),
                     None => saw_null = true,
                     Some(_) => {}
@@ -180,7 +192,8 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
             let equal = match (&left, &right) {
                 (Datum::Null, _) | (_, Datum::Null) => false,
                 _ => matches!(
-                    registry
+                    context
+                        .registry()
                         .call("eq", &[left.clone(), right])
                         .map_err(func_error)?,
                     Datum::Bool(true)
@@ -199,7 +212,8 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
                 best = Some(match best {
                     None => value,
                     Some(current) => {
-                        let order = compare(registry, &value, &current)?.unwrap_or(Ordering::Equal);
+                        let order = compare(context.registry(), &value, &current)?
+                            .unwrap_or(Ordering::Equal);
                         let take = if greatest {
                             order == Ordering::Greater
                         } else {
@@ -226,7 +240,17 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
                     FunctionArg::Expr(expr) => args.push(eval(expr, context)?),
                 }
             }
-            registry.call(&name, &args).map_err(func_error)
+            let outcome = context.registry().call(&name, &args);
+            match outcome {
+                Ok(value) => Ok(value),
+                Err(rusty_funcs::FuncError::UndefinedFunction { .. }) => {
+                    match context.call_function(&name, &args) {
+                        Some(result) => result,
+                        None => Err(undefined_function_error(&name, &args)),
+                    }
+                }
+                Err(error) => Err(func_error(error)),
+            }
         }
         ExprKind::Nested(inner) => eval(inner, context),
         ExprKind::Array(items) => {
@@ -295,7 +319,7 @@ pub(crate) fn eval(expr: &Expr, context: &impl EvalContext) -> Result<Datum> {
 }
 
 /// Evaluates a `CASE` expression.
-fn eval_case(case: &CaseExpr, context: &impl EvalContext) -> Result<Datum> {
+fn eval_case(case: &CaseExpr, context: &mut impl EvalContext) -> Result<Datum> {
     let operand = match &case.operand {
         Some(operand) => Some(eval(operand, context)?),
         None => None,
@@ -336,7 +360,7 @@ fn binary_expr(
     op: &BinaryOp,
     left: &Expr,
     right: &Expr,
-    context: &impl EvalContext,
+    context: &mut impl EvalContext,
 ) -> Result<Datum> {
     match op {
         BinaryOp::And => {
@@ -567,6 +591,15 @@ fn unsupported() -> PlpgsqlError {
     PlpgsqlError::new(
         sqlstate::FEATURE_NOT_SUPPORTED,
         "this expression form is not supported in PL/pgSQL",
+    )
+}
+
+/// Returns the `42883` error for a function call with no matching signature.
+fn undefined_function_error(name: &str, args: &[Datum]) -> PlpgsqlError {
+    let types: Vec<&str> = args.iter().map(Datum::type_name).collect();
+    PlpgsqlError::new(
+        sqlstate::UNDEFINED_FUNCTION,
+        format!("function {name}({}) does not exist", types.join(", ")),
     )
 }
 

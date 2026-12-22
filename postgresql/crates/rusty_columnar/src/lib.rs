@@ -45,11 +45,14 @@ pub mod varint;
 pub use bitmap::DeleteVector;
 pub use column::{ColumnKind, Recipe, ZoneMap, ZoneValue};
 pub use error::{CodecError, TableError};
-pub use part::{ChunkDescriptor, ColumnStats, Part, PartFooter, PartStats, RowGroupDirectory};
+pub use part::{
+    ChunkDescriptor, ColumnStats, MvccChunks, Part, PartFooter, PartStats, RowGroupDirectory,
+};
 pub use predicate::Predicate;
 pub use table::{
-    AnalyzeStats, ColumnAnalysis, ColumnarTable, CompactionStats, Row, RowBatch, RowId,
-    ScanRequest, ScanStats, TableAm, TableOptions, TableScan, VacuumStats,
+    AnalyzeStats, ColumnAnalysis, ColumnarTable, CompactionStats, MvccScan, MvccVacuumStats, Row,
+    RowBatch, RowId, RowVersion, ScanRequest, ScanStats, TableAm, TableOptions, TableScan,
+    VacuumStats,
 };
 
 /// Largest number of values a decoder will materialize for one call.

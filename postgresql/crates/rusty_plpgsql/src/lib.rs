@@ -38,9 +38,12 @@
 //! Declarations may name SQL types, `%TYPE` and `%ROWTYPE` (resolved as a text
 //! stub and a record respectively), `record`, `refcursor` and `ALIAS FOR`.
 //! Exception handlers accept `WHEN OTHERS`, named conditions, `SQLSTATE`
-//! codes and `OR`-combined condition lists. Not yet supported: subqueries in
-//! expressions, array slicing assignment, `FOREACH ... SLICE`, and
-//! `OPEN cursor(arguments)`.
+//! codes and `OR`-combined condition lists. Nested PL/pgSQL calls go through a
+//! [`FunctionResolver`]: [`PlpgsqlFunction::call`] installs a no-op resolver,
+//! while [`PlpgsqlFunction::call_with_resolver`] and
+//! [`PlpgsqlFunction::call_with_resolver_dyn`] accept a schema-backed one.
+//! Unsupported constructs: subqueries in expressions, array slicing
+//! assignment, `FOREACH ... SLICE`, and `OPEN cursor(arguments)`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -51,6 +54,7 @@ mod eval;
 mod exec;
 mod memory_spi;
 mod parser;
+mod resolver;
 mod spi;
 mod types;
 mod value;
@@ -58,7 +62,8 @@ mod value;
 pub use error::{PlpgsqlError, Result, sqlstate};
 pub use exec::{
     CallResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITERATIONS, Notice, NoticeLevel, ParamDef,
-    PlpgsqlFunction,
+    ParamMode, PlpgsqlFunction,
 };
 pub use memory_spi::MemorySpi;
+pub use resolver::{FunctionResolver, FunctionSignature};
 pub use spi::{Spi, SpiError, SpiPlan, SpiResult, SpiSavepoint};

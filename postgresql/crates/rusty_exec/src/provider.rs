@@ -5,13 +5,14 @@
 //! [`InMemoryTable`] implements both over a shared `Vec<Vec<Datum>>` and is
 //! used by the tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rusty_planner::plan::PlanColumn;
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
+use crate::index::Tid;
 use crate::vector::Batch;
 
 /// A cursor over the rows of a table, producing batches of a bounded size.
@@ -39,6 +40,27 @@ pub trait TableProvider {
     ///
     /// Returns [`ExecError`] when the scan cannot be started.
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError>;
+
+    /// Fetches heap rows by tuple location, in the given order.
+    ///
+    /// `None` marks a tuple that is no longer visible. Providers that do not
+    /// support random access return [`ExecError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the heap cannot be read.
+    fn fetch(&self, tids: &[Tid]) -> Result<Vec<Option<Vec<Datum>>>, ExecError> {
+        let _ = tids;
+        Err(ExecError::Unsupported(
+            "this table provider does not support tuple fetches".into(),
+        ))
+    }
+
+    /// Returns `true` when the visibility map marks every page all-visible, so
+    /// an index-only scan can skip heap fetches for visibility.
+    fn visibility_map_all_visible(&self) -> bool {
+        false
+    }
 }
 
 /// A destination for `INSERT`, `UPDATE` and `DELETE`.
@@ -73,10 +95,23 @@ pub trait TableSink {
 }
 
 /// The mutable state shared by every clone of an [`InMemoryTable`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TableData {
     schema: Vec<PlanColumn>,
     rows: Vec<Vec<Datum>>,
+    fetch_count: Cell<usize>,
+    all_visible: bool,
+}
+
+impl Default for TableData {
+    fn default() -> Self {
+        Self {
+            schema: Vec::new(),
+            rows: Vec::new(),
+            fetch_count: Cell::new(0),
+            all_visible: true,
+        }
+    }
 }
 
 /// A simple in-memory table implementing both [`TableProvider`] and
@@ -97,6 +132,8 @@ impl InMemoryTable {
             inner: Rc::new(RefCell::new(TableData {
                 schema,
                 rows: Vec::new(),
+                fetch_count: Cell::new(0),
+                all_visible: true,
             })),
         }
     }
@@ -149,6 +186,22 @@ impl InMemoryTable {
         data.rows.push(row);
         Ok(())
     }
+
+    /// Returns how many tuples have been fetched by heap lookups.
+    #[must_use]
+    pub fn fetch_count(&self) -> usize {
+        self.inner.borrow().fetch_count.get()
+    }
+
+    /// Resets the heap-fetch counter.
+    pub fn reset_fetch_count(&self) {
+        self.inner.borrow().fetch_count.set(0);
+    }
+
+    /// Sets whether the visibility map reports every page all-visible.
+    pub fn set_all_visible(&self, all_visible: bool) {
+        self.inner.borrow_mut().all_visible = all_visible;
+    }
 }
 
 /// The cursor returned by [`InMemoryTable::scan`].
@@ -187,6 +240,23 @@ impl TableProvider for InMemoryTable {
             position: 0,
             batch_size,
         }))
+    }
+
+    fn fetch(&self, tids: &[Tid]) -> Result<Vec<Option<Vec<Datum>>>, ExecError> {
+        let data = self.inner.borrow();
+        data.fetch_count.set(data.fetch_count.get() + tids.len());
+        Ok(tids
+            .iter()
+            .map(|tid| {
+                usize::try_from(tid.raw())
+                    .ok()
+                    .and_then(|index| data.rows.get(index).cloned())
+            })
+            .collect())
+    }
+
+    fn visibility_map_all_visible(&self) -> bool {
+        self.inner.borrow().all_visible
     }
 }
 

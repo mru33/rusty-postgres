@@ -18,6 +18,7 @@ use crate::ast::{
 use crate::error::{PlpgsqlError, Result, sqlstate};
 use crate::eval::{EvalContext, eval};
 use crate::parser::parse_program;
+use crate::resolver::{FunctionResolver, FunctionSignature};
 use crate::spi::{Spi, SpiResult};
 use crate::types::{
     as_bool_or_false, as_i64, as_text_or_empty, coerce, is_array_type, type_oid_for_name,
@@ -60,6 +61,42 @@ impl Drop for DepthGuard {
     }
 }
 
+/// The direction of a function parameter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParamMode {
+    /// `IN`: passed by the caller and not returned.
+    #[default]
+    In,
+    /// `OUT`: not passed by the caller and returned in the result.
+    Out,
+    /// `INOUT`: passed by the caller and returned in the result.
+    InOut,
+}
+
+impl ParamMode {
+    /// Returns `true` for `IN` and `INOUT`.
+    #[must_use]
+    pub const fn is_input(self) -> bool {
+        matches!(self, Self::In | Self::InOut)
+    }
+
+    /// Returns `true` for `OUT` and `INOUT`.
+    #[must_use]
+    pub const fn is_output(self) -> bool {
+        matches!(self, Self::Out | Self::InOut)
+    }
+
+    /// Returns the PostgreSQL parameter mode letter.
+    #[must_use]
+    pub const fn code(self) -> char {
+        match self {
+            Self::In => 'i',
+            Self::Out => 'o',
+            Self::InOut => 'b',
+        }
+    }
+}
+
 /// One declared function parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamDef {
@@ -67,16 +104,46 @@ pub struct ParamDef {
     pub name: String,
     /// Type OID of the parameter.
     pub type_oid: u32,
+    /// Whether the parameter is `IN`, `OUT` or `INOUT`.
+    pub mode: ParamMode,
 }
 
 impl ParamDef {
-    /// Creates a parameter definition.
+    /// Creates an `IN` parameter definition.
     #[must_use]
     pub fn new(name: impl Into<String>, type_oid: u32) -> Self {
         Self {
             name: name.into(),
             type_oid,
+            mode: ParamMode::In,
         }
+    }
+
+    /// Creates an `OUT` parameter definition.
+    #[must_use]
+    pub fn out(name: impl Into<String>, type_oid: u32) -> Self {
+        Self {
+            name: name.into(),
+            type_oid,
+            mode: ParamMode::Out,
+        }
+    }
+
+    /// Creates an `INOUT` parameter definition.
+    #[must_use]
+    pub fn inout(name: impl Into<String>, type_oid: u32) -> Self {
+        Self {
+            name: name.into(),
+            type_oid,
+            mode: ParamMode::InOut,
+        }
+    }
+
+    /// Sets the parameter mode.
+    #[must_use]
+    pub fn with_mode(mut self, mode: ParamMode) -> Self {
+        self.mode = mode;
+        self
     }
 }
 
@@ -157,6 +224,8 @@ pub struct PlpgsqlFunction {
     max_depth: usize,
     max_iterations: u64,
     statement_timeout: Option<Duration>,
+    source: String,
+    name: Option<String>,
 }
 
 impl PlpgsqlFunction {
@@ -197,6 +266,8 @@ impl PlpgsqlFunction {
             max_depth: DEFAULT_MAX_DEPTH,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             statement_timeout: None,
+            source: source.to_owned(),
+            name: None,
         })
     }
 
@@ -204,6 +275,13 @@ impl PlpgsqlFunction {
     #[must_use]
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the name used in error context entries.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -241,36 +319,91 @@ impl PlpgsqlFunction {
     /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body, the
     /// SPI layer, or a limit check.
     pub fn call(&mut self, args: &[Datum], spi: &mut impl Spi) -> Result<CallResult> {
+        let mut resolver = NoopResolver;
+        self.call_with_resolver(args, spi, &mut resolver)
+    }
+
+    /// Runs the function with a resolver for nested PL/pgSQL calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body, the
+    /// SPI layer, a resolved callee, or a limit check.
+    pub fn call_with_resolver(
+        &mut self,
+        args: &[Datum],
+        spi: &mut impl Spi,
+        resolver: &mut dyn FunctionResolver,
+    ) -> Result<CallResult> {
+        self.call_with_resolver_dyn(args, spi, resolver)
+    }
+
+    /// Runs the function with a resolver, accepting a trait-object SPI.
+    ///
+    /// This is the form a [`FunctionResolver`] uses to re-enter another
+    /// compiled function: its `spi` argument is already a `&mut dyn Spi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body, the
+    /// SPI layer, a resolved callee, or a limit check.
+    pub fn call_with_resolver_dyn(
+        &mut self,
+        args: &[Datum],
+        spi: &mut dyn Spi,
+        resolver: &mut dyn FunctionResolver,
+    ) -> Result<CallResult> {
         let _guard = DepthGuard::enter(self.max_depth)?;
-        if args.len() != self.params.len() {
+        let input_params: Vec<&ParamDef> = self
+            .params
+            .iter()
+            .filter(|param| param.mode.is_input())
+            .collect();
+        if args.len() != input_params.len() {
             return Err(PlpgsqlError::new(
-                "42883",
+                sqlstate::UNDEFINED_FUNCTION,
                 format!(
                     "function requires {} arguments, {} supplied",
-                    self.params.len(),
+                    input_params.len(),
                     args.len()
                 ),
             ));
         }
         let mut coerced = Vec::with_capacity(args.len());
-        for (def, arg) in self.params.iter().zip(args) {
+        for (def, arg) in input_params.iter().zip(args) {
             coerced.push(coerce(arg, def.type_oid)?);
         }
+        let input_names: Vec<String> = input_params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
         let mut runtime = Runtime::new(
             spi,
-            self.params.clone(),
+            input_names,
             self.max_iterations,
             self.statement_timeout,
+            resolver,
         );
         let mut frame = Frame::new();
-        for (def, value) in self.params.iter().zip(&coerced) {
+        let mut input_index = 0;
+        for def in &self.params {
+            let value = if def.mode.is_input() {
+                let value = coerced[input_index].clone();
+                input_index += 1;
+                value
+            } else {
+                Datum::Null
+            };
             frame.declare(
                 def.name.clone(),
-                VarSlot::new(PlValue::Scalar(value.clone()), def.type_oid),
+                VarSlot::new(PlValue::Scalar(value), def.type_oid),
             );
         }
         runtime.frames.push(frame);
-        let control = runtime.exec_block(&self.program)?;
+        let control = match runtime.exec_block(&self.program) {
+            Ok(control) => control,
+            Err(error) => return Err(self.annotate(error)),
+        };
         match control {
             Control::Normal | Control::Return => {}
             Control::Exit(_) => {
@@ -286,17 +419,86 @@ impl PlpgsqlFunction {
                 ));
             }
         }
-        let value = runtime
-            .return_value
-            .take()
-            .map(|value| value.as_datum())
-            .unwrap_or(Datum::Null);
-        let value = coerce(&value, self.return_type)?;
+        let out_values = self.out_values(&runtime);
+        let value = if out_values.is_empty() {
+            let value = runtime
+                .return_value
+                .take()
+                .map(|value| value.as_datum())
+                .unwrap_or(Datum::Null);
+            coerce(&value, self.return_type)?
+        } else if out_values.len() == 1 {
+            out_values[0].clone()
+        } else {
+            Datum::Array(out_values)
+        };
         Ok(CallResult {
             value,
             rows: runtime.rows,
             notices: runtime.notices,
         })
+    }
+
+    /// Collects the final values of `OUT` and `INOUT` parameters.
+    fn out_values(&self, runtime: &Runtime<'_>) -> Vec<Datum> {
+        let frame = runtime.frames.first();
+        self.params
+            .iter()
+            .filter(|param| param.mode.is_output())
+            .map(|param| {
+                frame
+                    .and_then(|frame| frame.vars.get(&param.name))
+                    .map(|slot| slot.value.as_datum())
+                    .unwrap_or(Datum::Null)
+            })
+            .collect()
+    }
+
+    /// Adds a `PL/pgSQL function ... line ...` context entry once per error.
+    fn annotate(&self, mut error: PlpgsqlError) -> PlpgsqlError {
+        if error
+            .context
+            .iter()
+            .any(|entry| entry.starts_with("PL/pgSQL function "))
+        {
+            return error;
+        }
+        let line = error
+            .position
+            .map(|position| self.line_of(position))
+            .unwrap_or(1);
+        let name = self.name.as_deref().unwrap_or("anonymous");
+        error.push_context(format!("PL/pgSQL function {name} line {line}"));
+        error
+    }
+
+    /// Returns the 1-based line containing a byte position.
+    fn line_of(&self, position: usize) -> usize {
+        self.source
+            .get(..position.min(self.source.len()))
+            .map(|prefix| prefix.matches('\n').count() + 1)
+            .unwrap_or(1)
+    }
+}
+
+/// Resolver used by [`PlpgsqlFunction::call`]: it never resolves a function.
+struct NoopResolver;
+
+impl FunctionResolver for NoopResolver {
+    fn resolve(&self, _name: &str, _arg_types: &[u32]) -> Option<FunctionSignature> {
+        None
+    }
+
+    fn call(
+        &mut self,
+        signature: FunctionSignature,
+        _args: &[Datum],
+        _spi: &mut dyn Spi,
+    ) -> Result<CallResult> {
+        Err(PlpgsqlError::new(
+            sqlstate::UNDEFINED_FUNCTION,
+            format!("function {} does not exist", signature.name),
+        ))
     }
 }
 
@@ -371,8 +573,9 @@ struct Portal {
 }
 
 /// Execution state for one call.
-struct Runtime<'a, S: Spi> {
-    spi: &'a mut S,
+struct Runtime<'a> {
+    spi: &'a mut dyn Spi,
+    resolver: &'a mut dyn FunctionResolver,
     registry: Registry,
     frames: Vec<Frame>,
     param_names: Vec<String>,
@@ -388,16 +591,17 @@ struct Runtime<'a, S: Spi> {
     deadline: Option<Instant>,
 }
 
-impl<'a, S: Spi> Runtime<'a, S> {
+impl<'a> Runtime<'a> {
     fn new(
-        spi: &'a mut S,
-        params: Vec<ParamDef>,
+        spi: &'a mut dyn Spi,
+        param_names: Vec<String>,
         max_iterations: u64,
         timeout: Option<Duration>,
+        resolver: &'a mut dyn FunctionResolver,
     ) -> Self {
-        let param_names = params.iter().map(|param| param.name.clone()).collect();
         Self {
             spi,
+            resolver,
             registry: Registry::bootstrap(),
             frames: Vec::new(),
             param_names,
@@ -1619,7 +1823,7 @@ impl<'a, S: Spi> Runtime<'a, S> {
     }
 }
 
-impl<S: Spi> EvalContext for Runtime<'_, S> {
+impl EvalContext for Runtime<'_> {
     fn lookup(&self, parts: &[String]) -> Option<Datum> {
         self.lookup_datum(parts)
     }
@@ -1632,6 +1836,69 @@ impl<S: Spi> EvalContext for Runtime<'_, S> {
     fn registry(&self) -> &Registry {
         &self.registry
     }
+
+    fn call_function(&mut self, name: &str, args: &[Datum]) -> Option<Result<Datum>> {
+        let arg_types: Vec<u32> = args.iter().map(Datum::type_oid).collect();
+        let signature = self.resolver.resolve(name, &arg_types)?;
+        Some(self.invoke_resolved(signature, args))
+    }
+}
+
+impl Runtime<'_> {
+    /// Coerces arguments to a resolved signature and runs it.
+    fn invoke_resolved(&mut self, signature: FunctionSignature, args: &[Datum]) -> Result<Datum> {
+        if args.len() != signature.arg_types.len() {
+            return Err(undefined_function(&signature.name, args));
+        }
+        let mut coerced = Vec::with_capacity(args.len());
+        for (arg, target) in args.iter().zip(&signature.arg_types) {
+            coerced.push(coerce(arg, *target)?);
+        }
+        let outcome = self.resolver.call(signature.clone(), &coerced, self.spi);
+        match outcome {
+            Ok(result) => {
+                self.rows.extend(result.rows.iter().cloned());
+                self.notices.extend(result.notices.iter().cloned());
+                self.diagnostics.row_count = if result.rows.is_empty() {
+                    1
+                } else {
+                    result.rows.len() as u64
+                };
+                self.found = true;
+                function_result(&signature, &result)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Maps a nested call result to the datum an expression sees.
+fn function_result(signature: &FunctionSignature, result: &CallResult) -> Result<Datum> {
+    if signature.out_params.is_empty() {
+        return Ok(result.value.clone());
+    }
+    let values = match result.rows.last() {
+        Some(row) => row.clone(),
+        None => match &result.value {
+            Datum::Array(items) => items.clone(),
+            Datum::Null => Vec::new(),
+            other => vec![other.clone()],
+        },
+    };
+    if signature.out_params.len() == 1 {
+        Ok(values.first().cloned().unwrap_or(Datum::Null))
+    } else {
+        Ok(Datum::Array(values))
+    }
+}
+
+/// Builds the `42883` error for a call with no matching signature.
+fn undefined_function(name: &str, args: &[Datum]) -> PlpgsqlError {
+    let types: Vec<&str> = args.iter().map(Datum::type_name).collect();
+    PlpgsqlError::new(
+        sqlstate::UNDEFINED_FUNCTION,
+        format!("function {name}({}) does not exist", types.join(", ")),
+    )
 }
 
 /// Returns `true` when a handler matches `sqlstate`.

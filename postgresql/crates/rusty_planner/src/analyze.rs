@@ -42,6 +42,50 @@ use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
 };
 
+/// Parses and analyzes one standalone SQL expression against a single
+/// range-table entry.
+///
+/// This resolves raw catalog texts such as index expression columns
+/// (`indexprs`) and partial-index predicates (`indpred`) into planner
+/// expressions that can be matched structurally against query expressions.
+///
+/// # Errors
+///
+/// Returns [`PlannerError::Syntax`] when `text` does not parse as a single
+/// expression, and any analysis error for unresolved columns or types.
+pub fn analyze_index_expression(
+    catalog: &Catalog,
+    rte: &RangeTblEntry,
+    text: &str,
+) -> Result<Expr, PlannerError> {
+    let statements =
+        rusty_sql::parse_sql(&format!("SELECT {text}")).map_err(|error| PlannerError::Syntax {
+            message: format!("invalid index metadata \"{text}\": {}", error.message),
+            position: Some(error.position + 1),
+        })?;
+    let Some(Statement::Select(select)) = statements.first() else {
+        return Err(PlannerError::syntax(format!(
+            "invalid index metadata \"{text}\": expected a SELECT expression"
+        )));
+    };
+    let SelectBody::Simple(simple) = &select.body else {
+        return Err(PlannerError::syntax(format!(
+            "invalid index metadata \"{text}\": expected a simple expression"
+        )));
+    };
+    let Some(SelectItem {
+        kind: SelectItemKind::Expr(expr),
+        ..
+    }) = simple.targets.first()
+    else {
+        return Err(PlannerError::syntax(format!(
+            "invalid index metadata \"{text}\": expected an expression"
+        )));
+    };
+    let ctx = Ctx::new(catalog, std::slice::from_ref(rte), &[]);
+    analyze_expr(expr, &ctx, false)
+}
+
 /// Analyzes one parsed statement against `catalog`.
 ///
 /// `EXPLAIN` wrappers are analyzed through to the statement they explain.
@@ -81,9 +125,19 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
 /// Returns [`PlannerError::Syntax`] for parse errors (with their position) and
 /// any error [`analyze`] can return. Multiple statements are rejected.
 pub fn analyze_statement(catalog: &Catalog, sql_text: &str) -> Result<Query, PlannerError> {
-    let statements = rusty_sql::parse_sql(sql_text).map_err(|error| PlannerError::Syntax {
-        message: error.message,
-        position: Some(error.position + 1),
+    let statements = rusty_sql::parse_sql(sql_text).map_err(|error| {
+        if mentions_lateral(sql_text, error.position) {
+            PlannerError::Unsupported {
+                feature: "LATERAL subqueries (the SQL front end does not represent LATERAL)"
+                    .to_owned(),
+                position: Some(error.position + 1),
+            }
+        } else {
+            PlannerError::Syntax {
+                message: error.message,
+                position: Some(error.position + 1),
+            }
+        }
     })?;
     match statements.as_slice() {
         [] => Err(PlannerError::syntax("empty query")),
@@ -92,6 +146,22 @@ pub fn analyze_statement(catalog: &Catalog, sql_text: &str) -> Result<Query, Pla
             "analyze_statement accepts exactly one statement",
         )),
     }
+}
+
+/// Returns `true` when a parse error at `position` is at or next to the
+/// `LATERAL` keyword. The AST has no `LATERAL` representation, so this turns
+/// the parser's generic syntax error into a precise `0A000` feature error.
+fn mentions_lateral(sql_text: &str, position: usize) -> bool {
+    let lower = sql_text.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find("lateral") {
+        let found = start + offset;
+        if position >= found.saturating_sub(1) && position <= found + "lateral".len() {
+            return true;
+        }
+        start = found + "lateral".len();
+    }
+    false
 }
 
 fn statement_type_name(statement: &Statement) -> &'static str {

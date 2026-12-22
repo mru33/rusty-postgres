@@ -789,13 +789,13 @@ pub(crate) fn decode_chunk(
             .get(position..position + len)
             .ok_or_else(|| TableError::corrupt("truncated null bitmap"))?;
         position += len;
-        let vector = crate::bitmap::DeleteVector::from_bytes(row_count, bytes)?;
+        let vector = crate::bitmap::Bitmap::from_bytes(row_count, bytes)?;
         if vector.count_ones() != null_count {
             return Err(TableError::corrupt("null bitmap disagrees with null count"));
         }
         vector
     } else {
-        crate::bitmap::DeleteVector::new(row_count)
+        crate::bitmap::Bitmap::new(row_count)
     };
     let body = &payload[position..];
 

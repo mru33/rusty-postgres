@@ -23,24 +23,35 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod ab_control;
 pub mod control;
 pub mod error;
+pub mod group_commit;
 pub mod lsn;
 pub mod reader;
 pub mod record;
+pub mod recovery;
 pub mod redo;
+pub mod replay;
+pub mod rotation;
 pub mod segment;
 pub mod timeline;
 pub mod writer;
 
+pub use ab_control::{AB_CONTROL_SIZE, AB_SLOT_SIZE, AbControl, AbSlot};
 pub use control::{Checkpointer, ControlFile, ControlFileState};
 pub use error::WalError;
+pub use group_commit::{Completion, GroupCommitConfig, GroupCommitStats, GroupCommitWriter};
 pub use lsn::Lsn;
 pub use reader::{Records, WalReader};
 pub use record::{MAX_RECORD_SIZE, WalRecord};
+pub use recovery::{WalIndex, scan_directory};
 pub use redo::{
-    PAGE_IMAGE_RMID, PageImage, PageImageResourceManager, RecoveryManager, ResourceManager,
+    PAGE_IMAGE_RMID, PageImage, PageImageCallback, PageImageResourceManager, RecoveryManager,
+    ResourceManager,
 };
+pub use replay::{TailState, replay};
+pub use rotation::{RotationStep, rotate_segment};
 pub use segment::{DEFAULT_SEGMENT_SIZE, MAX_SEGMENT_SIZE, SegmentNaming};
 pub use timeline::{HistoryEntry, TimelineHistory, TimelineId};
 pub use writer::{CommitRequest, GroupCommitQueue, WalConfig, WalWriter};

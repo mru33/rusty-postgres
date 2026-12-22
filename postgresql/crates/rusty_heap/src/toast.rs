@@ -1,4 +1,4 @@
-//! Out-of-line storage for large attribute values (the TOAST stub).
+//! Out-of-line storage for large attribute values (TOAST).
 //!
 //! A large value is split into fixed-size chunks. Each chunk is one item on a
 //! page of a companion `*.toast` relation and stores:
@@ -99,7 +99,7 @@ impl ToastRelation {
         self.chunk_size
     }
 
-    /// Changes the chunk payload size used for future stores.
+    /// Changes the chunk payload size used by subsequent stores.
     ///
     /// # Errors
     ///

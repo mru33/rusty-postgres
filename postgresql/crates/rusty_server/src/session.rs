@@ -23,7 +23,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::sync::Arc;
+
+use rusty_tls::TlsAcceptor;
 
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
@@ -36,6 +39,7 @@ use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
 use rusty_types::Datum;
 
+use crate::auth;
 use crate::dispatch::{self, QueryResult};
 use crate::engine::{Engine, TxnContext};
 use crate::error::{DbError, sqlstate};
@@ -48,9 +52,18 @@ use crate::state::SessionState;
 pub struct ConnectionInfo {
     /// Display form of the peer, such as `127.0.0.1:54321` or `unix socket`.
     pub peer: String,
-    /// Whether the peer is trusted-local (loopback TCP or Unix socket).
+    /// Whether the peer is a Unix-domain socket.
     pub local: bool,
+    /// The TCP peer address, absent for Unix sockets.
+    pub address: Option<IpAddr>,
 }
+
+/// A byte stream that can be moved to a connection thread.
+pub(crate) trait Connection: Read + Write + Send {}
+impl<T: Read + Write + Send> Connection for T {}
+
+/// The transport, startup parameters and whether TLS was negotiated.
+type StartupOutcome = Option<(Box<dyn Connection>, Vec<(String, String)>, bool)>;
 
 /// Runs one connection to completion.
 ///
@@ -58,25 +71,15 @@ pub struct ConnectionInfo {
 ///
 /// Returns an I/O error when the socket itself fails. Protocol and SQL errors
 /// are reported to the client and are not returned here.
-pub fn run<Stream: Read + Write>(
-    mut stream: Stream,
+pub fn run<Stream: Read + Write + Send + 'static>(
+    stream: Stream,
     info: ConnectionInfo,
     shared: Arc<ServerState>,
 ) -> std::io::Result<()> {
-    let Some(parameters) = startup_phase(&mut stream)? else {
+    let transport: Box<dyn Connection> = Box::new(stream);
+    let Some((mut transport, parameters, tls)) = startup_phase(transport, &shared)? else {
         return Ok(());
     };
-
-    if !info.local {
-        let error = DbError::new(
-            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
-            "remote connections are not supported until TLS is implemented; connect over loopback or the Unix socket",
-        )
-        .fatal();
-        let _ = stream.write_all(&error_response(&error.to_fields()));
-        let _ = stream.flush();
-        return Ok(());
-    }
 
     let mut gucs = shared.config.gucs().clone();
     let mut user = None;
@@ -92,8 +95,8 @@ pub fn run<Stream: Read + Write>(
             "client_encoding" => client_encoding = Some(value),
             "replication" if value != "false" => {
                 let error = DbError::feature_not_supported("replication connections").fatal();
-                let _ = stream.write_all(&error_response(&error.to_fields()));
-                let _ = stream.flush();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
                 return Ok(());
             }
             "options" => {
@@ -109,21 +112,52 @@ pub fn run<Stream: Read + Write>(
             "no PostgreSQL user name specified in startup packet",
         )
         .fatal();
-        let _ = stream.write_all(&error_response(&error.to_fields()));
-        let _ = stream.flush();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
         return Ok(());
     };
     let database = database
         .filter(|database| !database.is_empty())
         .unwrap_or_else(|| user.clone());
 
-    if let Some(encoding) = client_encoding {
-        if let Err(error) = gucs.set("client_encoding", &encoding, GucSource::Startup) {
-            let error = error.to_db_error().fatal();
-            let _ = stream.write_all(&error_response(&error.to_fields()));
-            let _ = stream.flush();
-            return Ok(());
-        }
+    if let Some(address) = info.address
+        && !address.is_loopback()
+        && !tls
+    {
+        let error = DbError::new(
+            "28000",
+            format!(
+                "no pg_hba.conf entry for host \"{address}\", user \"{user}\", database \"{database}\", no encryption"
+            ),
+        )
+        .fatal();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
+        return Ok(());
+    }
+
+    if let Err(error) = auth::authenticate(
+        &mut transport,
+        shared.auth(),
+        info.local,
+        info.address,
+        tls,
+        &database,
+        &user,
+    ) {
+        let error = error.fatal();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
+        return Ok(());
+    }
+
+    if let Some(encoding) = client_encoding
+        && let Err(error) = gucs.set("client_encoding", &encoding, GucSource::Startup)
+    {
+        let error = error.to_db_error().fatal();
+        let _ = transport.write_all(&error_response(&error.to_fields()));
+        let _ = transport.flush();
+        return Ok(());
     }
     if let Some(application_name) = application_name {
         let _ = gucs.set("application_name", &application_name, GucSource::Startup);
@@ -135,8 +169,8 @@ pub fn run<Stream: Read + Write>(
 
     if state.gucs.get("log_connections") == Some("on") {
         eprintln!(
-            "[rusty_server] connection from {} user={} database={} pid={}",
-            info.peer, state.user, state.database, state.backend_pid
+            "[rusty_server] connection from {} user={} database={} pid={} tls={}",
+            info.peer, state.user, state.database, state.backend_pid, tls
         );
     }
 
@@ -147,8 +181,8 @@ pub fn run<Stream: Read + Write>(
     }
     out.extend(backend_key_data(backend_pid, secret_key));
     out.extend(ready_for_query(TransactionStatus::Idle));
-    stream.write_all(&out)?;
-    stream.flush()?;
+    transport.write_all(&out)?;
+    transport.flush()?;
 
     let repeatable_read = matches!(
         state
@@ -171,7 +205,7 @@ pub fn run<Stream: Read + Write>(
     };
 
     loop {
-        let message = match read_frontend_message(&mut stream) {
+        let message = match read_frontend_message(&mut transport) {
             Ok(message) => message,
             Err(PgWireError::Io(error)) => {
                 if error.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -184,28 +218,28 @@ pub fn run<Stream: Read + Write>(
                     sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
                     format!("message of {len} bytes exceeds the maximum of {max}"),
                 );
-                let _ = stream.write_all(&error_response(&error.to_fields()));
-                let _ = stream.flush();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
                 break;
             }
             Err(PgWireError::Protocol(reason)) => {
                 let error = DbError::protocol_violation(reason);
-                let _ = stream.write_all(&error_response(&error.to_fields()));
-                let _ = stream.flush();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
                 break;
             }
             Err(PgWireError::InvalidUtf8) => {
                 let error = DbError::new("22021", "invalid UTF-8 in protocol message");
-                let _ = stream.write_all(&error_response(&error.to_fields()));
-                let _ = stream.flush();
+                let _ = transport.write_all(&error_response(&error.to_fields()));
+                let _ = transport.flush();
                 break;
             }
         };
 
         let mut out = Vec::new();
         let terminate = session.handle(message, &mut out);
-        stream.write_all(&out)?;
-        stream.flush()?;
+        transport.write_all(&out)?;
+        transport.flush()?;
         if terminate {
             break;
         }
@@ -229,19 +263,39 @@ pub fn run<Stream: Read + Write>(
 ///
 /// `SSLRequest` and `GSSENCRequest` are answered with a single `'N'` (no
 /// encryption is available yet); a `CancelRequest` ends the connection.
-fn startup_phase<Stream: Read + Write>(
-    stream: &mut Stream,
-) -> std::io::Result<Option<Vec<(String, String)>>> {
+fn startup_phase(
+    mut transport: Box<dyn Connection>,
+    shared: &ServerState,
+) -> std::io::Result<StartupOutcome> {
+    let mut tls = false;
     loop {
-        match read_startup(stream) {
-            Ok(StartupRequest::Startup { parameters }) => return Ok(Some(parameters)),
+        match read_startup(&mut transport) {
+            Ok(StartupRequest::Startup { parameters }) => {
+                return Ok(Some((transport, parameters, tls)));
+            }
             Ok(StartupRequest::Ssl) => {
-                stream.write_all(b"N")?;
-                stream.flush()?;
+                if shared.ssl_enabled() {
+                    transport.write_all(b"S")?;
+                    transport.flush()?;
+                    let identity = shared.tls_identity();
+                    match TlsAcceptor::accept(transport, &identity) {
+                        Ok(stream) => {
+                            transport = Box::new(stream);
+                            tls = true;
+                        }
+                        Err(error) => {
+                            eprintln!("[rusty_server] TLS handshake failed: {error}");
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    transport.write_all(b"N")?;
+                    transport.flush()?;
+                }
             }
             Ok(StartupRequest::GssEnc) => {
-                stream.write_all(b"N")?;
-                stream.flush()?;
+                transport.write_all(b"N")?;
+                transport.flush()?;
             }
             Ok(StartupRequest::Cancel {
                 process_id,
@@ -265,8 +319,8 @@ fn startup_phase<Stream: Read + Write>(
                     format!("invalid startup packet: {error}"),
                 )
                 .fatal();
-                let _ = stream.write_all(&error_response(&db_error.to_fields()));
-                let _ = stream.flush();
+                let _ = transport.write_all(&error_response(&db_error.to_fields()));
+                let _ = transport.flush();
                 return Ok(None);
             }
         }
@@ -792,18 +846,6 @@ impl Session {
                 return self.execute_transaction(&engine, transaction);
             }
             if needs_engine(statement) {
-                if matches!(statement, Statement::CreateTable(_)) {
-                    let method = self
-                        .state
-                        .gucs
-                        .get("default_table_access_method")
-                        .unwrap_or("heap");
-                    if method != "heap" {
-                        return Err(DbError::feature_not_supported(&format!(
-                            "access method {method}"
-                        )));
-                    }
-                }
                 let batch_size = self
                     .state
                     .gucs
@@ -811,7 +853,12 @@ impl Session {
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(1024)
                     .max(1);
-                return engine.execute(&mut self.txn, statement, batch_size);
+                let access_method = self
+                    .state
+                    .gucs
+                    .get("default_table_access_method")
+                    .unwrap_or("rustycolumnar");
+                return engine.execute(&mut self.txn, statement, batch_size, access_method);
             }
         }
         dispatch::execute(&mut self.state, statement)

@@ -1,12 +1,12 @@
 //! Connection options.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// How the client should use TLS.
 ///
-/// TLS itself is not implemented yet: the client can send `SSLRequest` and
-/// understands a `'N'` (no SSL) answer, but a server that insists on SSL makes
-/// the connection fail with [`ClientError::Unsupported`](crate::ClientError::Unsupported).
+/// TLS is negotiated with `SSLRequest`. A server that answers `'S'` switches
+/// the connection to TLS; a server that answers `'N'` stays in plaintext.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SslMode {
     /// Never ask for SSL.
@@ -14,8 +14,17 @@ pub enum SslMode {
     /// Ask for SSL and continue in plaintext if the server declines.
     #[default]
     Prefer,
-    /// Require SSL; fail if the server declines or TLS is unavailable.
+    /// Require SSL; fail if the server declines.
     Require,
+    /// Require SSL and validate the server certificate chain.
+    ///
+    /// Requires [`ClientOptions::sslrootcert`]. The TLS connector's
+    /// certificate validation also matches the server host name.
+    VerifyCa,
+    /// Require SSL, validate the chain and match the server host name.
+    ///
+    /// Requires [`ClientOptions::sslrootcert`].
+    VerifyFull,
 }
 
 /// Parameters for [`Client::connect`](crate::Client::connect).
@@ -35,8 +44,19 @@ pub struct ClientOptions {
     pub application_name: Option<String>,
     /// Limit for establishing the connection and completing startup.
     pub connect_timeout: Option<Duration>,
-    /// TLS negotiation mode.
+    /// TLS negotiation and verification mode.
     pub sslmode: SslMode,
+    /// PEM CA bundle used to authenticate the server certificate.
+    pub sslrootcert: Option<PathBuf>,
+    /// PEM client certificate chain.
+    ///
+    /// Must be set together with [`Self::sslkey`]. The current TLS connector
+    /// validates the material but does not request client authentication.
+    pub sslcert: Option<PathBuf>,
+    /// PEM PKCS#8 client private key.
+    ///
+    /// Must be set together with [`Self::sslcert`].
+    pub sslkey: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -50,6 +70,9 @@ impl Default for ClientOptions {
             application_name: None,
             connect_timeout: None,
             sslmode: SslMode::Prefer,
+            sslrootcert: None,
+            sslcert: None,
+            sslkey: None,
         }
     }
 }
@@ -104,6 +127,24 @@ impl ClientOptions {
         self.sslmode = sslmode;
         self
     }
+
+    /// Sets the PEM CA bundle path.
+    pub fn with_sslrootcert(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sslrootcert = Some(path.into());
+        self
+    }
+
+    /// Sets the PEM client certificate path.
+    pub fn with_sslcert(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sslcert = Some(path.into());
+        self
+    }
+
+    /// Sets the PEM client private key path.
+    pub fn with_sslkey(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sslkey = Some(path.into());
+        self
+    }
 }
 
 /// Best-effort libpq-style default user: `PGUSER`, then the OS user.
@@ -131,6 +172,7 @@ mod tests {
         assert_eq!(options.port, 5432);
         assert_eq!(options.sslmode, SslMode::Prefer);
         assert!(options.database.is_none());
+        assert!(options.sslrootcert.is_none());
 
         let options = ClientOptions::new("alice")
             .with_host("db.example")
@@ -139,7 +181,10 @@ mod tests {
             .with_database("app")
             .with_application_name("tests")
             .with_connect_timeout(Duration::from_secs(5))
-            .with_sslmode(SslMode::Disable);
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert("/tmp/root.pem")
+            .with_sslcert("/tmp/client.pem")
+            .with_sslkey("/tmp/client.key");
         assert_eq!(options.user, "alice");
         assert_eq!(options.host, "db.example");
         assert_eq!(options.port, 6543);
@@ -147,6 +192,18 @@ mod tests {
         assert_eq!(options.database.as_deref(), Some("app"));
         assert_eq!(options.application_name.as_deref(), Some("tests"));
         assert_eq!(options.connect_timeout, Some(Duration::from_secs(5)));
-        assert_eq!(options.sslmode, SslMode::Disable);
+        assert_eq!(options.sslmode, SslMode::VerifyFull);
+        assert_eq!(
+            options.sslrootcert.as_deref(),
+            Some(std::path::Path::new("/tmp/root.pem"))
+        );
+        assert_eq!(
+            options.sslcert.as_deref(),
+            Some(std::path::Path::new("/tmp/client.pem"))
+        );
+        assert_eq!(
+            options.sslkey.as_deref(),
+            Some(std::path::Path::new("/tmp/client.key"))
+        );
     }
 }

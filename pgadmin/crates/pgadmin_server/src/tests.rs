@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use rusty_pgwire as pgwire;
 
-use crate::app::{App, AppServices};
+use crate::app::{App, AppServices, Credentials};
+use crate::auth::Pbkdf2Verifier;
+use crate::cancel::CancelFlag;
 use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::http::{Headers, Method, Query, Request, Response, Version, read_request};
 use crate::json::{self, Value};
 use crate::profiles::{InMemoryProfileStore, NewProfile, ProfileStore, SecretCipher};
+use crate::ratelimit::LoginRateLimiter;
 use crate::router::Router;
 use crate::ui::UiAssets;
 
@@ -47,6 +50,7 @@ fn request(method: Method, path: &str) -> Request {
         params: HashMap::new(),
         request_id: String::new(),
         session: None,
+        peer_addr: None,
     }
 }
 
@@ -271,6 +275,58 @@ fn send_server_error(stream: &mut TcpStream, code: &str, message: &str) {
         stream,
         &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
     );
+}
+
+fn expect_terminate(stream: &mut TcpStream) {
+    assert_eq!(
+        pgwire::read_frontend_message(stream).expect("frontend message"),
+        pgwire::FrontendMessage::Terminate
+    );
+}
+
+fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+    port
+}
+
+fn update_server(app: &App, cookie: &str, csrf: &str, id: &str, body: &str) -> Response {
+    send(
+        app,
+        "PUT",
+        &format!("/api/servers/{id}"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        body,
+    )
+}
+
+fn delete_server(app: &App, cookie: &str, csrf: &str, id: &str) -> Response {
+    send(
+        app,
+        "DELETE",
+        &format!("/api/servers/{id}"),
+        &[("Cookie", cookie), ("X-CSRF-Token", csrf)],
+        "",
+    )
+}
+
+fn test_server(app: &App, cookie: &str, csrf: &str, id: &str) -> Response {
+    send(
+        app,
+        "POST",
+        &format!("/api/servers/{id}/test"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        "{}",
+    )
 }
 
 fn array(value: &Value) -> &[Value] {
@@ -633,6 +689,29 @@ fn request_id_header_is_echoed() {
     let second_id = header(&second, "X-Request-Id").expect("request id");
     assert!(!first_id.is_empty());
     assert_ne!(first_id, second_id);
+}
+
+#[test]
+fn client_request_id_is_preserved_when_valid() {
+    let app = App::new();
+    let supplied = send(
+        &app,
+        "GET",
+        "/api/health",
+        &[("X-Request-Id", "client-123")],
+        "",
+    );
+    assert_eq!(header(&supplied, "X-Request-Id"), Some("client-123"));
+    let rejected = send(
+        &app,
+        "GET",
+        "/api/health",
+        &[("X-Request-Id", "bad id")],
+        "",
+    );
+    let generated = header(&rejected, "X-Request-Id").expect("generated id");
+    assert_ne!(generated, "bad id");
+    assert!(!generated.is_empty());
 }
 
 #[test]
@@ -1282,6 +1361,299 @@ fn angular_build_uses_the_tightened_csp() {
 }
 
 // ---------------------------------------------------------------------------
+// Profile update/delete, connection tests and cancellation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn update_and_delete_server_lifecycle() {
+    let app = app_with_cipher();
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "One", Some("first-secret"));
+    assert_eq!(created.status, 201);
+    let id = profile_id(&created);
+
+    let updated = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        &id,
+        r#"{"name":"Two","host":"db.example","port":6543,"user":"alice","database":"app","password":"second-secret","read_only":false}"#,
+    );
+    assert_eq!(updated.status, 200, "{:?}", body_json(&updated));
+    let value = body_json(&updated);
+    assert_eq!(value.get("name").and_then(Value::as_str), Some("Two"));
+    assert_eq!(value.get("read_only"), Some(&Value::Bool(false)));
+    assert_eq!(value.get("has_password"), Some(&Value::Bool(true)));
+    let text = String::from_utf8(updated.body.clone()).expect("utf8");
+    assert!(!text.contains("second-secret"));
+    assert!(!text.contains("\"password\""));
+
+    let listed = send(&app, "GET", "/api/servers", &[("Cookie", &cookie)], "");
+    let listed_text = String::from_utf8(listed.body.clone()).expect("utf8");
+    assert!(!listed_text.contains("first-secret"));
+    assert!(!listed_text.contains("second-secret"));
+    let servers = body_json(&listed);
+    let entries = array(servers.get("servers").expect("servers"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].get("name").and_then(Value::as_str), Some("Two"));
+
+    let unknown = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        "999",
+        r#"{"name":"X","host":"h","user":"u","database":"d"}"#,
+    );
+    assert_eq!(unknown.status, 404);
+    assert_eq!(delete_server(&app, &cookie, &csrf, "999").status, 404);
+
+    let deleted = delete_server(&app, &cookie, &csrf, &id);
+    assert_eq!(deleted.status, 204);
+    assert!(deleted.body.is_empty());
+    let listed = send(&app, "GET", "/api/servers", &[("Cookie", &cookie)], "");
+    assert!(array(body_json(&listed).get("servers").expect("servers")).is_empty());
+}
+
+#[test]
+fn server_update_validation_errors() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let first = create_server(&app, &cookie, &csrf, "Prod", None);
+    let second = create_server(&app, &cookie, &csrf, "Stage", None);
+    let second_id = profile_id(&second);
+    assert_eq!(first.status, 201);
+
+    let duplicate = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        &second_id,
+        r#"{"name":"prod","host":"h","user":"u","database":"d"}"#,
+    );
+    assert_eq!(duplicate.status, 409);
+
+    let bad_port = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        &second_id,
+        r#"{"name":"Stage","host":"h","port":70000,"user":"u","database":"d"}"#,
+    );
+    assert_eq!(bad_port.status, 400);
+
+    let empty_host = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        &second_id,
+        r#"{"name":"Stage","host":"","user":"u","database":"d"}"#,
+    );
+    assert_eq!(empty_host.status, 400);
+
+    let bad_id = update_server(
+        &app,
+        &cookie,
+        &csrf,
+        "not-a-number",
+        r#"{"name":"Stage","host":"h","user":"u","database":"d"}"#,
+    );
+    assert_eq!(bad_id.status, 400);
+}
+
+#[test]
+fn update_delete_and_test_require_csrf() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "One", None);
+    let id = profile_id(&created);
+    let body = r#"{"name":"One","host":"h","user":"u","database":"d"}"#;
+
+    let put = send(
+        &app,
+        "PUT",
+        &format!("/api/servers/{id}"),
+        &[("Content-Type", "application/json"), ("Cookie", &cookie)],
+        body,
+    );
+    assert_eq!(put.status, 403);
+    let delete = send(
+        &app,
+        "DELETE",
+        &format!("/api/servers/{id}"),
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(delete.status, 403);
+    let test = send(
+        &app,
+        "POST",
+        &format!("/api/servers/{id}/test"),
+        &[("Content-Type", "application/json"), ("Cookie", &cookie)],
+        "{}",
+    );
+    assert_eq!(test.status, 403);
+}
+
+#[test]
+fn connection_test_reports_server_version() {
+    let (port, server) = spawn_pg_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let created = create_server_at(&app, &cookie, &csrf, "Mock", port, None, true);
+    let response = test_server(&app, &cookie, &csrf, &profile_id(&created));
+    assert_eq!(response.status, 200, "{:?}", body_json(&response));
+    let value = body_json(&response);
+    assert_eq!(value.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(
+        value.get("server_version").and_then(Value::as_str),
+        Some("16.0")
+    );
+    server.join().expect("server thread");
+}
+
+#[test]
+fn connection_test_error_is_sanitized() {
+    let port = closed_port();
+    let app = app_with_cipher();
+    let (cookie, csrf) = login(&app);
+    let created = create_server_at(&app, &cookie, &csrf, "Down", port, Some("db-secret"), true);
+    let response = test_server(&app, &cookie, &csrf, &profile_id(&created));
+    assert_eq!(response.status, 502);
+    let text = String::from_utf8(response.body.clone()).expect("utf8");
+    assert!(!text.contains("db-secret"), "{text}");
+    assert!(!text.contains("127.0.0.1"), "{text}");
+    assert!(!text.contains("home"), "{text}");
+    let value = body_json(&response);
+    assert_eq!(value.get("ok"), Some(&Value::Bool(false)));
+    assert!(
+        value
+            .get("error")
+            .and_then(Value::as_str)
+            .expect("error")
+            .contains("could not connect")
+    );
+}
+
+#[test]
+fn cancel_endpoint_only_cancels_owned_queries() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let owned = app.services().queries.register("request-owned", "admin");
+    let foreign = app.services().queries.register("request-foreign", "bob");
+
+    let response = send(
+        &app,
+        "POST",
+        "/api/query/cancel",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &csrf),
+        ],
+        r#"{"request_id":"request-owned"}"#,
+    );
+    assert_eq!(response.status, 200);
+    assert!(owned.is_cancelled());
+    assert_eq!(
+        body_json(&response).get("cancelled"),
+        Some(&Value::Bool(true))
+    );
+
+    let response = send(
+        &app,
+        "POST",
+        "/api/query/cancel",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &csrf),
+        ],
+        r#"{"request_id":"request-foreign"}"#,
+    );
+    assert_eq!(response.status, 404);
+    assert!(!foreign.is_cancelled());
+
+    app.services().queries.finish("request-owned", "admin");
+    app.services().queries.finish("request-foreign", "bob");
+}
+
+#[test]
+fn cancelled_query_returns_sqlstate_57014() {
+    let (port, server) = spawn_pg_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        let _ = read_query(&mut stream);
+        send_rows(&mut stream, &[("n", 23)], &[&[Some("1")]], "SELECT 1");
+    });
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
+    let store = InMemoryProfileStore::new(Arc::clone(&cipher));
+    let profile = store
+        .create(NewProfile {
+            name: "mock".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            user: "postgres".to_owned(),
+            database: "postgres".to_owned(),
+            password: None,
+            read_only: true,
+        })
+        .expect("profile");
+    let connector = PgConnector::new(cipher, ConnectorConfig::default());
+    let flag = CancelFlag::new();
+    flag.cancel();
+    let error = connector
+        .execute(&profile, "SELECT 1", &flag)
+        .expect_err("cancelled");
+    assert_eq!(error.code(), Some("57014"));
+    assert_eq!(error.status(), 400);
+    server.join().expect("server thread");
+}
+
+#[test]
+fn login_rate_limit_and_audit() {
+    let mut services = AppServices::new();
+    let verifier = Pbkdf2Verifier::new(100);
+    services.credentials = Some(Credentials::new("admin", verifier.hash("right", b"salt")));
+    services.verifier = Arc::new(verifier);
+    services.login_limiter = Arc::new(LoginRateLimiter::new(2, Duration::from_secs(60)));
+    let app = App::with_services(services);
+
+    for _ in 0..2 {
+        let response = send(
+            &app,
+            "POST",
+            "/api/session",
+            &[("Content-Type", "application/json")],
+            r#"{"username":"admin","password":"wrong"}"#,
+        );
+        assert_eq!(response.status, 401);
+    }
+    let limited = send(
+        &app,
+        "POST",
+        "/api/session",
+        &[("Content-Type", "application/json")],
+        r#"{"username":"admin","password":"wrong"}"#,
+    );
+    assert_eq!(limited.status, 429);
+    assert!(header(&limited, "Retry-After").is_some());
+
+    let audit = app.services().login_audit.entries();
+    assert_eq!(audit.len(), 2);
+    assert!(audit.iter().all(|entry| entry.username == "admin"));
+    assert!(
+        audit
+            .iter()
+            .all(|entry| entry.reason == "invalid credentials")
+    );
+    assert!(!format!("{audit:?}").contains("wrong"));
+}
+
+// ---------------------------------------------------------------------------
 // Optional integration test against a reference PostgreSQL server
 // ---------------------------------------------------------------------------
 
@@ -1346,7 +1718,11 @@ fn queries_a_reference_postgres() {
         .expect("profile");
     let connector = PgConnector::new(cipher, ConnectorConfig::default());
     let result = connector
-        .execute(&profile, "SELECT 1 AS one, NULL::text AS nothing")
+        .execute(
+            &profile,
+            "SELECT 1 AS one, NULL::text AS nothing",
+            &CancelFlag::new(),
+        )
         .expect("query");
     assert_eq!(result.columns[0].name, "one");
     assert_eq!(result.columns[0].type_oid, 23);

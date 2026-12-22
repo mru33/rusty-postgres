@@ -22,14 +22,16 @@
 //!
 //! # Authentication
 //!
-//! Certificate verification is unsupported. Servers may use an
-//! [`AnonymousIdentity`], which still performs the key exchange, key schedule
-//! and Finished exchange but sends no certificate. Clients that are given
-//! certificate authority material, and clients that receive a certificate
-//! from the server, fail with [`TlsError::Unsupported`]. Anonymous mode gives
-//! confidentiality and integrity against passive observers, but it does not
-//! authenticate the server, so it must only be used over a channel that is
-//! already trusted.
+//! Servers authenticate with a certificate chain and an Ed25519 or ECDSA
+//! P-256 private key ([`CertificateKey`]). Clients verify the chain against a
+//! PEM CA bundle, check the certificate validity window and match the
+//! requested server name against subjectAltName DNS entries
+//! ([`TlsConnector::connect`], [`TlsConnector::connect_at`]).
+//!
+//! [`AnonymousIdentity`] remains available for in-memory tests and other
+//! already-trusted channels. It performs the key exchange, key schedule and
+//! Finished exchange without sending a certificate, so it provides
+//! confidentiality and integrity but no authentication.
 //!
 //! # Example
 //!
@@ -45,13 +47,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod certificate;
 mod error;
 mod field;
 mod handshake;
 mod identity;
 mod keyschedule;
+mod private_key;
 mod record;
 mod stream;
+#[cfg(test)]
+mod test_support;
 mod x25519;
 
 pub use error::TlsError;
