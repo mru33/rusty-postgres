@@ -1,0 +1,551 @@
+//! Statement dispatch: the tiny SQL surface of the walking skeleton.
+//!
+//! [`execute`] turns one parsed [`rusty_sql::ast::Statement`] into a
+//! [`QueryResult`] (fields, rows and a command tag), updating session state for
+//! `SET` and transaction control. [`describe`] produces just the row shape for
+//! the extended protocol's `Describe` message.
+//!
+//! Everything outside the Phase 1 set is rejected with `0A000`
+//! (`feature_not_supported`) rather than silently ignored.
+
+use rusty_pgwire::FieldDescription;
+use rusty_sql::ast::{
+    Expr, ExprKind, ObjectName, SelectBody, SelectItemKind, SelectStmt, SetStmt, SetValue,
+    ShowStmt, ShowTarget, SimpleSelect, Statement, TransactionKind, TransactionStmt,
+};
+use rusty_types::Datum;
+use rusty_types::oid;
+
+use crate::error::DbError;
+use crate::exec::{Value, eval_expr};
+use crate::guc::{GucMap, GucSource};
+use crate::state::SessionState;
+
+/// The outcome of executing one statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryResult {
+    /// Column descriptions, empty for statements that return no rows.
+    pub fields: Vec<FieldDescription>,
+    /// Result rows.
+    pub rows: Vec<Vec<Datum>>,
+    /// Command tag such as `SELECT 1` or `SET`.
+    pub tag: String,
+}
+
+impl QueryResult {
+    /// Creates a result.
+    #[must_use]
+    pub fn new(fields: Vec<FieldDescription>, rows: Vec<Vec<Datum>>, tag: String) -> Self {
+        Self { fields, rows, tag }
+    }
+
+    /// Creates a statement result that carries only a command tag.
+    #[must_use]
+    pub fn command(tag: impl Into<String>) -> Self {
+        Self {
+            fields: Vec::new(),
+            rows: Vec::new(),
+            tag: tag.into(),
+        }
+    }
+}
+
+/// Builds a text-format [`FieldDescription`] for a column.
+#[must_use]
+pub fn field_description(name: impl Into<String>, type_oid: u32) -> FieldDescription {
+    FieldDescription {
+        name: name.into(),
+        table_oid: 0,
+        column_attribute: 0,
+        type_oid: i32::try_from(type_oid).unwrap_or(0),
+        type_size: type_size(type_oid),
+        type_modifier: -1,
+        format_code: 0,
+    }
+}
+
+/// The `pg_type.typlen` of a type, or `-1` for variable-length types.
+#[must_use]
+pub fn type_size(type_oid: u32) -> i16 {
+    match type_oid {
+        oid::OID_BOOL => 1,
+        oid::OID_INT2 => 2,
+        oid::OID_INT4 | oid::OID_FLOAT4 | oid::OID_DATE | oid::OID_OID => 4,
+        oid::OID_INT8 | oid::OID_FLOAT8 => 8,
+        _ => -1,
+    }
+}
+
+/// Executes one statement, mutating session state as needed.
+///
+/// # Errors
+///
+/// Returns a [`DbError`] for unsupported statements, unknown GUCs, invalid
+/// values and evaluation failures.
+pub fn execute(state: &mut SessionState, statement: &Statement) -> Result<QueryResult, DbError> {
+    match statement {
+        Statement::Select(select) => execute_select(state, select),
+        Statement::Show(show) => execute_show(state, show),
+        Statement::Set(set) => execute_set(state, set),
+        Statement::Transaction(transaction) => execute_transaction(state, transaction),
+        Statement::Empty(_) => Ok(QueryResult::command("")),
+        other => Err(DbError::feature_not_supported(statement_kind(other))),
+    }
+}
+
+/// Returns the row shape a statement would produce, if it returns rows.
+///
+/// `None` means the statement produces `NoData`.
+///
+/// # Errors
+///
+/// Returns a [`DbError`] for unsupported statements and expressions that fail
+/// to evaluate.
+pub fn describe(
+    state: &SessionState,
+    statement: &Statement,
+) -> Result<Option<Vec<FieldDescription>>, DbError> {
+    match statement {
+        Statement::Select(select) => Ok(Some(describe_select(state, select)?)),
+        Statement::Show(show) => Ok(Some(show_fields(show)?)),
+        Statement::Set(_) | Statement::Transaction(_) | Statement::Empty(_) => Ok(None),
+        other => Err(DbError::feature_not_supported(statement_kind(other))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+// ---------------------------------------------------------------------------
+
+fn execute_select(state: &SessionState, select: &SelectStmt) -> Result<QueryResult, DbError> {
+    let targets = evaluate_select(state, select)?;
+    let fields = targets
+        .iter()
+        .map(|(name, value)| field_description(name.clone(), value.type_oid))
+        .collect();
+    let row = targets.into_iter().map(|(_, value)| value.datum).collect();
+    Ok(QueryResult::new(fields, vec![row], "SELECT 1".to_owned()))
+}
+
+fn describe_select(
+    state: &SessionState,
+    select: &SelectStmt,
+) -> Result<Vec<FieldDescription>, DbError> {
+    let targets = evaluate_select(state, select)?;
+    Ok(targets
+        .into_iter()
+        .map(|(name, value)| field_description(name, value.type_oid))
+        .collect())
+}
+
+/// Evaluates the target list of a constant `SELECT`.
+fn evaluate_select(
+    state: &SessionState,
+    select: &SelectStmt,
+) -> Result<Vec<(String, Value)>, DbError> {
+    if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {
+        return Err(DbError::feature_not_supported("ORDER BY/LIMIT/OFFSET"));
+    }
+    let SelectBody::Simple(simple) = &select.body else {
+        return Err(DbError::feature_not_supported("set operations"));
+    };
+    check_simple_select(simple)?;
+
+    let mut targets = Vec::with_capacity(simple.targets.len());
+    for item in &simple.targets {
+        match &item.kind {
+            SelectItemKind::Wildcard { .. } => {
+                return Err(DbError::feature_not_supported("SELECT *"));
+            }
+            SelectItemKind::Expr(expr) => {
+                let value = eval_expr(state, expr)?;
+                let name = item
+                    .alias
+                    .as_ref()
+                    .map(|alias| alias.value.clone())
+                    .unwrap_or_else(|| default_column_name(expr));
+                targets.push((name, value));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "SELECT must have at least one target",
+        ));
+    }
+    Ok(targets)
+}
+
+fn check_simple_select(simple: &SimpleSelect) -> Result<(), DbError> {
+    if simple.distinct.is_some() {
+        return Err(DbError::feature_not_supported("SELECT DISTINCT"));
+    }
+    if !simple.from.is_empty() {
+        return Err(DbError::feature_not_supported("SELECT with a FROM clause"));
+    }
+    if simple.selection.is_some() {
+        return Err(DbError::feature_not_supported("WHERE"));
+    }
+    if !simple.group_by.is_empty() || simple.having.is_some() {
+        return Err(DbError::feature_not_supported("GROUP BY/HAVING"));
+    }
+    Ok(())
+}
+
+/// The column name PostgreSQL assigns to an unaliased expression.
+#[must_use]
+pub fn default_column_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::ColumnRef(reference) => reference
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_else(|| "?column?".to_owned()),
+        ExprKind::Function(call) => call
+            .name
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_else(|| "?column?".to_owned()),
+        ExprKind::Literal(rusty_sql::ast::Literal::Boolean(_)) => "bool".to_owned(),
+        _ => "?column?".to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHOW / SET
+// ---------------------------------------------------------------------------
+
+fn show_fields(show: &ShowStmt) -> Result<Vec<FieldDescription>, DbError> {
+    match &show.target {
+        ShowTarget::All => Ok(vec![
+            field_description("name", oid::OID_TEXT),
+            field_description("setting", oid::OID_TEXT),
+            field_description("description", oid::OID_TEXT),
+        ]),
+        ShowTarget::Name(name) => {
+            let raw = object_name_text(name);
+            let canonical = GucMap::canonical_name(&raw)
+                .ok_or_else(|| DbError::unrecognized_parameter(&raw))?;
+            Ok(vec![field_description(canonical, oid::OID_TEXT)])
+        }
+    }
+}
+
+fn execute_show(state: &SessionState, show: &ShowStmt) -> Result<QueryResult, DbError> {
+    let fields = show_fields(show)?;
+    let rows = match &show.target {
+        ShowTarget::All => state
+            .gucs
+            .settings()
+            .map(|(name, value)| {
+                let description = crate::guc::definition(name)
+                    .map(|definition| definition.description)
+                    .unwrap_or("");
+                vec![
+                    Datum::Text(name.to_owned()),
+                    Datum::Text(value.to_owned()),
+                    Datum::Text(description.to_owned()),
+                ]
+            })
+            .collect(),
+        ShowTarget::Name(name) => {
+            let raw = object_name_text(name);
+            let canonical = GucMap::canonical_name(&raw)
+                .ok_or_else(|| DbError::unrecognized_parameter(&raw))?;
+            let value = state.gucs.get(canonical).unwrap_or("").to_owned();
+            vec![vec![Datum::Text(value)]]
+        }
+    };
+    Ok(QueryResult::new(fields, rows, "SHOW".to_owned()))
+}
+
+fn execute_set(state: &mut SessionState, set: &SetStmt) -> Result<QueryResult, DbError> {
+    let name = object_name_text(&set.name);
+    let value = match &set.value {
+        SetValue::Default => None,
+        SetValue::FromCurrent => {
+            return Err(DbError::feature_not_supported("SET ... FROM CURRENT"));
+        }
+        SetValue::Values(expressions) => {
+            if expressions.is_empty() {
+                return Err(DbError::new(
+                    crate::error::sqlstate::SYNTAX_ERROR,
+                    "SET requires a value",
+                ));
+            }
+            let mut parts = Vec::with_capacity(expressions.len());
+            for expression in expressions {
+                let value = eval_expr(state, expression)?;
+                match value.datum {
+                    Datum::Null => {
+                        return Err(DbError::invalid_parameter_value(&name, "NULL"));
+                    }
+                    Datum::Bool(flag) => parts.push(if flag { "on" } else { "off" }.to_owned()),
+                    other => parts.push(other.to_string()),
+                }
+            }
+            Some(parts.join(", "))
+        }
+    };
+
+    match value {
+        Some(value) => state.gucs.set(&name, &value, GucSource::Session)?,
+        None => state.gucs.reset(&name, GucSource::Session)?,
+    }
+    Ok(QueryResult::command("SET"))
+}
+
+/// Joins the parts of an object name the way GUC canonicalization expects.
+#[must_use]
+pub fn object_name_text(name: &ObjectName) -> String {
+    name.parts
+        .iter()
+        .map(|part| part.value.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+fn execute_transaction(
+    state: &mut SessionState,
+    transaction: &TransactionStmt,
+) -> Result<QueryResult, DbError> {
+    use rusty_pgwire::TransactionStatus;
+
+    let tag = match transaction.kind {
+        TransactionKind::Begin => {
+            if matches!(state.tx_status, TransactionStatus::Idle) {
+                state.tx_status = TransactionStatus::InTransaction;
+            }
+            "BEGIN"
+        }
+        TransactionKind::Commit => {
+            let failed = state.failed();
+            state.tx_status = TransactionStatus::Idle;
+            if failed { "ROLLBACK" } else { "COMMIT" }
+        }
+        TransactionKind::Rollback => {
+            state.tx_status = TransactionStatus::Idle;
+            "ROLLBACK"
+        }
+        TransactionKind::Savepoint => "SAVEPOINT",
+        TransactionKind::Release => "RELEASE",
+        TransactionKind::RollbackTo => "ROLLBACK",
+    };
+    Ok(QueryResult::command(tag))
+}
+
+/// Whether a statement can end a failed transaction block.
+#[must_use]
+pub fn is_transaction_end(statement: &Statement) -> bool {
+    match statement {
+        Statement::Transaction(transaction) => matches!(
+            transaction.kind,
+            TransactionKind::Commit | TransactionKind::Rollback
+        ),
+        _ => false,
+    }
+}
+
+/// A human-readable name for a statement, used in unsupported-feature errors.
+fn statement_kind(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::Select(_) => "SELECT",
+        Statement::Insert(_) => "INSERT",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::Drop(_) => "DROP",
+        Statement::AlterTable(_) => "ALTER TABLE",
+        Statement::Truncate(_) => "TRUNCATE",
+        Statement::Transaction(_) => "transaction control",
+        Statement::Set(_) => "SET",
+        Statement::Show(_) => "SHOW",
+        Statement::Explain(_) => "EXPLAIN",
+        Statement::Copy(_) => "COPY",
+        Statement::Prepare(_) => "PREPARE",
+        Statement::Execute(_) => "EXECUTE",
+        Statement::Deallocate(_) => "DEALLOCATE",
+        Statement::Vacuum(_) => "VACUUM",
+        Statement::Analyze(_) => "ANALYZE",
+        Statement::Comment(_) => "COMMENT",
+        Statement::Empty(_) => "empty statement",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_sql::parse_sql;
+
+    use super::*;
+    use crate::guc::GucMap;
+
+    fn state() -> SessionState {
+        SessionState::new(
+            GucMap::with_defaults(),
+            "tester".to_owned(),
+            "testdb".to_owned(),
+            42,
+            7,
+        )
+    }
+
+    fn run(state: &mut SessionState, sql: &str) -> Result<QueryResult, DbError> {
+        let statements = parse_sql(sql).expect("query parses");
+        execute(state, &statements[0])
+    }
+
+    #[test]
+    fn select_integer_constant() {
+        let mut state = state();
+        let result = run(&mut state, "SELECT 1").unwrap();
+        assert_eq!(result.rows, vec![vec![Datum::Int4(1)]]);
+        assert_eq!(result.tag, "SELECT 1");
+        assert_eq!(result.fields.len(), 1);
+        assert_eq!(result.fields[0].name, "?column?");
+        assert_eq!(
+            result.fields[0].type_oid,
+            i32::try_from(oid::OID_INT4).unwrap()
+        );
+    }
+
+    #[test]
+    fn select_string_and_version() {
+        let mut state = state();
+        let result = run(&mut state, "SELECT 'hi'").unwrap();
+        assert_eq!(result.rows, vec![vec![Datum::Text("hi".to_owned())]]);
+
+        let result = run(&mut state, "SELECT version()").unwrap();
+        let Datum::Text(version) = &result.rows[0][0] else {
+            panic!("version() must be text");
+        };
+        assert!(version.starts_with("PostgreSQL "));
+        assert_eq!(result.fields[0].name, "version");
+    }
+
+    #[test]
+    fn select_with_alias_uses_the_alias() {
+        let mut state = state();
+        let result = run(&mut state, "SELECT 1 AS one").unwrap();
+        assert_eq!(result.fields[0].name, "one");
+    }
+
+    #[test]
+    fn select_from_table_is_unsupported() {
+        let mut state = state();
+        let error = run(&mut state, "SELECT 1 FROM t").unwrap_err();
+        assert_eq!(error.code, "0A000");
+    }
+
+    #[test]
+    fn show_known_and_unknown_parameters() {
+        let mut state = state();
+        let result = run(&mut state, "SHOW server_version").unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Datum::Text(crate::version::PG_VERSION.to_owned())]]
+        );
+        assert_eq!(result.tag, "SHOW");
+
+        let error = run(&mut state, "SHOW no_such_parameter").unwrap_err();
+        assert_eq!(error.code, "42704");
+    }
+
+    #[test]
+    fn show_all_lists_parameters() {
+        let mut state = state();
+        let result = run(&mut state, "SHOW ALL").unwrap();
+        assert_eq!(result.fields.len(), 3);
+        assert!(result.rows.len() > 5);
+        assert!(
+            result
+                .rows
+                .iter()
+                .any(|row| row[0] == Datum::Text("server_version".to_owned()))
+        );
+    }
+
+    #[test]
+    fn set_changes_session_state() {
+        let mut state = state();
+        run(&mut state, "SET application_name = 'psql'").unwrap();
+        assert_eq!(state.gucs.get("application_name"), Some("psql"));
+
+        run(&mut state, "SET TIME ZONE 'Europe/Berlin'").unwrap();
+        assert_eq!(state.gucs.get("timezone"), Some("Europe/Berlin"));
+
+        run(&mut state, "SET application_name TO DEFAULT").unwrap();
+        assert_eq!(state.gucs.get("application_name"), Some(""));
+    }
+
+    #[test]
+    fn set_unknown_parameter_is_an_error() {
+        let mut state = state();
+        let error = run(&mut state, "SET nope = 1").unwrap_err();
+        assert_eq!(error.code, "42704");
+    }
+
+    #[test]
+    fn set_read_only_parameter_is_an_error() {
+        let mut state = state();
+        let error = run(&mut state, "SET server_version = '9.9'").unwrap_err();
+        assert_eq!(error.code, "55P02");
+    }
+
+    #[test]
+    fn transaction_control_updates_status() {
+        use rusty_pgwire::TransactionStatus;
+
+        let mut state = state();
+        let result = run(&mut state, "BEGIN").unwrap();
+        assert_eq!(result.tag, "BEGIN");
+        assert_eq!(state.tx_status, TransactionStatus::InTransaction);
+
+        let result = run(&mut state, "COMMIT").unwrap();
+        assert_eq!(result.tag, "COMMIT");
+        assert_eq!(state.tx_status, TransactionStatus::Idle);
+
+        run(&mut state, "BEGIN").unwrap();
+        state.tx_status = TransactionStatus::FailedTransaction;
+        let result = run(&mut state, "ROLLBACK").unwrap();
+        assert_eq!(result.tag, "ROLLBACK");
+        assert_eq!(state.tx_status, TransactionStatus::Idle);
+    }
+
+    #[test]
+    fn commit_of_failed_transaction_reports_rollback() {
+        use rusty_pgwire::TransactionStatus;
+
+        let mut state = state();
+        run(&mut state, "BEGIN").unwrap();
+        state.tx_status = TransactionStatus::FailedTransaction;
+        let result = run(&mut state, "COMMIT").unwrap();
+        assert_eq!(result.tag, "ROLLBACK");
+        assert_eq!(state.tx_status, TransactionStatus::Idle);
+    }
+
+    #[test]
+    fn unsupported_statement_is_reported() {
+        let mut state = state();
+        let error = run(&mut state, "CREATE TABLE t (id int)").unwrap_err();
+        assert_eq!(error.code, "0A000");
+        assert!(error.message.contains("CREATE TABLE"));
+    }
+
+    #[test]
+    fn describe_reports_shapes() {
+        let state = state();
+        let statements = parse_sql("SELECT 1").unwrap();
+        let fields = describe(&state, &statements[0]).unwrap().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].type_oid, i32::try_from(oid::OID_INT4).unwrap());
+
+        let statements = parse_sql("SET application_name = 'x'").unwrap();
+        assert!(describe(&state, &statements[0]).unwrap().is_none());
+    }
+}

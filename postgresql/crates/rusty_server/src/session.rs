@@ -1,0 +1,857 @@
+//! One client connection: startup handshake, simple query and the extended
+//! protocol.
+//!
+//! The session is deliberately synchronous and blocking (thread per
+//! connection, per ADR-0005). Malformed input never panics: every failure is
+//! turned into an `ErrorResponse` or a clean disconnect.
+//!
+//! ## Authentication
+//!
+//! This phase uses **trust** authentication, and only for local connections:
+//! the Unix socket, or a TCP peer whose address is a loopback address. A
+//! non-loopback TCP connection is refused with a `FATAL` error because TLS is
+//! not implemented yet. This is insecure by design outside loopback and must
+//! not be exposed to a network.
+//!
+//! ## Secrets
+//!
+//! `BackendKeyData` carries a process id and a secret key. The process id is
+//! the OS pid plus a per-connection counter; the secret is a hash of that id,
+//! the clock and [`std::collections::hash_map::RandomState`]'s OS-seeded key.
+//! It is unpredictable to a remote client but is *not* a cryptographic
+//! generator and will be replaced when real authentication lands.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use rusty_pgwire::{
+    FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
+    TransactionStatus, authentication_ok, backend_key_data, bind_complete, close_complete,
+    command_complete, data_row, empty_query_response, error_response, no_data,
+    parameter_description, parameter_status, parse_complete, portal_suspended,
+    read_frontend_message, read_startup, ready_for_query, row_description,
+};
+use rusty_sql::ast::Statement;
+use rusty_sql::{ParseError, parse_sql};
+use rusty_types::Datum;
+
+use crate::dispatch::{self, QueryResult};
+use crate::error::{DbError, sqlstate};
+use crate::guc::GucSource;
+use crate::server::ServerState;
+use crate::state::SessionState;
+
+/// Where a connection came from.
+#[derive(Clone, Debug)]
+pub struct ConnectionInfo {
+    /// Display form of the peer, such as `127.0.0.1:54321` or `unix socket`.
+    pub peer: String,
+    /// Whether the peer is trusted-local (loopback TCP or Unix socket).
+    pub local: bool,
+}
+
+/// Runs one connection to completion.
+///
+/// # Errors
+///
+/// Returns an I/O error when the socket itself fails. Protocol and SQL errors
+/// are reported to the client and are not returned here.
+pub fn run<Stream: Read + Write>(
+    mut stream: Stream,
+    info: ConnectionInfo,
+    shared: Arc<ServerState>,
+) -> std::io::Result<()> {
+    let Some(parameters) = startup_phase(&mut stream)? else {
+        return Ok(());
+    };
+
+    if !info.local {
+        let error = DbError::new(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            "remote connections are not supported until TLS is implemented; connect over loopback or the Unix socket",
+        )
+        .fatal();
+        let _ = stream.write_all(&error_response(&error.to_fields()));
+        let _ = stream.flush();
+        return Ok(());
+    }
+
+    let mut gucs = shared.config.gucs().clone();
+    let mut user = None;
+    let mut database = None;
+    let mut application_name = None;
+    let mut client_encoding = None;
+
+    for (name, value) in parameters {
+        match name.as_str() {
+            "user" => user = Some(value),
+            "database" => database = Some(value),
+            "application_name" => application_name = Some(value),
+            "client_encoding" => client_encoding = Some(value),
+            "replication" if value != "false" => {
+                let error = DbError::feature_not_supported("replication connections").fatal();
+                let _ = stream.write_all(&error_response(&error.to_fields()));
+                let _ = stream.flush();
+                return Ok(());
+            }
+            "options" => {
+                eprintln!("[rusty_server] ignoring startup options: {value}");
+            }
+            _ => {}
+        }
+    }
+
+    let Some(user) = user.filter(|user| !user.is_empty()) else {
+        let error = DbError::new(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            "no PostgreSQL user name specified in startup packet",
+        )
+        .fatal();
+        let _ = stream.write_all(&error_response(&error.to_fields()));
+        let _ = stream.flush();
+        return Ok(());
+    };
+    let database = database
+        .filter(|database| !database.is_empty())
+        .unwrap_or_else(|| user.clone());
+
+    if let Some(encoding) = client_encoding {
+        if let Err(error) = gucs.set("client_encoding", &encoding, GucSource::Startup) {
+            let error = error.to_db_error().fatal();
+            let _ = stream.write_all(&error_response(&error.to_fields()));
+            let _ = stream.flush();
+            return Ok(());
+        }
+    }
+    if let Some(application_name) = application_name {
+        let _ = gucs.set("application_name", &application_name, GucSource::Startup);
+    }
+    let _ = gucs.set("session_authorization", &user, GucSource::Startup);
+
+    let (backend_pid, secret_key) = shared.next_backend_key();
+    let state = SessionState::new(gucs, user, database, backend_pid, secret_key);
+
+    if state.gucs.get("log_connections") == Some("on") {
+        eprintln!(
+            "[rusty_server] connection from {} user={} database={} pid={}",
+            info.peer, state.user, state.database, state.backend_pid
+        );
+    }
+
+    let mut out = Vec::new();
+    out.extend(authentication_ok());
+    for (name, value) in startup_parameters(&state) {
+        out.extend(parameter_status(name, &value));
+    }
+    out.extend(backend_key_data(backend_pid, secret_key));
+    out.extend(ready_for_query(TransactionStatus::Idle));
+    stream.write_all(&out)?;
+    stream.flush()?;
+
+    let mut session = Session {
+        state,
+        prepared: BTreeMap::new(),
+        portals: BTreeMap::new(),
+        extended_error: false,
+    };
+
+    loop {
+        let message = match read_frontend_message(&mut stream) {
+            Ok(message) => message,
+            Err(PgWireError::Io(error)) => {
+                if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                    eprintln!("[rusty_server] connection read error: {error}");
+                }
+                break;
+            }
+            Err(PgWireError::TooLarge { len, max }) => {
+                let error = DbError::new(
+                    sqlstate::CONFIGURATION_LIMIT_EXCEEDED,
+                    format!("message of {len} bytes exceeds the maximum of {max}"),
+                );
+                let _ = stream.write_all(&error_response(&error.to_fields()));
+                let _ = stream.flush();
+                break;
+            }
+            Err(PgWireError::Protocol(reason)) => {
+                let error = DbError::protocol_violation(reason);
+                let _ = stream.write_all(&error_response(&error.to_fields()));
+                let _ = stream.flush();
+                break;
+            }
+            Err(PgWireError::InvalidUtf8) => {
+                let error = DbError::new("22021", "invalid UTF-8 in protocol message");
+                let _ = stream.write_all(&error_response(&error.to_fields()));
+                let _ = stream.flush();
+                break;
+            }
+        };
+
+        let mut out = Vec::new();
+        let terminate = session.handle(message, &mut out);
+        stream.write_all(&out)?;
+        stream.flush()?;
+        if terminate {
+            break;
+        }
+    }
+
+    if session.state.gucs.get("log_connections") == Some("on") {
+        eprintln!(
+            "[rusty_server] disconnect pid={} user={}",
+            session.state.backend_pid, session.state.user
+        );
+    }
+    Ok(())
+}
+
+/// Reads startup packets until a real `StartupMessage` arrives.
+///
+/// `SSLRequest` and `GSSENCRequest` are answered with a single `'N'` (no
+/// encryption is available yet); a `CancelRequest` ends the connection.
+fn startup_phase<Stream: Read + Write>(
+    stream: &mut Stream,
+) -> std::io::Result<Option<Vec<(String, String)>>> {
+    loop {
+        match read_startup(stream) {
+            Ok(StartupRequest::Startup { parameters }) => return Ok(Some(parameters)),
+            Ok(StartupRequest::Ssl) => {
+                stream.write_all(b"N")?;
+                stream.flush()?;
+            }
+            Ok(StartupRequest::GssEnc) => {
+                stream.write_all(b"N")?;
+                stream.flush()?;
+            }
+            Ok(StartupRequest::Cancel {
+                process_id,
+                secret_key,
+            }) => {
+                eprintln!(
+                    "[rusty_server] cancel request for pid {process_id} ignored (cancellation is not implemented)"
+                );
+                let _ = secret_key;
+                return Ok(None);
+            }
+            Err(PgWireError::Io(error)) => {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            Err(error) => {
+                let db_error = DbError::new(
+                    sqlstate::PROTOCOL_VIOLATION,
+                    format!("invalid startup packet: {error}"),
+                )
+                .fatal();
+                let _ = stream.write_all(&error_response(&db_error.to_fields()));
+                let _ = stream.flush();
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// The `ParameterStatus` set sent after authentication, in PostgreSQL's
+/// customary order.
+fn startup_parameters(state: &SessionState) -> Vec<(&'static str, String)> {
+    let get = |name: &str| state.gucs.get(name).unwrap_or("").to_owned();
+    vec![
+        ("server_version", get("server_version")),
+        ("server_encoding", get("server_encoding")),
+        ("client_encoding", get("client_encoding")),
+        ("DateStyle", get("datestyle")),
+        ("TimeZone", get("timezone")),
+        ("integer_datetimes", get("integer_datetimes")),
+        (
+            "standard_conforming_strings",
+            get("standard_conforming_strings"),
+        ),
+        ("intervalstyle", get("intervalstyle")),
+        ("is_superuser", get("is_superuser")),
+        ("session_authorization", state.user.clone()),
+        ("application_name", get("application_name")),
+    ]
+}
+
+/// A statement prepared with the extended protocol.
+struct PreparedStatement {
+    /// The parsed statement; `None` for an empty query.
+    statement: Option<Statement>,
+    /// Parameter type OIDs supplied by `Parse`.
+    parameter_types: Vec<i32>,
+    /// Result shape, computed at parse time.
+    fields: Option<Vec<FieldDescription>>,
+}
+
+/// A bound portal.
+struct Portal {
+    /// The statement this portal runs.
+    statement: Option<Statement>,
+    /// Result shape.
+    fields: Option<Vec<FieldDescription>>,
+    /// Materialized rows, present until the portal is exhausted.
+    rows: Option<Vec<Vec<Datum>>>,
+    /// How many rows were already sent.
+    position: usize,
+    /// Command tag for the completed statement.
+    tag: String,
+    /// Whether the portal already completed.
+    done: bool,
+}
+
+/// Decoded `Bind` payload.
+struct BindData {
+    portal: String,
+    statement: String,
+    parameter_formats: Vec<i16>,
+    parameters: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+}
+
+/// The state of one connection after startup.
+struct Session {
+    state: SessionState,
+    prepared: BTreeMap<String, PreparedStatement>,
+    portals: BTreeMap<String, Portal>,
+    extended_error: bool,
+}
+
+impl Session {
+    /// Handles one frontend message. Returns `true` when the connection should
+    /// be closed.
+    fn handle(&mut self, message: FrontendMessage, out: &mut Vec<u8>) -> bool {
+        if self.extended_error {
+            match message {
+                FrontendMessage::Sync => {
+                    self.extended_error = false;
+                    out.extend(ready_for_query(self.state.tx_status));
+                }
+                FrontendMessage::Terminate => return true,
+                _ => {}
+            }
+            return false;
+        }
+
+        match message {
+            FrontendMessage::Terminate => return true,
+            FrontendMessage::Query(sql) => self.handle_query(&sql, out),
+            FrontendMessage::Parse {
+                name,
+                query,
+                parameter_types,
+            } => self.handle_parse(&name, &query, &parameter_types, out),
+            FrontendMessage::Bind { payload } => self.handle_bind(&payload, out),
+            FrontendMessage::Describe { target, name } => self.handle_describe(target, &name, out),
+            FrontendMessage::Execute { portal, max_rows } => {
+                self.handle_execute(&portal, max_rows, out);
+            }
+            FrontendMessage::Close { target, name } => {
+                match target {
+                    StatementTarget::Statement => {
+                        self.prepared.remove(&name);
+                    }
+                    StatementTarget::Portal => {
+                        self.portals.remove(&name);
+                    }
+                }
+                out.extend(close_complete());
+            }
+            FrontendMessage::Sync => {
+                out.extend(ready_for_query(self.state.tx_status));
+            }
+            FrontendMessage::Flush => {}
+            FrontendMessage::PasswordMessage(_)
+            | FrontendMessage::SaslInitialResponse { .. }
+            | FrontendMessage::SaslResponse(_) => {
+                let error = DbError::protocol_violation(
+                    "unexpected authentication message: no authentication was requested",
+                );
+                out.extend(error_response(&error.to_fields()));
+                return true;
+            }
+            FrontendMessage::CopyData(_)
+            | FrontendMessage::CopyDone
+            | FrontendMessage::CopyFail(_) => {
+                let error = DbError::feature_not_supported("COPY");
+                out.extend(error_response(&error.to_fields()));
+            }
+            FrontendMessage::Unknown { tag, .. } => {
+                let error = DbError::protocol_violation(format!(
+                    "unsupported frontend message type {:?}",
+                    char::from(tag)
+                ));
+                out.extend(error_response(&error.to_fields()));
+                return true;
+            }
+        }
+        false
+    }
+
+    // -- simple query ------------------------------------------------------
+
+    fn handle_query(&mut self, sql: &str, out: &mut Vec<u8>) {
+        self.log_statement(sql);
+        let statements = match parse_sql(sql) {
+            Ok(statements) => statements,
+            Err(error) => {
+                self.report_error(out, &parse_error(sql, &error));
+                out.extend(ready_for_query(self.state.tx_status));
+                return;
+            }
+        };
+        let statements: Vec<Statement> = statements
+            .into_iter()
+            .filter(|statement| !matches!(statement, Statement::Empty(_)))
+            .collect();
+        if statements.is_empty() {
+            out.extend(empty_query_response());
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
+        for statement in statements {
+            match self.execute_statement(&statement) {
+                Ok(result) => encode_result(out, &result, true),
+                Err(error) => {
+                    self.report_error(out, &error);
+                    break;
+                }
+            }
+        }
+        out.extend(ready_for_query(self.state.tx_status));
+    }
+
+    // -- extended query ----------------------------------------------------
+
+    fn handle_parse(
+        &mut self,
+        name: &str,
+        query: &str,
+        parameter_types: &[i32],
+        out: &mut Vec<u8>,
+    ) {
+        self.log_statement(query);
+        match self.do_parse(name, query, parameter_types) {
+            Ok(()) => out.extend(parse_complete()),
+            Err(error) => self.extended_failure(out, &error),
+        }
+    }
+
+    fn do_parse(
+        &mut self,
+        name: &str,
+        query: &str,
+        parameter_types: &[i32],
+    ) -> Result<(), DbError> {
+        if !name.is_empty() && self.prepared.contains_key(name) {
+            return Err(DbError::new(
+                sqlstate::DUPLICATE_PREPARED_STATEMENT,
+                format!("prepared statement \"{name}\" already exists"),
+            ));
+        }
+        let parsed = parse_sql(query).map_err(|error| parse_error(query, &error))?;
+        let mut statements: Vec<Statement> = parsed
+            .into_iter()
+            .filter(|statement| !matches!(statement, Statement::Empty(_)))
+            .collect();
+        let statement = match statements.len() {
+            0 => None,
+            1 => statements.pop(),
+            _ => {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "cannot insert multiple commands into a prepared statement",
+                ));
+            }
+        };
+        let fields = match &statement {
+            Some(statement) => dispatch::describe(&self.state, statement)?,
+            None => None,
+        };
+        self.prepared.insert(
+            name.to_owned(),
+            PreparedStatement {
+                statement,
+                parameter_types: parameter_types.to_vec(),
+                fields,
+            },
+        );
+        if name.is_empty() {
+            self.portals.remove("");
+        }
+        Ok(())
+    }
+
+    fn handle_bind(&mut self, payload: &[u8], out: &mut Vec<u8>) {
+        match self.do_bind(payload) {
+            Ok(()) => out.extend(bind_complete()),
+            Err(error) => self.extended_failure(out, &error),
+        }
+    }
+
+    fn do_bind(&mut self, payload: &[u8]) -> Result<(), DbError> {
+        let bind = decode_bind(payload)?;
+        let prepared = self.prepared.get(&bind.statement).ok_or_else(|| {
+            DbError::new(
+                sqlstate::INVALID_SQL_STATEMENT_NAME,
+                format!("prepared statement \"{}\" does not exist", bind.statement),
+            )
+        })?;
+        if !bind.parameters.is_empty() {
+            return Err(DbError::feature_not_supported("query parameters"));
+        }
+        if bind.parameter_formats.iter().any(|format| *format != 0) {
+            return Err(DbError::feature_not_supported("binary parameter format"));
+        }
+        if bind.result_formats.iter().any(|format| *format != 0) {
+            return Err(DbError::feature_not_supported("binary result format"));
+        }
+        let portal = Portal {
+            statement: prepared.statement.clone(),
+            fields: prepared.fields.clone(),
+            rows: None,
+            position: 0,
+            tag: String::new(),
+            done: false,
+        };
+        self.portals.insert(bind.portal, portal);
+        Ok(())
+    }
+
+    fn handle_describe(&mut self, target: StatementTarget, name: &str, out: &mut Vec<u8>) {
+        match self.do_describe(target, name, out) {
+            Ok(()) => {}
+            Err(error) => self.extended_failure(out, &error),
+        }
+    }
+
+    fn do_describe(
+        &self,
+        target: StatementTarget,
+        name: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<(), DbError> {
+        match target {
+            StatementTarget::Statement => {
+                let prepared = self.prepared.get(name).ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INVALID_SQL_STATEMENT_NAME,
+                        format!("prepared statement \"{name}\" does not exist"),
+                    )
+                })?;
+                out.extend(parameter_description(&prepared.parameter_types));
+                match &prepared.fields {
+                    Some(fields) if !fields.is_empty() => out.extend(row_description(fields)),
+                    _ => out.extend(no_data()),
+                }
+            }
+            StatementTarget::Portal => {
+                let portal = self.portals.get(name).ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INVALID_CURSOR_NAME,
+                        format!("portal \"{name}\" does not exist"),
+                    )
+                })?;
+                match &portal.fields {
+                    Some(fields) if !fields.is_empty() => out.extend(row_description(fields)),
+                    _ => out.extend(no_data()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_execute(&mut self, portal: &str, max_rows: i32, out: &mut Vec<u8>) {
+        match self.do_execute(portal, max_rows, out) {
+            Ok(()) => {}
+            Err(error) => self.extended_failure(out, &error),
+        }
+    }
+
+    fn do_execute(
+        &mut self,
+        portal_name: &str,
+        max_rows: i32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), DbError> {
+        if max_rows < 0 {
+            return Err(DbError::protocol_violation(
+                "negative maximum row count in Execute",
+            ));
+        }
+        if !self.portals.contains_key(portal_name) {
+            return Err(DbError::new(
+                sqlstate::INVALID_CURSOR_NAME,
+                format!("portal \"{portal_name}\" does not exist"),
+            ));
+        }
+        let done = self
+            .portals
+            .get(portal_name)
+            .is_some_and(|portal| portal.done);
+        if done {
+            return Ok(());
+        }
+        let needs_execution = self
+            .portals
+            .get(portal_name)
+            .is_some_and(|portal| portal.rows.is_none());
+        if needs_execution {
+            let statement = self
+                .portals
+                .get(portal_name)
+                .and_then(|portal| portal.statement.clone());
+            match statement {
+                Some(statement) => {
+                    let result = self.execute_statement(&statement)?;
+                    if let Some(portal) = self.portals.get_mut(portal_name) {
+                        portal.rows = Some(result.rows);
+                        portal.tag = result.tag;
+                    }
+                }
+                None => {
+                    out.extend(empty_query_response());
+                    if let Some(portal) = self.portals.get_mut(portal_name) {
+                        portal.rows = Some(Vec::new());
+                        portal.tag = String::new();
+                    }
+                }
+            }
+        }
+
+        let portal = self.portals.get_mut(portal_name).ok_or_else(|| {
+            DbError::new(
+                sqlstate::INVALID_CURSOR_NAME,
+                format!("portal \"{portal_name}\" does not exist"),
+            )
+        })?;
+        let Some(rows) = portal.rows.take() else {
+            return Ok(());
+        };
+        let start = portal.position.min(rows.len());
+        let end = if max_rows > 0 {
+            start.saturating_add(max_rows as usize).min(rows.len())
+        } else {
+            rows.len()
+        };
+        for row in &rows[start..end] {
+            encode_data_row(out, row);
+        }
+        if end < rows.len() {
+            portal.position = end;
+            portal.rows = Some(rows);
+            out.extend(portal_suspended());
+        } else {
+            portal.position = 0;
+            portal.done = true;
+            if !portal.tag.is_empty() {
+                out.extend(command_complete(&portal.tag));
+            }
+        }
+        Ok(())
+    }
+
+    // -- shared ------------------------------------------------------------
+
+    fn execute_statement(&mut self, statement: &Statement) -> Result<QueryResult, DbError> {
+        if self.state.failed() && !dispatch::is_transaction_end(statement) {
+            return Err(DbError::new(
+                sqlstate::IN_FAILED_SQL_TRANSACTION,
+                "current transaction is aborted, commands ignored until end of transaction block",
+            ));
+        }
+        dispatch::execute(&mut self.state, statement)
+    }
+
+    fn report_error(&mut self, out: &mut Vec<u8>, error: &DbError) {
+        eprintln!(
+            "[rusty_server] pid {} {}: {} ({})",
+            self.state.backend_pid,
+            error.severity.as_str(),
+            error.message,
+            error.code
+        );
+        out.extend(error_response(&error.to_fields()));
+        self.state.mark_failed();
+    }
+
+    fn extended_failure(&mut self, out: &mut Vec<u8>, error: &DbError) {
+        self.report_error(out, error);
+        self.extended_error = true;
+    }
+
+    fn log_statement(&self, sql: &str) {
+        if self.state.gucs.get("log_statement") != Some("all") {
+            return;
+        }
+        let display: String = sql.trim().chars().take(200).collect();
+        eprintln!(
+            "[rusty_server] pid {} query: {}",
+            self.state.backend_pid, display
+        );
+    }
+}
+
+/// Serializes a result for the simple-query path (with `RowDescription`) or
+/// the extended path (without it: `Describe` already sent the shape).
+fn encode_result(out: &mut Vec<u8>, result: &QueryResult, include_row_description: bool) {
+    if include_row_description && !result.fields.is_empty() {
+        out.extend(row_description(&result.fields));
+    }
+    for row in &result.rows {
+        encode_data_row(out, row);
+    }
+    if !result.tag.is_empty() {
+        out.extend(command_complete(&result.tag));
+    }
+}
+
+/// Encodes one `DataRow`, rendering every value in text format.
+fn encode_data_row(out: &mut Vec<u8>, row: &[Datum]) {
+    let texts: Vec<Option<Vec<u8>>> = row
+        .iter()
+        .map(|datum| {
+            if datum.is_null() {
+                None
+            } else {
+                Some(datum.to_string().into_bytes())
+            }
+        })
+        .collect();
+    let columns: Vec<Option<&[u8]>> = texts.iter().map(|text| text.as_deref()).collect();
+    out.extend(data_row(&columns));
+}
+
+/// Converts a SQL parse error into a protocol error with a 1-based position.
+fn parse_error(sql: &str, error: &ParseError) -> DbError {
+    let position = sql
+        .get(..error.position)
+        .map(|prefix| prefix.chars().count() + 1)
+        .unwrap_or(1);
+    let message = if error.near.is_empty() {
+        "syntax error at end of input".to_owned()
+    } else {
+        format!("syntax error at or near \"{}\"", error.near)
+    };
+    DbError::new(sqlstate::SYNTAX_ERROR, message)
+        .with_position(i32::try_from(position).unwrap_or(1))
+        .with_detail(error.message.clone())
+}
+
+/// Decodes a `Bind` message payload.
+fn decode_bind(payload: &[u8]) -> Result<BindData, DbError> {
+    let mut reader = PayloadReader::new(payload);
+    let portal = reader.cstring()?;
+    let statement = reader.cstring()?;
+
+    let format_count = reader.i16()?;
+    if format_count < 0 {
+        return Err(DbError::protocol_violation(
+            "negative parameter format count in Bind",
+        ));
+    }
+    let mut parameter_formats = Vec::with_capacity(format_count as usize);
+    for _ in 0..format_count {
+        parameter_formats.push(reader.i16()?);
+    }
+
+    let parameter_count = reader.i16()?;
+    if parameter_count < 0 {
+        return Err(DbError::protocol_violation(
+            "negative parameter count in Bind",
+        ));
+    }
+    let mut parameters = Vec::with_capacity(parameter_count as usize);
+    for _ in 0..parameter_count {
+        let length = reader.i32()?;
+        if length < 0 {
+            parameters.push(None);
+        } else {
+            let bytes = reader.take(length as usize)?;
+            parameters.push(Some(bytes.to_vec()));
+        }
+    }
+
+    let result_count = reader.i16()?;
+    if result_count < 0 {
+        return Err(DbError::protocol_violation(
+            "negative result format count in Bind",
+        ));
+    }
+    let mut result_formats = Vec::with_capacity(result_count as usize);
+    for _ in 0..result_count {
+        result_formats.push(reader.i16()?);
+    }
+    reader.finish()?;
+
+    Ok(BindData {
+        portal,
+        statement,
+        parameter_formats,
+        parameters,
+        result_formats,
+    })
+}
+
+/// A bounds-checked cursor over a frontend message payload.
+struct PayloadReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> PayloadReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], DbError> {
+        if self.data.len() < len {
+            return Err(DbError::protocol_violation(
+                "truncated frontend message payload",
+            ));
+        }
+        let (head, tail) = self.data.split_at(len);
+        self.data = tail;
+        Ok(head)
+    }
+
+    fn i16(&mut self) -> Result<i16, DbError> {
+        let bytes: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| DbError::protocol_violation("truncated i16"))?;
+        Ok(i16::from_be_bytes(bytes))
+    }
+
+    fn i32(&mut self) -> Result<i32, DbError> {
+        let bytes: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| DbError::protocol_violation("truncated i32"))?;
+        Ok(i32::from_be_bytes(bytes))
+    }
+
+    fn cstring(&mut self) -> Result<String, DbError> {
+        let end = self
+            .data
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| DbError::protocol_violation("unterminated string in Bind"))?;
+        let bytes = &self.data[..end];
+        self.data = &self.data[end + 1..];
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| DbError::new("22021", "invalid UTF-8 in protocol string"))
+    }
+
+    fn finish(&self) -> Result<(), DbError> {
+        if self.data.is_empty() {
+            Ok(())
+        } else {
+            Err(DbError::protocol_violation(
+                "trailing bytes in frontend message",
+            ))
+        }
+    }
+}

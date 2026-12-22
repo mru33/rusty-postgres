@@ -1,0 +1,29 @@
+//! Foundation type system for Rusty PostgreSQL.
+//!
+//! This crate provides the owned, safe value types shared by parser
+//! analysis, the executor, and storage:
+//!
+//! * [`Datum`] - a dynamically typed value together with its PostgreSQL
+//!   text output format.
+//! * [`oid`] - PostgreSQL type OID constants.
+//! * [`Numeric`] - an arbitrary-precision decimal placeholder backed by an
+//!   `i128` coefficient and an `i16` scale.
+//! * [`datetime`] - date, time, timestamp, timestamptz and interval values
+//!   using PostgreSQL's 2000-01-01 epoch.
+//! * [`TypeError`] - the error type returned by all fallible conversions.
+//!
+//! The crate is `std`-only, has no dependencies, and forbids unsafe code.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod datetime;
+pub mod datum;
+pub mod error;
+pub mod numeric;
+pub mod oid;
+
+pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+pub use datum::Datum;
+pub use error::TypeError;
+pub use numeric::Numeric;

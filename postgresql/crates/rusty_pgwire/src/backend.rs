@@ -1,0 +1,557 @@
+//! Backend (server-to-client) message builders.
+//!
+//! Every builder returns a complete message, including the tag byte and the
+//! length header, ready to be written to the socket.
+
+use crate::util::{frame, push_cstr};
+
+/// Description of one result column, used by [`row_description`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDescription {
+    /// Column name.
+    pub name: String,
+    /// OID of the table the column belongs to, or `0` if none.
+    pub table_oid: i32,
+    /// Attribute number of the column within its table, or `0`.
+    pub column_attribute: i16,
+    /// OID of the column data type.
+    pub type_oid: i32,
+    /// Size in bytes of the type, or `-1` for variable-length types.
+    pub type_size: i16,
+    /// Type modifier, or `-1` for none.
+    pub type_modifier: i32,
+    /// `0` for text format, `1` for binary format.
+    pub format_code: i16,
+}
+
+impl FieldDescription {
+    /// Creates a text-format description for a column named `name`.
+    ///
+    /// The type defaults to `text` (OID 25), with no table, modifier or
+    /// format metadata.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            table_oid: 0,
+            column_attribute: 0,
+            type_oid: 25,
+            type_size: -1,
+            type_modifier: -1,
+            format_code: 0,
+        }
+    }
+}
+
+/// Transaction status reported by [`ready_for_query`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionStatus {
+    /// Not inside a transaction block (`'I'`).
+    Idle,
+    /// Inside a transaction block (`'T'`).
+    InTransaction,
+    /// Inside a failed transaction block (`'E'`).
+    FailedTransaction,
+}
+
+impl TransactionStatus {
+    /// The single-byte wire representation.
+    pub fn as_byte(self) -> u8 {
+        match self {
+            Self::Idle => b'I',
+            Self::InTransaction => b'T',
+            Self::FailedTransaction => b'E',
+        }
+    }
+}
+
+/// Overall data format used by COPY responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyFormat {
+    /// Textual COPY data (`0`).
+    Text,
+    /// Binary COPY data (`1`).
+    Binary,
+}
+
+impl CopyFormat {
+    /// The single-byte wire representation.
+    pub fn as_byte(self) -> u8 {
+        match self {
+            Self::Text => 0,
+            Self::Binary => 1,
+        }
+    }
+}
+
+/// Fields carried by an `ErrorResponse` or `NoticeResponse`.
+///
+/// Every field is optional; encoding writes only the fields that are present
+/// and always terminates the list with a zero byte. Strings are encoded as
+/// NUL-terminated C strings, so an interior NUL is truncated at the first NUL
+/// as described in the crate-level documentation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ErrorFields {
+    /// Human-readable severity, such as `ERROR` or `FATAL` (`'S'`).
+    pub severity: Option<String>,
+    /// SQLSTATE code, such as `42601` (`'C'`).
+    pub code: Option<String>,
+    /// Primary message (`'M'`).
+    pub message: Option<String>,
+    /// Secondary detail (`'D'`).
+    pub detail: Option<String>,
+    /// Hint suggesting how to fix the problem (`'H'`).
+    pub hint: Option<String>,
+    /// 1-based character position in the original query (`'P'`).
+    pub position: Option<i32>,
+    /// Context in which the error occurred (`'W'`).
+    pub r#where: Option<String>,
+    /// Schema name (`'s'`).
+    pub schema_name: Option<String>,
+    /// Table name (`'t'`).
+    pub table_name: Option<String>,
+    /// Column name (`'c'`).
+    pub column_name: Option<String>,
+    /// Data type name (`'d'`).
+    pub type_name: Option<String>,
+}
+
+impl ErrorFields {
+    /// Creates fields with the three required-ish entries set.
+    pub fn new(
+        severity: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: Some(severity.into()),
+            code: Some(code.into()),
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the severity.
+    pub fn with_severity(mut self, severity: impl Into<String>) -> Self {
+        self.severity = Some(severity.into());
+        self
+    }
+
+    /// Sets the SQLSTATE code.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Sets the primary message.
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    /// Sets the detail.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Sets the hint.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Sets the query character position.
+    pub fn with_position(mut self, position: i32) -> Self {
+        self.position = Some(position);
+        self
+    }
+
+    /// Sets the context location.
+    pub fn with_where(mut self, location: impl Into<String>) -> Self {
+        self.r#where = Some(location.into());
+        self
+    }
+
+    /// Sets the schema name.
+    pub fn with_schema_name(mut self, schema: impl Into<String>) -> Self {
+        self.schema_name = Some(schema.into());
+        self
+    }
+
+    /// Sets the table name.
+    pub fn with_table_name(mut self, table: impl Into<String>) -> Self {
+        self.table_name = Some(table.into());
+        self
+    }
+
+    /// Sets the column name.
+    pub fn with_column_name(mut self, column: impl Into<String>) -> Self {
+        self.column_name = Some(column.into());
+        self
+    }
+
+    /// Sets the data type name.
+    pub fn with_type_name(mut self, type_name: impl Into<String>) -> Self {
+        self.type_name = Some(type_name.into());
+        self
+    }
+}
+
+fn encode_error_fields(fields: &ErrorFields) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if let Some(value) = &fields.severity {
+        payload.push(b'S');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.code {
+        payload.push(b'C');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.message {
+        payload.push(b'M');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.detail {
+        payload.push(b'D');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.hint {
+        payload.push(b'H');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = fields.position {
+        payload.push(b'P');
+        push_cstr(&mut payload, &value.to_string());
+    }
+    if let Some(value) = &fields.r#where {
+        payload.push(b'W');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.schema_name {
+        payload.push(b's');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.table_name {
+        payload.push(b't');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.column_name {
+        payload.push(b'c');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.type_name {
+        payload.push(b'd');
+        push_cstr(&mut payload, value);
+    }
+    payload.push(0);
+    payload
+}
+
+/// Builds `AuthenticationOk` (`'R'`).
+pub fn authentication_ok() -> Vec<u8> {
+    frame(b'R', &0i32.to_be_bytes())
+}
+
+/// Builds `AuthenticationCleartextPassword` (`'R'`, code 3).
+pub fn authentication_cleartext_password() -> Vec<u8> {
+    frame(b'R', &3i32.to_be_bytes())
+}
+
+/// Builds `AuthenticationMD5Password` (`'R'`, code 5) with a 4-byte `salt`.
+pub fn authentication_md5_password(salt: [u8; 4]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend_from_slice(&5i32.to_be_bytes());
+    payload.extend_from_slice(&salt);
+    frame(b'R', &payload)
+}
+
+/// Builds `AuthenticationSASL` (`'R'`, code 10) advertising `mechanisms`.
+///
+/// `mechanisms` should not be empty; the list is terminated with a zero byte
+/// as required by the protocol.
+pub fn authentication_sasl(mechanisms: &[&str]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&10i32.to_be_bytes());
+    for mechanism in mechanisms {
+        push_cstr(&mut payload, mechanism);
+    }
+    payload.push(0);
+    frame(b'R', &payload)
+}
+
+/// Builds `AuthenticationSASLContinue` (`'R'`, code 11) carrying server data.
+pub fn authentication_sasl_continue(data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + data.len());
+    payload.extend_from_slice(&11i32.to_be_bytes());
+    payload.extend_from_slice(data);
+    frame(b'R', &payload)
+}
+
+/// Builds `AuthenticationSASLFinal` (`'R'`, code 12) carrying server data.
+pub fn authentication_sasl_final(data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + data.len());
+    payload.extend_from_slice(&12i32.to_be_bytes());
+    payload.extend_from_slice(data);
+    frame(b'R', &payload)
+}
+
+/// Builds `ParameterStatus` (`'S'`) for a run-time parameter.
+pub fn parameter_status(name: &str, value: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_cstr(&mut payload, name);
+    push_cstr(&mut payload, value);
+    frame(b'S', &payload)
+}
+
+/// Builds `BackendKeyData` (`'K'`), used later for cancellation.
+pub fn backend_key_data(process_id: i32, secret_key: i32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend_from_slice(&process_id.to_be_bytes());
+    payload.extend_from_slice(&secret_key.to_be_bytes());
+    frame(b'K', &payload)
+}
+
+/// Builds `ReadyForQuery` (`'Z'`) with the current transaction status.
+pub fn ready_for_query(status: TransactionStatus) -> Vec<u8> {
+    frame(b'Z', &[status.as_byte()])
+}
+
+/// Builds `RowDescription` (`'T'`) for the given fields.
+///
+/// At most [`i16::MAX`] fields are encoded.
+pub fn row_description(fields: &[FieldDescription]) -> Vec<u8> {
+    let count = fields.len().min(i16::MAX as usize);
+    let mut payload = Vec::with_capacity(2 + count * 18);
+    payload.extend_from_slice(&(count as i16).to_be_bytes());
+    for field in &fields[..count] {
+        push_cstr(&mut payload, &field.name);
+        payload.extend_from_slice(&field.table_oid.to_be_bytes());
+        payload.extend_from_slice(&field.column_attribute.to_be_bytes());
+        payload.extend_from_slice(&field.type_oid.to_be_bytes());
+        payload.extend_from_slice(&field.type_size.to_be_bytes());
+        payload.extend_from_slice(&field.type_modifier.to_be_bytes());
+        payload.extend_from_slice(&field.format_code.to_be_bytes());
+    }
+    frame(b'T', &payload)
+}
+
+/// Builds `DataRow` (`'D'`) from column values.
+///
+/// `None` encodes a SQL `NULL`. At most [`i16::MAX`] columns are encoded, and a
+/// value longer than [`i32::MAX`] bytes is truncated.
+pub fn data_row(columns: &[Option<&[u8]>]) -> Vec<u8> {
+    let count = columns.len().min(i16::MAX as usize);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(count as i16).to_be_bytes());
+    for column in &columns[..count] {
+        match column {
+            Some(bytes) => {
+                let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                payload.extend_from_slice(&len.to_be_bytes());
+                payload.extend_from_slice(&bytes[..len as usize]);
+            }
+            None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    frame(b'D', &payload)
+}
+
+/// Builds `CommandComplete` (`'C'`) with a command tag such as `SELECT 1`.
+pub fn command_complete(tag: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(tag.len() + 1);
+    push_cstr(&mut payload, tag);
+    frame(b'C', &payload)
+}
+
+/// Builds `ErrorResponse` (`'E'`) from `fields`.
+pub fn error_response(fields: &ErrorFields) -> Vec<u8> {
+    frame(b'E', &encode_error_fields(fields))
+}
+
+/// Builds `NoticeResponse` (`'N'`) from `fields`.
+pub fn notice_response(fields: &ErrorFields) -> Vec<u8> {
+    frame(b'N', &encode_error_fields(fields))
+}
+
+/// Builds `EmptyQueryResponse` (`'I'`).
+pub fn empty_query_response() -> Vec<u8> {
+    frame(b'I', &[])
+}
+
+/// Builds `ParseComplete` (`'1'`).
+pub fn parse_complete() -> Vec<u8> {
+    frame(b'1', &[])
+}
+
+/// Builds `BindComplete` (`'2'`).
+pub fn bind_complete() -> Vec<u8> {
+    frame(b'2', &[])
+}
+
+/// Builds `CloseComplete` (`'3'`).
+pub fn close_complete() -> Vec<u8> {
+    frame(b'3', &[])
+}
+
+/// Builds `NoData` (`'n'`).
+pub fn no_data() -> Vec<u8> {
+    frame(b'n', &[])
+}
+
+/// Builds `PortalSuspended` (`'s'`).
+pub fn portal_suspended() -> Vec<u8> {
+    frame(b's', &[])
+}
+
+/// Builds `ParameterDescription` (`'t'`) from parameter type OIDs.
+///
+/// At most [`i16::MAX`] OIDs are encoded.
+pub fn parameter_description(type_oids: &[i32]) -> Vec<u8> {
+    let count = type_oids.len().min(i16::MAX as usize);
+    let mut payload = Vec::with_capacity(2 + count * 4);
+    payload.extend_from_slice(&(count as i16).to_be_bytes());
+    for oid in &type_oids[..count] {
+        payload.extend_from_slice(&oid.to_be_bytes());
+    }
+    frame(b't', &payload)
+}
+
+fn copy_response(tag: u8, format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
+    let count = column_formats.len().min(i16::MAX as usize);
+    let mut payload = Vec::with_capacity(3 + count * 2);
+    payload.push(format.as_byte());
+    payload.extend_from_slice(&(count as i16).to_be_bytes());
+    for column_format in &column_formats[..count] {
+        payload.extend_from_slice(&column_format.to_be_bytes());
+    }
+    frame(tag, &payload)
+}
+
+/// Builds `CopyInResponse` (`'G'`) for a `COPY ... FROM STDIN` operation.
+///
+/// `column_formats` holds one format code (`0` text, `1` binary) per column.
+pub fn copy_in_response(format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
+    copy_response(b'G', format, column_formats)
+}
+
+/// Builds `CopyOutResponse` (`'H'`) for a `COPY ... TO STDOUT` operation.
+///
+/// `column_formats` holds one format code (`0` text, `1` binary) per column.
+pub fn copy_out_response(format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
+    copy_response(b'H', format, column_formats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_for_query_statuses() {
+        assert_eq!(
+            ready_for_query(TransactionStatus::Idle),
+            &b"Z\0\0\0\x05I"[..]
+        );
+        assert_eq!(
+            ready_for_query(TransactionStatus::InTransaction),
+            &b"Z\0\0\0\x05T"[..]
+        );
+        assert_eq!(
+            ready_for_query(TransactionStatus::FailedTransaction),
+            &b"Z\0\0\0\x05E"[..]
+        );
+    }
+
+    #[test]
+    fn authentication_ok_golden() {
+        assert_eq!(authentication_ok(), &b"R\0\0\0\x08\0\0\0\0"[..]);
+        assert_eq!(
+            authentication_cleartext_password(),
+            &b"R\0\0\0\x08\0\0\0\x03"[..]
+        );
+        assert_eq!(
+            authentication_md5_password([1, 2, 3, 4]),
+            &b"R\0\0\0\x0c\0\0\0\x05\x01\x02\x03\x04"[..]
+        );
+    }
+
+    #[test]
+    fn row_description_and_data_row_golden() {
+        let field = FieldDescription {
+            name: "id".to_owned(),
+            table_oid: 0,
+            column_attribute: 0,
+            type_oid: 23,
+            type_size: 4,
+            type_modifier: -1,
+            format_code: 0,
+        };
+        let expected_row_description: &[u8] = &[
+            0x54, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x01, 0x69, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
+        ];
+        assert_eq!(row_description(&[field]), expected_row_description);
+
+        let expected_data_row: &[u8] = &[
+            0x44, 0x00, 0x00, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, b'4', b'2', 0xff,
+            0xff, 0xff, 0xff,
+        ];
+        assert_eq!(data_row(&[Some(b"42"), None]), expected_data_row);
+
+        assert_eq!(data_row(&[]), &b"D\0\0\0\x06\0\0"[..]);
+    }
+
+    #[test]
+    fn error_response_field_encoding() {
+        let fields = ErrorFields::new("ERROR", "42601", "boom").with_position(3);
+        let expected: &[u8] = &[
+            b'E', 0x00, 0x00, 0x00, 0x1c, b'S', b'E', b'R', b'R', b'O', b'R', 0x00, b'C', b'4',
+            b'2', b'6', b'0', b'1', 0x00, b'M', b'b', b'o', b'o', b'm', 0x00, b'P', b'3', 0x00,
+            0x00,
+        ];
+        assert_eq!(error_response(&fields), expected);
+        assert_eq!(notice_response(&fields)[0], b'N');
+    }
+
+    #[test]
+    fn error_fields_omit_absent_values() {
+        let fields = ErrorFields {
+            hint: Some("try again".to_owned()),
+            ..ErrorFields::default()
+        };
+        assert_eq!(error_response(&fields), &b"E\0\0\0\x10Htry again\0\0"[..]);
+    }
+
+    #[test]
+    fn command_complete_truncates_interior_nul() {
+        assert_eq!(
+            command_complete("SELECT\0evil"),
+            &b"C\0\0\0\x0bSELECT\0"[..]
+        );
+    }
+
+    #[test]
+    fn parameter_and_copy_responses() {
+        assert_eq!(
+            parameter_description(&[23, 25]),
+            &b"t\0\0\0\x0e\0\x02\0\0\0\x17\0\0\0\x19"[..]
+        );
+        assert_eq!(
+            copy_in_response(CopyFormat::Text, &[0, 0]),
+            &b"G\0\0\0\x0b\x00\0\x02\0\x00\0\x00"[..]
+        );
+        assert_eq!(
+            copy_out_response(CopyFormat::Binary, &[]),
+            &b"H\0\0\0\x07\x01\0\x00"[..]
+        );
+    }
+
+    #[test]
+    fn empty_response_builders() {
+        assert_eq!(empty_query_response(), &b"I\0\0\0\x04"[..]);
+        assert_eq!(parse_complete(), &b"1\0\0\0\x04"[..]);
+        assert_eq!(bind_complete(), &b"2\0\0\0\x04"[..]);
+        assert_eq!(close_complete(), &b"3\0\0\0\x04"[..]);
+        assert_eq!(no_data(), &b"n\0\0\0\x04"[..]);
+        assert_eq!(portal_suspended(), &b"s\0\0\0\x04"[..]);
+    }
+}

@@ -1,0 +1,46 @@
+# ADR-0007: Engineering conventions
+
+**Status:** Accepted (2026-12-22)
+
+## Naming
+- Crates: `rusty_*` (one responsibility each). Binaries keep PostgreSQL names (`postgres`, `initdb`,
+  `psql`, `pg_dump`) so tools and users find them where they expect.
+- SQL-visible identifiers (catalog tables, columns, GUCs, error codes) match PostgreSQL exactly.
+- Rust modules are nouns in `snake_case`; public types describe a single concept.
+
+## Errors
+- Every crate defines its own error enum implementing `Display` + `std::error::Error`; no `anyhow`
+  (and no third-party error crates, per ADR-0002).
+- `Result<T, E>` everywhere; no sentinel returns.
+- User input never causes a panic. Malformed SQL, protocol frames, pages, and files return typed errors.
+- `panic!`/`unwrap`/`expect` are reserved for violated internal invariants; `expect` must explain why the
+  invariant holds.
+- At the server boundary errors carry a PostgreSQL SQLSTATE and a PostgreSQL-style message. Internal
+  details go to the log, never to the client (no file paths, no memory addresses, no secrets).
+- Every error path is tested (including corrupted/truncated input).
+
+## Unsafe
+- `#![forbid(unsafe_code)]` in every crate except `rusty_sys`.
+- `rusty_sys` is the only FFI boundary; every unsafe block carries a `// SAFETY:` comment stating the
+  invariant, and safe wrappers hide all raw pointers.
+- Any new exception requires an ADR, a review, and Miri coverage where possible.
+- Secrets are zeroized after use and compared in constant time.
+
+## Style
+- Rust edition 2024, pinned toolchain, `rustfmt`, `clippy -D warnings`.
+- Public items documented (`#![deny(missing_docs)]`), with examples where behavior is subtle.
+- Prefer slices over `Vec`, borrow over clone, and document time/space complexity in hot paths.
+- No `println!` in libraries; the server logs through its logger.
+
+## Performance
+- Correctness first, then measurement. No optimization without a benchmark in `rusty_bench`.
+- Hot paths avoid allocation, dynamic dispatch, and per-row virtual calls where batching is possible.
+- Benchmarks and their thresholds are versioned with the code.
+
+## Compatibility
+- PostgreSQL behavior is the specification. Any deliberate deviation is recorded in
+  `postgresql/docs/COMPATIBILITY.md` with the test that asserts it.
+
+## Dependencies
+- Path dependencies inside the workspace only. Adding an external crate is a product change requiring an
+  ADR, and is never allowed in release builds without one.

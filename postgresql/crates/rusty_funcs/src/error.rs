@@ -1,0 +1,93 @@
+//! Errors raised while resolving or evaluating functions.
+//!
+//! Each variant carries a PostgreSQL-style SQLSTATE code, available from
+//! [`FuncError::sqlstate`]:
+//!
+//! | Variant | SQLSTATE | PostgreSQL condition |
+//! | --- | --- | --- |
+//! | [`FuncError::UndefinedFunction`] | `42883` | `undefined_function` |
+//! | [`FuncError::UndefinedCast`] | `42846` | `cannot_coerce` |
+//! | [`FuncError::DivisionByZero`] | `22012` | `division_by_zero` |
+//! | [`FuncError::Overflow`] | `22003` | `numeric_value_out_of_range` |
+//! | [`FuncError::InvalidArgument`] | `22023` | `invalid_parameter_value` |
+//! | [`FuncError::Unsupported`] | `0A000` | `feature_not_supported` |
+
+use std::error::Error;
+use std::fmt;
+
+use crate::type_name;
+
+/// An error produced by the function registry or by a built-in function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FuncError {
+    /// No function with the given name accepts the given argument types.
+    UndefinedFunction {
+        /// The function name as written by the caller.
+        name: String,
+        /// The argument type OIDs, in call order.
+        args: Vec<u32>,
+    },
+    /// No cast exists from the source type to the target type.
+    UndefinedCast {
+        /// The source type OID.
+        source: u32,
+        /// The target type OID.
+        target: u32,
+    },
+    /// Integer or numeric division (or modulo) by zero.
+    DivisionByZero,
+    /// An arithmetic result does not fit in its type.
+    Overflow,
+    /// An argument is malformed or outside the accepted domain.
+    ///
+    /// The string is the user-facing message, already in PostgreSQL's
+    /// wording where one exists.
+    InvalidArgument(String),
+    /// The requested feature is recognized but not implemented.
+    Unsupported(String),
+}
+
+impl FuncError {
+    /// Returns the SQLSTATE code PostgreSQL uses for this error.
+    pub const fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::UndefinedFunction { .. } => "42883",
+            Self::UndefinedCast { .. } => "42846",
+            Self::DivisionByZero => "22012",
+            Self::Overflow => "22003",
+            Self::InvalidArgument(_) => "22023",
+            Self::Unsupported(_) => "0A000",
+        }
+    }
+}
+
+impl fmt::Display for FuncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UndefinedFunction { name, args } => {
+                write!(f, "function {name}(")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(type_name(*arg))?;
+                }
+                f.write_str(") does not exist")
+            }
+            Self::UndefinedCast { source, target } => {
+                write!(
+                    f,
+                    "cannot cast type {} to {}",
+                    type_name(*source),
+                    type_name(*target)
+                )
+            }
+            Self::DivisionByZero => f.write_str("division by zero"),
+            Self::Overflow => f.write_str("integer out of range"),
+            Self::InvalidArgument(message) => f.write_str(message),
+            Self::Unsupported(message) => f.write_str(message),
+        }
+    }
+}
+
+impl Error for FuncError {}

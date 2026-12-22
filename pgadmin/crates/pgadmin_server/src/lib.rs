@@ -1,0 +1,64 @@
+//! # `pgadmin_server`
+//!
+//! HTTP/JSON/UI shell for the Rusty PostgreSQL administration web app.
+//!
+//! The crate is `std`-only, contains no `unsafe` code and has no third-party
+//! dependencies. It implements its own HTTP/1.1 server, JSON codec, router,
+//! middleware chain and session store so the whole surface can be audited in
+//! one place.
+//!
+//! ## Layers
+//!
+//! - [`http`]: request parsing (with hard limits), response writing and
+//!   percent/query-string decoding.
+//! - [`json`]: a small JSON parser and serializer with a nesting cap.
+//! - [`router`]: path matching with `:params`, method matching and
+//!   `404`/`405` handling.
+//! - [`middleware`]: request ids, security headers, sessions and CSRF checks.
+//! - [`session`]: in-memory sessions with `HttpOnly`/`SameSite=Strict` cookies.
+//! - [`auth`]: the [`PasswordVerifier`] trait and a local
+//!   PBKDF2-HMAC-SHA256 verifier.
+//! - [`connector`]: the [`DatabaseConnector`] seam that `rusty_client` will
+//!   implement later. The bundled [`StubConnector`] reports "not connected yet".
+//! - [`profiles`]: connection profiles behind a [`ProfileStore`] trait.
+//! - [`app`]: the concrete [`App`] wiring the routes and middleware together.
+//!
+//! ## Running the server
+//!
+//! ```no_run
+//! use std::net::TcpListener;
+//! use std::sync::Arc;
+//! use pgadmin_server::App;
+//!
+//! let app = Arc::new(App::new());
+//! let listener = TcpListener::bind("127.0.0.1:5050").unwrap();
+//! app.serve(listener).unwrap();
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod app;
+pub mod assets;
+pub mod auth;
+pub mod connector;
+pub mod error;
+pub mod hex;
+pub mod http;
+pub mod json;
+pub mod middleware;
+pub mod profiles;
+pub mod random;
+pub mod router;
+pub mod session;
+#[cfg(test)]
+mod tests;
+
+pub use app::{App, AppServices, Credentials};
+pub use auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+pub use connector::{DatabaseConnector, QueryResult, StubConnector};
+pub use error::{Error, Result};
+pub use http::{Method, Request, Response};
+pub use profiles::{ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore};
+pub use router::Router;
+pub use session::{Session, SessionStore};

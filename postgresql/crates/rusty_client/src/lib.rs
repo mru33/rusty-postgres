@@ -1,0 +1,59 @@
+//! # `rusty_client`
+//!
+//! A libpq-equivalent PostgreSQL client for Rusty PostgreSQL. It speaks the
+//! v3 wire protocol over TCP or a Unix-domain socket, performs startup and
+//! authentication, and offers simple and extended query execution, COPY,
+//! cancellation and LISTEN/NOTIFY handling.
+//!
+//! The crate is `std`-only, has no third-party runtime dependencies, and
+//! contains no `unsafe` code. The wire codec comes from `rusty_pgwire`; the
+//! authentication cryptography (MD5, SHA-256, HMAC-SHA-256, PBKDF2, base64 and
+//! SCRAM-SHA-256) is implemented in this crate.
+//!
+//! ## Authentication
+//!
+//! SCRAM-SHA-256 is the default and recommended method. MD5 is supported only
+//! for compatibility with legacy servers; it offers no protection beyond
+//! answering a challenge and should not be used for new deployments.
+//! `SCRAM-SHA-256-PLUS` channel binding is not implemented yet, so the client
+//! always uses the plain `SCRAM-SHA-256` mechanism with the `n,,` GS2 header.
+//!
+//! ## TLS
+//!
+//! [`SslMode`] controls the `SSLRequest` negotiation, but TLS itself is not
+//! implemented: a server that answers `'S'` produces
+//! [`ClientError::Unsupported`].
+//!
+//! ## Example
+//!
+//! ```no_run
+//! use rusty_client::{Client, ClientOptions, SslMode};
+//!
+//! let options = ClientOptions::new("postgres")
+//!     .with_database("postgres")
+//!     .with_sslmode(SslMode::Prefer);
+//! let mut client = Client::connect(options).expect("connect");
+//! let results = client.simple_query("SELECT 1").expect("query");
+//! assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+//! client.close().expect("close");
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod client;
+mod crypto;
+mod error;
+mod options;
+mod protocol;
+mod socket;
+#[cfg(test)]
+mod tests;
+
+pub use client::{CancelToken, Client, Statement};
+pub use error::ClientError;
+pub use options::{ClientOptions, SslMode};
+pub use protocol::{
+    Column, CopyFormat, CopyResponse, CopyResult, Notice, Notification, QueryResult,
+    TransactionStatus,
+};

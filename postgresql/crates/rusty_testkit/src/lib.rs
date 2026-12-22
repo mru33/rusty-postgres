@@ -1,0 +1,45 @@
+//! Differential-testing harness for Rusty PostgreSQL.
+//!
+//! The crate is deliberately independent of the server: it drives external
+//! commands (typically `psql`) through a shell, so the same harness can talk to
+//! our server and to stock PostgreSQL. It is `std`-only and forbids unsafe
+//! code.
+//!
+//! # Library overview
+//!
+//! * [`normalize`] - the shared normalization pipeline: drops `LOCATION:`
+//!   lines, canonicalizes `pg_temp_N` names, replaces absolute paths and
+//!   timing values, strips trailing whitespace and normalizes CRLF.
+//! * [`command`] - [`CommandSpec`](command::CommandSpec) parsing and bounded
+//!   execution with a timeout (worker thread + `Child::kill`), merged
+//!   stdout/stderr and an output size cap.
+//! * [`diff`] - an in-house unified diff generator.
+//! * [`runner`] - corpus discovery, parallel execution, comparison against
+//!   expected files, capture mode and differential-oracle mode.
+//! * [`cli`] - the hand-rolled argument parser used by `rusty_regress`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use rusty_testkit::cli::{self, Invocation, Mode};
+//!
+//! let args = [
+//!     "--corpus", "tests/sql",
+//!     "--expected", "tests/expected",
+//!     "--command", "psql -X -q -A -t -f -",
+//! ];
+//! match cli::parse(args).expect("valid arguments") {
+//!     Invocation::Help => print!("{}", cli::usage()),
+//!     Invocation::Run(cli) => {
+//!         assert_eq!(cli.mode, Mode::Regression);
+//!     }
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod command;
+pub mod diff;
+pub mod normalize;
+pub mod runner;

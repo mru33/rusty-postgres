@@ -1,0 +1,152 @@
+//! Connection options.
+
+use std::time::Duration;
+
+/// How the client should use TLS.
+///
+/// TLS itself is not implemented yet: the client can send `SSLRequest` and
+/// understands a `'N'` (no SSL) answer, but a server that insists on SSL makes
+/// the connection fail with [`ClientError::Unsupported`](crate::ClientError::Unsupported).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SslMode {
+    /// Never ask for SSL.
+    Disable,
+    /// Ask for SSL and continue in plaintext if the server declines.
+    #[default]
+    Prefer,
+    /// Require SSL; fail if the server declines or TLS is unavailable.
+    Require,
+}
+
+/// Parameters for [`Client::connect`](crate::Client::connect).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientOptions {
+    /// Host name, IP address, or (on Unix) the path to a Unix socket.
+    pub host: String,
+    /// TCP port, ignored for Unix sockets.
+    pub port: u16,
+    /// Role name sent in the startup packet.
+    pub user: String,
+    /// Database name; `None` asks for a database named after the user.
+    pub database: Option<String>,
+    /// Password used to answer the server's authentication request.
+    pub password: Option<String>,
+    /// Optional `application_name` startup parameter.
+    pub application_name: Option<String>,
+    /// Limit for establishing the connection and completing startup.
+    pub connect_timeout: Option<Duration>,
+    /// TLS negotiation mode.
+    pub sslmode: SslMode,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            user: default_user(),
+            database: None,
+            password: None,
+            application_name: None,
+            connect_timeout: None,
+            sslmode: SslMode::Prefer,
+        }
+    }
+}
+
+impl ClientOptions {
+    /// Options for `user` with otherwise default settings.
+    pub fn new(user: impl Into<String>) -> Self {
+        Self {
+            user: user.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the host.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    /// Sets the TCP port.
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Sets the password.
+    pub fn with_password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Sets the database name.
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    /// Sets `application_name`.
+    pub fn with_application_name(mut self, name: impl Into<String>) -> Self {
+        self.application_name = Some(name.into());
+        self
+    }
+
+    /// Sets the connection timeout.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the TLS mode.
+    pub fn with_sslmode(mut self, sslmode: SslMode) -> Self {
+        self.sslmode = sslmode;
+        self
+    }
+}
+
+/// Best-effort libpq-style default user: `PGUSER`, then the OS user.
+fn default_user() -> String {
+    for name in ["PGUSER", "USER", "USERNAME"] {
+        if let Some(value) = std::env::var_os(name) {
+            if let Some(value) = value.to_str() {
+                if !value.is_empty() {
+                    return value.to_owned();
+                }
+            }
+        }
+    }
+    "postgres".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_builders() {
+        let options = ClientOptions::default();
+        assert_eq!(options.host, "127.0.0.1");
+        assert_eq!(options.port, 5432);
+        assert_eq!(options.sslmode, SslMode::Prefer);
+        assert!(options.database.is_none());
+
+        let options = ClientOptions::new("alice")
+            .with_host("db.example")
+            .with_port(6543)
+            .with_password("secret")
+            .with_database("app")
+            .with_application_name("tests")
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_sslmode(SslMode::Disable);
+        assert_eq!(options.user, "alice");
+        assert_eq!(options.host, "db.example");
+        assert_eq!(options.port, 6543);
+        assert_eq!(options.password.as_deref(), Some("secret"));
+        assert_eq!(options.database.as_deref(), Some("app"));
+        assert_eq!(options.application_name.as_deref(), Some("tests"));
+        assert_eq!(options.connect_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(options.sslmode, SslMode::Disable);
+    }
+}

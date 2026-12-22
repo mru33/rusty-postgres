@@ -1,0 +1,9 @@
+[package]
+name = "rusty_funcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusty_types = { path = "../rusty_types" }

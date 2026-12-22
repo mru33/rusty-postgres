@@ -1,0 +1,16 @@
+[package]
+name = "rusty_server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The Rusty PostgreSQL server: listeners, sessions, GUCs and the Phase 1 executor."
+
+[dependencies]
+rusty_pgwire = { path = "../rusty_pgwire" }
+rusty_sql = { path = "../rusty_sql" }
+rusty_types = { path = "../rusty_types" }
+
+[[bin]]
+name = "postgres"
+path = "src/bin/postgres.rs"

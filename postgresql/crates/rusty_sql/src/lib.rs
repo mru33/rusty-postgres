@@ -1,0 +1,23 @@
+//! PostgreSQL-dialect SQL front end for Rusty PostgreSQL.
+//!
+//! This crate implements the lexical and syntactic layers of the SQL pipeline:
+//!
+//! * [`lexer`] turns SQL text into tokens with byte [`Span`]s;
+//! * [`ast`] defines the raw parse tree, mirroring PostgreSQL's pre-analysis
+//!   tree (no type or name resolution);
+//! * [`parser`] builds the tree with PostgreSQL expression precedence.
+//!
+//! The crate is deliberately dependency-free and uses only `std`. Every error
+//! path returns a value describing the byte offset of the problem; arbitrary
+//! input never causes a panic.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+pub mod span;
+
+pub use parser::{ParseError, parse_sql};
+pub use span::Span;

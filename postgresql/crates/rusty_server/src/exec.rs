@@ -1,0 +1,866 @@
+//! Constant expression evaluation for the Phase 1 executor.
+//!
+//! The executor understands only constant expressions: literals, arithmetic on
+//! integers and numerics, string concatenation, comparisons, `IS NULL`, a few
+//! casts, and a handful of session functions (`version()`,
+//! `current_database()`, ...). Anything that would need a table, a planner or
+//! parameters is rejected with SQLSTATE `0A000` (or `42883` for an unknown
+//! function/operator) instead of being guessed at.
+
+use std::cmp::Ordering;
+
+use rusty_sql::ast::{BinaryOp, Expr, ExprKind, FunctionArg, Literal, UnaryOp};
+use rusty_types::oid;
+use rusty_types::{Datum, Numeric};
+
+use crate::error::DbError;
+use crate::state::SessionState;
+
+/// An evaluated expression: a value plus the type OID to report on the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Value {
+    /// The value, possibly `NULL`.
+    pub datum: Datum,
+    /// The PostgreSQL type OID of the value.
+    pub type_oid: u32,
+}
+
+impl Value {
+    /// A `NULL` of the given type.
+    #[must_use]
+    pub fn null(type_oid: u32) -> Self {
+        Self {
+            datum: Datum::Null,
+            type_oid,
+        }
+    }
+
+    /// Wraps a non-null `datum`, deriving its type OID.
+    #[must_use]
+    pub fn from_datum(datum: Datum) -> Self {
+        let oid = datum.type_oid();
+        Self {
+            datum,
+            type_oid: if oid == oid::OID_INVALID {
+                oid::OID_TEXT
+            } else {
+                oid
+            },
+        }
+    }
+}
+
+/// Evaluates `expr` against the session.
+///
+/// # Errors
+///
+/// Returns a [`DbError`] when the expression is not a supported constant
+/// expression, when an operator or function is unknown, or when evaluation
+/// fails (division by zero, numeric overflow, invalid cast, ...).
+pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
+    match &expr.kind {
+        ExprKind::Literal(literal) => eval_literal(literal),
+        ExprKind::ColumnRef(reference) => {
+            if reference.parts.len() != 1 {
+                return Err(DbError::undefined_column(
+                    &reference
+                        .parts
+                        .iter()
+                        .map(|part| part.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join("."),
+                ));
+            }
+            let name = reference.parts[0].value.as_str();
+            match name {
+                "current_user" | "session_user" | "user" => Ok(text(state.user.clone())),
+                "current_database" | "current_catalog" => Ok(text(state.database.clone())),
+                "current_schema" => Ok(text("public".to_owned())),
+                other => Err(DbError::undefined_column(other)),
+            }
+        }
+        ExprKind::Parameter(index) => Err(DbError::feature_not_supported(&format!(
+            "query parameter ${index}"
+        ))),
+        ExprKind::Unary { op, expr } => eval_unary(*op, eval_expr(state, expr)?),
+        ExprKind::Binary { op, left, right } => {
+            let left = eval_expr(state, left)?;
+            let right = eval_expr(state, right)?;
+            eval_binary(op, left, right)
+        }
+        ExprKind::IsNull { expr, negated } => {
+            let value = eval_expr(state, expr)?;
+            let is_null = value.datum.is_null();
+            Ok(Value::from_datum(Datum::Bool(if *negated {
+                !is_null
+            } else {
+                is_null
+            })))
+        }
+        ExprKind::IsBool {
+            expr,
+            value,
+            negated,
+        } => {
+            let evaluated = eval_expr(state, expr)?;
+            let matches = match (&evaluated.datum, value) {
+                (Datum::Null, _) => false,
+                (Datum::Bool(actual), Some(expected)) => actual == expected,
+                (Datum::Bool(actual), None) => !*actual,
+                _ => {
+                    return Err(operator_error("IS", &evaluated));
+                }
+            };
+            Ok(Value::from_datum(Datum::Bool(if *negated {
+                !matches
+            } else {
+                matches
+            })))
+        }
+        ExprKind::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            let left = eval_expr(state, left)?;
+            let right = eval_expr(state, right)?;
+            let distinct = match (left.datum.is_null(), right.datum.is_null()) {
+                (true, true) => false,
+                (true, false) | (false, true) => true,
+                (false, false) => compare_values(&left.datum, &right.datum)? != Ordering::Equal,
+            };
+            Ok(Value::from_datum(Datum::Bool(if *negated {
+                !distinct
+            } else {
+                distinct
+            })))
+        }
+        ExprKind::Function(call) => {
+            if call.distinct || call.star {
+                return Err(DbError::feature_not_supported(
+                    "DISTINCT/star function arguments",
+                ));
+            }
+            if !call.order_by.is_empty() || call.filter.is_some() {
+                return Err(DbError::feature_not_supported(
+                    "ORDER BY/FILTER in a function call",
+                ));
+            }
+            let mut args = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                let FunctionArg::Expr(expr) = arg;
+                args.push(eval_expr(state, expr)?);
+            }
+            let name = call
+                .name
+                .last()
+                .map(|ident| ident.value.as_str())
+                .unwrap_or("");
+            eval_function(state, name, &args)
+        }
+        ExprKind::Cast { expr, type_name } => {
+            let value = eval_expr(state, expr)?;
+            cast_value(value, &type_name.words.join(" "))
+        }
+        ExprKind::Nested(inner) => eval_expr(state, inner),
+        ExprKind::Default => Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "DEFAULT is not allowed in this context",
+        )),
+        other => Err(DbError::feature_not_supported(&format!(
+            "expression {}",
+            expression_name(other)
+        ))),
+    }
+}
+
+fn eval_literal(literal: &Literal) -> Result<Value, DbError> {
+    match literal {
+        Literal::Null => Ok(Value::null(oid::OID_TEXT)),
+        Literal::Boolean(value) => Ok(Value::from_datum(Datum::Bool(*value))),
+        Literal::String(value) => Ok(text(value.clone())),
+        Literal::Number(text) => {
+            if let Ok(value) = text.parse::<i32>() {
+                return Ok(Value::from_datum(Datum::Int4(value)));
+            }
+            if let Ok(value) = text.parse::<i64>() {
+                return Ok(Value::from_datum(Datum::Int8(value)));
+            }
+            match Numeric::parse(text) {
+                Ok(value) => Ok(Value::from_datum(Datum::Numeric(value))),
+                Err(error) => Err(DbError::new(
+                    crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                    format!("invalid numeric literal \"{text}\": {error}"),
+                )),
+            }
+        }
+    }
+}
+
+fn eval_unary(op: UnaryOp, value: Value) -> Result<Value, DbError> {
+    if value.datum.is_null() {
+        return Ok(value);
+    }
+    match op {
+        UnaryOp::Plus => match value.datum {
+            Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Numeric(_) => Ok(value),
+            _ => Err(operator_error("+", &value)),
+        },
+        UnaryOp::Minus => match value.datum {
+            Datum::Int2(number) => Ok(Value::from_datum(Datum::Int4(-i32::from(number)))),
+            Datum::Int4(number) => match number.checked_neg() {
+                Some(negated) => Ok(Value::from_datum(Datum::Int4(negated))),
+                None => Ok(Value::from_datum(Datum::Int8(-i64::from(number)))),
+            },
+            Datum::Int8(number) => match number.checked_neg() {
+                Some(negated) => Ok(Value::from_datum(Datum::Int8(negated))),
+                None => negate_numeric(number),
+            },
+            Datum::Numeric(number) => negate_numeric_text(&number),
+            _ => Err(operator_error("-", &value)),
+        },
+        UnaryOp::Not => match value.datum {
+            Datum::Bool(flag) => Ok(Value::from_datum(Datum::Bool(!flag))),
+            _ => Err(operator_error("NOT", &value)),
+        },
+    }
+}
+
+fn negate_numeric(number: i64) -> Result<Value, DbError> {
+    let text = format!("-{number}");
+    match Numeric::parse(&text) {
+        Ok(value) => Ok(Value::from_datum(Datum::Numeric(value))),
+        Err(_) => Err(numeric_overflow()),
+    }
+}
+
+fn negate_numeric_text(number: &Numeric) -> Result<Value, DbError> {
+    let text = format!("-{number}");
+    match Numeric::parse(&text) {
+        Ok(value) => Ok(Value::from_datum(Datum::Numeric(value))),
+        Err(_) => Err(numeric_overflow()),
+    }
+}
+
+fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbError> {
+    match op {
+        BinaryOp::And | BinaryOp::Or => {
+            let left = expect_bool(&left)?;
+            let right = expect_bool(&right)?;
+            let value = match op {
+                BinaryOp::And => left && right,
+                _ => left || right,
+            };
+            Ok(Value::from_datum(Datum::Bool(value)))
+        }
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => {
+            if left.datum.is_null() || right.datum.is_null() {
+                return Ok(Value::null(oid::OID_BOOL));
+            }
+            let ordering = compare_values(&left.datum, &right.datum)?;
+            let result = match op {
+                BinaryOp::Eq => ordering == Ordering::Equal,
+                BinaryOp::NotEq => ordering != Ordering::Equal,
+                BinaryOp::Lt => ordering == Ordering::Less,
+                BinaryOp::LtEq => ordering != Ordering::Greater,
+                BinaryOp::Gt => ordering == Ordering::Greater,
+                _ => ordering != Ordering::Less,
+            };
+            Ok(Value::from_datum(Datum::Bool(result)))
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            arithmetic(op, left, right)
+        }
+        BinaryOp::Other(operator) if operator == "||" => {
+            if left.datum.is_null() || right.datum.is_null() {
+                return Ok(Value::null(oid::OID_TEXT));
+            }
+            Ok(text(format!("{}{}", left.datum, right.datum)))
+        }
+        other => Err(DbError::new(
+            crate::error::sqlstate::UNDEFINED_FUNCTION,
+            format!("operator {other:?} is not supported yet"),
+        )),
+    }
+}
+
+fn expect_bool(value: &Value) -> Result<bool, DbError> {
+    match &value.datum {
+        Datum::Bool(flag) => Ok(*flag),
+        Datum::Null => Ok(false),
+        _ => Err(operator_error("boolean", value)),
+    }
+}
+
+/// Promotes an integer datum to `i64`, if it is one.
+fn as_i64(datum: &Datum) -> Option<i64> {
+    match datum {
+        Datum::Int2(value) => Some(i64::from(*value)),
+        Datum::Int4(value) => Some(i64::from(*value)),
+        Datum::Int8(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Converts an integer or numeric datum to [`Numeric`].
+fn as_numeric(datum: &Datum) -> Option<Numeric> {
+    match datum {
+        Datum::Int2(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int4(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int8(value) => Some(Numeric::from_i64(*value)),
+        Datum::Numeric(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn arithmetic(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbError> {
+    if left.datum.is_null() || right.datum.is_null() {
+        let type_oid = if left.datum.is_null() {
+            right.type_oid
+        } else {
+            left.type_oid
+        };
+        return Ok(Value::null(type_oid));
+    }
+
+    if let (Some(a), Some(b)) = (as_i64(&left.datum), as_i64(&right.datum)) {
+        let both_int4 = matches!(left.datum, Datum::Int2(_) | Datum::Int4(_))
+            && matches!(right.datum, Datum::Int2(_) | Datum::Int4(_));
+        if both_int4 {
+            let a = i32::try_from(a).map_err(|_| numeric_overflow())?;
+            let b = i32::try_from(b).map_err(|_| numeric_overflow())?;
+            let value = int4_arithmetic(op, a, b)?;
+            return Ok(Value::from_datum(Datum::Int4(value)));
+        }
+        let value = int8_arithmetic(op, a, b)?;
+        return Ok(Value::from_datum(Datum::Int8(value)));
+    }
+
+    if let (Some(a), Some(b)) = (as_numeric(&left.datum), as_numeric(&right.datum)) {
+        let value = numeric_arithmetic(op, &a, &b)?;
+        return Ok(Value::from_datum(Datum::Numeric(value)));
+    }
+
+    Err(DbError::new(
+        crate::error::sqlstate::UNDEFINED_FUNCTION,
+        format!(
+            "operator does not exist: {} {} {}",
+            left.datum.type_name(),
+            operator_symbol(op),
+            right.datum.type_name()
+        ),
+    ))
+}
+
+fn int4_arithmetic(op: &BinaryOp, a: i32, b: i32) -> Result<i32, DbError> {
+    if matches!(op, BinaryOp::Div | BinaryOp::Mod) && b == 0 {
+        return Err(division_by_zero());
+    }
+    let result = match op {
+        BinaryOp::Add => a.checked_add(b),
+        BinaryOp::Sub => a.checked_sub(b),
+        BinaryOp::Mul => a.checked_mul(b),
+        BinaryOp::Div => a.checked_div(b),
+        BinaryOp::Mod => a.checked_rem(b),
+        _ => None,
+    };
+    result.ok_or_else(numeric_overflow)
+}
+
+fn int8_arithmetic(op: &BinaryOp, a: i64, b: i64) -> Result<i64, DbError> {
+    if matches!(op, BinaryOp::Div | BinaryOp::Mod) && b == 0 {
+        return Err(division_by_zero());
+    }
+    let result = match op {
+        BinaryOp::Add => a.checked_add(b),
+        BinaryOp::Sub => a.checked_sub(b),
+        BinaryOp::Mul => a.checked_mul(b),
+        BinaryOp::Div => a.checked_div(b),
+        BinaryOp::Mod => a.checked_rem(b),
+        _ => None,
+    };
+    result.ok_or_else(numeric_overflow)
+}
+
+fn numeric_arithmetic(op: &BinaryOp, a: &Numeric, b: &Numeric) -> Result<Numeric, DbError> {
+    match op {
+        BinaryOp::Add => numeric_add(a, b, false),
+        BinaryOp::Sub => numeric_add(a, b, true),
+        BinaryOp::Mul => numeric_mul(a, b),
+        BinaryOp::Div | BinaryOp::Mod => Err(DbError::feature_not_supported("numeric division")),
+        _ => Err(DbError::feature_not_supported("numeric operator")),
+    }
+}
+
+fn rescale(coefficient: i128, by: i16) -> Result<i128, DbError> {
+    let factor = 10i128
+        .checked_pow(u32::try_from(by).map_err(|_| numeric_overflow())?)
+        .ok_or_else(numeric_overflow)?;
+    coefficient.checked_mul(factor).ok_or_else(numeric_overflow)
+}
+
+fn numeric_add(a: &Numeric, b: &Numeric, subtract: bool) -> Result<Numeric, DbError> {
+    let scale = a.scale().max(b.scale());
+    let ac = rescale(a.coefficient(), scale - a.scale())?;
+    let bc = rescale(b.coefficient(), scale - b.scale())?;
+    let coefficient = if subtract {
+        ac.checked_sub(bc)
+    } else {
+        ac.checked_add(bc)
+    }
+    .ok_or_else(numeric_overflow)?;
+    Numeric::new(coefficient, scale).map_err(|_| numeric_overflow())
+}
+
+fn numeric_mul(a: &Numeric, b: &Numeric) -> Result<Numeric, DbError> {
+    let scale = a
+        .scale()
+        .checked_add(b.scale())
+        .ok_or_else(numeric_overflow)?;
+    let coefficient = a
+        .coefficient()
+        .checked_mul(b.coefficient())
+        .ok_or_else(numeric_overflow)?;
+    Numeric::new(coefficient, scale).map_err(|_| numeric_overflow())
+}
+
+fn compare_values(left: &Datum, right: &Datum) -> Result<Ordering, DbError> {
+    match (left, right) {
+        (Datum::Bool(a), Datum::Bool(b)) => Ok(a.cmp(b)),
+        (Datum::Text(a), Datum::Text(b)) => Ok(a.cmp(b)),
+        (Datum::Json(a), Datum::Json(b)) | (Datum::Jsonb(a), Datum::Jsonb(b)) => Ok(a.cmp(b)),
+        _ => {
+            if let (Some(a), Some(b)) = (as_numeric(left), as_numeric(right)) {
+                return numeric_compare(&a, &b);
+            }
+            Err(DbError::new(
+                crate::error::sqlstate::UNDEFINED_FUNCTION,
+                format!(
+                    "operator does not exist: {} = {}",
+                    left.type_name(),
+                    right.type_name()
+                ),
+            ))
+        }
+    }
+}
+
+fn numeric_compare(a: &Numeric, b: &Numeric) -> Result<Ordering, DbError> {
+    let scale = a.scale().max(b.scale());
+    let maybe = (|| {
+        let ac = rescale(a.coefficient(), scale - a.scale()).ok()?;
+        let bc = rescale(b.coefficient(), scale - b.scale()).ok()?;
+        Some(ac.cmp(&bc))
+    })();
+    if let Some(ordering) = maybe {
+        return Ok(ordering);
+    }
+    // Extremely large values: fall back to floating point rather than lie.
+    let left = a.coefficient() as f64 / 10f64.powi(i32::from(a.scale()));
+    let right = b.coefficient() as f64 / 10f64.powi(i32::from(b.scale()));
+    left.partial_cmp(&right).ok_or_else(|| {
+        DbError::new(
+            crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "numeric comparison is out of range",
+        )
+    })
+}
+
+fn eval_function(state: &SessionState, name: &str, args: &[Value]) -> Result<Value, DbError> {
+    match name {
+        "version" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text(crate::version::version_string()))
+        }
+        "current_database" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text(state.database.clone()))
+        }
+        "current_catalog" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text(state.database.clone()))
+        }
+        "current_user" | "session_user" | "user" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text(state.user.clone()))
+        }
+        "current_schema" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text("public".to_owned()))
+        }
+        "pg_backend_pid" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(Value::from_datum(Datum::Int4(state.backend_pid)))
+        }
+        "current_setting" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(undefined_function(name));
+            }
+            let Datum::Text(parameter) = &args[0].datum else {
+                return Err(DbError::new(
+                    crate::error::sqlstate::UNDEFINED_FUNCTION,
+                    "current_setting() requires a text parameter name",
+                ));
+            };
+            match state.gucs.get(parameter) {
+                Some(value) => Ok(text(value.to_owned())),
+                None => {
+                    let missing_ok = args
+                        .get(1)
+                        .is_some_and(|value| matches!(value.datum, Datum::Bool(true)));
+                    if missing_ok {
+                        Ok(Value::null(oid::OID_TEXT))
+                    } else {
+                        Err(DbError::unrecognized_parameter(parameter))
+                    }
+                }
+            }
+        }
+        _ => Err(undefined_function(name)),
+    }
+}
+
+fn expect_arg_count(name: &str, args: &[Value], expected: usize) -> Result<(), DbError> {
+    if args.len() == expected {
+        Ok(())
+    } else {
+        Err(DbError::new(
+            crate::error::sqlstate::UNDEFINED_FUNCTION,
+            format!(
+                "function {name}({}) does not exist",
+                args.iter()
+                    .map(|arg| arg.datum.type_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ))
+    }
+}
+
+fn undefined_function(name: &str) -> DbError {
+    DbError::new(
+        crate::error::sqlstate::UNDEFINED_FUNCTION,
+        format!("function {name}() does not exist"),
+    )
+}
+
+fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
+    let word = type_name.split_whitespace().next().unwrap_or("");
+    let target = match word {
+        "text" | "varchar" | "char" | "bpchar" | "name" => oid::OID_TEXT,
+        "int" | "int4" | "integer" => oid::OID_INT4,
+        "int2" | "smallint" => oid::OID_INT2,
+        "int8" | "bigint" => oid::OID_INT8,
+        "bool" | "boolean" => oid::OID_BOOL,
+        "numeric" | "decimal" => oid::OID_NUMERIC,
+        _ => {
+            return Err(DbError::feature_not_supported(&format!(
+                "cast to type {type_name}"
+            )));
+        }
+    };
+
+    if value.datum.is_null() {
+        return Ok(Value::null(target));
+    }
+
+    let datum = match target {
+        oid::OID_TEXT => Datum::Text(value.datum.to_string()),
+        oid::OID_INT4 => Datum::Int4(parse_i32(&value.datum)?),
+        oid::OID_INT2 => Datum::Int2(i16::try_from(parse_i32(&value.datum)?).map_err(|_| {
+            DbError::new(
+                crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                "smallint out of range",
+            )
+        })?),
+        oid::OID_INT8 => Datum::Int8(parse_i64(&value.datum)?),
+        oid::OID_BOOL => Datum::Bool(parse_bool(&value.datum)?),
+        oid::OID_NUMERIC => match as_numeric(&value.datum) {
+            Some(numeric) => Datum::Numeric(numeric),
+            None => match Numeric::parse(&value.datum.to_string()) {
+                Ok(numeric) => Datum::Numeric(numeric),
+                Err(_) => return Err(invalid_cast(&value.datum, "numeric")),
+            },
+        },
+        _ => return Err(DbError::feature_not_supported("cast")),
+    };
+    Ok(Value::from_datum(datum))
+}
+
+fn parse_i32(datum: &Datum) -> Result<i32, DbError> {
+    match datum {
+        Datum::Int2(value) => Ok(i32::from(*value)),
+        Datum::Int4(value) => Ok(*value),
+        Datum::Int8(value) => i32::try_from(*value).map_err(|_| {
+            DbError::new(
+                crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+                "integer out of range",
+            )
+        }),
+        Datum::Text(value) => value
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| invalid_cast(datum, "integer")),
+        Datum::Numeric(value) => {
+            let text = value.to_string();
+            text.parse::<i32>()
+                .map_err(|_| invalid_cast(datum, "integer"))
+        }
+        _ => Err(invalid_cast(datum, "integer")),
+    }
+}
+
+fn parse_i64(datum: &Datum) -> Result<i64, DbError> {
+    match datum {
+        Datum::Int2(value) => Ok(i64::from(*value)),
+        Datum::Int4(value) => Ok(i64::from(*value)),
+        Datum::Int8(value) => Ok(*value),
+        Datum::Text(value) => value
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| invalid_cast(datum, "bigint")),
+        Datum::Numeric(value) => {
+            let text = value.to_string();
+            text.parse::<i64>()
+                .map_err(|_| invalid_cast(datum, "bigint"))
+        }
+        _ => Err(invalid_cast(datum, "bigint")),
+    }
+}
+
+fn parse_bool(datum: &Datum) -> Result<bool, DbError> {
+    match datum {
+        Datum::Bool(value) => Ok(*value),
+        Datum::Text(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "on" | "1" | "yes" | "y" => Ok(true),
+            "f" | "false" | "off" | "0" | "no" | "n" => Ok(false),
+            _ => Err(invalid_cast(datum, "boolean")),
+        },
+        Datum::Int4(value) => Ok(*value != 0),
+        _ => Err(invalid_cast(datum, "boolean")),
+    }
+}
+
+fn invalid_cast(datum: &Datum, target: &str) -> DbError {
+    DbError::new(
+        crate::error::sqlstate::INVALID_TEXT_REPRESENTATION,
+        format!("cannot cast {} to {target}: \"{datum}\"", datum.type_name()),
+    )
+}
+
+fn text(value: String) -> Value {
+    Value::from_datum(Datum::Text(value))
+}
+
+fn operator_error(operator: &str, value: &Value) -> DbError {
+    DbError::new(
+        crate::error::sqlstate::UNDEFINED_FUNCTION,
+        format!(
+            "operator does not exist: {operator} {}",
+            value.datum.type_name()
+        ),
+    )
+}
+
+fn operator_symbol(op: &BinaryOp) -> &str {
+    match op {
+        BinaryOp::Or => "OR",
+        BinaryOp::And => "AND",
+        BinaryOp::Eq => "=",
+        BinaryOp::NotEq => "<>",
+        BinaryOp::Lt => "<",
+        BinaryOp::LtEq => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::GtEq => ">=",
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Exp => "^",
+        BinaryOp::Like => "~~",
+        BinaryOp::NotLike => "!~~",
+        BinaryOp::ILike => "~~*",
+        BinaryOp::NotILike => "!~~*",
+        BinaryOp::Other(value) => value,
+    }
+}
+
+fn expression_name(kind: &ExprKind) -> &'static str {
+    match kind {
+        ExprKind::Between { .. } => "BETWEEN",
+        ExprKind::InList { .. } => "IN",
+        ExprKind::InSubquery { .. } => "IN (subquery)",
+        ExprKind::Like { .. } => "LIKE",
+        ExprKind::Case(_) => "CASE",
+        ExprKind::Subscript { .. } => "subscript",
+        ExprKind::FieldAccess { .. } => "field access",
+        ExprKind::Coalesce(_) => "COALESCE",
+        ExprKind::NullIf { .. } => "NULLIF",
+        ExprKind::Greatest(_) => "GREATEST",
+        ExprKind::Least(_) => "LEAST",
+        ExprKind::Array(_) => "ARRAY",
+        ExprKind::ArraySubquery(_) => "ARRAY (subquery)",
+        ExprKind::Row(_) => "ROW",
+        ExprKind::Subquery(_) => "subquery",
+        ExprKind::Exists(_) => "EXISTS",
+        ExprKind::AnyAll(_) => "ANY/ALL",
+        _ => "expression",
+    }
+}
+
+fn numeric_overflow() -> DbError {
+    DbError::new(
+        crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+        "numeric value out of range",
+    )
+}
+
+fn division_by_zero() -> DbError {
+    DbError::new(crate::error::sqlstate::DIVISION_BY_ZERO, "division by zero")
+}
+
+#[cfg(test)]
+mod tests {
+    use rusty_sql::parse_sql;
+
+    use super::*;
+    use crate::guc::GucMap;
+
+    fn state() -> SessionState {
+        SessionState::new(
+            GucMap::with_defaults(),
+            "tester".to_owned(),
+            "testdb".to_owned(),
+            42,
+            7,
+        )
+    }
+
+    fn eval(sql: &str) -> Result<Value, DbError> {
+        let statements = parse_sql(sql).expect("query parses");
+        let rusty_sql::ast::Statement::Select(select) = &statements[0] else {
+            panic!("expected SELECT");
+        };
+        let rusty_sql::ast::SelectBody::Simple(simple) = &select.body else {
+            panic!("expected simple select");
+        };
+        let rusty_sql::ast::SelectItemKind::Expr(expr) = &simple.targets[0].kind else {
+            panic!("expected expression target");
+        };
+        eval_expr(&state(), expr)
+    }
+
+    #[test]
+    fn integer_literals_and_arithmetic() {
+        assert_eq!(eval("SELECT 1").unwrap().datum, Datum::Int4(1));
+        assert_eq!(eval("SELECT 2 + 3").unwrap().datum, Datum::Int4(5));
+        assert_eq!(eval("SELECT 7 / 2").unwrap().datum, Datum::Int4(3));
+        assert_eq!(eval("SELECT 7 % 4").unwrap().datum, Datum::Int4(3));
+        assert_eq!(eval("SELECT -5").unwrap().datum, Datum::Int4(-5));
+        assert_eq!(
+            eval("SELECT 2147483648").unwrap().datum,
+            Datum::Int8(2_147_483_648)
+        );
+    }
+
+    #[test]
+    fn division_by_zero_is_an_error() {
+        let error = eval("SELECT 1 / 0").unwrap_err();
+        assert_eq!(error.code, "22012");
+    }
+
+    #[test]
+    fn integer_overflow_is_an_error() {
+        let error = eval("SELECT 2147483647 + 1").unwrap_err();
+        assert_eq!(error.code, "22003");
+    }
+
+    #[test]
+    fn string_literals_and_concatenation() {
+        assert_eq!(
+            eval("SELECT 'hello'").unwrap().datum,
+            Datum::Text("hello".to_owned())
+        );
+        assert_eq!(
+            eval("SELECT 'a' || 'b'").unwrap().datum,
+            Datum::Text("ab".to_owned())
+        );
+    }
+
+    #[test]
+    fn comparisons_produce_booleans() {
+        assert_eq!(eval("SELECT 1 = 1").unwrap().datum, Datum::Bool(true));
+        assert_eq!(eval("SELECT 1 < 2").unwrap().datum, Datum::Bool(true));
+        assert_eq!(eval("SELECT 'a' <> 'b'").unwrap().datum, Datum::Bool(true));
+    }
+
+    #[test]
+    fn null_propagates() {
+        assert!(eval("SELECT 1 + NULL").unwrap().datum.is_null());
+        assert_eq!(
+            eval("SELECT NULL IS NULL").unwrap().datum,
+            Datum::Bool(true)
+        );
+    }
+
+    #[test]
+    fn session_functions() {
+        assert_eq!(
+            eval("SELECT current_database()").unwrap().datum,
+            Datum::Text("testdb".to_owned())
+        );
+        assert_eq!(
+            eval("SELECT current_user").unwrap().datum,
+            Datum::Text("tester".to_owned())
+        );
+        let version = eval("SELECT version()").unwrap();
+        let Datum::Text(version) = version.datum else {
+            panic!("version() must return text");
+        };
+        assert!(version.starts_with("PostgreSQL "));
+    }
+
+    #[test]
+    fn casts_work_for_common_types() {
+        assert_eq!(eval("SELECT '42'::int").unwrap().datum, Datum::Int4(42));
+        assert_eq!(
+            eval("SELECT 42::text").unwrap().datum,
+            Datum::Text("42".to_owned())
+        );
+        assert_eq!(
+            eval("SELECT 't'::boolean").unwrap().datum,
+            Datum::Bool(true)
+        );
+    }
+
+    #[test]
+    fn unknown_function_is_reported() {
+        let error = eval("SELECT no_such_function()").unwrap_err();
+        assert_eq!(error.code, "42883");
+    }
+
+    #[test]
+    fn unknown_column_is_reported() {
+        let error = eval("SELECT no_such_column").unwrap_err();
+        assert_eq!(error.code, "42703");
+    }
+
+    #[test]
+    fn numeric_literals_keep_their_scale() {
+        let value = eval("SELECT 1.50").unwrap();
+        assert_eq!(value.datum, Datum::Numeric(Numeric::parse("1.50").unwrap()));
+        assert_eq!(value.datum.to_string(), "1.50");
+    }
+
+    #[test]
+    fn numeric_arithmetic() {
+        assert_eq!(eval("SELECT 1.5 + 2.25").unwrap().datum.to_string(), "3.75");
+        assert_eq!(eval("SELECT 1.5 * 2").unwrap().datum.to_string(), "3.0");
+    }
+}

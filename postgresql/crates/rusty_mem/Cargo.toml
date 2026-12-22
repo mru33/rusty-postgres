@@ -1,0 +1,9 @@
+[package]
+name = "rusty_mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PostgreSQL-style memory contexts and arenas for Rusty PostgreSQL."
+
+[dependencies]

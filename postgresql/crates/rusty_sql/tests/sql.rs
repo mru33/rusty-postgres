@@ -1,0 +1,1122 @@
+//! Integration tests for the lexer and parser.
+
+use rusty_sql::ast::*;
+use rusty_sql::lexer::*;
+use rusty_sql::{Span, parse_sql};
+
+fn parse_one(sql: &str) -> Statement {
+    let mut statements = parse_sql(sql).expect("statement should parse");
+    assert_eq!(statements.len(), 1, "expected exactly one statement");
+    statements.remove(0)
+}
+
+fn select_stmt(sql: &str) -> SelectStmt {
+    match parse_one(sql) {
+        Statement::Select(select) => select,
+        other => panic!("expected SELECT, got {other:?}"),
+    }
+}
+
+fn simple_select(sql: &str) -> SimpleSelect {
+    match select_stmt(sql).body {
+        SelectBody::Simple(select) => *select,
+        other => panic!("expected simple SELECT, got {other:?}"),
+    }
+}
+
+fn first_expr(sql: &str) -> Expr {
+    let select = simple_select(sql);
+    let item = select.targets.first().expect("one target");
+    match item.kind.clone() {
+        SelectItemKind::Expr(expr) => expr,
+        other => panic!("expected expression target, got {other:?}"),
+    }
+}
+
+fn binary(expr: &Expr) -> (BinaryOp, &Expr, &Expr) {
+    match &expr.kind {
+        ExprKind::Binary { op, left, right } => (op.clone(), left.as_ref(), right.as_ref()),
+        other => panic!("expected binary expression, got {other:?}"),
+    }
+}
+
+fn kinds(sql: &str) -> Vec<TokenKind> {
+    lex(sql)
+        .expect("input should lex")
+        .into_iter()
+        .map(|token| token.kind)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lexer_skips_line_and_nested_block_comments() {
+    let tokens = kinds("SELECT 1 -- trailing\n/* outer /* inner */ done */ + 2");
+    assert_eq!(
+        tokens,
+        vec![
+            TokenKind::Keyword(Keyword::Select),
+            TokenKind::Number("1".into()),
+            TokenKind::Operator("+".into()),
+            TokenKind::Number("2".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_folds_unquoted_identifiers() {
+    assert_eq!(
+        kinds("SeLeCt Foo"),
+        vec![
+            TokenKind::Keyword(Keyword::Select),
+            TokenKind::Ident("foo".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_quoted_identifier_preserves_case_and_doubled_quotes() {
+    assert_eq!(
+        kinds(r#""Weird""Name""#),
+        vec![
+            TokenKind::QuotedIdent(r#"Weird"Name"#.into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_string_doubles_quotes() {
+    assert_eq!(
+        kinds("'it''s'"),
+        vec![TokenKind::String("it's".into()), TokenKind::Eof]
+    );
+}
+
+#[test]
+fn lexer_standard_strings_keep_backslashes() {
+    assert_eq!(
+        kinds(r"'a\nb'"),
+        vec![TokenKind::String(r"a\nb".into()), TokenKind::Eof]
+    );
+}
+
+#[test]
+fn lexer_escape_strings_decode_escapes() {
+    assert_eq!(
+        kinds(r"E'a\nb\t\\\'c'"),
+        vec![TokenKind::String("a\nb\t\\'c".into()), TokenKind::Eof]
+    );
+}
+
+#[test]
+fn lexer_dollar_quoted_strings() {
+    assert_eq!(
+        kinds("$tag$hello 'world' $x$tag$"),
+        vec![TokenKind::String("hello 'world' $x".into()), TokenKind::Eof,]
+    );
+    assert_eq!(
+        kinds("$$abc$$"),
+        vec![TokenKind::String("abc".into()), TokenKind::Eof]
+    );
+}
+
+#[test]
+fn lexer_parameter_versus_dollar_quote() {
+    assert_eq!(
+        kinds("$1 $$x$$"),
+        vec![
+            TokenKind::Parameter(1),
+            TokenKind::String("x".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_numbers() {
+    assert_eq!(
+        kinds("0 42 3.14 .5 1e10 1.5e-3 0xFF 0b101 0o17"),
+        vec![
+            TokenKind::Number("0".into()),
+            TokenKind::Number("42".into()),
+            TokenKind::Number("3.14".into()),
+            TokenKind::Number(".5".into()),
+            TokenKind::Number("1e10".into()),
+            TokenKind::Number("1.5e-3".into()),
+            TokenKind::Number("0xFF".into()),
+            TokenKind::Number("0b101".into()),
+            TokenKind::Number("0o17".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_operators() {
+    assert_eq!(
+        kinds("a <= b <> c || d"),
+        vec![
+            TokenKind::Ident("a".into()),
+            TokenKind::Operator("<=".into()),
+            TokenKind::Ident("b".into()),
+            TokenKind::Operator("<>".into()),
+            TokenKind::Ident("c".into()),
+            TokenKind::Operator("||".into()),
+            TokenKind::Ident("d".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_punctuation() {
+    assert_eq!(
+        kinds("()[],;. ::"),
+        vec![
+            TokenKind::Punct(Punct::LeftParen),
+            TokenKind::Punct(Punct::RightParen),
+            TokenKind::Punct(Punct::LeftBracket),
+            TokenKind::Punct(Punct::RightBracket),
+            TokenKind::Punct(Punct::Comma),
+            TokenKind::Punct(Punct::Semicolon),
+            TokenKind::Punct(Punct::Dot),
+            TokenKind::Punct(Punct::DoubleColon),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn lexer_spans_are_byte_offsets() {
+    let tokens = lex("SELECT\n  x").expect("lex");
+    assert_eq!(tokens[0].span, Span::new(0, 6));
+    assert_eq!(tokens[1].span, Span::new(9, 10));
+    assert_eq!(tokens[2].span, Span::new(10, 10));
+    assert_eq!(tokens[1].span.text("SELECT\n  x"), "x");
+}
+
+#[test]
+fn lexer_unicode_identifier_spans() {
+    let tokens = lex("héllo").expect("lex");
+    assert_eq!(tokens[0].kind, TokenKind::Ident("héllo".into()));
+    assert_eq!(tokens[0].span, Span::new(0, 6));
+}
+
+#[test]
+fn lexer_unterminated_string_is_an_error() {
+    let error = lex("'abc").expect_err("must fail");
+    assert_eq!(error.position, 0);
+    assert!(error.message.contains("unterminated string literal"));
+}
+
+#[test]
+fn lexer_unterminated_block_comment_is_an_error() {
+    let error = lex("/* still open").expect_err("must fail");
+    assert_eq!(error.position, 0);
+    assert!(error.message.contains("unterminated block comment"));
+}
+
+#[test]
+fn lexer_trailing_junk_after_number_is_an_error() {
+    let error = lex("123abc").expect_err("must fail");
+    assert!(error.message.contains("trailing junk"));
+}
+
+#[test]
+fn lexer_zero_length_quoted_identifier_is_an_error() {
+    let error = lex(r#""""#).expect_err("must fail");
+    assert!(error.message.contains("zero-length delimited identifier"));
+}
+
+// ---------------------------------------------------------------------------
+// Statement lists
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_empty_input() {
+    assert!(parse_sql("").expect("parse").is_empty());
+    assert!(parse_sql("  \n -- nothing\n").expect("parse").is_empty());
+}
+
+#[test]
+fn parse_multiple_statements() {
+    let statements = parse_sql("SELECT 1; SELECT 2;").expect("parse");
+    assert_eq!(statements.len(), 2);
+    assert!(matches!(statements[0], Statement::Select(_)));
+    assert!(matches!(statements[1], Statement::Select(_)));
+}
+
+#[test]
+fn parse_empty_statements_from_stray_semicolons() {
+    let statements = parse_sql(";;").expect("parse");
+    assert_eq!(statements.len(), 2);
+    assert!(statements.iter().all(|s| matches!(s, Statement::Empty(_))));
+}
+
+#[test]
+fn statement_spans_cover_source_text() {
+    let select = select_stmt("SELECT 1");
+    assert_eq!(select.span, Span::new(0, 8));
+    let expr = first_expr("SELECT 1");
+    assert_eq!(expr.span, Span::new(7, 8));
+}
+
+// ---------------------------------------------------------------------------
+// Precedence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn precedence_multiplication_before_addition() {
+    let expr = first_expr("SELECT 1+2*3");
+    let (op, left, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::Add);
+    assert!(matches!(&left.kind, ExprKind::Literal(Literal::Number(n)) if n == "1"));
+    let (inner, _, _) = binary(right);
+    assert_eq!(inner, BinaryOp::Mul);
+}
+
+#[test]
+fn precedence_not_binds_above_and() {
+    let expr = first_expr("SELECT NOT a AND b");
+    let (op, left, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::And);
+    assert!(matches!(
+        &left.kind,
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            ..
+        }
+    ));
+    assert!(matches!(&right.kind, ExprKind::ColumnRef(_)));
+}
+
+#[test]
+fn precedence_cast_binds_above_addition() {
+    let expr = first_expr("SELECT a::int + 1");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Add);
+    assert!(matches!(&left.kind, ExprKind::Cast { .. }));
+}
+
+#[test]
+fn precedence_unary_minus_binds_above_exponent() {
+    // PostgreSQL parses `-2^2` as `(-2)^2`.
+    let expr = first_expr("SELECT -2^2");
+    let (op, left, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::Exp);
+    assert!(matches!(
+        &left.kind,
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            ..
+        }
+    ));
+    assert!(matches!(&right.kind, ExprKind::Literal(Literal::Number(n)) if n == "2"));
+}
+
+#[test]
+fn precedence_exponent_is_left_associative() {
+    let expr = first_expr("SELECT 2^3^2");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Exp);
+    let (inner, _, _) = binary(left);
+    assert_eq!(inner, BinaryOp::Exp);
+}
+
+#[test]
+fn precedence_between_binds_above_and() {
+    let expr = first_expr("SELECT a BETWEEN 1 AND 2 AND b");
+    let (op, left, right) = binary(&expr);
+    assert_eq!(op, BinaryOp::And);
+    assert!(matches!(&left.kind, ExprKind::Between { .. }));
+    assert!(matches!(&right.kind, ExprKind::ColumnRef(_)));
+}
+
+#[test]
+fn parentheses_preserve_grouping() {
+    let expr = first_expr("SELECT (1+2)*3");
+    let (op, left, _) = binary(&expr);
+    assert_eq!(op, BinaryOp::Mul);
+    match &left.kind {
+        ExprKind::Nested(inner) => {
+            let (inner_op, _, _) = binary(inner);
+            assert_eq!(inner_op, BinaryOp::Add);
+        }
+        other => panic!("expected nested expression, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn select_with_join_group_order_limit() {
+    let select = select_stmt(
+        "SELECT DISTINCT t.a AS x, b.*, count(*) FROM t LEFT JOIN u ON t.id = u.id, v \
+         WHERE t.a > 1 GROUP BY t.a HAVING count(*) > 2 \
+         ORDER BY t.a DESC NULLS LAST LIMIT 10 OFFSET 5",
+    );
+    let body = match select.body {
+        SelectBody::Simple(body) => *body,
+        other => panic!("expected simple select, got {other:?}"),
+    };
+    let distinct = body.distinct.expect("distinct");
+    assert!(distinct.on.is_none());
+    assert_eq!(body.targets.len(), 3);
+    assert_eq!(body.targets[0].alias.as_ref().map(Ident::as_str), Some("x"));
+    assert!(matches!(
+        body.targets[1].kind,
+        SelectItemKind::Wildcard { qualifier: Some(_) }
+    ));
+    assert_eq!(body.from.len(), 2);
+    assert_eq!(body.from[0].joins.len(), 1);
+    assert_eq!(body.from[0].joins[0].kind, JoinKind::Left);
+    assert!(matches!(
+        body.from[0].joins[0].constraint,
+        JoinConstraint::On(_)
+    ));
+    assert!(body.selection.is_some());
+    assert_eq!(body.group_by.len(), 1);
+    assert!(body.having.is_some());
+    assert_eq!(select.order_by.len(), 1);
+    assert_eq!(select.order_by[0].order, Some(SortOrder::Desc));
+    assert_eq!(select.order_by[0].nulls, Some(NullsOrder::Last));
+    assert!(select.limit.is_some());
+    assert!(select.offset.is_some());
+}
+
+#[test]
+fn select_distinct_on_and_wildcards() {
+    let select = simple_select("SELECT DISTINCT ON (a, b) *, t.* FROM t");
+    let distinct = select.distinct.expect("distinct");
+    assert_eq!(distinct.on.expect("on list").len(), 2);
+    assert!(matches!(
+        select.targets[0].kind,
+        SelectItemKind::Wildcard { qualifier: None }
+    ));
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Wildcard {
+            qualifier: Some(name)
+        } if name.parts.len() == 1
+    ));
+}
+
+#[test]
+fn select_subquery_in_from_and_join_using() {
+    let select = simple_select("SELECT * FROM (SELECT 1 AS a) AS s JOIN u USING (id)");
+    assert_eq!(select.from.len(), 1);
+    assert!(matches!(
+        select.from[0].relation,
+        FromRelation::Subquery { .. }
+    ));
+    assert!(matches!(
+        select.from[0].joins[0].constraint,
+        JoinConstraint::Using(_)
+    ));
+}
+
+#[test]
+fn select_set_operations_follow_postgresql_precedence() {
+    let select = select_stmt("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3");
+    match select.body {
+        SelectBody::SetOp(op) => {
+            assert_eq!(op.op, SetOperator::Union);
+            assert!(!op.all);
+            match op.right {
+                SelectBody::SetOp(inner) => assert_eq!(inner.op, SetOperator::Intersect),
+                other => panic!("expected INTERSECT on the right, got {other:?}"),
+            }
+        }
+        other => panic!("expected set operation, got {other:?}"),
+    }
+}
+
+#[test]
+fn select_union_all_and_parenthesized_query() {
+    let select = select_stmt("(SELECT 1) UNION ALL SELECT 2");
+    match select.body {
+        SelectBody::SetOp(op) => {
+            assert!(op.all);
+            assert!(matches!(op.left, SelectBody::Nested(_)));
+        }
+        other => panic!("expected set operation, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INSERT / UPDATE / DELETE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn insert_values_on_conflict_returning() {
+    let statement = parse_one(
+        "INSERT INTO t (a, b) VALUES (1, 'x'), (2, DEFAULT) \
+         ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING a, b",
+    );
+    let insert = match statement {
+        Statement::Insert(insert) => insert,
+        other => panic!("expected INSERT, got {other:?}"),
+    };
+    assert_eq!(insert.columns.len(), 2);
+    match insert.source {
+        InsertSource::Values(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected VALUES, got {other:?}"),
+    }
+    let conflict = insert.on_conflict.expect("on conflict");
+    assert!(matches!(conflict.target, Some(ConflictTarget::Columns(_))));
+    assert!(matches!(conflict.action, ConflictAction::DoUpdate { .. }));
+    assert_eq!(insert.returning.len(), 2);
+}
+
+#[test]
+fn insert_select_source() {
+    let insert = match parse_one("INSERT INTO t SELECT * FROM u") {
+        Statement::Insert(insert) => insert,
+        other => panic!("expected INSERT, got {other:?}"),
+    };
+    assert!(matches!(insert.source, InsertSource::Select(_)));
+}
+
+#[test]
+fn insert_default_values() {
+    let insert = match parse_one("INSERT INTO t DEFAULT VALUES") {
+        Statement::Insert(insert) => insert,
+        other => panic!("expected INSERT, got {other:?}"),
+    };
+    assert_eq!(insert.source, InsertSource::DefaultValues);
+}
+
+#[test]
+fn update_with_from_where_returning() {
+    let update = match parse_one(
+        "UPDATE t AS x SET a = 1, b = b + 1 FROM u WHERE x.id = u.id RETURNING *",
+    ) {
+        Statement::Update(update) => update,
+        other => panic!("expected UPDATE, got {other:?}"),
+    };
+    assert_eq!(update.alias.as_ref().map(Ident::as_str), Some("x"));
+    assert_eq!(update.assignments.len(), 2);
+    assert_eq!(update.from.len(), 1);
+    assert!(update.selection.is_some());
+    assert_eq!(update.returning.len(), 1);
+}
+
+#[test]
+fn delete_using_returning() {
+    let delete = match parse_one("DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id") {
+        Statement::Delete(delete) => delete,
+        other => panic!("expected DELETE, got {other:?}"),
+    };
+    assert_eq!(delete.using.len(), 1);
+    assert!(delete.selection.is_some());
+    assert_eq!(delete.returning.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// DDL and transactions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_table_with_constraints() {
+    let statement = parse_one(
+        "CREATE TEMP TABLE IF NOT EXISTS s.t ( \
+             id INT PRIMARY KEY, \
+             name VARCHAR(10) NOT NULL DEFAULT 'x', \
+             ts TIMESTAMP(3) WITH TIME ZONE, \
+             score NUMERIC(5,2) CHECK (score > 0), \
+             CONSTRAINT uq UNIQUE (name), \
+             FOREIGN KEY (id) REFERENCES other (id) ON DELETE CASCADE \
+         )",
+    );
+    let create = match statement {
+        Statement::CreateTable(create) => create,
+        other => panic!("expected CREATE TABLE, got {other:?}"),
+    };
+    assert!(create.if_not_exists);
+    assert!(create.temporary);
+    assert_eq!(create.columns.len(), 4);
+    assert!(matches!(
+        create.columns[0].constraints[0].kind,
+        ColumnConstraintKind::PrimaryKey
+    ));
+    assert_eq!(create.columns[1].type_name.modifiers.len(), 1);
+    assert_eq!(
+        create.columns[2].type_name.words,
+        vec!["timestamp", "with", "time", "zone"]
+    );
+    assert_eq!(create.constraints.len(), 2);
+    match &create.constraints[1].kind {
+        TableConstraintKind::ForeignKey { references, .. } => {
+            assert_eq!(references.on_delete, Some(ReferenceAction::Cascade));
+        }
+        other => panic!("expected foreign key, got {other:?}"),
+    }
+}
+
+#[test]
+fn create_index_with_expressions_and_predicate() {
+    let statement = parse_one(
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx ON t USING btree \
+         (a, lower(b) DESC NULLS FIRST) WHERE a > 0",
+    );
+    let index = match statement {
+        Statement::CreateIndex(index) => index,
+        other => panic!("expected CREATE INDEX, got {other:?}"),
+    };
+    assert!(index.unique);
+    assert!(index.concurrently);
+    assert!(index.if_not_exists);
+    assert_eq!(index.method.as_ref().map(Ident::as_str), Some("btree"));
+    assert_eq!(index.columns.len(), 2);
+    assert_eq!(index.columns[1].order, Some(SortOrder::Desc));
+    assert_eq!(index.columns[1].nulls, Some(NullsOrder::First));
+    assert!(index.where_clause.is_some());
+}
+
+#[test]
+fn drop_alter_and_truncate() {
+    let statements = parse_sql(
+        "DROP TABLE IF EXISTS a, b CASCADE; \
+         ALTER TABLE IF EXISTS t ADD COLUMN c INT NOT NULL, DROP COLUMN d, RENAME COLUMN e TO f; \
+         TRUNCATE TABLE a, b RESTART IDENTITY CASCADE",
+    )
+    .expect("parse");
+    assert_eq!(statements.len(), 3);
+    match &statements[0] {
+        Statement::Drop(drop) => {
+            assert!(drop.if_exists);
+            assert_eq!(drop.names.len(), 2);
+            assert!(drop.cascade);
+        }
+        other => panic!("expected DROP, got {other:?}"),
+    }
+    match &statements[1] {
+        Statement::AlterTable(alter) => {
+            assert!(alter.if_exists);
+            assert_eq!(alter.actions.len(), 3);
+            assert!(matches!(
+                alter.actions[0],
+                AlterTableAction::AddColumn { .. }
+            ));
+        }
+        other => panic!("expected ALTER TABLE, got {other:?}"),
+    }
+    match &statements[2] {
+        Statement::Truncate(truncate) => {
+            assert_eq!(truncate.tables.len(), 2);
+            assert_eq!(truncate.restart_identity, Some(true));
+            assert!(truncate.cascade);
+        }
+        other => panic!("expected TRUNCATE, got {other:?}"),
+    }
+}
+
+#[test]
+fn transactions_and_savepoints() {
+    let statements = parse_sql(
+        "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY; \
+         SAVEPOINT s1; ROLLBACK TO SAVEPOINT s1; RELEASE SAVEPOINT s1; COMMIT",
+    )
+    .expect("parse");
+    assert_eq!(statements.len(), 5);
+    match &statements[0] {
+        Statement::Transaction(begin) => {
+            assert_eq!(begin.kind, TransactionKind::Begin);
+            assert_eq!(
+                begin.modes,
+                vec![
+                    TransactionMode::IsolationLevel(IsolationLevel::Serializable),
+                    TransactionMode::ReadOnly,
+                ]
+            );
+        }
+        other => panic!("expected BEGIN, got {other:?}"),
+    }
+    assert!(matches!(
+        &statements[2],
+        Statement::Transaction(TransactionStmt {
+            kind: TransactionKind::RollbackTo,
+            savepoint: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        &statements[4],
+        Statement::Transaction(TransactionStmt {
+            kind: TransactionKind::Commit,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn set_and_show() {
+    let statements = parse_sql(
+        "SET LOCAL search_path TO public, app; SET TIME ZONE 'UTC'; SHOW TIME ZONE; SET x = DEFAULT",
+    )
+    .expect("parse");
+    assert_eq!(statements.len(), 4);
+    match &statements[0] {
+        Statement::Set(set) => {
+            assert!(set.local);
+            assert_eq!(set.name.parts.len(), 1);
+            match &set.value {
+                SetValue::Values(values) => assert_eq!(values.len(), 2),
+                other => panic!("expected values, got {other:?}"),
+            }
+        }
+        other => panic!("expected SET, got {other:?}"),
+    }
+    match &statements[1] {
+        Statement::Set(set) => {
+            assert_eq!(set.name.parts.len(), 2);
+            assert!(matches!(&set.value, SetValue::Values(values) if values.len() == 1));
+        }
+        other => panic!("expected SET, got {other:?}"),
+    }
+    match &statements[2] {
+        Statement::Show(show) => match &show.target {
+            ShowTarget::Name(name) => assert_eq!(name.parts.len(), 2),
+            other => panic!("expected SHOW name, got {other:?}"),
+        },
+        other => panic!("expected SHOW, got {other:?}"),
+    }
+    match &statements[3] {
+        Statement::Set(set) => assert_eq!(set.value, SetValue::Default),
+        other => panic!("expected SET, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Utility statements
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explain_prepare_execute_deallocate() {
+    let statements = parse_sql(
+        "EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT 1; \
+         PREPARE p (int, text) AS SELECT $1; \
+         EXECUTE p (1, 'x'); DEALLOCATE p",
+    )
+    .expect("parse");
+    assert_eq!(statements.len(), 4);
+    match &statements[0] {
+        Statement::Explain(explain) => {
+            assert!(explain.analyze);
+            assert!(explain.verbose);
+            assert_eq!(explain.options.len(), 3);
+            assert!(matches!(*explain.statement, Statement::Select(_)));
+        }
+        other => panic!("expected EXPLAIN, got {other:?}"),
+    }
+    match &statements[1] {
+        Statement::Prepare(prepare) => assert_eq!(prepare.param_types.len(), 2),
+        other => panic!("expected PREPARE, got {other:?}"),
+    }
+    match &statements[2] {
+        Statement::Execute(execute) => assert_eq!(execute.params.len(), 2),
+        other => panic!("expected EXECUTE, got {other:?}"),
+    }
+    assert!(matches!(
+        &statements[3],
+        Statement::Deallocate(DeallocateStmt {
+            target: DeallocateTarget::Name(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn copy_vacuum_analyze_comment() {
+    let statements = parse_sql(
+        "COPY t (a, b) FROM STDIN WITH (FORMAT csv, HEADER true); \
+         VACUUM (FULL, ANALYZE) t (a); \
+         ANALYZE VERBOSE t; \
+         COMMENT ON COLUMN t.a IS 'hi'",
+    )
+    .expect("parse");
+    assert_eq!(statements.len(), 4);
+    match &statements[0] {
+        Statement::Copy(copy) => {
+            assert_eq!(copy.columns.len(), 2);
+            assert_eq!(copy.direction, CopyDirection::From);
+            assert_eq!(copy.target, CopyTarget::Stdin);
+            assert_eq!(copy.options.len(), 2);
+        }
+        other => panic!("expected COPY, got {other:?}"),
+    }
+    match &statements[1] {
+        Statement::Vacuum(vacuum) => {
+            assert!(vacuum.full);
+            assert!(vacuum.analyze);
+            assert_eq!(vacuum.tables.len(), 1);
+            assert_eq!(vacuum.tables[0].columns.len(), 1);
+        }
+        other => panic!("expected VACUUM, got {other:?}"),
+    }
+    match &statements[2] {
+        Statement::Analyze(analyze) => {
+            assert!(analyze.verbose);
+            assert_eq!(analyze.tables.len(), 1);
+        }
+        other => panic!("expected ANALYZE, got {other:?}"),
+    }
+    match &statements[3] {
+        Statement::Comment(comment) => {
+            assert_eq!(comment.object_type, "COLUMN");
+            assert_eq!(comment.object.parts.len(), 2);
+            assert_eq!(comment.comment.as_deref(), Some("hi"));
+        }
+        other => panic!("expected COMMENT, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression forms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn case_and_conditional_functions() {
+    let select = simple_select(
+        "SELECT CASE a WHEN 1 THEN 'one' ELSE 'other' END, COALESCE(a, b), \
+         NULLIF(a, b), GREATEST(1, 2), LEAST(1, 2)",
+    );
+    assert_eq!(select.targets.len(), 5);
+    match &select.targets[0].kind {
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Case(case),
+            ..
+        }) => {
+            assert!(case.operand.is_some());
+            assert_eq!(case.whens.len(), 1);
+            assert!(case.else_result.is_some());
+        }
+        other => panic!("expected CASE, got {other:?}"),
+    }
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Coalesce(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[2].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::NullIf { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn array_and_row_constructors() {
+    let select =
+        simple_select("SELECT ARRAY[1, 2, ARRAY[3]], ARRAY(SELECT 1), ROW(1, 2), (1, 2), (1)");
+    assert!(matches!(
+        &select.targets[0].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Array(elements),
+            ..
+        }) if elements.len() == 3
+    ));
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::ArraySubquery(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[2].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Row(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[3].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Row(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[4].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Nested(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn any_all_and_some() {
+    let select =
+        simple_select("SELECT a = ANY (ARRAY[1,2]), b <> ALL (SELECT x FROM t), c = SOME (1)");
+    let quantifiers: Vec<_> = select
+        .targets
+        .iter()
+        .map(|item| match &item.kind {
+            SelectItemKind::Expr(Expr {
+                kind: ExprKind::AnyAll(any_all),
+                ..
+            }) => any_all.quantifier,
+            other => panic!("expected ANY/ALL, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        quantifiers,
+        vec![Quantifier::Any, Quantifier::All, Quantifier::Some]
+    );
+}
+
+#[test]
+fn like_escape_and_operator_forms() {
+    let select =
+        simple_select(r"SELECT a LIKE 'x%' ESCAPE '\', b NOT ILIKE 'y', c ~~ 'z', d !~~* 'w'");
+    match &select.targets[0].kind {
+        SelectItemKind::Expr(Expr {
+            kind:
+                ExprKind::Like {
+                    escape,
+                    case_insensitive,
+                    negated,
+                    ..
+                },
+            ..
+        }) => {
+            assert!(escape.is_some());
+            assert!(!case_insensitive);
+            assert!(!negated);
+        }
+        other => panic!("expected LIKE, got {other:?}"),
+    }
+    match &select.targets[1].kind {
+        SelectItemKind::Expr(Expr {
+            kind:
+                ExprKind::Like {
+                    case_insensitive,
+                    negated,
+                    ..
+                },
+            ..
+        }) => {
+            assert!(case_insensitive);
+            assert!(negated);
+        }
+        other => panic!("expected ILIKE, got {other:?}"),
+    }
+    assert!(matches!(
+        &select.targets[2].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::Like,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[3].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::NotILike,
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn is_tests() {
+    let select = simple_select(
+        "SELECT a IS NULL, b IS NOT TRUE, c IS DISTINCT FROM d, \
+         e IS NOT DISTINCT FROM f, g ISNULL, h NOTNULL",
+    );
+    assert!(matches!(
+        &select.targets[0].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsNull { negated: false, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsBool {
+                value: Some(true),
+                negated: true,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[2].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsDistinctFrom { negated: false, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[3].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsDistinctFrom { negated: true, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[4].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsNull { negated: false, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[5].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::IsNull { negated: true, .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn casts_subscripts_and_field_access() {
+    let select = simple_select("SELECT a::int[], (b)[1], c[1:2], (d).x");
+    match &select.targets[0].kind {
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Cast { type_name, .. },
+            ..
+        }) => assert_eq!(type_name.array_dims.len(), 1),
+        other => panic!("expected cast, got {other:?}"),
+    }
+    assert!(matches!(
+        &select.targets[1].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Subscript {
+                is_slice: false,
+                lower: Some(_),
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[2].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Subscript { is_slice: true, .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        &select.targets[3].kind,
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::FieldAccess { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn function_calls_with_distinct_order_and_filter() {
+    let select = simple_select(
+        "SELECT count(*), count(DISTINCT a), string_agg(a, ',' ORDER BY a) FILTER (WHERE a > 0)",
+    );
+    match &select.targets[0].kind {
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Function(call),
+            ..
+        }) => {
+            assert!(call.star);
+            assert!(call.args.is_empty());
+        }
+        other => panic!("expected function, got {other:?}"),
+    }
+    match &select.targets[1].kind {
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Function(call),
+            ..
+        }) => {
+            assert!(call.distinct);
+            assert_eq!(call.args.len(), 1);
+        }
+        other => panic!("expected function, got {other:?}"),
+    }
+    match &select.targets[2].kind {
+        SelectItemKind::Expr(Expr {
+            kind: ExprKind::Function(call),
+            ..
+        }) => {
+            assert_eq!(call.order_by.len(), 1);
+            assert!(call.filter.is_some());
+        }
+        other => panic!("expected function, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_position_for_missing_operand() {
+    let error = parse_sql("SELECT 1 +").expect_err("must fail");
+    assert_eq!(error.position, 10);
+    assert_eq!(error.near, "");
+    assert_eq!(error.to_string(), "syntax error at end of input");
+}
+
+#[test]
+fn error_position_for_unexpected_keyword() {
+    let error = parse_sql("SELECT FROM t").expect_err("must fail");
+    assert_eq!(error.position, 7);
+    assert_eq!(error.near, "FROM");
+    assert_eq!(error.to_string(), r#"syntax error at or near "FROM""#);
+}
+
+#[test]
+fn error_for_unterminated_string_mentions_source() {
+    let error = parse_sql("SELECT 'abc").expect_err("must fail");
+    assert_eq!(error.position, 7);
+    assert!(error.message.contains("unterminated string literal"));
+    assert_eq!(
+        error.to_string(),
+        r#"unterminated string literal at or near "'abc""#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Robustness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_panic_on_random_ascii_strings() {
+    let alphabet: &[u8] = b"abcXYZ0123 ()[],;.:'\"$/*-+=<>!~^%&|?\\\n\t_`@#";
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    for _ in 0..2000 {
+        let len = (next() as usize) % 64;
+        let mut input = String::new();
+        for _ in 0..len {
+            let index = (next() as usize) % alphabet.len();
+            input.push(char::from(alphabet[index]));
+        }
+        let _ = parse_sql(&input);
+    }
+}

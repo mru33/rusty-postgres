@@ -1,0 +1,1530 @@
+//! The B-tree access method.
+//!
+//! [`BTreeIndex`] is a single-writer B-tree over byte-encoded keys. See the
+//! crate documentation for the page format and the concurrency plan.
+
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
+use std::path::Path;
+
+use rusty_storage::page::{PAGE_SIZE, Page};
+use rusty_types::oid::{OID_BYTEA, OID_INVALID};
+
+use crate::error::IndexError;
+use crate::key::{KeyComparator, OrdComparator};
+use crate::layout::{
+    self, INVALID_BLOCK, InternalEntry, LeafEntry, PageHeader, PageKind, Separator,
+};
+use crate::store::Store;
+use crate::tid::Tid;
+
+/// Largest key accepted by the index, in bytes.
+///
+/// PostgreSQL keeps an index tuple below roughly a third of a page so a page
+/// always holds enough entries for a balanced tree. This constant applies the
+/// same idea to our leaf payload (`key + tid`) and internal downlinks.
+pub const MAX_KEY_SIZE: usize = 2700;
+
+const META_BLOCK: u32 = 0;
+const META_MAGIC: u32 = 0x5258_4D50;
+const FORMAT_VERSION: u32 = 1;
+const META_LEN: usize = 28;
+const FLAG_UNIQUE: u32 = 1;
+
+/// The contents of the metapage.
+#[derive(Debug, Clone)]
+pub(crate) struct Meta {
+    pub(crate) root: u32,
+    pub(crate) level: u32,
+    pub(crate) key_type: u32,
+    pub(crate) item_type: u32,
+    pub(crate) flags: u32,
+}
+
+impl Meta {
+    fn unique(&self) -> bool {
+        self.flags & FLAG_UNIQUE != 0
+    }
+
+    fn encode(&self) -> [u8; META_LEN] {
+        let mut bytes = [0u8; META_LEN];
+        bytes[0..4].copy_from_slice(&META_MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.root.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.level.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.key_type.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.item_type.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.flags.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+        if bytes.len() != META_LEN {
+            return Err(IndexError::Corrupt(format!(
+                "metapage payload is {} bytes, expected {META_LEN}",
+                bytes.len()
+            )));
+        }
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if magic != META_MAGIC {
+            return Err(IndexError::Corrupt(format!(
+                "metapage magic {magic:#010x} is not a B-tree metapage"
+            )));
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != FORMAT_VERSION {
+            return Err(IndexError::Corrupt(format!(
+                "unsupported B-tree format version {version}"
+            )));
+        }
+        Ok(Self {
+            root: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            level: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            key_type: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            item_type: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+            flags: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        })
+    }
+}
+
+fn read_meta(store: &mut Store) -> Result<Meta, IndexError> {
+    let page = store.read(META_BLOCK)?;
+    if page.special() != PAGE_SIZE as u16 {
+        return Err(IndexError::Corrupt(
+            "metapage carries a B-tree page header".into(),
+        ));
+    }
+    let payload = page
+        .get_item(0)
+        .map_err(|err| IndexError::Corrupt(format!("metapage item: {err}")))?;
+    Meta::decode(payload)
+}
+
+fn write_meta(store: &mut Store, meta: &Meta) -> Result<(), IndexError> {
+    let mut page = Page::new();
+    page.init();
+    page.insert_item(&meta.encode())
+        .map_err(|err| IndexError::Corrupt(format!("metapage insert: {err}")))?;
+    store.write(META_BLOCK, &mut page)
+}
+
+/// Result of inserting into one subtree.
+enum InsertOutcome {
+    /// The subtree did not split; `high_key` is its current upper boundary.
+    Done { inserted: bool, high_key: Separator },
+    /// The subtree split into the original page plus a new right page.
+    Split {
+        inserted: bool,
+        left_high: Separator,
+        right: u32,
+        right_high: Separator,
+    },
+}
+
+impl InsertOutcome {
+    fn inserted(&self) -> bool {
+        match self {
+            Self::Done { inserted, .. } | Self::Split { inserted, .. } => *inserted,
+        }
+    }
+}
+
+/// Result of deleting from one subtree.
+struct DeleteOutcome {
+    deleted: bool,
+    high_key: Separator,
+    underflow: bool,
+}
+
+fn leaf_separator(entry: &LeafEntry) -> Separator {
+    Separator {
+        key: entry.key.clone(),
+        tid: entry.tid,
+    }
+}
+
+fn last_leaf_separator(entries: &[LeafEntry]) -> Separator {
+    entries
+        .last()
+        .map(leaf_separator)
+        .unwrap_or_else(Separator::empty)
+}
+
+fn last_internal_separator(entries: &[InternalEntry]) -> Separator {
+    entries
+        .last()
+        .map(|entry| entry.high.clone())
+        .unwrap_or_else(Separator::empty)
+}
+
+fn compare_separators<C: KeyComparator>(a: &Separator, b: &Separator) -> std::cmp::Ordering {
+    C::compare(&a.key, &b.key).then_with(|| a.tid.cmp(&b.tid))
+}
+
+/// A disk-backed B-tree index.
+///
+/// `C` supplies the key order. The default [`OrdComparator`] compares keys as
+/// unsigned lexicographic byte strings. All mutating operations take
+/// `&mut self`, making the type a single-writer index; see the crate docs for
+/// the planned Lehman-Yao crabbing extension.
+pub struct BTreeIndex<C: KeyComparator = OrdComparator> {
+    pub(crate) store: Store,
+    pub(crate) meta: Meta,
+    _comparator: PhantomData<C>,
+}
+
+impl<C: KeyComparator> BTreeIndex<C> {
+    /// Creates a new, empty index at `path`.
+    ///
+    /// `unique` makes the index reject a second entry with the same key. The
+    /// path should not already contain segments of another relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Storage`] when the relation cannot be created or
+    /// initialised.
+    pub fn create(path: impl AsRef<Path>, unique: bool) -> Result<Self, IndexError> {
+        let mut store = Store::create(path)?;
+        let meta_block = store.alloc()?;
+        if meta_block != META_BLOCK {
+            return Err(IndexError::Corrupt("metapage is not block 0".into()));
+        }
+        let root = store.alloc()?;
+        let mut page = Page::new();
+        layout::init_empty(&mut page, &PageHeader::new(PageKind::Leaf, 0))?;
+        store.write(root, &mut page)?;
+        let meta = Meta {
+            root,
+            level: 0,
+            key_type: OID_BYTEA,
+            item_type: OID_INVALID,
+            flags: if unique { FLAG_UNIQUE } else { 0 },
+        };
+        write_meta(&mut store, &meta)?;
+        Ok(Self {
+            store,
+            meta,
+            _comparator: PhantomData,
+        })
+    }
+
+    /// Opens an existing index at `path`.
+    ///
+    /// The comparator is a compile-time property and is not stored on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Storage`] when the relation cannot be opened and
+    /// [`IndexError::Corrupt`] when the metapage is invalid.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
+        let mut store = Store::open(path)?;
+        let meta = read_meta(&mut store)?;
+        if meta.root == INVALID_BLOCK || meta.root >= store.nblocks() {
+            return Err(IndexError::Corrupt(format!(
+                "metapage root {} is outside the {}-block relation",
+                meta.root,
+                store.nblocks()
+            )));
+        }
+        if meta.level > u32::from(u16::MAX) {
+            return Err(IndexError::Corrupt(format!(
+                "metapage level {} exceeds the page-header limit",
+                meta.level
+            )));
+        }
+        Ok(Self {
+            store,
+            meta,
+            _comparator: PhantomData,
+        })
+    }
+
+    /// Returns `true` when the index enforces key uniqueness.
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        self.meta.unique()
+    }
+
+    /// Returns the number of levels below the root (a leaf root is level 0).
+    #[must_use]
+    pub fn level(&self) -> u32 {
+        self.meta.level
+    }
+
+    /// Returns the root block number.
+    #[must_use]
+    pub fn root_block(&self) -> u32 {
+        self.meta.root
+    }
+
+    fn check_key(key: &[u8]) -> Result<(), IndexError> {
+        if key.len() > MAX_KEY_SIZE {
+            return Err(IndexError::KeyTooLarge {
+                len: key.len(),
+                max: MAX_KEY_SIZE,
+            });
+        }
+        Ok(())
+    }
+
+    /// Inserts `(key, tid)` and reports whether a new entry was stored.
+    ///
+    /// For a unique index a second entry with the same key is rejected and
+    /// `Ok(false)` is returned. For a non-unique index the same key may appear
+    /// with different tuple identifiers; an exact `(key, tid)` duplicate also
+    /// returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
+    /// corruption.
+    pub fn insert(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
+        Self::check_key(key)?;
+        let outcome = self.insert_at(self.meta.root, key, tid)?;
+        let inserted = outcome.inserted();
+        if let InsertOutcome::Split {
+            left_high,
+            right,
+            right_high,
+            ..
+        } = outcome
+        {
+            let new_level = self
+                .meta
+                .level
+                .checked_add(1)
+                .filter(|level| *level <= u32::from(u16::MAX))
+                .ok_or_else(|| IndexError::Corrupt("B-tree is too deep".into()))?;
+            let new_root = self.store.alloc()?;
+            let items = vec![
+                layout::encode_internal(self.meta.root, &left_high),
+                layout::encode_internal(right, &right_high),
+            ];
+            let header = PageHeader::new(PageKind::Internal, new_level as u16);
+            let mut page = Page::new();
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(new_root, &mut page)?;
+            self.meta.root = new_root;
+            self.meta.level = new_level;
+            write_meta(&mut self.store, &self.meta)?;
+        }
+        Ok(inserted)
+    }
+
+    fn insert_at(&mut self, block: u32, key: &[u8], tid: Tid) -> Result<InsertOutcome, IndexError> {
+        let page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        match header.kind {
+            PageKind::Leaf => self.insert_into_leaf(block, page, header, key, tid),
+            PageKind::Internal => self.insert_into_internal(block, page, header, key, tid),
+            PageKind::Free => Err(IndexError::Corrupt(format!(
+                "insert reached free page {block}"
+            ))),
+        }
+    }
+
+    fn insert_into_leaf(
+        &mut self,
+        block: u32,
+        mut page: Page,
+        header: PageHeader,
+        key: &[u8],
+        tid: Tid,
+    ) -> Result<InsertOutcome, IndexError> {
+        let mut entries = layout::read_leaf_entries(&page)?;
+        let position = entries.partition_point(|entry| match C::compare(&entry.key, key) {
+            std::cmp::Ordering::Equal => entry.tid < tid,
+            other => other == std::cmp::Ordering::Less,
+        });
+        let duplicate = if self.meta.unique() {
+            let key_position = entries
+                .partition_point(|entry| C::compare(&entry.key, key) == std::cmp::Ordering::Less);
+            key_position < entries.len()
+                && C::compare(&entries[key_position].key, key) == std::cmp::Ordering::Equal
+        } else {
+            position < entries.len()
+                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
+                && entries[position].tid == tid
+        };
+        if duplicate {
+            return Ok(InsertOutcome::Done {
+                inserted: false,
+                high_key: last_leaf_separator(&entries),
+            });
+        }
+        entries.insert(
+            position,
+            LeafEntry {
+                key: key.to_vec(),
+                tid,
+            },
+        );
+        let items: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
+            .collect();
+        if layout::fits(&items) {
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(block, &mut page)?;
+            Ok(InsertOutcome::Done {
+                inserted: true,
+                high_key: last_leaf_separator(&entries),
+            })
+        } else {
+            self.split_leaf(block, &header, entries)
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        block: u32,
+        header: &PageHeader,
+        entries: Vec<LeafEntry>,
+    ) -> Result<InsertOutcome, IndexError> {
+        let costs: Vec<usize> = entries
+            .iter()
+            .map(|entry| layout::item_cost(layout::encode_leaf(&entry.key, entry.tid).len()))
+            .collect();
+        let split = choose_split(&costs)?;
+        let (left, right) = entries.split_at(split);
+        let left_high = last_leaf_separator(left);
+        let right_high = last_leaf_separator(right);
+        let right_block = self.store.alloc()?;
+
+        let left_items: Vec<Vec<u8>> = left
+            .iter()
+            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
+            .collect();
+        let right_items: Vec<Vec<u8>> = right
+            .iter()
+            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
+            .collect();
+
+        let left_header = PageHeader {
+            kind: PageKind::Leaf,
+            level: header.level,
+            right: right_block,
+            left: header.left,
+            nentries: 0,
+        };
+        let right_header = PageHeader {
+            kind: PageKind::Leaf,
+            level: header.level,
+            right: header.right,
+            left: block,
+            nentries: 0,
+        };
+
+        let mut left_page = Page::new();
+        layout::rebuild(&mut left_page, &left_header, &left_items)?;
+        self.store.write(block, &mut left_page)?;
+
+        let mut right_page = Page::new();
+        layout::rebuild(&mut right_page, &right_header, &right_items)?;
+        self.store.write(right_block, &mut right_page)?;
+
+        if header.right != INVALID_BLOCK {
+            self.set_left_link(header.right, right_block)?;
+        }
+
+        Ok(InsertOutcome::Split {
+            inserted: true,
+            left_high,
+            right: right_block,
+            right_high,
+        })
+    }
+
+    fn insert_into_internal(
+        &mut self,
+        block: u32,
+        mut page: Page,
+        header: PageHeader,
+        key: &[u8],
+        tid: Tid,
+    ) -> Result<InsertOutcome, IndexError> {
+        let mut entries = layout::read_internal_entries(&page)?;
+        if entries.is_empty() {
+            return Err(IndexError::Corrupt(format!(
+                "internal page {block} has no downlinks"
+            )));
+        }
+        let position = if self.meta.unique() {
+            find_child_key::<C>(&entries, key)
+        } else {
+            find_child_full::<C>(&entries, key, tid)
+        };
+        let child = entries[position].child;
+        let outcome = self.insert_at(child, key, tid)?;
+        let inserted = outcome.inserted();
+        match outcome {
+            InsertOutcome::Done { high_key, .. } => entries[position].high = high_key,
+            InsertOutcome::Split {
+                left_high,
+                right,
+                right_high,
+                ..
+            } => {
+                entries[position].high = left_high;
+                entries.insert(
+                    position + 1,
+                    InternalEntry {
+                        child: right,
+                        high: right_high,
+                    },
+                );
+            }
+        }
+        let items: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| layout::encode_internal(entry.child, &entry.high))
+            .collect();
+        if layout::fits(&items) {
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(block, &mut page)?;
+            Ok(InsertOutcome::Done {
+                inserted,
+                high_key: last_internal_separator(&entries),
+            })
+        } else {
+            self.split_internal(block, &header, entries, inserted)
+        }
+    }
+
+    fn split_internal(
+        &mut self,
+        block: u32,
+        header: &PageHeader,
+        entries: Vec<InternalEntry>,
+        inserted: bool,
+    ) -> Result<InsertOutcome, IndexError> {
+        let costs: Vec<usize> = entries
+            .iter()
+            .map(|entry| layout::item_cost(layout::encode_internal(entry.child, &entry.high).len()))
+            .collect();
+        let split = choose_split(&costs)?;
+        let (left, right) = entries.split_at(split);
+        let left_high = last_internal_separator(left);
+        let right_high = last_internal_separator(right);
+        let right_block = self.store.alloc()?;
+
+        let left_items: Vec<Vec<u8>> = left
+            .iter()
+            .map(|entry| layout::encode_internal(entry.child, &entry.high))
+            .collect();
+        let right_items: Vec<Vec<u8>> = right
+            .iter()
+            .map(|entry| layout::encode_internal(entry.child, &entry.high))
+            .collect();
+
+        let left_header = PageHeader {
+            kind: PageKind::Internal,
+            level: header.level,
+            right: right_block,
+            left: header.left,
+            nentries: 0,
+        };
+        let right_header = PageHeader {
+            kind: PageKind::Internal,
+            level: header.level,
+            right: header.right,
+            left: block,
+            nentries: 0,
+        };
+
+        let mut left_page = Page::new();
+        layout::rebuild(&mut left_page, &left_header, &left_items)?;
+        self.store.write(block, &mut left_page)?;
+
+        let mut right_page = Page::new();
+        layout::rebuild(&mut right_page, &right_header, &right_items)?;
+        self.store.write(right_block, &mut right_page)?;
+
+        if header.right != INVALID_BLOCK {
+            self.set_left_link(header.right, right_block)?;
+        }
+
+        Ok(InsertOutcome::Split {
+            inserted,
+            left_high,
+            right: right_block,
+            right_high,
+        })
+    }
+
+    fn set_left_link(&mut self, block: u32, left: u32) -> Result<(), IndexError> {
+        let mut page = self.store.read(block)?;
+        let mut header = layout::read_header(&page)?;
+        header.left = left;
+        layout::write_header(&mut page, &header)?;
+        self.store.write(block, &mut page)
+    }
+
+    /// Returns every tuple identifier stored for `key`, in index order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
+    /// corruption.
+    pub fn search(&mut self, key: &[u8]) -> Result<Vec<Tid>, IndexError> {
+        Self::check_key(key)?;
+        // Descend to the leftmost leaf that can contain `key`, then walk right
+        // while equal keys may continue on the next leaf (a key can span pages
+        // when there are many duplicate keys).
+        let mut block = self.find_leaf(key)?;
+        let mut result = Vec::new();
+        let mut steps = 0u32;
+        loop {
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Leaf {
+                return Err(IndexError::Corrupt(format!("block {block} is not a leaf")));
+            }
+            let entries = layout::read_leaf_entries(&page)?;
+            let mut saw_greater = false;
+            for entry in entries {
+                match C::compare(&entry.key, key) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => result.push(entry.tid),
+                    std::cmp::Ordering::Greater => {
+                        saw_greater = true;
+                        break;
+                    }
+                }
+            }
+            if saw_greater || header.right == INVALID_BLOCK {
+                return Ok(result);
+            }
+            block = header.right;
+            steps += 1;
+            if steps > self.store.nblocks() {
+                return Err(IndexError::Corrupt(
+                    "leaf sibling chain contains a cycle".into(),
+                ));
+            }
+        }
+    }
+
+    /// Returns an iterator over all entries with `start <= key <= end`.
+    ///
+    /// The scan starts at the leaf that would hold `start` and follows right
+    /// sibling links, so it touches only the leaves in range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] when either bound is oversized and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] when the tree cannot
+    /// be navigated.
+    pub fn range(&mut self, start: &[u8], end: &[u8]) -> Result<RangeIter<'_, C>, IndexError> {
+        Self::check_key(start)?;
+        Self::check_key(end)?;
+        let block = self.find_leaf(start)?;
+        Ok(RangeIter::new(self, block, start.to_vec(), end.to_vec()))
+    }
+
+    fn find_leaf(&mut self, key: &[u8]) -> Result<u32, IndexError> {
+        let mut block = self.meta.root;
+        for _ in 0..=self.meta.level {
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            match header.kind {
+                PageKind::Leaf => return Ok(block),
+                PageKind::Internal => {
+                    let entries = layout::read_internal_entries(&page)?;
+                    if entries.is_empty() {
+                        return Err(IndexError::Corrupt(format!(
+                            "internal page {block} has no downlinks"
+                        )));
+                    }
+                    block = entries[find_child_key::<C>(&entries, key)].child;
+                }
+                PageKind::Free => {
+                    return Err(IndexError::Corrupt(format!(
+                        "search reached free page {block}"
+                    )));
+                }
+            }
+        }
+        Err(IndexError::Corrupt(
+            "tree is deeper than its metadata claims".into(),
+        ))
+    }
+
+    /// Deletes one entry and reports whether anything was removed.
+    ///
+    /// A unique index matches on the key alone and ignores `tid`; a non-unique
+    /// index removes only the exact `(key, tid)` pair. Pages are merged with a
+    /// sibling when the combined entries fit; otherwise a half-empty page is
+    /// left in place, as PostgreSQL also does. Freed blocks are marked
+    /// [`PageKind::Free`] and are reclaimed by the next
+    /// [`bulk_build`](Self::bulk_build).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
+    /// corruption.
+    pub fn delete(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
+        Self::check_key(key)?;
+        let outcome = self.delete_at(self.meta.root, key, tid)?;
+        let mut collapsed = false;
+        while self.meta.level > 0 {
+            let page = self.store.read(self.meta.root)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Internal {
+                break;
+            }
+            let entries = layout::read_internal_entries(&page)?;
+            if entries.len() != 1 {
+                break;
+            }
+            let child = entries[0].child;
+            let mut free = layout::free_page()?;
+            self.store.write(self.meta.root, &mut free)?;
+            self.meta.root = child;
+            self.meta.level -= 1;
+            collapsed = true;
+        }
+        if collapsed {
+            write_meta(&mut self.store, &self.meta)?;
+        }
+        Ok(outcome.deleted)
+    }
+
+    fn delete_at(&mut self, block: u32, key: &[u8], tid: Tid) -> Result<DeleteOutcome, IndexError> {
+        let page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        match header.kind {
+            PageKind::Leaf => self.delete_from_leaf(block, page, header, key, tid),
+            PageKind::Internal => self.delete_from_internal(block, page, header, key, tid),
+            PageKind::Free => Err(IndexError::Corrupt(format!(
+                "delete reached free page {block}"
+            ))),
+        }
+    }
+
+    fn delete_from_leaf(
+        &mut self,
+        block: u32,
+        mut page: Page,
+        header: PageHeader,
+        key: &[u8],
+        tid: Tid,
+    ) -> Result<DeleteOutcome, IndexError> {
+        let mut entries = layout::read_leaf_entries(&page)?;
+        let position = if self.meta.unique() {
+            let position = entries
+                .partition_point(|entry| C::compare(&entry.key, key) == std::cmp::Ordering::Less);
+            if position < entries.len()
+                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
+            {
+                Some(position)
+            } else {
+                None
+            }
+        } else {
+            let position = entries.partition_point(|entry| match C::compare(&entry.key, key) {
+                std::cmp::Ordering::Equal => entry.tid < tid,
+                other => other == std::cmp::Ordering::Less,
+            });
+            if position < entries.len()
+                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
+                && entries[position].tid == tid
+            {
+                Some(position)
+            } else {
+                None
+            }
+        };
+        let deleted = position.is_some();
+        if let Some(position) = position {
+            entries.remove(position);
+        }
+        let items: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
+            .collect();
+        let underflow = underflows(&items);
+        if deleted {
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(block, &mut page)?;
+        }
+        Ok(DeleteOutcome {
+            deleted,
+            high_key: last_leaf_separator(&entries),
+            underflow,
+        })
+    }
+
+    fn delete_from_internal(
+        &mut self,
+        block: u32,
+        mut page: Page,
+        header: PageHeader,
+        key: &[u8],
+        tid: Tid,
+    ) -> Result<DeleteOutcome, IndexError> {
+        let mut entries = layout::read_internal_entries(&page)?;
+        if entries.is_empty() {
+            return Err(IndexError::Corrupt(format!(
+                "internal page {block} has no downlinks"
+            )));
+        }
+        let position = if self.meta.unique() {
+            find_child_key::<C>(&entries, key)
+        } else {
+            find_child_full::<C>(&entries, key, tid)
+        };
+        let outcome = self.delete_at(entries[position].child, key, tid)?;
+        entries[position].high = outcome.high_key.clone();
+        if outcome.underflow {
+            self.try_merge(&mut entries, position)?;
+        }
+        let items: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| layout::encode_internal(entry.child, &entry.high))
+            .collect();
+        layout::rebuild(&mut page, &header, &items)?;
+        self.store.write(block, &mut page)?;
+        Ok(DeleteOutcome {
+            deleted: outcome.deleted,
+            high_key: last_internal_separator(&entries),
+            underflow: underflows(&items),
+        })
+    }
+
+    /// Merges the child at `position` with an adjacent sibling when the
+    /// combined entries fit on one page.
+    fn try_merge(
+        &mut self,
+        entries: &mut Vec<InternalEntry>,
+        position: usize,
+    ) -> Result<bool, IndexError> {
+        let (left_position, right_position) = if position + 1 < entries.len() {
+            (position, position + 1)
+        } else if position > 0 {
+            (position - 1, position)
+        } else {
+            return Ok(false);
+        };
+        let left_block = entries[left_position].child;
+        let right_block = entries[right_position].child;
+        let left_page = self.store.read(left_block)?;
+        let right_page = self.store.read(right_block)?;
+        let left_header = layout::read_header(&left_page)?;
+        let right_header = layout::read_header(&right_page)?;
+        if left_header.kind != right_header.kind || left_header.level != right_header.level {
+            return Err(IndexError::Corrupt(format!(
+                "siblings {left_block} and {right_block} have different kinds or levels"
+            )));
+        }
+
+        let (items, high_key) = match left_header.kind {
+            PageKind::Leaf => {
+                let mut merged = layout::read_leaf_entries(&left_page)?;
+                merged.extend(layout::read_leaf_entries(&right_page)?);
+                let high = last_leaf_separator(&merged);
+                let items: Vec<Vec<u8>> = merged
+                    .iter()
+                    .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
+                    .collect();
+                (items, high)
+            }
+            PageKind::Internal => {
+                let mut merged = layout::read_internal_entries(&left_page)?;
+                merged.extend(layout::read_internal_entries(&right_page)?);
+                let high = last_internal_separator(&merged);
+                let items: Vec<Vec<u8>> = merged
+                    .iter()
+                    .map(|entry| layout::encode_internal(entry.child, &entry.high))
+                    .collect();
+                (items, high)
+            }
+            PageKind::Free => {
+                return Err(IndexError::Corrupt(format!(
+                    "sibling {left_block} or {right_block} is a free page"
+                )));
+            }
+        };
+        if !layout::fits(&items) {
+            return Ok(false);
+        }
+
+        let merged_header = PageHeader {
+            kind: left_header.kind,
+            level: left_header.level,
+            right: right_header.right,
+            left: left_header.left,
+            nentries: 0,
+        };
+        let mut merged_page = Page::new();
+        layout::rebuild(&mut merged_page, &merged_header, &items)?;
+        self.store.write(left_block, &mut merged_page)?;
+
+        if right_header.right != INVALID_BLOCK {
+            self.set_left_link(right_header.right, left_block)?;
+        }
+        let mut free = layout::free_page()?;
+        self.store.write(right_block, &mut free)?;
+
+        entries.remove(right_position);
+        entries[left_position].high = high_key;
+        Ok(true)
+    }
+
+    /// Rebuilds the index from entries sorted by `(key, tid)`.
+    ///
+    /// The relation is truncated after the metapage and rebuilt bottom-up, so
+    /// any free pages from deletes are reclaimed. Input must be strictly
+    /// ordered by `(key, tid)`; a unique index additionally rejects repeated
+    /// keys. Validation happens before anything is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key,
+    /// [`IndexError::Duplicate`] for repeated entries, and
+    /// [`IndexError::Corrupt`] when the input is not sorted. Storage failures
+    /// are reported as [`IndexError::Storage`].
+    pub fn bulk_build(&mut self, sorted: &[(Vec<u8>, Tid)]) -> Result<(), IndexError> {
+        for (key, _) in sorted {
+            Self::check_key(key)?;
+        }
+        for pair in sorted.windows(2) {
+            let (left_key, left_tid) = &pair[0];
+            let (right_key, right_tid) = &pair[1];
+            match C::compare(left_key, right_key) {
+                std::cmp::Ordering::Greater => {
+                    return Err(IndexError::Corrupt(
+                        "bulk build input is not sorted by key".into(),
+                    ));
+                }
+                std::cmp::Ordering::Equal => {
+                    if self.meta.unique() || left_tid >= right_tid {
+                        return Err(IndexError::Duplicate);
+                    }
+                }
+                std::cmp::Ordering::Less => {}
+            }
+        }
+
+        self.store.truncate(1)?;
+
+        if sorted.is_empty() {
+            let block = self.store.alloc()?;
+            let mut page = Page::new();
+            layout::init_empty(&mut page, &PageHeader::new(PageKind::Leaf, 0))?;
+            self.store.write(block, &mut page)?;
+            self.meta.root = block;
+            self.meta.level = 0;
+            return write_meta(&mut self.store, &self.meta);
+        }
+
+        let leaf_costs: Vec<usize> = sorted
+            .iter()
+            .map(|(key, tid)| layout::item_cost(layout::encode_leaf(key, *tid).len()))
+            .collect();
+        let leaf_ranges = partition_costs(&leaf_costs, layout::capacity());
+        let mut leaf_blocks = Vec::with_capacity(leaf_ranges.len());
+        for _ in &leaf_ranges {
+            leaf_blocks.push(self.store.alloc()?);
+        }
+        let mut nodes: Vec<(u32, Separator)> = Vec::with_capacity(leaf_ranges.len());
+        for (page_number, (start, end)) in leaf_ranges.iter().enumerate() {
+            let items: Vec<Vec<u8>> = sorted[*start..*end]
+                .iter()
+                .map(|(key, tid)| layout::encode_leaf(key, *tid))
+                .collect();
+            let header = PageHeader {
+                kind: PageKind::Leaf,
+                level: 0,
+                right: leaf_blocks
+                    .get(page_number + 1)
+                    .copied()
+                    .unwrap_or(INVALID_BLOCK),
+                left: if page_number > 0 {
+                    leaf_blocks[page_number - 1]
+                } else {
+                    INVALID_BLOCK
+                },
+                nentries: 0,
+            };
+            let mut page = Page::new();
+            layout::rebuild(&mut page, &header, &items)?;
+            self.store.write(leaf_blocks[page_number], &mut page)?;
+            let (last_key, last_tid) = &sorted[end - 1];
+            nodes.push((
+                leaf_blocks[page_number],
+                Separator {
+                    key: last_key.clone(),
+                    tid: *last_tid,
+                },
+            ));
+        }
+
+        let mut level = 0u16;
+        while nodes.len() > 1 {
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| IndexError::Corrupt("B-tree is too deep".into()))?;
+            let costs: Vec<usize> = nodes
+                .iter()
+                .map(|(_, high)| layout::item_cost(layout::encode_internal(0, high).len()))
+                .collect();
+            let ranges = partition_costs(&costs, layout::capacity());
+            let mut blocks = Vec::with_capacity(ranges.len());
+            for _ in &ranges {
+                blocks.push(self.store.alloc()?);
+            }
+            let mut parents = Vec::with_capacity(ranges.len());
+            for (page_number, (start, end)) in ranges.iter().enumerate() {
+                let chunk = &nodes[*start..*end];
+                let items: Vec<Vec<u8>> = chunk
+                    .iter()
+                    .map(|(block, high)| layout::encode_internal(*block, high))
+                    .collect();
+                let header = PageHeader {
+                    kind: PageKind::Internal,
+                    level,
+                    right: blocks
+                        .get(page_number + 1)
+                        .copied()
+                        .unwrap_or(INVALID_BLOCK),
+                    left: if page_number > 0 {
+                        blocks[page_number - 1]
+                    } else {
+                        INVALID_BLOCK
+                    },
+                    nentries: 0,
+                };
+                let mut page = Page::new();
+                layout::rebuild(&mut page, &header, &items)?;
+                self.store.write(blocks[page_number], &mut page)?;
+                parents.push((blocks[page_number], chunk.last().unwrap().1.clone()));
+            }
+            nodes = parents;
+        }
+
+        self.meta.root = nodes[0].0;
+        self.meta.level = u32::from(level);
+        write_meta(&mut self.store, &self.meta)
+    }
+
+    /// Returns the number of stored entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when the leaf
+    /// chain cannot be read.
+    pub fn len(&mut self) -> Result<u64, IndexError> {
+        let mut block = self.leftmost_leaf()?;
+        let mut count = 0u64;
+        let mut steps = 0u32;
+        loop {
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Leaf {
+                return Err(IndexError::Corrupt(format!(
+                    "block {block} on the leaf chain is not a leaf"
+                )));
+            }
+            count += layout::read_leaf_entries(&page)?.len() as u64;
+            if header.right == INVALID_BLOCK {
+                return Ok(count);
+            }
+            block = header.right;
+            steps += 1;
+            if steps > self.store.nblocks() {
+                return Err(IndexError::Corrupt("leaf sibling chain has a cycle".into()));
+            }
+        }
+    }
+
+    /// Returns `true` when the index holds no entries.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`len`](Self::len).
+    pub fn is_empty(&mut self) -> Result<bool, IndexError> {
+        Ok(self.len()? == 0)
+    }
+
+    fn leftmost_leaf(&mut self) -> Result<u32, IndexError> {
+        let mut block = self.meta.root;
+        for _ in 0..=self.meta.level {
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            match header.kind {
+                PageKind::Leaf => return Ok(block),
+                PageKind::Internal => {
+                    let entries = layout::read_internal_entries(&page)?;
+                    if entries.is_empty() {
+                        return Err(IndexError::Corrupt(format!(
+                            "internal page {block} has no downlinks"
+                        )));
+                    }
+                    block = entries[0].child;
+                }
+                PageKind::Free => {
+                    return Err(IndexError::Corrupt(format!(
+                        "tree reached free page {block}"
+                    )));
+                }
+            }
+        }
+        Err(IndexError::Corrupt(
+            "tree is deeper than its metadata claims".into(),
+        ))
+    }
+
+    /// Validates the whole index structure.
+    ///
+    /// Checks that every page checksum is valid, levels decrease by one per
+    /// level, internal keys are strictly increasing and equal to their child's
+    /// high key, leaf entries are ordered, sibling links form the same chain as
+    /// a depth-first traversal, every block is either reachable or marked free,
+    /// and there are no cycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] describing the first violated invariant,
+    /// or [`IndexError::Storage`] on I/O failure.
+    pub fn check(&mut self) -> Result<(), IndexError> {
+        let on_disk = read_meta(&mut self.store)?;
+        if on_disk.root != self.meta.root
+            || on_disk.level != self.meta.level
+            || on_disk.flags != self.meta.flags
+        {
+            return Err(IndexError::Corrupt(
+                "metapage differs from in-memory metadata".into(),
+            ));
+        }
+        let blocks = self.store.nblocks();
+        if self.meta.root == INVALID_BLOCK || self.meta.root >= blocks {
+            return Err(IndexError::Corrupt(format!(
+                "root {} is outside the {blocks}-block relation",
+                self.meta.root
+            )));
+        }
+        if self.meta.level > u32::from(u16::MAX) {
+            return Err(IndexError::Corrupt("metadata level is too large".into()));
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut leaves = Vec::new();
+        self.check_node(
+            self.meta.root,
+            self.meta.level as u16,
+            &mut visited,
+            &mut leaves,
+        )?;
+        if leaves.is_empty() {
+            return Err(IndexError::Corrupt("tree has no leaves".into()));
+        }
+
+        let mut prev = INVALID_BLOCK;
+        let mut current = leaves[0];
+        let mut chain = Vec::new();
+        let mut previous_max: Option<Separator> = None;
+        let mut steps = 0u32;
+        while current != INVALID_BLOCK {
+            if steps > blocks {
+                return Err(IndexError::Corrupt(
+                    "leaf sibling chain contains a cycle".into(),
+                ));
+            }
+            let page = self.store.read(current)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Leaf {
+                return Err(IndexError::Corrupt(format!(
+                    "block {current} on the leaf chain is not a leaf"
+                )));
+            }
+            if header.left != prev {
+                return Err(IndexError::Corrupt(format!(
+                    "block {current} has left link {} but its predecessor is {prev}",
+                    header.left
+                )));
+            }
+            let entries = layout::read_leaf_entries(&page)?;
+            if let Some(first) = entries.first() {
+                if let Some(last) = &previous_max
+                    && compare_separators::<C>(last, &leaf_separator(first))
+                        != std::cmp::Ordering::Less
+                {
+                    return Err(IndexError::Corrupt(format!(
+                        "leaf {current} starts before the previous leaf ends"
+                    )));
+                }
+                previous_max = Some(last_leaf_separator(&entries));
+            }
+            chain.push(current);
+            prev = current;
+            current = header.right;
+            steps += 1;
+        }
+        if chain != leaves {
+            return Err(IndexError::Corrupt(
+                "leaf sibling chain does not match the tree traversal".into(),
+            ));
+        }
+
+        for block in 1..blocks {
+            if visited.contains(&block) {
+                continue;
+            }
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Free {
+                return Err(IndexError::Corrupt(format!(
+                    "block {block} is not reachable from the root"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_node(
+        &mut self,
+        block: u32,
+        expected_level: u16,
+        visited: &mut BTreeSet<u32>,
+        leaves: &mut Vec<u32>,
+    ) -> Result<Separator, IndexError> {
+        if block >= self.store.nblocks() {
+            return Err(IndexError::Corrupt(format!(
+                "child block {block} is outside the relation"
+            )));
+        }
+        if !visited.insert(block) {
+            return Err(IndexError::Corrupt(format!(
+                "block {block} is reachable more than once (cycle or shared child)"
+            )));
+        }
+        let page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        if header.level != expected_level {
+            return Err(IndexError::Corrupt(format!(
+                "block {block} has level {} but {expected_level} was expected",
+                header.level
+            )));
+        }
+        let count = page.item_count();
+        if count as u32 != header.nentries {
+            return Err(IndexError::Corrupt(format!(
+                "block {block} has {count} items but its header claims {}",
+                header.nentries
+            )));
+        }
+        match header.kind {
+            PageKind::Leaf => {
+                leaves.push(block);
+                let entries = layout::read_leaf_entries(&page)?;
+                let mut previous: Option<(Vec<u8>, Tid)> = None;
+                for entry in &entries {
+                    if entry.key.len() > MAX_KEY_SIZE {
+                        return Err(IndexError::Corrupt(format!(
+                            "block {block} holds a {}-byte key",
+                            entry.key.len()
+                        )));
+                    }
+                    if let Some((previous_key, previous_tid)) = &previous {
+                        match C::compare(previous_key, &entry.key) {
+                            std::cmp::Ordering::Greater => {
+                                return Err(IndexError::Corrupt(format!(
+                                    "leaf {block} keys are out of order"
+                                )));
+                            }
+                            std::cmp::Ordering::Equal => {
+                                if self.meta.unique() {
+                                    return Err(IndexError::Corrupt(format!(
+                                        "leaf {block} repeats a key in a unique index"
+                                    )));
+                                }
+                                if previous_tid >= &entry.tid {
+                                    return Err(IndexError::Corrupt(format!(
+                                        "leaf {block} repeats a (key, tid) pair"
+                                    )));
+                                }
+                            }
+                            std::cmp::Ordering::Less => {}
+                        }
+                    }
+                    previous = Some((entry.key.clone(), entry.tid));
+                }
+                Ok(last_leaf_separator(&entries))
+            }
+            PageKind::Internal => {
+                let entries = layout::read_internal_entries(&page)?;
+                if entries.is_empty() {
+                    return Err(IndexError::Corrupt(format!(
+                        "internal page {block} has no downlinks"
+                    )));
+                }
+                let child_level = expected_level.checked_sub(1).ok_or_else(|| {
+                    IndexError::Corrupt(format!("internal page {block} is at level 0"))
+                })?;
+                let mut previous: Option<Separator> = None;
+                for entry in &entries {
+                    if entry.high.key.len() > MAX_KEY_SIZE {
+                        return Err(IndexError::Corrupt(format!(
+                            "block {block} holds a {}-byte downlink key",
+                            entry.high.key.len()
+                        )));
+                    }
+                    if let Some(previous_key) = &previous
+                        && compare_separators::<C>(previous_key, &entry.high)
+                            != std::cmp::Ordering::Less
+                    {
+                        return Err(IndexError::Corrupt(format!(
+                            "internal page {block} keys are not strictly increasing"
+                        )));
+                    }
+                    previous = Some(entry.high.clone());
+                    let child_high = self.check_node(entry.child, child_level, visited, leaves)?;
+                    if compare_separators::<C>(&child_high, &entry.high)
+                        != std::cmp::Ordering::Equal
+                    {
+                        return Err(IndexError::Corrupt(format!(
+                            "downlink in {block} does not match child {} high key",
+                            entry.child
+                        )));
+                    }
+                }
+                Ok(last_internal_separator(&entries))
+            }
+            PageKind::Free => Err(IndexError::Corrupt(format!(
+                "block {block} is marked free but reachable from the root"
+            ))),
+        }
+    }
+}
+
+/// A lazy range scan over leaf pages.
+///
+/// Yields `(key, tid)` pairs in index order. Iteration stops at the first key
+/// greater than the upper bound. I/O errors are yielded once and end the scan.
+pub struct RangeIter<'a, C: KeyComparator> {
+    index: &'a mut BTreeIndex<C>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    block: u32,
+    next_block: u32,
+    entries: Vec<LeafEntry>,
+    position: usize,
+    loaded: bool,
+    done: bool,
+    pages_visited: u32,
+}
+
+impl<'a, C: KeyComparator> RangeIter<'a, C> {
+    fn new(index: &'a mut BTreeIndex<C>, block: u32, start: Vec<u8>, end: Vec<u8>) -> Self {
+        Self {
+            index,
+            start,
+            end,
+            block,
+            next_block: INVALID_BLOCK,
+            entries: Vec::new(),
+            position: 0,
+            loaded: false,
+            done: false,
+            pages_visited: 0,
+        }
+    }
+
+    fn load(&mut self) -> Result<(), IndexError> {
+        if self.pages_visited > self.index.store.nblocks() {
+            return Err(IndexError::Corrupt(
+                "range scan followed a sibling cycle".into(),
+            ));
+        }
+        let page = self.index.store.read(self.block)?;
+        let header = layout::read_header(&page)?;
+        if header.kind != PageKind::Leaf {
+            return Err(IndexError::Corrupt(format!(
+                "range scan reached non-leaf block {}",
+                self.block
+            )));
+        }
+        self.entries = layout::read_leaf_entries(&page)?;
+        self.position = 0;
+        self.next_block = header.right;
+        self.loaded = true;
+        self.pages_visited += 1;
+        Ok(())
+    }
+}
+
+impl<C: KeyComparator> Iterator for RangeIter<'_, C> {
+    type Item = Result<(Vec<u8>, Tid), IndexError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if !self.loaded {
+                if self.block == INVALID_BLOCK {
+                    self.done = true;
+                    return None;
+                }
+                if let Err(err) = self.load() {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            }
+            if self.position < self.entries.len() {
+                let entry = &self.entries[self.position];
+                self.position += 1;
+                if C::compare(&entry.key, &self.start) == std::cmp::Ordering::Less {
+                    continue;
+                }
+                if C::compare(&entry.key, &self.end) == std::cmp::Ordering::Greater {
+                    self.done = true;
+                    return None;
+                }
+                return Some(Ok((entry.key.clone(), entry.tid)));
+            }
+            if self.next_block == INVALID_BLOCK {
+                self.done = true;
+                return None;
+            }
+            self.block = self.next_block;
+            self.loaded = false;
+        }
+    }
+}
+
+/// Returns the leftmost child whose subtree may contain `key`.
+fn find_child_key<C: KeyComparator>(entries: &[InternalEntry], key: &[u8]) -> usize {
+    let position = entries
+        .partition_point(|entry| C::compare(&entry.high.key, key) == std::cmp::Ordering::Less);
+    if position >= entries.len() {
+        entries.len() - 1
+    } else {
+        position
+    }
+}
+
+/// Returns the child whose subtree may contain the exact `(key, tid)` entry.
+fn find_child_full<C: KeyComparator>(entries: &[InternalEntry], key: &[u8], tid: Tid) -> usize {
+    let position = entries.partition_point(|entry| match C::compare(&entry.high.key, key) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => entry.high.tid < tid,
+        std::cmp::Ordering::Greater => false,
+    });
+    if position >= entries.len() {
+        entries.len() - 1
+    } else {
+        position
+    }
+}
+
+fn underflows(items: &[Vec<u8>]) -> bool {
+    layout::used(items) * 4 < layout::capacity()
+}
+
+/// Picks the split point that balances the two halves while keeping both
+/// within one page.
+fn choose_split(costs: &[usize]) -> Result<usize, IndexError> {
+    let capacity = layout::capacity();
+    let total: usize = costs.iter().sum();
+    let mut prefix = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    for split in 1..costs.len() {
+        prefix += costs[split - 1];
+        let right = total - prefix;
+        if prefix <= capacity && right <= capacity {
+            let score = prefix.abs_diff(total / 2);
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, split));
+            }
+        }
+    }
+    best.map(|(_, split)| split)
+        .ok_or_else(|| IndexError::Corrupt("unable to split a page into two fitting halves".into()))
+}
+
+/// Splits `costs` into consecutive groups that each fit in `capacity`.
+fn partition_costs(costs: &[usize], capacity: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut used = 0usize;
+    for (index, cost) in costs.iter().enumerate() {
+        if index > start && used + cost > capacity {
+            ranges.push((start, index));
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < costs.len() {
+        ranges.push((start, costs.len()));
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_split, find_child_full, find_child_key, partition_costs};
+    use crate::layout::{InternalEntry, Separator, capacity};
+    use crate::{OrdComparator, Tid};
+
+    #[test]
+    fn split_point_balances_without_overflowing() {
+        let costs = vec![10, 10, 10, 10];
+        assert_eq!(choose_split(&costs).unwrap(), 2);
+        let costs = vec![capacity() / 2 + 1, capacity() / 2 + 1];
+        assert_eq!(choose_split(&costs).unwrap(), 1);
+    }
+
+    #[test]
+    fn split_point_fails_when_an_entry_cannot_fit() {
+        let costs = vec![capacity() + 1];
+        assert!(choose_split(&costs).is_err());
+    }
+
+    #[test]
+    fn partition_respects_capacity() {
+        let costs = vec![10, 10, 10, 10, 10];
+        let ranges = partition_costs(&costs, 25);
+        assert_eq!(ranges, vec![(0, 2), (2, 4), (4, 5)]);
+        let ranges = partition_costs(&costs, 1000);
+        assert_eq!(ranges, vec![(0, 5)]);
+        assert!(partition_costs(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn child_lookup_uses_high_keys() {
+        let entries = vec![
+            InternalEntry {
+                child: 1,
+                high: Separator {
+                    key: b"b".to_vec(),
+                    tid: Tid::new(5),
+                },
+            },
+            InternalEntry {
+                child: 2,
+                high: Separator {
+                    key: b"d".to_vec(),
+                    tid: Tid::new(9),
+                },
+            },
+        ];
+        assert_eq!(find_child_key::<OrdComparator>(&entries, b"a"), 0);
+        assert_eq!(find_child_key::<OrdComparator>(&entries, b"b"), 0);
+        assert_eq!(find_child_key::<OrdComparator>(&entries, b"c"), 1);
+        assert_eq!(find_child_key::<OrdComparator>(&entries, b"z"), 1);
+        assert_eq!(
+            find_child_full::<OrdComparator>(&entries, b"b", Tid::new(1)),
+            0
+        );
+        assert_eq!(
+            find_child_full::<OrdComparator>(&entries, b"b", Tid::new(6)),
+            1
+        );
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "rusty_storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pages, relation files and the shared buffer pool for Rusty PostgreSQL."
+
+[dependencies]
+rusty_sys = { path = "../rusty_sys" }
+
+[dev-dependencies]
+rusty_mem = { path = "../rusty_mem" }

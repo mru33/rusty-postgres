@@ -1,0 +1,12 @@
+[package]
+name = "rusty_testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "rusty_regress"
+path = "src/bin/rusty_regress.rs"

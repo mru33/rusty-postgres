@@ -1,0 +1,95 @@
+//! Relation-file access for the index.
+//!
+//! [`Store`] wraps a [`RelationFile`] and owns the block allocator. Every page
+//! read is validated (structural header checks plus a checksum), and every
+//! write refreshes the page checksum, so a torn or tampered page is always
+//! reported instead of being interpreted.
+
+use std::path::Path;
+
+use rusty_storage::{Page, RelationFile};
+
+use crate::IndexError;
+
+/// A block-addressed page store backed by a relation file.
+pub(crate) struct Store {
+    pub(crate) file: RelationFile,
+    pub(crate) next_block: u32,
+}
+
+impl Store {
+    /// Creates (or truncates) a store at `path`.
+    pub(crate) fn create(path: impl AsRef<Path>) -> Result<Self, IndexError> {
+        Ok(Self {
+            file: RelationFile::create(path)?,
+            next_block: 0,
+        })
+    }
+
+    /// Opens an existing store at `path`.
+    pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
+        let file = RelationFile::open(path)?;
+        let blocks = file.nblocks()?;
+        if blocks == 0 {
+            return Err(IndexError::Corrupt("index relation is empty".into()));
+        }
+        let next_block = u32::try_from(blocks)
+            .map_err(|_| IndexError::Corrupt("index relation is too large".into()))?;
+        Ok(Self { file, next_block })
+    }
+
+    /// Returns the number of blocks currently in the relation.
+    pub(crate) fn nblocks(&self) -> u32 {
+        self.next_block
+    }
+
+    /// Appends one block and returns its block number.
+    pub(crate) fn alloc(&mut self) -> Result<u32, IndexError> {
+        let block = self.next_block;
+        self.file.extend(1)?;
+        self.next_block = block
+            .checked_add(1)
+            .ok_or_else(|| IndexError::Corrupt("block number overflow".into()))?;
+        Ok(block)
+    }
+
+    /// Reads and validates the page at `block`.
+    pub(crate) fn read(&mut self, block: u32) -> Result<Page, IndexError> {
+        if block >= self.next_block {
+            return Err(IndexError::Corrupt(format!(
+                "block {block} is outside the {}-block relation",
+                self.next_block
+            )));
+        }
+        let mut page = Page::new();
+        self.file.read_block(block, &mut page)?;
+        page.validate()
+            .map_err(|err| IndexError::Corrupt(format!("block {block}: {err}")))?;
+        if !page.verify_checksum() {
+            return Err(IndexError::Corrupt(format!(
+                "block {block}: page checksum mismatch"
+            )));
+        }
+        Ok(page)
+    }
+
+    /// Checksums and writes `page` to `block`.
+    pub(crate) fn write(&mut self, block: u32, page: &mut Page) -> Result<(), IndexError> {
+        if block >= self.next_block {
+            return Err(IndexError::Corrupt(format!(
+                "cannot write block {block} outside the {}-block relation",
+                self.next_block
+            )));
+        }
+        page.update_checksum();
+        self.file.write_block(block, page)?;
+        Ok(())
+    }
+
+    /// Truncates the relation to exactly `blocks` blocks.
+    pub(crate) fn truncate(&mut self, blocks: u32) -> Result<(), IndexError> {
+        self.file.extend_to(u64::from(blocks))?;
+        self.next_block = blocks;
+        Ok(())
+    }
+}

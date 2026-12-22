@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "postgresql/crates/rusty_sys",
+    "postgresql/crates/rusty_mem",
+    "postgresql/crates/rusty_pgwire",
+    "postgresql/crates/rusty_types",
+    "postgresql/crates/rusty_sql",
+    "postgresql/crates/rusty_storage",
+    "postgresql/crates/rusty_testkit",
+    "postgresql/crates/rusty_server",
+    "postgresql/crates/rusty_client",
+    "postgresql/crates/rusty_catalog",
+    "postgresql/crates/rusty_wal",
+    "postgresql/crates/rusty_index",
+    "postgresql/crates/rusty_columnar",
+    "postgresql/crates/rusty_funcs",
+    "pgadmin/crates/pgadmin_server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[profile.release]
+# Performance: single codegen unit + fat LTO for cross-crate inlining.
+lto = "fat"
+codegen-units = 1
+# Security: never trade silent wrapping for speed.
+overflow-checks = true
+debug-assertions = false
+panic = "abort"
+
+[profile.bench]
+inherits = "release"

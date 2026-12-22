@@ -1,0 +1,9 @@
+[package]
+name = "rusty_pgwire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe, allocation-conscious PostgreSQL v3 wire protocol codec."
+
+[dependencies]

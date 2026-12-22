@@ -1,0 +1,11 @@
+[package]
+name = "rusty_wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Write-ahead logging, redo and checkpoint metadata for Rusty PostgreSQL."
+
+[dependencies]
+rusty_sys = { path = "../rusty_sys" }
+rusty_storage = { path = "../rusty_storage" }

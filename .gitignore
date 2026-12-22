@@ -1,0 +1,7 @@
+/target/
+/tmp/
+/no_rust/
+/no_rust/expected/tmp/
+*.log
+*.pid
+.DS_Store
