@@ -6,3 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rusty_storage = { path = "../rusty_storage" }
+rusty_types = { path = "../rusty_types" }

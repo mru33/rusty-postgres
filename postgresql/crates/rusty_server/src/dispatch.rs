@@ -5,7 +5,7 @@
 //! `SET` and transaction control. [`describe`] produces just the row shape for
 //! the extended protocol's `Describe` message.
 //!
-//! Everything outside the Phase 1 set is rejected with `0A000`
+//! Everything outside the supported set is rejected with `0A000`
 //! (`feature_not_supported`) rather than silently ignored.
 
 use rusty_pgwire::FieldDescription;

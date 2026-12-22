@@ -1,0 +1,708 @@
+//! Columnar part format: chunk data, footer directory, zone maps and delete
+//! vector, stored through [`RelationFile`].
+
+use std::path::{Path, PathBuf};
+
+use rusty_storage::{PAGE_SIZE, Page, RelationFile, crc32c};
+
+use crate::bitmap::DeleteVector;
+use crate::column::{
+    ColumnKind, Reader, Recipe, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
+};
+use crate::error::TableError;
+use crate::varint::write_u64;
+
+/// Magic stored at the start of the first storage page of every part.
+pub const PART_MAGIC: [u8; 8] = *b"RCPART01";
+/// Magic stored at the start of every part footer.
+pub const FOOTER_MAGIC: [u8; 8] = *b"RCLMNFTR";
+/// Current part format version.
+pub const PART_VERSION: u32 = 1;
+
+const STORAGE_HEADER_LEN: usize = 16;
+const CHECKSUM_LEN: usize = 4;
+const FOOTER_LEN_LEN: usize = 8;
+
+/// Descriptor of one column chunk inside a row group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkDescriptor {
+    /// Column index in the table schema.
+    pub column: u32,
+    /// Logical type of the stored values.
+    pub kind: ColumnKind,
+    /// Encoding recipe chosen for the chunk.
+    pub recipe: Recipe,
+    /// Whether the LZ4 block stage was applied on top of the recipe.
+    pub lz4: bool,
+    /// Absolute byte offset of the chunk payload in the part blob.
+    pub data_offset: u64,
+    /// Logical (uncompressed) size of the values in bytes.
+    pub raw_len: u64,
+    /// Length of the recipe payload before the LZ4 block stage.
+    pub encoded_len: u64,
+    /// Length of the payload actually stored in the part.
+    pub stored_len: u64,
+    /// Number of null values in the chunk.
+    pub null_count: u64,
+    /// Minimum and maximum non-null values.
+    pub zone_map: ZoneMap,
+}
+
+/// Directory entry for one row group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowGroupDirectory {
+    /// Global row number of the first row in the group.
+    pub first_row: u64,
+    /// Number of rows in the group.
+    pub row_count: u64,
+    /// One descriptor per column, ordered by column index.
+    pub chunks: Vec<ChunkDescriptor>,
+}
+
+/// Everything stored at the end of a part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartFooter {
+    /// Format version.
+    pub version: u32,
+    /// Number of columns in the table.
+    pub column_count: u32,
+    /// Total rows in the part, including deleted rows.
+    pub total_rows: u64,
+    /// Row-group directory.
+    pub row_groups: Vec<RowGroupDirectory>,
+    /// Deleted row positions.
+    pub delete_vector: DeleteVector,
+}
+
+impl PartFooter {
+    /// Serializes the footer (without checksum or trailing length).
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&FOOTER_MAGIC);
+        put_u32(&mut out, self.version);
+        put_u32(&mut out, self.column_count);
+        put_u64(&mut out, self.total_rows);
+        put_u32(&mut out, self.row_groups.len() as u32);
+        for row_group in &self.row_groups {
+            put_u64(&mut out, row_group.first_row);
+            put_u64(&mut out, row_group.row_count);
+            put_u32(&mut out, row_group.chunks.len() as u32);
+            for chunk in &row_group.chunks {
+                put_u32(&mut out, chunk.column);
+                out.push(chunk.kind.tag());
+                out.push(chunk.recipe.tag());
+                out.push(u8::from(chunk.lz4));
+                put_u64(&mut out, chunk.data_offset);
+                put_u64(&mut out, chunk.raw_len);
+                put_u64(&mut out, chunk.encoded_len);
+                put_u64(&mut out, chunk.stored_len);
+                put_u64(&mut out, chunk.null_count);
+                chunk.zone_map.encode(&mut out);
+            }
+        }
+        write_u64(&mut out, self.delete_vector.len() as u64);
+        out.extend_from_slice(self.delete_vector.as_bytes());
+        out
+    }
+
+    /// Parses and validates a footer.
+    pub fn parse(bytes: &[u8]) -> Result<Self, TableError> {
+        let mut reader = Reader::new(bytes);
+        let magic = reader.bytes(8)?;
+        if magic != FOOTER_MAGIC {
+            return Err(TableError::corrupt("bad part footer magic"));
+        }
+        let version = reader.u32()?;
+        if version != PART_VERSION {
+            return Err(TableError::corrupt(format!(
+                "unsupported part version {version}"
+            )));
+        }
+        let column_count = reader.u32()? as usize;
+        check_count(column_count)?;
+        let total_rows = reader.u64()?;
+        let row_group_count = reader.u32()? as usize;
+        check_count(row_group_count)?;
+        let mut row_groups = Vec::with_capacity(row_group_count);
+        let mut expected_first = 0u64;
+        for _ in 0..row_group_count {
+            let first_row = reader.u64()?;
+            let row_count = reader.u64()?;
+            if first_row != expected_first {
+                return Err(TableError::corrupt("row group directory is not contiguous"));
+            }
+            expected_first = expected_first
+                .checked_add(row_count)
+                .ok_or_else(|| TableError::corrupt("row count overflow"))?;
+            let chunk_count = reader.u32()? as usize;
+            if chunk_count != column_count {
+                return Err(TableError::corrupt(
+                    "row group does not have one chunk per column",
+                ));
+            }
+            let mut chunks = Vec::with_capacity(chunk_count);
+            for index in 0..chunk_count {
+                let column = reader.u32()?;
+                if column as usize != index {
+                    return Err(TableError::corrupt("chunk columns are out of order"));
+                }
+                let kind = ColumnKind::from_tag(reader.u8()?)?;
+                let recipe = Recipe::from_tag(reader.u8()?)?;
+                let lz4 = match reader.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(TableError::corrupt("invalid LZ4 flag")),
+                };
+                let data_offset = reader.u64()?;
+                let raw_len = reader.u64()?;
+                let encoded_len = reader.u64()?;
+                let stored_len = reader.u64()?;
+                let null_count = reader.u64()?;
+                if null_count > row_count {
+                    return Err(TableError::corrupt("chunk null count exceeds row count"));
+                }
+                if stored_len > encoded_len {
+                    return Err(TableError::corrupt(
+                        "stored chunk is larger than its encoding",
+                    ));
+                }
+                if lz4 {
+                    if stored_len >= encoded_len {
+                        return Err(TableError::corrupt(
+                            "LZ4 flag set without a smaller payload",
+                        ));
+                    }
+                } else if stored_len != encoded_len {
+                    return Err(TableError::corrupt("stored length differs without LZ4"));
+                }
+                let zone_map = ZoneMap::decode(&mut reader)?;
+                chunks.push(ChunkDescriptor {
+                    column,
+                    kind,
+                    recipe,
+                    lz4,
+                    data_offset,
+                    raw_len,
+                    encoded_len,
+                    stored_len,
+                    null_count,
+                    zone_map,
+                });
+            }
+            row_groups.push(RowGroupDirectory {
+                first_row,
+                row_count,
+                chunks,
+            });
+        }
+        if expected_first != total_rows {
+            return Err(TableError::corrupt(
+                "row group directory does not cover all rows",
+            ));
+        }
+        let delete_len = reader.varint_usize()?;
+        if delete_len as u64 != total_rows {
+            return Err(TableError::corrupt(
+                "delete vector length does not match row count",
+            ));
+        }
+        let delete_bytes = reader.bytes(delete_len.div_ceil(8))?;
+        let delete_vector = DeleteVector::from_bytes(delete_len, delete_bytes)?;
+        if !reader.is_empty() {
+            return Err(TableError::corrupt("trailing bytes in part footer"));
+        }
+        Ok(Self {
+            version,
+            column_count: column_count as u32,
+            total_rows,
+            row_groups,
+            delete_vector,
+        })
+    }
+
+    /// Sum of the encoded chunk sizes.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .flat_map(|group| group.chunks.iter())
+            .map(|chunk| chunk.encoded_len)
+            .sum()
+    }
+
+    /// Sum of the stored chunk sizes, after the LZ4 block stage.
+    #[must_use]
+    pub fn stored_chunk_bytes(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .flat_map(|group| group.chunks.iter())
+            .map(|chunk| chunk.stored_len)
+            .sum()
+    }
+}
+
+/// A parsed part kept in memory by the table.
+#[derive(Debug, Clone)]
+pub struct Part {
+    id: u64,
+    path: PathBuf,
+    footer: PartFooter,
+    stored_bytes: u64,
+}
+
+impl Part {
+    /// Opens a part and parses its footer.
+    pub fn open(id: u64, path: impl AsRef<Path>) -> Result<Self, TableError> {
+        let path = path.as_ref().to_path_buf();
+        let blob = read_part_bytes(&path)?;
+        let parsed = parse_part_blob(&blob)?;
+        Ok(Self {
+            id,
+            path,
+            footer: parsed.footer,
+            stored_bytes: blob.len() as u64,
+        })
+    }
+
+    /// Stable part identifier.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Path of the relation file backing the part.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Parsed footer.
+    #[must_use]
+    pub fn footer(&self) -> &PartFooter {
+        &self.footer
+    }
+
+    /// Mutable footer, for delete-vector updates.
+    pub fn footer_mut(&mut self) -> &mut PartFooter {
+        &mut self.footer
+    }
+
+    /// Number of rows in the part, including deleted rows.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.footer.total_rows
+    }
+
+    /// Bytes occupied by the stored part.
+    #[must_use]
+    pub fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
+    }
+
+    /// Reads and parses the whole part blob.
+    pub fn read_blob(&self) -> Result<Vec<u8>, TableError> {
+        read_part_bytes(&self.path)
+    }
+
+    /// Statistics for every column in the part.
+    #[must_use]
+    pub fn stats(&self) -> PartStats {
+        PartStats::from_footer(&self.footer, self.stored_bytes)
+    }
+
+    /// Rewrites the part with its current footer (used after deletes).
+    pub fn rewrite_footer(&mut self) -> Result<(), TableError> {
+        let blob = read_part_bytes(&self.path)?;
+        let parsed = parse_part_blob(&blob)?;
+        let data = &blob[..parsed.data_len];
+        let footer = self.footer.serialize();
+        let mut updated = data.to_vec();
+        updated.extend_from_slice(&footer);
+        let checksum = crc32c(&updated);
+        updated.extend_from_slice(&checksum.to_le_bytes());
+        updated.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+        write_part_bytes(&self.path, &updated)?;
+        self.stored_bytes = updated.len() as u64;
+        Ok(())
+    }
+}
+
+/// Per-column statistics of a part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnStats {
+    /// Column index.
+    pub column: usize,
+    /// Number of chunks contributing to the column.
+    pub chunks: u64,
+    /// Rows in the column, including nulls.
+    pub rows: u64,
+    /// Null values.
+    pub null_count: u64,
+    /// Logical bytes of the column.
+    pub raw_bytes: u64,
+    /// Bytes after the recipe, before the LZ4 block stage.
+    pub encoded_bytes: u64,
+    /// Bytes after the LZ4 block stage.
+    pub compressed_bytes: u64,
+    /// Bytes attributed to the column on storage, including its share of the
+    /// footer and page overhead.
+    pub stored_bytes: u64,
+    /// Recipes chosen for the column's chunks, in row-group order.
+    pub recipes: Vec<Recipe>,
+    /// Number of chunks whose payload was shrunk by LZ4.
+    pub lz4_chunks: u64,
+    /// `raw_bytes / encoded_bytes`, or 1.0 for an empty column.
+    pub compression_ratio: f64,
+}
+
+impl ColumnStats {
+    /// Compression ratio of the column (`raw / encoded`).
+    #[must_use]
+    pub fn ratio(&self) -> f64 {
+        self.compression_ratio
+    }
+
+    /// Recipe of the first chunk, if any.
+    #[must_use]
+    pub fn primary_recipe(&self) -> Option<Recipe> {
+        self.recipes.first().copied()
+    }
+}
+
+/// Statistics for a whole part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartStats {
+    /// Bytes occupied by the part on storage.
+    pub stored_bytes: u64,
+    /// Rows in the part, including deleted rows.
+    pub row_count: u64,
+    /// Rows marked deleted.
+    pub deleted_rows: u64,
+    /// Per-column statistics.
+    pub columns: Vec<ColumnStats>,
+    /// Sum of logical column bytes.
+    pub total_raw_bytes: u64,
+    /// Sum of encoded column bytes before the LZ4 block stage.
+    pub total_encoded_bytes: u64,
+    /// Sum of compressed column bytes after the LZ4 block stage.
+    pub total_compressed_bytes: u64,
+    /// `total_raw_bytes / total_encoded_bytes`, or 1.0 when empty.
+    pub compression_ratio: f64,
+}
+
+impl PartStats {
+    /// Aggregates a footer into per-column statistics.
+    #[must_use]
+    pub fn from_footer(footer: &PartFooter, stored_bytes: u64) -> Self {
+        let column_count = footer.column_count as usize;
+        let mut columns: Vec<ColumnStats> = (0..column_count)
+            .map(|column| ColumnStats {
+                column,
+                chunks: 0,
+                rows: 0,
+                null_count: 0,
+                raw_bytes: 0,
+                encoded_bytes: 0,
+                compressed_bytes: 0,
+                stored_bytes: 0,
+                recipes: Vec::new(),
+                lz4_chunks: 0,
+                compression_ratio: 1.0,
+            })
+            .collect();
+        for row_group in &footer.row_groups {
+            for chunk in &row_group.chunks {
+                let Some(stats) = columns.get_mut(chunk.column as usize) else {
+                    continue;
+                };
+                stats.chunks += 1;
+                stats.rows += row_group.row_count;
+                stats.null_count += chunk.null_count;
+                stats.raw_bytes += chunk.raw_len;
+                stats.encoded_bytes += chunk.encoded_len;
+                stats.compressed_bytes += chunk.stored_len;
+                stats.recipes.push(chunk.recipe);
+                stats.lz4_chunks += u64::from(chunk.lz4);
+            }
+        }
+        for stats in &mut columns {
+            if stats.encoded_bytes > 0 {
+                stats.compression_ratio = stats.raw_bytes as f64 / stats.encoded_bytes as f64;
+            }
+        }
+        let total_raw_bytes = columns.iter().map(|stats| stats.raw_bytes).sum();
+        let total_encoded_bytes = columns.iter().map(|stats| stats.encoded_bytes).sum();
+        let total_compressed_bytes = columns.iter().map(|stats| stats.compressed_bytes).sum();
+        let overhead = stored_bytes.saturating_sub(total_compressed_bytes);
+        let mut assigned = 0u64;
+        let mut extras = vec![0u64; columns.len()];
+        for (index, stats) in columns.iter().enumerate() {
+            extras[index] = if index + 1 == columns.len() {
+                overhead - assigned
+            } else {
+                let share = overhead
+                    .saturating_mul(stats.compressed_bytes)
+                    .checked_div(total_compressed_bytes)
+                    .unwrap_or(0);
+                assigned += share;
+                share
+            };
+        }
+        for (stats, extra) in columns.iter_mut().zip(extras) {
+            stats.stored_bytes = stats.compressed_bytes + extra;
+        }
+        let compression_ratio = if total_encoded_bytes > 0 {
+            total_raw_bytes as f64 / total_encoded_bytes as f64
+        } else {
+            1.0
+        };
+        Self {
+            stored_bytes,
+            row_count: footer.total_rows,
+            deleted_rows: footer.delete_vector.count_ones() as u64,
+            columns,
+            total_raw_bytes,
+            total_encoded_bytes,
+            total_compressed_bytes,
+            compression_ratio,
+        }
+    }
+
+    /// Compression ratio of the part (`raw / encoded`).
+    #[must_use]
+    pub fn ratio(&self) -> f64 {
+        self.compression_ratio
+    }
+
+    /// Ratio of logical bytes to bytes actually stored (`raw / stored`).
+    #[must_use]
+    pub fn stored_ratio(&self) -> f64 {
+        if self.stored_bytes > 0 {
+            self.total_raw_bytes as f64 / self.stored_bytes as f64
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Parsed view of a part blob.
+pub struct ParsedPart {
+    /// Footer stored at the end of the blob.
+    pub footer: PartFooter,
+    /// Start of the footer.
+    pub footer_start: usize,
+    /// End of the chunk data (equal to `footer_start`).
+    pub data_len: usize,
+}
+
+/// Parses a part blob, validating its checksum, footer and chunk bounds.
+pub fn parse_part_blob(blob: &[u8]) -> Result<ParsedPart, TableError> {
+    if blob.len() < CHECKSUM_LEN + FOOTER_LEN_LEN {
+        return Err(TableError::corrupt("part is shorter than its trailer"));
+    }
+    let checksum_offset = blob.len() - CHECKSUM_LEN - FOOTER_LEN_LEN;
+    let mut length_bytes = [0u8; 8];
+    length_bytes.copy_from_slice(&blob[blob.len() - FOOTER_LEN_LEN..]);
+    let footer_len = u64::from_le_bytes(length_bytes);
+    let footer_len = usize::try_from(footer_len)
+        .map_err(|_| TableError::corrupt("footer length does not fit"))?;
+    if footer_len > checksum_offset {
+        return Err(TableError::corrupt("footer length exceeds part size"));
+    }
+    let footer_start = checksum_offset - footer_len;
+    let stored = u32::from_le_bytes([
+        blob[checksum_offset],
+        blob[checksum_offset + 1],
+        blob[checksum_offset + 2],
+        blob[checksum_offset + 3],
+    ]);
+    let computed = crc32c(&blob[..checksum_offset]);
+    if stored != computed {
+        return Err(TableError::corrupt("part checksum mismatch"));
+    }
+    let footer = PartFooter::parse(&blob[footer_start..checksum_offset])?;
+    for row_group in &footer.row_groups {
+        for chunk in &row_group.chunks {
+            let end = chunk
+                .data_offset
+                .checked_add(chunk.stored_len)
+                .ok_or_else(|| TableError::corrupt("chunk range overflow"))?;
+            if end > footer_start as u64 {
+                return Err(TableError::corrupt("chunk range exceeds data region"));
+            }
+        }
+    }
+    Ok(ParsedPart {
+        footer,
+        footer_start,
+        data_len: footer_start,
+    })
+}
+
+/// Number of storage pages needed for a part blob.
+fn page_count(blob_len: usize) -> usize {
+    (STORAGE_HEADER_LEN + blob_len).div_ceil(PAGE_SIZE)
+}
+
+/// Writes a part blob into a relation file.
+pub fn write_part_bytes(path: &Path, blob: &[u8]) -> Result<(), TableError> {
+    let blocks = page_count(blob.len());
+    let mut relation = RelationFile::create(path)?;
+    let mut position = 0usize;
+    for block in 0..blocks {
+        let mut page = Page::new();
+        let start = if block == 0 {
+            let bytes = page.as_bytes_mut();
+            bytes[..8].copy_from_slice(&PART_MAGIC);
+            bytes[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+            STORAGE_HEADER_LEN
+        } else {
+            0
+        };
+        let available = PAGE_SIZE - start;
+        let take = available.min(blob.len() - position);
+        page.as_bytes_mut()[start..start + take].copy_from_slice(&blob[position..position + take]);
+        position += take;
+        relation.write_block(block as u32, &page)?;
+    }
+    relation.fsync()?;
+    Ok(())
+}
+
+/// Reads a part blob back from a relation file.
+pub fn read_part_bytes(path: &Path) -> Result<Vec<u8>, TableError> {
+    let mut relation = RelationFile::open(path)?;
+    let blocks = relation.nblocks()?;
+    if blocks == 0 {
+        return Err(TableError::corrupt("empty part relation"));
+    }
+    if blocks > u64::from(u32::MAX) {
+        return Err(TableError::corrupt("part has too many pages"));
+    }
+    let mut page = Page::new();
+    relation.read_block(0, &mut page)?;
+    let bytes = page.as_bytes();
+    if bytes[..8] != PART_MAGIC {
+        return Err(TableError::corrupt("bad part storage magic"));
+    }
+    let mut length_bytes = [0u8; 8];
+    length_bytes.copy_from_slice(&bytes[8..16]);
+    let blob_len = u64::from_le_bytes(length_bytes);
+    let blob_len =
+        usize::try_from(blob_len).map_err(|_| TableError::corrupt("part length does not fit"))?;
+    let expected_blocks = page_count(blob_len) as u64;
+    if blocks != expected_blocks {
+        return Err(TableError::corrupt("part page count does not match length"));
+    }
+    let mut blob = Vec::with_capacity(blob_len);
+    for block in 0..blocks as u32 {
+        if block != 0 {
+            relation.read_block(block, &mut page)?;
+        }
+        let start = if block == 0 { STORAGE_HEADER_LEN } else { 0 };
+        let available = PAGE_SIZE - start;
+        let take = available.min(blob_len - blob.len());
+        blob.extend_from_slice(&page.as_bytes()[start..start + take]);
+    }
+    Ok(blob)
+}
+
+/// Builds a complete part blob from chunk data and a footer.
+#[must_use]
+pub fn assemble_part(data: &[u8], footer: &PartFooter) -> Vec<u8> {
+    let footer = footer.serialize();
+    let mut blob = Vec::with_capacity(data.len() + footer.len() + CHECKSUM_LEN + FOOTER_LEN_LEN);
+    blob.extend_from_slice(data);
+    blob.extend_from_slice(&footer);
+    let checksum = crc32c(&blob);
+    blob.extend_from_slice(&checksum.to_le_bytes());
+    blob.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+    blob
+}
+
+/// Returns the zone map of a chunk, if the footer has one.
+#[must_use]
+pub fn chunk_zone_map(footer: &PartFooter, row_group: usize, column: usize) -> Option<&ZoneMap> {
+    footer
+        .row_groups
+        .get(row_group)?
+        .chunks
+        .get(column)
+        .map(|chunk| &chunk.zone_map)
+}
+
+/// Returns a zone value as a display string, for analysis output.
+#[must_use]
+pub fn zone_value_text(value: &ZoneValue) -> String {
+    match value {
+        ZoneValue::Bool(value) => value.to_string(),
+        ZoneValue::Int(value) => value.to_string(),
+        ZoneValue::Float(value) => value.to_string(),
+        ZoneValue::Text(value) => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_footer() -> PartFooter {
+        PartFooter {
+            version: PART_VERSION,
+            column_count: 1,
+            total_rows: 2,
+            row_groups: vec![RowGroupDirectory {
+                first_row: 0,
+                row_count: 2,
+                chunks: vec![ChunkDescriptor {
+                    column: 0,
+                    kind: ColumnKind::Int8,
+                    recipe: Recipe::Delta,
+                    lz4: false,
+                    data_offset: 0,
+                    raw_len: 16,
+                    encoded_len: 5,
+                    stored_len: 5,
+                    null_count: 0,
+                    zone_map: ZoneMap {
+                        min: Some(ZoneValue::Int(1)),
+                        max: Some(ZoneValue::Int(2)),
+                    },
+                }],
+            }],
+            delete_vector: DeleteVector::new(2),
+        }
+    }
+
+    #[test]
+    fn corrupted_recipe_tag_is_rejected() {
+        let bytes = sample_footer().serialize();
+        let recipe_offset = FOOTER_MAGIC.len() + 4 + 4 + 8 + 4 + 8 + 8 + 4 + 4 + 1;
+        let mut corrupted = bytes;
+        corrupted[recipe_offset] = 99;
+        assert!(matches!(
+            PartFooter::parse(&corrupted),
+            Err(TableError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn stats_include_recipe_and_stored_bytes() {
+        let footer = sample_footer();
+        let stats = PartStats::from_footer(&footer, 1000);
+        assert_eq!(stats.columns[0].recipes, vec![Recipe::Delta]);
+        assert_eq!(stats.columns[0].primary_recipe(), Some(Recipe::Delta));
+        assert_eq!(stats.columns[0].lz4_chunks, 0);
+        assert_eq!(stats.columns[0].compressed_bytes, 5);
+        assert_eq!(
+            stats
+                .columns
+                .iter()
+                .map(|column| column.stored_bytes)
+                .sum::<u64>(),
+            1000
+        );
+        assert!(stats.ratio() > 1.0);
+    }
+}

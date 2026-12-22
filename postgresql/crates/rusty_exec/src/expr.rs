@@ -1,0 +1,1686 @@
+//! Expression compilation and evaluation.
+//!
+//! [`Layout`] describes how a node's input columns can be addressed: which
+//! range-table/attribute pair each column came from, and which expression each
+//! column computes. [`ExprCompiler`] turns a [`rusty_planner::query::Expr`] into
+//! a [`CompiledExpr`] that evaluates over whole [`Batch`]es. Scalar operators
+//! and casts resolve through the [`rusty_funcs`] registry, which also provides
+//! strict-NULL handling and three-valued boolean logic.
+
+use std::cmp::Ordering;
+use std::hash::Hash;
+use std::rc::Rc;
+
+use rusty_funcs::{AggregateKind, Registry, cast};
+use rusty_planner::plan::PlanColumn;
+use rusty_planner::query::{
+    AggregateExpr, BoolOp, Const, ConstValue, Expr, OpKind, UnaryKind, Var,
+};
+use rusty_types::datum::Datum;
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{
+    OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
+    OID_INVALID, OID_NUMERIC, OID_TIMESTAMP,
+};
+
+use crate::error::ExecError;
+use crate::vector::{Batch, Vector};
+
+/// `unknown` pseudo-type OID.
+const OID_UNKNOWN: u32 = 705;
+
+/// One addressable input column.
+#[derive(Clone, Debug)]
+struct Slot {
+    /// Column name, used as a last-resort match.
+    name: String,
+    /// Column type OID.
+    type_oid: u32,
+    /// Range-table index and attribute number this column came from.
+    var: Option<(usize, i16)>,
+    /// The expression this column computes, used to match projections,
+    /// grouping keys and aggregate outputs.
+    key: Option<Expr>,
+}
+
+/// The set of columns an expression can reference, in batch order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Layout {
+    slots: Vec<Slot>,
+}
+
+impl Layout {
+    /// An empty layout (no columns), as used by `Result` and `Values`.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Returns the type OID of column `index`.
+    pub fn type_oid(&self, index: usize) -> Option<u32> {
+        self.slots.get(index).map(|slot| slot.type_oid)
+    }
+
+    /// Builds the layout of a sequential scan: columns in attribute order.
+    pub fn from_scan(rte_index: usize, schema: &[PlanColumn]) -> Self {
+        let slots = schema
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let attnum = i16::try_from(index + 1).unwrap_or(i16::MAX);
+                Slot {
+                    name: column.name.clone(),
+                    type_oid: column.type_oid,
+                    var: Some((rte_index, attnum)),
+                    key: Some(var_expr(rte_index, attnum, &column.name, column.type_oid)),
+                }
+            })
+            .collect();
+        Self { slots }
+    }
+
+    /// Builds a layout of named columns with no range-table origin.
+    pub fn from_columns(schema: &[PlanColumn]) -> Self {
+        let slots = schema
+            .iter()
+            .map(|column| Slot {
+                name: column.name.clone(),
+                type_oid: column.type_oid,
+                var: None,
+                key: None,
+            })
+            .collect();
+        Self { slots }
+    }
+
+    /// Builds the layout of a relation's full row, as returned by a DML sink:
+    /// attribute `i + 1` is column `i` of range-table entry 1.
+    pub fn from_relation(schema: &[PlanColumn]) -> Self {
+        Self::from_scan(1, schema)
+    }
+
+    /// Concatenates two layouts.
+    pub fn concat(left: &Self, right: &Self) -> Self {
+        let mut slots = left.slots.clone();
+        slots.extend(right.slots.clone());
+        Self { slots }
+    }
+
+    /// Builds the layout of a projection's output.
+    pub fn from_project(
+        schema: &[PlanColumn],
+        targets: &[rusty_planner::query::TargetEntry],
+    ) -> Self {
+        let slots = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let var = match &target.expr {
+                    Expr::Var(var) => Some((var.varno, var.varattno)),
+                    _ => None,
+                };
+                Slot {
+                    name: schema
+                        .get(index)
+                        .map_or_else(|| target.name.clone(), |column| column.name.clone()),
+                    type_oid: target.type_oid(),
+                    var,
+                    key: Some(target.expr.clone()),
+                }
+            })
+            .collect();
+        Self { slots }
+    }
+
+    /// Builds the layout of an aggregate's output: grouping columns followed
+    /// by aggregate columns.
+    pub fn from_aggregate(schema: &[PlanColumn], group_by: &[Expr], aggregates: &[Expr]) -> Self {
+        let mut entries: Vec<(Expr, Option<(usize, i16)>)> = Vec::new();
+        for group in group_by {
+            let var = match group {
+                Expr::Var(var) => Some((var.varno, var.varattno)),
+                _ => None,
+            };
+            entries.push((group.clone(), var));
+        }
+        for aggregate in aggregates {
+            entries.push((aggregate.clone(), None));
+        }
+        let slots = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (expr, var))| Slot {
+                name: schema
+                    .get(index)
+                    .map_or_else(String::new, |column| column.name.clone()),
+                type_oid: schema
+                    .get(index)
+                    .map_or_else(|| expr.expr_type(), |column| column.type_oid),
+                var,
+                key: Some(expr),
+            })
+            .collect();
+        Self { slots }
+    }
+
+    /// Finds the column that computes `expr`.
+    pub fn resolve(&self, expr: &Expr) -> Option<usize> {
+        if let Expr::Var(var) = expr {
+            if let Some(index) = self
+                .slots
+                .iter()
+                .position(|slot| slot.var == Some((var.varno, var.varattno)))
+            {
+                return Some(index);
+            }
+        }
+        if let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| slot.key.as_ref() == Some(expr))
+        {
+            return Some(index);
+        }
+        if let Expr::Var(var) = expr {
+            let mut matches = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.name == var.name);
+            if let Some((index, _)) = matches.next() {
+                if matches.next().is_none() {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    /// Renders the layout as plan columns (names and types only).
+    pub fn as_plan_columns(&self) -> Vec<PlanColumn> {
+        self.slots
+            .iter()
+            .map(|slot| PlanColumn::new(slot.name.clone(), slot.type_oid))
+            .collect()
+    }
+
+    /// Finds a column by range-table/attribute pair, falling back to a
+    /// unique name match.
+    pub fn index_for(&self, varno: usize, attnum: i16, name: &str) -> Option<usize> {
+        if let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| slot.var == Some((varno, attnum)))
+        {
+            return Some(index);
+        }
+        let mut matches = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.name == name);
+        match (matches.next(), matches.next()) {
+            (Some((index, _)), None) => Some(index),
+            _ => None,
+        }
+    }
+}
+
+/// Builds a column-reference expression.
+fn var_expr(varno: usize, varattno: i16, name: &str, var_type: u32) -> Expr {
+    Expr::Var(Var {
+        varno,
+        varattno,
+        relation: String::new(),
+        name: name.to_owned(),
+        var_type,
+    })
+}
+
+/// The kind of a compiled expression.
+#[derive(Clone, Debug)]
+enum ExprKind {
+    Column(usize),
+    Literal(Datum),
+    Function {
+        name: String,
+        args: Vec<CompiledExpr>,
+    },
+    Cast {
+        arg: Box<CompiledExpr>,
+        target: u32,
+    },
+    BoolAnd(Vec<CompiledExpr>),
+    BoolOr(Vec<CompiledExpr>),
+    Not(Box<CompiledExpr>),
+    IsNull {
+        arg: Box<CompiledExpr>,
+        negated: bool,
+    },
+    IsBool {
+        arg: Box<CompiledExpr>,
+        value: Option<bool>,
+        negated: bool,
+    },
+    IsDistinctFrom {
+        left: Box<CompiledExpr>,
+        right: Box<CompiledExpr>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<CompiledExpr>,
+        low: Box<CompiledExpr>,
+        high: Box<CompiledExpr>,
+        negated: bool,
+        symmetric: bool,
+    },
+    InList {
+        expr: Box<CompiledExpr>,
+        list: Vec<CompiledExpr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<CompiledExpr>,
+        pattern: Box<CompiledExpr>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    Case {
+        operand: Option<Box<CompiledExpr>>,
+        whens: Vec<(CompiledExpr, CompiledExpr)>,
+        else_result: Option<Box<CompiledExpr>>,
+    },
+    Coalesce(Vec<CompiledExpr>),
+    NullIf {
+        left: Box<CompiledExpr>,
+        right: Box<CompiledExpr>,
+    },
+    Greatest(Vec<CompiledExpr>),
+    Least(Vec<CompiledExpr>),
+}
+
+/// An expression compiled against a [`Layout`], ready to evaluate over
+/// batches.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledExpr {
+    kind: ExprKind,
+    type_oid: u32,
+    registry: Rc<Registry>,
+}
+
+impl CompiledExpr {
+    /// Wraps a kind with its result type and registry.
+    fn new(kind: ExprKind, type_oid: u32, registry: Rc<Registry>) -> Self {
+        Self {
+            kind,
+            type_oid,
+            registry,
+        }
+    }
+
+    /// Returns the expression's result type OID.
+    pub fn type_oid(&self) -> u32 {
+        self.type_oid
+    }
+
+    /// Evaluates the expression over every row of `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when a referenced column is missing, a function
+    /// fails, or a value has an unexpected type.
+    pub fn eval(&self, batch: &Batch) -> Result<Vector, ExecError> {
+        match &self.kind {
+            ExprKind::Column(index) => batch.column(*index).cloned().ok_or_else(|| {
+                ExecError::InvalidBatch(format!(
+                    "expression references column {index} but the batch has {} columns",
+                    batch.width()
+                ))
+            }),
+            ExprKind::Literal(value) => Ok(Vector::constant(value.clone(), batch.len())),
+            ExprKind::Function { name, args } => {
+                let arg_vectors = args
+                    .iter()
+                    .map(|arg| arg.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let datums: Vec<Datum> = arg_vectors
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    out.push(
+                        self.registry
+                            .call(name, &datums)
+                            .map_err(ExecError::Function)?,
+                    );
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+            ExprKind::Cast { arg, target } => {
+                let vector = arg.eval(batch)?;
+                let datums: Vec<Datum> = (0..batch.len())
+                    .map(|row| cast(&vector.get(row).unwrap_or(Datum::Null), *target))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(ExecError::Function)?;
+                Vector::try_from_datums(&datums, *target)
+            }
+            ExprKind::BoolAnd(args) => self.eval_bool(args, batch, true),
+            ExprKind::BoolOr(args) => self.eval_bool(args, batch, false),
+            ExprKind::Not(arg) => {
+                let vector = arg.eval(batch)?;
+                let values = (0..batch.len())
+                    .map(|row| match bool_at(&vector, row)? {
+                        Some(value) => Ok(Some(!value)),
+                        None => Ok(None),
+                    })
+                    .collect::<Result<Vec<_>, ExecError>>()?;
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::IsNull { arg, negated } => {
+                let vector = arg.eval(batch)?;
+                let values = (0..batch.len())
+                    .map(|row| Some(vector.is_null(row) != *negated))
+                    .collect();
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::IsBool {
+                arg,
+                value,
+                negated,
+            } => {
+                let vector = arg.eval(batch)?;
+                let mut values = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let actual = match vector.get(row).unwrap_or(Datum::Null) {
+                        Datum::Null => None,
+                        Datum::Bool(actual) => Some(actual),
+                        other => {
+                            return Err(ExecError::Type(format!(
+                                "IS TRUE/FALSE/UNKNOWN expects boolean, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+                    let matched = match value {
+                        Some(expected) => actual == Some(*expected),
+                        None => actual.is_none(),
+                    };
+                    values.push(Some(matched != *negated));
+                }
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::IsDistinctFrom {
+                left,
+                right,
+                negated,
+            } => {
+                let left = left.eval(batch)?;
+                let right = right.eval(batch)?;
+                let mut values = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let left = left.get(row).unwrap_or(Datum::Null);
+                    let right = right.get(row).unwrap_or(Datum::Null);
+                    let distinct = match (left.is_null(), right.is_null()) {
+                        (true, true) => false,
+                        (true, false) | (false, true) => true,
+                        (false, false) => !values_equal(&self.registry, &left, &right)?,
+                    };
+                    values.push(Some(distinct != *negated));
+                }
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::Between {
+                expr,
+                low,
+                high,
+                negated,
+                symmetric,
+            } => {
+                let expr = expr.eval(batch)?;
+                let low = low.eval(batch)?;
+                let high = high.eval(batch)?;
+                let mut values = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let value = expr.get(row).unwrap_or(Datum::Null);
+                    let mut lower = low.get(row).unwrap_or(Datum::Null);
+                    let mut upper = high.get(row).unwrap_or(Datum::Null);
+                    if *symmetric
+                        && !lower.is_null()
+                        && !upper.is_null()
+                        && compare_values(&self.registry, &lower, &upper)? == Ordering::Greater
+                    {
+                        std::mem::swap(&mut lower, &mut upper);
+                    }
+                    let ge_low = compare_three(&self.registry, &value, &lower, Ordering::is_ge)?;
+                    let le_high = compare_three(&self.registry, &value, &upper, Ordering::is_le)?;
+                    let between = and_three(ge_low, le_high);
+                    values.push(if *negated {
+                        not_three(between)
+                    } else {
+                        between
+                    });
+                }
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let expr = expr.eval(batch)?;
+                let lists = list
+                    .iter()
+                    .map(|item| item.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut values = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let value = expr.get(row).unwrap_or(Datum::Null);
+                    let mut result = Some(false);
+                    for list in &lists {
+                        let item = list.get(row).unwrap_or(Datum::Null);
+                        let equal = compare_three(&self.registry, &value, &item, Ordering::is_eq)?;
+                        result = or_three(result, equal);
+                        if result == Some(true) {
+                            break;
+                        }
+                    }
+                    values.push(if *negated { not_three(result) } else { result });
+                }
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::Like {
+                expr,
+                pattern,
+                case_insensitive,
+                negated,
+            } => {
+                let expr = expr.eval(batch)?;
+                let pattern = pattern.eval(batch)?;
+                let mut values = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let text = expr.get(row).unwrap_or(Datum::Null);
+                    let pattern = pattern.get(row).unwrap_or(Datum::Null);
+                    if text.is_null() || pattern.is_null() {
+                        values.push(None);
+                        continue;
+                    }
+                    let matched =
+                        like_match(&text.to_string(), &pattern.to_string(), *case_insensitive);
+                    values.push(Some(if *negated { !matched } else { matched }));
+                }
+                Ok(Vector::Bool(values))
+            }
+            ExprKind::Case {
+                operand,
+                whens,
+                else_result,
+            } => {
+                let operand = operand
+                    .as_ref()
+                    .map(|operand| operand.eval(batch))
+                    .transpose()?;
+                let whens = whens
+                    .iter()
+                    .map(|(when, then)| Ok((when.eval(batch)?, then.eval(batch)?)))
+                    .collect::<Result<Vec<(Vector, Vector)>, ExecError>>()?;
+                let else_result = else_result
+                    .as_ref()
+                    .map(|value| value.eval(batch))
+                    .transpose()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let mut chosen = None;
+                    for (when, then) in &whens {
+                        let condition = match &operand {
+                            Some(operand) => {
+                                let left = operand.get(row).unwrap_or(Datum::Null);
+                                let right = when.get(row).unwrap_or(Datum::Null);
+                                if left.is_null() || right.is_null() {
+                                    false
+                                } else {
+                                    compare_values(&self.registry, &left, &right)?
+                                        == Ordering::Equal
+                                }
+                            }
+                            None => {
+                                matches!(when.get(row).unwrap_or(Datum::Null), Datum::Bool(true))
+                            }
+                        };
+                        if condition {
+                            chosen = Some(then.get(row).unwrap_or(Datum::Null));
+                            break;
+                        }
+                    }
+                    out.push(
+                        chosen
+                            .or_else(|| {
+                                else_result
+                                    .as_ref()
+                                    .map(|value| value.get(row).unwrap_or(Datum::Null))
+                            })
+                            .unwrap_or(Datum::Null),
+                    );
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+            ExprKind::Coalesce(args) => {
+                let vectors = args
+                    .iter()
+                    .map(|arg| arg.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let mut value = Datum::Null;
+                    for vector in &vectors {
+                        let candidate = vector.get(row).unwrap_or(Datum::Null);
+                        if !candidate.is_null() {
+                            value = candidate;
+                            break;
+                        }
+                    }
+                    out.push(value);
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+            ExprKind::NullIf { left, right } => {
+                let left = left.eval(batch)?;
+                let right = right.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let left_value = left.get(row).unwrap_or(Datum::Null);
+                    let right_value = right.get(row).unwrap_or(Datum::Null);
+                    let equal = !left_value.is_null()
+                        && !right_value.is_null()
+                        && values_equal(&self.registry, &left_value, &right_value)?;
+                    out.push(if equal { Datum::Null } else { left_value });
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+            ExprKind::Greatest(args) | ExprKind::Least(args) => {
+                let greatest = matches!(self.kind, ExprKind::Greatest(_));
+                let vectors = args
+                    .iter()
+                    .map(|arg| arg.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let mut best: Option<Datum> = None;
+                    for vector in &vectors {
+                        let candidate = vector.get(row).unwrap_or(Datum::Null);
+                        if candidate.is_null() {
+                            continue;
+                        }
+                        best = Some(match best {
+                            None => candidate,
+                            Some(current) => {
+                                let ordering =
+                                    compare_values(&self.registry, &candidate, &current)?;
+                                let take = if greatest {
+                                    ordering == Ordering::Greater
+                                } else {
+                                    ordering == Ordering::Less
+                                };
+                                if take { candidate } else { current }
+                            }
+                        });
+                    }
+                    out.push(best.unwrap_or(Datum::Null));
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
+        }
+    }
+
+    /// Evaluates `AND`/`OR` over argument vectors with three-valued logic.
+    fn eval_bool(
+        &self,
+        args: &[CompiledExpr],
+        batch: &Batch,
+        conjunction: bool,
+    ) -> Result<Vector, ExecError> {
+        let vectors = args
+            .iter()
+            .map(|arg| arg.eval(batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut values = Vec::with_capacity(batch.len());
+        for row in 0..batch.len() {
+            let mut result = Some(conjunction);
+            for vector in &vectors {
+                let value = bool_at(vector, row)?;
+                result = if conjunction {
+                    and_three(result, value)
+                } else {
+                    or_three(result, value)
+                };
+                if result == Some(!conjunction) {
+                    break;
+                }
+            }
+            values.push(result);
+        }
+        Ok(Vector::Bool(values))
+    }
+}
+
+/// Extracts an optional boolean from a vector row, rejecting other types.
+fn bool_at(vector: &Vector, row: usize) -> Result<Option<bool>, ExecError> {
+    match vector.get(row).unwrap_or(Datum::Null) {
+        Datum::Null => Ok(None),
+        Datum::Bool(value) => Ok(Some(value)),
+        other => Err(ExecError::Type(format!(
+            "expected boolean, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// SQL `AND` of two optional booleans.
+fn and_three(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    if left == Some(false) || right == Some(false) {
+        Some(false)
+    } else if left == Some(true) && right == Some(true) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// SQL `OR` of two optional booleans.
+fn or_three(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    if left == Some(true) || right == Some(true) {
+        Some(true)
+    } else if left == Some(false) && right == Some(false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// SQL `NOT` of an optional boolean.
+fn not_three(value: Option<bool>) -> Option<bool> {
+    value.map(|value| !value)
+}
+
+/// Compares two datums through the registry, treating nulls as unordered.
+pub(crate) fn compare_values(
+    registry: &Registry,
+    left: &Datum,
+    right: &Datum,
+) -> Result<Ordering, ExecError> {
+    if left.is_null() || right.is_null() {
+        return Ok(Ordering::Equal);
+    }
+    let less = registry
+        .call("lt", &[left.clone(), right.clone()])
+        .map_err(ExecError::Function)?;
+    if matches!(less, Datum::Bool(true)) {
+        return Ok(Ordering::Less);
+    }
+    let greater = registry
+        .call("gt", &[left.clone(), right.clone()])
+        .map_err(ExecError::Function)?;
+    if matches!(greater, Datum::Bool(true)) {
+        return Ok(Ordering::Greater);
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Compares two optional values and applies a predicate, with SQL null
+/// propagation.
+fn compare_three(
+    registry: &Registry,
+    left: &Datum,
+    right: &Datum,
+    predicate: fn(Ordering) -> bool,
+) -> Result<Option<bool>, ExecError> {
+    if left.is_null() || right.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(predicate(compare_values(registry, left, right)?)))
+}
+
+/// Returns whether two non-null datums are equal.
+fn values_equal(registry: &Registry, left: &Datum, right: &Datum) -> Result<bool, ExecError> {
+    match registry
+        .call("eq", &[left.clone(), right.clone()])
+        .map_err(ExecError::Function)?
+    {
+        Datum::Bool(value) => Ok(value),
+        Datum::Null => Ok(false),
+        other => Err(ExecError::Type(format!(
+            "equality returned {} instead of boolean",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Matches `text` against a SQL `LIKE` pattern.
+///
+/// `%` matches any run of characters, `_` matches exactly one, and a
+/// backslash escapes the next character.
+fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        Any,
+        One,
+        Literal(char),
+    }
+
+    let fold = |value: &str| -> Vec<char> {
+        if case_insensitive {
+            value.to_lowercase().chars().collect()
+        } else {
+            value.chars().collect()
+        }
+    };
+    let text = fold(text);
+    let pattern = fold(pattern);
+
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.iter().copied();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => tokens.push(Token::Literal(chars.next().unwrap_or('\\'))),
+            '%' => tokens.push(Token::Any),
+            '_' => tokens.push(Token::One),
+            other => tokens.push(Token::Literal(other)),
+        }
+    }
+
+    // Classic wildcard DP: dp[i] means the pattern prefix matches text[..i].
+    let mut dp = vec![false; text.len() + 1];
+    dp[0] = true;
+    for token in tokens {
+        let mut next = vec![false; text.len() + 1];
+        match token {
+            Token::Any => {
+                let mut seen = false;
+                for index in 0..=text.len() {
+                    seen = seen || dp[index];
+                    next[index] = seen;
+                }
+            }
+            Token::One => {
+                if !text.is_empty() {
+                    next[1..=text.len()].copy_from_slice(&dp[..text.len()]);
+                }
+            }
+            Token::Literal(expected) => {
+                for index in 1..=text.len() {
+                    next[index] = dp[index - 1] && text[index - 1] == expected;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[text.len()]
+}
+
+/// A compiled aggregate call.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledAggregate {
+    /// The aggregate implementation selected by the registry.
+    pub kind: AggregateKind,
+    /// Compiled argument expressions.
+    pub args: Vec<CompiledExpr>,
+    /// Compiled `FILTER (WHERE ...)`.
+    pub filter: Option<CompiledExpr>,
+    /// Whether `DISTINCT` was written.
+    pub distinct: bool,
+    /// The aggregate's result type OID.
+    pub result_type: u32,
+}
+
+/// A hashable, canonical form of a datum used for grouping and join keys.
+///
+/// Numeric-family values map to a shared representation so equal keys hash
+/// equally when both sides have already been coerced to a common type.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HashKey {
+    /// SQL `NULL`.
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// An integer-family value.
+    Int(i128),
+    /// A floating-point value, normalized to bits.
+    Float(u64),
+    /// A text value.
+    Text(String),
+    /// A binary value.
+    Bytes(Vec<u8>),
+    /// Any other value: its type OID plus rendered text.
+    Other(u32, String),
+}
+
+impl HashKey {
+    /// Builds a key from a datum.
+    pub fn from_datum(value: &Datum) -> Self {
+        match value {
+            Datum::Null => Self::Null,
+            Datum::Bool(value) => Self::Bool(*value),
+            Datum::Int2(value) => Self::Int(i128::from(*value)),
+            Datum::Int4(value) => Self::Int(i128::from(*value)),
+            Datum::Int8(value) => Self::Int(i128::from(*value)),
+            Datum::Float4(value) => Self::Float(normalized_bits(f64::from(*value))),
+            Datum::Float8(value) => Self::Float(normalized_bits(*value)),
+            Datum::Numeric(value) => numeric_key(value),
+            Datum::Text(value) => Self::Text(value.clone()),
+            Datum::Json(value) | Datum::Jsonb(value) => Self::Text(value.clone()),
+            Datum::Bytea(value) => Self::Bytes(value.clone()),
+            other => Self::Other(other.type_oid(), other.to_string()),
+        }
+    }
+
+    /// Builds a composite key from a row.
+    pub fn from_row(row: &[Datum]) -> Vec<Self> {
+        row.iter().map(Self::from_datum).collect()
+    }
+}
+
+/// Turns a numeric into an integer key when exact, otherwise a text key.
+fn numeric_key(value: &Numeric) -> HashKey {
+    if value.scale() == 0 {
+        HashKey::Int(value.coefficient())
+    } else {
+        HashKey::Text(value.to_string())
+    }
+}
+
+/// Normalizes `NaN` and signed zero so equal floats hash equally.
+fn normalized_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else if value == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Compiles expressions against a layout.
+pub(crate) struct ExprCompiler<'a> {
+    layout: &'a Layout,
+    registry: Rc<Registry>,
+    params: &'a [Datum],
+}
+
+impl<'a> ExprCompiler<'a> {
+    /// Creates a compiler for one layout.
+    pub fn new(layout: &'a Layout, registry: Rc<Registry>, params: &'a [Datum]) -> Self {
+        Self {
+            layout,
+            registry,
+            params,
+        }
+    }
+
+    /// Returns the registry shared with compiled expressions.
+    pub fn registry(&self) -> Rc<Registry> {
+        Rc::clone(&self.registry)
+    }
+
+    /// Compiles an aggregate call, resolving its implementation and argument
+    /// types through the registry.
+    pub fn compile_aggregate(
+        &self,
+        aggregate: &AggregateExpr,
+    ) -> Result<CompiledAggregate, ExecError> {
+        let args = aggregate
+            .args
+            .iter()
+            .map(|arg| self.compile(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        let arg_types: Vec<u32> = args.iter().map(CompiledExpr::type_oid).collect();
+        let kind = self
+            .registry
+            .aggregate_kind(&aggregate.name, &arg_types)
+            .map_err(ExecError::Function)?;
+        let filter = aggregate
+            .filter
+            .as_ref()
+            .map(|filter| self.compile(filter))
+            .transpose()?;
+        Ok(CompiledAggregate {
+            kind,
+            args,
+            filter,
+            distinct: aggregate.distinct,
+            result_type: aggregate.result_type,
+        })
+    }
+
+    /// Compiles one expression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Plan`] for an unresolvable column or a misplaced
+    /// aggregate, [`ExecError::Unsupported`] for expression forms the executor
+    /// does not implement, and [`ExecError::Function`] when a function cannot
+    /// be resolved.
+    pub fn compile(&self, expr: &Expr) -> Result<CompiledExpr, ExecError> {
+        if !matches!(expr, Expr::Const(_) | Expr::Param(_) | Expr::Default) {
+            if let Some(index) = self.layout.resolve(expr) {
+                let type_oid = self
+                    .layout
+                    .type_oid(index)
+                    .unwrap_or_else(|| expr.expr_type());
+                return Ok(CompiledExpr::new(
+                    ExprKind::Column(index),
+                    type_oid,
+                    self.registry(),
+                ));
+            }
+        }
+        match expr {
+            Expr::Var(var) => Err(ExecError::Plan(format!(
+                "column {} (varno {}, attno {}) is not available from the input",
+                var.name, var.varno, var.varattno
+            ))),
+            Expr::Const(constant) => {
+                let value = self.const_datum(constant)?;
+                Ok(CompiledExpr::new(
+                    ExprKind::Literal(value),
+                    constant.const_type,
+                    self.registry(),
+                ))
+            }
+            Expr::Param(param) => {
+                let index = usize::try_from(param.number)
+                    .ok()
+                    .and_then(|number| number.checked_sub(1))
+                    .ok_or_else(|| ExecError::Plan("parameter number must be positive".into()))?;
+                let value = self.params.get(index).cloned().ok_or_else(|| {
+                    ExecError::Plan(format!("no value supplied for parameter ${}", param.number))
+                })?;
+                let value = if param.param_type == OID_INVALID
+                    || param.param_type == OID_UNKNOWN
+                    || value.is_null()
+                {
+                    value
+                } else {
+                    cast(&value, param.param_type).map_err(ExecError::Function)?
+                };
+                Ok(CompiledExpr::new(
+                    ExprKind::Literal(value),
+                    param.param_type,
+                    self.registry(),
+                ))
+            }
+            Expr::Op {
+                op,
+                left,
+                right,
+                result_type,
+            } => {
+                let left = self.compile(left)?;
+                let right = self.compile(right)?;
+                let name =
+                    binary_function_name(*op, *result_type, left.type_oid(), right.type_oid());
+                Ok(self.function(name, vec![left, right], *result_type))
+            }
+            Expr::Unary {
+                op,
+                expr,
+                result_type,
+            } => {
+                let arg = self.compile(expr)?;
+                match op {
+                    UnaryKind::Plus => Ok(arg),
+                    UnaryKind::Minus => {
+                        let name = unary_minus_name(arg.type_oid());
+                        Ok(self.function(name, vec![arg], *result_type))
+                    }
+                    UnaryKind::Not => Ok(self.not(arg)),
+                }
+            }
+            Expr::Bool { op, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.compile(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let kind = match op {
+                    BoolOp::And => ExprKind::BoolAnd(args),
+                    BoolOp::Or => ExprKind::BoolOr(args),
+                };
+                Ok(CompiledExpr::new(kind, OID_BOOL, self.registry()))
+            }
+            Expr::Not(expr) => {
+                let arg = self.compile(expr)?;
+                Ok(self.not(arg))
+            }
+            Expr::IsNull { expr, negated } => {
+                let arg = self.compile(expr)?;
+                Ok(CompiledExpr::new(
+                    ExprKind::IsNull {
+                        arg: Box::new(arg),
+                        negated: *negated,
+                    },
+                    OID_BOOL,
+                    self.registry(),
+                ))
+            }
+            Expr::IsBool {
+                expr,
+                value,
+                negated,
+            } => {
+                let arg = self.compile(expr)?;
+                Ok(CompiledExpr::new(
+                    ExprKind::IsBool {
+                        arg: Box::new(arg),
+                        value: *value,
+                        negated: *negated,
+                    },
+                    OID_BOOL,
+                    self.registry(),
+                ))
+            }
+            Expr::IsDistinctFrom {
+                left,
+                right,
+                negated,
+            } => Ok(CompiledExpr::new(
+                ExprKind::IsDistinctFrom {
+                    left: Box::new(self.compile(left)?),
+                    right: Box::new(self.compile(right)?),
+                    negated: *negated,
+                },
+                OID_BOOL,
+                self.registry(),
+            )),
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+                symmetric,
+            } => Ok(CompiledExpr::new(
+                ExprKind::Between {
+                    expr: Box::new(self.compile(expr)?),
+                    low: Box::new(self.compile(low)?),
+                    high: Box::new(self.compile(high)?),
+                    negated: *negated,
+                    symmetric: *symmetric,
+                },
+                OID_BOOL,
+                self.registry(),
+            )),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => Ok(CompiledExpr::new(
+                ExprKind::InList {
+                    expr: Box::new(self.compile(expr)?),
+                    list: list
+                        .iter()
+                        .map(|item| self.compile(item))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    negated: *negated,
+                },
+                OID_BOOL,
+                self.registry(),
+            )),
+            Expr::Like {
+                expr,
+                pattern,
+                case_insensitive,
+                negated,
+            } => Ok(CompiledExpr::new(
+                ExprKind::Like {
+                    expr: Box::new(self.compile(expr)?),
+                    pattern: Box::new(self.compile(pattern)?),
+                    case_insensitive: *case_insensitive,
+                    negated: *negated,
+                },
+                OID_BOOL,
+                self.registry(),
+            )),
+            Expr::Cast { expr, target_type } => Ok(CompiledExpr::new(
+                ExprKind::Cast {
+                    arg: Box::new(self.compile(expr)?),
+                    target: *target_type,
+                },
+                *target_type,
+                self.registry(),
+            )),
+            Expr::Func {
+                name,
+                args,
+                result_type,
+            } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.compile(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(self.function(name.clone(), args, *result_type))
+            }
+            Expr::Aggregate(aggregate) => Err(ExecError::Plan(format!(
+                "aggregate {} is not available from the input",
+                aggregate.name
+            ))),
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                result_type,
+            } => Ok(CompiledExpr::new(
+                ExprKind::Case {
+                    operand: operand
+                        .as_ref()
+                        .map(|operand| self.compile(operand).map(Box::new))
+                        .transpose()?,
+                    whens: whens
+                        .iter()
+                        .map(|(when, then)| Ok((self.compile(when)?, self.compile(then)?)))
+                        .collect::<Result<Vec<_>, ExecError>>()?,
+                    else_result: else_result
+                        .as_ref()
+                        .map(|value| self.compile(value).map(Box::new))
+                        .transpose()?,
+                },
+                *result_type,
+                self.registry(),
+            )),
+            Expr::Coalesce { args, result_type } => Ok(CompiledExpr::new(
+                ExprKind::Coalesce(
+                    args.iter()
+                        .map(|arg| self.compile(arg))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                *result_type,
+                self.registry(),
+            )),
+            Expr::NullIf {
+                left,
+                right,
+                result_type,
+            } => Ok(CompiledExpr::new(
+                ExprKind::NullIf {
+                    left: Box::new(self.compile(left)?),
+                    right: Box::new(self.compile(right)?),
+                },
+                *result_type,
+                self.registry(),
+            )),
+            Expr::Greatest { args, result_type } => Ok(CompiledExpr::new(
+                ExprKind::Greatest(
+                    args.iter()
+                        .map(|arg| self.compile(arg))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                *result_type,
+                self.registry(),
+            )),
+            Expr::Least { args, result_type } => Ok(CompiledExpr::new(
+                ExprKind::Least(
+                    args.iter()
+                        .map(|arg| self.compile(arg))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                *result_type,
+                self.registry(),
+            )),
+            Expr::Row(_) => Err(ExecError::Unsupported(
+                "row constructors are not executable yet".into(),
+            )),
+            Expr::Array { .. } => Err(ExecError::Unsupported(
+                "array constructors are not executable yet".into(),
+            )),
+            Expr::Default => Err(ExecError::Unsupported(
+                "DEFAULT is only valid in INSERT and UPDATE assignments".into(),
+            )),
+        }
+    }
+
+    /// Builds a scalar function call.
+    fn function(&self, name: String, args: Vec<CompiledExpr>, result_type: u32) -> CompiledExpr {
+        CompiledExpr::new(
+            ExprKind::Function { name, args },
+            result_type,
+            self.registry(),
+        )
+    }
+
+    /// Builds `NOT arg`.
+    fn not(&self, arg: CompiledExpr) -> CompiledExpr {
+        CompiledExpr::new(ExprKind::Not(Box::new(arg)), OID_BOOL, self.registry())
+    }
+
+    /// Converts a planned constant into a datum of its declared type.
+    fn const_datum(&self, constant: &Const) -> Result<Datum, ExecError> {
+        let base = match &constant.value {
+            ConstValue::Null => Datum::Null,
+            ConstValue::Boolean(value) => Datum::Bool(*value),
+            ConstValue::String(value) => Datum::Text(value.clone()),
+            ConstValue::Number(value) => match constant.const_type {
+                OID_INVALID | OID_UNKNOWN => match value.parse::<i64>() {
+                    Ok(integer) => Datum::Int8(integer),
+                    Err(_) => match Numeric::parse(value) {
+                        Ok(numeric) => Datum::Numeric(numeric),
+                        Err(_) => Datum::Text(value.clone()),
+                    },
+                },
+                _ => Datum::Text(value.clone()),
+            },
+        };
+        if base.is_null()
+            || constant.const_type == OID_INVALID
+            || constant.const_type == OID_UNKNOWN
+        {
+            return Ok(base);
+        }
+        if base.type_oid() == constant.const_type {
+            return Ok(base);
+        }
+        cast(&base, constant.const_type).map_err(ExecError::Function)
+    }
+}
+
+/// Returns the registry function implementing a binary operator.
+fn binary_function_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32) -> String {
+    match op {
+        OpKind::Eq => "eq".into(),
+        OpKind::NotEq => "ne".into(),
+        OpKind::Lt => "lt".into(),
+        OpKind::LtEq => "le".into(),
+        OpKind::Gt => "gt".into(),
+        OpKind::GtEq => "ge".into(),
+        OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div | OpKind::Mod | OpKind::Exp => {
+            arithmetic_name(op, result_type, left_type, right_type)
+        }
+    }
+}
+
+/// Returns the registry function implementing an arithmetic operator.
+fn arithmetic_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32) -> String {
+    // Date/time operators have dedicated functions.
+    match (op, left_type, right_type) {
+        (OpKind::Add, OID_DATE, OID_INT4) => return "date_pli".into(),
+        (OpKind::Sub, OID_DATE, OID_INT4) => return "date_mii".into(),
+        (OpKind::Sub, OID_DATE, OID_DATE) => return "date_mi".into(),
+        (OpKind::Add, OID_TIMESTAMP, OID_INTERVAL) => return "timestamp_pl_interval".into(),
+        (OpKind::Sub, OID_TIMESTAMP, OID_INTERVAL) => return "timestamp_mi_interval".into(),
+        (OpKind::Sub, OID_TIMESTAMP, OID_TIMESTAMP) => return "timestamp_mi".into(),
+        _ => {}
+    }
+    let family = if matches!(result_type, OID_INVALID | OID_UNKNOWN) {
+        if matches!(left_type, OID_INVALID | OID_UNKNOWN) {
+            right_type
+        } else {
+            left_type
+        }
+    } else {
+        result_type
+    };
+    let suffix = match op {
+        OpKind::Add => "pl",
+        OpKind::Sub => "mi",
+        OpKind::Mul => "mul",
+        OpKind::Div => "div",
+        OpKind::Mod => "mod",
+        _ => "pl",
+    };
+    match family {
+        OID_INT2 => format!("int2{suffix}"),
+        OID_INT4 => format!("int4{suffix}"),
+        OID_INT8 => format!("int8{suffix}"),
+        OID_FLOAT4 => format!("float4{suffix}"),
+        OID_FLOAT8 => format!("float8{suffix}"),
+        OID_NUMERIC => match op {
+            OpKind::Add => "numeric_add".into(),
+            OpKind::Sub => "numeric_sub".into(),
+            OpKind::Mul => "numeric_mul".into(),
+            OpKind::Div => "numeric_div".into(),
+            OpKind::Mod => "numeric_mod".into(),
+            _ => "numeric_power".into(),
+        },
+        _ => format!("int4{suffix}"),
+    }
+}
+
+/// Returns the registry function implementing unary minus.
+fn unary_minus_name(type_oid: u32) -> String {
+    match type_oid {
+        OID_INT2 => "int2um".into(),
+        OID_INT4 => "int4um".into(),
+        OID_INT8 => "int8um".into(),
+        OID_FLOAT4 => "float4um".into(),
+        OID_FLOAT8 => "float8um".into(),
+        OID_NUMERIC => "numeric_uminus".into(),
+        _ => "int4um".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExprCompiler, HashKey, Layout, like_match};
+    use crate::vector::Batch;
+    use rusty_funcs::Registry;
+    use rusty_planner::plan::PlanColumn;
+    use rusty_planner::query::{BoolOp, Const, ConstValue, Expr, OpKind, SortGroupClause, Var};
+    use rusty_types::datum::Datum;
+    use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
+    use std::rc::Rc;
+
+    fn scan_layout() -> Layout {
+        Layout::from_scan(
+            1,
+            &[
+                PlanColumn::new("id", OID_INT4),
+                PlanColumn::new("name", OID_TEXT),
+            ],
+        )
+    }
+
+    fn batch() -> Batch {
+        Batch::from_rows(
+            &[
+                vec![Datum::Int4(1), Datum::Text("a".into())],
+                vec![Datum::Int4(2), Datum::Null],
+                vec![Datum::Int4(3), Datum::Text("c".into())],
+            ],
+            &[OID_INT4, OID_TEXT],
+        )
+        .unwrap()
+    }
+
+    fn compiler<'a>(layout: &'a Layout, registry: &Rc<Registry>) -> ExprCompiler<'a> {
+        ExprCompiler::new(layout, Rc::clone(registry), &[])
+    }
+
+    fn var(attno: i16, name: &str, ty: u32) -> Expr {
+        Expr::Var(Var {
+            varno: 1,
+            varattno: attno,
+            relation: "t".into(),
+            name: name.into(),
+            var_type: ty,
+        })
+    }
+
+    #[test]
+    fn compiles_column_references() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let compiled = compiler(&layout, &registry)
+            .compile(&var(2, "name", OID_TEXT))
+            .unwrap();
+        let result = compiled.eval(&batch()).unwrap();
+        assert_eq!(result.get(0), Some(Datum::Text("a".into())));
+        assert_eq!(result.get(1), Some(Datum::Null));
+    }
+
+    #[test]
+    fn unresolved_column_is_a_plan_error() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let error = compiler(&layout, &registry)
+            .compile(&var(9, "missing", OID_INT4))
+            .unwrap_err();
+        assert!(matches!(error, crate::ExecError::Plan(_)));
+    }
+
+    #[test]
+    fn arithmetic_uses_the_registry() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let expr = Expr::Op {
+            op: OpKind::Add,
+            left: Box::new(var(1, "id", OID_INT4)),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::Number("10".into()),
+                const_type: OID_INT4,
+            })),
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&expr).unwrap();
+        let result = compiled.eval(&batch()).unwrap();
+        assert_eq!(
+            result.to_datums(),
+            vec![Datum::Int4(11), Datum::Int4(12), Datum::Int4(13)]
+        );
+    }
+
+    #[test]
+    fn strict_functions_propagate_null() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let expr = Expr::Op {
+            op: OpKind::Eq,
+            left: Box::new(var(2, "name", OID_TEXT)),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::String("a".into()),
+                const_type: OID_TEXT,
+            })),
+            result_type: OID_BOOL,
+        };
+        let compiled = compiler(&layout, &registry).compile(&expr).unwrap();
+        let result = compiled.eval(&batch()).unwrap();
+        assert_eq!(
+            result.to_datums(),
+            vec![Datum::Bool(true), Datum::Null, Datum::Bool(false)]
+        );
+    }
+
+    #[test]
+    fn three_valued_boolean_logic() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        // (name = 'a') AND (id > 0)
+        let comparison = Expr::Op {
+            op: OpKind::Eq,
+            left: Box::new(var(2, "name", OID_TEXT)),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::String("a".into()),
+                const_type: OID_TEXT,
+            })),
+            result_type: OID_BOOL,
+        };
+        let positive = Expr::Op {
+            op: OpKind::Gt,
+            left: Box::new(var(1, "id", OID_INT4)),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::Number("0".into()),
+                const_type: OID_INT4,
+            })),
+            result_type: OID_BOOL,
+        };
+        let and = Expr::Bool {
+            op: BoolOp::And,
+            args: vec![comparison.clone(), positive.clone()],
+        };
+        let or = Expr::Bool {
+            op: BoolOp::Or,
+            args: vec![comparison, positive],
+        };
+        let and = compiler(&layout, &registry).compile(&and).unwrap();
+        assert_eq!(
+            and.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(true), Datum::Null, Datum::Bool(false)]
+        );
+        let or = compiler(&layout, &registry).compile(&or).unwrap();
+        assert_eq!(
+            or.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(true)]
+        );
+    }
+
+    #[test]
+    fn is_null_and_is_bool() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let is_null = Expr::IsNull {
+            expr: Box::new(var(2, "name", OID_TEXT)),
+            negated: false,
+        };
+        let compiled = compiler(&layout, &registry).compile(&is_null).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(false), Datum::Bool(true), Datum::Bool(false)]
+        );
+
+        let is_true = Expr::IsBool {
+            expr: Box::new(Expr::Const(Const {
+                value: ConstValue::Null,
+                const_type: OID_BOOL,
+            })),
+            value: Some(true),
+            negated: false,
+        };
+        let compiled = compiler(&layout, &registry).compile(&is_true).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(false); 3]
+        );
+    }
+
+    #[test]
+    fn in_list_uses_three_valued_logic() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let expr = Expr::InList {
+            expr: Box::new(var(1, "id", OID_INT4)),
+            list: vec![
+                Expr::Const(Const {
+                    value: ConstValue::Number("1".into()),
+                    const_type: OID_INT4,
+                }),
+                Expr::Const(Const {
+                    value: ConstValue::Null,
+                    const_type: OID_INT4,
+                }),
+            ],
+            negated: false,
+        };
+        let compiled = compiler(&layout, &registry).compile(&expr).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(true), Datum::Null, Datum::Null]
+        );
+    }
+
+    #[test]
+    fn case_coalesce_and_nullif() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let case = Expr::Case {
+            operand: None,
+            whens: vec![(
+                Expr::IsNull {
+                    expr: Box::new(var(2, "name", OID_TEXT)),
+                    negated: false,
+                },
+                Expr::Const(Const {
+                    value: ConstValue::String("missing".into()),
+                    const_type: OID_TEXT,
+                }),
+            )],
+            else_result: Some(Box::new(var(2, "name", OID_TEXT))),
+            result_type: OID_TEXT,
+        };
+        let compiled = compiler(&layout, &registry).compile(&case).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![
+                Datum::Text("a".into()),
+                Datum::Text("missing".into()),
+                Datum::Text("c".into())
+            ]
+        );
+
+        let coalesce = Expr::Coalesce {
+            args: vec![
+                var(2, "name", OID_TEXT),
+                Expr::Const(Const {
+                    value: ConstValue::String("fallback".into()),
+                    const_type: OID_TEXT,
+                }),
+            ],
+            result_type: OID_TEXT,
+        };
+        let compiled = compiler(&layout, &registry).compile(&coalesce).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![
+                Datum::Text("a".into()),
+                Datum::Text("fallback".into()),
+                Datum::Text("c".into())
+            ]
+        );
+
+        let nullif = Expr::NullIf {
+            left: Box::new(var(1, "id", OID_INT4)),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::Number("2".into()),
+                const_type: OID_INT4,
+            })),
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&nullif).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Int4(1), Datum::Null, Datum::Int4(3)]
+        );
+    }
+
+    #[test]
+    fn like_patterns() {
+        assert!(like_match("hello", "h%o", false));
+        assert!(like_match("hello", "h_llo", false));
+        assert!(!like_match("hello", "H%", false));
+        assert!(like_match("HELLO", "h%o", true));
+        assert!(like_match("a%b", "a\\%b", false));
+        assert!(!like_match("axb", "a\\%b", false));
+    }
+
+    #[test]
+    fn hash_keys_normalize_numeric_values() {
+        assert_eq!(
+            HashKey::from_datum(&Datum::Int4(1)),
+            HashKey::from_datum(&Datum::Int8(1))
+        );
+        assert_eq!(
+            HashKey::from_datum(&Datum::Float8(0.0)),
+            HashKey::from_datum(&Datum::Float8(-0.0))
+        );
+        assert_ne!(
+            HashKey::from_datum(&Datum::Text("1".into())),
+            HashKey::from_datum(&Datum::Int4(1))
+        );
+    }
+
+    #[test]
+    fn project_layout_resolves_output_expressions() {
+        let target = rusty_planner::query::TargetEntry {
+            resno: 1,
+            name: "sum".into(),
+            expr: Expr::Op {
+                op: OpKind::Add,
+                left: Box::new(var(1, "id", OID_INT4)),
+                right: Box::new(Expr::Const(Const {
+                    value: ConstValue::Number("1".into()),
+                    const_type: OID_INT4,
+                })),
+                result_type: OID_INT4,
+            },
+        };
+        let layout = Layout::from_project(
+            &[PlanColumn::new("sum", OID_INT4)],
+            std::slice::from_ref(&target),
+        );
+        assert_eq!(layout.resolve(&target.expr), Some(0));
+    }
+
+    #[test]
+    fn sort_group_clause_is_just_data() {
+        let clause = SortGroupClause {
+            expr: var(1, "id", OID_INT4),
+            ascending: true,
+            nulls_first: false,
+        };
+        assert!(clause.ascending);
+        assert!(!clause.nulls_first);
+    }
+}

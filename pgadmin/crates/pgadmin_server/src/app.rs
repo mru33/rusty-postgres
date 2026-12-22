@@ -1,0 +1,433 @@
+//! The application: route table, handlers, middleware stack and server loop.
+
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::assets;
+use crate::auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
+use crate::error::{Error, Result};
+use crate::http::{Method, Request, Response, read_request};
+use crate::json::Value;
+use crate::middleware::{Csrf, Middleware, RequestId, SecurityHeaders, SessionMiddleware};
+use crate::profiles::{
+    ConnectionProfile, InMemoryProfileStore, NewProfile, PlaceholderCipher, ProfileStore,
+    SecretCipher,
+};
+use crate::router::Router;
+use crate::session::{Session, SessionStore};
+
+/// Login credentials checked by `POST /api/session`.
+#[derive(Clone)]
+pub struct Credentials {
+    /// Expected user name.
+    pub username: String,
+    /// Encoded password hash (`pbkdf2_sha256$...`).
+    pub password_hash: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Credentials {
+    /// Creates credentials from a user name and an encoded password hash.
+    pub fn new(username: impl Into<String>, password_hash: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password_hash: password_hash.into(),
+        }
+    }
+}
+
+/// Shared services used by handlers and middleware.
+pub struct AppServices {
+    /// Session storage.
+    pub sessions: Arc<SessionStore>,
+    /// Connection profile storage.
+    pub profiles: Arc<dyn ProfileStore>,
+    /// Database connector.
+    pub connector: Arc<dyn DatabaseConnector>,
+    /// Password verifier used during login.
+    pub verifier: Arc<dyn PasswordVerifier>,
+    /// Credentials to check, or `None` for the permissive login stub.
+    pub credentials: Option<Credentials>,
+    /// Instant the process started, used for uptime reporting.
+    pub started: Instant,
+}
+
+impl AppServices {
+    /// Creates the default service set: in-memory profiles, the
+    /// `rusty_client` connector, a PBKDF2 verifier and no fixed credentials.
+    pub fn new() -> Self {
+        let cipher: Arc<dyn SecretCipher> = Arc::new(PlaceholderCipher);
+        Self {
+            sessions: Arc::new(SessionStore::with_default_ttl()),
+            profiles: Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher))),
+            connector: Arc::new(PgConnector::new(cipher, ConnectorConfig::default())),
+            verifier: Arc::new(Pbkdf2Verifier::default()),
+            credentials: None,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Default for AppServices {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AppServices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppServices")
+            .field("credentials", &self.credentials)
+            .field("started", &self.started)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The HTTP application.
+pub struct App {
+    services: Arc<AppServices>,
+    router: Router<AppServices>,
+    middlewares: Vec<Box<dyn Middleware>>,
+}
+
+impl App {
+    /// Builds the app with default services and the standard middleware stack.
+    pub fn new() -> Self {
+        Self::with_services(AppServices::new())
+    }
+
+    /// Builds the app with caller-provided services.
+    pub fn with_services(services: AppServices) -> Self {
+        let mut router = Router::new();
+        router.add(Method::Get, "/", |_request, _services| {
+            Ok(Response::html(assets::INDEX_HTML))
+        });
+        router.add(Method::Get, "/static/:name", |request, _services| {
+            static_asset(request)
+        });
+        router.add(Method::Get, "/api/health", |_request, services| {
+            health(services)
+        });
+        router.add(Method::Get, "/api/status", |_request, services| {
+            status(services)
+        });
+        router.add(Method::Post, "/api/session", |request, services| {
+            login(request, services)
+        });
+        router.add(Method::Delete, "/api/session", |request, services| {
+            logout(request, services)
+        });
+        router.add(Method::Get, "/api/servers", |_request, services| {
+            list_servers(services)
+        });
+        router.add(Method::Post, "/api/servers", |request, services| {
+            create_server(request, services)
+        });
+        router.add(Method::Post, "/api/query", |request, services| {
+            run_query(request, services)
+        });
+
+        Self {
+            services: Arc::new(services),
+            router,
+            middlewares: vec![
+                Box::new(RequestId::new()),
+                Box::new(SecurityHeaders),
+                Box::new(SessionMiddleware),
+                Box::new(Csrf),
+            ],
+        }
+    }
+
+    /// Shared services backing this app.
+    pub fn services(&self) -> &Arc<AppServices> {
+        &self.services
+    }
+
+    /// Handles one parsed request, running middleware around routing.
+    pub fn handle(&self, mut request: Request) -> Response {
+        let mut short_circuit = None;
+        for middleware in &self.middlewares {
+            match middleware.request(&mut request, &self.services) {
+                Ok(Some(response)) => {
+                    short_circuit = Some(response);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    short_circuit = Some(self.error_response(error));
+                    break;
+                }
+            }
+        }
+
+        let mut response = match short_circuit {
+            Some(response) => response,
+            None => match self.router.dispatch(&mut request, &self.services) {
+                Ok(response) => response,
+                Err(error) => self.error_response(error),
+            },
+        };
+
+        for middleware in self.middlewares.iter().rev() {
+            middleware.response(&request, &mut response);
+        }
+        response
+    }
+
+    /// Handles one raw HTTP request. Returns `None` for an empty input.
+    pub fn handle_bytes(&self, raw: &[u8]) -> Option<Response> {
+        let mut cursor = std::io::Cursor::new(raw);
+        match read_request(&mut cursor) {
+            Ok(Some(request)) => Some(self.handle(request)),
+            Ok(None) => None,
+            Err(error) => Some(self.error_response(error)),
+        }
+    }
+
+    /// Builds a JSON error response and applies the security headers.
+    pub fn error_response(&self, error: Error) -> Response {
+        let mut fields = vec![
+            ("error".to_owned(), Value::from(error.message())),
+            ("status".to_owned(), Value::from(u64::from(error.status()))),
+        ];
+        if let Some(code) = error.code() {
+            fields.push(("sqlstate".to_owned(), Value::from(code)));
+        }
+        let mut response = Response::json(error.status(), &Value::object(fields));
+        for (name, value) in error.headers() {
+            response.set_header(name.clone(), value.clone());
+        }
+        for (name, value) in crate::middleware::security_headers() {
+            if !response.has_header(name) {
+                response.set_header(name, value);
+            }
+        }
+        response
+    }
+
+    /// Serves connections until the listener errors.
+    pub fn serve(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        for stream in listener.incoming() {
+            let stream = stream?;
+            let app = Arc::clone(self);
+            std::thread::spawn(move || {
+                let _ = app.handle_connection(stream);
+            });
+        }
+        Ok(())
+    }
+
+    /// Serves requests on one connection, honouring keep-alive.
+    pub fn handle_connection(&self, stream: TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let _ = stream.set_nodelay(true);
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            match read_request(&mut reader) {
+                Ok(None) => break,
+                Ok(Some(request)) => {
+                    let keep_alive = request.keep_alive();
+                    let head = request.method == Method::Head;
+                    let response = self.handle(request);
+                    response.write_to(reader.get_mut(), head, keep_alive)?;
+                    if !keep_alive {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let response = self.error_response(error);
+                    response.write_to(reader.get_mut(), false, false)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("routes", &self.router.len())
+            .field("middlewares", &self.middlewares.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn health(services: &AppServices) -> Result<Response> {
+    let value = Value::object([
+        ("status", Value::from("ok")),
+        ("version", Value::from(env!("CARGO_PKG_VERSION"))),
+        (
+            "uptime_seconds",
+            Value::from(services.started.elapsed().as_secs()),
+        ),
+    ]);
+    Ok(Response::json(200, &value))
+}
+
+fn status(services: &AppServices) -> Result<Response> {
+    let servers = services.profiles.list().len();
+    let value = Value::object([
+        ("status", Value::from("ok")),
+        ("version", Value::from(env!("CARGO_PKG_VERSION"))),
+        (
+            "uptime_seconds",
+            Value::from(services.started.elapsed().as_secs()),
+        ),
+        ("servers", Value::from(servers)),
+        ("database_connected", Value::from(false)),
+    ]);
+    Ok(Response::json(200, &value))
+}
+
+fn login(request: &Request, services: &AppServices) -> Result<Response> {
+    let body = parse_json_body(request)?;
+    let username = body.get("username").and_then(Value::as_str).unwrap_or("");
+    let password = body.get("password").and_then(Value::as_str).unwrap_or("");
+    if username.is_empty() || password.is_empty() {
+        return Err(Error::bad_request("username and password are required"));
+    }
+    if let Some(credentials) = &services.credentials {
+        let user_matches = constant_time_eq(username.as_bytes(), credentials.username.as_bytes());
+        let password_matches = services
+            .verifier
+            .verify(password, &credentials.password_hash);
+        if !(user_matches && password_matches) {
+            return Err(Error::unauthorized("invalid credentials"));
+        }
+    }
+    let session = services.sessions.create(username);
+    let cookie = session.cookie_header(services.sessions.ttl());
+    let value = Value::object([
+        ("authenticated", Value::from(true)),
+        ("csrf_token", Value::from(session.csrf.as_str())),
+        ("expires_in", Value::from(session.remaining().as_secs())),
+    ]);
+    Ok(Response::json(200, &value).header("Set-Cookie", cookie))
+}
+
+fn logout(request: &Request, services: &AppServices) -> Result<Response> {
+    if let Some(session) = &request.session {
+        services.sessions.remove(&session.token);
+    }
+    Ok(Response::empty(204).header("Set-Cookie", Session::clear_cookie_header()))
+}
+
+fn list_servers(services: &AppServices) -> Result<Response> {
+    let servers = Value::array(
+        services
+            .profiles
+            .list()
+            .iter()
+            .map(ConnectionProfile::to_json),
+    );
+    Ok(Response::json(200, &Value::object([("servers", servers)])))
+}
+
+fn create_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let body = parse_json_body(request)?;
+    let port = match body.get("port").and_then(Value::as_u64) {
+        Some(port) if (1..=65535).contains(&port) => port as u16,
+        Some(_) => return Err(Error::bad_request("port must be between 1 and 65535")),
+        None => 5432,
+    };
+    let profile = NewProfile {
+        name: required_str(&body, "name")?.to_owned(),
+        host: required_str(&body, "host")?.to_owned(),
+        port,
+        user: required_str(&body, "user")?.to_owned(),
+        database: required_str(&body, "database")?.to_owned(),
+        password: body
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|password| !password.is_empty())
+            .map(str::to_owned),
+        read_only: body
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    let stored = services.profiles.create(profile)?;
+    Ok(Response::json(201, &stored.to_json()))
+}
+
+fn run_query(request: &Request, services: &AppServices) -> Result<Response> {
+    let body = parse_json_body(request)?;
+    let server_id = body
+        .get("profile_id")
+        .and_then(profile_id)
+        .ok_or_else(|| Error::bad_request("profile_id is required"))?;
+    let sql = body
+        .get("sql")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::bad_request("sql is required"))?;
+    if sql.trim().is_empty() {
+        return Err(Error::bad_request("sql must not be empty"));
+    }
+    let profile = services
+        .profiles
+        .get(server_id)
+        .ok_or_else(|| Error::not_found("server profile not found"))?;
+    let result = services.connector.execute(&profile, sql)?;
+    Ok(Response::json(200, &result.to_json()))
+}
+
+fn profile_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+fn static_asset(request: &Request) -> Result<Response> {
+    let name = request.params.get("name").map(String::as_str).unwrap_or("");
+    let (content_type, body) =
+        assets::get(name).ok_or_else(|| Error::not_found("asset not found"))?;
+    Ok(Response::text(200, content_type, body))
+}
+
+fn parse_json_body(request: &Request) -> Result<Value> {
+    match request.content_type() {
+        Some(content_type)
+            if content_type
+                .to_ascii_lowercase()
+                .starts_with("application/json") => {}
+        Some(_) => return Err(Error::new(415, "expected application/json")),
+        None if !request.body.is_empty() => {
+            return Err(Error::new(415, "expected application/json"));
+        }
+        None => {}
+    }
+    let text = std::str::from_utf8(&request.body)
+        .map_err(|_| Error::bad_request("request body is not valid UTF-8"))?;
+    if text.is_empty() {
+        return Err(Error::bad_request("request body is required"));
+    }
+    crate::json::parse(text).map_err(|error| Error::bad_request(format!("invalid JSON: {error}")))
+}
+
+fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| Error::bad_request(format!("{key} is required")))
+}

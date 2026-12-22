@@ -1,4 +1,4 @@
-//! Constant expression evaluation for the Phase 1 executor.
+//! Constant expression evaluation for the executor.
 //!
 //! The executor understands only constant expressions: literals, arithmetic on
 //! integers and numerics, string concatenation, comparisons, `IS NULL`, a few

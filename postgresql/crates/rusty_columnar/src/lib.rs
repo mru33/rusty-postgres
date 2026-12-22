@@ -13,13 +13,22 @@
 //! * [`gorilla`]: Gorilla XOR for `f64` and `u64`;
 //! * [`fsst`]: a small FSST-style string compressor;
 //! * [`lz4`]: LZ4 block compression;
-//! * [`Codec`]: a tagged, self-describing container plus [`encode_best`].
+//! * [`Codec`]: a tagged, self-describing container plus [`encode_best`];
+//! * [`Recipe`] and [`Predicate`]: per-chunk encoding recipes and structured
+//!   predicates that can be evaluated in the encoded domain;
+//! * [`part`]: the on-disk part format (footer directory, zone maps, checksum,
+//!   delete vector) and its [`PartStats`] statistics;
+//! * [`table`]: the [`TableAm`] trait and [`ColumnarTable`], a columnar table
+//!   with a row-store front, projection, pruning and compaction.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod bitmap;
 mod bits;
+mod column;
 mod error;
+mod predicate;
 
 pub mod bitpack;
 pub mod delta;
@@ -28,10 +37,20 @@ pub mod frame;
 pub mod fsst;
 pub mod gorilla;
 pub mod lz4;
+pub mod part;
 pub mod rle;
+pub mod table;
 pub mod varint;
 
-pub use error::CodecError;
+pub use bitmap::DeleteVector;
+pub use column::{ColumnKind, Recipe, ZoneMap, ZoneValue};
+pub use error::{CodecError, TableError};
+pub use part::{ChunkDescriptor, ColumnStats, Part, PartFooter, PartStats, RowGroupDirectory};
+pub use predicate::Predicate;
+pub use table::{
+    AnalyzeStats, ColumnAnalysis, ColumnarTable, CompactionStats, Row, RowBatch, RowId,
+    ScanRequest, ScanStats, TableAm, TableOptions, TableScan, VacuumStats,
+};
 
 /// Largest number of values a decoder will materialize for one call.
 pub(crate) const MAX_VALUES: usize = 1 << 24;

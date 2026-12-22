@@ -18,8 +18,8 @@
 //! - [`session`]: in-memory sessions with `HttpOnly`/`SameSite=Strict` cookies.
 //! - [`auth`]: the [`PasswordVerifier`] trait and a local
 //!   PBKDF2-HMAC-SHA256 verifier.
-//! - [`connector`]: the [`DatabaseConnector`] seam that `rusty_client` will
-//!   implement later. The bundled [`StubConnector`] reports "not connected yet".
+//! - [`connector`]: the [`DatabaseConnector`] seam and its `rusty_client`
+//!   implementation, [`PgConnector`].
 //! - [`profiles`]: connection profiles behind a [`ProfileStore`] trait.
 //! - [`app`]: the concrete [`App`] wiring the routes and middleware together.
 //!
@@ -49,6 +49,7 @@ pub mod json;
 pub mod middleware;
 pub mod profiles;
 pub mod random;
+pub mod readonly;
 pub mod router;
 pub mod session;
 #[cfg(test)]
@@ -56,7 +57,7 @@ mod tests;
 
 pub use app::{App, AppServices, Credentials};
 pub use auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
-pub use connector::{DatabaseConnector, QueryResult, StubConnector};
+pub use connector::{ConnectorConfig, DatabaseConnector, PgConnector, QueryColumn, QueryResult};
 pub use error::{Error, Result};
 pub use http::{Method, Request, Response};
 pub use profiles::{ConnectionProfile, InMemoryProfileStore, NewProfile, ProfileStore};

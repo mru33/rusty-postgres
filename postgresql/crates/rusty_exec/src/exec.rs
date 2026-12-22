@@ -1,0 +1,393 @@
+//! The [`ExecNode`] interface, plan compilation and the [`Executor`] entry
+//! point.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rusty_catalog::Oid;
+use rusty_funcs::Registry;
+use rusty_planner::plan::{HashJoin, Plan, PlanColumn};
+use rusty_planner::query::Expr;
+use rusty_types::datum::Datum;
+
+use crate::error::ExecError;
+use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
+use crate::operators;
+use crate::provider::{InMemoryTable, TableProvider, TableSink};
+use crate::vector::Batch;
+
+/// The default target batch size: 1024 rows.
+pub const DEFAULT_BATCH_SIZE: usize = 1024;
+
+/// Runtime knobs for an [`Executor`].
+#[derive(Clone, Debug)]
+pub struct ExecConfig {
+    /// Target number of rows per batch. `1` is row mode.
+    pub batch_size: usize,
+    /// `work_mem`-style byte budget for blocking operators. `None` means
+    /// unlimited.
+    pub work_mem: Option<usize>,
+}
+
+impl ExecConfig {
+    /// Returns a configuration in row mode (batch size 1).
+    #[must_use]
+    pub fn row_mode() -> Self {
+        Self {
+            batch_size: 1,
+            work_mem: None,
+        }
+    }
+
+    /// Returns a configuration with the given batch size.
+    #[must_use]
+    pub fn with_batch_size(batch_size: usize) -> Self {
+        Self {
+            batch_size,
+            work_mem: None,
+        }
+    }
+
+    /// Returns a configuration with the given memory budget.
+    #[must_use]
+    pub fn with_work_mem(mut self, work_mem: usize) -> Self {
+        self.work_mem = Some(work_mem);
+        self
+    }
+}
+
+impl Default for ExecConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_BATCH_SIZE,
+            work_mem: None,
+        }
+    }
+}
+
+/// A pull-based execution node.
+///
+/// [`next_batch`](ExecNode::next_batch) returns the next batch, `None` when the
+/// node is exhausted, or an error. After an error the node is considered
+/// finished; callers must not call it again.
+///
+/// The interface is intentionally minimal so the future push-based pipeline
+/// can wrap any node: a push adapter repeatedly calls `next_batch` and forwards
+/// each batch to a downstream consumer. Blocking nodes (sort, hash join,
+/// aggregation) buffer their input internally regardless of which direction
+/// the pipeline runs.
+pub trait ExecNode {
+    /// Returns the schema of the batches this node produces.
+    fn schema(&self) -> &[PlanColumn];
+
+    /// Produces the next batch, or `None` when exhausted.
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>>;
+}
+
+/// A compiled and configured query executor.
+///
+/// Tables are resolved by relation OID: register a [`TableProvider`] for scans
+/// and a [`TableSink`] for modifications. The same underlying table can be
+/// registered as both (see [`Executor::add_in_memory_table`]).
+pub struct Executor {
+    providers: HashMap<u32, Rc<dyn TableProvider>>,
+    sinks: HashMap<u32, Rc<RefCell<dyn TableSink>>>,
+    registry: Rc<Registry>,
+    config: ExecConfig,
+    params: Vec<Datum>,
+}
+
+impl Executor {
+    /// Creates an executor with the built-in function registry and default
+    /// configuration.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_config(ExecConfig::default())
+    }
+
+    /// Creates an executor with an explicit configuration.
+    #[must_use]
+    pub fn with_config(config: ExecConfig) -> Self {
+        Self {
+            providers: HashMap::new(),
+            sinks: HashMap::new(),
+            registry: Rc::new(Registry::bootstrap()),
+            config,
+            params: Vec::new(),
+        }
+    }
+
+    /// Returns the current configuration.
+    #[must_use]
+    pub fn config(&self) -> &ExecConfig {
+        &self.config
+    }
+
+    /// Replaces the configuration.
+    pub fn set_config(&mut self, config: ExecConfig) {
+        self.config = config;
+    }
+
+    /// Returns the function registry.
+    #[must_use]
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Replaces the function registry.
+    pub fn set_registry(&mut self, registry: Registry) {
+        self.registry = Rc::new(registry);
+    }
+
+    /// Sets the values bound to `$1`, `$2`, ... (in order).
+    pub fn set_params(&mut self, params: Vec<Datum>) {
+        self.params = params;
+    }
+
+    /// Registers a scan source for a relation OID.
+    pub fn register_provider(&mut self, oid: Oid, provider: impl TableProvider + 'static) {
+        self.providers.insert(oid.value(), Rc::new(provider));
+    }
+
+    /// Registers a modification target for a relation OID.
+    pub fn register_sink(&mut self, oid: Oid, sink: impl TableSink + 'static) {
+        self.sinks.insert(oid.value(), Rc::new(RefCell::new(sink)));
+    }
+
+    /// Registers an [`InMemoryTable`] as both scan source and modification
+    /// target.
+    pub fn add_in_memory_table(&mut self, oid: Oid, table: InMemoryTable) {
+        self.register_provider(oid, table.clone());
+        self.register_sink(oid, table);
+    }
+
+    /// Compiles a plan into an execution tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when a relation is not registered, an expression
+    /// cannot be resolved, or the plan is otherwise malformed.
+    pub fn compile(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
+        let compiler = Compiler {
+            providers: &self.providers,
+            sinks: &self.sinks,
+            registry: Rc::clone(&self.registry),
+            config: &self.config,
+            params: &self.params,
+        };
+        compiler.compile_plan(plan)
+    }
+
+    /// Compiles and drains `plan`, collecting every output batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised while compiling or running the
+    /// plan.
+    pub fn execute(&self, plan: &Plan) -> Result<Vec<Batch>, ExecError> {
+        let mut node = self.compile(plan)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+}
+
+impl Default for Executor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// State shared by every operator while a plan is compiled.
+pub(crate) struct Compiler<'a> {
+    providers: &'a HashMap<u32, Rc<dyn TableProvider>>,
+    sinks: &'a HashMap<u32, Rc<RefCell<dyn TableSink>>>,
+    registry: Rc<Registry>,
+    config: &'a ExecConfig,
+    params: &'a [Datum],
+}
+
+impl Compiler<'_> {
+    /// Compiles one plan node.
+    pub fn compile_plan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
+        match plan {
+            Plan::SeqScan(node) => operators::scan::compile(self, node),
+            Plan::Filter(node) => operators::filter::compile(self, node),
+            Plan::Project(node) => operators::project::compile(self, node),
+            Plan::Sort(node) => operators::sort::compile(self, node),
+            Plan::Limit(node) => operators::limit::compile(self, node),
+            Plan::NestedLoopJoin(node) => operators::join::compile_nested_loop(self, node),
+            Plan::HashJoin(node) => operators::join::compile_hash(self, node),
+            Plan::HashAggregate(node) => operators::aggregate::compile(self, node),
+            Plan::Result(node) => operators::result::compile(self, node),
+            Plan::Values(node) => operators::values::compile(self, node),
+            Plan::Insert(node) => operators::dml::compile_insert(self, node),
+            Plan::Update(node) => operators::dml::compile_update(self, node),
+            Plan::Delete(node) => operators::dml::compile_delete(self, node),
+        }
+    }
+
+    /// Compiles an expression against a layout.
+    pub fn expr(&self, layout: &Layout, expr: &Expr) -> Result<CompiledExpr, ExecError> {
+        ExprCompiler::new(layout, Rc::clone(&self.registry), self.params).compile(expr)
+    }
+
+    /// Compiles an aggregate call against a layout.
+    pub fn aggregate(
+        &self,
+        layout: &Layout,
+        aggregate: &rusty_planner::query::AggregateExpr,
+    ) -> Result<CompiledAggregate, ExecError> {
+        ExprCompiler::new(layout, Rc::clone(&self.registry), self.params)
+            .compile_aggregate(aggregate)
+    }
+
+    /// Returns the configured batch size, at least 1.
+    pub fn batch_size(&self) -> usize {
+        self.config.batch_size.max(1)
+    }
+
+    /// Returns the configured memory budget.
+    pub fn work_mem(&self) -> Option<usize> {
+        self.config.work_mem
+    }
+
+    /// Returns the function registry shared with compiled expressions.
+    pub fn registry(&self) -> Rc<Registry> {
+        Rc::clone(&self.registry)
+    }
+
+    /// Looks up a registered scan source.
+    pub fn provider(&self, oid: Oid) -> Result<Rc<dyn TableProvider>, ExecError> {
+        self.providers.get(&oid.value()).cloned().ok_or_else(|| {
+            ExecError::Plan(format!("no table provider registered for relation {oid}"))
+        })
+    }
+
+    /// Looks up a registered modification target.
+    pub fn sink(&self, oid: Oid) -> Result<Rc<RefCell<dyn TableSink>>, ExecError> {
+        self.sinks
+            .get(&oid.value())
+            .cloned()
+            .ok_or_else(|| ExecError::Plan(format!("no table sink registered for relation {oid}")))
+    }
+
+    /// Computes the layout a plan node's output exposes to its parent.
+    pub fn layout_of(&self, plan: &Plan) -> Result<Layout, ExecError> {
+        match plan {
+            Plan::SeqScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
+            Plan::Filter(node) => self.layout_of(&node.input),
+            Plan::Project(node) => Ok(Layout::from_project(&node.schema, &node.target_list)),
+            Plan::Sort(node) => self.layout_of(&node.input),
+            Plan::Limit(node) => self.layout_of(&node.input),
+            Plan::NestedLoopJoin(node) => Ok(Layout::concat(
+                &self.layout_of(&node.left)?,
+                &self.layout_of(&node.right)?,
+            )),
+            Plan::HashJoin(node) => {
+                let (build_first, _) = self.hash_join_order(node)?;
+                let build = self.layout_of(&node.build)?;
+                let probe = self.layout_of(&node.probe)?;
+                Ok(if build_first {
+                    Layout::concat(&build, &probe)
+                } else {
+                    Layout::concat(&probe, &build)
+                })
+            }
+            Plan::HashAggregate(node) => Ok(Layout::from_aggregate(
+                &node.schema,
+                &node.group_by,
+                &node.aggregates,
+            )),
+            Plan::Result(_) => Ok(Layout::empty()),
+            Plan::Values(_) => Ok(Layout::empty()),
+            Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
+            Plan::Update(node) => self.layout_of(&node.input),
+            Plan::Delete(node) => self.layout_of(&node.input),
+        }
+    }
+
+    /// Determines the output column order of a hash join from its schema.
+    ///
+    /// Returns `(build_first, output_layout)`. The planner may swap build and
+    /// probe for cost reasons while the output schema keeps the syntactic
+    /// left-then-right order, so the executor matches the schema against both
+    /// orders.
+    pub fn hash_join_order(&self, node: &HashJoin) -> Result<(bool, Layout), ExecError> {
+        let build = self.layout_of(&node.build)?;
+        let probe = self.layout_of(&node.probe)?;
+        if schema_matches(
+            &self.schema_of_layout(&build),
+            &self.schema_of_layout(&probe),
+            &node.schema,
+        ) {
+            Ok((true, Layout::concat(&build, &probe)))
+        } else if schema_matches(
+            &self.schema_of_layout(&probe),
+            &self.schema_of_layout(&build),
+            &node.schema,
+        ) {
+            Ok((false, Layout::concat(&probe, &build)))
+        } else {
+            Err(ExecError::Plan(
+                "hash join schema does not match either build/probe order".into(),
+            ))
+        }
+    }
+
+    /// Renders a layout as plan columns (names and types only).
+    fn schema_of_layout(&self, layout: &Layout) -> Vec<PlanColumn> {
+        layout.as_plan_columns()
+    }
+}
+
+/// Returns `true` when `first ++ second` equals `expected` column by column.
+fn schema_matches(first: &[PlanColumn], second: &[PlanColumn], expected: &[PlanColumn]) -> bool {
+    first.len() + second.len() == expected.len()
+        && first
+            .iter()
+            .chain(second)
+            .zip(expected)
+            .all(|(actual, expected)| {
+                actual.name == expected.name && actual.type_oid == expected.type_oid
+            })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecConfig, Executor, schema_matches};
+    use rusty_planner::plan::PlanColumn;
+    use rusty_types::oid::{OID_INT4, OID_TEXT};
+
+    #[test]
+    fn config_defaults_and_row_mode() {
+        assert_eq!(ExecConfig::default().batch_size, super::DEFAULT_BATCH_SIZE);
+        assert_eq!(ExecConfig::row_mode().batch_size, 1);
+        assert_eq!(
+            ExecConfig::with_batch_size(64).with_work_mem(1024).work_mem,
+            Some(1024)
+        );
+    }
+
+    #[test]
+    fn executor_has_a_bootstrap_registry() {
+        let executor = Executor::new();
+        assert!(!executor.registry().is_empty());
+        assert!(executor.config().work_mem.is_none());
+    }
+
+    #[test]
+    fn schema_matching_is_order_sensitive() {
+        let left = [PlanColumn::new("a", OID_INT4)];
+        let right = [PlanColumn::new("b", OID_TEXT)];
+        let expected = [
+            PlanColumn::new("a", OID_INT4),
+            PlanColumn::new("b", OID_TEXT),
+        ];
+        assert!(schema_matches(&left, &right, &expected));
+        assert!(!schema_matches(&right, &left, &expected));
+    }
+}

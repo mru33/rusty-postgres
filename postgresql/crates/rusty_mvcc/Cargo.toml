@@ -1,0 +1,10 @@
+[package]
+name = "rusty_mvcc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Multi-version concurrency control, transaction ids and the commit log for Rusty PostgreSQL."
+
+[dependencies]
+rusty_storage = { path = "../rusty_storage" }

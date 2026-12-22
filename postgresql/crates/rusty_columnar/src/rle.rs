@@ -26,10 +26,11 @@ pub fn encode(values: &[u64]) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
-/// Decodes data produced by [`encode`].
-pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
-    let mut out = Vec::new();
+/// Decodes the `(value, run length)` pairs without expanding them.
+pub fn decode_runs(input: &[u8]) -> Result<Vec<(u64, u64)>, CodecError> {
+    let mut runs = Vec::new();
     let mut position = 0;
+    let mut total = 0u64;
     while position < input.len() {
         let (value, used) = decode_u64(&input[position..])?;
         position += used;
@@ -38,12 +39,24 @@ pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
         if run == 0 {
             return Err(CodecError::corrupt("zero-length run"));
         }
-        let run = usize::try_from(run).map_err(|_| CodecError::TooLarge)?;
-        let total = out.len().checked_add(run).ok_or(CodecError::TooLarge)?;
-        if total > crate::MAX_VALUES {
+        total = total.checked_add(run).ok_or(CodecError::TooLarge)?;
+        if total > crate::MAX_VALUES as u64 {
             return Err(CodecError::TooLarge);
         }
-        out.resize(total, value);
+        runs.push((value, run));
+    }
+    Ok(runs)
+}
+
+/// Decodes data produced by [`encode`].
+pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
+    let runs = decode_runs(input)?;
+    let total: usize = runs.iter().map(|&(_, run)| run as usize).sum();
+    let mut out = Vec::with_capacity(total);
+    for (value, run) in runs {
+        for _ in 0..run {
+            out.push(value);
+        }
     }
     Ok(out)
 }

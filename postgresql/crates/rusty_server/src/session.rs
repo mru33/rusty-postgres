@@ -7,7 +7,7 @@
 //!
 //! ## Authentication
 //!
-//! This phase uses **trust** authentication, and only for local connections:
+//! The server uses **trust** authentication, and only for local connections:
 //! the Unix socket, or a TCP peer whose address is a loopback address. A
 //! non-loopback TCP connection is refused with a `FATAL` error because TLS is
 //! not implemented yet. This is insecure by design outside loopback and must

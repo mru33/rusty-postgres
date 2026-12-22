@@ -1,0 +1,13 @@
+[package]
+name = "rusty_heap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The row-store heap table access method for Rusty PostgreSQL."
+
+[dependencies]
+rusty_mvcc = { path = "../rusty_mvcc" }
+rusty_storage = { path = "../rusty_storage" }
+rusty_types = { path = "../rusty_types" }
+rusty_wal = { path = "../rusty_wal" }

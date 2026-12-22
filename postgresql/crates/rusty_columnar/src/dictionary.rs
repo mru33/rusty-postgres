@@ -35,8 +35,11 @@ pub fn encode(values: &[u64]) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
-/// Decodes data produced by [`encode`].
-pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
+/// Decodes the dictionary and the code stream without expanding the codes.
+///
+/// This lets a caller filter dictionary entries once instead of materializing
+/// every value, which is what the columnar AM does before assembling rows.
+pub fn decode_entries(input: &[u8]) -> Result<(Vec<u64>, Vec<u64>), CodecError> {
     let (dictionary_len, mut position) = decode_u64(input)?;
     let dictionary_len = usize::try_from(dictionary_len).map_err(|_| CodecError::TooLarge)?;
     if dictionary_len > crate::MAX_VALUES {
@@ -60,6 +63,12 @@ pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
     if codes.iter().any(|&code| code as usize >= dictionary.len()) {
         return Err(CodecError::corrupt("dictionary code out of range"));
     }
+    Ok((dictionary, codes))
+}
+
+/// Decodes data produced by [`encode`].
+pub fn decode(input: &[u8]) -> Result<Vec<u64>, CodecError> {
+    let (dictionary, codes) = decode_entries(input)?;
     Ok(codes
         .into_iter()
         .map(|code| dictionary[code as usize])

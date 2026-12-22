@@ -16,6 +16,12 @@
 //! * [`diff`] - an in-house unified diff generator.
 //! * [`runner`] - corpus discovery, parallel execution, comparison against
 //!   expected files, capture mode and differential-oracle mode.
+//! * [`schedule`] - `pg_regress` schedule parsing (groups, ignores, setup
+//!   ordering).
+//! * [`expected`] - expected-file resolution with `resultmap` and numbered
+//!   alternatives.
+//! * [`pg_regress`] - stateful schedule execution against one database, with
+//!   pg_regress-compatible psql invocations.
 //! * [`cli`] - the hand-rolled argument parser used by `rusty_regress`.
 //!
 //! # Example
@@ -41,5 +47,8 @@
 pub mod cli;
 pub mod command;
 pub mod diff;
+pub mod expected;
 pub mod normalize;
+pub mod pg_regress;
 pub mod runner;
+pub mod schedule;

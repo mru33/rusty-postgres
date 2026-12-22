@@ -6,3 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rusty_client = { path = "../../../postgresql/crates/rusty_client" }
+
+[dev-dependencies]
+rusty_pgwire = { path = "../../../postgresql/crates/rusty_pgwire" }

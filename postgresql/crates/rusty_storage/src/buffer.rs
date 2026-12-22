@@ -4,19 +4,25 @@
 //! to stay resident pins it; the clock sweep only reuses slots with a pin count
 //! of zero, giving recently used pages a second chance via a usage counter.
 //!
-//! Synchronisation currently uses a single [`Mutex`]. This is deliberately
-//! simple: a custom LWLock (shared/exclusive, with per-buffer locks) replaces it
-//! later without changing the public API.
+//! Synchronisation uses [`Latch`](crate::latch::Latch), an atomic
+//! reader/writer latch with a writer-preferring fairness policy. The public API
+//! is the same as with the previous mutex-based pool.
 //!
 //! Dirty pages are never silently dropped. When the sweep evicts a dirty
 //! buffer it moves it to a write-back queue, and [`BufferPool::flush`] sends
 //! both resident dirty pages and queued pages to a caller-supplied writer.
+//! With a [`WalWriterHandle`] installed, every dirty page is preceded by a
+//! durable WAL record (or a flushed registered LSN), so the write-ahead rule
+//! holds even across a crash.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use crate::error::StorageError;
+use crate::failpoint::{Failpoint, FailpointKind};
+use crate::latch::{Latch, LatchWriteGuard};
 use crate::page::Page;
+use crate::wal::WalWriterHandle;
 
 /// Number of clock-sweep "second chances" a buffer gets after use.
 pub const USAGE_MAX: u32 = 5;
@@ -70,6 +76,14 @@ struct BufferSlot {
     usage_count: u32,
     pin_count: u32,
     dirty: bool,
+    lsn: u64,
+}
+
+#[derive(Debug)]
+struct WritebackEntry {
+    tag: BufferTag,
+    page: Page,
+    lsn: u64,
 }
 
 #[derive(Debug)]
@@ -77,8 +91,11 @@ struct PoolInner {
     slots: Vec<BufferSlot>,
     index: HashMap<BufferTag, usize>,
     clock_hand: usize,
-    writeback: VecDeque<(BufferTag, Page)>,
+    writeback: VecDeque<WritebackEntry>,
     stats: BufferStats,
+    wal: Option<WalWriterHandle>,
+    failpoint: Option<Arc<dyn Failpoint>>,
+    last_checkpoint: Option<Checkpoint>,
 }
 
 impl PoolInner {
@@ -103,16 +120,17 @@ impl PoolInner {
             }
             let evicted = slot.tag.take();
             let dirty_page = if slot.dirty {
-                Some(slot.page.clone())
+                Some((slot.page.clone(), slot.lsn))
             } else {
                 None
             };
             slot.dirty = false;
+            slot.lsn = 0;
 
             if let Some(tag) = evicted {
                 self.index.remove(&tag);
-                if let Some(page) = dirty_page {
-                    self.writeback.push_back((tag, page));
+                if let Some((page, lsn)) = dirty_page {
+                    self.writeback.push_back(WritebackEntry { tag, page, lsn });
                 }
                 self.stats.evictions += 1;
             }
@@ -122,10 +140,21 @@ impl PoolInner {
     }
 }
 
+/// Result of a [`BufferPool::checkpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// LSN from which recovery must replay after a crash.
+    pub redo_lsn: u64,
+    /// Durable WAL LSN when the checkpoint finished.
+    pub end_lsn: u64,
+    /// Number of pages written by this checkpoint.
+    pub flushed: usize,
+}
+
 /// A fixed-capacity cache of pages.
 #[derive(Debug)]
 pub struct BufferPool {
-    inner: Mutex<PoolInner>,
+    inner: Latch<PoolInner>,
     capacity: usize,
 }
 
@@ -143,25 +172,54 @@ impl BufferPool {
                 usage_count: 0,
                 pin_count: 0,
                 dirty: false,
+                lsn: 0,
             })
             .collect();
         Self {
-            inner: Mutex::new(PoolInner {
+            inner: Latch::new(PoolInner {
                 slots,
                 index: HashMap::new(),
                 clock_hand: 0,
                 writeback: VecDeque::new(),
                 stats: BufferStats::default(),
+                wal: None,
+                failpoint: None,
+                last_checkpoint: None,
             }),
             capacity,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, PoolInner> {
-        // A panic in another thread must not make the pool unusable.
+    /// Installs a WAL handle used to enforce the write-ahead rule.
+    #[must_use]
+    pub fn with_wal(self, wal: WalWriterHandle) -> Self {
+        self.inner.write().wal = Some(wal);
+        self
+    }
+
+    /// Installs or clears the crash-simulation hook.
+    pub fn set_failpoint(&self, failpoint: Option<Arc<dyn Failpoint>>) {
+        self.inner.write().failpoint = failpoint;
+    }
+
+    /// Returns the durable WAL LSN, or zero without a WAL.
+    #[must_use]
+    pub fn wal_durable_lsn(&self) -> u64 {
         self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read()
+            .wal
+            .as_ref()
+            .map_or(0, WalWriterHandle::durable_lsn)
+    }
+
+    /// Returns the last recorded checkpoint.
+    #[must_use]
+    pub fn last_checkpoint(&self) -> Option<Checkpoint> {
+        self.inner.read().last_checkpoint
+    }
+
+    fn lock(&self) -> LatchWriteGuard<'_, PoolInner> {
+        self.inner.write()
     }
 
     /// Returns the configured capacity.
@@ -238,6 +296,7 @@ impl BufferPool {
             slot.usage_count = USAGE_MAX;
             slot.pin_count = 1;
             slot.dirty = false;
+            slot.lsn = slot.page.lsn();
         }
         inner.index.insert(tag, index);
         Ok(BufferId(index))
@@ -260,6 +319,7 @@ impl BufferPool {
             slot.dirty = true;
             slot.usage_count = USAGE_MAX;
             slot.pin_count += 1;
+            slot.lsn = slot.page.lsn();
             return Ok(BufferId(index));
         }
         let index = inner.evict_one()?;
@@ -270,8 +330,35 @@ impl BufferPool {
             slot.usage_count = USAGE_MAX;
             slot.pin_count = 1;
             slot.dirty = true;
+            slot.lsn = slot.page.lsn();
         }
         inner.index.insert(tag, index);
+        Ok(BufferId(index))
+    }
+
+    /// Marks a resident buffer dirty and records the WAL LSN that must be
+    /// durable before it can be written back.
+    ///
+    /// This is the normal path for a page changed by a logged operation: the
+    /// caller appends the WAL record, then registers its end LSN here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Corrupt`] when `tag` is not resident.
+    pub fn register_dirty(&self, tag: BufferTag, lsn: u64) -> Result<BufferId, StorageError> {
+        let mut inner = self.lock();
+        let index = *inner.index.get(&tag).ok_or_else(|| {
+            StorageError::Corrupt(format!(
+                "cannot register a WAL record for non-resident tag {tag:?}"
+            ))
+        })?;
+        let slot = &mut inner.slots[index];
+        slot.dirty = true;
+        slot.lsn = lsn;
+        if slot.page.lsn() < lsn {
+            slot.page.set_lsn(lsn);
+        }
+        slot.usage_count = USAGE_MAX;
         Ok(BufferId(index))
     }
 
@@ -388,38 +475,101 @@ impl BufferPool {
 
     /// Writes back every dirty buffer and queued page through `writer`.
     ///
-    /// `writer` runs with the pool lock held and must not re-enter the pool.
-    /// Returns the number of pages written.
+    /// Queued pages are written before resident pages: the queue holds older
+    /// versions that were evicted earlier, so writing them first preserves the
+    /// final order of versions for a tag.
+    ///
+    /// With a WAL installed, each page's registered LSN (or a freshly appended
+    /// full-page image) is flushed before `writer` runs. `writer` runs with the
+    /// pool latch held and must not re-enter the pool. Returns the number of
+    /// pages written.
     ///
     /// # Errors
     ///
-    /// Propagates the writer's error. Pages that were not written stay dirty
-    /// (or queued) so a later flush can retry them.
-    pub fn flush<F>(&self, mut writer: F) -> Result<usize, StorageError>
+    /// Propagates the writer's or WAL's error. Pages that were not written stay
+    /// dirty (or queued) so a later flush can retry them.
+    pub fn flush<F>(&self, writer: F) -> Result<usize, StorageError>
     where
         F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
     {
         let mut inner = self.lock();
+        Self::flush_inner(&mut inner, writer)
+    }
+
+    /// Flushes every dirty buffer, then records the redo LSN.
+    ///
+    /// `redo_lsn` is the durable WAL position when the checkpoint started, so
+    /// recovery can replay everything after it. The checkpoint is only recorded
+    /// when the flush and the simulated fsync barrier both succeed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the writer's, WAL's or failpoint's error.
+    pub fn checkpoint<F>(&self, writer: F) -> Result<Checkpoint, StorageError>
+    where
+        F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
+    {
+        let mut inner = self.lock();
+        let redo_lsn = inner.wal.as_ref().map_or(0, WalWriterHandle::durable_lsn);
+        let flushed = Self::flush_inner(&mut inner, writer)?;
+        hit_failpoint(inner.failpoint.as_deref(), FailpointKind::DuringFsync)?;
+        let end_lsn = inner.wal.as_ref().map_or(0, WalWriterHandle::durable_lsn);
+        let checkpoint = Checkpoint {
+            redo_lsn,
+            end_lsn,
+            flushed,
+        };
+        inner.last_checkpoint = Some(checkpoint);
+        Ok(checkpoint)
+    }
+
+    fn flush_inner<F>(inner: &mut PoolInner, mut writer: F) -> Result<usize, StorageError>
+    where
+        F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
+    {
+        let wal = inner.wal.clone();
+        let failpoint = inner.failpoint.clone();
+        let wal_ref = wal.as_ref();
+        let failpoint_ref = failpoint.as_deref();
         let mut flushed = 0;
-        for index in 0..inner.slots.len() {
-            let Some(tag) = inner.slots[index].tag else {
-                continue;
-            };
-            if !inner.slots[index].dirty {
-                continue;
+
+        while let Some(mut entry) = inner.writeback.pop_front() {
+            if let Err(err) = prepare_wal(
+                wal_ref,
+                failpoint_ref,
+                entry.tag,
+                &mut entry.page,
+                &mut entry.lsn,
+            ) {
+                inner.writeback.push_front(entry);
+                return Err(err);
             }
-            writer(tag, &inner.slots[index].page)?;
-            inner.slots[index].dirty = false;
-            flushed += 1;
-        }
-        while let Some((tag, page)) = inner.writeback.pop_front() {
-            match writer(tag, &page) {
+            if let Err(err) = hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite) {
+                inner.writeback.push_front(entry);
+                return Err(err);
+            }
+            match writer(entry.tag, &entry.page) {
                 Ok(()) => flushed += 1,
                 Err(err) => {
-                    inner.writeback.push_front((tag, page));
+                    inner.writeback.push_front(entry);
                     return Err(err);
                 }
             }
+        }
+
+        for index in 0..inner.slots.len() {
+            let slot = &mut inner.slots[index];
+            let Some(tag) = slot.tag else {
+                continue;
+            };
+            if !slot.dirty {
+                continue;
+            }
+            prepare_wal(wal_ref, failpoint_ref, tag, &mut slot.page, &mut slot.lsn)?;
+            hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite)?;
+            writer(tag, &slot.page)?;
+            slot.dirty = false;
+            flushed += 1;
         }
         Ok(flushed)
     }
@@ -430,32 +580,80 @@ impl BufferPool {
     ///
     /// # Errors
     ///
-    /// Propagates the writer's error, leaving the page dirty or queued.
+    /// Propagates the writer's or WAL's error, leaving the page dirty or
+    /// queued.
     pub fn flush_one<F>(&self, tag: BufferTag, writer: F) -> Result<bool, StorageError>
     where
         F: FnOnce(BufferTag, &Page) -> Result<(), StorageError>,
     {
         let mut inner = self.lock();
+        let wal = inner.wal.clone();
+        let failpoint = inner.failpoint.clone();
+        let wal_ref = wal.as_ref();
+        let failpoint_ref = failpoint.as_deref();
         if let Some(&index) = inner.index.get(&tag) {
-            if inner.slots[index].dirty {
-                writer(tag, &inner.slots[index].page)?;
-                inner.slots[index].dirty = false;
-                return Ok(true);
+            let slot = &mut inner.slots[index];
+            if !slot.dirty {
+                return Ok(false);
             }
-            return Ok(false);
+            prepare_wal(wal_ref, failpoint_ref, tag, &mut slot.page, &mut slot.lsn)?;
+            hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite)?;
+            writer(tag, &slot.page)?;
+            slot.dirty = false;
+            return Ok(true);
         }
-        if let Some(position) = inner
-            .writeback
-            .iter()
-            .position(|(queued, _)| *queued == tag)
-        {
-            let page = inner.writeback[position].1.clone();
-            writer(tag, &page)?;
-            inner.writeback.remove(position);
+        if let Some(position) = inner.writeback.iter().position(|entry| entry.tag == tag) {
+            let mut entry = inner
+                .writeback
+                .remove(position)
+                .expect("the position came from the queue");
+            if let Err(err) =
+                prepare_wal(wal_ref, failpoint_ref, tag, &mut entry.page, &mut entry.lsn)
+            {
+                inner.writeback.insert(position, entry);
+                return Err(err);
+            }
+            if let Err(err) = hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite) {
+                inner.writeback.insert(position, entry);
+                return Err(err);
+            }
+            if let Err(err) = writer(tag, &entry.page) {
+                inner.writeback.insert(position, entry);
+                return Err(err);
+            }
             return Ok(true);
         }
         Ok(false)
     }
+}
+
+fn hit_failpoint(
+    failpoint: Option<&dyn Failpoint>,
+    kind: FailpointKind,
+) -> Result<(), StorageError> {
+    match failpoint {
+        Some(failpoint) => failpoint.hit(kind),
+        None => Ok(()),
+    }
+}
+
+fn prepare_wal(
+    wal: Option<&WalWriterHandle>,
+    failpoint: Option<&dyn Failpoint>,
+    tag: BufferTag,
+    page: &mut Page,
+    lsn: &mut u64,
+) -> Result<(), StorageError> {
+    let Some(wal) = wal else {
+        return Ok(());
+    };
+    if *lsn == 0 {
+        let appended = wal.append_full_page_image(tag, page)?;
+        *lsn = appended;
+        page.set_lsn(appended);
+    }
+    wal.flush_upto(*lsn)?;
+    hit_failpoint(failpoint, FailpointKind::AfterWalFlush)
 }
 
 #[cfg(test)]

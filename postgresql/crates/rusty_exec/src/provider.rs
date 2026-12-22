@@ -1,0 +1,314 @@
+//! Storage interfaces used by the executor.
+//!
+//! The executor never links a particular heap or columnar store. Scans read
+//! through [`TableProvider`] and modifications write through [`TableSink`].
+//! [`InMemoryTable`] implements both over a shared `Vec<Vec<Datum>>` and is
+//! used by the tests.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rusty_planner::plan::PlanColumn;
+use rusty_types::datum::Datum;
+
+use crate::error::ExecError;
+use crate::vector::Batch;
+
+/// A cursor over the rows of a table, producing batches of a bounded size.
+pub trait TableCursor {
+    /// Returns the next batch, or `None` when the scan is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the underlying storage fails or a stored row
+    /// cannot be decoded.
+    fn next_batch(&mut self) -> Result<Option<Batch>, ExecError>;
+}
+
+/// A source of table rows for sequential scans.
+pub trait TableProvider {
+    /// Returns the relation's column definitions in storage order.
+    fn schema(&self) -> Vec<PlanColumn>;
+
+    /// Starts a sequential scan.
+    ///
+    /// `batch_size` is the executor's target batch size; a cursor may return
+    /// smaller batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the scan cannot be started.
+    fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError>;
+}
+
+/// A destination for `INSERT`, `UPDATE` and `DELETE`.
+///
+/// Rows are always full-width relation rows in [`TableSink::schema`] order.
+/// Each method returns the row(s) as the relation stored them, which is what
+/// `RETURNING` evaluates against.
+pub trait TableSink {
+    /// Returns the relation's column definitions in storage order.
+    fn schema(&self) -> Vec<PlanColumn>;
+
+    /// Inserts full-width rows and returns the stored rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] on a constraint violation or storage failure.
+    fn insert(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<Vec<Datum>>, ExecError>;
+
+    /// Replaces `old` with `new` and returns the stored row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the row does not exist or storage fails.
+    fn update(&mut self, old: &[Datum], new: Vec<Datum>) -> Result<Vec<Datum>, ExecError>;
+
+    /// Deletes `row` and returns the deleted row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the row does not exist or storage fails.
+    fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError>;
+}
+
+/// The mutable state shared by every clone of an [`InMemoryTable`].
+#[derive(Debug, Default)]
+struct TableData {
+    schema: Vec<PlanColumn>,
+    rows: Vec<Vec<Datum>>,
+}
+
+/// A simple in-memory table implementing both [`TableProvider`] and
+/// [`TableSink`].
+///
+/// Clones share the same rows, so the same table can be registered as a scan
+/// source and as a modification target.
+#[derive(Clone, Debug, Default)]
+pub struct InMemoryTable {
+    inner: Rc<RefCell<TableData>>,
+}
+
+impl InMemoryTable {
+    /// Creates an empty table with the given schema.
+    #[must_use]
+    pub fn new(schema: Vec<PlanColumn>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(TableData {
+                schema,
+                rows: Vec::new(),
+            })),
+        }
+    }
+
+    /// Creates a table pre-filled with rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::InvalidBatch`] when a row's width does not match
+    /// the schema.
+    pub fn from_rows(schema: Vec<PlanColumn>, rows: Vec<Vec<Datum>>) -> Result<Self, ExecError> {
+        let table = Self::new(schema);
+        {
+            let mut data = table.inner.borrow_mut();
+            for (index, row) in rows.into_iter().enumerate() {
+                if row.len() != data.schema.len() {
+                    return Err(ExecError::InvalidBatch(format!(
+                        "row {index} has {} values but the table has {} columns",
+                        row.len(),
+                        data.schema.len()
+                    )));
+                }
+                data.rows.push(row);
+            }
+        }
+        Ok(table)
+    }
+
+    /// Returns a snapshot of the stored rows.
+    #[must_use]
+    pub fn rows(&self) -> Vec<Vec<Datum>> {
+        self.inner.borrow().rows.clone()
+    }
+
+    /// Appends one full-width row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::InvalidBatch`] when the row width does not match
+    /// the schema.
+    pub fn push(&self, row: Vec<Datum>) -> Result<(), ExecError> {
+        let mut data = self.inner.borrow_mut();
+        if row.len() != data.schema.len() {
+            return Err(ExecError::InvalidBatch(format!(
+                "row has {} values but the table has {} columns",
+                row.len(),
+                data.schema.len()
+            )));
+        }
+        data.rows.push(row);
+        Ok(())
+    }
+}
+
+/// The cursor returned by [`InMemoryTable::scan`].
+struct InMemoryCursor {
+    rows: Vec<Vec<Datum>>,
+    types: Vec<u32>,
+    position: usize,
+    batch_size: usize,
+}
+
+impl TableCursor for InMemoryCursor {
+    fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        if self.position >= self.rows.len() {
+            return Ok(None);
+        }
+        let end = self
+            .position
+            .saturating_add(self.batch_size.max(1))
+            .min(self.rows.len());
+        let batch = Batch::from_rows(&self.rows[self.position..end], &self.types)?;
+        self.position = end;
+        Ok(Some(batch))
+    }
+}
+
+impl TableProvider for InMemoryTable {
+    fn schema(&self) -> Vec<PlanColumn> {
+        self.inner.borrow().schema.clone()
+    }
+
+    fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
+        let data = self.inner.borrow();
+        Ok(Box::new(InMemoryCursor {
+            rows: data.rows.clone(),
+            types: data.schema.iter().map(|column| column.type_oid).collect(),
+            position: 0,
+            batch_size,
+        }))
+    }
+}
+
+impl TableSink for InMemoryTable {
+    fn schema(&self) -> Vec<PlanColumn> {
+        self.inner.borrow().schema.clone()
+    }
+
+    fn insert(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let mut data = self.inner.borrow_mut();
+        let mut stored = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != data.schema.len() {
+                return Err(ExecError::InvalidBatch(format!(
+                    "inserted row has {} values but the table has {} columns",
+                    row.len(),
+                    data.schema.len()
+                )));
+            }
+            data.rows.push(row.clone());
+            stored.push(row.clone());
+        }
+        Ok(stored)
+    }
+
+    fn update(&mut self, old: &[Datum], new: Vec<Datum>) -> Result<Vec<Datum>, ExecError> {
+        let mut data = self.inner.borrow_mut();
+        if new.len() != data.schema.len() {
+            return Err(ExecError::InvalidBatch(format!(
+                "updated row has {} values but the table has {} columns",
+                new.len(),
+                data.schema.len()
+            )));
+        }
+        let position = data
+            .rows
+            .iter()
+            .position(|row| row == old)
+            .ok_or_else(|| ExecError::Plan("updated row does not exist".into()))?;
+        data.rows[position].clone_from(&new);
+        Ok(new)
+    }
+
+    fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        let mut data = self.inner.borrow_mut();
+        let position = data
+            .rows
+            .iter()
+            .position(|stored| stored == row)
+            .ok_or_else(|| ExecError::Plan("deleted row does not exist".into()))?;
+        Ok(data.rows.remove(position))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InMemoryTable, TableProvider, TableSink};
+    use rusty_planner::plan::PlanColumn;
+    use rusty_types::datum::Datum;
+    use rusty_types::oid::{OID_INT4, OID_TEXT};
+
+    fn table() -> InMemoryTable {
+        InMemoryTable::from_rows(
+            vec![
+                PlanColumn::new("id", OID_INT4),
+                PlanColumn::new("name", OID_TEXT),
+            ],
+            vec![
+                vec![Datum::Int4(1), Datum::Text("a".into())],
+                vec![Datum::Int4(2), Datum::Null],
+                vec![Datum::Int4(3), Datum::Text("c".into())],
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scan_returns_batches_of_the_requested_size() {
+        let table = table();
+        let mut cursor = table.scan(2).unwrap();
+        let first = cursor.next_batch().unwrap().unwrap();
+        assert_eq!(first.len(), 2);
+        let second = cursor.next_batch().unwrap().unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(cursor.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn insert_update_delete_share_state() {
+        let table = table();
+        let mut sink = table.clone();
+        let inserted = sink
+            .insert(&[vec![Datum::Int4(4), Datum::Text("d".into())]])
+            .unwrap();
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(table.rows().len(), 4);
+
+        let old = vec![Datum::Int4(4), Datum::Text("d".into())];
+        let new = vec![Datum::Int4(4), Datum::Text("changed".into())];
+        let updated = sink.update(&old, new.clone()).unwrap();
+        assert_eq!(updated, new);
+
+        let deleted = sink.delete(&new).unwrap();
+        assert_eq!(deleted, new);
+        assert_eq!(table.rows().len(), 3);
+    }
+
+    #[test]
+    fn delete_missing_row_is_an_error() {
+        let table = table();
+        let mut sink = table.clone();
+        let error = sink.delete(&[Datum::Int4(99)]).unwrap_err();
+        assert!(error.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn ragged_rows_are_rejected() {
+        let error = InMemoryTable::from_rows(
+            vec![PlanColumn::new("id", OID_INT4)],
+            vec![vec![Datum::Int4(1), Datum::Int4(2)]],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("columns"));
+    }
+}

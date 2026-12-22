@@ -1,6 +1,9 @@
-//! The error type shared by every codec in this crate.
+//! The error types shared by the codecs and the columnar table AM.
 
 use std::fmt;
+use std::io;
+
+use rusty_storage::StorageError;
 
 /// Errors produced while encoding or, more commonly, decoding compressed data.
 ///
@@ -40,3 +43,77 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+/// Errors returned by the columnar table access method.
+#[derive(Debug)]
+pub enum TableError {
+    /// A column codec failed to encode or decode.
+    Codec(CodecError),
+    /// The relation-file layer reported an error.
+    Storage(StorageError),
+    /// A filesystem operation failed.
+    Io(io::Error),
+    /// On-disk metadata is inconsistent or damaged.
+    Corrupt(String),
+    /// A row does not match the table's column count or column types.
+    InvalidRow(String),
+    /// A value's type cannot be stored in a column.
+    UnsupportedType(String),
+    /// A row identifier does not refer to a live row.
+    NotFound(String),
+}
+
+impl TableError {
+    /// Convenience constructor for [`TableError::Corrupt`].
+    pub fn corrupt(message: impl Into<String>) -> Self {
+        Self::Corrupt(message.into())
+    }
+
+    /// Convenience constructor for [`TableError::InvalidRow`].
+    pub fn invalid_row(message: impl Into<String>) -> Self {
+        Self::InvalidRow(message.into())
+    }
+}
+
+impl fmt::Display for TableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(err) => write!(f, "codec error: {err}"),
+            Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Corrupt(message) => write!(f, "corrupt columnar data: {message}"),
+            Self::InvalidRow(message) => write!(f, "invalid row: {message}"),
+            Self::UnsupportedType(message) => write!(f, "unsupported type: {message}"),
+            Self::NotFound(message) => write!(f, "row not found: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for TableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Codec(err) => Some(err),
+            Self::Storage(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<CodecError> for TableError {
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl From<StorageError> for TableError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+impl From<io::Error> for TableError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}

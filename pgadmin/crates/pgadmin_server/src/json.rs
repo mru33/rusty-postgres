@@ -267,7 +267,10 @@ pub fn parse(input: &str) -> Result<Value, JsonError> {
     let value = parser.value(0)?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
-        return Err(JsonError::new("trailing characters after JSON value", parser.pos));
+        return Err(JsonError::new(
+            "trailing characters after JSON value",
+            parser.pos,
+        ));
     }
     Ok(value)
 }

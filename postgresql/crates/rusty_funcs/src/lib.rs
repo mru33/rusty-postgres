@@ -1,1 +1,68 @@
+//! Built-in functions, aggregates and the registry that resolves them for
+//! Rusty PostgreSQL.
+//!
+//! The crate mirrors the parts of PostgreSQL's `pg_proc` that the executor
+//! needs:
+//!
+//! * [`FunctionDef`] is one catalog row: OID, name, argument and result type
+//!   OIDs, [`FunctionKind`], [`Volatility`], strictness and an
+//!   [`Implementation`].
+//! * [`Registry`] stores definitions and resolves a call by function name and
+//!   argument type OIDs. An exact signature match wins; otherwise the
+//!   cheapest chain of implicit casts is chosen (integer widening, then
+//!   `numeric`, then floating point, and finally `text`).
+//! * [`cast`] performs explicit conversions between the core
+//!   [`rusty_types::Datum`] types.
+//! * [`AggregateState`] is the init/accumulate/finalize state machine behind
+//!   `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` and
+//!   `string_agg`.
+//! * [`FuncError`] reports failures with PostgreSQL-style messages and
+//!   SQLSTATE codes.
+//!
+//! Scalar implementations cover integer, numeric and floating-point
+//! arithmetic (with overflow and division-by-zero checks), comparisons,
+//! boolean logic, the common text functions, and basic date/time arithmetic
+//! and field extraction.
+//!
+//! ## Example
+//!
+//! ```
+//! use rusty_funcs::Registry;
+//! use rusty_types::datum::Datum;
+//! use rusty_types::oid::OID_INT4;
+//!
+//! let registry = Registry::bootstrap();
+//! let sum = registry.call("int4pl", &[Datum::Int4(2), Datum::Int4(3)]).unwrap();
+//! assert_eq!(sum, Datum::Int4(5));
+//! assert!(registry.lookup("int4pl", &[OID_INT4, OID_INT4]).is_ok());
+//! ```
+//!
+//! ## Current gaps
+//!
+//! Window functions are recognized but not executed, `numeric` division keeps
+//! a fixed 16-digit scale rather than PostgreSQL's weight-dependent scale,
+//! and `age` approximates calendar borrowing instead of reproducing every
+//! edge case of PostgreSQL's `timestamp_age`.
 
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod aggregate;
+mod arithmetic;
+mod builtins;
+mod cast;
+mod compare;
+mod datetime;
+mod error;
+mod function;
+mod numeric_ops;
+mod oid_names;
+mod registry;
+mod text;
+
+pub use aggregate::{AggregateKind, AggregateState};
+pub use cast::cast;
+pub use error::FuncError;
+pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
+pub use oid_names::type_name;
+pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};

@@ -5,12 +5,14 @@ use std::fmt;
 /// A request-scoped error that maps to an HTTP status code.
 ///
 /// Errors carry an optional list of extra response headers (used for the
-/// `Allow` header on `405 Method Not Allowed`).
+/// `Allow` header on `405 Method Not Allowed`) and an optional PostgreSQL
+/// SQLSTATE code, which is surfaced to API clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     status: u16,
     message: String,
     headers: Vec<(String, String)>,
+    code: Option<String>,
 }
 
 impl Error {
@@ -20,6 +22,7 @@ impl Error {
             status,
             message: message.into(),
             headers: Vec::new(),
+            code: None,
         }
     }
 
@@ -53,6 +56,16 @@ impl Error {
         Self::new(500, message)
     }
 
+    /// Creates a `502 Bad Gateway` error, used for upstream database failures.
+    pub fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(502, message)
+    }
+
+    /// Creates a `504 Gateway Timeout` error.
+    pub fn gateway_timeout(message: impl Into<String>) -> Self {
+        Self::new(504, message)
+    }
+
     /// Returns the HTTP status code for this error.
     pub fn status(&self) -> u16 {
         self.status
@@ -68,9 +81,20 @@ impl Error {
         &self.headers
     }
 
+    /// Returns the PostgreSQL SQLSTATE code, when the database supplied one.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
     /// Adds an extra response header to this error.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Attaches a PostgreSQL SQLSTATE code.
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
         self
     }
 }

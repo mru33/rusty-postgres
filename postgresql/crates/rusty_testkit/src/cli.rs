@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::command::{CommandSpec, DEFAULT_OUTPUT_LIMIT};
+use crate::pg_regress::{DEFAULT_DBNAME, ScheduleConfig, default_platform};
 use crate::runner::{DifferentialConfig, RunnerConfig};
 
 /// Which kind of run was requested.
@@ -22,6 +23,31 @@ pub enum Mode {
     Capture,
     /// Compare two server commands against each other.
     Differential,
+    /// Run a pg_regress schedule against one database.
+    Schedule,
+}
+
+/// Options that only apply to `--schedule` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleOptions {
+    /// Schedule file.
+    pub schedule: PathBuf,
+    /// Directory containing `sql/`, `expected/`, `input/` and `resultmap`.
+    pub inputdir: PathBuf,
+    /// Maximum concurrent tests inside a group.
+    pub max_connections: usize,
+    /// Use an existing database instead of creating one.
+    pub use_existing: bool,
+    /// Database name (base name for a temporary database).
+    pub dbname: String,
+    /// Unsupported extension loading request.
+    pub load_extension: Option<String>,
+    /// Tests to skip.
+    pub ignores: Vec<String>,
+    /// Platform triplet for resultmap matching.
+    pub platform: String,
+    /// Write normalized outputs into the expected directory.
+    pub capture: bool,
 }
 
 /// Fully parsed command line.
@@ -47,6 +73,8 @@ pub struct Cli {
     pub timeout: Option<Duration>,
     /// Maximum captured output bytes per test.
     pub output_limit: usize,
+    /// Schedule options, present exactly when `mode` is [`Mode::Schedule`].
+    pub schedule: Option<ScheduleOptions>,
 }
 
 impl Cli {
@@ -91,6 +119,48 @@ impl Cli {
             output_limit: self.output_limit,
         })
     }
+
+    /// Build a schedule runner configuration.
+    pub fn schedule_config(&self) -> Result<ScheduleConfig, CliError> {
+        let schedule = self
+            .schedule
+            .as_ref()
+            .ok_or_else(|| CliError::new("--schedule is required"))?;
+        let command = match &self.command {
+            Some(command) => command.clone(),
+            None => CommandSpec::parse("psql \"$@\"")
+                .map_err(|error| CliError::new(error.to_string()))?,
+        };
+        let expected = self
+            .expected
+            .clone()
+            .unwrap_or_else(|| schedule.inputdir.join("expected"));
+        let actual = if schedule.capture {
+            self.actual.clone()
+        } else {
+            Some(
+                self.actual
+                    .clone()
+                    .unwrap_or_else(|| schedule.inputdir.join("results")),
+            )
+        };
+        Ok(ScheduleConfig {
+            inputdir: schedule.inputdir.clone(),
+            schedule: schedule.schedule.clone(),
+            expected,
+            actual,
+            command,
+            max_connections: schedule.max_connections,
+            timeout: self.timeout,
+            output_limit: self.output_limit,
+            capture: schedule.capture,
+            use_existing: schedule.use_existing,
+            dbname: schedule.dbname.clone(),
+            load_extension: schedule.load_extension.clone(),
+            ignores: schedule.ignores.clone(),
+            platform: schedule.platform.clone(),
+        })
+    }
 }
 
 /// What the binary should do.
@@ -99,7 +169,7 @@ pub enum Invocation {
     /// Print usage and exit successfully.
     Help,
     /// Execute a run.
-    Run(Cli),
+    Run(Box<Cli>),
 }
 
 /// A command-line error with a human-readable message.
@@ -134,20 +204,42 @@ USAGE:
     rusty_regress --corpus DIR --expected DIR --command 'CMD' [OPTIONS]
     rusty_regress --corpus DIR --expected DIR --capture --command 'CMD' [OPTIONS]
     rusty_regress --corpus DIR --diff-command 'CMD1' --diff-command2 'CMD2' [OPTIONS]
+    rusty_regress --schedule FILE [--inputdir DIR] [SCHEDULE OPTIONS]
 
-    Command templates are run through `sh -c` with the SQL file on stdin.
+    Command templates are run through `sh -c`. In schedule mode the psql
+    arguments are passed as shell positional parameters, so use
+    `--command 'psql \"$@\"'` to forward them.
 
-OPTIONS:
-    --corpus DIR          Directory containing *.sql test files (required)
-    --expected DIR        Directory containing expected *.out files
+COMMON OPTIONS:
+    --corpus DIR          Directory containing *.sql test files
+    --expected DIR        Expected-output directory
     --actual DIR          Directory for actual *.out files [default: results next to corpus]
-    --command 'CMD'       Command run once per test (regression and capture)
-    --jobs N              Number of parallel jobs [default: 1]
+    --command 'CMD'       Command run once per test (schedule default: psql \"$@\")
+    --jobs N              Parallel jobs for per-file mode [default: 1]
     --timeout SECS        Per-test timeout in seconds [default: none]
     --output-limit BYTES  Maximum captured output per test [default: 67108864]
     --capture             Write normalized outputs into --expected instead of comparing
     --diff-command 'CMD'  First server command for differential mode
     --diff-command2 'CMD' Second server command for differential mode
+
+SCHEDULE OPTIONS:
+    --schedule FILE       pg_regress schedule (parallel_schedule, serial_schedule, ...)
+    --inputdir DIR        Directory with sql/, expected/, input/ and resultmap
+                          [default: the schedule file's directory]
+    --max-connections N   Maximum tests running at once inside a group
+                          [default: --jobs, or 1]
+    --use-existing        Use --dbname instead of creating a temporary database
+    --dbname NAME         Database name [default: regression]
+    --load-extension NAME Accepted but not implemented; errors clearly if used
+    --ignore TEST         Skip TEST (repeatable)
+    --platform TRIPLET    Platform for resultmap matching
+                          [default: derived from the build target]
+
+    Schedule groups run in order. Tests inside a group run concurrently in
+    regression mode, and sequentially in --capture mode so goldens are
+    deterministic. test_setup is hoisted to run first. Without --use-existing
+    a uniquely named database is created and dropped afterwards (best effort).
+
     -h, --help            Print this help
 "
 }
@@ -168,6 +260,14 @@ where
     let mut jobs = 1usize;
     let mut timeout: Option<Duration> = None;
     let mut output_limit = DEFAULT_OUTPUT_LIMIT;
+    let mut schedule_path: Option<PathBuf> = None;
+    let mut inputdir: Option<PathBuf> = None;
+    let mut max_connections: Option<usize> = None;
+    let mut use_existing = false;
+    let mut dbname: Option<String> = None;
+    let mut load_extension: Option<String> = None;
+    let mut ignores: Vec<String> = Vec::new();
+    let mut platform: Option<String> = None;
 
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
@@ -210,6 +310,25 @@ where
                     CliError::new(format!("invalid value for --output-limit: {value}"))
                 })?;
             }
+            "--schedule" => {
+                schedule_path = Some(PathBuf::from(next_value(&mut args, "--schedule")?));
+            }
+            "--inputdir" => {
+                inputdir = Some(PathBuf::from(next_value(&mut args, "--inputdir")?));
+            }
+            "--max-connections" => {
+                let value = next_value(&mut args, "--max-connections")?;
+                max_connections = Some(value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!("invalid value for --max-connections: {value}"))
+                })?);
+            }
+            "--use-existing" => use_existing = true,
+            "--dbname" => dbname = Some(next_value(&mut args, "--dbname")?),
+            "--load-extension" => {
+                load_extension = Some(next_value(&mut args, "--load-extension")?);
+            }
+            "--ignore" => ignores.push(next_value(&mut args, "--ignore")?),
+            "--platform" => platform = Some(next_value(&mut args, "--platform")?),
             other => {
                 return Err(CliError::new(format!(
                     "unknown argument: {other}\n\n{}",
@@ -219,10 +338,6 @@ where
         }
     }
 
-    let corpus = corpus.ok_or_else(|| CliError::new("--corpus is required"))?;
-    if corpus.as_os_str().is_empty() {
-        return Err(CliError::new("--corpus must not be empty"));
-    }
     if jobs == 0 {
         return Err(CliError::new("--jobs must be at least 1"));
     }
@@ -232,55 +347,105 @@ where
 
     let has_diff1 = diff_command.is_some();
     let has_diff2 = diff_command2.is_some();
-    let mode = if has_diff1 || has_diff2 {
-        if capture {
-            return Err(CliError::new(
-                "--capture cannot be combined with --diff-command",
-            ));
-        }
-        if command.is_some() {
-            return Err(CliError::new(
-                "--command cannot be combined with --diff-command",
-            ));
-        }
-        if !has_diff1 {
-            return Err(CliError::new(
-                "--diff-command is required when --diff-command2 is given",
-            ));
-        }
-        if !has_diff2 {
-            return Err(CliError::new(
-                "--diff-command2 is required when --diff-command is given",
-            ));
-        }
-        Mode::Differential
-    } else if capture {
-        if command.is_none() {
-            return Err(CliError::new("--capture requires --command"));
-        }
-        Mode::Capture
-    } else {
-        if command.is_none() {
-            return Err(CliError::new(
-                "--command is required (or use --diff-command/--diff-command2)",
-            ));
-        }
-        Mode::Regression
-    };
-
-    if mode != Mode::Differential && expected.is_none() {
+    let schedule_only_used = inputdir.is_some()
+        || max_connections.is_some()
+        || use_existing
+        || dbname.is_some()
+        || load_extension.is_some()
+        || !ignores.is_empty()
+        || platform.is_some();
+    if schedule_path.is_none() && schedule_only_used {
         return Err(CliError::new(
-            "--expected is required in regression and capture modes",
+            "--inputdir, --max-connections, --use-existing, --dbname, --load-extension, --ignore and --platform require --schedule",
         ));
     }
 
-    let actual = if mode == Mode::Capture {
+    let (mode, corpus, schedule) = if let Some(schedule_path) = schedule_path {
+        if has_diff1 || has_diff2 {
+            return Err(CliError::new(
+                "--schedule cannot be combined with --diff-command",
+            ));
+        }
+        if corpus.is_some() {
+            return Err(CliError::new(
+                "--corpus cannot be combined with --schedule; use --inputdir",
+            ));
+        }
+        let inputdir = inputdir.unwrap_or_else(|| match schedule_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        });
+        let max_connections = max_connections.unwrap_or(jobs);
+        if max_connections == 0 {
+            return Err(CliError::new("--max-connections must be at least 1"));
+        }
+        let schedule = ScheduleOptions {
+            schedule: schedule_path,
+            inputdir,
+            max_connections,
+            use_existing,
+            dbname: dbname.unwrap_or_else(|| DEFAULT_DBNAME.to_string()),
+            load_extension,
+            ignores,
+            platform: platform.unwrap_or_else(default_platform),
+            capture,
+        };
+        (Mode::Schedule, PathBuf::new(), Some(schedule))
+    } else {
+        let corpus = corpus.ok_or_else(|| CliError::new("--corpus is required"))?;
+        if corpus.as_os_str().is_empty() {
+            return Err(CliError::new("--corpus must not be empty"));
+        }
+        let mode = if has_diff1 || has_diff2 {
+            if capture {
+                return Err(CliError::new(
+                    "--capture cannot be combined with --diff-command",
+                ));
+            }
+            if command.is_some() {
+                return Err(CliError::new(
+                    "--command cannot be combined with --diff-command",
+                ));
+            }
+            if !has_diff1 {
+                return Err(CliError::new(
+                    "--diff-command is required when --diff-command2 is given",
+                ));
+            }
+            if !has_diff2 {
+                return Err(CliError::new(
+                    "--diff-command2 is required when --diff-command is given",
+                ));
+            }
+            Mode::Differential
+        } else if capture {
+            if command.is_none() {
+                return Err(CliError::new("--capture requires --command"));
+            }
+            Mode::Capture
+        } else {
+            if command.is_none() {
+                return Err(CliError::new(
+                    "--command is required (or use --diff-command/--diff-command2)",
+                ));
+            }
+            Mode::Regression
+        };
+        if mode != Mode::Differential && expected.is_none() {
+            return Err(CliError::new(
+                "--expected is required in regression and capture modes",
+            ));
+        }
+        (mode, corpus, None)
+    };
+
+    let actual = if mode == Mode::Capture || mode == Mode::Schedule {
         actual
     } else {
         Some(actual.unwrap_or_else(|| default_actual(&corpus)))
     };
 
-    Ok(Invocation::Run(Cli {
+    Ok(Invocation::Run(Box::new(Cli {
         mode,
         corpus,
         expected,
@@ -291,7 +456,8 @@ where
         jobs,
         timeout,
         output_limit,
-    }))
+        schedule,
+    })))
 }
 
 /// Default actual-output directory: `results` next to the corpus directory.
@@ -317,7 +483,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<Cli, CliError> {
         match parse(args.iter().copied())? {
-            Invocation::Run(cli) => Ok(cli),
+            Invocation::Run(cli) => Ok(*cli),
             Invocation::Help => Err(CliError::new("unexpected help")),
         }
     }
@@ -490,5 +656,95 @@ mod tests {
         let config = cli.runner_config().expect("config");
         assert_eq!(config.jobs, 2);
         assert_eq!(config.expected, Some(PathBuf::from("e")));
+    }
+
+    #[test]
+    fn schedule_mode_defaults_are_applied() {
+        let cli = run(&["--schedule", "/corpus/parallel_schedule"]).expect("valid");
+        assert_eq!(cli.mode, Mode::Schedule);
+        let schedule = cli.schedule.as_ref().expect("schedule options");
+        assert_eq!(schedule.inputdir, PathBuf::from("/corpus"));
+        assert_eq!(schedule.max_connections, 1);
+        assert_eq!(schedule.dbname, DEFAULT_DBNAME);
+        assert!(!schedule.use_existing);
+        assert_eq!(schedule.ignores, Vec::<String>::new());
+        let config = cli.schedule_config().expect("config");
+        assert_eq!(config.expected, PathBuf::from("/corpus/expected"));
+        assert_eq!(config.actual, Some(PathBuf::from("/corpus/results")));
+        assert_eq!(config.command.template(), "psql \"$@\"");
+    }
+
+    #[test]
+    fn schedule_options_are_collected() {
+        let cli = run(&[
+            "--schedule",
+            "s",
+            "--inputdir",
+            "in",
+            "--max-connections",
+            "8",
+            "--use-existing",
+            "--dbname",
+            "mydb",
+            "--load-extension",
+            "hstore",
+            "--ignore",
+            "create_index",
+            "--ignore",
+            "vacuum",
+            "--platform",
+            "x86_64-pc-linux-gnu",
+            "--capture",
+            "--command",
+            "psql \"$@\"",
+        ])
+        .expect("valid");
+        let schedule = cli.schedule.as_ref().expect("schedule options");
+        assert_eq!(schedule.max_connections, 8);
+        assert!(schedule.use_existing);
+        assert_eq!(schedule.dbname, "mydb");
+        assert_eq!(schedule.load_extension.as_deref(), Some("hstore"));
+        assert_eq!(schedule.ignores, vec!["create_index", "vacuum"]);
+        assert_eq!(schedule.platform, "x86_64-pc-linux-gnu");
+        let config = cli.schedule_config().expect("config");
+        assert!(config.capture);
+        assert_eq!(config.actual, None);
+    }
+
+    #[test]
+    fn schedule_options_require_schedule() {
+        for args in [
+            vec!["--inputdir", "in"],
+            vec!["--max-connections", "2"],
+            vec!["--use-existing"],
+            vec!["--dbname", "db"],
+            vec!["--load-extension", "hstore"],
+            vec!["--ignore", "test"],
+        ] {
+            let error = run(&args).expect_err("invalid");
+            assert!(error.to_string().contains("--schedule"), "{error}");
+        }
+    }
+
+    #[test]
+    fn schedule_rejects_corpus_and_differential_commands() {
+        let error = run(&["--schedule", "s", "--corpus", "c"]).expect_err("invalid");
+        assert!(error.to_string().contains("--inputdir"), "{error}");
+        let error = run(&[
+            "--schedule",
+            "s",
+            "--diff-command",
+            "cat",
+            "--diff-command2",
+            "cat",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("--schedule"), "{error}");
+    }
+
+    #[test]
+    fn schedule_max_connections_must_be_positive() {
+        let error = run(&["--schedule", "s", "--max-connections", "0"]).expect_err("invalid");
+        assert!(error.to_string().contains("--max-connections"), "{error}");
     }
 }

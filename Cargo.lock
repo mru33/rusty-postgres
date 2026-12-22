@@ -5,6 +5,17 @@ version = 4
 [[package]]
 name = "pgadmin_server"
 version = "0.1.0"
+dependencies = [
+ "rusty_client",
+ "rusty_pgwire",
+]
+
+[[package]]
+name = "rusty_bench"
+version = "0.1.0"
+dependencies = [
+ "rusty_client",
+]
 
 [[package]]
 name = "rusty_catalog"
@@ -23,10 +34,42 @@ dependencies = [
 [[package]]
 name = "rusty_columnar"
 version = "0.1.0"
+dependencies = [
+ "rusty_storage",
+ "rusty_types",
+]
+
+[[package]]
+name = "rusty_crypto"
+version = "0.1.0"
+
+[[package]]
+name = "rusty_exec"
+version = "0.1.0"
+dependencies = [
+ "rusty_catalog",
+ "rusty_funcs",
+ "rusty_mem",
+ "rusty_planner",
+ "rusty_types",
+]
 
 [[package]]
 name = "rusty_funcs"
 version = "0.1.0"
+dependencies = [
+ "rusty_types",
+]
+
+[[package]]
+name = "rusty_heap"
+version = "0.1.0"
+dependencies = [
+ "rusty_mvcc",
+ "rusty_storage",
+ "rusty_types",
+ "rusty_wal",
+]
 
 [[package]]
 name = "rusty_index"
@@ -37,17 +80,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_initdb"
+version = "0.1.0"
+dependencies = [
+ "rusty_catalog",
+ "rusty_storage",
+ "rusty_wal",
+]
+
+[[package]]
 name = "rusty_mem"
 version = "0.1.0"
+
+[[package]]
+name = "rusty_mvcc"
+version = "0.1.0"
+dependencies = [
+ "rusty_storage",
+]
 
 [[package]]
 name = "rusty_pgwire"
 version = "0.1.0"
 
 [[package]]
+name = "rusty_planner"
+version = "0.1.0"
+dependencies = [
+ "rusty_catalog",
+ "rusty_sql",
+ "rusty_types",
+]
+
+[[package]]
+name = "rusty_psql"
+version = "0.1.0"
+dependencies = [
+ "rusty_client",
+]
+
+[[package]]
 name = "rusty_server"
 version = "0.1.0"
 dependencies = [
+ "rusty_client",
  "rusty_pgwire",
  "rusty_sql",
  "rusty_types",
@@ -63,6 +139,7 @@ version = "0.1.0"
 dependencies = [
  "rusty_mem",
  "rusty_sys",
+ "rusty_wal",
 ]
 
 [[package]]

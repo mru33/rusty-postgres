@@ -4,6 +4,7 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use rusty_testkit::cli::{self, Invocation, Mode};
+use rusty_testkit::pg_regress;
 use rusty_testkit::runner::{self, Report};
 
 fn main() -> ExitCode {
@@ -28,6 +29,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
                 Mode::Regression => runner::run_regression(&cli.runner_config()?)?,
                 Mode::Capture => runner::capture(&cli.runner_config()?)?,
                 Mode::Differential => runner::run_differential(&cli.differential_config()?)?,
+                Mode::Schedule => pg_regress::run_schedule(&cli.schedule_config()?)?,
             };
             report.print();
             Ok(report.success())

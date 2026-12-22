@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "The Rusty PostgreSQL server: listeners, sessions, GUCs and the Phase 1 executor."
+description = "The Rusty PostgreSQL server: listeners, sessions, GUCs and the executor."
 
 [dependencies]
 rusty_pgwire = { path = "../rusty_pgwire" }
 rusty_sql = { path = "../rusty_sql" }
 rusty_types = { path = "../rusty_types" }
+
+[dev-dependencies]
+rusty_client = { path = "../rusty_client" }
 
 [[bin]]
 name = "postgres"

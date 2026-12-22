@@ -1,0 +1,471 @@
+//! String functions with PostgreSQL's semantics.
+//!
+//! Text is measured and sliced in characters (Unicode scalar values), not
+//! bytes, matching PostgreSQL's behavior in a UTF-8 database. `octet_length`
+//! and `starts_with` are the byte-oriented exceptions.
+
+use rusty_types::datum::Datum;
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
+
+use crate::error::FuncError;
+use crate::registry::{OID_ANY, Registry, scalar};
+
+/// Registers the built-in text functions.
+pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    let text = &[OID_TEXT];
+    let text_text = &[OID_TEXT, OID_TEXT];
+    let text_int = &[OID_TEXT, OID_INT4];
+    let text_int_text = &[OID_TEXT, OID_INT4, OID_TEXT];
+    let text_text_text = &[OID_TEXT, OID_TEXT, OID_TEXT];
+
+    scalar(registry, "length", text, OID_INT4, true, length)?;
+    scalar(registry, "char_length", text, OID_INT4, true, length)?;
+    scalar(registry, "octet_length", text, OID_INT4, true, octet_length)?;
+    scalar(registry, "lower", text, OID_TEXT, true, lower)?;
+    scalar(registry, "upper", text, OID_TEXT, true, upper)?;
+    scalar(
+        registry,
+        "substring",
+        &[OID_TEXT, OID_INT4, OID_INT4],
+        OID_TEXT,
+        true,
+        substring,
+    )?;
+    scalar(
+        registry,
+        "substring",
+        text_int,
+        OID_TEXT,
+        true,
+        substring_from,
+    )?;
+    scalar(registry, "left", text_int, OID_TEXT, true, left)?;
+    scalar(registry, "right", text_int, OID_TEXT, true, right)?;
+    scalar(registry, "btrim", text, OID_TEXT, true, btrim)?;
+    scalar(registry, "btrim", text_text, OID_TEXT, true, btrim_with)?;
+    scalar(registry, "ltrim", text, OID_TEXT, true, ltrim)?;
+    scalar(registry, "ltrim", text_text, OID_TEXT, true, ltrim_with)?;
+    scalar(registry, "rtrim", text, OID_TEXT, true, rtrim)?;
+    scalar(registry, "rtrim", text_text, OID_TEXT, true, rtrim_with)?;
+    scalar(registry, "trim", text, OID_TEXT, true, btrim)?;
+    scalar(registry, "trim", text_text, OID_TEXT, true, btrim_with)?;
+    scalar(registry, "replace", text_text_text, OID_TEXT, true, replace)?;
+    scalar(registry, "concat", &[OID_ANY], OID_TEXT, false, concat)?;
+    scalar(
+        registry,
+        "concat_ws",
+        &[OID_TEXT, OID_ANY],
+        OID_TEXT,
+        false,
+        concat_ws,
+    )?;
+    scalar(registry, "position", text_text, OID_INT4, true, position)?;
+    scalar(registry, "strpos", text_text, OID_INT4, true, strpos)?;
+    scalar(
+        registry,
+        "split_part",
+        &[OID_TEXT, OID_TEXT, OID_INT4],
+        OID_TEXT,
+        true,
+        split_part,
+    )?;
+    scalar(registry, "repeat", text_int, OID_TEXT, true, repeat)?;
+    scalar(registry, "reverse", text, OID_TEXT, true, reverse)?;
+    scalar(registry, "lpad", text_int, OID_TEXT, true, lpad)?;
+    scalar(registry, "lpad", text_int_text, OID_TEXT, true, lpad_with)?;
+    scalar(registry, "rpad", text_int, OID_TEXT, true, rpad)?;
+    scalar(registry, "rpad", text_int_text, OID_TEXT, true, rpad_with)?;
+    scalar(
+        registry,
+        "starts_with",
+        text_text,
+        OID_BOOL,
+        true,
+        starts_with,
+    )?;
+    Ok(())
+}
+
+/// Extracts a text argument.
+fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
+    match args.get(index) {
+        Some(Datum::Text(value)) => Ok(value),
+        other => Err(wrong_type("text", other)),
+    }
+}
+
+/// Extracts an `int4` argument.
+fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
+}
+
+/// Converts a character count to the `int4` PostgreSQL returns.
+fn char_count(value: usize) -> Result<Datum, FuncError> {
+    i32::try_from(value)
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `length(text)` and `char_length(text)`.
+fn length(args: &[Datum]) -> Result<Datum, FuncError> {
+    char_count(text_arg(args, 0)?.chars().count())
+}
+
+/// `octet_length(text)`.
+fn octet_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    char_count(text_arg(args, 0)?.len())
+}
+
+/// `lower(text)`.
+fn lower(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(text_arg(args, 0)?.to_lowercase()))
+}
+
+/// `upper(text)`.
+fn upper(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(text_arg(args, 0)?.to_uppercase()))
+}
+
+/// `substring(text, start, length)`.
+fn substring(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let start = i64::from(int_arg(args, 1)?);
+    let length = i64::from(int_arg(args, 2)?);
+    if length < 0 {
+        return Err(FuncError::InvalidArgument(
+            "negative substring length not allowed".into(),
+        ));
+    }
+    let (start, length) = if start < 1 {
+        (1, length + start - 1)
+    } else {
+        (start, length)
+    };
+    if length <= 0 {
+        return Ok(Datum::Text(String::new()));
+    }
+    let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    let take = usize::try_from(length).unwrap_or(usize::MAX);
+    Ok(Datum::Text(
+        text.chars().skip(skip).take(take).collect::<String>(),
+    ))
+}
+
+/// `substring(text, start)`, returning everything from `start` on.
+fn substring_from(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let start = i64::from(int_arg(args, 1)?);
+    if start <= 1 {
+        return Ok(Datum::Text(text.to_owned()));
+    }
+    let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    Ok(Datum::Text(text.chars().skip(skip).collect()))
+}
+
+/// `left(text, n)`.
+fn left(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let count = i64::from(int_arg(args, 1)?);
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    let take = if count < 0 {
+        (length as i64 + count).max(0) as usize
+    } else {
+        (count as usize).min(length)
+    };
+    Ok(Datum::Text(chars[..take].iter().collect()))
+}
+
+/// `right(text, n)`.
+fn right(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let count = i64::from(int_arg(args, 1)?);
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    let skip = if count < 0 {
+        (-count).min(length as i64) as usize
+    } else {
+        length.saturating_sub(count as usize)
+    };
+    Ok(Datum::Text(chars[skip..].iter().collect()))
+}
+
+/// `btrim(text)`.
+fn btrim(args: &[Datum]) -> Result<Datum, FuncError> {
+    btrim_with_chars(args, ' ')
+}
+
+/// `btrim(text, characters)`.
+fn btrim_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    let characters: Vec<char> = text_arg(args, 1)?.chars().collect();
+    trim_chars(
+        args,
+        |character| characters.contains(&character),
+        true,
+        true,
+    )
+}
+
+/// `ltrim(text)`.
+fn ltrim(args: &[Datum]) -> Result<Datum, FuncError> {
+    ltrim_with_chars(args, ' ')
+}
+
+/// `ltrim(text, characters)`.
+fn ltrim_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    let characters: Vec<char> = text_arg(args, 1)?.chars().collect();
+    trim_chars(
+        args,
+        |character| characters.contains(&character),
+        true,
+        false,
+    )
+}
+
+/// `rtrim(text)`.
+fn rtrim(args: &[Datum]) -> Result<Datum, FuncError> {
+    rtrim_with_chars(args, ' ')
+}
+
+/// `rtrim(text, characters)`.
+fn rtrim_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    let characters: Vec<char> = text_arg(args, 1)?.chars().collect();
+    trim_chars(
+        args,
+        |character| characters.contains(&character),
+        false,
+        true,
+    )
+}
+
+/// Trims a single character from both ends.
+fn btrim_with_chars(args: &[Datum], trim: char) -> Result<Datum, FuncError> {
+    trim_chars(args, |character| character == trim, true, true)
+}
+
+/// Trims a single character from the left.
+fn ltrim_with_chars(args: &[Datum], trim: char) -> Result<Datum, FuncError> {
+    trim_chars(args, |character| character == trim, true, false)
+}
+
+/// Trims a single character from the right.
+fn rtrim_with_chars(args: &[Datum], trim: char) -> Result<Datum, FuncError> {
+    trim_chars(args, |character| character == trim, false, true)
+}
+
+/// Trims characters selected by `trim` from the requested ends.
+fn trim_chars(
+    args: &[Datum],
+    trim: impl Fn(char) -> bool,
+    from_left: bool,
+    from_right: bool,
+) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let mut start = 0;
+    let mut end = text.len();
+    if from_left {
+        start = text
+            .char_indices()
+            .find(|(_, character)| !trim(*character))
+            .map_or(end, |(offset, _)| offset);
+    }
+    if from_right {
+        end = text
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !trim(*character))
+            .map_or(start, |(offset, character)| offset + character.len_utf8());
+    }
+    Ok(Datum::Text(text[start..end.max(start)].to_owned()))
+}
+
+/// `replace(text, from, to)`.
+fn replace(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let from = text_arg(args, 1)?;
+    let to = text_arg(args, 2)?;
+    Ok(Datum::Text(text.replace(from, to)))
+}
+
+/// `concat(any, ...)`, ignoring `NULL` arguments.
+fn concat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = String::new();
+    for value in args {
+        if !value.is_null() {
+            result.push_str(&value.to_string());
+        }
+    }
+    Ok(Datum::Text(result))
+}
+
+/// `concat_ws(separator, any, ...)`, skipping `NULL` values.
+///
+/// A `NULL` separator makes the whole result `NULL`.
+fn concat_ws(args: &[Datum]) -> Result<Datum, FuncError> {
+    let separator = match args.first() {
+        Some(Datum::Null) | None => return Ok(Datum::Null),
+        Some(Datum::Text(value)) => value,
+        Some(other) => return Err(wrong_type("text", Some(other))),
+    };
+    let mut result = String::new();
+    let mut wrote = false;
+    for value in &args[1..] {
+        if value.is_null() {
+            continue;
+        }
+        if wrote {
+            result.push_str(separator);
+        }
+        result.push_str(&value.to_string());
+        wrote = true;
+    }
+    Ok(Datum::Text(result))
+}
+
+/// `position(substring, string)`, 1-based, 0 when not found.
+fn position(args: &[Datum]) -> Result<Datum, FuncError> {
+    find_position(text_arg(args, 1)?, text_arg(args, 0)?)
+}
+
+/// `strpos(string, substring)`, 1-based, 0 when not found.
+fn strpos(args: &[Datum]) -> Result<Datum, FuncError> {
+    find_position(text_arg(args, 0)?, text_arg(args, 1)?)
+}
+
+/// Returns the 1-based character position of `needle` in `haystack`.
+fn find_position(haystack: &str, needle: &str) -> Result<Datum, FuncError> {
+    match haystack.find(needle) {
+        Some(offset) => char_count(haystack[..offset].chars().count() + 1),
+        None => char_count(0),
+    }
+}
+
+/// `split_part(text, delimiter, field)`.
+///
+/// Fields are 1-based; a negative field counts from the end and zero returns
+/// the empty string.
+fn split_part(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let delimiter = text_arg(args, 1)?;
+    let field = int_arg(args, 2)?;
+    if field == 0 {
+        return Ok(Datum::Text(String::new()));
+    }
+    if delimiter.is_empty() {
+        return Ok(Datum::Text(if field == 1 || field == -1 {
+            text.to_owned()
+        } else {
+            String::new()
+        }));
+    }
+    let part = if field > 0 {
+        text.split(delimiter).nth(field as usize - 1).unwrap_or("")
+    } else {
+        text.rsplit(delimiter)
+            .nth(field.unsigned_abs() as usize - 1)
+            .unwrap_or("")
+    };
+    Ok(Datum::Text(part.to_owned()))
+}
+
+/// The largest string `repeat`/`lpad`/`rpad` will build, matching
+/// PostgreSQL's 1 GB allocation limit.
+const MAX_STRING_BYTES: usize = 1 << 30;
+
+/// `repeat(text, n)`.
+fn repeat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let count = int_arg(args, 1)?;
+    if count <= 0 || text.is_empty() {
+        return Ok(Datum::Text(String::new()));
+    }
+    let total = text
+        .len()
+        .checked_mul(count as usize)
+        .filter(|total| *total <= MAX_STRING_BYTES)
+        .ok_or_else(|| FuncError::InvalidArgument("requested length too large".into()))?;
+    let mut result = String::with_capacity(total);
+    for _ in 0..count {
+        result.push_str(text);
+    }
+    Ok(Datum::Text(result))
+}
+
+/// `reverse(text)`.
+fn reverse(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(text_arg(args, 0)?.chars().rev().collect()))
+}
+
+/// `lpad(text, length)`.
+fn lpad(args: &[Datum]) -> Result<Datum, FuncError> {
+    pad(args, true, " ")
+}
+
+/// `lpad(text, length, fill)`.
+fn lpad_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    pad(args, true, text_arg(args, 2)?)
+}
+
+/// `rpad(text, length)`.
+fn rpad(args: &[Datum]) -> Result<Datum, FuncError> {
+    pad(args, false, " ")
+}
+
+/// `rpad(text, length, fill)`.
+fn rpad_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    pad(args, false, text_arg(args, 2)?)
+}
+
+/// Pads `text` to `length` characters on the left or right with `fill`.
+fn pad(args: &[Datum], on_left: bool, fill: &str) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let length = int_arg(args, 1)?;
+    if length <= 0 {
+        return Ok(Datum::Text(String::new()));
+    }
+    let length = length as usize;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() >= length {
+        return Ok(Datum::Text(chars[..length].iter().collect()));
+    }
+    let fill: Vec<char> = fill.chars().collect();
+    if fill.is_empty() {
+        return Ok(Datum::Text(chars.into_iter().collect()));
+    }
+    let needed = length - chars.len();
+    if needed > MAX_STRING_BYTES {
+        return Err(FuncError::InvalidArgument(
+            "requested length too large".into(),
+        ));
+    }
+    let mut padding = String::with_capacity(needed);
+    for index in 0..needed {
+        padding.push(fill[index % fill.len()]);
+    }
+    let original: String = chars.into_iter().collect();
+    Ok(Datum::Text(if on_left {
+        format!("{padding}{original}")
+    } else {
+        format!("{original}{padding}")
+    }))
+}
+
+/// `starts_with(text, prefix)`.
+fn starts_with(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(
+        text_arg(args, 0)?.starts_with(text_arg(args, 1)?),
+    ))
+}

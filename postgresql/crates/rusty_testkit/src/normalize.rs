@@ -15,7 +15,7 @@
 //!   `Time: <TIME>`, `Planning Time: <TIME>`, `Execution Time: <TIME>`;
 //! * `duration: <number> ms` becomes `duration: <TIME> ms`;
 //! * `actual time=<a>..<b>` becomes `actual time=<TIME>..<TIME>`;
-//! * trailing whitespace is stripped.
+//! * trailing whitespace is preserved (psql aligns columns with it).
 //!
 //! Normalized output always ends with a single newline unless it is empty.
 
@@ -98,7 +98,7 @@ fn normalize_line(line: &str, paths: &[(String, String)]) -> Option<String> {
     }
     let line = replace_pg_temp(&line);
     let line = replace_timings(&line);
-    Some(line.trim_end().to_string())
+    Some(line)
 }
 
 fn replace_pg_temp(input: &str) -> String {
@@ -268,8 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn strips_trailing_whitespace() {
-        assert_eq!(normalize("a  \nb\t\n"), "a\nb\n");
+    fn preserves_trailing_whitespace() {
+        assert_eq!(normalize("a  \nb\t\n"), "a  \nb\t\n");
     }
 
     #[test]
@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(
             n.normalize(input),
             concat!(
-                "SET search_path = pg_temp_N, public;\n",
+                "SET search_path = pg_temp_N, public;   \n",
                 "Time: <TIME>\n",
                 "duration: <TIME> ms\n",
                 "actual time=<TIME>..<TIME> rows=0 loops=0\n",

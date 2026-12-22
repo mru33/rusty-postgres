@@ -1,0 +1,71 @@
+//! Shared cryptography for Rusty PostgreSQL.
+//!
+//! This crate is the single home for cryptographic primitives used across the
+//! project. It is deliberately small and auditable: no dependencies, no
+//! `unsafe`, and only the Rust standard library.
+//!
+//! # Contents
+//!
+//! - Hashes: [`Sha256`], [`Sha512`], and the legacy [`Md5`], all with streaming
+//!   state APIs.
+//! - MAC and KDF: [`hmac_sha256`], [`hmac_sha512`], [`pbkdf2_hmac_sha256`],
+//!   [`hkdf_sha256`].
+//! - AEAD: [`ChaCha20Poly1305`], with [`ChaCha20`] and [`poly1305`] available
+//!   separately.
+//! - Utilities: [`base64_encode`]/[`base64_decode`], [`hex_encode`]/
+//!   [`hex_decode`], [`ct_eq`], [`random_bytes`], [`zeroize`].
+//! - SCRAM-SHA-256: [`ScramClient`], [`ScramServer`], [`saslprep`],
+//!   [`scram_sha256_verifier`] and the PostgreSQL verifier format.
+//!
+//! # Security notes
+//!
+//! - MD5 is legacy and must not be used for new security-sensitive work; see
+//!   the [`Md5`] documentation.
+//! - The implementations aim to avoid secret-dependent branches and table
+//!   lookups, but this crate has not been independently audited and makes no
+//!   formal side-channel guarantees.
+//! - [`zeroize`] is best effort: it uses a fill plus [`std::hint::black_box`]
+//!   because safe Rust cannot express `memset_s` semantics exactly.
+//!
+//! ```
+//! use rusty_crypto::{base64_encode, hex_encode};
+//! assert_eq!(base64_encode(b"hi"), "aGk=");
+//! assert_eq!(hex_encode(&[0xde, 0xad]), "dead");
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod aead;
+mod chacha20;
+mod ct;
+mod encoding;
+mod error;
+mod hmac;
+mod kdf;
+mod md5;
+mod poly1305;
+mod random;
+mod scram;
+mod sha256;
+mod sha512;
+mod zeroize;
+
+pub use aead::ChaCha20Poly1305;
+pub use chacha20::{ChaCha20, chacha20_block, chacha20_xor, chacha20_xor_in_place};
+pub use ct::ct_eq;
+pub use encoding::{base64_decode, base64_encode, hex_decode, hex_encode};
+pub use error::CryptoError;
+pub use hmac::{hmac_sha256, hmac_sha512};
+pub use kdf::{hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract, pbkdf2_hmac_sha256};
+pub use md5::Md5;
+pub use poly1305::poly1305;
+pub use random::{random_array, random_bytes};
+pub use scram::{
+    ScramClient, ScramKeys, ScramServer, parse_scram_sha256_verifier, prepared_password, saslprep,
+    scram_sha256_client, scram_sha256_keys, scram_sha256_server, scram_sha256_verifier,
+    validate_nonce,
+};
+pub use sha256::Sha256;
+pub use sha512::Sha512;
+pub use zeroize::zeroize;

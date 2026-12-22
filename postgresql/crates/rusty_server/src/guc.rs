@@ -8,7 +8,7 @@
 //! Only parameters known to [`GUC_DEFINITIONS`] can be used. Unknown names are
 //! rejected with SQLSTATE `42704`, matching PostgreSQL's behaviour for
 //! unrecognised parameters. Placeholder/custom parameters (`myapp.setting`) and
-//! `pg_settings`-style introspection arrive in a later phase.
+//! `pg_settings`-style introspection is not implemented yet.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -103,7 +103,7 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         default_value: "",
         kind: GucKind::String,
         context: GucContext::Postmaster,
-        description: "Directory holding the database files (accepted but unused in Phase 1).",
+        description: "Directory holding the database files (accepted but unused).",
     },
     GucDef {
         name: "datestyle",

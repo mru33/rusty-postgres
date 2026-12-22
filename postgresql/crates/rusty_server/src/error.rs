@@ -8,7 +8,7 @@ use std::fmt;
 
 use rusty_pgwire::ErrorFields;
 
-/// SQLSTATE codes used by the Phase 1 server.
+/// SQLSTATE codes used by the server.
 pub mod sqlstate {
     /// `successful_completion`
     pub const SUCCESSFUL_COMPLETION: &str = "00000";

@@ -1,0 +1,13 @@
+[package]
+name = "rusty_exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusty_catalog = { path = "../rusty_catalog" }
+rusty_funcs = { path = "../rusty_funcs" }
+rusty_mem = { path = "../rusty_mem" }
+rusty_planner = { path = "../rusty_planner" }
+rusty_types = { path = "../rusty_types" }

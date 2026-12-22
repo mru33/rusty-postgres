@@ -92,23 +92,27 @@ pub struct TestResult {
 }
 
 impl TestResult {
-    fn pass(name: String) -> Self {
+    /// Build a passing result.
+    pub fn pass(name: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.into(),
             status: TestStatus::Pass,
             detail: String::new(),
         }
     }
 
-    fn fail(name: String, detail: impl Into<String>) -> Self {
+    /// Build a failing result with a detail message.
+    pub fn fail(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.into(),
             status: TestStatus::Fail,
             detail: detail.into(),
         }
     }
 
-    fn timeout(name: String, timeout: Option<Duration>) -> Self {
+    /// Build a timed-out result.
+    pub fn timeout(name: impl Into<String>, timeout: Option<Duration>) -> Self {
+        let name = name.into();
         let detail = match timeout {
             Some(timeout) => format!("timed out after {:.3}s", timeout.as_secs_f64()),
             None => "timed out".to_string(),
@@ -167,7 +171,8 @@ pub struct Report {
 }
 
 impl Report {
-    fn new(results: Vec<TestResult>) -> Self {
+    /// Build a report from per-test results.
+    pub fn new(results: Vec<TestResult>) -> Self {
         let summary = Summary::from_results(&results);
         Self { results, summary }
     }
@@ -476,7 +481,7 @@ fn differential_normalizer(config: &DifferentialConfig) -> Normalizer {
     normalizer
 }
 
-fn add_path(normalizer: &mut Normalizer, path: &Path, placeholder: &str) {
+pub(crate) fn add_path(normalizer: &mut Normalizer, path: &Path, placeholder: &str) {
     normalizer.add_path(path.to_string_lossy(), placeholder);
     if let Ok(canonical) = fs::canonicalize(path) {
         normalizer.add_path(canonical.to_string_lossy(), placeholder);
@@ -490,16 +495,17 @@ fn display_name(relative: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn write_output(path: &Path, contents: &str) -> io::Result<()> {
+pub(crate) fn write_output(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(path, contents)
 }
 
-fn parallel_map<F, T>(items: &[PathBuf], jobs: usize, f: F) -> Vec<T>
+pub(crate) fn parallel_map<I, F, T>(items: &[I], jobs: usize, f: F) -> Vec<T>
 where
-    F: Fn(&Path) -> T + Sync,
+    I: Sync,
+    F: Fn(&I) -> T + Sync,
     T: Send,
 {
     if items.is_empty() {
@@ -545,9 +551,9 @@ mod tests {
     #[test]
     fn summary_counts_statuses() {
         let results = vec![
-            TestResult::pass("a".into()),
-            TestResult::fail("b".into(), "nope"),
-            TestResult::timeout("c".into(), Some(Duration::from_secs(1))),
+            TestResult::pass("a"),
+            TestResult::fail("b", "nope"),
+            TestResult::timeout("c", Some(Duration::from_secs(1))),
         ];
         let summary = Summary::from_results(&results);
         assert_eq!(
@@ -565,8 +571,8 @@ mod tests {
     #[test]
     fn report_renders_status_lines_and_summary() {
         let report = Report::new(vec![
-            TestResult::pass("ok".into()),
-            TestResult::fail("bad".into(), "detail"),
+            TestResult::pass("ok"),
+            TestResult::fail("bad", "detail"),
         ]);
         let text = report.render();
         assert!(text.contains("PASS ok\n"));

@@ -1,9 +1,15 @@
-//! B-tree index access method for Rusty PostgreSQL.
+//! Index access methods for Rusty PostgreSQL.
+//!
+//! Three access methods share the [`IndexAm`] surface:
+//!
+//! * [`BTreeIndex`] - an ordered, page-split B-tree.
+//! * [`HashIndex`] - a bucketed hash table that grows by bucket doubling.
+//! * [`BrinIndex`] - block-range summaries with a revmap and recheck scans.
 //!
 //! This crate implements a disk-backed B-tree over byte-encoded keys. It is
 //! deliberately byte-oriented: keys are opaque `&[u8]` values ordered by a
-//! pluggable [`KeyComparator`], so a later version can store PostgreSQL-style
-//! binary tuple keys without changing the tree.
+//! pluggable [`KeyComparator`], so PostgreSQL-style binary tuple keys can be
+//! stored without changing the tree.
 //!
 //! # Page format
 //!
@@ -53,7 +59,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod am;
+mod brin;
 mod error;
+mod hash;
 mod index;
 mod key;
 mod layout;
@@ -61,9 +70,16 @@ mod store;
 mod tid;
 
 #[cfg(test)]
+mod am_tests;
+#[cfg(test)]
 mod tests;
 
+pub use am::{IndexAm, IndexKind};
+pub use brin::{
+    BrinIndex, BrinRange, BrinRecheck, BrinScan, DEFAULT_PAGES_PER_RANGE, RangeSummary,
+};
 pub use error::IndexError;
+pub use hash::HashIndex;
 pub use index::{BTreeIndex, MAX_KEY_SIZE, RangeIter};
 pub use key::{KeyComparator, OrdComparator};
 pub use tid::Tid;

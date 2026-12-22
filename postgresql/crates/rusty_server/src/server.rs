@@ -9,11 +9,11 @@
 //! ## Signals
 //!
 //! `std` cannot install a `SIGINT`/`SIGTERM` handler without `unsafe` or a
-//! platform crate, and `rusty_sys` is not a dependency of this crate in Phase 1.
+//! platform crate, and `rusty_sys` is not yet a dependency of this crate.
 //! The binary therefore relies on the default signal disposition (the process
 //! exits on Ctrl-C/SIGTERM) and offers graceful shutdown through the
 //! programmatic handle and a `quit` line on stdin. Signal-driven graceful
-//! shutdown is deferred until the process-management phase.
+//! shutdown is not implemented yet.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};

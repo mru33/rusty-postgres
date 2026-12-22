@@ -19,6 +19,10 @@ pub enum StorageError {
     Corrupt(String),
     /// Every buffer is pinned, so none can be evicted.
     OutOfBuffers,
+    /// The write-ahead log rejected a record or a durability request.
+    Wal(String),
+    /// Crash recovery could not replay the log or rebuild the expected state.
+    Recovery(String),
 }
 
 impl fmt::Display for StorageError {
@@ -29,6 +33,8 @@ impl fmt::Display for StorageError {
             Self::NoSpace => f.write_str("not enough free space"),
             Self::Corrupt(message) => write!(f, "corrupt storage data: {message}"),
             Self::OutOfBuffers => f.write_str("no buffer available: every buffer is pinned"),
+            Self::Wal(message) => write!(f, "write-ahead log error: {message}"),
+            Self::Recovery(message) => write!(f, "recovery error: {message}"),
         }
     }
 }
@@ -67,9 +73,20 @@ mod tests {
             StorageError::NoSpace,
             StorageError::Corrupt("bad".into()),
             StorageError::OutOfBuffers,
+            StorageError::Wal("record rejected".into()),
+            StorageError::Recovery("redo failed".into()),
         ] {
             assert!(err.source().is_none());
             assert!(!err.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn wal_and_recovery_errors_have_distinct_messages() {
+        let wal = StorageError::Wal("flush failed".into());
+        let recovery = StorageError::Recovery("redo failed".into());
+        assert!(wal.to_string().contains("flush failed"));
+        assert!(recovery.to_string().contains("redo failed"));
+        assert_ne!(wal.to_string(), recovery.to_string());
     }
 }

@@ -1,0 +1,920 @@
+//! Our own heap tuple encoding.
+//!
+//! A tuple is a self-describing byte string:
+//!
+//! | field | size |
+//! |-------|------|
+//! | magic (`RT`) and version | 3 bytes |
+//! | flags | 1 byte |
+//! | total length | 4 bytes |
+//! | `xmin`, `xmax`, `cid` | 4 bytes each |
+//! | info mask | 1 byte |
+//! | attribute count | 2 bytes |
+//! | null bitmap | `(count + 7) / 8` bytes |
+//! | per attribute: type OID and length | 8 bytes each |
+//! | values, each padded to 8-byte alignment | variable |
+//!
+//! The MVCC header is the one from [`rusty_mvcc::HeapTupleHeader`]; the flags
+//! byte of the info mask distinguishes a live tuple from one that was updated,
+//! deleted or frozen. Attribute type OIDs are PostgreSQL's, so a decoded value
+//! maps directly onto a [`Datum`].
+//!
+//! Values larger than a caller-supplied threshold can be stored out of line by
+//! a [`ToastWriter`]. Their descriptor keeps the original type OID but sets
+//! [`EXTERNAL_LENGTH_FLAG`] in the length field; the payload is then a 12-byte
+//! pointer (toast id and total length) that a [`ToastReader`] resolves during
+//! decoding.
+
+use rusty_mvcc::{CommandId, HeapTupleHeader, InfoMask, TransactionId};
+use rusty_types::Datum;
+use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{
+    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
+    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ,
+};
+
+use crate::error::HeapError;
+
+/// Magic number at the start of every encoded tuple (`b"RT"`).
+pub const TUPLE_MAGIC: u16 = 0x5254;
+/// Current tuple encoding version.
+pub const TUPLE_VERSION: u8 = 1;
+/// Size of the fixed tuple header, before the null bitmap.
+pub const TUPLE_HEADER_SIZE: usize = 23;
+/// Maximum number of attributes in one tuple.
+pub const MAX_ATTRIBUTES: usize = 1600;
+/// Maximum encoded tuple size in bytes (1 MiB).
+pub const MAX_TUPLE_SIZE: usize = 1024 * 1024;
+/// Alignment applied to every encoded value.
+pub const VALUE_ALIGN: usize = 8;
+/// Bit of the descriptor length field marking an out-of-line value.
+pub const EXTERNAL_LENGTH_FLAG: u32 = 1 << 31;
+/// Size of the pointer stored for an out-of-line value.
+pub const EXTERNAL_POINTER_SIZE: usize = 12;
+
+const MAGIC_OFFSET: usize = 0;
+const VERSION_OFFSET: usize = 2;
+const FLAGS_OFFSET: usize = 3;
+const TOTAL_LEN_OFFSET: usize = 4;
+const XMIN_OFFSET: usize = 8;
+const XMAX_OFFSET: usize = 12;
+const CID_OFFSET: usize = 16;
+const INFOMASK_OFFSET: usize = 20;
+const ATTR_COUNT_OFFSET: usize = 21;
+const DESCRIPTOR_SIZE: usize = 8;
+
+/// Stores a value out of line.
+pub trait ToastWriter {
+    /// Stores `bytes` and returns an opaque toast id that a [`ToastReader`] can
+    /// resolve. `type_oid` is informational: the tuple descriptor keeps the
+    /// original type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the value cannot be stored.
+    fn store(&mut self, type_oid: u32, bytes: &[u8]) -> Result<u64, HeapError>;
+}
+
+/// Resolves an out-of-line value.
+pub trait ToastReader {
+    /// Reads the value identified by `toast_id`, which must be exactly
+    /// `total_len` bytes long.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the value is missing, corrupt or longer than
+    /// `total_len`.
+    fn fetch(&self, toast_id: u64, total_len: u32) -> Result<Vec<u8>, HeapError>;
+}
+
+/// A [`ToastWriter`] that rejects every store.
+struct NoToastWriter;
+
+impl ToastWriter for NoToastWriter {
+    fn store(&mut self, _type_oid: u32, _bytes: &[u8]) -> Result<u64, HeapError> {
+        Err(HeapError::Corrupt(
+            "tuple needs external storage but no toast relation was given".into(),
+        ))
+    }
+}
+
+/// A [`ToastReader`] that rejects every fetch.
+struct NoToastReader;
+
+impl ToastReader for NoToastReader {
+    fn fetch(&self, _toast_id: u64, _total_len: u32) -> Result<Vec<u8>, HeapError> {
+        Err(HeapError::Corrupt(
+            "tuple has an external value but no toast relation was given".into(),
+        ))
+    }
+}
+
+fn corrupt(message: impl Into<String>) -> HeapError {
+    HeapError::Corrupt(message.into())
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, HeapError> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| corrupt("tuple is truncated while reading a 16-bit field"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, HeapError> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| corrupt("tuple is truncated while reading a 32-bit field"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_i32(bytes: &[u8], offset: usize) -> Result<i32, HeapError> {
+    Ok(read_u32(bytes, offset)? as i32)
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, HeapError> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| corrupt("tuple is truncated while reading a 64-bit field"))?;
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(raw))
+}
+
+fn read_i64(bytes: &[u8], offset: usize) -> Result<i64, HeapError> {
+    Ok(read_u64(bytes, offset)? as i64)
+}
+
+fn align_up(value: usize) -> Option<usize> {
+    value
+        .checked_add(VALUE_ALIGN - 1)
+        .map(|sum| sum & !(VALUE_ALIGN - 1))
+}
+
+/// Encodes one datum as `(type OID, payload)`.
+fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
+    match datum {
+        Datum::Null => Ok((OID_INVALID, Vec::new())),
+        Datum::Bool(value) => Ok((OID_BOOL, vec![u8::from(*value)])),
+        Datum::Int2(value) => Ok((OID_INT2, value.to_le_bytes().to_vec())),
+        Datum::Int4(value) => Ok((OID_INT4, value.to_le_bytes().to_vec())),
+        Datum::Int8(value) => Ok((OID_INT8, value.to_le_bytes().to_vec())),
+        Datum::Float4(value) => Ok((OID_FLOAT4, value.to_bits().to_le_bytes().to_vec())),
+        Datum::Float8(value) => Ok((OID_FLOAT8, value.to_bits().to_le_bytes().to_vec())),
+        Datum::Numeric(value) => {
+            let mut payload = Vec::with_capacity(18);
+            payload.extend_from_slice(&value.coefficient().to_le_bytes());
+            payload.extend_from_slice(&value.scale().to_le_bytes());
+            Ok((OID_NUMERIC, payload))
+        }
+        Datum::Text(value) => Ok((OID_TEXT, value.as_bytes().to_vec())),
+        Datum::Bytea(value) => Ok((OID_BYTEA, value.clone())),
+        Datum::Date(value) => Ok((OID_DATE, value.days().to_le_bytes().to_vec())),
+        Datum::Time(value) => Ok((OID_TIME, value.micros().to_le_bytes().to_vec())),
+        Datum::Timestamp(value) => Ok((OID_TIMESTAMP, value.micros().to_le_bytes().to_vec())),
+        Datum::TimestampTz(value) => Ok((OID_TIMESTAMPTZ, value.micros().to_le_bytes().to_vec())),
+        Datum::Interval(value) => {
+            let mut payload = Vec::with_capacity(16);
+            payload.extend_from_slice(&value.months.to_le_bytes());
+            payload.extend_from_slice(&value.days.to_le_bytes());
+            payload.extend_from_slice(&value.micros.to_le_bytes());
+            Ok((OID_INTERVAL, payload))
+        }
+        Datum::Json(value) => Ok((OID_JSON, value.as_bytes().to_vec())),
+        Datum::Jsonb(value) => Ok((OID_JSONB, value.as_bytes().to_vec())),
+        Datum::Array(_) => Err(HeapError::UnsupportedType(datum.type_oid())),
+    }
+}
+
+/// Decodes one attribute payload given its type OID.
+fn decode_datum(type_oid: u32, payload: &[u8]) -> Result<Datum, HeapError> {
+    let expect = |len: usize| -> Result<(), HeapError> {
+        if payload.len() == len {
+            Ok(())
+        } else {
+            Err(corrupt(format!(
+                "attribute of type OID {type_oid} has {} bytes, expected {len}",
+                payload.len()
+            )))
+        }
+    };
+    match type_oid {
+        OID_BOOL => {
+            expect(1)?;
+            match payload[0] {
+                0 => Ok(Datum::Bool(false)),
+                1 => Ok(Datum::Bool(true)),
+                other => Err(corrupt(format!("invalid boolean byte {other}"))),
+            }
+        }
+        OID_INT2 => {
+            expect(2)?;
+            Ok(Datum::Int2(i16::from_le_bytes([payload[0], payload[1]])))
+        }
+        OID_INT4 => {
+            expect(4)?;
+            Ok(Datum::Int4(read_i32(payload, 0)?))
+        }
+        OID_INT8 => {
+            expect(8)?;
+            Ok(Datum::Int8(read_i64(payload, 0)?))
+        }
+        OID_FLOAT4 => {
+            expect(4)?;
+            Ok(Datum::Float4(f32::from_bits(read_u32(payload, 0)?)))
+        }
+        OID_FLOAT8 => {
+            expect(8)?;
+            Ok(Datum::Float8(f64::from_bits(read_u64(payload, 0)?)))
+        }
+        OID_NUMERIC => {
+            expect(18)?;
+            let coefficient = i128::from_le_bytes(
+                payload[..16]
+                    .try_into()
+                    .map_err(|_| corrupt("numeric coefficient has the wrong size"))?,
+            );
+            let scale = i16::from_le_bytes([payload[16], payload[17]]);
+            Numeric::new(coefficient, scale)
+                .map(Datum::Numeric)
+                .map_err(|err| corrupt(format!("invalid numeric: {err}")))
+        }
+        OID_TEXT | OID_JSON | OID_JSONB => {
+            let text = std::str::from_utf8(payload)
+                .map_err(|err| corrupt(format!("attribute text is not UTF-8: {err}")))?
+                .to_owned();
+            Ok(match type_oid {
+                OID_TEXT => Datum::Text(text),
+                OID_JSON => Datum::Json(text),
+                _ => Datum::Jsonb(text),
+            })
+        }
+        OID_BYTEA => Ok(Datum::Bytea(payload.to_vec())),
+        OID_DATE => {
+            expect(4)?;
+            Ok(Datum::Date(Date::from_days(read_i32(payload, 0)?)))
+        }
+        OID_TIME => {
+            expect(8)?;
+            Time::from_micros(read_i64(payload, 0)?)
+                .map(Datum::Time)
+                .map_err(|err| corrupt(format!("invalid time: {err}")))
+        }
+        OID_TIMESTAMP => {
+            expect(8)?;
+            Ok(Datum::Timestamp(Timestamp::from_micros(read_i64(
+                payload, 0,
+            )?)))
+        }
+        OID_TIMESTAMPTZ => {
+            expect(8)?;
+            Ok(Datum::TimestampTz(TimestampTz::from_micros(read_i64(
+                payload, 0,
+            )?)))
+        }
+        OID_INTERVAL => {
+            expect(16)?;
+            Ok(Datum::Interval(Interval::new(
+                read_i32(payload, 0)?,
+                read_i32(payload, 4)?,
+                read_i64(payload, 8)?,
+            )))
+        }
+        OID_INVALID => Err(corrupt(
+            "attribute is not null but has no type OID".to_owned(),
+        )),
+        other => Err(HeapError::UnsupportedType(other)),
+    }
+}
+
+/// Reads the header fields of a tuple without decoding its attributes.
+fn decode_header_fields(bytes: &[u8]) -> Result<HeapTupleHeader, HeapError> {
+    let xmin = TransactionId::from_u32(read_u32(bytes, XMIN_OFFSET)?);
+    let xmax = TransactionId::from_u32(read_u32(bytes, XMAX_OFFSET)?);
+    let cid = CommandId::from_u32(read_u32(bytes, CID_OFFSET)?);
+    let bits = *bytes
+        .get(INFOMASK_OFFSET)
+        .ok_or_else(|| corrupt("tuple is truncated while reading the info mask"))?;
+    let known = InfoMask::HAS_XMAX
+        .union(InfoMask::UPDATED)
+        .union(InfoMask::DELETED)
+        .union(InfoMask::FROZEN)
+        .bits();
+    if bits & !known != 0 {
+        return Err(corrupt(format!("unknown info mask bits {bits:#04x}")));
+    }
+
+    let mut header = HeapTupleHeader::new(xmin, cid);
+    let has_xmax = bits & InfoMask::HAS_XMAX.bits() != 0;
+    if has_xmax {
+        if !xmax.is_valid() {
+            return Err(corrupt("tuple has the HAS_XMAX flag but an invalid xmax"));
+        }
+        if bits & InfoMask::UPDATED.bits() != 0 {
+            header.mark_updated(xmax, cid);
+        } else if bits & InfoMask::DELETED.bits() != 0 {
+            header.mark_deleted(xmax, cid);
+        } else {
+            return Err(corrupt("tuple has HAS_XMAX without UPDATED or DELETED"));
+        }
+    } else if xmax.is_valid() {
+        return Err(corrupt("tuple stores an xmax without the HAS_XMAX flag"));
+    }
+    if bits & InfoMask::FROZEN.bits() != 0 {
+        header.mark_frozen();
+    }
+    if header.infomask().bits() != bits {
+        return Err(corrupt("tuple info mask does not round-trip"));
+    }
+    Ok(header)
+}
+
+/// Validates the fixed part of a tuple and returns its attribute count.
+fn validate_fixed(bytes: &[u8]) -> Result<u16, HeapError> {
+    if bytes.len() < TUPLE_HEADER_SIZE {
+        return Err(corrupt("tuple is shorter than its header"));
+    }
+    if read_u16(bytes, MAGIC_OFFSET)? != TUPLE_MAGIC {
+        return Err(corrupt("tuple magic number does not match"));
+    }
+    if bytes[VERSION_OFFSET] != TUPLE_VERSION {
+        return Err(corrupt(format!(
+            "unsupported tuple version {}",
+            bytes[VERSION_OFFSET]
+        )));
+    }
+    if bytes[FLAGS_OFFSET] != 0 {
+        return Err(corrupt(format!(
+            "unknown tuple flags {:#04x}",
+            bytes[FLAGS_OFFSET]
+        )));
+    }
+    let total = read_u32(bytes, TOTAL_LEN_OFFSET)? as usize;
+    if total > MAX_TUPLE_SIZE {
+        return Err(HeapError::TooLarge);
+    }
+    if total != bytes.len() {
+        return Err(corrupt(format!(
+            "tuple length field says {total} but {} bytes were given",
+            bytes.len()
+        )));
+    }
+    let attr_count = read_u16(bytes, ATTR_COUNT_OFFSET)?;
+    if usize::from(attr_count) > MAX_ATTRIBUTES {
+        return Err(corrupt(format!(
+            "tuple has {attr_count} attributes, at most {MAX_ATTRIBUTES} are allowed"
+        )));
+    }
+    Ok(attr_count)
+}
+
+/// Encodes a tuple without externalising any value.
+///
+/// # Errors
+///
+/// Returns [`HeapError::TooLarge`] when the tuple or an attribute length does
+/// not fit the encoding, and [`HeapError::UnsupportedType`] for a datum the
+/// codec cannot represent (arrays today).
+pub fn encode_tuple(header: &HeapTupleHeader, values: &[Datum]) -> Result<Vec<u8>, HeapError> {
+    encode_tuple_external(header, values, usize::MAX, &mut NoToastWriter)
+}
+
+/// Encodes a tuple, storing any value whose payload is longer than `threshold`
+/// through `toast`.
+///
+/// # Errors
+///
+/// Returns [`HeapError::TooLarge`] when the tuple or an attribute length does
+/// not fit the encoding, [`HeapError::UnsupportedType`] for an unrepresentable
+/// datum, and whatever `toast` reports when storing a value fails.
+pub fn encode_tuple_external(
+    header: &HeapTupleHeader,
+    values: &[Datum],
+    threshold: usize,
+    toast: &mut dyn ToastWriter,
+) -> Result<Vec<u8>, HeapError> {
+    if values.len() > MAX_ATTRIBUTES {
+        return Err(HeapError::TooLarge);
+    }
+    let attr_count = u16::try_from(values.len()).map_err(|_| HeapError::TooLarge)?;
+    let bitmap_len = values.len().div_ceil(8);
+    let descriptors_len = values
+        .len()
+        .checked_mul(DESCRIPTOR_SIZE)
+        .ok_or(HeapError::TooLarge)?;
+    let values_start = align_up(
+        TUPLE_HEADER_SIZE
+            .checked_add(bitmap_len)
+            .and_then(|size| size.checked_add(descriptors_len))
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+
+    let mut bitmap = vec![0u8; bitmap_len];
+    let mut descriptors: Vec<(u32, u32)> = Vec::with_capacity(values.len());
+    let mut value_bytes: Vec<u8> = Vec::new();
+
+    for (index, datum) in values.iter().enumerate() {
+        if datum.is_null() {
+            bitmap[index / 8] |= 1 << (index % 8);
+            descriptors.push((OID_INVALID, 0));
+            continue;
+        }
+        let (type_oid, payload) = encode_datum(datum)?;
+        if payload.len() > MAX_TUPLE_SIZE {
+            return Err(HeapError::TooLarge);
+        }
+        if payload.len() > threshold {
+            let toast_id = toast.store(type_oid, &payload)?;
+            let total_len = u32::try_from(payload.len()).map_err(|_| HeapError::TooLarge)?;
+            let mut pointer = Vec::with_capacity(EXTERNAL_POINTER_SIZE);
+            pointer.extend_from_slice(&toast_id.to_le_bytes());
+            pointer.extend_from_slice(&total_len.to_le_bytes());
+            descriptors.push((
+                type_oid,
+                EXTERNAL_LENGTH_FLAG
+                    | u32::try_from(EXTERNAL_POINTER_SIZE).map_err(|_| HeapError::TooLarge)?,
+            ));
+            value_bytes.extend_from_slice(&pointer);
+        } else {
+            let len = u32::try_from(payload.len()).map_err(|_| HeapError::TooLarge)?;
+            descriptors.push((type_oid, len));
+            value_bytes.extend_from_slice(&payload);
+        }
+        let aligned = align_up(value_bytes.len()).ok_or(HeapError::TooLarge)?;
+        value_bytes.resize(aligned, 0);
+    }
+
+    let total = values_start
+        .checked_add(value_bytes.len())
+        .ok_or(HeapError::TooLarge)?;
+    if total > MAX_TUPLE_SIZE {
+        return Err(HeapError::TooLarge);
+    }
+    let mut bytes = vec![0u8; values_start];
+    bytes[MAGIC_OFFSET..MAGIC_OFFSET + 2].copy_from_slice(&TUPLE_MAGIC.to_le_bytes());
+    bytes[VERSION_OFFSET] = TUPLE_VERSION;
+    bytes[FLAGS_OFFSET] = 0;
+    bytes[TOTAL_LEN_OFFSET..TOTAL_LEN_OFFSET + 4].copy_from_slice(
+        &u32::try_from(total)
+            .map_err(|_| HeapError::TooLarge)?
+            .to_le_bytes(),
+    );
+    overwrite_header(&mut bytes, header)?;
+    bytes[ATTR_COUNT_OFFSET..ATTR_COUNT_OFFSET + 2].copy_from_slice(&attr_count.to_le_bytes());
+    bytes[TUPLE_HEADER_SIZE..TUPLE_HEADER_SIZE + bitmap_len].copy_from_slice(&bitmap);
+    for (index, (type_oid, length)) in descriptors.iter().enumerate() {
+        let offset = TUPLE_HEADER_SIZE + bitmap_len + index * DESCRIPTOR_SIZE;
+        bytes[offset..offset + 4].copy_from_slice(&type_oid.to_le_bytes());
+        bytes[offset + 4..offset + 8].copy_from_slice(&length.to_le_bytes());
+    }
+    bytes.extend_from_slice(&value_bytes);
+    Ok(bytes)
+}
+
+/// Overwrites the MVCC header fields of an encoded tuple in place.
+///
+/// The magic number, version, total length, attribute count, null bitmap and
+/// attribute descriptors are left untouched, so this is the cheap way to mark,
+/// freeze or redirect a tuple on a page.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short to hold a header.
+pub fn overwrite_header(bytes: &mut [u8], header: &HeapTupleHeader) -> Result<(), HeapError> {
+    if bytes.len() < TUPLE_HEADER_SIZE {
+        return Err(corrupt("cannot overwrite the header of a truncated tuple"));
+    }
+    bytes[XMIN_OFFSET..XMIN_OFFSET + 4].copy_from_slice(&header.xmin().as_u32().to_le_bytes());
+    bytes[XMAX_OFFSET..XMAX_OFFSET + 4].copy_from_slice(&header.xmax().as_u32().to_le_bytes());
+    bytes[CID_OFFSET..CID_OFFSET + 4].copy_from_slice(&header.cid().as_u32().to_le_bytes());
+    bytes[INFOMASK_OFFSET] = header.infomask().bits();
+    Ok(())
+}
+
+/// Decodes only the MVCC header of an encoded tuple.
+///
+/// This validates the fixed header, the magic number, the version and the total
+/// length, but does not touch the attributes, so it never needs a toast
+/// relation.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed headers and
+/// [`HeapError::TooLarge`] when the stored length exceeds [`MAX_TUPLE_SIZE`].
+pub fn decode_header(bytes: &[u8]) -> Result<HeapTupleHeader, HeapError> {
+    validate_fixed(bytes)?;
+    decode_header_fields(bytes)
+}
+
+/// Decodes a tuple that contains no out-of-line values.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data (including an out-of-line
+/// value, which needs [`decode_tuple_with`]), [`HeapError::TooLarge`] for an
+/// oversized tuple and [`HeapError::UnsupportedType`] for an unknown type OID.
+pub fn decode_tuple(bytes: &[u8]) -> Result<(HeapTupleHeader, Vec<Datum>), HeapError> {
+    decode_tuple_with(bytes, &NoToastReader)
+}
+
+/// Decodes a tuple, resolving out-of-line values through `toast`.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed data, [`HeapError::TooLarge`]
+/// for an oversized tuple or value, [`HeapError::UnsupportedType`] for an
+/// unknown type OID, and whatever `toast` reports when fetching a value fails.
+pub fn decode_tuple_with(
+    bytes: &[u8],
+    toast: &dyn ToastReader,
+) -> Result<(HeapTupleHeader, Vec<Datum>), HeapError> {
+    let attr_count = usize::from(validate_fixed(bytes)?);
+    let header = decode_header_fields(bytes)?;
+    let bitmap_len = attr_count.div_ceil(8);
+    let descriptors_start = TUPLE_HEADER_SIZE
+        .checked_add(bitmap_len)
+        .ok_or(HeapError::TooLarge)?;
+    let values_start = align_up(
+        descriptors_start
+            .checked_add(
+                attr_count
+                    .checked_mul(DESCRIPTOR_SIZE)
+                    .ok_or(HeapError::TooLarge)?,
+            )
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+    if values_start > bytes.len() {
+        return Err(corrupt(
+            "tuple attribute area starts past the end of the tuple",
+        ));
+    }
+
+    let mut values = Vec::with_capacity(attr_count);
+    let mut position = values_start;
+    for index in 0..attr_count {
+        let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
+        let type_oid = read_u32(bytes, descriptor)?;
+        let length_field = read_u32(bytes, descriptor + 4)?;
+        let is_null = bytes[TUPLE_HEADER_SIZE + index / 8] & (1 << (index % 8)) != 0;
+        if is_null {
+            if length_field != 0 || type_oid != OID_INVALID {
+                return Err(corrupt("null attribute carries a type OID or length"));
+            }
+            values.push(Datum::Null);
+            continue;
+        }
+        let external = length_field & EXTERNAL_LENGTH_FLAG != 0;
+        let length = usize::try_from(length_field & !EXTERNAL_LENGTH_FLAG)
+            .map_err(|_| HeapError::TooLarge)?;
+        position = align_up(position).ok_or(HeapError::TooLarge)?;
+        let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
+        let payload = bytes
+            .get(position..end)
+            .ok_or_else(|| corrupt("attribute payload runs past the end of the tuple"))?;
+        position = end;
+
+        if external {
+            if length != EXTERNAL_POINTER_SIZE {
+                return Err(corrupt(format!(
+                    "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
+                )));
+            }
+            let toast_id = read_u64(payload, 0)?;
+            let total_len = read_u32(payload, 8)?;
+            if total_len as usize > MAX_TUPLE_SIZE {
+                return Err(HeapError::TooLarge);
+            }
+            let fetched = toast.fetch(toast_id, total_len)?;
+            if fetched.len() != total_len as usize {
+                return Err(corrupt("toast reader returned the wrong number of bytes"));
+            }
+            values.push(decode_datum(type_oid, &fetched)?);
+        } else {
+            values.push(decode_datum(type_oid, payload)?);
+        }
+    }
+    Ok((header, values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, MAX_ATTRIBUTES, MAX_TUPLE_SIZE,
+        TUPLE_HEADER_SIZE, TUPLE_MAGIC, ToastReader, ToastWriter, decode_header, decode_tuple,
+        decode_tuple_with, encode_tuple, encode_tuple_external, overwrite_header,
+    };
+    use crate::error::HeapError;
+    use rusty_mvcc::{CommandId, HeapTupleHeader, TransactionId};
+    use rusty_types::Datum;
+    use rusty_types::datetime::{Date, Interval, Time, Timestamp};
+    use rusty_types::numeric::Numeric;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    fn header() -> HeapTupleHeader {
+        HeapTupleHeader::new(TransactionId::from_u32(10), CommandId::from_u32(1))
+    }
+
+    fn sample_values() -> Vec<Datum> {
+        vec![
+            Datum::Null,
+            Datum::Bool(true),
+            Datum::Int2(-7),
+            Datum::Int4(123_456),
+            Datum::Int8(-9_000_000_000),
+            Datum::Float4(1.5),
+            Datum::Float8(-2.25),
+            Datum::Text("héllo, wörld".into()),
+            Datum::Bytea(vec![0, 1, 2, 255]),
+            Datum::Numeric(Numeric::new(12345, 2).unwrap()),
+            Datum::Date(Date::from_days(42)),
+            Datum::Time(Time::from_micros(3_600_000_000).unwrap()),
+            Datum::Timestamp(Timestamp::from_micros(-1_000)),
+            Datum::Interval(Interval::new(1, 2, 3)),
+        ]
+    }
+
+    #[test]
+    fn roundtrip_all_supported_types() {
+        let values = sample_values();
+        let bytes = encode_tuple(&header(), &values).unwrap();
+        let (decoded_header, decoded) = decode_tuple(&bytes).unwrap();
+        assert_eq!(decoded_header, header());
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn roundtrip_empty_attribute_list() {
+        let bytes = encode_tuple(&header(), &[]).unwrap();
+        let (_, values) = decode_tuple(&bytes).unwrap();
+        assert!(values.is_empty());
+        assert_eq!(
+            bytes.len(),
+            super::align_up(TUPLE_HEADER_SIZE).unwrap(),
+            "the value area starts on an alignment boundary"
+        );
+    }
+
+    #[test]
+    fn null_bitmap_distinguishes_nulls_from_values() {
+        let values = vec![
+            Datum::Null,
+            Datum::Int4(1),
+            Datum::Null,
+            Datum::Text("x".into()),
+        ];
+        let bytes = encode_tuple(&header(), &values).unwrap();
+        assert_eq!(bytes[TUPLE_HEADER_SIZE], 0b0101);
+        let (_, decoded) = decode_tuple(&bytes).unwrap();
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn header_roundtrips_updated_deleted_and_frozen_flags() {
+        let mut updated = header();
+        updated.mark_updated(TransactionId::from_u32(20), CommandId::from_u32(2));
+        let mut deleted = header();
+        deleted.mark_deleted(TransactionId::from_u32(21), CommandId::from_u32(3));
+        let mut frozen = header();
+        frozen.mark_frozen();
+        for original in [updated, deleted, frozen] {
+            let bytes = encode_tuple(&original, &[Datum::Int4(5)]).unwrap();
+            assert_eq!(decode_header(&bytes).unwrap(), original);
+            let (decoded, _) = decode_tuple(&bytes).unwrap();
+            assert_eq!(decoded, original);
+        }
+    }
+
+    #[test]
+    fn overwrite_header_preserves_values() {
+        let values = vec![Datum::Text("keep me".into()), Datum::Int8(77)];
+        let mut bytes = encode_tuple(&header(), &values).unwrap();
+        let mut changed = header();
+        changed.mark_deleted(TransactionId::from_u32(99), CommandId::from_u32(4));
+        overwrite_header(&mut bytes, &changed).unwrap();
+        let (decoded, decoded_values) = decode_tuple(&bytes).unwrap();
+        assert_eq!(decoded, changed);
+        assert_eq!(decoded_values, values);
+    }
+
+    #[test]
+    fn unicode_text_roundtrips() {
+        let text = "日本語 🦀 \u{0} mixed";
+        let bytes = encode_tuple(&header(), &[Datum::Text(text.into())]).unwrap();
+        let (_, values) = decode_tuple(&bytes).unwrap();
+        assert_eq!(values, vec![Datum::Text(text.into())]);
+    }
+
+    #[test]
+    fn arrays_are_rejected_as_unsupported() {
+        let err = encode_tuple(&header(), &[Datum::Array(vec![Datum::Int4(1)])]).unwrap_err();
+        assert!(matches!(err, HeapError::UnsupportedType(0)), "{err}");
+    }
+
+    #[test]
+    fn unsupported_type_oid_is_reported_on_decode() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let descriptor = TUPLE_HEADER_SIZE + 1; // one bitmap byte, first descriptor
+        bytes[descriptor..descriptor + 4].copy_from_slice(&9999u32.to_le_bytes());
+        let err = decode_tuple(&bytes).unwrap_err();
+        assert!(matches!(err, HeapError::UnsupportedType(9999)), "{err}");
+    }
+
+    #[test]
+    fn wrong_magic_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        bytes[0..2].copy_from_slice(&(TUPLE_MAGIC ^ 0xFFFF).to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn wrong_version_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        bytes[2] = 99;
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn truncated_tuple_is_rejected() {
+        let bytes = encode_tuple(&header(), &[Datum::Text("truncate me".into())]).unwrap();
+        for cut in [0, 3, TUPLE_HEADER_SIZE, bytes.len() - 1] {
+            assert!(matches!(
+                decode_tuple(&bytes[..cut]),
+                Err(HeapError::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn length_field_mismatch_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn oversized_tuple_length_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let too_big = u32::try_from(MAX_TUPLE_SIZE + 1).unwrap();
+        bytes[4..8].copy_from_slice(&too_big.to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::TooLarge)));
+    }
+
+    #[test]
+    fn attribute_count_over_the_limit_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let count = u16::try_from(MAX_ATTRIBUTES + 1).unwrap();
+        bytes[21..23].copy_from_slice(&count.to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn descriptor_length_past_the_tuple_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        let descriptor = TUPLE_HEADER_SIZE + 1; // one attribute: one bitmap byte
+        bytes[descriptor + 4..descriptor + 8].copy_from_slice(&500u32.to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn invalid_utf8_text_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Text("ab".into())]).unwrap();
+        let start = super::align_up(TUPLE_HEADER_SIZE + 1 + 8).unwrap();
+        bytes[start] = 0xFF;
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn null_attribute_with_payload_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Null]).unwrap();
+        let descriptor = TUPLE_HEADER_SIZE + 1;
+        bytes[descriptor + 4..descriptor + 8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn encoding_a_huge_value_is_too_large() {
+        let huge = Datum::Text("x".repeat(MAX_TUPLE_SIZE + 1));
+        let err = encode_tuple(&header(), &[huge]).unwrap_err();
+        assert!(matches!(err, HeapError::TooLarge), "{err}");
+    }
+
+    struct FakeToast {
+        values: RefCell<BTreeMap<u64, Vec<u8>>>,
+        next: RefCell<u64>,
+    }
+
+    impl FakeToast {
+        fn new() -> Self {
+            Self {
+                values: RefCell::new(BTreeMap::new()),
+                next: RefCell::new(1),
+            }
+        }
+    }
+
+    impl ToastWriter for FakeToast {
+        fn store(&mut self, _type_oid: u32, bytes: &[u8]) -> Result<u64, HeapError> {
+            let mut next = self.next.borrow_mut();
+            let id = *next;
+            *next += 1;
+            self.values.borrow_mut().insert(id, bytes.to_vec());
+            Ok(id)
+        }
+    }
+
+    impl ToastReader for FakeToast {
+        fn fetch(&self, toast_id: u64, total_len: u32) -> Result<Vec<u8>, HeapError> {
+            let value = self
+                .values
+                .borrow()
+                .get(&toast_id)
+                .cloned()
+                .ok_or_else(|| HeapError::Corrupt("missing toast value".into()))?;
+            if value.len() != total_len as usize {
+                return Err(HeapError::Corrupt("toast length mismatch".into()));
+            }
+            Ok(value)
+        }
+    }
+
+    #[test]
+    fn external_values_roundtrip_through_toast() {
+        let mut toast = FakeToast::new();
+        let values = vec![
+            Datum::Text("small".into()),
+            Datum::Text("a much larger value".into()),
+            Datum::Int4(7),
+        ];
+        let bytes = encode_tuple_external(&header(), &values, 4, &mut toast).unwrap();
+        let (_, decoded) = decode_tuple_with(&bytes, &toast).unwrap();
+        assert_eq!(decoded, values);
+        assert_eq!(
+            toast.values.borrow().len(),
+            2,
+            "two values were externalised"
+        );
+        // The external descriptor keeps the original type OID and flags its length.
+        let first_descriptor = TUPLE_HEADER_SIZE + 1; // one attribute is not null
+        let second_descriptor = first_descriptor + 8;
+        let length = u32::from_le_bytes(
+            bytes[second_descriptor + 4..second_descriptor + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(length & EXTERNAL_LENGTH_FLAG, 0);
+        assert_eq!(
+            length & !EXTERNAL_LENGTH_FLAG,
+            u32::try_from(EXTERNAL_POINTER_SIZE).unwrap()
+        );
+    }
+
+    #[test]
+    fn external_value_without_reader_is_an_error() {
+        let mut toast = FakeToast::new();
+        let bytes = encode_tuple_external(
+            &header(),
+            &[Datum::Text("long enough".into())],
+            1,
+            &mut toast,
+        )
+        .unwrap();
+        assert!(matches!(decode_tuple(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn external_value_with_bad_pointer_is_rejected() {
+        let mut toast = FakeToast::new();
+        let mut bytes = encode_tuple_external(
+            &header(),
+            &[Datum::Text("long enough".into())],
+            1,
+            &mut toast,
+        )
+        .unwrap();
+        let pointer = TUPLE_HEADER_SIZE;
+        bytes[pointer + 8..pointer + 12].copy_from_slice(&999u32.to_le_bytes());
+        assert!(matches!(
+            decode_tuple_with(&bytes, &toast),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_info_mask_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        bytes[20] = 0xF0;
+        assert!(matches!(decode_header(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn has_xmax_without_kind_is_rejected() {
+        let mut bytes = encode_tuple(&header(), &[Datum::Int4(1)]).unwrap();
+        bytes[20] = 0b0000_0001;
+        bytes[12..16].copy_from_slice(&9u32.to_le_bytes());
+        assert!(matches!(decode_header(&bytes), Err(HeapError::Corrupt(_))));
+    }
+}

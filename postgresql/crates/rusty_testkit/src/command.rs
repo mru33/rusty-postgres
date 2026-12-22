@@ -152,13 +152,33 @@ pub fn run_with_stdin(
     stdin: Stdio,
     config: &RunConfig,
 ) -> io::Result<RunOutcome> {
+    run_with_env(spec, stdin, &[], &[], config)
+}
+
+/// Run `spec` with stdin, extra shell positional arguments and environment
+/// variables.
+///
+/// `args` are passed as `$1`, `$2`, ... after `sh -c <template> rusty_regress`,
+/// so a template such as `psql "$@"` forwards them to psql while a template
+/// such as `cat` simply ignores them. `envs` are set on the shell process.
+pub fn run_with_env(
+    spec: &CommandSpec,
+    stdin: Stdio,
+    args: &[String],
+    envs: &[(String, String)],
+    config: &RunConfig,
+) -> io::Result<RunOutcome> {
     // Merge stderr into stdout at the shell level so interleaving is
     // preserved. Doing it first (rather than appending `2>&1`) keeps a
     // template's own `>&2` redirections inside the merged stream.
     let script = format!("exec 2>&1; {}", spec.template);
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&script)
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(&script).arg("rusty_regress");
+    shell.args(args);
+    for (key, value) in envs {
+        shell.env(key, value);
+    }
+    let mut child = shell
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -353,6 +373,24 @@ mod tests {
         .expect("run");
         assert!(outcome.truncated);
         assert_eq!(outcome.output.len(), 100);
+    }
+
+    #[test]
+    fn passes_positional_args_and_environment() {
+        let dir = TempDir::new("args");
+        let sql = dir.file("t.sql", "");
+        let stdin = Stdio::from(File::open(&sql).expect("open"));
+        let args = vec!["-X".to_string(), "value with spaces".to_string()];
+        let envs = vec![("PGTZ".to_string(), "UTC".to_string())];
+        let outcome = run_with_env(
+            &spec("printf '[%s]' \"$@\"; printf ' tz=%s' \"$PGTZ\""),
+            stdin,
+            &args,
+            &envs,
+            &RunConfig::default(),
+        )
+        .expect("run");
+        assert_eq!(outcome.output, "[-X][value with spaces] tz=UTC");
     }
 
     #[test]

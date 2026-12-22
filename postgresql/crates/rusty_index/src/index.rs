@@ -1466,6 +1466,28 @@ fn partition_costs(costs: &[usize], capacity: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
+impl<C: KeyComparator> crate::am::IndexAm for BTreeIndex<C> {
+    fn insert(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
+        BTreeIndex::insert(self, key, tid)
+    }
+
+    fn search(&mut self, key: &[u8]) -> Result<Vec<Tid>, IndexError> {
+        BTreeIndex::search(self, key)
+    }
+
+    fn delete(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
+        BTreeIndex::delete(self, key, tid)
+    }
+
+    fn check(&mut self) -> Result<(), IndexError> {
+        BTreeIndex::check(self)
+    }
+
+    fn kind(&self) -> crate::am::IndexKind {
+        crate::am::IndexKind::BTree
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{choose_split, find_child_full, find_child_key, partition_costs};

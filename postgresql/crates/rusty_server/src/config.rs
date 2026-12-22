@@ -36,7 +36,7 @@ Options:
   -V, --version            print the version and exit
       --help               print this help and exit
 
-Trust authentication is used for local connections in this phase. Remote
+Trust authentication is used for local connections. Remote
 connections are refused until TLS lands.";
 
 /// A request parsed from the command line.

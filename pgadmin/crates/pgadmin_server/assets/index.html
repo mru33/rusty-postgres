@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rusty pgAdmin</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">Rusty <strong>pgAdmin</strong></span>
+    <span id="health" class="pill pill-muted">checking server…</span>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>Session</h2>
+        <form id="login-form" class="stack">
+          <label>User
+            <input name="username" autocomplete="username" value="admin" required>
+          </label>
+          <label>Password
+            <input name="password" type="password" autocomplete="current-password" required>
+          </label>
+          <div class="row">
+            <button type="submit">Sign in</button>
+            <button type="button" id="logout" class="secondary" disabled>Sign out</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Servers</h2>
+        <ul id="server-list" class="server-list">
+          <li class="empty">No connection profiles yet.</li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h2>New connection</h2>
+        <form id="server-form" class="stack">
+          <label>Name <input name="name" placeholder="Local dev" required></label>
+          <label>Host <input name="host" value="127.0.0.1" required></label>
+          <label>Port <input name="port" type="number" min="1" max="65535" value="5432" required></label>
+          <label>User <input name="user" value="postgres" required></label>
+          <label>Database <input name="database" value="postgres" required></label>
+          <label>Password <input name="password" type="password" autocomplete="off"></label>
+          <label class="check"><input name="read_only" type="checkbox" checked> Read-only statements only</label>
+          <button type="submit">Save profile</button>
+        </form>
+      </section>
+    </aside>
+
+    <main class="main">
+      <section class="panel editor-panel">
+        <div class="panel-head">
+          <h2>SQL editor</h2>
+          <span id="query-status" class="muted"></span>
+        </div>
+        <textarea id="sql" spellcheck="false" aria-label="SQL editor">SELECT 1;</textarea>
+        <div class="row">
+          <button id="run">Run query</button>
+          <button id="clear" class="secondary" type="button">Clear results</button>
+        </div>
+      </section>
+
+      <section class="panel results-panel">
+        <h2>Results</h2>
+        <div id="results" class="results-body">
+          <p class="muted">Run a query to see results here.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span id="status">ready</span>
+    <span id="session-state">session: anonymous</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

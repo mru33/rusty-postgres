@@ -1,0 +1,12 @@
+[package]
+name = "rusty_planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Query analysis, rewriting and planning for Rusty PostgreSQL."
+
+[dependencies]
+rusty_sql = { path = "../rusty_sql" }
+rusty_types = { path = "../rusty_types" }
+rusty_catalog = { path = "../rusty_catalog" }

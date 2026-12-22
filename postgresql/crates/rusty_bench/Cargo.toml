@@ -1,0 +1,10 @@
+[package]
+name = "rusty_bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Benchmark and storage-size harness for Rusty PostgreSQL."
+
+[dependencies]
+rusty_client = { path = "../rusty_client" }

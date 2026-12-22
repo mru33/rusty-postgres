@@ -1,0 +1,427 @@
+//! Explicit casts between the core [`Datum`] types.
+
+use rusty_types::TypeError;
+use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use rusty_types::datum::Datum;
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{
+    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ,
+};
+
+use crate::error::FuncError;
+use crate::registry::OID_ANY;
+use crate::type_name;
+
+/// Microseconds in one day, as stored by [`Timestamp`].
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Converts `value` to the type identified by `target_oid`.
+///
+/// `NULL` stays `NULL` whatever the target type. Supported conversions
+/// mirror PostgreSQL's explicit cast graph for the core types:
+///
+/// * any type to `text` (using its output format);
+/// * `int2`/`int4`/`int8` widening and narrowing (range checked), integer to
+///   and from `numeric` and floating point, and `bool` (0/1);
+/// * `text` to every type through its input parser;
+/// * `date` to `timestamp`/`timestamptz`, `timestamp` to `date`/`time`, and
+///   `timestamp` to and from `timestamptz`.
+///
+/// # Errors
+///
+/// Returns [`FuncError::UndefinedCast`] when no conversion exists,
+/// [`FuncError::Overflow`] when the value does not fit the target type, and
+/// [`FuncError::InvalidArgument`] when the text or value is malformed.
+pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    if target_oid == OID_ANY || value.type_oid() == target_oid {
+        return Ok(value.clone());
+    }
+    match target_oid {
+        OID_TEXT => to_text(value),
+        OID_BOOL => to_bool(value),
+        OID_INT2 => to_integer(value, OID_INT2, i128::from(i16::MIN), i128::from(i16::MAX)),
+        OID_INT4 => to_integer(value, OID_INT4, i128::from(i32::MIN), i128::from(i32::MAX)),
+        OID_INT8 => to_integer(value, OID_INT8, i128::from(i64::MIN), i128::from(i64::MAX)),
+        OID_NUMERIC => to_numeric(value),
+        OID_FLOAT4 => to_float4(value),
+        OID_FLOAT8 => to_float8(value),
+        OID_DATE => to_date(value),
+        OID_TIME => to_time(value),
+        OID_TIMESTAMP => to_timestamp(value),
+        OID_TIMESTAMPTZ => to_timestamptz(value),
+        OID_INTERVAL => to_interval(value),
+        OID_JSON | OID_JSONB => to_json(value, target_oid),
+        OID_BYTEA => to_bytea(value),
+        _ => Err(undefined_cast(value, target_oid)),
+    }
+}
+
+/// Builds the standard no-cast error.
+fn undefined_cast(value: &Datum, target: u32) -> FuncError {
+    FuncError::UndefinedCast {
+        source: value.type_oid(),
+        target,
+    }
+}
+
+/// Renders any value as text using its output format.
+fn to_text(value: &Datum) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(value.to_string()))
+}
+
+/// Parses or converts a value to `boolean`.
+fn to_bool(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Bool(value) => Ok(Datum::Bool(*value)),
+        Datum::Int2(value) => Ok(Datum::Bool(*value != 0)),
+        Datum::Int4(value) => Ok(Datum::Bool(*value != 0)),
+        Datum::Int8(value) => Ok(Datum::Bool(*value != 0)),
+        Datum::Float4(value) => Ok(Datum::Bool(*value != 0.0)),
+        Datum::Float8(value) => Ok(Datum::Bool(*value != 0.0)),
+        Datum::Numeric(value) => Ok(Datum::Bool(!value.is_zero())),
+        Datum::Text(text) => parse_bool(text)
+            .map(Datum::Bool)
+            .ok_or_else(|| invalid_text("boolean", text)),
+        other => Err(undefined_cast(other, OID_BOOL)),
+    }
+}
+
+/// Parses PostgreSQL's boolean input syntax.
+///
+/// Accepts `1`/`0` and any non-empty prefix of `true`, `false`, `yes`, `no`,
+/// `on` or `off`, case-insensitively, after trimming whitespace.
+fn parse_bool(text: &str) -> Option<bool> {
+    let word = text.trim().to_ascii_lowercase();
+    if word.is_empty() {
+        return None;
+    }
+    let matches = |keyword: &str| keyword.starts_with(&word);
+    match word.as_bytes()[0] {
+        b't' if matches("true") => Some(true),
+        b'f' if matches("false") => Some(false),
+        b'y' if matches("yes") => Some(true),
+        b'n' if matches("no") => Some(false),
+        b'o' => {
+            if matches("on") {
+                Some(true)
+            } else if matches("off") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        b'1' if word == "1" => Some(true),
+        b'0' if word == "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Converts a value to one of the integer types, checking its range.
+fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum, FuncError> {
+    let rounded = match value {
+        Datum::Int2(value) => i128::from(*value),
+        Datum::Int4(value) => i128::from(*value),
+        Datum::Int8(value) => i128::from(*value),
+        Datum::Float4(value) => round_float(f64::from(*value))?,
+        Datum::Float8(value) => round_float(*value)?,
+        Datum::Numeric(value) => round_numeric(value)?,
+        Datum::Bool(value) => i128::from(*value),
+        Datum::Text(text) => parse_integer_text(text, target)?,
+        other => return Err(undefined_cast(other, target)),
+    };
+    if rounded < min || rounded > max {
+        return Err(FuncError::Overflow);
+    }
+    Ok(match target {
+        OID_INT2 => Datum::Int2(rounded as i16),
+        OID_INT4 => Datum::Int4(rounded as i32),
+        _ => Datum::Int8(rounded as i64),
+    })
+}
+
+/// Rounds a float to an integer using PostgreSQL's round-half-to-even.
+fn round_float(value: f64) -> Result<i128, FuncError> {
+    if value.is_nan() {
+        return Err(FuncError::InvalidArgument(
+            "cannot convert NaN to integer".into(),
+        ));
+    }
+    if value.is_infinite() {
+        return Err(FuncError::Overflow);
+    }
+    let rounded = value.round_ties_even();
+    if rounded < i128::MIN as f64 || rounded > i128::MAX as f64 {
+        return Err(FuncError::Overflow);
+    }
+    Ok(rounded as i128)
+}
+
+/// Rounds a numeric to an integer, half away from zero.
+fn round_numeric(value: &Numeric) -> Result<i128, FuncError> {
+    if value.scale() == 0 {
+        return Ok(value.coefficient());
+    }
+    let divisor = 10i128
+        .checked_pow(u32::from(value.scale() as u16))
+        .ok_or(FuncError::Overflow)?;
+    let quotient = value.coefficient() / divisor;
+    let remainder = value.coefficient() % divisor;
+    let rounded = if remainder.unsigned_abs() * 2 >= divisor.unsigned_abs() {
+        quotient + value.signum() as i128
+    } else {
+        quotient
+    };
+    Ok(rounded)
+}
+
+/// Parses an integer literal in PostgreSQL's integer input syntax.
+fn parse_integer_text(text: &str, target: u32) -> Result<i128, FuncError> {
+    let trimmed = text.trim();
+    let parsed: i128 = trimmed
+        .parse()
+        .map_err(|_| invalid_text(type_name(target), text))?;
+    Ok(parsed)
+}
+
+/// Converts a value to `numeric`.
+fn to_numeric(value: &Datum) -> Result<Datum, FuncError> {
+    let numeric = match value {
+        Datum::Int2(value) => Numeric::from_i64(i64::from(*value)),
+        Datum::Int4(value) => Numeric::from_i64(i64::from(*value)),
+        Datum::Int8(value) => Numeric::from_i64(*value),
+        Datum::Float4(value) => float_to_numeric(f64::from(*value), &value.to_string())?,
+        Datum::Float8(value) => float_to_numeric(*value, &value.to_string())?,
+        Datum::Numeric(value) => value.clone(),
+        Datum::Text(text) => {
+            Numeric::parse(text).map_err(|error| map_type_error(error, "numeric", text))?
+        }
+        other => return Err(undefined_cast(other, OID_NUMERIC)),
+    };
+    Ok(Datum::Numeric(numeric))
+}
+
+/// Converts a float to numeric, rejecting infinities and NaN.
+fn float_to_numeric(value: f64, rendered: &str) -> Result<Numeric, FuncError> {
+    if value.is_nan() {
+        return Err(FuncError::InvalidArgument(
+            "cannot convert NaN to numeric".into(),
+        ));
+    }
+    if value.is_infinite() {
+        return Err(FuncError::InvalidArgument(
+            "cannot convert infinity to numeric".into(),
+        ));
+    }
+    Numeric::parse(rendered).map_err(|_| FuncError::Overflow)
+}
+
+/// Converts a value to `real`.
+fn to_float4(value: &Datum) -> Result<Datum, FuncError> {
+    let float = match value {
+        Datum::Int2(value) => f64::from(*value),
+        Datum::Int4(value) => f64::from(*value),
+        Datum::Int8(value) => *value as f64,
+        Datum::Float4(value) => f64::from(*value),
+        Datum::Float8(value) => *value,
+        Datum::Numeric(value) => numeric_to_float(value)?,
+        Datum::Text(text) => parse_float_text(text, "real")?,
+        other => return Err(undefined_cast(other, OID_FLOAT4)),
+    };
+    let narrowed = float as f32;
+    if narrowed.is_infinite() && float.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    Ok(Datum::Float4(narrowed))
+}
+
+/// Converts a value to `double precision`.
+fn to_float8(value: &Datum) -> Result<Datum, FuncError> {
+    let float = match value {
+        Datum::Int2(value) => f64::from(*value),
+        Datum::Int4(value) => f64::from(*value),
+        Datum::Int8(value) => *value as f64,
+        Datum::Float4(value) => f64::from(*value),
+        Datum::Float8(value) => *value,
+        Datum::Numeric(value) => numeric_to_float(value)?,
+        Datum::Text(text) => parse_float_text(text, "double precision")?,
+        other => return Err(undefined_cast(other, OID_FLOAT8)),
+    };
+    Ok(Datum::Float8(float))
+}
+
+/// Converts a numeric to a float, reporting values too large for `f64`.
+fn numeric_to_float(value: &Numeric) -> Result<f64, FuncError> {
+    let text = value.to_string();
+    let float: f64 = text.parse().map_err(|_| {
+        FuncError::InvalidArgument(format!(
+            "invalid input syntax for type double precision: \"{text}\""
+        ))
+    })?;
+    if float.is_infinite() {
+        return Err(FuncError::Overflow);
+    }
+    Ok(float)
+}
+
+/// Parses float input text, including PostgreSQL's special values.
+fn parse_float_text(text: &str, type_name: &str) -> Result<f64, FuncError> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "nan" => return Ok(f64::NAN),
+        "infinity" | "inf" | "+infinity" | "+inf" => return Ok(f64::INFINITY),
+        "-infinity" | "-inf" => return Ok(f64::NEG_INFINITY),
+        _ => {}
+    }
+    trimmed.parse().map_err(|_| invalid_text(type_name, text))
+}
+
+/// Converts a value to `date`.
+fn to_date(value: &Datum) -> Result<Datum, FuncError> {
+    let date = match value {
+        Datum::Date(date) => *date,
+        Datum::Timestamp(timestamp) => timestamp.date(),
+        Datum::TimestampTz(timestamp) => timestamp.as_timestamp().date(),
+        Datum::Text(text) => text
+            .parse::<Date>()
+            .map_err(|error| map_type_error(error, "date", text))?,
+        other => return Err(undefined_cast(other, OID_DATE)),
+    };
+    Ok(Datum::Date(date))
+}
+
+/// Converts a value to `time`.
+fn to_time(value: &Datum) -> Result<Datum, FuncError> {
+    let time = match value {
+        Datum::Time(time) => *time,
+        Datum::Timestamp(timestamp) => timestamp.time(),
+        Datum::TimestampTz(timestamp) => timestamp.as_timestamp().time(),
+        Datum::Text(text) => text
+            .parse::<Time>()
+            .map_err(|error| map_type_error(error, "time", text))?,
+        other => return Err(undefined_cast(other, OID_TIME)),
+    };
+    Ok(Datum::Time(time))
+}
+
+/// Converts a value to `timestamp`.
+fn to_timestamp(value: &Datum) -> Result<Datum, FuncError> {
+    let timestamp = match value {
+        Datum::Timestamp(timestamp) => *timestamp,
+        Datum::TimestampTz(timestamp) => timestamp.as_timestamp(),
+        Datum::Date(date) => {
+            Timestamp::from_date_time(*date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?
+        }
+        Datum::Text(text) => text
+            .parse::<Timestamp>()
+            .map_err(|error| map_type_error(error, "timestamp", text))?,
+        other => return Err(undefined_cast(other, OID_TIMESTAMP)),
+    };
+    Ok(Datum::Timestamp(timestamp))
+}
+
+/// Converts a value to `timestamptz`.
+fn to_timestamptz(value: &Datum) -> Result<Datum, FuncError> {
+    let timestamp = match value {
+        Datum::TimestampTz(timestamp) => *timestamp,
+        Datum::Timestamp(timestamp) => TimestampTz::from_micros(timestamp.micros()),
+        Datum::Date(date) => {
+            let micros = i64::from(date.days())
+                .checked_mul(MICROS_PER_DAY)
+                .ok_or(FuncError::Overflow)?;
+            TimestampTz::from_micros(micros)
+        }
+        Datum::Text(text) => text
+            .parse::<TimestampTz>()
+            .map_err(|error| map_type_error(error, "timestamp with time zone", text))?,
+        other => return Err(undefined_cast(other, OID_TIMESTAMPTZ)),
+    };
+    Ok(Datum::TimestampTz(timestamp))
+}
+
+/// Converts a value to `interval`.
+fn to_interval(value: &Datum) -> Result<Datum, FuncError> {
+    let interval = match value {
+        Datum::Interval(interval) => *interval,
+        Datum::Text(text) => {
+            Interval::parse(text).map_err(|error| map_type_error(error, "interval", text))?
+        }
+        other => return Err(undefined_cast(other, OID_INTERVAL)),
+    };
+    Ok(Datum::Interval(interval))
+}
+
+/// Converts a value to `json` or `jsonb`.
+fn to_json(value: &Datum, target: u32) -> Result<Datum, FuncError> {
+    let text = match value {
+        Datum::Json(text) | Datum::Jsonb(text) | Datum::Text(text) => text.clone(),
+        other => other.to_string(),
+    };
+    Ok(if target == OID_JSON {
+        Datum::Json(text)
+    } else {
+        Datum::Jsonb(text)
+    })
+}
+
+/// Converts a value to `bytea`.
+fn to_bytea(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Bytea(bytes) => Ok(Datum::Bytea(bytes.clone())),
+        Datum::Text(text) => Ok(Datum::Bytea(parse_bytea_text(text)?)),
+        other => Err(undefined_cast(other, OID_BYTEA)),
+    }
+}
+
+/// Parses PostgreSQL's `bytea` input: hex (`\x...`), escape, or raw text.
+fn parse_bytea_text(text: &str) -> Result<Vec<u8>, FuncError> {
+    if let Some(hex) = text.strip_prefix("\\x") {
+        if hex.len() % 2 != 0 {
+            return Err(invalid_text("bytea", text));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let digits = hex.as_bytes();
+        for pair in digits.chunks(2) {
+            let high = hex_digit(pair[0]).ok_or_else(|| invalid_text("bytea", text))?;
+            let low = hex_digit(pair[1]).ok_or_else(|| invalid_text("bytea", text))?;
+            bytes.push(high << 4 | low);
+        }
+        return Ok(bytes);
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
+/// Decodes one hexadecimal digit.
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Builds an invalid-input-syntax error for `text`.
+fn invalid_text(type_name: &str, text: &str) -> FuncError {
+    FuncError::InvalidArgument(format!(
+        "invalid input syntax for type {type_name}: \"{text}\""
+    ))
+}
+
+/// Maps a [`TypeError`] from a parser to a user-facing [`FuncError`].
+fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
+    match error {
+        TypeError::NumericOverflow => FuncError::Overflow,
+        TypeError::InvalidInput(_) => invalid_text(type_name, input),
+        TypeError::OutOfRange(_) => {
+            FuncError::InvalidArgument(format!("date/time field value out of range: \"{input}\""))
+        }
+        TypeError::Scale(message) => FuncError::InvalidArgument(message),
+        TypeError::DivisionByZero => FuncError::DivisionByZero,
+    }
+}

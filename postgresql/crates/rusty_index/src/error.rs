@@ -26,6 +26,8 @@ pub enum IndexError {
         /// Maximum accepted key length in bytes.
         max: usize,
     },
+    /// The access method cannot perform the requested operation.
+    Unsupported(String),
 }
 
 impl fmt::Display for IndexError {
@@ -37,6 +39,9 @@ impl fmt::Display for IndexError {
             Self::NotFound => f.write_str("index entry not found"),
             Self::KeyTooLarge { len, max } => {
                 write!(f, "index key of {len} bytes exceeds the {max}-byte limit")
+            }
+            Self::Unsupported(message) => {
+                write!(f, "unsupported index operation: {message}")
             }
         }
     }
@@ -77,6 +82,7 @@ mod tests {
             IndexError::Duplicate,
             IndexError::NotFound,
             IndexError::KeyTooLarge { len: 9, max: 8 },
+            IndexError::Unsupported("no deletion".into()),
         ] {
             assert!(err.source().is_none());
             assert!(!err.to_string().is_empty());

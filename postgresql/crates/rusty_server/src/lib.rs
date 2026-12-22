@@ -1,7 +1,7 @@
 //! # `rusty_server`
 //!
-//! The Rusty PostgreSQL server. This crate is the composition root for the
-//! Phase 1 "walking skeleton": it listens on TCP and a Unix-domain socket,
+//! The Rusty PostgreSQL server. This crate is the composition root of the
+//! walking skeleton: it listens on TCP and a Unix-domain socket,
 //! performs the PostgreSQL v3 startup handshake, and answers a deliberately
 //! tiny SQL surface (enough for a real `psql` to connect and run `SELECT 1`).
 //!
@@ -18,7 +18,7 @@
 //!
 //! ## Security posture
 //!
-//! Authentication in this phase is **trust**, restricted to local
+//! Authentication is **trust**, restricted to local
 //! connections: the Unix socket and loopback TCP. Non-loopback TCP connections
 //! are refused because TLS is not implemented yet (see ADR-0006). Do not
 //! expose this server to a network.

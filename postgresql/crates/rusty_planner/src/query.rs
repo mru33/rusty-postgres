@@ -1,0 +1,1035 @@
+//! The resolved query tree produced by analysis.
+//!
+//! This is the planner's `Query` analogue: names are resolved against the
+//! catalog, every column reference is a [`Var`] carrying its range-table
+//! index, attribute number and type OID, and every expression has a type.
+//! The tree is still logical (no join order or access path); [`crate::planner`]
+//! turns it into a [`crate::plan::Plan`].
+
+use rusty_catalog::{Oid, RelKind};
+use rusty_types::oid::OID_BOOL;
+
+use crate::types::OID_RECORD;
+
+/// One entry of a query's range table: a relation in the `FROM`/`USING`
+/// clause with its effective alias and resolved columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeTblEntry {
+    /// 1-based range-table index used by [`Var::varno`].
+    pub rte_index: usize,
+    /// Effective alias: the explicit alias, or the relation name.
+    pub alias: String,
+    /// The catalog relation name (never aliased).
+    pub relation_name: String,
+    /// The schema name the relation lives in.
+    pub namespace_name: String,
+    /// Relation OID (`pg_class.oid`).
+    pub relation_oid: Oid,
+    /// What kind of relation this is.
+    pub relkind: RelKind,
+    /// Columns visible through this entry, in attribute-number order.
+    pub columns: Vec<ResolvedColumn>,
+}
+
+impl RangeTblEntry {
+    /// Looks up a column by its stored name.
+    #[must_use]
+    pub fn column(&self, name: &str) -> Option<&ResolvedColumn> {
+        self.columns.iter().find(|column| column.name == name)
+    }
+}
+
+/// A column bound to its relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedColumn {
+    /// Column name (`pg_attribute.attname`), after any column alias list.
+    pub name: String,
+    /// Attribute number (`pg_attribute.attnum`).
+    pub attnum: i16,
+    /// Type OID (`pg_attribute.atttypid`).
+    pub type_oid: u32,
+    /// Whether the column is declared `NOT NULL`.
+    pub not_null: bool,
+    /// Hidden from `*` expansion and unqualified lookup (the right column of a
+    /// `JOIN ... USING`).
+    pub hidden_from_star: bool,
+}
+
+/// A reference to a column of a range-table entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Var {
+    /// 1-based range-table index.
+    pub varno: usize,
+    /// Attribute number within that relation.
+    pub varattno: i16,
+    /// Relation alias, kept for `EXPLAIN` and error messages.
+    pub relation: String,
+    /// Column name, kept for `EXPLAIN` and error messages.
+    pub name: String,
+    /// Type OID of the column.
+    pub var_type: u32,
+}
+
+/// The value of a literal constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstValue {
+    /// A string literal, already unescaped.
+    String(String),
+    /// A numeric literal, kept as source text.
+    Number(String),
+    /// `TRUE`/`FALSE`.
+    Boolean(bool),
+    /// `NULL`.
+    Null,
+}
+
+/// A typed literal constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Const {
+    /// The literal value.
+    pub value: ConstValue,
+    /// Its resolved type OID (`unknown` before coercion).
+    pub const_type: u32,
+}
+
+/// A positional parameter such as `$1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    /// 1-based parameter number.
+    pub number: u32,
+    /// Type OID, `unknown` until it is inferred from context.
+    pub param_type: u32,
+}
+
+/// A binary operator known to the planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// `=`
+    Eq,
+    /// `<>`
+    NotEq,
+    /// `<`
+    Lt,
+    /// `<=`
+    LtEq,
+    /// `>`
+    Gt,
+    /// `>=`
+    GtEq,
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Mod,
+    /// `^`
+    Exp,
+}
+
+impl OpKind {
+    /// Returns the SQL spelling of the operator.
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::NotEq => "<>",
+            Self::Lt => "<",
+            Self::LtEq => "<=",
+            Self::Gt => ">",
+            Self::GtEq => ">=",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Mod => "%",
+            Self::Exp => "^",
+        }
+    }
+
+    /// Returns `true` for the comparison operators.
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::NotEq | Self::Lt | Self::LtEq | Self::Gt | Self::GtEq
+        )
+    }
+
+    /// Returns `true` for `=` and `<>`.
+    #[must_use]
+    pub const fn is_equality(self) -> bool {
+        matches!(self, Self::Eq | Self::NotEq)
+    }
+}
+
+/// A prefix operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryKind {
+    /// Unary `+`
+    Plus,
+    /// Unary `-`
+    Minus,
+    /// `NOT`
+    Not,
+}
+
+impl UnaryKind {
+    /// Returns the SQL spelling.
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Not => "NOT",
+        }
+    }
+}
+
+/// A boolean connective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    /// `AND`
+    And,
+    /// `OR`
+    Or,
+}
+
+impl BoolOp {
+    /// Returns the SQL keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::And => "AND",
+            Self::Or => "OR",
+        }
+    }
+}
+
+/// A resolved aggregate call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateExpr {
+    /// Normalized aggregate name (`count`, `sum`, ...).
+    pub name: String,
+    /// Argument expressions (`count(*)` has none and sets `star`).
+    pub args: Vec<Expr>,
+    /// Whether `DISTINCT` was written.
+    pub distinct: bool,
+    /// Optional `FILTER (WHERE ...)`.
+    pub filter: Option<Box<Expr>>,
+    /// Whether this is `count(*)`.
+    pub star: bool,
+    /// Result type OID.
+    pub result_type: u32,
+}
+
+/// A resolved expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A column reference.
+    Var(Var),
+    /// A literal.
+    Const(Const),
+    /// A positional parameter.
+    Param(Param),
+    /// A binary operator application.
+    Op {
+        /// The operator.
+        op: OpKind,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// A prefix operator application.
+    Unary {
+        /// The operator.
+        op: UnaryKind,
+        /// Operand.
+        expr: Box<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// A flattened `AND`/`OR` of two or more arguments.
+    Bool {
+        /// Which connective.
+        op: BoolOp,
+        /// Operands.
+        args: Vec<Expr>,
+    },
+    /// `NOT expr`.
+    Not(Box<Expr>),
+    /// `expr IS [NOT] NULL`.
+    IsNull {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `expr IS [NOT] TRUE/FALSE/UNKNOWN`.
+    IsBool {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// `Some(true)`/`Some(false)` for TRUE/FALSE, `None` for UNKNOWN.
+        value: Option<bool>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `expr IS [NOT] DISTINCT FROM expr`.
+    IsDistinctFrom {
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`.
+    Between {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Lower bound.
+        low: Box<Expr>,
+        /// Upper bound.
+        high: Box<Expr>,
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// Whether `SYMMETRIC` was written.
+        symmetric: bool,
+    },
+    /// `expr [NOT] IN (list)`.
+    InList {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// List elements.
+        list: Vec<Expr>,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// `expr [NOT] LIKE/ILIKE pattern`.
+    Like {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Pattern.
+        pattern: Box<Expr>,
+        /// Whether the match ignores case (`ILIKE`).
+        case_insensitive: bool,
+        /// Whether `NOT` was written.
+        negated: bool,
+    },
+    /// An explicit or implicit cast.
+    Cast {
+        /// The cast expression.
+        expr: Box<Expr>,
+        /// Target type OID.
+        target_type: u32,
+    },
+    /// A scalar function call.
+    Func {
+        /// Function name.
+        name: String,
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// An aggregate call.
+    Aggregate(AggregateExpr),
+    /// A `CASE` expression.
+    Case {
+        /// The optional operand of the simple form.
+        operand: Option<Box<Expr>>,
+        /// `WHEN value THEN result` pairs.
+        whens: Vec<(Expr, Expr)>,
+        /// Optional `ELSE`.
+        else_result: Option<Box<Expr>>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// `COALESCE(...)`.
+    Coalesce {
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// `NULLIF(left, right)`.
+    NullIf {
+        /// First argument.
+        left: Box<Expr>,
+        /// Second argument.
+        right: Box<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// `GREATEST(...)`.
+    Greatest {
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// `LEAST(...)`.
+    Least {
+        /// Arguments.
+        args: Vec<Expr>,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// A row constructor.
+    Row(Vec<Expr>),
+    /// An `ARRAY[...]` constructor.
+    Array {
+        /// Elements.
+        elements: Vec<Expr>,
+        /// Element type OID (also used as the expression type until array
+        /// type OIDs are modeled).
+        element_type: u32,
+    },
+    /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
+    Default,
+}
+
+impl Expr {
+    /// Returns the resolved type OID of this expression.
+    #[must_use]
+    pub fn expr_type(&self) -> u32 {
+        match self {
+            Self::Var(var) => var.var_type,
+            Self::Const(constant) => constant.const_type,
+            Self::Param(param) => param.param_type,
+            Self::Op { result_type, .. }
+            | Self::Unary { result_type, .. }
+            | Self::Func { result_type, .. }
+            | Self::Case { result_type, .. }
+            | Self::Coalesce { result_type, .. }
+            | Self::NullIf { result_type, .. }
+            | Self::Greatest { result_type, .. }
+            | Self::Least { result_type, .. } => *result_type,
+            Self::Aggregate(aggregate) => aggregate.result_type,
+            Self::Cast { target_type, .. } => *target_type,
+            Self::Array { element_type, .. } => *element_type,
+            Self::Row(_) => OID_RECORD,
+            Self::Bool { .. }
+            | Self::Not(_)
+            | Self::IsNull { .. }
+            | Self::IsBool { .. }
+            | Self::IsDistinctFrom { .. }
+            | Self::Between { .. }
+            | Self::InList { .. }
+            | Self::Like { .. } => OID_BOOL,
+            Self::Default => crate::types::OID_UNKNOWN,
+        }
+    }
+
+    /// Returns `true` when the expression contains an aggregate anywhere.
+    #[must_use]
+    pub fn contains_aggregate(&self) -> bool {
+        match self {
+            Self::Aggregate(_) => true,
+            Self::Op { left, right, .. } => left.contains_aggregate() || right.contains_aggregate(),
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.contains_aggregate(),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.contains_aggregate() || right.contains_aggregate()
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => expr.contains_aggregate() || low.contains_aggregate() || high.contains_aggregate(),
+            Self::InList { expr, list, .. } => {
+                expr.contains_aggregate() || list.iter().any(Self::contains_aggregate)
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.contains_aggregate() || pattern.contains_aggregate()
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. } => args.iter().any(Self::contains_aggregate),
+            Self::Func { args, .. } => args.iter().any(Self::contains_aggregate),
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                operand.as_deref().is_some_and(Self::contains_aggregate)
+                    || whens
+                        .iter()
+                        .any(|(when, then)| when.contains_aggregate() || then.contains_aggregate())
+                    || else_result.as_deref().is_some_and(Self::contains_aggregate)
+            }
+            Self::NullIf { left, right, .. } => {
+                left.contains_aggregate() || right.contains_aggregate()
+            }
+            Self::Array { elements, .. } => elements.iter().any(Self::contains_aggregate),
+            Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => false,
+        }
+    }
+
+    /// Appends every column reference in the expression to `out`.
+    ///
+    /// References inside aggregate arguments are included; use
+    /// [`Expr::collect_non_aggregate_vars`] to skip them.
+    pub fn collect_vars(&self, out: &mut Vec<Var>) {
+        match self {
+            Self::Var(var) => out.push(var.clone()),
+            Self::Op { left, right, .. } => {
+                left.collect_vars(out);
+                right.collect_vars(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.collect_vars(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_vars(out);
+                right.collect_vars(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_vars(out);
+                low.collect_vars(out);
+                high.collect_vars(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_vars(out);
+                for item in list {
+                    item.collect_vars(out);
+                }
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.collect_vars(out);
+                pattern.collect_vars(out);
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_vars(out);
+                }
+            }
+            Self::Aggregate(aggregate) => {
+                for arg in &aggregate.args {
+                    arg.collect_vars(out);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    filter.collect_vars(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_vars(out);
+                }
+                for (when, then) in whens {
+                    when.collect_vars(out);
+                    then.collect_vars(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_vars(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_vars(out);
+                right.collect_vars(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_vars(out);
+                }
+            }
+            Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+
+    /// Appends column references that are not inside an aggregate.
+    pub fn collect_non_aggregate_vars(&self, out: &mut Vec<Var>) {
+        match self {
+            Self::Aggregate(_) => {}
+            Self::Op { left, right, .. } => {
+                left.collect_non_aggregate_vars(out);
+                right.collect_non_aggregate_vars(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.collect_non_aggregate_vars(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_non_aggregate_vars(out);
+                right.collect_non_aggregate_vars(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_non_aggregate_vars(out);
+                low.collect_non_aggregate_vars(out);
+                high.collect_non_aggregate_vars(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_non_aggregate_vars(out);
+                for item in list {
+                    item.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.collect_non_aggregate_vars(out);
+                pattern.collect_non_aggregate_vars(out);
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_non_aggregate_vars(out);
+                }
+                for (when, then) in whens {
+                    when.collect_non_aggregate_vars(out);
+                    then.collect_non_aggregate_vars(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_non_aggregate_vars(out);
+                right.collect_non_aggregate_vars(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::Var(var) => out.push(var.clone()),
+            Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+
+    /// Returns the range-table indexes referenced anywhere in the expression.
+    #[must_use]
+    pub fn referenced_rtes(&self) -> Vec<usize> {
+        let mut vars = Vec::new();
+        self.collect_vars(&mut vars);
+        vars.sort_by_key(|var| var.varno);
+        vars.dedup_by_key(|var| var.varno);
+        vars.into_iter().map(|var| var.varno).collect()
+    }
+
+    /// Appends every aggregate call in the expression to `out`, without
+    /// duplicates.
+    pub fn collect_aggregates(&self, out: &mut Vec<Expr>) {
+        if let Self::Aggregate(aggregate) = self {
+            if !out.contains(self) {
+                out.push(self.clone());
+            }
+            for arg in &aggregate.args {
+                arg.collect_aggregates(out);
+            }
+            if let Some(filter) = &aggregate.filter {
+                filter.collect_aggregates(out);
+            }
+            return;
+        }
+        match self {
+            Self::Aggregate(_) => {}
+            Self::Op { left, right, .. } => {
+                left.collect_aggregates(out);
+                right.collect_aggregates(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.collect_aggregates(out),
+            Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_aggregates(out);
+                right.collect_aggregates(out);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_aggregates(out);
+                low.collect_aggregates(out);
+                high.collect_aggregates(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_aggregates(out);
+                for item in list {
+                    item.collect_aggregates(out);
+                }
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.collect_aggregates(out);
+                pattern.collect_aggregates(out);
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_aggregates(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_aggregates(out);
+                }
+                for (when, then) in whens {
+                    when.collect_aggregates(out);
+                    then.collect_aggregates(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_aggregates(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_aggregates(out);
+                right.collect_aggregates(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_aggregates(out);
+                }
+            }
+            Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
+        }
+    }
+}
+
+/// A column of a query's output target list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetEntry {
+    /// 1-based output column number.
+    pub resno: usize,
+    /// Output column name.
+    pub name: String,
+    /// The expression producing it.
+    pub expr: Expr,
+}
+
+impl TargetEntry {
+    /// Returns the output type OID.
+    #[must_use]
+    pub fn type_oid(&self) -> u32 {
+        self.expr.expr_type()
+    }
+}
+
+/// One `ORDER BY`/`GROUP BY` resolved item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortGroupClause {
+    /// The sort/group expression.
+    pub expr: Expr,
+    /// `true` for `ASC` (the default), `false` for `DESC`.
+    pub ascending: bool,
+    /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
+    pub nulls_first: bool,
+}
+
+/// The kind of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    /// `[INNER] JOIN`
+    Inner,
+    /// `LEFT [OUTER] JOIN`
+    Left,
+    /// `RIGHT [OUTER] JOIN`
+    Right,
+    /// `FULL [OUTER] JOIN`
+    Full,
+    /// `CROSS JOIN` or a comma-separated `FROM` list.
+    Cross,
+}
+
+impl JoinType {
+    /// Returns the SQL keyword(s) for the join.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inner => "INNER JOIN",
+            Self::Left => "LEFT JOIN",
+            Self::Right => "RIGHT JOIN",
+            Self::Full => "FULL JOIN",
+            Self::Cross => "CROSS JOIN",
+        }
+    }
+
+    /// Returns `true` for the outer joins.
+    #[must_use]
+    pub const fn is_outer(self) -> bool {
+        matches!(self, Self::Left | Self::Right | Self::Full)
+    }
+}
+
+/// A resolved join node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinNode {
+    /// The join type.
+    pub join_type: JoinType,
+    /// Left input.
+    pub left: JoinTree,
+    /// Right input.
+    pub right: JoinTree,
+    /// Conditions from `ON` (conjuncts).
+    pub quals: Vec<Expr>,
+    /// Column names from `USING`.
+    pub using_columns: Vec<String>,
+}
+
+/// A tree of range-table references and joins.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinTree {
+    /// No `FROM` clause at all.
+    Empty,
+    /// A single range-table entry.
+    RangeTblRef(usize),
+    /// A join of two inputs.
+    Join(Box<JoinNode>),
+}
+
+impl JoinTree {
+    /// Appends every range-table index in the tree, in left-to-right order.
+    pub fn collect_rtes(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Empty => {}
+            Self::RangeTblRef(index) => out.push(*index),
+            Self::Join(join) => {
+                join.left.collect_rtes(out);
+                join.right.collect_rtes(out);
+            }
+        }
+    }
+
+    /// Returns the range-table indexes in the tree.
+    #[must_use]
+    pub fn rtes(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.collect_rtes(&mut out);
+        out
+    }
+}
+
+/// A resolved `SELECT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectQuery {
+    /// Range table.
+    pub rtable: Vec<RangeTblEntry>,
+    /// `FROM`/`JOIN` structure.
+    pub jointree: JoinTree,
+    /// Output target list.
+    pub target_list: Vec<TargetEntry>,
+    /// `WHERE` predicate (conjuncts not flattened here).
+    pub where_clause: Option<Expr>,
+    /// Resolved `GROUP BY` items.
+    pub group_by: Vec<Expr>,
+    /// `HAVING` predicate.
+    pub having: Option<Expr>,
+    /// Resolved `ORDER BY` items.
+    pub sort_clause: Vec<SortGroupClause>,
+    /// `LIMIT` as a constant, if present.
+    pub limit: Option<i64>,
+    /// `OFFSET` as a constant, if present.
+    pub offset: Option<i64>,
+    /// Whether plain `DISTINCT` was written.
+    pub distinct: bool,
+}
+
+/// Where an `INSERT` gets its rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (...), ...` or `DEFAULT VALUES`.
+    Values(Vec<Vec<Expr>>),
+    /// An `INSERT ... SELECT`.
+    Select(Box<SelectQuery>),
+}
+
+/// A resolved `INSERT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertQuery {
+    /// The target relation as a range-table entry (index 1).
+    pub relation: RangeTblEntry,
+    /// Target columns, in the order values are supplied.
+    pub columns: Vec<ResolvedColumn>,
+    /// Row source.
+    pub source: InsertSource,
+    /// `RETURNING` target list.
+    pub returning: Vec<TargetEntry>,
+}
+
+/// One `SET column = value` assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    /// The target column.
+    pub column: ResolvedColumn,
+    /// The new value (may be [`Expr::Default`]).
+    pub value: Expr,
+}
+
+/// A resolved `UPDATE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateQuery {
+    /// The target relation (range-table index 1).
+    pub relation: RangeTblEntry,
+    /// Target plus `FROM` range table.
+    pub rtable: Vec<RangeTblEntry>,
+    /// Join structure of the target and `FROM` items.
+    pub jointree: JoinTree,
+    /// `SET` assignments.
+    pub assignments: Vec<Assignment>,
+    /// `WHERE` predicate.
+    pub where_clause: Option<Expr>,
+    /// `RETURNING` target list.
+    pub returning: Vec<TargetEntry>,
+}
+
+/// A resolved `DELETE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteQuery {
+    /// The target relation (range-table index 1).
+    pub relation: RangeTblEntry,
+    /// Target plus `USING` range table.
+    pub rtable: Vec<RangeTblEntry>,
+    /// Join structure of the target and `USING` items.
+    pub jointree: JoinTree,
+    /// `WHERE` predicate.
+    pub where_clause: Option<Expr>,
+    /// `RETURNING` target list.
+    pub returning: Vec<TargetEntry>,
+}
+
+/// A fully analyzed statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Query {
+    /// A `SELECT`.
+    Select(SelectQuery),
+    /// An `INSERT`.
+    Insert(InsertQuery),
+    /// An `UPDATE`.
+    Update(UpdateQuery),
+    /// A `DELETE`.
+    Delete(DeleteQuery),
+}
+
+impl Query {
+    /// Returns the command tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+    #[must_use]
+    pub const fn command_name(&self) -> &'static str {
+        match self {
+            Self::Select(_) => "SELECT",
+            Self::Insert(_) => "INSERT",
+            Self::Update(_) => "UPDATE",
+            Self::Delete(_) => "DELETE",
+        }
+    }
+
+    /// Returns the range table of the query.
+    #[must_use]
+    pub fn rtable(&self) -> &[RangeTblEntry] {
+        match self {
+            Self::Select(query) => &query.rtable,
+            Self::Insert(query) => std::slice::from_ref(&query.relation),
+            Self::Update(query) => &query.rtable,
+            Self::Delete(query) => &query.rtable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AggregateExpr, Const, ConstValue, Expr, Var};
+    use rusty_types::oid::{OID_BOOL, OID_INT4};
+
+    fn var() -> Expr {
+        Expr::Var(Var {
+            varno: 1,
+            varattno: 1,
+            relation: "t".to_owned(),
+            name: "id".to_owned(),
+            var_type: OID_INT4,
+        })
+    }
+
+    #[test]
+    fn expression_types_and_aggregate_detection() {
+        assert_eq!(var().expr_type(), OID_INT4);
+        assert!(!var().contains_aggregate());
+        let aggregate = Expr::Aggregate(AggregateExpr {
+            name: "count".to_owned(),
+            args: vec![var()],
+            distinct: false,
+            filter: None,
+            star: false,
+            result_type: OID_INT4,
+        });
+        assert!(aggregate.contains_aggregate());
+        let comparison = Expr::Op {
+            op: super::OpKind::Gt,
+            left: Box::new(aggregate),
+            right: Box::new(Expr::Const(Const {
+                value: ConstValue::Number("0".to_owned()),
+                const_type: OID_INT4,
+            })),
+            result_type: OID_BOOL,
+        };
+        assert!(comparison.contains_aggregate());
+        assert_eq!(comparison.expr_type(), OID_BOOL);
+    }
+
+    #[test]
+    fn collects_vars_including_aggregates() {
+        let expr = Expr::Bool {
+            op: super::BoolOp::And,
+            args: vec![
+                var(),
+                Expr::IsNull {
+                    expr: Box::new(var()),
+                    negated: false,
+                },
+            ],
+        };
+        let mut vars = Vec::new();
+        expr.collect_vars(&mut vars);
+        assert_eq!(vars.len(), 2);
+        let mut non_aggregate = Vec::new();
+        expr.collect_non_aggregate_vars(&mut non_aggregate);
+        assert_eq!(non_aggregate.len(), 2);
+    }
+}

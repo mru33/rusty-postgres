@@ -9,10 +9,15 @@
 //!   header and 4-byte line pointers.
 //! * [`checksum`] provides a dependency-free CRC32C and page checksum helpers.
 //! * [`smgr`] maps relation blocks onto 1 GiB segment files.
-//! * [`buffer`] caches pages in a pinned, clock-swept buffer pool.
+//! * [`buffer`] caches pages in a pinned, clock-swept buffer pool and enforces
+//!   the write-ahead rule when a WAL handle is installed.
+//! * [`latch`] is the atomic reader/writer latch used by the pool.
+//! * [`wal`] defines the write-ahead-log interface the pool depends on.
+//! * [`failpoint`] provides crash-simulation hooks for durability tests.
+//! * [`fork`] persists the free-space and visibility maps as relation forks.
 //!
-//! Everything is safe Rust: the only OS access goes through `rusty_sys`, which
-//! owns the workspace's single `unsafe` boundary.
+//! Everything is safe Rust: relation descriptors and durability calls go
+//! through `rusty_sys`, while the fork files use `std::fs`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -20,17 +25,27 @@
 pub mod buffer;
 pub mod checksum;
 pub mod error;
+pub mod failpoint;
+pub mod fork;
+pub mod latch;
 pub mod page;
 pub mod smgr;
+pub mod wal;
 
-pub use buffer::{BufferId, BufferPool, BufferStats, BufferTag, USAGE_MAX};
+pub use buffer::{BufferId, BufferPool, BufferStats, BufferTag, Checkpoint, USAGE_MAX};
 pub use checksum::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
 pub use error::StorageError;
+pub use failpoint::{CrashFailpoint, Failpoint, FailpointKind};
+pub use fork::{FreeSpaceMap, MAX_FORK_BLOCKS, VisibilityMap, fsm_path, vm_path};
+pub use latch::{Latch, LatchReadGuard, LatchWriteGuard};
 pub use page::{
     ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, MAXALIGN, PAGE_HEADER_SIZE,
     PAGE_LAYOUT_VERSION, PAGE_SIZE, PAGE_SIZE_VERSION, Page,
 };
 pub use smgr::{RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile};
+pub use wal::{WalSink, WalWriterHandle, decode_full_page_image, encode_full_page_image};
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod test_support;

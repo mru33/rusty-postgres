@@ -31,20 +31,6 @@ pub fn token(bytes: usize) -> String {
     hex::encode(&buffer)
 }
 
-/// A monotonically increasing request counter, seeded with random data so ids
-/// are not predictable across restarts.
-pub fn request_id_counter() -> u64 {
-    static SEED: AtomicU64 = AtomicU64::new(0);
-    let seed = SEED.load(Ordering::Relaxed);
-    if seed == 0 {
-        let mut raw = [0u8; 8];
-        fill(&mut raw);
-        let candidate = u64::from_le_bytes(raw) | 1;
-        let _ = SEED.compare_exchange(0, candidate, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    SEED.fetch_add(1, Ordering::Relaxed)
-}
-
 fn fallback_fill(buffer: &mut [u8]) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

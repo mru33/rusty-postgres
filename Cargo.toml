@@ -16,6 +16,14 @@ members = [
     "postgresql/crates/rusty_columnar",
     "postgresql/crates/rusty_funcs",
     "pgadmin/crates/pgadmin_server",
+    "postgresql/crates/rusty_mvcc",
+    "postgresql/crates/rusty_planner",
+    "postgresql/crates/rusty_psql",
+    "postgresql/crates/rusty_initdb",
+    "postgresql/crates/rusty_heap",
+    "postgresql/crates/rusty_exec",
+    "postgresql/crates/rusty_crypto",
+    "postgresql/crates/rusty_bench",
 ]
 
 [workspace.package]
