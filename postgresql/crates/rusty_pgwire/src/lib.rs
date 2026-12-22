@@ -8,7 +8,7 @@
 //!
 //! ## What is here
 //!
-//! - [`read_startup`]: parse startup-phase packets into a [`StartupRequest`],
+//! - [`read_startup`]: parse startup packets into a [`StartupRequest`],
 //!   with a hard [`MAX_STARTUP_LEN`] bound.
 //! - [`read_frontend_message`]: parse frontend messages into a
 //!   [`FrontendMessage`], with a configurable length bound.

@@ -1,4 +1,4 @@
-//! Startup-phase packet parsing and encoding.
+//! Startup packet parsing and encoding.
 //!
 //! Startup packets have no tag byte: they start with an `i32` length that
 //! includes itself, followed by a protocol version or request code.
@@ -27,7 +27,7 @@ pub const GSSENC_REQUEST_CODE: i32 = 80_877_104;
 /// from claiming a huge length to exhaust memory.
 pub const MAX_STARTUP_LEN: usize = 10_000;
 
-/// A decoded startup-phase request.
+/// A decoded startup request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartupRequest {
     /// A normal startup packet.
@@ -49,7 +49,7 @@ pub enum StartupRequest {
     },
 }
 
-/// Reads one startup-phase packet using [`MAX_STARTUP_LEN`] as the limit.
+/// Reads one startup packet using [`MAX_STARTUP_LEN`] as the limit.
 ///
 /// # Errors
 ///
@@ -61,7 +61,7 @@ pub fn read_startup<R: Read>(reader: &mut R) -> Result<StartupRequest, PgWireErr
     read_startup_with_max(reader, MAX_STARTUP_LEN)
 }
 
-/// Reads one startup-phase packet with an explicit length limit.
+/// Reads one startup packet with an explicit length limit.
 ///
 /// # Errors
 ///
