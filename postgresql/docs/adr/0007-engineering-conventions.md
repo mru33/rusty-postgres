@@ -32,6 +32,13 @@
 - Prefer slices over `Vec`, borrow over clone, and document time/space complexity in hot paths.
 - No `println!` in libraries; the server logs through its logger.
 
+## Commits and comments
+- Commit messages and code comments are purely functional: they describe what the code does and why.
+- Never mention development phases, milestones, roadmaps, planning documents, agent or session names.
+- Comments explain invariants, units, ownership, and non-obvious tradeoffs, not the history of the change.
+- Commit subjects are imperative and scoped, for example `Add B-tree page split validation`.
+- Every commit builds and passes the test suite for the crates it touches.
+
 ## Performance
 - Correctness first, then measurement. No optimization without a benchmark in `rusty_bench`.
 - Hot paths avoid allocation, dynamic dispatch, and per-row virtual calls where batching is possible.
