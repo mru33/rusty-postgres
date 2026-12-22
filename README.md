@@ -15,7 +15,7 @@ auditable end to end.
 | Path | Contents |
 | --- | --- |
 | `postgresql/` | The server: Rust crates for storage, WAL, MVCC, the SQL frontend, planner, executor, wire protocol and more, plus `docs/` with ADRs and compatibility notes. |
-| `pgadmin/` | The bundled Rust pgAdmin-style web app (server + hand-written HTML/CSS/JS UI). |
+| `pgadmin/` | The bundled admin UI: a Rust HTTP/JSON backend (`crates/pgadmin_server`) and an Angular signals frontend (`ui/`). |
 | `no_rust/` | Stock PostgreSQL 18 reference environment for differential testing and benchmarking. **No Rust source may live here** — CI enforces it. |
 | `tmp/` | Gitignored scratch space. `tmp/TODO.md` holds the living project plan. |
 
@@ -45,6 +45,15 @@ docker compose up -d
 Reference scripts under `no_rust/scripts/` cover initialisation, starting/stopping the server, `psql`
 access, dataset loading and golden-output capture.
 
+The admin UI runs separately:
+
+```sh
+cd pgadmin/ui
+npm install
+npm start          # Angular dev server, proxies /api to the Rust backend on 127.0.0.1:5051
+cargo run -p pgadmin_server   # Rust API backend
+```
+
 ## Design principles
 
 - **Security first.** Memory-safe Rust, a tiny audited `unsafe` surface (confined to `rusty_sys`), and no
@@ -60,10 +69,15 @@ access, dataset loading and golden-output capture.
 
 ## Status
 
-Early days: **Phase 0/1**, building the walking skeleton. The workspace currently contains the
-`rusty_sys`, `rusty_mem` and `rusty_pgwire` crates; the goal of this phase is a real `psql` session that
-connects and runs `SELECT 1`. APIs, file formats and SQL coverage are all still moving, and nothing here
-is production-ready.
+Early but functional core. The workspace contains the storage engine, WAL and MVCC, the SQL
+frontend, planner, vectorized executor, columnar table access method, the wire-protocol server and
+client, `psql`, `initdb`, and the admin UI backend. Stock `psql` connects to our server and runs
+`SELECT 1`, `version()`, `SHOW` and `SET` through both the simple and extended query protocols.
 
-The roadmap, phases and open decisions live in `tmp/TODO.md`; architecture decisions are recorded in
+`no_rust/` holds a stock PostgreSQL 18.7 server and the unmodified pgAdmin 4, used as the differential
+oracle and benchmark baseline. APIs, file formats and SQL coverage are still moving; nothing here is
+production-ready.
+
+The admin UI is split between `pgadmin/crates/pgadmin_server` (Rust API) and `pgadmin/ui` (Angular
+with signals). The roadmap and open work live in `tmp/TODO.md`; architecture decisions are recorded in
 `postgresql/docs/adr/`.
