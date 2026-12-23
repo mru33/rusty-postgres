@@ -51,3 +51,12 @@
 ## Dependencies
 - Path dependencies inside the workspace only. Adding an external crate is a product change requiring an
   ADR, and is never allowed in release builds without one.
+
+## Build hygiene
+- Reuse before recreating: build artifacts, Docker images, containers, named volumes, installed toolchains
+  and downloaded corpora are reused rather than rebuilt or re-fetched.
+- One shared Cargo target directory by default. Per-crate target directories are only for short-lived
+  isolation when a concurrent edit makes the shared tree uncompilable, and are deleted afterwards.
+- Docker build caches and stopped experiment containers are pruned after each experiment; base images
+  and named data volumes that are reused are kept.
+- Generated artifacts (target/, node_modules/, dist/, Docker volumes) are never committed.
