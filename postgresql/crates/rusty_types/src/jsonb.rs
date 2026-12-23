@@ -282,7 +282,36 @@ impl Jsonb {
 
 impl fmt::Display for Jsonb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        render_jsonb(&self.0, f)
+    }
+}
+
+/// Renders a value the way PostgreSQL prints `jsonb`: a space after every
+/// comma and colon, with no other whitespace.
+fn render_jsonb(value: &JsonValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match value {
+        JsonValue::Array(items) => {
+            f.write_str("[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index != 0 {
+                    f.write_str(", ")?;
+                }
+                render_jsonb(item, f)?;
+            }
+            f.write_str("]")
+        }
+        JsonValue::Object(entries) => {
+            f.write_str("{")?;
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index != 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{}: ", JsonValue::String(key.clone()))?;
+                render_jsonb(item, f)?;
+            }
+            f.write_str("}")
+        }
+        other => write!(f, "{other}"),
     }
 }
 

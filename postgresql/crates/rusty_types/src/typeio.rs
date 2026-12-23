@@ -1374,6 +1374,39 @@ fn array_element_oid(oid: u32) -> Option<u32> {
     })
 }
 
+/// Maps an element type OID to its one-dimensional array type OID.
+///
+/// Returns `None` when no array type is known for the element.
+#[must_use]
+pub fn array_type_oid(element: u32) -> Option<u32> {
+    Some(match element {
+        OID_BOOL => OID_BOOL_ARRAY,
+        OID_BYTEA => OID_BYTEA_ARRAY,
+        OID_CHAR => OID_CHAR_ARRAY,
+        OID_NAME => OID_NAME_ARRAY,
+        OID_INT2 => OID_INT2_ARRAY,
+        OID_INT4 => OID_INT4_ARRAY,
+        OID_TEXT => OID_TEXT_ARRAY,
+        OID_INT8 => OID_INT8_ARRAY,
+        OID_FLOAT4 => OID_FLOAT4_ARRAY,
+        OID_FLOAT8 => OID_FLOAT8_ARRAY,
+        OID_OID => OID_OID_ARRAY,
+        OID_JSON => OID_JSON_ARRAY,
+        OID_JSONB => OID_JSONB_ARRAY,
+        OID_DATE => OID_DATE_ARRAY,
+        OID_TIME => OID_TIME_ARRAY,
+        OID_TIMESTAMP => OID_TIMESTAMP_ARRAY,
+        OID_TIMESTAMPTZ => OID_TIMESTAMPTZ_ARRAY,
+        OID_INTERVAL => OID_INTERVAL_ARRAY,
+        OID_NUMERIC => OID_NUMERIC_ARRAY,
+        OID_UUID => OID_UUID_ARRAY,
+        OID_INET => OID_INET_ARRAY,
+        OID_CIDR => OID_CIDR_ARRAY,
+        OID_MACADDR => OID_MACADDR_ARRAY,
+        _ => return None,
+    })
+}
+
 /// A bounds-checked big-endian binary reader.
 struct Reader<'a> {
     bytes: &'a [u8],

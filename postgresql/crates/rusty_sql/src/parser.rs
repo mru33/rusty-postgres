@@ -2690,6 +2690,7 @@ impl<'a> Parser<'a> {
                 }
                 words.push(value.clone());
             }
+            TokenKind::Keyword(Keyword::Json) => words.push("json".to_owned()),
             _ => return Err(self.syntax_error()),
         }
         self.advance();

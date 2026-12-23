@@ -18,8 +18,10 @@
 //! the AST has a span, a 1-based source position.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use rusty_catalog::{Catalog, CatalogError, Oid, RelKind, Relation};
+use rusty_funcs::Registry;
 use rusty_sql::Span;
 use rusty_sql::ast::{
     self as sql, Alias, ColumnRef, Expr as SqlExpr, ExprKind, FromItem, FromRelation, FunctionArg,
@@ -28,8 +30,8 @@ use rusty_sql::ast::{
 };
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_UUID,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -1466,13 +1468,26 @@ fn function_basename(name: &ObjectName) -> String {
 }
 
 fn is_aggregate_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+    matches!(
+        name,
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "json_agg"
+            | "jsonb_agg"
+            | "json_object_agg"
+            | "jsonb_object_agg"
+    )
 }
 
 fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
     let arg_type = args.first().map_or(OID_UNKNOWN, Expr::expr_type);
     match name {
         "count" => OID_INT8,
+        "json_agg" | "json_object_agg" => OID_JSON,
+        "jsonb_agg" | "jsonb_object_agg" => OID_JSONB,
         "sum" => match arg_type {
             OID_INT2 | OID_INT4 => OID_INT8,
             OID_INT8 | OID_NUMERIC => OID_NUMERIC,
@@ -1493,7 +1508,7 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
 }
 
 fn scalar_function_type(name: &str, args: &[Expr]) -> Option<u32> {
-    match name {
+    let builtin = match name {
         "lower" | "upper" | "initcap" | "trim" | "btrim" | "ltrim" | "rtrim" | "concat"
         | "substr" | "substring" | "replace" | "repeat" | "lpad" | "rpad" => Some(OID_TEXT),
         "length" | "char_length" | "character_length" | "octet_length" | "strpos" | "position" => {
@@ -1505,7 +1520,29 @@ fn scalar_function_type(name: &str, args: &[Expr]) -> Option<u32> {
         "current_date" => Some(OID_DATE),
         "random" => Some(OID_FLOAT8),
         _ => None,
-    }
+    };
+    builtin.or_else(|| registry_function_type(name, args))
+}
+
+/// The shared built-in function registry used for type resolution.
+fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(Registry::bootstrap)
+}
+
+/// Resolves a function's result type through the built-in registry.
+///
+/// Untyped literals (`unknown`) match any argument type, like PostgreSQL's
+/// unknown-type resolution.
+fn registry_function_type(name: &str, args: &[Expr]) -> Option<u32> {
+    let arg_types: Vec<u32> = args
+        .iter()
+        .map(|arg| match arg.expr_type() {
+            OID_UNKNOWN => 0,
+            other => other,
+        })
+        .collect();
+    registry().lookup(name, &arg_types).ok().map(|def| def.ret)
 }
 
 fn analyze_function(
@@ -1577,6 +1614,13 @@ fn analyze_function(
                     position,
                 });
             }
+        } else if matches!(name.as_str(), "json_object_agg" | "jsonb_object_agg") {
+            if args.len() != 2 {
+                return Err(PlannerError::Syntax {
+                    message: format!("{name} must have exactly two arguments"),
+                    position,
+                });
+            }
         } else if args.len() != 1 {
             return Err(PlannerError::Syntax {
                 message: format!("{name} must have exactly one argument"),
@@ -1586,6 +1630,8 @@ fn analyze_function(
             && args[0].expr_type() != OID_UNKNOWN
             && name != "min"
             && name != "max"
+            && name != "json_agg"
+            && name != "jsonb_agg"
         {
             return Err(PlannerError::TypeMismatch {
                 message: format!(
@@ -1919,6 +1965,9 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
         "uuid" => Some(OID_UUID),
         "json" => Some(OID_JSON),
         "jsonb" => Some(OID_JSONB),
+        "jsonpath" => Some(OID_JSONPATH),
+        "tsvector" => Some(OID_TSVECTOR),
+        "tsquery" => Some(OID_TSQUERY),
         "name" => Some(OID_NAME),
         _ => None,
     };

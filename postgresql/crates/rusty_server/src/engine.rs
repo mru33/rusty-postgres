@@ -4375,7 +4375,22 @@ fn column_type_oid(words: &[String]) -> Result<u32, DbError> {
         "float4" | "real" => oid::OID_FLOAT4,
         "float8" | "double" => oid::OID_FLOAT8,
         "date" => oid::OID_DATE,
+        "time" => oid::OID_TIME,
         "timestamp" => oid::OID_TIMESTAMP,
+        "timestamptz" => oid::OID_TIMESTAMPTZ,
+        "interval" => oid::OID_INTERVAL,
+        "json" => oid::OID_JSON,
+        "jsonb" => oid::OID_JSONB,
+        "jsonpath" => oid::OID_JSONPATH,
+        "tsvector" => oid::OID_TSVECTOR,
+        "tsquery" => oid::OID_TSQUERY,
+        "uuid" => oid::OID_UUID,
+        "bytea" => oid::OID_BYTEA,
+        "inet" => oid::OID_INET,
+        "cidr" => oid::OID_CIDR,
+        "macaddr" => oid::OID_MACADDR,
+        "money" => oid::OID_MONEY,
+        "xml" => oid::OID_XML,
         other => {
             return Err(DbError::feature_not_supported(&format!("type {other}")));
         }
