@@ -797,6 +797,14 @@ impl AccessMethod {
             Self::Columnar => RelationOptions::columnar(),
         }
     }
+
+    /// The `pg_am` OID recorded in `pg_class.relam`.
+    fn am_oid(self) -> Oid {
+        match self {
+            Self::Heap => rusty_catalog::HEAP_AM,
+            Self::Columnar => rusty_catalog::COLUMNAR_AM,
+        }
+    }
 }
 
 /// The storage of one relation.
@@ -1627,13 +1635,18 @@ impl EngineInner {
         command_id: CommandId,
         session_id: i32,
     ) -> Result<QueryResult, DbError> {
-        let method = match access_method {
+        // An explicit `USING` clause wins over default_table_access_method.
+        let requested = create
+            .using
+            .as_ref()
+            .map_or(access_method, |method| method.value.as_str());
+        let method = match requested {
             "heap" => AccessMethod::Heap,
             "rustycolumnar" | "columnar" => AccessMethod::Columnar,
             other => {
                 return Err(DbError::new(
-                    "22023",
-                    format!("unrecognized table access method \"{other}\""),
+                    "42704",
+                    format!("access method \"{other}\" does not exist"),
                 ));
             }
         };
@@ -1850,6 +1863,7 @@ impl EngineInner {
             .map_err(catalog_error)?
             .clone();
         let relnatts = i16::try_from(relation.visible_attributes().count()).unwrap_or(i16::MAX);
+        let relam = AccessMethod::from_name(&relation.options.access_method);
         self.insert_system_row(
             PG_CLASS_RELATION,
             &[
@@ -1858,7 +1872,7 @@ impl EngineInner {
                 ("relnamespace", Datum::Oid(relation.namespace.value())),
                 ("relkind", Datum::Text(relation.relkind.code().to_string())),
                 ("relowner", Datum::Oid(relation.owner.value())),
-                ("relam", Datum::Oid(0)),
+                ("relam", Datum::Oid(relam.am_oid().value())),
                 ("relfilenode", Datum::Oid(oid.value())),
                 ("relpersistence", Datum::Text("p".to_owned())),
                 ("relnatts", Datum::Int2(relnatts)),

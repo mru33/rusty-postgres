@@ -551,6 +551,86 @@ fn malformed_extended_bind_is_a_protocol_error() {
     handle.wait();
 }
 
+#[test]
+fn startup_options_set_parameters() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    stream
+        .write_all(&encode_startup(&[
+            ("user", "tester"),
+            ("database", "testdb"),
+            (
+                "options",
+                "-c enable_seqscan=off -c application_name='from options'",
+            ),
+        ]))
+        .unwrap();
+    let _ = read_until_ready(&mut stream);
+
+    stream
+        .write_all(&encode_query("SHOW enable_seqscan"))
+        .unwrap();
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(first_data_value(&messages[1].1), Some("off".to_owned()));
+    stream
+        .write_all(&encode_query("SHOW application_name"))
+        .unwrap();
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(
+        first_data_value(&messages[1].1),
+        Some("from options".to_owned())
+    );
+
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn invalid_message_length_is_a_protocol_error() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    startup(&mut stream);
+
+    // A Query frame whose length is smaller than the length field itself.
+    stream.write_all(&[b'Q', 0, 0, 0, 3]).unwrap();
+    stream.write_all(&encode_sync()).unwrap();
+
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(tags(&messages), vec![b'E', b'Z']);
+    assert_eq!(error_code(&messages[0].1), "08P01");
+
+    // The session survives and still answers a normal query.
+    stream.write_all(&encode_query("SELECT 1")).unwrap();
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(tags(&messages), vec![b'T', b'D', b'C', b'Z']);
+
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn oversized_message_is_rejected_without_panicking() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    startup(&mut stream);
+
+    // 20 MB exceeds the 16 MB default message limit.
+    let oversized: i32 = 20 * 1024 * 1024;
+    stream.write_all(b"Q").unwrap();
+    stream.write_all(&oversized.to_be_bytes()).unwrap();
+
+    let (tag, payload) = read_message(&mut stream);
+    assert_eq!(tag, b'E');
+    assert_eq!(error_code(&payload), "53400");
+
+    let mut buffer = [0u8; 1];
+    let read = stream.read(&mut buffer).unwrap();
+    assert_eq!(read, 0, "the server closes the connection");
+
+    handle.shutdown();
+    handle.wait();
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_socket_accepts_a_session() {

@@ -55,9 +55,9 @@
 //! same MVCC snapshot, transaction id and commit log: the heap uses
 //! `rusty_heap`'s tuple visibility and the columnar table uses
 //! `rusty_columnar`'s `scan_mvcc`/`insert_mvcc`/`update_mvcc`/`delete_mvcc`
-//! entry points. `default_table_access_method = 'heap'` selects the heap. The
-//! `CREATE TABLE` grammar has no `USING` clause, so that parameter is the only
-//! selector.
+//! entry points. `default_table_access_method = 'heap'` selects the heap for
+//! new tables, and `CREATE TABLE ... USING heap` (or `USING rustycolumnar`)
+//! overrides that default for one table.
 //!
 //! ## Utility statements
 //!
@@ -70,15 +70,19 @@
 //! `RENAME TO` (the actions `rusty_sql` parses). `CREATE TEMPORARY TABLE`
 //! creates a normal relation tracked for removal when the session ends.
 //! `TRUNCATE`, `ANALYZE`, `VACUUM` and `COMMENT ON` are wired to the storage and
-//! catalog layers. `SET` accepts the usual parameter forms and `RESET name` /
-//! `RESET ALL` are handled by the session. Planner `enable_*` toggles are
-//! accepted as no-ops.
+//! catalog layers. `SET` accepts the usual parameter forms, including
+//! `SET LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION` and
+//! `SET TRANSACTION ...`; `RESET name` / `RESET ALL` are handled by the
+//! session. Custom dotted parameters are stored per session. Planner
+//! `enable_*` toggles are accepted as no-ops. `GRANT`/`REVOKE` succeed as
+//! no-ops because privileges are not enforced yet.
 //!
 //! ## Current limits
 //!
 //! Catalog changes made by DDL are not undone by `ROLLBACK`, and savepoints
-//! are rejected. `COPY ... FROM STDIN` and `COPY ... TO STDOUT` support text
-//! and CSV. B-tree indexes back ordinary and bitmap heap scans on both access
+//! are rejected. `COPY` supports text and CSV from/to `STDIN`/`STDOUT` and,
+//! for superusers, server-side files (`COPY t FROM '/path'`). B-tree indexes
+//! back ordinary and bitmap heap scans on both access
 //! methods; index-only scans are rewritten to heap-fetching index scans because
 //! the index adapter does not store covering payloads. `CREATE INDEX
 //! CONCURRENTLY`, non-B-tree index methods, expression indexes and partial

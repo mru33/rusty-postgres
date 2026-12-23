@@ -43,7 +43,7 @@ use crate::auth;
 use crate::dispatch::{self, QueryResult};
 use crate::engine::{Engine, TxnContext};
 use crate::error::{DbError, sqlstate};
-use crate::guc::GucSource;
+use crate::guc::{GucError, GucMap, GucSource};
 use crate::server::ServerState;
 use crate::state::SessionState;
 
@@ -100,7 +100,12 @@ pub fn run<Stream: Read + Write + Send + 'static>(
                 return Ok(());
             }
             "options" => {
-                eprintln!("[rusty_server] ignoring startup options: {value}");
+                if let Err(error) = apply_startup_options(&mut gucs, &value) {
+                    let error = error.to_db_error().fatal();
+                    let _ = transport.write_all(&error_response(&error.to_fields()));
+                    let _ = transport.flush();
+                    return Ok(());
+                }
             }
             _ => {}
         }
@@ -339,6 +344,74 @@ fn startup_phase(
     }
 }
 
+/// Splits a startup `options` string into words, honoring quotes and
+/// backslash escapes the way the postmaster does.
+fn split_options(options: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut characters = options.chars();
+    while let Some(character) = characters.next() {
+        match quote {
+            Some(active) => {
+                if character == active {
+                    quote = None;
+                } else if character == '\\' && active == '"' {
+                    if let Some(next) = characters.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(character);
+                }
+            }
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                '\\' => {
+                    if let Some(next) = characters.next() {
+                        current.push(next);
+                    }
+                }
+                character if character.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(character),
+            },
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Applies `-c name=value` settings from the startup packet's `options`.
+fn apply_startup_options(gucs: &mut GucMap, options: &str) -> Result<(), GucError> {
+    let tokens = split_options(options);
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let setting: Option<String> = if token == "-c" || token == "--config" {
+            index += 1;
+            tokens.get(index).cloned()
+        } else if let Some(rest) = token.strip_prefix("-c") {
+            (!rest.is_empty()).then(|| rest.to_owned())
+        } else if let Some(rest) = token.strip_prefix("--") {
+            rest.contains('=').then(|| rest.to_owned())
+        } else {
+            None
+        };
+        if let Some(setting) = setting
+            && let Some((name, value)) = setting.split_once('=')
+        {
+            gucs.set(name.trim(), value.trim(), GucSource::Startup)?;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 /// The `ParameterStatus` set sent after authentication, in PostgreSQL's
 /// customary order.
 fn startup_parameters(state: &SessionState) -> Vec<(&'static str, String)> {
@@ -531,6 +604,22 @@ impl Session {
             out.extend(ready_for_query(self.state.tx_status));
             return;
         }
+        if let Some(tag) = parse_grant_revoke(sql) {
+            if self.state.failed() {
+                let error = DbError::new(
+                    sqlstate::IN_FAILED_SQL_TRANSACTION,
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                );
+                self.report_error(out, &error);
+            } else {
+                match tag {
+                    Ok(tag) => out.extend(command_complete(tag)),
+                    Err(error) => self.report_error(out, &error),
+                }
+            }
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
         if let Some(target) = parse_reset(sql) {
             let outcome = target.and_then(|target| match target {
                 Some(name) => self
@@ -614,6 +703,11 @@ impl Session {
             .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
         match (&copy.direction, &copy.target) {
             (CopyDirection::From, CopyTarget::Stdin) => {
+                if let Some(data) = &copy.data {
+                    let count = engine.copy_from(&mut self.txn, copy, data.as_bytes())?;
+                    out.extend(command_complete(&format!("COPY {count}")));
+                    return Ok(false);
+                }
                 let columns = engine.copy_columns(copy)?;
                 out.extend(copy_in_response(CopyFormat::Text, &vec![0; columns]));
                 self.copy_in = Some(CopyInState {
@@ -633,7 +727,47 @@ impl Session {
                 out.extend(command_complete(&format!("COPY {count}")));
                 Ok(false)
             }
-            _ => Err(DbError::feature_not_supported("COPY to a file or program")),
+            (CopyDirection::From, CopyTarget::File(path)) => {
+                self.require_file_copy_permission()?;
+                let data = std::fs::read(path).map_err(|error| {
+                    DbError::new(
+                        "58P01",
+                        format!("could not open file \"{path}\" for reading: {error}"),
+                    )
+                })?;
+                let count = engine.copy_from(&mut self.txn, copy, &data)?;
+                out.extend(command_complete(&format!("COPY {count}")));
+                Ok(false)
+            }
+            (CopyDirection::To, CopyTarget::File(path)) => {
+                self.require_file_copy_permission()?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                std::fs::write(path, &data).map_err(|error| {
+                    DbError::new(
+                        "58P01",
+                        format!("could not open file \"{path}\" for writing: {error}"),
+                    )
+                })?;
+                out.extend(command_complete(&format!("COPY {count}")));
+                Ok(false)
+            }
+            (_, CopyTarget::Program(_)) => {
+                Err(DbError::feature_not_supported("COPY to or from a program"))
+            }
+            _ => Err(DbError::feature_not_supported("COPY")),
+        }
+    }
+
+    /// Server-side file access needs superuser rights, like PostgreSQL's
+    /// `pg_read_server_files`/`pg_write_server_files` membership.
+    fn require_file_copy_permission(&self) -> Result<(), DbError> {
+        if self.state.gucs.get("is_superuser") == Some("on") {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "42501",
+                "must be superuser or have privileges of pg_read_server_files or pg_write_server_files to COPY from or to a file",
+            ))
         }
     }
 
@@ -939,7 +1073,14 @@ impl Session {
                 return engine.execute(&mut self.txn, statement, batch_size, access_method);
             }
         }
-        dispatch::execute(&mut self.state, statement)
+        let result = dispatch::execute(&mut self.state, statement);
+        if let Statement::Set(set) = statement
+            && set.local
+            && matches!(self.state.tx_status, rusty_pgwire::TransactionStatus::Idle)
+        {
+            self.state.gucs.end_local_scope();
+        }
+        result
     }
 
     fn execute_transaction(
@@ -978,11 +1119,13 @@ impl Session {
                 let failed = self.state.failed();
                 let tag = engine.commit(&mut self.txn, failed)?;
                 self.state.tx_status = TransactionStatus::Idle;
+                self.state.gucs.end_local_scope();
                 tag
             }
             TransactionKind::Rollback => {
                 engine.rollback(&mut self.txn)?;
                 self.state.tx_status = TransactionStatus::Idle;
+                self.state.gucs.end_local_scope();
                 "ROLLBACK".to_owned()
             }
             TransactionKind::Savepoint | TransactionKind::Release | TransactionKind::RollbackTo => {
@@ -1057,6 +1200,33 @@ fn unsupported_create(sql: &str) -> Option<DbError> {
         "function" | "view" | "domain" | "type" | "role" | "schema"
     );
     supported.then(|| DbError::feature_not_supported(&format!("CREATE {object}")))
+}
+
+/// Recognizes a single `GRANT` or `REVOKE` statement.
+///
+/// Privileges are not enforced by the engine yet, so the statement succeeds as
+/// a no-op with PostgreSQL's command tag. Malformed statements still fail.
+fn parse_grant_revoke(sql: &str) -> Option<Result<&'static str, DbError>> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    if text.contains(';') {
+        return None;
+    }
+    let mut words = text.split_whitespace();
+    let first = words.next()?;
+    let tag = if first.eq_ignore_ascii_case("grant") {
+        "GRANT"
+    } else if first.eq_ignore_ascii_case("revoke") {
+        "REVOKE"
+    } else {
+        return None;
+    };
+    if words.next().is_none() {
+        return Some(Err(DbError::new(
+            sqlstate::SYNTAX_ERROR,
+            "syntax error at end of input",
+        )));
+    }
+    Some(Ok(tag))
 }
 
 /// Parses `RESET name` and `RESET ALL`, which the SQL parser does not model.
