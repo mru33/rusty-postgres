@@ -71,7 +71,10 @@ fn validate_backrefs(ast: &Ast, groups: u32) -> Result<(), RegexError> {
 #[derive(Debug, Clone, Copy)]
 struct Flags {
     case_insensitive: bool,
-    newline_sensitive: bool,
+    /// Whether `.` and a negated bracket expression match newline.
+    dot_matches_newline: bool,
+    /// Whether `^` and `$` match at line boundaries.
+    anchors_multiline: bool,
     expanded: bool,
     quoted: bool,
 }
@@ -80,7 +83,8 @@ impl Flags {
     fn new(case_insensitive: bool) -> Self {
         Self {
             case_insensitive,
-            newline_sensitive: false,
+            dot_matches_newline: true,
+            anchors_multiline: false,
             expanded: false,
             quoted: false,
         }
@@ -341,12 +345,12 @@ impl Parser {
             '.' => {
                 self.pos += 1;
                 Ok(Ast::Any {
-                    match_newline: !self.flags.newline_sensitive,
+                    match_newline: self.flags.dot_matches_newline,
                 })
             }
             '^' => {
                 self.pos += 1;
-                Ok(Ast::Assert(if self.flags.newline_sensitive {
+                Ok(Ast::Assert(if self.flags.anchors_multiline {
                     AssertKind::LineStart
                 } else {
                     AssertKind::Start
@@ -354,7 +358,7 @@ impl Parser {
             }
             '$' => {
                 self.pos += 1;
-                Ok(Ast::Assert(if self.flags.newline_sensitive {
+                Ok(Ast::Assert(if self.flags.anchors_multiline {
                     AssertKind::LineEnd
                 } else {
                     AssertKind::End
@@ -443,7 +447,7 @@ impl Parser {
                     self.flags = saved;
                     return Ok(Ast::Atomic(Box::new(inner)));
                 }
-                Some('i' | 'c' | 'n' | 'm' | 's' | 'x' | 'q' | '-') => {
+                Some('i' | 'c' | 'n' | 'm' | 'p' | 'w' | 's' | 'x' | 'q' | '-') => {
                     return self.parse_flag_group(depth, saved);
                 }
                 _ => return Err(self.error("unsupported group syntax")),
@@ -473,11 +477,23 @@ impl Parser {
                     self.pos += 1;
                 }
                 Some('n') | Some('m') => {
-                    flags.newline_sensitive = true;
+                    flags.dot_matches_newline = false;
+                    flags.anchors_multiline = true;
+                    self.pos += 1;
+                }
+                Some('p') => {
+                    flags.dot_matches_newline = false;
+                    flags.anchors_multiline = false;
+                    self.pos += 1;
+                }
+                Some('w') => {
+                    flags.dot_matches_newline = true;
+                    flags.anchors_multiline = true;
                     self.pos += 1;
                 }
                 Some('s') => {
-                    flags.newline_sensitive = false;
+                    flags.dot_matches_newline = true;
+                    flags.anchors_multiline = false;
                     self.pos += 1;
                 }
                 Some('x') => {
@@ -496,11 +512,21 @@ impl Parser {
                             self.pos += 1;
                         }
                         Some('n') | Some('m') => {
-                            flags.newline_sensitive = false;
+                            flags.dot_matches_newline = true;
+                            flags.anchors_multiline = false;
+                            self.pos += 1;
+                        }
+                        Some('p') => {
+                            flags.dot_matches_newline = true;
+                            self.pos += 1;
+                        }
+                        Some('w') => {
+                            flags.anchors_multiline = false;
                             self.pos += 1;
                         }
                         Some('s') => {
-                            flags.newline_sensitive = true;
+                            flags.dot_matches_newline = false;
+                            flags.anchors_multiline = true;
                             self.pos += 1;
                         }
                         Some('x') => {
@@ -724,7 +750,7 @@ impl Parser {
         } else {
             left
         };
-        if negated && self.flags.newline_sensitive {
+        if negated && !self.flags.dot_matches_newline {
             Ok(CharClass::Intersection(
                 Box::new(class),
                 Box::new(CharClass::Complement(Box::new(CharClass::Range(

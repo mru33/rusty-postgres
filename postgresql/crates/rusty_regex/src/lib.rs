@@ -35,7 +35,8 @@
 //! - Quantifiers `* + ? {m} {m,} {m,n}`, greedy, lazy (`*?`, `+?`, `??`,
 //!   `{m,n}?`) and possessive (`*+`, `++`, `?+`, `{m,n}+`).
 //! - Embedded options `(?i)`, `(?c)`, `(?n)`, `(?m)`, `(?s)`, `(?x)`, `(?q)`
-//!   and their `(?flag:...)` scoped forms, plus [`Regex::new_with_flags`].
+//!   `(?p)` (partial newline-sensitive), `(?w)` (inverse partial) and their
+//!   `(?flag:...)` scoped forms, plus [`Regex::new_with_flags`].
 //!   `n` and `m` enable newline-sensitive matching (`.` and `[^...]` stop at
 //!   newline, and `^`/`$` match at line boundaries); `s` disables it. `x`
 //!   ignores whitespace and `#` comments outside bracket expressions, and

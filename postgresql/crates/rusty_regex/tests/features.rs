@@ -334,3 +334,25 @@ fn collating_elements_and_equivalence_classes() {
     assert!(!matched("[a-z&&[.b.]]", "c"));
     assert!(re("[.x.]").is_match("x"));
 }
+
+// ---------------------------------------------------------------------------
+// Newline matching modes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn newline_matching_modes() {
+    assert!(matched("a.b", "a\nb"));
+    assert!(!matched("(?n)a.b", "a\nb"));
+    assert!(!matched("(?p)a.b", "a\nb"));
+    assert!(matched("(?w)a.b", "a\nb"));
+    assert!(matched("(?s)a.b", "a\nb"));
+
+    assert!(!matched("^b", "a\nb"));
+    assert!(matched("(?n)^b", "a\nb"));
+    assert!(matched("(?w)^b", "a\nb"));
+    assert!(!matched("(?p)^b", "a\nb"));
+    assert!(!matched("(?s)^b", "a\nb"));
+
+    assert!(!matched("(?p:a.b)", "a\nb"));
+    assert!(matched("(?w:^b)", "a\nb"));
+}
