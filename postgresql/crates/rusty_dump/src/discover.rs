@@ -13,7 +13,7 @@ use crate::archive::{EntryKind, Section};
 use crate::catalog::{
     Catalog, Column, CompositeField, Constraint, ConstraintKind, Database, Domain, Extension,
     ExtraObject, Function, FunctionKind, Identity, Index, OwnedBy, Relation, RelationKind, Schema,
-    Sequence, SequenceParameters, SerialKind, Trigger, Type, TypeKind,
+    Sequence, SequenceParameters, SerialKind, ServerFlavor, Trigger, Type, TypeKind,
 };
 use crate::quote::{comment_statement, qualified_name, quote_ident, quote_literal};
 
@@ -149,6 +149,10 @@ impl Snapshot {
     pub fn discover(&mut self) -> Result<Catalog, DumpError> {
         self.flavor = self.detect_flavor()?;
         let mut catalog = Catalog {
+            flavor: match self.flavor {
+                Flavor::Rusty => ServerFlavor::Rusty,
+                Flavor::Postgres => ServerFlavor::Postgres,
+            },
             database: self.database()?,
             schemas: self.schemas()?,
             extensions: self.extensions()?,
@@ -1347,7 +1351,7 @@ impl Snapshot {
     }
 
     fn read_sequence_values(&mut self, catalog: &mut Catalog) -> Result<(), DumpError> {
-        if catalog.sequences.is_empty() {
+        if self.flavor == Flavor::Rusty || catalog.sequences.is_empty() {
             return Ok(());
         }
         self.client
@@ -1818,6 +1822,14 @@ mod tests {
     }
 
     #[test]
+    fn namespace_names_fall_back_to_builtin_oids() {
+        assert_eq!(schema_name(2200, ""), "public");
+        assert_eq!(schema_name(11, ""), "pg_catalog");
+        assert_eq!(schema_name(2200, "custom"), "custom");
+        assert_eq!(schema_name(4242, ""), "schema_4242");
+    }
+
+    #[test]
     fn encoding_names_are_mapped() {
         assert_eq!(encoding_name(6), "UTF8");
         assert_eq!(encoding_name(0), "SQL_ASCII");
@@ -2155,7 +2167,7 @@ SELECT c.oid::bigint AS "oid",
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_sequence s ON s.seqrelid = c.oid
-WHERE c.relkind = 'S'
+WHERE c.relkind::text = 'S'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
@@ -2195,7 +2207,7 @@ SELECT c.oid::text AS "oid",
 FROM pg_catalog.pg_class c
 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
-WHERE c.relkind = 'S'
+WHERE c.relkind::text = 'S'
   AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
 ORDER BY coalesce(n.nspname::text, ''), c.relname
@@ -2226,7 +2238,7 @@ SELECT c.oid::bigint AS "oid",
                WHERE c.oid = ANY(e.extconfig)) AS "extension_config"
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
+WHERE c.relkind::text IN ('r', 'p', 'f', 'v', 'm')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND n.nspname NOT LIKE 'pg_temp_%'
@@ -2257,7 +2269,7 @@ SELECT c.oid::text AS "oid",
 FROM pg_catalog.pg_class c
 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
-WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
+WHERE c.relkind::text IN ('r', 'p', 'f', 'v', 'm')
   AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_temp_%'
@@ -2286,7 +2298,7 @@ JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attnum > 0
   AND NOT a.attisdropped
-  AND c.relkind IN ('r', 'p', 'f', 'm', 'v')
+  AND c.relkind::text IN ('r', 'p', 'f', 'm', 'v')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND n.nspname NOT LIKE 'pg_temp_%'
@@ -2325,7 +2337,7 @@ LEFT JOIN pg_catalog.pg_type et ON et.oid = t.typelem
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attnum > 0
   AND NOT a.attisdropped
-  AND c.relkind IN ('r', 'p', 'f', 'm', 'v')
+  AND c.relkind::text IN ('r', 'p', 'f', 'm', 'v')
   AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_temp_%'
@@ -2346,7 +2358,7 @@ JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
 LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
-WHERE con.contype IN ('p', 'u', 'f', 'c', 'x')
+WHERE con.contype::text IN ('p', 'u', 'f', 'c', 'x')
   AND con.conparentid = 0
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
@@ -2377,7 +2389,7 @@ JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
 LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
-WHERE con.contype IN ('p', 'u', 'f', 'c', 'x')
+WHERE con.contype::text IN ('p', 'u', 'f', 'c', 'x')
   AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
 ORDER BY coalesce(n.nspname::text, ''), c.relname, con.conname
@@ -2453,7 +2465,7 @@ SELECT p.oid::bigint AS "oid",
        p.prokind::text AS "kind"
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-WHERE p.prokind IN ('f', 'p')
+WHERE p.prokind::text IN ('f', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
@@ -2487,7 +2499,7 @@ SELECT p.oid::text AS "oid",
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = p.proowner
-WHERE p.prokind IN ('f', 'p')
+WHERE p.prokind::text IN ('f', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
 ORDER BY p.oid

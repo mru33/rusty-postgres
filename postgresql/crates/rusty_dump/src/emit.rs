@@ -6,7 +6,7 @@ use crate::DumpError;
 use crate::archive::{Archive, ArchiveEntry, ArchiveMeta, DataBlock, EntryKind, Record, Section};
 use crate::catalog::{
     Catalog, Constraint, ConstraintKind, Database, ExtraObject, FunctionKind, Identity, Relation,
-    RelationKind, TypeKind,
+    RelationKind, ServerFlavor, TypeKind,
 };
 use crate::copy;
 use crate::discover::TableData;
@@ -1208,7 +1208,7 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
         if !matches_table(&builder.tables, &relation.schema, &relation.name) {
             continue;
         }
-        if let Some(spec) = data_spec(relation) {
+        if let Some(spec) = data_spec(relation, catalog.flavor) {
             builder.table(spec);
         }
     }
@@ -1236,7 +1236,7 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
     }
 }
 
-fn data_spec(relation: &Relation) -> Option<DataSpec> {
+fn data_spec(relation: &Relation, flavor: ServerFlavor) -> Option<DataSpec> {
     let columns: Vec<String> = relation
         .columns
         .iter()
@@ -1251,7 +1251,7 @@ fn data_spec(relation: &Relation) -> Option<DataSpec> {
         .map(|column| quote_ident(column))
         .collect::<Vec<_>>();
     let qualified = relation.qualified_name();
-    let from = if relation.kind == RelationKind::MaterializedView {
+    let from = if relation.kind == RelationKind::MaterializedView || flavor == ServerFlavor::Rusty {
         qualified.clone()
     } else {
         format!("ONLY {qualified}")

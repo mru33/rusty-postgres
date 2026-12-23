@@ -2,9 +2,21 @@
 
 use crate::archive::{EntryKind, Section};
 
+/// The kind of server the catalog came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerFlavor {
+    /// Stock PostgreSQL.
+    #[default]
+    Postgres,
+    /// Rusty PostgreSQL.
+    Rusty,
+}
+
 /// Everything discovered during a dump.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Catalog {
+    /// Server the catalog was read from.
+    pub flavor: ServerFlavor,
     /// The database being dumped.
     pub database: Database,
     /// Schemas, including `public`.
