@@ -131,17 +131,23 @@ fn every_aux_catalog_persists_and_reopens() {
         }
         let seed = 40_000 + u32::try_from(position).unwrap();
         let values = aux_values(aux.oid, seed);
+        let baseline = store.catalog().aux_rows(aux.oid).count();
         store
             .add_aux_row(AuxRow::new(aux.oid, values.clone()).expect("aux row"))
             .expect("add aux row");
-        seeded.push((aux.oid, values));
-        assert_eq!(store.catalog().aux_rows(aux.oid).count(), 1, "{}", aux.name);
+        seeded.push((aux.oid, values, baseline));
+        assert_eq!(
+            store.catalog().aux_rows(aux.oid).count(),
+            baseline + 1,
+            "{}",
+            aux.name
+        );
     }
     store.close().expect("close");
 
     let store = open_store(&root);
-    for (catalog, values) in seeded {
-        assert_eq!(store.catalog().aux_rows(catalog).count(), 1);
+    for (catalog, values, baseline) in seeded {
+        assert_eq!(store.catalog().aux_rows(catalog).count(), baseline + 1);
         let key = aux_key(catalog, &values);
         assert!(store.catalog().aux_row(catalog, &key).is_ok());
     }
@@ -347,7 +353,7 @@ fn load_catalog_returns_the_full_catalog() {
     let root = TempRoot::new("load_catalog");
     let store = create_store(&root);
     let catalog = store.load_catalog();
-    assert_eq!(catalog.namespaces().count(), 3);
+    assert_eq!(catalog.namespaces().count(), 4);
     assert_eq!(catalog.relations().count(), SYSTEM_RELATIONS.len());
     assert!(catalog.relation("pg_class").is_ok());
     assert!(catalog.type_entry("int4").is_ok());

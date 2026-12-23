@@ -32,9 +32,10 @@ use crate::oid::{
     Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTH_MEMBERS_RELATION,
     PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
     PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
-    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION,
-    PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION,
-    PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
+    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION,
+    PG_POLICY_RELATION, PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION,
+    PG_SHDEPEND_RELATION, PG_SHDESCRIPTION_RELATION, PG_STATISTIC_RELATION,
+    PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, Persistence, RelKind, Relation, RelationOptions};
 use crate::role::{AuthMemberEntry, RoleEntry};
@@ -83,6 +84,17 @@ pub struct SystemRelation {
 
 /// Every heap-backed system relation, in OID order.
 pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
+    SystemRelation {
+        oid: PG_TABLESPACE_RELATION,
+        name: "pg_tablespace",
+        columns: &[
+            col("oid", OID, true),
+            col("spcname", NAME, true),
+            col("spcowner", OID, true),
+            col("spcacl", Oid::new(1034), false),
+            col("spcoptions", TEXT, false),
+        ],
+    },
     SystemRelation {
         oid: PG_SHDEPEND_RELATION,
         name: "pg_shdepend",
@@ -199,6 +211,15 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
         ],
     },
     SystemRelation {
+        oid: PG_SHDESCRIPTION_RELATION,
+        name: "pg_shdescription",
+        columns: &[
+            col("objoid", OID, true),
+            col("classoid", OID, true),
+            col("description", TEXT, true),
+        ],
+    },
+    SystemRelation {
         oid: PG_AM_RELATION,
         name: "pg_am",
         columns: &[
@@ -275,6 +296,20 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("indpred", TEXT, false),
             col("indisclustered", BOOL, true),
             col("indisvalid", BOOL, true),
+        ],
+    },
+    SystemRelation {
+        oid: PG_LANGUAGE_RELATION,
+        name: "pg_language",
+        columns: &[
+            col("oid", OID, true),
+            col("lanname", NAME, true),
+            col("lanispl", BOOL, true),
+            col("lanpltrusted", BOOL, true),
+            col("lanplcallfoid", OID, true),
+            col("laninline", OID, true),
+            col("lanvalidator", OID, true),
+            col("lanacl", Oid::new(1034), false),
         ],
     },
     SystemRelation {
@@ -438,9 +473,24 @@ pub const AUX_CATALOGS: &[AuxCatalog] = &[
         key_columns: &[1, 2],
     },
     AuxCatalog {
+        oid: PG_TABLESPACE_RELATION,
+        name: "pg_tablespace",
+        key_columns: &[0],
+    },
+    AuxCatalog {
         oid: PG_SHDEPEND_RELATION,
         name: "pg_shdepend",
         key_columns: &[0, 1, 2, 3, 4, 5],
+    },
+    AuxCatalog {
+        oid: PG_SHDESCRIPTION_RELATION,
+        name: "pg_shdescription",
+        key_columns: &[0, 1],
+    },
+    AuxCatalog {
+        oid: PG_LANGUAGE_RELATION,
+        name: "pg_language",
+        key_columns: &[0],
     },
     AuxCatalog {
         oid: PG_DESCRIPTION_RELATION,
@@ -633,26 +683,66 @@ pub fn system_index_by_oid(oid: Oid) -> Option<&'static SystemIndex> {
     SYSTEM_INDEXES.iter().find(|entry| entry.oid == oid)
 }
 
-/// The built-in access methods as `(pg_am.oid, pg_am.amname)` pairs.
-pub const ACCESS_METHODS: &[(Oid, &str)] = &[
-    (crate::oid::HEAP_AM, "heap"),
-    (crate::oid::COLUMNAR_AM, "columnar"),
+/// One built-in access method, the in-memory form of a `pg_am` row.
+///
+/// OIDs and names match PostgreSQL's for the methods it defines. `columnar`
+/// is Rusty PostgreSQL's own table access method and uses an OID below
+/// [`crate::oid::FIRST_BOOTSTRAP_OBJECT_ID`] so it never collides with an
+/// allocator-produced OID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessMethod {
+    /// `pg_am.oid`.
+    pub oid: Oid,
+    /// `pg_am.amname`.
+    pub name: &'static str,
+    /// `pg_am.amhandler`, the handler function OID.
+    pub handler: Oid,
+    /// `pg_am.amtype`: `t` for a table access method, `i` for an index one.
+    pub amtype: char,
+}
+
+/// The built-in access methods, in OID order.
+pub const ACCESS_METHODS: &[AccessMethod] = &[
+    AccessMethod {
+        oid: crate::oid::HEAP_AM,
+        name: "heap",
+        handler: Oid::INVALID,
+        amtype: 't',
+    },
+    AccessMethod {
+        oid: crate::oid::BTREE_AM,
+        name: "btree",
+        handler: Oid::INVALID,
+        amtype: 'i',
+    },
+    AccessMethod {
+        oid: Oid::new(405),
+        name: "hash",
+        handler: Oid::INVALID,
+        amtype: 'i',
+    },
+    AccessMethod {
+        oid: crate::oid::COLUMNAR_AM,
+        name: "columnar",
+        handler: Oid::INVALID,
+        amtype: 't',
+    },
 ];
 
 /// Returns the access-method name for `oid`.
 pub fn access_method_name(oid: Oid) -> Option<&'static str> {
     ACCESS_METHODS
         .iter()
-        .find(|(candidate, _)| *candidate == oid)
-        .map(|(_, name)| *name)
+        .find(|method| method.oid == oid)
+        .map(|method| method.name)
 }
 
 /// Returns the access-method OID for `name`.
 pub fn access_method_oid(name: &str) -> Option<Oid> {
     ACCESS_METHODS
         .iter()
-        .find(|(_, candidate)| *candidate == name)
-        .map(|(oid, _)| *oid)
+        .find(|method| method.name == name)
+        .map(|method| method.oid)
 }
 
 /// Returns the definition of `oid`, if it is a system relation.
@@ -1114,6 +1204,10 @@ pub enum CatalogRow {
         oid: Oid,
         /// Access method name.
         name: String,
+        /// Handler function OID.
+        handler: Oid,
+        /// `t` for a table access method, `i` for an index one.
+        amtype: char,
     },
     /// A row of an auxiliary catalog.
     Aux(AuxRow),
@@ -1295,11 +1389,16 @@ impl CatalogRow {
                 u32_datum(dependency.referenced.sub_id),
                 char_datum(dependency.kind.code()),
             ],
-            Self::AccessMethod { oid, name } => vec![
+            Self::AccessMethod {
+                oid,
+                name,
+                handler,
+                amtype,
+            } => vec![
                 oid_datum(*oid),
                 text_datum(name.clone()),
-                oid_datum(Oid::INVALID),
-                char_datum('t'),
+                oid_datum(*handler),
+                char_datum(*amtype),
             ],
             Self::Aux(row) => row.values.clone(),
         };
@@ -1510,6 +1609,8 @@ impl CatalogRow {
             PG_AM_RELATION => Ok(Self::AccessMethod {
                 oid: req_oid(values, 0, relation, "oid")?,
                 name: req_text(values, 1, relation, "amname")?,
+                handler: req_oid(values, 2, relation, "amhandler")?,
+                amtype: req_char(values, 3, relation, "amtype")?,
             }),
             PG_CONSTRAINT_RELATION => {
                 let oid = req_oid(values, 0, relation, "oid")?;

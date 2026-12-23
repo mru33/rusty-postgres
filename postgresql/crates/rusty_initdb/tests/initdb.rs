@@ -450,6 +450,42 @@ fn catalog_store_is_created_with_bootstrap_rows_and_reopens() {
 }
 
 #[test]
+fn catalog_store_contains_the_standard_bootstrap_catalogs() {
+    let temp = TempDir::new("bootstrap_catalogs");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    let store = rusty_catalog::CatalogStore::open(&data).expect("reopen catalog store");
+    let catalog = store.catalog();
+
+    assert!(catalog.namespace("information_schema").is_ok());
+    assert!(catalog.role("pg_monitor").is_ok());
+    assert!(catalog.role("pg_database_owner").is_ok());
+
+    let tablespaces: Vec<String> = catalog
+        .aux_rows(rusty_catalog::PG_TABLESPACE_RELATION)
+        .map(|row| row.values()[1].to_string())
+        .collect();
+    assert_eq!(tablespaces, vec!["pg_default", "pg_global"]);
+
+    let languages: Vec<String> = catalog
+        .aux_rows(rusty_catalog::PG_LANGUAGE_RELATION)
+        .map(|row| {
+            row.values()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    assert!(
+        languages
+            .iter()
+            .any(|row| row == "13647|plpgsql|t|t|13644|13645|13646|NULL"),
+        "missing the plpgsql language row: {languages:?}"
+    );
+}
+
+#[test]
 fn catalog_store_and_snapshot_share_the_default_databases() {
     let temp = TempDir::new("shared_databases");
     let data = temp.data_dir();

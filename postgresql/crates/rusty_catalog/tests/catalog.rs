@@ -7,9 +7,9 @@ use rusty_catalog::{
     Dependency, DependencyKind, FIRST_NORMAL_OBJECT_ID, FunctionEntry, Ident, IndexEntry,
     MAX_IDENTIFIER_BYTES, Namespace, ObjectAddress, Oid, OidAllocator, PG_AM_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CATALOG_NAMESPACE, PG_CLASS_RELATION,
-    PG_CONSTRAINT_RELATION, PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_INDEX_RELATION,
-    PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TOAST_NAMESPACE, PG_TYPE_RELATION,
-    POSTGRES_DATABASE, PUBLIC_NAMESPACE, Privilege, RelKind, Relation, RoleEntry,
+    PG_CONSTRAINT_RELATION, PG_DATABASE_OWNER_ROLE, PG_DATABASE_RELATION, PG_DEPEND_RELATION,
+    PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TOAST_NAMESPACE,
+    PG_TYPE_RELATION, POSTGRES_DATABASE, PUBLIC_NAMESPACE, Privilege, RelKind, Relation, RoleEntry,
     TEMPLATE1_DATABASE, TypeCategory, TypeEntry,
 };
 
@@ -333,7 +333,11 @@ fn bootstrap_populates_core_namespaces() {
         PG_TOAST_NAMESPACE
     );
     assert_eq!(catalog.namespace("public").unwrap().oid, PUBLIC_NAMESPACE);
-    assert_eq!(catalog.namespaces().count(), 3);
+    assert_eq!(
+        catalog.namespace("information_schema").unwrap().oid,
+        rusty_catalog::INFORMATION_SCHEMA_NAMESPACE
+    );
+    assert_eq!(catalog.namespaces().count(), 4);
 }
 
 #[test]
@@ -396,7 +400,19 @@ fn bootstrap_populates_databases_and_roles() {
     assert_eq!(bootstrap_role.oid, BOOTSTRAP_SUPERUSER);
     assert!(bootstrap_role.superuser);
     assert!(bootstrap_role.login);
-    assert_eq!(catalog.roles().count(), 2);
+
+    // The predefined roles PostgreSQL ships, plus `pg_database_owner`.
+    let monitor = catalog.role("pg_monitor").unwrap();
+    assert_eq!(monitor.oid, Oid::new(3373));
+    assert!(!monitor.superuser);
+    assert!(monitor.inherit);
+    assert!(!monitor.login);
+    assert_eq!(
+        catalog.role("pg_database_owner").unwrap().oid,
+        PG_DATABASE_OWNER_ROLE
+    );
+    assert_eq!(catalog.roles().count(), 17);
+    assert_eq!(catalog.auth_members().count(), 3);
 }
 
 // ---------------------------------------------------------------------------

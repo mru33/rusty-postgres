@@ -34,8 +34,12 @@ pub enum TypeCategory {
     /// User-defined types (`U`), the default.
     #[default]
     User,
+    /// Bit-string types (`V`).
+    BitString,
     /// Unknown type (`X`).
     Unknown,
+    /// Internal-use types (`Z`).
+    Internal,
 }
 
 impl TypeCategory {
@@ -55,7 +59,9 @@ impl TypeCategory {
             Self::String => 'S',
             Self::Timespan => 'T',
             Self::User => 'U',
+            Self::BitString => 'V',
             Self::Unknown => 'X',
+            Self::Internal => 'Z',
         }
     }
 
@@ -75,7 +81,9 @@ impl TypeCategory {
             'S' => Some(Self::String),
             'T' => Some(Self::Timespan),
             'U' => Some(Self::User),
+            'V' => Some(Self::BitString),
             'X' => Some(Self::Unknown),
+            'Z' => Some(Self::Internal),
             _ => None,
         }
     }
