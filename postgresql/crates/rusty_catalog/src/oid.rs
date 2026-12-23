@@ -97,6 +97,9 @@ pub const PG_TOAST_NAMESPACE: Oid = Oid::new(99);
 /// `PG_PUBLIC_NAMESPACE`: OID of the `public` schema.
 pub const PUBLIC_NAMESPACE: Oid = Oid::new(2200);
 
+/// OID of the `information_schema` namespace.
+pub const INFORMATION_SCHEMA_NAMESPACE: Oid = Oid::new(13_293);
+
 /// OID of the `template1` database.
 pub const TEMPLATE1_DATABASE: Oid = Oid::new(1);
 
@@ -105,6 +108,9 @@ pub const TEMPLATE0_DATABASE: Oid = Oid::new(4);
 
 /// OID of the `postgres` database.
 pub const POSTGRES_DATABASE: Oid = Oid::new(5);
+
+/// OID of the `pg_tablespace` relation.
+pub const PG_TABLESPACE_RELATION: Oid = Oid::new(1213);
 
 /// OID of the `pg_type` relation.
 pub const PG_TYPE_RELATION: Oid = Oid::new(1247);
@@ -139,11 +145,17 @@ pub const PG_DEPEND_RELATION: Oid = Oid::new(2608);
 /// OID of the `pg_index` relation.
 pub const PG_INDEX_RELATION: Oid = Oid::new(2610);
 
+/// OID of the `pg_language` relation.
+pub const PG_LANGUAGE_RELATION: Oid = Oid::new(2612);
+
 /// OID of the `pg_namespace` relation.
 pub const PG_NAMESPACE_RELATION: Oid = Oid::new(2615);
 
 /// OID of the `pg_shdepend` relation.
 pub const PG_SHDEPEND_RELATION: Oid = Oid::new(1214);
+
+/// OID of the `pg_shdescription` relation.
+pub const PG_SHDESCRIPTION_RELATION: Oid = Oid::new(2396);
 
 /// OID of the `pg_attrdef` relation.
 pub const PG_ATTRDEF_RELATION: Oid = Oid::new(2604);

@@ -50,9 +50,10 @@ use crate::oid::{
     Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTH_MEMBERS_RELATION,
     PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
     PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
-    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION,
-    PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION,
-    PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
+    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION,
+    PG_POLICY_RELATION, PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION,
+    PG_SHDEPEND_RELATION, PG_SHDESCRIPTION_RELATION, PG_STATISTIC_RELATION,
+    PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
 use crate::redo::{
     CATALOG_RMID, CatalogRecord, CatalogRedo, abort_in_progress_xids, decode_heap_tid,
@@ -84,6 +85,7 @@ const SYSTEM_IDENTIFIER: u64 = 0x5259_5354_454D_0001;
 const LOAD_ORDER: &[Oid] = &[
     PG_AM_RELATION,
     PG_NAMESPACE_RELATION,
+    PG_TABLESPACE_RELATION,
     PG_AUTHID_RELATION,
     PG_AUTH_MEMBERS_RELATION,
     PG_DATABASE_RELATION,
@@ -92,10 +94,12 @@ const LOAD_ORDER: &[Oid] = &[
     PG_ATTRIBUTE_RELATION,
     PG_PROC_RELATION,
     PG_INDEX_RELATION,
+    PG_LANGUAGE_RELATION,
     PG_CONSTRAINT_RELATION,
     PG_DEPEND_RELATION,
     PG_ATTRDEF_RELATION,
     PG_SHDEPEND_RELATION,
+    PG_SHDESCRIPTION_RELATION,
     PG_DESCRIPTION_RELATION,
     PG_STATISTIC_RELATION,
     PG_COLLATION_RELATION,
@@ -114,6 +118,7 @@ const LOAD_ORDER: &[Oid] = &[
 const REQUIRED_NONEMPTY: &[Oid] = &[
     PG_AM_RELATION,
     PG_NAMESPACE_RELATION,
+    PG_TABLESPACE_RELATION,
     PG_AUTHID_RELATION,
     PG_DATABASE_RELATION,
     PG_TYPE_RELATION,
@@ -181,7 +186,7 @@ impl CatalogStore {
         );
         let access_methods = ACCESS_METHODS
             .iter()
-            .map(|(oid, name)| (*oid, (*name).to_owned()))
+            .map(|method| (method.oid, method.name.to_owned()))
             .collect();
         let mut store = Self {
             root,
@@ -690,10 +695,12 @@ impl CatalogStore {
 
     fn bootstrap_rows(&self) -> Result<Vec<CatalogRow>, CatalogError> {
         let mut rows = Vec::new();
-        for (oid, name) in ACCESS_METHODS {
+        for method in ACCESS_METHODS {
             rows.push(CatalogRow::AccessMethod {
-                oid: *oid,
-                name: (*name).to_owned(),
+                oid: method.oid,
+                name: method.name.to_owned(),
+                handler: method.handler,
+                amtype: method.amtype,
             });
         }
         rows.extend(catalog_rows(&self.catalog)?);
@@ -756,7 +763,7 @@ impl CatalogStore {
             CatalogRow::Index(entry) => self.catalog.add_index(entry),
             CatalogRow::Constraint(entry) => self.catalog.add_constraint(entry),
             CatalogRow::Dependency(entry) => self.catalog.add_dependency(entry),
-            CatalogRow::AccessMethod { oid, name } => {
+            CatalogRow::AccessMethod { oid, name, .. } => {
                 self.access_methods.insert(oid, name);
                 Ok(())
             }

@@ -273,7 +273,7 @@ fn stale_header_is_repaired_from_the_wal() {
 
     let store = CatalogStore::open(root.path()).expect("open");
     assert_eq!(store.generation(), generation);
-    assert_eq!(store.catalog().namespaces().count(), 3);
+    assert_eq!(store.catalog().namespaces().count(), 4);
     store.close().expect("close");
 }
 

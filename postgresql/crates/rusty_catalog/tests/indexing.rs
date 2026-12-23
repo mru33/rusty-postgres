@@ -461,12 +461,13 @@ fn pg_auth_members_is_a_real_relation() {
     let alice = Oid::new(32_001);
     add_role(&mut store, group, "member_group");
     add_role(&mut store, alice, "member_alice");
+    let baseline = store.catalog().auth_members().count();
     store.grant_role(group, alice).expect("grant role");
-    assert_eq!(store.catalog().auth_members().count(), 1);
+    assert_eq!(store.catalog().auth_members().count(), baseline + 1);
     store.close().expect("close");
 
     let store = open_store(&root);
-    assert_eq!(store.catalog().auth_members().count(), 1);
+    assert_eq!(store.catalog().auth_members().count(), baseline + 1);
     assert!(store.catalog().auth_member(group, alice).is_some());
     store.close().expect("close");
 }
@@ -479,13 +480,16 @@ fn pg_auth_members_revoke_persists() {
     let alice = Oid::new(32_011);
     add_role(&mut store, group, "revoke_group");
     add_role(&mut store, alice, "revoke_alice");
+    let baseline = store.catalog().auth_members().count();
     store.grant_role(group, alice).expect("grant role");
     store.revoke_role(group, alice).expect("revoke role");
-    assert!(store.catalog().auth_members().next().is_none());
+    assert!(store.catalog().auth_member(group, alice).is_none());
+    assert_eq!(store.catalog().auth_members().count(), baseline);
     store.close().expect("close");
 
     let store = open_store(&root);
-    assert!(store.catalog().auth_members().next().is_none());
+    assert!(store.catalog().auth_member(group, alice).is_none());
+    assert_eq!(store.catalog().auth_members().count(), baseline);
     assert!(!store.catalog().effective_roles(alice).contains(&group));
     store.close().expect("close");
 }
@@ -498,10 +502,11 @@ fn pg_auth_members_rejects_a_cycle_without_writing() {
     let alice = Oid::new(32_021);
     add_role(&mut store, group, "cycle_group");
     add_role(&mut store, alice, "cycle_alice");
+    let baseline = store.catalog().auth_members().count();
     store.grant_role(group, alice).expect("grant role");
     let error = store.grant_role(alice, group).unwrap_err();
     assert!(matches!(error, CatalogError::InvalidOperation(_)));
-    assert_eq!(store.catalog().auth_members().count(), 1);
+    assert_eq!(store.catalog().auth_members().count(), baseline + 1);
     store.close().expect("close");
 }
 

@@ -10,12 +10,13 @@ redo and recovery, and snapshot handles.
 
 ## 1. System relations
 
-`SYSTEM_RELATIONS` (`rusty_catalog/src/system.rs`) lists 24 heap-backed
+`SYSTEM_RELATIONS` (`rusty_catalog/src/system.rs`) lists 27 heap-backed
 relations whose names and OIDs are PostgreSQL's, but whose column sets are a
 reduced subset of PostgreSQL's.
 
 | relation | OID | natural key |
 |---|---|---|
+| `pg_tablespace` | 1213 | oid |
 | `pg_shdepend` | 1214 | dbid,classid,objid,objsubid,refclassid,refobjid |
 | `pg_type` | 1247 | oid |
 | `pg_attribute` | 1249 | attrelid,attnum |
@@ -24,12 +25,14 @@ reduced subset of PostgreSQL's.
 | `pg_authid` | 1260 | oid |
 | `pg_auth_members` | 1261 | oid |
 | `pg_database` | 1262 | oid |
+| `pg_shdescription` | 2396 | objoid,classoid |
 | `pg_am` | 2601 | oid |
 | `pg_attrdef` | 2604 | adrelid,adnum |
 | `pg_constraint` | 2606 | oid |
 | `pg_depend` | 2608 | classid,objid,objsubid,refclassid,refobjid,refobjsubid |
 | `pg_description` | 2609 | objoid,classoid,objsubid |
 | `pg_index` | 2610 | indexrelid |
+| `pg_language` | 2612 | oid |
 | `pg_namespace` | 2615 | oid |
 | `pg_rewrite` | 2618 | oid |
 | `pg_statistic` | 2619 | starelid,staattnum,stainherit |
@@ -41,11 +44,11 @@ reduced subset of PostgreSQL's.
 | `pg_subscription` | 6100 | oid |
 | `pg_publication` | 6104 | oid |
 
-Twelve “auxiliary” catalogs are stored as untyped `AuxRow` values:
-`pg_attrdef`, `pg_shdepend`, `pg_description`, `pg_statistic`, `pg_collation`,
-`pg_extension`, `pg_enum`, `pg_trigger`, `pg_rewrite`, `pg_policy`,
-`pg_publication`, `pg_subscription` (`AUX_CATALOGS`). Their natural keys come
-from `AUX_CATALOGS.key_columns`.
+Fifteen “auxiliary” catalogs are stored as untyped `AuxRow` values:
+`pg_tablespace`, `pg_attrdef`, `pg_shdepend`, `pg_shdescription`, `pg_description`,
+`pg_statistic`, `pg_language`, `pg_collation`, `pg_extension`, `pg_enum`,
+`pg_trigger`, `pg_rewrite`, `pg_policy`, `pg_publication`, `pg_subscription`
+(`AUX_CATALOGS`). Their natural keys come from `AUX_CATALOGS.key_columns`.
 
 ### 1.1 System indexes
 
@@ -136,19 +139,30 @@ invalid next OID. Writes are temp file, fsync, rename, directory fsync
 `Catalog::bootstrap` calls `bootstrap::populate`
 (`rusty_catalog/src/bootstrap.rs`) in this order:
 
-1. **Roles**: `postgres` (OID 10, superuser, login) and
-   `pg_database_owner` (OID 6171, `inherit = false`).
-2. **Databases**: `template1` (OID 1), `template0` (OID 4, no connections),
-   `postgres` (OID 5).
-3. **Namespaces**: `pg_catalog` 11, `pg_toast` 99, `public` 2200.
-4. **Types**: 33 `CORE_TYPES` with PostgreSQL OIDs, then one `_<name>` array
+1. **Roles**: `postgres` (OID 10, superuser, login), the 15 predefined roles
+   PostgreSQL ships (`pg_monitor` 3373 and so on), and `pg_database_owner`
+   (OID 6171, `inherit = false`).
+2. **Memberships**: `pg_monitor` is a member of `pg_read_all_settings`,
+   `pg_read_all_stats` and `pg_stat_scan_tables` (`pg_auth_members` OIDs
+   10308–10310).
+3. **Databases**: `template1` (OID 1), `template0` (OID 4, no connections),
+   `postgres` (OID 5); the two templates carry PostgreSQL's default
+   `{=c/<superuser>,<superuser>=CTc/<superuser>}` ACL.
+4. **Namespaces**: `pg_catalog` 11 and `information_schema` 13293 with
+   `{<superuser>=UC/<superuser>,=U/<superuser>}`, `pg_toast` 99, and `public`
+   2200 owned by `pg_database_owner` with
+   `{pg_database_owner=UC/...,=U/...}`.
+5. **Types**: 33 `CORE_TYPES` with PostgreSQL OIDs, then one `_<name>` array
    type per valid `array_oid`.
-5. **Core relations**: each `SYSTEM_RELATIONS` entry becomes a
+6. **Core relations**: each `SYSTEM_RELATIONS` entry becomes a
    `RelKind::Table` in `pg_catalog` on the heap access method, `Permanent`,
    attnums `index + 1`, `not_null` from the schema.
-6. **System indexes**: one `IndexEntry` each in `pg_catalog`, B-tree,
+7. **System indexes**: one `IndexEntry` each in `pg_catalog`, B-tree,
    attnums resolved by column name, `valid = true`.
-7. **Dependencies**: every relation and type gets a `Normal` dependency on
+8. **Shared rows**: `pg_tablespace` (`pg_default` 1663, `pg_global` 1664),
+   `pg_language` (`internal`, `c`, `sql`, `plpgsql`), and `pg_shdescription`
+   comments for the three initial databases.
+9. **Dependencies**: every relation and type gets a `Normal` dependency on
    `pg_namespace:11`.
 
 `CatalogStore::create` writes bootstrap rows in one committed transaction, so
@@ -379,7 +393,12 @@ durability belong to the heap, B-tree, WAL and MVCC layers below.
   it** (`rusty_catalog/src/role.rs`, `rusty_catalog/src/system.rs`).
 - **Index relations get `pg_index` rows but no `pg_class`/`pg_attribute`
   rows at bootstrap** (`rusty_catalog/src/bootstrap.rs`).
-- **All 24 system relations are heaps**; the registered `columnar` access
+- **Catalog views are not materialized**: `pg_roles`, `pg_settings`,
+  `pg_tables`, `pg_indexes`, `pg_views`, `pg_matviews`, `pg_sequences` and the
+  `information_schema` views have no rows because the engine has no built-in
+  view support; the base relations and the `information_schema` namespace are
+  present.
+- **All 27 system relations are heaps**; the registered `columnar` access
   method is never used for catalogs (`rusty_catalog/src/bootstrap.rs`).
 - **Dependencies are an unindexed `Vec`** scanned linearly
   (`rusty_catalog/src/catalog.rs`).

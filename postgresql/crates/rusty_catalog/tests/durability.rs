@@ -54,10 +54,10 @@ fn create_writes_header_and_bootstrap_rows() {
     assert!(root.path().join("catalog.meta").exists());
     assert_eq!(store.generation(), 1);
     assert_eq!(store.next_oid(), FIRST_NORMAL_OBJECT_ID);
-    assert_eq!(store.catalog().namespaces().count(), 3);
+    assert_eq!(store.catalog().namespaces().count(), 4);
     assert_eq!(store.catalog().relations().count(), SYSTEM_RELATIONS.len());
     assert!(store.catalog().type_by_oid(Oid::new(23)).is_ok());
-    assert_eq!(store.access_methods().len(), 2);
+    assert_eq!(store.access_methods().len(), 4);
     store.close().expect("close store");
 }
 

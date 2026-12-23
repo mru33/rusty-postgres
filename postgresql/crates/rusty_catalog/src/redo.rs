@@ -392,7 +392,7 @@ impl CatalogRedo {
     ) -> Self {
         let access_methods = ACCESS_METHODS
             .iter()
-            .map(|(oid, name)| (*oid, (*name).to_owned()))
+            .map(|method| (method.oid, method.name.to_owned()))
             .collect();
         let next_xid = if next_xid.is_normal() {
             next_xid
