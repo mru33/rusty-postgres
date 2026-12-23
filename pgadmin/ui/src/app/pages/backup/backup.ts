@@ -1,6 +1,7 @@
 import { Component, effect, inject, signal } from '@angular/core';
 import { ConnectionPicker } from '../../components/connection-picker/connection-picker';
 import { BackupStore } from '../../core/backup.store';
+import { ArchiveFormat } from '../../core/models';
 import { ProfilesStore } from '../../core/profiles.store';
 import { ToastService } from '../../core/toast.service';
 
@@ -15,68 +16,94 @@ export class Backup {
   protected readonly store = inject(BackupStore);
   private readonly toast = inject(ToastService);
 
-  protected readonly restoreFileName = signal<string | null>(null);
+  protected readonly format = signal<ArchiveFormat>('plain');
+  protected readonly schemaOnly = signal(false);
+  protected readonly dataOnly = signal(false);
+  protected readonly tableText = signal('');
+
+  private lastDownloaded: string | null = null;
 
   constructor() {
+    // Download the streamed archive as soon as the response completes.
     effect(() => {
-      const done = this.store.restoreDone();
-      const errors = this.store.restoreErrors();
-      const total = this.store.restoreStatements().length;
-      if (!done || total === 0) {
-        return;
-      }
-      if (errors.length > 0) {
-        this.toast.show(`Restore stopped: ${errors[errors.length - 1].message}`, 'error');
-      } else {
-        this.toast.show(`Restore finished (${total} statements)`, 'success');
+      const blob = this.store.blob();
+      const filename = this.store.filename();
+      if (blob && filename && this.lastDownloaded !== filename) {
+        this.lastDownloaded = filename;
+        this.saveBlob(blob, filename);
+        this.toast.show(`Backup downloaded (${formatBytes(blob.size)})`, 'success');
       }
     });
   }
 
-  protected generate(): void {
+  protected setFormat(value: string): void {
+    const format = value === 'custom' || value === 'tar' || value === 'directory' ? value : 'plain';
+    this.format.set(format);
+  }
+
+  protected toggleSchema(checked: boolean): void {
+    this.schemaOnly.set(checked);
+    if (checked) {
+      this.dataOnly.set(false);
+    }
+  }
+
+  protected toggleData(checked: boolean): void {
+    this.dataOnly.set(checked);
+    if (checked) {
+      this.schemaOnly.set(false);
+    }
+  }
+
+  protected start(): void {
     const profile = this.profiles.activeProfile();
     if (!profile) {
       this.toast.show('Connect a profile first', 'error');
       return;
     }
-    this.store.generate(profile);
+    this.store.backup(profile, {
+      format: this.format(),
+      schemaOnly: this.schemaOnly(),
+      dataOnly: this.dataOnly(),
+      tables: parseTables(this.tableText()),
+    });
   }
 
-  protected download(): void {
-    const sql = this.store.generatedSql();
-    if (!sql) {
-      return;
+  protected downloadAgain(): void {
+    const blob = this.store.blob();
+    const filename = this.store.filename();
+    if (blob && filename) {
+      this.saveBlob(blob, filename);
     }
-    const blob = new Blob([sql], { type: 'application/sql' });
+  }
+
+  protected formatBytes(bytes: number): string {
+    return formatBytes(bytes);
+  }
+
+  private saveBlob(blob: Blob, filename: string): void {
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `backup-${this.store.database()}-${new Date().toISOString().slice(0, 10)}.sql`;
+    anchor.download = filename;
     anchor.click();
     URL.revokeObjectURL(url);
-    this.toast.show('Backup SQL downloaded', 'success');
   }
+}
 
-  protected async onFile(event: Event): Promise<void> {
-    const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) {
-      return;
-    }
-    this.restoreFileName.set(file.name);
-    this.store.loadRestore(await file.text());
-  }
+function parseTables(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((table) => table.trim())
+    .filter((table) => table.length > 0);
+}
 
-  protected execute(): void {
-    const profile = this.profiles.activeProfile();
-    if (!profile) {
-      this.toast.show('Connect a profile first', 'error');
-      return;
-    }
-    this.store.executeRestore(profile.id);
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
   }
-
-  protected stop(): void {
-    this.store.stopRestore();
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
   }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }

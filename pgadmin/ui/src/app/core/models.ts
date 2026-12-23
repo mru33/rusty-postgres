@@ -68,6 +68,46 @@ export interface AuditPage {
   limit: number;
 }
 
+export type ArchiveFormat = 'plain' | 'custom' | 'tar' | 'directory';
+
+export interface BackupRequest {
+  format: ArchiveFormat;
+  schema_only: boolean;
+  data_only: boolean;
+  tables: string[];
+}
+
+export type JobKind = 'backup' | 'restore';
+export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+
+export interface Job {
+  id: string;
+  kind: JobKind;
+  user_id: number;
+  profile_id: number;
+  status: JobStatus;
+  bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  error: string | null;
+  sqlstate: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface JobsResponse {
+  jobs: Job[];
+}
+
+export interface RestorePreview {
+  format: string;
+  objects: string[];
+}
+
+export interface RestoreResponse {
+  job: Job;
+}
+
 export interface ConnectionProfile {
   id: number;
   name: string;

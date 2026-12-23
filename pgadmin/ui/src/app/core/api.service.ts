@@ -1,19 +1,24 @@
-import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { HttpClient, HttpEvent, HttpHeaders } from '@angular/common/http';
 import { Injectable, inject, signal } from '@angular/core';
 import { Observable, tap } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
   AdminUser,
   AuditPage,
+  BackupRequest,
   CancelResponse,
   ConnectionProfile,
   ConnectionTestResult,
   CreateUserRequest,
   Credentials,
   Health,
+  Job,
+  JobsResponse,
   NewProfile,
   QueryRequest,
   QueryResult,
+  RestorePreview,
+  RestoreResponse,
   ServersResponse,
   SessionResponse,
   Status,
@@ -158,12 +163,70 @@ export class ApiService {
     });
   }
 
+  /** Streams a backup archive, reporting download progress when available. */
+  backupServer(id: number, request: BackupRequest): Observable<HttpEvent<Blob>> {
+    return this.http.post(this.url(`/api/servers/${id}/backup`), request, {
+      ...this.mutation(),
+      responseType: 'blob',
+      observe: 'events',
+      reportProgress: true,
+    });
+  }
+
+  previewRestore(id: number, archive: Blob): Observable<RestorePreview> {
+    return this.http.post<RestorePreview>(
+      this.url(`/api/servers/${id}/restore/preview`),
+      archive,
+      this.uploadOptions(),
+    );
+  }
+
+  restoreServer(
+    id: number,
+    archive: Blob,
+    singleTransaction: boolean,
+  ): Observable<RestoreResponse> {
+    const query = singleTransaction ? '?single_transaction=1' : '';
+    return this.http.post<RestoreResponse>(
+      this.url(`/api/servers/${id}/restore${query}`),
+      archive,
+      this.uploadOptions(),
+    );
+  }
+
+  listJobs(): Observable<JobsResponse> {
+    return this.http.get<JobsResponse>(this.url('/api/jobs'), this.credentials());
+  }
+
+  getJob(id: string): Observable<Job> {
+    return this.http.get<Job>(
+      this.url(`/api/jobs/${encodeURIComponent(id)}`),
+      this.credentials(),
+    );
+  }
+
+  cancelJob(id: string): Observable<Job> {
+    return this.http.post<Job>(
+      this.url(`/api/jobs/${encodeURIComponent(id)}/cancel`),
+      null,
+      this.mutation(),
+    );
+  }
+
   private url(path: string): string {
     return `${this.baseUrl}${path}`;
   }
 
   private credentials(): { withCredentials: true } {
     return { withCredentials: true };
+  }
+
+  private uploadOptions(): { withCredentials: true; headers: HttpHeaders } {
+    const options = this.mutation();
+    return {
+      withCredentials: true,
+      headers: options.headers.set('Content-Type', 'application/octet-stream'),
+    };
   }
 
   private mutation(requestId?: string): { withCredentials: true; headers: HttpHeaders } {

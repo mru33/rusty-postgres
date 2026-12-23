@@ -1,0 +1,169 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Jobs</h1>
+      <p class="subtitle">
+        Backup and restore jobs. Users see their own jobs; administrators see all jobs.
+      </p>
+    </div>
+
+    <div class="controls">
+      <label class="auto">
+        <input #auto type="checkbox" [checked]="autoRefresh()" (change)="autoRefresh.set(auto.checked)" />
+        <span>Auto-refresh</span>
+      </label>
+      <label class="interval">
+        <span>Every</span>
+        <select #intervalSelect [value]="intervalSeconds()" (change)="setIntervalSeconds(intervalSelect.value)">
+          <option value="2">2s</option>
+          <option value="5">5s</option>
+          <option value="15">15s</option>
+          <option value="30">30s</option>
+          <option value="60">60s</option>
+        </select>
+      </label>
+      <button type="button" (click)="store.load()" [disabled]="store.loading()">
+        {{ store.loading() ? 'Loading…' : 'Refresh' }}
+      </button>
+    </div>
+  </header>
+
+  @if (store.error(); as error) {
+    <div class="banner error" role="alert">
+      {{ error.message }}
+      @if (error.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+      }
+    </div>
+  }
+
+  <div class="jobs-layout">
+    <div class="table-wrap">
+      <table>
+        <caption class="sr-only">Backup and restore jobs</caption>
+        <thead>
+          <tr>
+            <th scope="col">Kind</th>
+            <th scope="col">Profile</th>
+            <th scope="col">Status</th>
+            <th scope="col">Progress</th>
+            <th scope="col">Created</th>
+            <th scope="col">Updated</th>
+            <th scope="col">Error</th>
+            <th scope="col"><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (job of store.jobs(); track job.id) {
+            <tr [class.selected]="job.id === store.selectedId()">
+              <td><span class="kind" [attr.data-kind]="job.kind">{{ job.kind }}</span></td>
+              <td class="mono">#{{ job.profile_id }}</td>
+              <td><span class="badge" [attr.data-status]="job.status">{{ job.status }}</span></td>
+              <td class="progress-cell">
+                <div class="progress" role="progressbar" [attr.aria-valuenow]="percent(job)" aria-valuemin="0" aria-valuemax="100">
+                  <div class="bar" [style.width.%]="percent(job)"></div>
+                </div>
+                <span class="percent">{{ percent(job) }}%</span>
+              </td>
+              <td class="time">{{ time(job.created_at) }}</td>
+              <td class="time">{{ time(job.updated_at) }}</td>
+              <td class="error-cell">
+                @if (job.error) {
+                  <span class="error-text">{{ job.error }}</span>
+                  @if (job.sqlstate) {
+                    <span class="sqlstate">{{ job.sqlstate }}</span>
+                  }
+                } @else {
+                  <span class="muted">—</span>
+                }
+              </td>
+              <td class="actions">
+                <button type="button" class="mini" (click)="store.openDetail(job.id)">Details</button>
+                @if (isActive(job)) {
+                  <button type="button" class="mini danger" (click)="cancel(job.id)">Cancel</button>
+                }
+              </td>
+            </tr>
+          } @empty {
+            <tr>
+              <td colspan="8" class="empty">
+                @if (store.loading()) {
+                  Loading jobs…
+                } @else {
+                  No jobs yet. Start a backup or restore.
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+
+    @if (store.selectedId() !== null) {
+      <aside class="drawer" aria-label="Job details">
+        <header class="drawer-head">
+          <h2>Job details</h2>
+          <button type="button" class="close" (click)="store.closeDetail()" aria-label="Close details">
+            ×
+          </button>
+        </header>
+
+        @if (store.detailLoading()) {
+          <p class="empty" role="status">Loading…</p>
+        } @else if (store.detailError(); as error) {
+          <div class="banner error" role="alert">
+            {{ error.message }}
+            @if (error.sqlstate) {
+              <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+            }
+          </div>
+        } @else if (store.detail(); as job) {
+          <dl class="details">
+            <dt>ID</dt>
+            <dd class="mono">{{ job.id }}</dd>
+            <dt>Kind</dt>
+            <dd>{{ job.kind }}</dd>
+            <dt>Profile</dt>
+            <dd>#{{ job.profile_id }}</dd>
+            <dt>Owner</dt>
+            <dd>#{{ job.user_id }}</dd>
+            <dt>Status</dt>
+            <dd><span class="badge" [attr.data-status]="job.status">{{ job.status }}</span></dd>
+            <dt>Progress</dt>
+            <dd>
+              {{ job.percent ?? 0 }}% · {{ job.bytes }} bytes
+              @if (job.total_bytes !== null) {
+                / {{ job.total_bytes }}
+              }
+            </dd>
+            <dt>Created</dt>
+            <dd>{{ time(job.created_at) }}</dd>
+            <dt>Updated</dt>
+            <dd>{{ time(job.updated_at) }}</dd>
+          </dl>
+
+          @if (job.error) {
+            <div class="banner error" role="alert">
+              {{ job.error }}
+              @if (job.sqlstate) {
+                <span class="sqlstate">SQLSTATE {{ job.sqlstate }}</span>
+              }
+            </div>
+          }
+
+          <div class="drawer-actions">
+            <button type="button" class="mini" (click)="store.refreshDetail()">Refresh</button>
+            @if (isActive(job)) {
+              <button type="button" class="mini danger" (click)="cancel(job.id)">Cancel job</button>
+            }
+          </div>
+        }
+      </aside>
+    }
+  </div>
+
+  <p class="footnote">
+    Last refreshed: {{ store.lastUpdated()?.toLocaleTimeString() ?? 'never' }}.
+    Active jobs: {{ store.activeCount() }}.
+  </p>
+</section>

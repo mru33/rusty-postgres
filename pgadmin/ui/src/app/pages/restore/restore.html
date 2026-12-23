@@ -1,0 +1,171 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Restore</h1>
+      <p class="subtitle">
+        Preview an archive, then start a restore job. Administrator role required.
+      </p>
+    </div>
+    <app-connection-picker label="Target" />
+  </header>
+
+  <div class="layout">
+    <section class="panel" aria-labelledby="upload-title">
+      <header class="panel-head">
+        <h2 id="upload-title">Archive</h2>
+      </header>
+
+      <label class="file-field">
+        <span>Archive file</span>
+        <input #fileInput type="file" (change)="onFile($event)" />
+      </label>
+
+      @if (store.archiveName(); as name) {
+        <p class="file-info" [class.over]="store.overLimit()">
+          <strong>{{ name }}</strong>
+          · {{ formatBytes(store.archiveBytes()) }} /
+          {{ formatBytes(store.maxUploadBytes) }}
+          @if (store.overLimit()) {
+            <span class="limit">over the upload limit</span>
+          }
+        </p>
+      }
+
+      <button
+        type="button"
+        (click)="preview()"
+        [disabled]="store.previewing() || store.file() === null || store.overLimit()"
+      >
+        {{ store.previewing() ? 'Reading archive…' : 'Preview objects' }}
+      </button>
+
+      @if (store.error(); as error) {
+        <div class="banner error" role="alert">
+          {{ error.message }}
+          @if (error.sqlstate) {
+            <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+          }
+        </div>
+      }
+
+      @if (store.preview(); as preview) {
+        <div class="preview-head">
+          <span>
+            <span class="format">{{ preview.format }}</span>
+            {{ preview.objects.length }} objects
+          </span>
+          <span class="selection-actions">
+            <button type="button" class="mini" (click)="store.selectAll()">All</button>
+            <button type="button" class="mini" (click)="store.clearSelection()">None</button>
+          </span>
+        </div>
+
+        <p class="hint">
+          {{ store.selectedCount() }} selected for review. The server applies the whole archive.
+        </p>
+
+        <ul class="objects">
+          @for (object of preview.objects; track object) {
+            <li>
+              <label>
+                <input
+                  type="checkbox"
+                  [checked]="store.selectedObjects().has(object)"
+                  (change)="store.toggleObject(object)"
+                />
+                <code>{{ object }}</code>
+              </label>
+            </li>
+          } @empty {
+            <li class="empty">The archive is empty.</li>
+          }
+        </ul>
+      }
+    </section>
+
+    <section class="panel" aria-labelledby="job-title">
+      <header class="panel-head">
+        <h2 id="job-title">Restore job</h2>
+        @if (store.job(); as job) {
+          <a class="job-link" routerLink="/jobs">view jobs</a>
+        }
+      </header>
+
+      <label class="check">
+        <input
+          #singleInput
+          type="checkbox"
+          [checked]="singleTransaction()"
+          (change)="singleTransaction.set(singleInput.checked)"
+        />
+        <span>Single transaction (roll back on error)</span>
+      </label>
+
+      <button
+        type="button"
+        (click)="restore()"
+        [disabled]="
+          store.submitting() ||
+          store.preview() === null ||
+          store.file() === null ||
+          store.overLimit()
+        "
+      >
+        {{ store.submitting() ? 'Starting…' : 'Start restore' }}
+      </button>
+
+      @if (store.jobError(); as error) {
+        <div class="banner error" role="alert">
+          {{ error.message }}
+          @if (error.sqlstate) {
+            <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+          }
+        </div>
+      }
+
+      @if (store.job(); as job) {
+        <div class="job-meta">
+          <span class="job-id">{{ job.id }}</span>
+          <span class="badge" [attr.data-status]="job.status">{{ job.status }}</span>
+          <span>{{ job.percent ?? 0 }}%</span>
+        </div>
+
+        <div
+          class="progress"
+          role="progressbar"
+          aria-label="Restore job progress"
+          [attr.aria-valuemin]="0"
+          [attr.aria-valuemax]="100"
+          [attr.aria-valuenow]="store.jobPercent()"
+        >
+          <div class="bar" [style.width.%]="store.jobPercent()"></div>
+        </div>
+
+        <p class="progress-text">
+          {{ formatBytes(job.bytes) }}
+          @if (job.total_bytes !== null) {
+            of {{ formatBytes(job.total_bytes) }}
+          }
+          · updated {{ time(job.updated_at) }}
+        </p>
+
+        @if (job.error) {
+          <div class="banner error" role="alert">
+            <strong>Restore failed:</strong> {{ job.error }}
+            @if (job.sqlstate) {
+              <span class="sqlstate">SQLSTATE {{ job.sqlstate }}</span>
+            }
+          </div>
+        }
+
+        @if (!store.jobFinished()) {
+          <button type="button" class="secondary" (click)="cancel()">Cancel job</button>
+        } @else {
+          <p class="hint">Job finished with status “{{ job.status }}”.</p>
+        }
+      } @else {
+        <p class="empty">No restore job started yet.</p>
+      }
+    </section>
+  </div>
+</section>

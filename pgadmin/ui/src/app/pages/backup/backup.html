@@ -1,33 +1,77 @@
 <section class="page">
   <header class="page-head">
     <div>
-      <h1>Backup &amp; restore</h1>
+      <h1>Backup</h1>
       <p class="subtitle">
-        Schema and data are read through <code>/api/query</code>; restore statements run one by one.
+        Streams an archive from <code>POST /api/servers/:id/backup</code>. Operator or admin role
+        required.
       </p>
     </div>
-    <app-connection-picker label="Target" />
+    <app-connection-picker label="Source" />
   </header>
 
   <div class="layout">
-    <section class="panel" aria-labelledby="backup-title">
+    <section class="panel" aria-labelledby="options-title">
       <header class="panel-head">
-        <h2 id="backup-title">Backup</h2>
-        <button type="button" (click)="generate()" [disabled]="store.generating()">
-          {{ store.generating() ? 'Generating…' : 'Generate SQL' }}
-        </button>
+        <h2 id="options-title">Options</h2>
       </header>
 
-      <p class="hint">
-        Creates <code>CREATE TABLE</code> and <code>INSERT</code> statements for up to 100
-        tables, 1000 data rows per table.
-      </p>
+      <label class="field">
+        <span>Format</span>
+        <select #formatSelect [value]="format()" (change)="setFormat(formatSelect.value)">
+          <option value="plain">Plain SQL (.sql)</option>
+          <option value="custom">Custom (.dump)</option>
+          <option value="tar">Tar (.tar)</option>
+          <option value="directory">Directory (tar download)</option>
+        </select>
+      </label>
 
-      @if (store.generating()) {
-        <p class="progress-text" role="status">
-          Reading tables: {{ store.progress().done }} / {{ store.progress().total }}
-        </p>
-      }
+      <fieldset class="checks">
+        <legend>Contents</legend>
+        <label>
+          <input
+            #schemaInput
+            type="checkbox"
+            [checked]="schemaOnly()"
+            (change)="toggleSchema(schemaInput.checked)"
+          />
+          <span>Schema only</span>
+        </label>
+        <label>
+          <input
+            #dataInput
+            type="checkbox"
+            [checked]="dataOnly()"
+            (change)="toggleData(dataInput.checked)"
+          />
+          <span>Data only</span>
+        </label>
+      </fieldset>
+
+      <label class="field">
+        <span>Tables (optional)</span>
+        <textarea
+          #tablesInput
+          rows="4"
+          placeholder="public.users, public.orders"
+          [value]="tableText()"
+          (input)="tableText.set(tablesInput.value)"
+        ></textarea>
+        <small>Comma or whitespace separated. Empty means every table.</small>
+      </label>
+
+      <button type="button" (click)="start()" [disabled]="store.running()">
+        {{ store.running() ? 'Creating backup…' : 'Create backup' }}
+      </button>
+    </section>
+
+    <section class="panel" aria-labelledby="progress-title">
+      <header class="panel-head">
+        <h2 id="progress-title">Download</h2>
+        @if (store.running()) {
+          <span class="status" role="status">streaming…</span>
+        }
+      </header>
 
       @if (store.error(); as error) {
         <div class="banner error" role="alert">
@@ -38,91 +82,43 @@
         </div>
       }
 
-      @if (store.generatedSql(); as sql) {
-        <div class="preview-head">
-          <span>{{ sql.split('\n').length }} lines</span>
-          <button type="button" class="secondary" (click)="download()">Download .sql</button>
-        </div>
-        <pre class="preview" aria-label="Generated backup SQL">{{ sql }}</pre>
-      } @else if (!store.generating()) {
-        <p class="empty">No backup generated yet.</p>
-      }
-    </section>
+      <div
+        class="progress"
+        role="progressbar"
+        aria-label="Backup download progress"
+        [attr.aria-valuemin]="0"
+        [attr.aria-valuemax]="store.totalBytes() ?? 100"
+        [attr.aria-valuenow]="store.bytes()"
+      >
+        <div class="bar" [style.width.%]="store.percent() ?? 8"></div>
+      </div>
 
-    <section class="panel" aria-labelledby="restore-title">
-      <header class="panel-head">
-        <h2 id="restore-title">Restore</h2>
-        <div class="restore-actions">
-          @if (store.restoreRunning()) {
-            <button type="button" class="secondary" (click)="stop()">Stop</button>
-          }
-          <button
-            type="button"
-            (click)="execute()"
-            [disabled]="store.restoreRunning() || store.restoreStatements().length === 0"
-          >
-            {{ store.restoreRunning() ? 'Running…' : 'Execute' }}
-          </button>
-        </div>
-      </header>
-
-      <label class="file-field">
-        <span>SQL file</span>
-        <input type="file" accept=".sql,text/plain" (change)="onFile($event)" />
-      </label>
-
-      @if (restoreFileName(); as name) {
-        <p class="hint">
-          {{ name }} · {{ store.restoreStatements().length }} statements
-        </p>
-      }
-
-      @if (store.restoreStatements().length > 0) {
-        <div
-          class="progress"
-          role="progressbar"
-          aria-label="Restore progress"
-          [attr.aria-valuemin]="0"
-          [attr.aria-valuemax]="store.restoreProgress().total"
-          [attr.aria-valuenow]="store.restoreProgress().done"
-        >
-          <div class="bar" [style.width.%]="store.restoreProgress().percent"></div>
-        </div>
-        <p class="progress-text">
-          {{ store.restoreProgress().done }} / {{ store.restoreProgress().total }} statements
-          ({{ store.restoreProgress().percent }}%)
-          @if (store.restoreDone()) {
-            <strong>· finished</strong>
-          }
-        </p>
-
-        @if (store.currentStatement(); as statement) {
-          <p class="current" aria-live="polite">
-            Current: <code>{{ statement }}</code>
-          </p>
+      <p class="progress-text">
+        {{ formatBytes(store.bytes()) }} downloaded
+        @if (store.totalBytes(); as total) {
+          of {{ formatBytes(total) }}
         }
+        @if (store.percent() !== null) {
+          · {{ store.percent() }}%
+        }
+      </p>
 
-        @for (failure of store.restoreErrors(); track failure.index) {
-          <div class="banner error" role="alert">
-            <strong>Statement {{ failure.index + 1 }} failed:</strong>
-            {{ failure.message }}
-            @if (failure.sqlstate) {
-              <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
-            }
+      @if (store.blob(); as blob) {
+        <div class="done" role="status">
+          <div>
+            <strong>{{ store.filename() }}</strong>
+            <p>{{ formatBytes(blob.size) }} · {{ blob.type || 'application/octet-stream' }}</p>
           </div>
-        }
-
-        <ol class="statements">
-          @for (statement of store.restoreStatements(); track $index; let i = $index) {
-            <li [class.done]="i < store.restoreIndex()" [class.current]="i === store.restoreIndex()">
-              <span class="index">{{ i + 1 }}</span>
-              <code>{{ statement }}</code>
-            </li>
-          }
-        </ol>
-      } @else {
-        <p class="empty">Choose a .sql file to preview its statements.</p>
+          <button type="button" class="secondary" (click)="downloadAgain()">Download again</button>
+        </div>
+      } @else if (!store.running() && !store.error()) {
+        <p class="empty">No backup requested yet.</p>
       }
+
+      <p class="hint">
+        The archive is held in memory in this browser tab. Large dumps are limited by the server's
+        backup limit.
+      </p>
     </section>
   </div>
 </section>

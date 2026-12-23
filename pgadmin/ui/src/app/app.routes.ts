@@ -1,6 +1,7 @@
 import { Routes } from '@angular/router';
 import { authGuard } from './core/auth.guard';
 import { adminGuard } from './core/admin.guard';
+import { operatorGuard } from './core/operator.guard';
 
 export const routes: Routes = [
   { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
@@ -30,8 +31,18 @@ export const routes: Routes = [
   },
   {
     path: 'backup',
-    canActivate: [authGuard],
+    canActivate: [authGuard, operatorGuard],
     loadComponent: () => import('./pages/backup/backup').then((m) => m.Backup),
+  },
+  {
+    path: 'restore',
+    canActivate: [authGuard, adminGuard],
+    loadComponent: () => import('./pages/restore/restore').then((m) => m.Restore),
+  },
+  {
+    path: 'jobs',
+    canActivate: [authGuard],
+    loadComponent: () => import('./pages/jobs/jobs').then((m) => m.Jobs),
   },
   {
     path: 'activity',

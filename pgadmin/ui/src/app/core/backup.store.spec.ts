@@ -1,73 +1,25 @@
-import { provideHttpClient } from '@angular/common/http';
+import { HttpEventType, HttpHeaders, provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import {
   BackupStore,
-  BackupTable,
-  buildBackupSql,
-  splitSqlStatements,
+  buildBackupRequest,
+  parseBackupFilename,
 } from './backup.store';
+import { ConnectionProfile } from './models';
 
-const EMPTY_RESULT = { columns: [], rows: [], command: 'SELECT', elapsed_ms: 1 };
+const PROFILE: ConnectionProfile = {
+  id: 1,
+  name: 'Local dev',
+  host: '127.0.0.1',
+  port: 5432,
+  user: 'postgres',
+  database: 'app',
+  has_password: false,
+  read_only: false,
+};
 
-describe('backup utilities', () => {
-  it('builds pg_dump-style DDL and INSERT statements', () => {
-    const tables: BackupTable[] = [
-      {
-        schema: 'public',
-        name: 'users',
-        columns: [
-          { name: 'id', type: 'integer', notNull: true, defaultExpr: null },
-          { name: 'name', type: 'text', notNull: false, defaultExpr: "'anon'" },
-          { name: 'active', type: 'boolean', notNull: false, defaultExpr: 'true' },
-        ],
-        rows: [
-          ['1', "O'Brien", 't'],
-          ['2', null, 'f'],
-        ],
-      },
-    ];
-
-    const sql = buildBackupSql(tables, {
-      database: 'app',
-      generatedAt: '2026-01-01T00:00:00.000Z',
-    });
-
-    expect(sql).toContain('BEGIN;');
-    expect(sql).toContain('CREATE TABLE "public"."users" (');
-    expect(sql).toContain('"id" integer NOT NULL');
-    expect(sql).toContain('"name" text DEFAULT \'anon\'');
-    expect(sql).toContain(
-      `INSERT INTO "public"."users" ("id", "name", "active") VALUES (1, 'O''Brien', TRUE);`,
-    );
-    expect(sql).toContain(
-      `INSERT INTO "public"."users" ("id", "name", "active") VALUES (2, NULL, FALSE);`,
-    );
-    expect(sql.trimEnd().endsWith('COMMIT;')).toBe(true);
-  });
-
-  it('splits statements on top-level semicolons only', () => {
-    const source = `CREATE TABLE t (id int);
-INSERT INTO t VALUES ('a;b');
--- a comment; stays attached
-INSERT INTO t VALUES ('it''s');
-DO $$
-BEGIN
-  RAISE NOTICE 'x;y';
-END $$;
-/* block; comment */
-SELECT "a;b" FROM t;`;
-
-    const statements = splitSqlStatements(source);
-    expect(statements.length).toBe(5);
-    expect(statements[1]).toContain("'a;b'");
-    expect(statements[2]).toContain('-- a comment');
-    expect(statements[3]).toContain('RAISE NOTICE');
-    expect(statements[4]).toContain('SELECT "a;b"');
-  });
-});
-
-describe('restore progress', () => {
+describe('BackupStore', () => {
   let store: BackupStore;
   let http: HttpTestingController;
 
@@ -81,38 +33,83 @@ describe('restore progress', () => {
 
   afterEach(() => http.verify());
 
-  it('executes statements one by one and advances progress', () => {
-    store.loadRestore('select 1; select 2;');
-    expect(store.restoreStatements().length).toBe(2);
-
-    store.executeRestore(1);
-    const first = http.expectOne('/api/query');
-    expect(first.request.body.sql).toBe('select 1');
-    first.flush(EMPTY_RESULT);
-
-    const second = http.expectOne('/api/query');
-    expect(second.request.body.sql).toBe('select 2');
-    second.flush(EMPTY_RESULT);
-
-    expect(store.restoreProgress()).toEqual({ done: 2, total: 2, percent: 100 });
-    expect(store.restoreRunning()).toBe(false);
-    expect(store.restoreDone()).toBe(true);
+  it('builds a normalized backup request', () => {
+    expect(
+      buildBackupRequest({
+        format: 'tar',
+        schemaOnly: true,
+        dataOnly: true,
+        tables: [' public.users ', '', 'public.orders'],
+      }),
+    ).toEqual({
+      format: 'tar',
+      schema_only: true,
+      data_only: false,
+      tables: ['public.users', 'public.orders'],
+    });
   });
 
-  it('stops on the first failing statement and keeps its SQLSTATE', () => {
-    store.loadRestore('select 1; select broken; select 3;');
-    store.executeRestore(1);
-    http.expectOne('/api/query').flush(EMPTY_RESULT);
-
-    http.expectOne('/api/query').flush(
-      { error: 'syntax error', status: 400, sqlstate: '42601' },
-      { status: 400, statusText: 'Bad Request' },
+  it('parses the download filename from Content-Disposition', () => {
+    expect(parseBackupFilename('attachment; filename="backup-app-1.dump"')).toBe(
+      'backup-app-1.dump',
     );
+    expect(parseBackupFilename(null)).toBeNull();
+  });
 
-    expect(store.restoreIndex()).toBe(1);
-    expect(store.restoreRunning()).toBe(false);
-    expect(store.restoreErrors().length).toBe(1);
-    expect(store.restoreErrors()[0].sqlstate).toBe('42601');
-    expect(store.restoreErrors()[0].statement).toBe('select broken');
+  it('streams progress and stores the downloaded blob', () => {
+    store.backup(PROFILE, {
+      format: 'custom',
+      schemaOnly: false,
+      dataOnly: true,
+      tables: ['public.users'],
+    });
+
+    const request = http.expectOne('/api/servers/1/backup');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.withCredentials).toBe(true);
+    expect(request.request.body).toEqual({
+      format: 'custom',
+      schema_only: false,
+      data_only: true,
+      tables: ['public.users'],
+    });
+
+    request.event({ type: HttpEventType.DownloadProgress, loaded: 5, total: 10 });
+    expect(store.bytes()).toBe(5);
+    expect(store.totalBytes()).toBe(10);
+    expect(store.percent()).toBe(50);
+
+    const blob = new Blob(['0123456789']);
+    request.flush(blob, {
+      headers: new HttpHeaders({
+        'Content-Disposition': 'attachment; filename="backup-local-1.dump"',
+      }),
+    });
+
+    expect(store.blob()).toBe(blob);
+    expect(store.filename()).toBe('backup-local-1.dump');
+    expect(store.bytes()).toBe(10);
+    expect(store.percent()).toBe(100);
+    expect(store.done()).toBe(true);
+    expect(store.running()).toBe(false);
+  });
+
+  it('extracts SQLSTATE from a blob error body', async () => {
+    store.backup(PROFILE, {
+      format: 'plain',
+      schemaOnly: false,
+      dataOnly: false,
+      tables: [],
+    });
+
+    http.expectOne('/api/servers/1/backup').flush(
+      new Blob([JSON.stringify({ error: 'permission denied', status: 403, sqlstate: '42501' })]),
+      { status: 403, statusText: 'Forbidden' },
+    );
+    await new Promise((resolve) => setTimeout(resolve));
+
+    expect(store.running()).toBe(false);
+    expect(store.error()?.message).toBe('permission denied');
+    expect(store.error()?.sqlstate).toBe('42501');
   });
 });

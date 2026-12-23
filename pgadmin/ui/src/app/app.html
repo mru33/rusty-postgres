@@ -31,14 +31,36 @@
           <span class="nav-icon" aria-hidden="true">⌗</span>
           ER diagram
         </a>
+        @if (session.role() !== 'viewer') {
+          <a
+            routerLink="/backup"
+            routerLinkActive="active"
+            #backupLink="routerLinkActive"
+            [attr.aria-current]="backupLink.isActive ? 'page' : null"
+          >
+            <span class="nav-icon" aria-hidden="true">⇩</span>
+            Backup
+          </a>
+        }
+        @if (session.isAdmin()) {
+          <a
+            routerLink="/restore"
+            routerLinkActive="active"
+            #restoreLink="routerLinkActive"
+            [attr.aria-current]="restoreLink.isActive ? 'page' : null"
+          >
+            <span class="nav-icon" aria-hidden="true">⇧</span>
+            Restore
+          </a>
+        }
         <a
-          routerLink="/backup"
+          routerLink="/jobs"
           routerLinkActive="active"
-          #backupLink="routerLinkActive"
-          [attr.aria-current]="backupLink.isActive ? 'page' : null"
+          #jobsLink="routerLinkActive"
+          [attr.aria-current]="jobsLink.isActive ? 'page' : null"
         >
-          <span class="nav-icon" aria-hidden="true">⇩</span>
-          Backup &amp; restore
+          <span class="nav-icon" aria-hidden="true">◷</span>
+          Jobs
         </a>
         <a
           routerLink="/activity"

@@ -1,0 +1,292 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1rem;
+  width: 100%;
+}
+
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+h1 {
+  font-size: 1.35rem;
+}
+
+.subtitle {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr));
+  gap: 0.9rem;
+  align-items: start;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: var(--panel);
+  min-width: 0;
+}
+
+.panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+h2 {
+  font-size: 0.95rem;
+}
+
+.file-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #475467;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.file-field input {
+  padding: 0.35rem;
+  font-size: 0.78rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.file-info {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.file-info.over {
+  color: var(--danger);
+}
+
+.limit {
+  margin-left: 0.3rem;
+  font-weight: 700;
+}
+
+.panel > button[type='button'] {
+  align-self: flex-start;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: #fff;
+  color: var(--ink);
+  font-size: 0.8rem;
+}
+
+.panel > button[type='button']:not(.secondary) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.banner {
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.4rem;
+  font-size: 0.78rem;
+}
+
+.banner.error {
+  border: 1px solid #fecdca;
+  background: #fef3f2;
+  color: var(--danger);
+}
+
+.sqlstate {
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.3rem;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  font-family: var(--mono);
+  font-size: 0.66rem;
+}
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.format {
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background: #eef2f7;
+  color: #475467;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+
+.selection-actions {
+  display: inline-flex;
+  gap: 0.25rem;
+}
+
+.mini {
+  padding: 0.12rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  background: #fff;
+  color: var(--ink);
+  font-size: 0.7rem;
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.objects {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 18rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  font-size: 0.76rem;
+}
+
+.objects li {
+  border-bottom: 1px solid var(--line);
+}
+
+.objects li:last-child {
+  border-bottom: 0;
+}
+
+.objects label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.28rem 0.45rem;
+  cursor: pointer;
+}
+
+.objects label:hover {
+  background: #f8fafc;
+}
+
+.objects input {
+  width: auto;
+  accent-color: var(--accent);
+}
+
+.objects code {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  overflow-wrap: anywhere;
+}
+
+.empty {
+  padding: 0.8rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+}
+
+.check input {
+  width: auto;
+  accent-color: var(--accent);
+}
+
+.job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.job-id {
+  font-family: var(--mono);
+  color: var(--ink);
+}
+
+.badge {
+  padding: 0.04rem 0.4rem;
+  border-radius: 999px;
+  background: #eef2f7;
+  color: #475467;
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.badge[data-status='running'] {
+  background: #fffaeb;
+  color: #b54708;
+}
+
+.badge[data-status='done'] {
+  background: #ecfdf3;
+  color: var(--ok);
+}
+
+.badge[data-status='failed'] {
+  background: #fef3f2;
+  color: var(--danger);
+}
+
+.badge[data-status='cancelled'] {
+  background: #f2f4f7;
+  color: #475467;
+}
+
+.progress {
+  height: 0.55rem;
+  border-radius: 999px;
+  background: #eef2f7;
+  overflow: hidden;
+}
+
+.bar {
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+.progress-text {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.job-link {
+  font-size: 0.72rem;
+  color: var(--accent);
+}
