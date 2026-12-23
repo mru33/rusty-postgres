@@ -27,6 +27,8 @@ pub(crate) struct Declaration {
     pub kind: DeclType,
     /// Whether the variable carries `NOT NULL`.
     pub not_null: bool,
+    /// Whether the variable is declared `CONSTANT`.
+    pub constant: bool,
     /// Initial value expression (`:=`, `=`, `DEFAULT`).
     pub default: Option<Expr>,
     /// `ALIAS FOR` target, if the declaration is an alias.
@@ -62,6 +64,8 @@ pub(crate) enum DeclType {
         params: Vec<CursorParam>,
         /// Query executed when the cursor is opened.
         query: Query,
+        /// `SCROLL`/`NO SCROLL`, when written.
+        scroll: Option<bool>,
     },
 }
 
@@ -265,12 +269,14 @@ pub(crate) enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `EXECUTE expression [INTO targets] [USING expressions];`
+    /// `EXECUTE expression [INTO [STRICT] targets] [USING expressions];`
     Execute {
         /// SQL text expression.
         sql: Expr,
         /// Optional `INTO` targets.
         into: Option<IntoClause>,
+        /// Whether `INTO STRICT` was written.
+        strict: bool,
         /// `USING` arguments.
         using: Vec<Expr>,
         /// Source span.
@@ -285,14 +291,25 @@ pub(crate) enum Stmt {
         /// Source span.
         span: Span,
     },
-    /// `OPEN cursor [FOR query];`
+    /// `OPEN cursor [[NO] SCROLL] [FOR query];`
     Open {
         /// Cursor name or variable.
         cursor: String,
+        /// `SCROLL`/`NO SCROLL`, when written.
+        scroll: Option<bool>,
         /// Optional query bound to the cursor.
         query: Option<Query>,
         /// Arguments for a bound cursor, `OPEN c(arg, ...)`.
         args: Vec<Expr>,
+        /// Source span.
+        span: Span,
+    },
+    /// `MOVE ... cursor;`
+    Move {
+        /// Cursor name or variable.
+        cursor: String,
+        /// Move direction.
+        direction: FetchDirection,
         /// Source span.
         span: Span,
     },
@@ -489,6 +506,43 @@ pub(crate) enum DiagnosticItem {
     PgContext,
 }
 
+impl DiagnosticItem {
+    /// Returns the PostgreSQL spelling of the item.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RowCount => "ROW_COUNT",
+            Self::ResultOid => "RESULT_OID",
+            Self::PgRoutineOid => "PG_ROUTINE_OID",
+            Self::PgNodeOid => "PG_NODE_OID",
+            Self::ReturnedSqlstate => "RETURNED_SQLSTATE",
+            Self::ColumnName => "COLUMN_NAME",
+            Self::ConstraintName => "CONSTRAINT_NAME",
+            Self::PgDatatypeName => "PG_DATATYPE_NAME",
+            Self::MessageText => "MESSAGE_TEXT",
+            Self::TableName => "TABLE_NAME",
+            Self::SchemaName => "SCHEMA_NAME",
+            Self::PgExceptionDetail => "PG_EXCEPTION_DETAIL",
+            Self::PgExceptionHint => "PG_EXCEPTION_HINT",
+            Self::PgExceptionContext => "PG_EXCEPTION_CONTEXT",
+            Self::PgContext => "PG_CONTEXT",
+        }
+    }
+
+    /// Returns whether the item is readable with `GET CURRENT DIAGNOSTICS`.
+    #[must_use]
+    pub fn is_current(self) -> bool {
+        matches!(
+            self,
+            Self::RowCount
+                | Self::ResultOid
+                | Self::PgRoutineOid
+                | Self::PgNodeOid
+                | Self::PgContext
+        )
+    }
+}
+
 /// Direction of a `FETCH`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FetchDirection {
@@ -510,6 +564,8 @@ pub(crate) enum FetchDirection {
     Backward(Expr),
     /// `ALL`.
     All,
+    /// `BACKWARD ALL`.
+    BackwardAll,
 }
 
 /// Transaction commands that PL/pgSQL code inside a function may not run.

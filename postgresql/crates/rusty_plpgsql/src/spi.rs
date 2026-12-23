@@ -33,6 +33,10 @@ pub struct SpiResult {
     pub rows: Vec<Vec<Datum>>,
     /// PostgreSQL command tag such as `SELECT 3` or `INSERT 0 1`.
     pub command_tag: String,
+    /// Output column names, when the statement produces a result set.
+    pub columns: Vec<String>,
+    /// Output column type OIDs, parallel to `columns`.
+    pub column_types: Vec<u32>,
 }
 
 impl SpiResult {
@@ -42,7 +46,23 @@ impl SpiResult {
         Self {
             rows,
             command_tag: command_tag.into(),
+            columns: Vec::new(),
+            column_types: Vec::new(),
         }
+    }
+
+    /// Attaches output column names to the result.
+    #[must_use]
+    pub fn with_columns(mut self, columns: Vec<String>) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    /// Attaches output column type OIDs to the result.
+    #[must_use]
+    pub fn with_column_types(mut self, column_types: Vec<u32>) -> Self {
+        self.column_types = column_types;
+        self
     }
 
     /// Returns the number of rows affected, parsed from the command tag.

@@ -588,8 +588,16 @@ impl SpiSession {
                         (format!("SELECT {count}"), count)
                     }
                 };
+                let columns = plan
+                    .schema()
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect();
+                let column_types = plan.schema().iter().map(|column| column.type_oid).collect();
                 self.last = Some(StatementState::success(command_tag.clone(), row_count));
-                Ok(SpiResult::new(rows, command_tag))
+                Ok(SpiResult::new(rows, command_tag)
+                    .with_columns(columns)
+                    .with_column_types(column_types))
             }
             Err(error) => {
                 let error = normalize_error(error, params.len());
