@@ -718,6 +718,12 @@ pub(crate) fn check_cancelled(cancel: &Option<Arc<AtomicBool>>) -> Result<(), Ex
 }
 
 impl Compiler<'_> {
+    /// Returns the metric entry of the node being compiled, when metrics are
+    /// collected.
+    pub(crate) fn current_metric(&self) -> Option<Rc<RefCell<NodeMetrics>>> {
+        self.metrics.as_ref().and_then(|collector| collector.current())
+    }
+
     /// Compiles one plan node, wrapping it in a cancellation check and, when
     /// metrics collection is enabled, in an instrumentation node.
     pub fn compile_plan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {

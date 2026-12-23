@@ -30,6 +30,7 @@ use crate::auth::{self, AuthConfig};
 use crate::config::Config;
 use crate::engine::Engine;
 use crate::session::{self, ConnectionInfo};
+use crate::stats::{StatsHandle, StatsShared};
 
 /// How often the accept loops check for shutdown while idle.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -52,6 +53,8 @@ pub(crate) struct ServerState {
     base_pid: i32,
     /// Monotonic per-connection counter.
     next_backend: AtomicI32,
+    /// Server-wide statistics shared by sessions and the engine.
+    stats: StatsHandle,
 }
 
 impl ServerState {
@@ -62,6 +65,7 @@ impl ServerState {
         auth: AuthConfig,
         ssl: bool,
         tls_identity: ServerIdentity,
+        stats: StatsHandle,
     ) -> Self {
         Self {
             config,
@@ -72,7 +76,13 @@ impl ServerState {
             shutdown,
             base_pid: (std::process::id() as i32) & 0x3fff_ffff,
             next_backend: AtomicI32::new(0),
+            stats,
         }
+    }
+
+    /// Returns the server-wide statistics handle.
+    pub(crate) fn stats(&self) -> &StatsHandle {
+        &self.stats
     }
 
     /// Returns the shared engine, if this server has a data directory.
@@ -232,11 +242,13 @@ impl Server {
     /// address cannot be bound, or an address cannot be parsed. Unix socket
     /// failures are logged and ignored (best effort).
     pub fn start(config: Config) -> io::Result<ServerHandle> {
+        let stats = StatsShared::new();
         let engine = match config.data_dir() {
             Some(directory) => {
                 std::fs::create_dir_all(&directory)?;
                 Some(Arc::new(
-                    Engine::open(directory).map_err(|error| io::Error::other(error.to_string()))?,
+                    Engine::open(directory, Arc::clone(&stats))
+                        .map_err(|error| io::Error::other(error.to_string()))?,
                 ))
             }
             None => None,
@@ -253,6 +265,7 @@ impl Server {
             auth,
             ssl,
             tls_identity,
+            stats,
         ));
         let mut threads = Vec::new();
         let mut local_addr = None;

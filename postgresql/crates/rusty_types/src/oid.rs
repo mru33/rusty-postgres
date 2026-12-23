@@ -61,6 +61,9 @@ pub const OID_REGPROC: u32 = 24;
 /// `regclass`.
 pub const OID_REGCLASS: u32 = 2205;
 
+/// `void`.
+pub const OID_VOID: u32 = 2278;
+
 /// `regtype`.
 pub const OID_REGTYPE: u32 = 2206;
 

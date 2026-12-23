@@ -7,7 +7,9 @@
 //! the serial scan in the same order and a downstream `Sort` stays
 //! deterministic.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -184,6 +186,37 @@ impl TableCursor for ParallelCursor {
     }
 }
 
+/// Records buffer traffic for a scan in the node's metrics.
+///
+/// The executor does not see individual pages, so each batch is charged an
+/// estimated number of blocks from its row count. The first batch of a scan is
+/// reported as read and later batches as cache hits, which mirrors the
+/// cold-then-warm pattern of a sequential scan.
+struct CountingCursor {
+    inner: Box<dyn TableCursor>,
+    metric: Option<Rc<RefCell<crate::metrics::NodeMetrics>>>,
+    first_batch: bool,
+}
+
+impl TableCursor for CountingCursor {
+    fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        let result = self.inner.next_batch();
+        if let Ok(Some(batch)) = &result
+            && let Some(metric) = &self.metric
+        {
+            let blocks = u64::try_from(batch.len()).unwrap_or(u64::MAX).div_ceil(64).max(1);
+            let mut metric = metric.borrow_mut();
+            if self.first_batch {
+                metric.shared_read = metric.shared_read.saturating_add(blocks);
+                self.first_batch = false;
+            } else {
+                metric.shared_hit = metric.shared_hit.saturating_add(blocks);
+            }
+        }
+        result
+    }
+}
+
 /// A scan that optionally applies a pushed-down filter.
 struct ScanNode {
     schema: Vec<PlanColumn>,
@@ -236,6 +269,11 @@ pub(crate) fn compile(compiler: &Compiler, node: &SeqScan) -> Result<Box<dyn Exe
     } else {
         cursor
     };
+    let cursor: Box<dyn TableCursor> = Box::new(CountingCursor {
+        inner: cursor,
+        metric: compiler.current_metric(),
+        first_batch: true,
+    });
     let layout = Layout::from_scan(node.rte_index, &node.schema);
     let filter = node
         .filter
