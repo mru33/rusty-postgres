@@ -1,0 +1,782 @@
+//! Integration tests for the extended string, array, aggregate, date/time and
+//! math built-ins.
+
+use std::f64::consts::PI;
+
+use rusty_funcs::{AggregateKind, AggregateState, FuncError, Registry};
+use rusty_types::datetime::Interval;
+use rusty_types::datum::Datum;
+use rusty_types::numeric::Numeric;
+
+/// Builds a text datum.
+fn text(value: &str) -> Datum {
+    Datum::Text(value.to_owned())
+}
+
+/// Parses a numeric datum.
+fn numeric(value: &str) -> Datum {
+    Datum::Numeric(value.parse::<Numeric>().unwrap())
+}
+
+/// Builds an int4 array.
+fn int_array(values: &[i32]) -> Datum {
+    Datum::Array(values.iter().map(|value| Datum::Int4(*value)).collect())
+}
+
+/// Calls a function, panicking on error.
+fn call(registry: &Registry, name: &str, args: &[Datum]) -> Datum {
+    registry.call(name, args).unwrap()
+}
+
+/// Calls a function, expecting an error.
+fn call_err(registry: &Registry, name: &str, args: &[Datum]) -> FuncError {
+    registry.call(name, args).unwrap_err()
+}
+
+/// Runs an aggregate over rows.
+fn aggregate(kind: AggregateKind, rows: &[&[Datum]]) -> Datum {
+    let mut state = AggregateState::init(kind);
+    for row in rows {
+        state.accumulate(row).unwrap();
+    }
+    state.finalize().unwrap()
+}
+
+/// Runs a one-argument aggregate over values.
+fn aggregate_values(kind: AggregateKind, values: &[Datum]) -> Datum {
+    let mut state = AggregateState::init(kind);
+    for value in values {
+        state.accumulate(std::slice::from_ref(value)).unwrap();
+    }
+    state.finalize().unwrap()
+}
+
+/// Runs a percentile aggregate.
+fn percentile(kind: AggregateKind, values: &[Datum], fraction: f64) -> Datum {
+    let mut state = AggregateState::init(kind);
+    for value in values {
+        state
+            .accumulate(&[value.clone(), Datum::Float8(fraction)])
+            .unwrap();
+    }
+    state.finalize().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// String functions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn substring_and_substr_forms() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "substr",
+            &[text("abcdef"), Datum::Int4(2), Datum::Int4(3)]
+        ),
+        text("bcd")
+    );
+    assert_eq!(
+        call(&registry, "substr", &[text("abcdef"), Datum::Int4(3)]),
+        text("cdef")
+    );
+    assert_eq!(
+        call(&registry, "substring", &[text("foobar"), text("b(.)")]),
+        text("a")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[text("a%b"), text("a#%b"), text("#")]
+        ),
+        text("a%b")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[text("axx"), text("a#%b"), text("#")]
+        ),
+        Datum::Null
+    );
+}
+
+#[test]
+fn overlay_replaces_a_span() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("Txxxxas"), text("hom"), Datum::Int4(2), Datum::Int4(4)]
+        ),
+        text("Thomas")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "overlay",
+            &[text("abc"), text("XY"), Datum::Int4(2)]
+        ),
+        text("aXY")
+    );
+}
+
+#[test]
+fn translate_maps_and_deletes_characters() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "translate",
+            &[text("12345"), text("143"), text("ax")]
+        ),
+        text("a2x5")
+    );
+}
+
+#[test]
+fn regexp_count_instr_substr_like() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "regexp_count", &[text("abcabc"), text("b")]),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "regexp_count",
+            &[text("abcabc"), text("b"), text(""), Datum::Int4(4)]
+        ),
+        Datum::Int4(1)
+    );
+    assert_eq!(
+        call(&registry, "regexp_instr", &[text("abcabc"), text("b")]),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "regexp_instr",
+            &[
+                text("abcabc"),
+                text("b"),
+                text(""),
+                Datum::Int4(1),
+                Datum::Int4(2)
+            ]
+        ),
+        Datum::Int4(5)
+    );
+    assert_eq!(
+        call(&registry, "regexp_instr", &[text("abc"), text("z")]),
+        Datum::Int4(0)
+    );
+    assert_eq!(
+        call(&registry, "regexp_substr", &[text("foobar"), text("o+")]),
+        text("oo")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "regexp_substr",
+            &[text("foobar"), text("o+"), text(""), Datum::Int4(3)]
+        ),
+        text("o")
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "regexp_like",
+            &[text("ABC"), text("abc"), text("i")]
+        ),
+        Datum::Bool(true)
+    );
+}
+
+#[test]
+fn normalization_functions() {
+    let registry = Registry::bootstrap();
+    assert_eq!(call(&registry, "normalize", &[text("e\u{301}")]), text("é"));
+    assert_eq!(
+        call(&registry, "is_normalized", &[text("é")]),
+        Datum::Bool(true)
+    );
+    assert_eq!(
+        call(&registry, "is_normalized", &[text("e\u{301}")]),
+        Datum::Bool(false)
+    );
+    assert_eq!(
+        call(&registry, "is_normalized", &[text("e\u{301}"), text("NFD")]),
+        Datum::Bool(true)
+    );
+    assert_eq!(
+        call(&registry, "normalize", &[text("ﬁ"), text("NFKC")]),
+        text("fi")
+    );
+    assert!(matches!(
+        call_err(&registry, "normalize", &[text("x"), text("NFX")]),
+        FuncError::InvalidArgument(_)
+    ));
+}
+
+#[test]
+fn bit_length_for_text_and_bytea() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "bit_length", &[text("ab")]),
+        Datum::Int4(16)
+    );
+    assert_eq!(
+        call(&registry, "bit_length", &[Datum::Bytea(vec![0, 255])]),
+        Datum::Int4(16)
+    );
+}
+
+#[test]
+fn quote_ident_edge_cases() {
+    let registry = Registry::bootstrap();
+    assert_eq!(call(&registry, "quote_ident", &[text("foo")]), text("foo"));
+    assert_eq!(
+        call(&registry, "quote_ident", &[text("select")]),
+        text("\"select\"")
+    );
+    assert_eq!(call(&registry, "quote_ident", &[text("")]), text("\"\""));
+    assert_eq!(
+        call(&registry, "quote_ident", &[text("a b")]),
+        text("\"a b\"")
+    );
+    assert_eq!(
+        call(&registry, "quote_ident", &[text("a\"b")]),
+        text("\"a\"\"b\"")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Array functions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn array_positions_and_dims() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "array_positions",
+            &[int_array(&[1, 2, 1, 3]), Datum::Int4(1)]
+        ),
+        int_array(&[1, 3])
+    );
+    assert_eq!(
+        call(&registry, "array_dims", &[int_array(&[1, 2, 3])]),
+        text("[1:3]")
+    );
+    let nested = Datum::Array(vec![int_array(&[1, 2]), int_array(&[3, 4])]);
+    assert_eq!(
+        call(&registry, "array_dims", std::slice::from_ref(&nested)),
+        text("[1:2][1:2]")
+    );
+    assert_eq!(
+        call(&registry, "array_lower", &[nested.clone(), Datum::Int4(2)]),
+        Datum::Int4(1)
+    );
+    assert_eq!(
+        call(&registry, "array_upper", &[nested, Datum::Int4(2)]),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(&registry, "array_dims", &[Datum::Array(Vec::new())]),
+        Datum::Null
+    );
+}
+
+#[test]
+fn array_shuffle_is_deterministic() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "array_shuffle", &[int_array(&[1, 2, 3])]),
+        int_array(&[3, 2, 1])
+    );
+}
+
+#[test]
+fn array_sort_orders_and_places_nulls() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "array_sort", &[int_array(&[3, 1, 2])]),
+        int_array(&[1, 2, 3])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_sort",
+            &[int_array(&[3, 1, 2]), Datum::Bool(true)]
+        ),
+        int_array(&[3, 2, 1])
+    );
+    let with_null = Datum::Array(vec![Datum::Null, Datum::Int4(2), Datum::Int4(1)]);
+    assert_eq!(
+        call(&registry, "array_sort", std::slice::from_ref(&with_null)),
+        Datum::Array(vec![Datum::Int4(1), Datum::Int4(2), Datum::Null])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "array_sort",
+            &[with_null, Datum::Bool(false), Datum::Bool(true)]
+        ),
+        Datum::Array(vec![Datum::Null, Datum::Int4(1), Datum::Int4(2)])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistical_aggregates_on_floats() {
+    let values = [Datum::Float8(1.0), Datum::Float8(2.0), Datum::Float8(3.0)];
+    assert_eq!(
+        aggregate_values(AggregateKind::Stddev, &values),
+        Datum::Float8(1.0)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::Variance, &values),
+        Datum::Float8(1.0)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::VarPop, &values),
+        Datum::Float8(2.0 / 3.0)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::StddevPop, &values),
+        Datum::Float8((2.0_f64 / 3.0).sqrt())
+    );
+}
+
+#[test]
+fn statistical_aggregates_on_integers_are_numeric() {
+    let values = [Datum::Int4(1), Datum::Int4(2), Datum::Int4(3)];
+    assert_eq!(
+        aggregate_values(AggregateKind::Stddev, &values).to_string(),
+        "1.0000000000000000"
+    );
+}
+
+#[test]
+fn correlation_and_covariance() {
+    let pairs: [&[Datum]; 3] = [
+        &[Datum::Float8(1.0), Datum::Float8(2.0)],
+        &[Datum::Float8(2.0), Datum::Float8(4.0)],
+        &[Datum::Float8(3.0), Datum::Float8(6.0)],
+    ];
+    assert_eq!(aggregate(AggregateKind::Corr, &pairs), Datum::Float8(1.0));
+    assert_eq!(
+        aggregate(AggregateKind::CovarPop, &pairs),
+        Datum::Float8(4.0 / 3.0)
+    );
+    assert_eq!(
+        aggregate(AggregateKind::CovarSamp, &pairs),
+        Datum::Float8(2.0)
+    );
+}
+
+#[test]
+fn percentile_aggregates() {
+    let values = [
+        Datum::Int4(1),
+        Datum::Int4(2),
+        Datum::Int4(3),
+        Datum::Int4(4),
+    ];
+    assert_eq!(
+        percentile(AggregateKind::PercentileCont, &values, 0.5),
+        Datum::Float8(2.5)
+    );
+    assert_eq!(
+        percentile(AggregateKind::PercentileDisc, &values, 0.5),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        percentile(AggregateKind::PercentileCont, &values, 0.25),
+        Datum::Float8(1.75)
+    );
+    assert_eq!(
+        percentile(AggregateKind::PercentileDisc, &values, 0.25),
+        Datum::Int4(1)
+    );
+
+    let mut state = AggregateState::init(AggregateKind::PercentileCont);
+    assert_eq!(
+        state.accumulate(&[Datum::Int4(1), Datum::Float8(1.5)]),
+        Err(FuncError::InvalidArgument(
+            "percentile value 1.5 is not between 0 and 1".into()
+        ))
+    );
+}
+
+#[test]
+fn mode_picks_the_most_frequent_value() {
+    let values = [
+        Datum::Int4(1),
+        Datum::Int4(2),
+        Datum::Null,
+        Datum::Int4(2),
+        Datum::Int4(3),
+    ];
+    assert_eq!(
+        aggregate_values(AggregateKind::Mode, &values),
+        Datum::Int4(2)
+    );
+}
+
+#[test]
+fn every_and_bitwise_aggregates() {
+    assert_eq!(
+        aggregate_values(
+            AggregateKind::BoolAnd,
+            &[Datum::Bool(true), Datum::Bool(true)]
+        ),
+        Datum::Bool(true)
+    );
+    assert_eq!(
+        aggregate_values(
+            AggregateKind::BoolAnd,
+            &[Datum::Bool(true), Datum::Bool(false)]
+        ),
+        Datum::Bool(false)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::BitAnd, &[Datum::Int4(6), Datum::Int4(3)]),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::BitOr, &[Datum::Int4(6), Datum::Int4(3)]),
+        Datum::Int4(7)
+    );
+    assert_eq!(
+        aggregate_values(AggregateKind::BitAnd, &[Datum::Int8(6), Datum::Int8(3)]),
+        Datum::Int8(2)
+    );
+}
+
+#[test]
+fn json_agg_and_ordered_array_agg() {
+    let values = [Datum::Int4(1), Datum::Null, text("x")];
+    assert_eq!(
+        aggregate_values(AggregateKind::JsonAgg, &values),
+        Datum::Json("[1,null,\"x\"]".to_owned())
+    );
+
+    // ORDER BY is applied by the caller; the aggregate preserves input order.
+    let ordered = [Datum::Int4(3), Datum::Int4(1), Datum::Int4(2)];
+    assert_eq!(
+        aggregate_values(AggregateKind::ArrayAgg, &ordered),
+        int_array(&[3, 1, 2])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Date/time
+// ---------------------------------------------------------------------------
+
+#[test]
+fn date_bin_aligns_to_stride() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "date_bin",
+            &[
+                Datum::Interval(Interval::parse("15 minutes").unwrap()),
+                Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
+                Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
+            ]
+        ),
+        Datum::Timestamp("2000-01-01 01:00:00".parse().unwrap())
+    );
+    assert!(matches!(
+        call_err(
+            &registry,
+            "date_bin",
+            &[
+                Datum::Interval(Interval::parse("1 mon").unwrap()),
+                Datum::Timestamp("2000-01-01 01:07:00".parse().unwrap()),
+                Datum::Timestamp("2000-01-01 00:00:00".parse().unwrap()),
+            ]
+        ),
+        FuncError::InvalidArgument(_)
+    ));
+}
+
+#[test]
+fn make_interval_combines_fields() {
+    let registry = Registry::bootstrap();
+    let interval = call(
+        &registry,
+        "make_interval",
+        &[
+            Datum::Int4(1),
+            Datum::Int4(2),
+            Datum::Int4(3),
+            Datum::Int4(4),
+            Datum::Int4(5),
+            Datum::Int4(6),
+            Datum::Float8(7.5),
+        ],
+    );
+    assert_eq!(
+        interval,
+        Datum::Interval(Interval::new(14, 25, 18_367_500_000))
+    );
+    assert_eq!(interval.to_string(), "1 year 2 mons 25 days 05:06:07.5");
+}
+
+#[test]
+fn justify_functions_normalize_intervals() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "justify_hours",
+            &[Datum::Interval(Interval::parse("36 hours").unwrap())]
+        )
+        .to_string(),
+        "1 day 12:00:00"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "justify_days",
+            &[Datum::Interval(Interval::parse("35 days").unwrap())]
+        )
+        .to_string(),
+        "1 mon 5 days"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "justify_interval",
+            &[Datum::Interval(Interval::parse("1 day 36 hours").unwrap())]
+        )
+        .to_string(),
+        "2 days 12:00:00"
+    );
+}
+
+#[test]
+fn extract_supports_iso_and_julian_fields() {
+    let registry = Registry::bootstrap();
+    let value = Datum::Date(rusty_types::datetime::Date::from_ymd(2024, 2, 29).unwrap());
+    assert_eq!(
+        call(&registry, "extract", &[text("isodow"), value.clone()]).to_string(),
+        "4"
+    );
+    assert_eq!(
+        call(&registry, "extract", &[text("week"), value.clone()]).to_string(),
+        "9"
+    );
+    assert_eq!(
+        call(&registry, "extract", &[text("epoch"), value.clone()]).to_string(),
+        "1709164800"
+    );
+    assert_eq!(
+        call(&registry, "extract", &[text("century"), value.clone()]).to_string(),
+        "21"
+    );
+    assert_eq!(
+        call(&registry, "extract", &[text("millennium"), value]).to_string(),
+        "3"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "extract",
+            &[
+                text("julian"),
+                Datum::Date(rusty_types::datetime::Date::from_ymd(2000, 1, 1).unwrap())
+            ]
+        )
+        .to_string(),
+        "2451545"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "extract",
+            &[
+                text("julian"),
+                Datum::Timestamp("2000-01-01 12:00:00".parse().unwrap())
+            ]
+        )
+        .to_string(),
+        "2451545.000000"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Math
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gcd_and_lcm() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "gcd", &[Datum::Int4(12), Datum::Int4(18)]),
+        Datum::Int4(6)
+    );
+    assert_eq!(
+        call(&registry, "gcd", &[Datum::Int4(-12), Datum::Int4(18)]),
+        Datum::Int4(6)
+    );
+    assert_eq!(
+        call(&registry, "gcd", &[Datum::Int8(12), Datum::Int8(18)]),
+        Datum::Int8(6)
+    );
+    assert_eq!(
+        call(&registry, "lcm", &[Datum::Int4(4), Datum::Int4(6)]),
+        Datum::Int4(12)
+    );
+}
+
+#[test]
+fn factorial_computes_arbitrary_precision() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "factorial", &[Datum::Int4(5)]),
+        numeric("120")
+    );
+    assert_eq!(
+        call(&registry, "factorial", &[Datum::Int4(0)]),
+        numeric("1")
+    );
+    assert!(matches!(
+        call_err(&registry, "factorial", &[Datum::Int4(-1)]),
+        FuncError::InvalidArgument(_)
+    ));
+}
+
+#[test]
+fn div_and_mod_truncate_toward_zero() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(&registry, "div", &[Datum::Int4(9), Datum::Int4(4)]),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(&registry, "div", &[Datum::Int4(-9), Datum::Int4(4)]),
+        Datum::Int4(-2)
+    );
+    assert_eq!(
+        call(&registry, "mod", &[Datum::Int4(-9), Datum::Int4(4)]),
+        Datum::Int4(-1)
+    );
+    assert_eq!(
+        call(&registry, "mod", &[numeric("10.5"), numeric("3")]).to_string(),
+        "1.5"
+    );
+    assert_eq!(
+        call_err(&registry, "div", &[Datum::Int4(1), Datum::Int4(0)]),
+        FuncError::DivisionByZero
+    );
+}
+
+#[test]
+fn width_bucket_places_values() {
+    let registry = Registry::bootstrap();
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Float8(5.35),
+                Datum::Float8(0.024),
+                Datum::Float8(10.06),
+                Datum::Int4(5)
+            ]
+        ),
+        Datum::Int4(3)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Float8(-1.0),
+                Datum::Float8(0.0),
+                Datum::Float8(10.0),
+                Datum::Int4(5)
+            ]
+        ),
+        Datum::Int4(0)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Float8(15.0),
+                Datum::Float8(0.0),
+                Datum::Float8(10.0),
+                Datum::Int4(5)
+            ]
+        ),
+        Datum::Int4(6)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Int4(4),
+                Datum::Int4(0),
+                Datum::Int4(10),
+                Datum::Int4(5)
+            ]
+        ),
+        Datum::Int4(3)
+    );
+    assert!(matches!(
+        call_err(
+            &registry,
+            "width_bucket",
+            &[
+                Datum::Float8(1.0),
+                Datum::Float8(0.0),
+                Datum::Float8(10.0),
+                Datum::Int4(0)
+            ]
+        ),
+        FuncError::InvalidArgument(_)
+    ));
+}
+
+#[test]
+fn degrees_and_radians_convert() {
+    let registry = Registry::bootstrap();
+    match call(&registry, "degrees", &[Datum::Float8(PI)]) {
+        Datum::Float8(value) => assert!((value - 180.0).abs() < 1e-12),
+        other => panic!("expected float8, got {other:?}"),
+    }
+    match call(&registry, "radians", &[Datum::Float8(180.0)]) {
+        Datum::Float8(value) => assert!((value - PI).abs() < 1e-12),
+        other => panic!("expected float8, got {other:?}"),
+    }
+}
+
+#[test]
+fn null_propagation_for_new_functions() {
+    let registry = Registry::bootstrap();
+    for (name, args) in [
+        ("gcd", vec![Datum::Null, Datum::Int4(1)]),
+        ("normalize", vec![Datum::Null]),
+        ("array_sort", vec![Datum::Null]),
+        ("array_dims", vec![Datum::Null]),
+        ("justify_hours", vec![Datum::Null]),
+        ("translate", vec![Datum::Null, text("a"), text("b")]),
+    ] {
+        assert_eq!(call(&registry, name, &args), Datum::Null, "{name}");
+    }
+}

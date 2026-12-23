@@ -1,5 +1,6 @@
 import { Routes } from '@angular/router';
 import { authGuard } from './core/auth.guard';
+import { adminGuard } from './core/admin.guard';
 
 export const routes: Routes = [
   { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
@@ -41,6 +42,16 @@ export const routes: Routes = [
     path: 'settings',
     canActivate: [authGuard],
     loadComponent: () => import('./pages/settings/settings').then((m) => m.Settings),
+  },
+  {
+    path: 'users',
+    canActivate: [authGuard, adminGuard],
+    loadComponent: () => import('./pages/users/users').then((m) => m.Users),
+  },
+  {
+    path: 'audit',
+    canActivate: [authGuard, adminGuard],
+    loadComponent: () => import('./pages/audit/audit').then((m) => m.Audit),
   },
   {
     path: '**',

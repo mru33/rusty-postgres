@@ -4,11 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use rusty_storage::{PAGE_SIZE, Page, RelationFile, crc32c};
+use rusty_types::Datum;
 
 use crate::bitmap::DeleteVector;
 use crate::bloom::BloomFilter;
 use crate::column::{
-    ColumnKind, Reader, Recipe, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
+    ChunkMeta, ColumnKind, Reader, Recipe, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
 };
 use crate::error::TableError;
 use crate::statistics::TableStatistics;
@@ -475,6 +476,156 @@ impl Part {
         self.stored_bytes = updated.len() as u64;
         Ok(())
     }
+
+    /// Validates the footer, checksum, zone maps, Bloom filters and MVCC
+    /// metadata of this part.
+    pub fn verify(&self) -> Result<(), TableError> {
+        let blob = self.read_blob()?;
+        let parsed = parse_part_blob(&blob)?;
+        let footer = &parsed.footer;
+        for group in &footer.row_groups {
+            let row_count = group.row_count as usize;
+            let mvcc = group
+                .mvcc
+                .as_ref()
+                .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+            let xmin = decode_meta_chunk(&blob, &mvcc.xmin, row_count)?;
+            let xmax = decode_meta_chunk(&blob, &mvcc.xmax, row_count)?;
+            let cid = decode_meta_chunk(&blob, &mvcc.cid, row_count)?;
+            for chunk in &group.chunks {
+                verify_zone_map(&chunk.zone_map)?;
+                let decoded = crate::column::decode_chunk(
+                    ChunkMeta {
+                        column: chunk.column as usize,
+                        kind: chunk.kind,
+                        recipe: chunk.recipe,
+                        block_lz4: chunk.lz4,
+                        null_count: chunk.null_count as usize,
+                        row_count,
+                        payload: chunk_bytes(&blob, chunk)?,
+                    },
+                    None,
+                    &[],
+                )?;
+                if decoded.len() != row_count {
+                    return Err(TableError::corrupt("chunk row count mismatch"));
+                }
+                let values: Vec<Datum> = decoded
+                    .into_iter()
+                    .map(|value| value.ok_or_else(|| TableError::corrupt("missing value")))
+                    .collect::<Result<_, _>>()?;
+                if let Some(bloom) = &chunk.bloom {
+                    verify_bloom(bloom, chunk.kind, &values)?;
+                }
+            }
+            for row in 0..row_count {
+                if xmin[row] == 0 {
+                    return Err(TableError::corrupt("row has no inserting xid"));
+                }
+                if let Some(delete_xmax) = footer.delete_vector.xmax(row) {
+                    if xmax[row] != 0 && xmax[row] != delete_xmax {
+                        return Err(TableError::corrupt(
+                            "delete vector xmax disagrees with row metadata",
+                        ));
+                    }
+                }
+                let _ = cid[row];
+            }
+        }
+        Ok(())
+    }
+}
+
+fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], TableError> {
+    let start = usize::try_from(chunk.data_offset)
+        .map_err(|_| TableError::corrupt("chunk offset does not fit"))?;
+    let len = usize::try_from(chunk.stored_len)
+        .map_err(|_| TableError::corrupt("chunk length does not fit"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| TableError::corrupt("chunk range overflow"))?;
+    blob.get(start..end)
+        .ok_or_else(|| TableError::corrupt("chunk range outside part"))
+}
+
+fn decode_meta_chunk(
+    blob: &[u8],
+    chunk: &ChunkDescriptor,
+    row_count: usize,
+) -> Result<Vec<u32>, TableError> {
+    let decoded = crate::column::decode_chunk(
+        ChunkMeta {
+            column: chunk.column as usize,
+            kind: chunk.kind,
+            recipe: chunk.recipe,
+            block_lz4: chunk.lz4,
+            null_count: chunk.null_count as usize,
+            row_count,
+            payload: chunk_bytes(blob, chunk)?,
+        },
+        None,
+        &[],
+    )?;
+    let mut out = Vec::with_capacity(row_count);
+    for value in decoded {
+        match value {
+            Some(Datum::Int8(raw)) => out.push(
+                u32::try_from(raw)
+                    .map_err(|_| TableError::corrupt("MVCC metadata does not fit u32"))?,
+            ),
+            _ => return Err(TableError::corrupt("invalid MVCC metadata value")),
+        }
+    }
+    if out.len() != row_count {
+        return Err(TableError::corrupt("MVCC metadata count mismatch"));
+    }
+    Ok(out)
+}
+
+fn verify_zone_map(zone: &ZoneMap) -> Result<(), TableError> {
+    match (&zone.min, &zone.max) {
+        (None, None) => Ok(()),
+        (Some(min), Some(max)) => {
+            let valid = match (min, max) {
+                (ZoneValue::Bool(a), ZoneValue::Bool(b)) => a <= b,
+                (ZoneValue::Int(a), ZoneValue::Int(b)) => a <= b,
+                (ZoneValue::Float(a), ZoneValue::Float(b)) => a <= b || a.is_nan() || b.is_nan(),
+                (ZoneValue::Text(a), ZoneValue::Text(b)) => a <= b,
+                _ => false,
+            };
+            if valid {
+                Ok(())
+            } else {
+                Err(TableError::corrupt("zone map bounds are inconsistent"))
+            }
+        }
+        _ => Err(TableError::corrupt("zone map has only one bound")),
+    }
+}
+
+fn verify_bloom(bloom: &BloomFilter, kind: ColumnKind, values: &[Datum]) -> Result<(), TableError> {
+    if bloom.bit_len() == 0 || bloom.hashes() == 0 {
+        return Err(TableError::corrupt("empty Bloom filter"));
+    }
+    for value in values {
+        let present = match value {
+            Datum::Bool(value) => bloom.might_contain_u64(kind.tag(), u64::from(*value)),
+            Datum::Int2(value) => bloom.might_contain_u64(kind.tag(), i64::from(*value) as u64),
+            Datum::Int4(value) => bloom.might_contain_u64(kind.tag(), i64::from(*value) as u64),
+            Datum::Int8(value) => bloom.might_contain_u64(kind.tag(), *value as u64),
+            Datum::Float4(value) => bloom.might_contain_u64(kind.tag(), u64::from(value.to_bits())),
+            Datum::Float8(value) => bloom.might_contain_u64(kind.tag(), value.to_bits()),
+            Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) => {
+                bloom.might_contain(kind.tag(), text.as_bytes())
+            }
+            Datum::Bytea(bytes) => bloom.might_contain(kind.tag(), bytes),
+            _ => true,
+        };
+        if !present {
+            return Err(TableError::corrupt("Bloom filter misses a stored value"));
+        }
+    }
+    Ok(())
 }
 
 /// Per-column statistics of a part.
@@ -542,6 +693,10 @@ pub struct PartStats {
     pub mvcc_encoded_bytes: u64,
     /// Stored bytes of the MVCC metadata arrays.
     pub mvcc_stored_bytes: u64,
+    /// Serialized size of the delete vector.
+    pub delete_vector_bytes: u64,
+    /// Fraction of chunks with a non-empty zone map.
+    pub zone_map_effectiveness: f64,
     /// `total_raw_bytes / total_encoded_bytes`, or 1.0 when empty.
     pub compression_ratio: f64,
 }
@@ -615,6 +770,23 @@ impl PartStats {
         let mvcc_raw_bytes = footer.mvcc_raw_bytes();
         let mvcc_encoded_bytes = footer.mvcc_encoded_bytes();
         let mvcc_stored_bytes = footer.mvcc_stored_bytes();
+        let total_chunks: u64 = footer
+            .row_groups
+            .iter()
+            .map(|group| group.chunks.len() as u64)
+            .sum();
+        let mapped_chunks: u64 = footer
+            .row_groups
+            .iter()
+            .flat_map(|group| group.chunks.iter())
+            .filter(|chunk| !chunk.zone_map.is_empty())
+            .count() as u64;
+        let zone_map_effectiveness = if total_chunks > 0 {
+            mapped_chunks as f64 / total_chunks as f64
+        } else {
+            0.0
+        };
+        let delete_vector_bytes = footer.delete_vector.encode().len() as u64;
         Self {
             stored_bytes,
             row_count: footer.total_rows,
@@ -626,6 +798,8 @@ impl PartStats {
             mvcc_raw_bytes,
             mvcc_encoded_bytes,
             mvcc_stored_bytes,
+            delete_vector_bytes,
+            zone_map_effectiveness,
             compression_ratio,
         }
     }

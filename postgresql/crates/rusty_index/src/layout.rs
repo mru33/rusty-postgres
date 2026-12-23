@@ -178,6 +178,22 @@ pub(crate) fn decode_leaf(payload: &[u8]) -> Result<LeafEntry, IndexError> {
 pub(crate) struct LeafPosting {
     pub key: Vec<u8>,
     pub tids: Vec<Tid>,
+    pub payloads: Vec<Option<Vec<u8>>>,
+}
+
+impl LeafPosting {
+    pub(crate) fn new(key: Vec<u8>, tids: Vec<Tid>) -> Self {
+        let payloads = vec![None; tids.len()];
+        Self {
+            key,
+            tids,
+            payloads,
+        }
+    }
+
+    pub(crate) fn payload(&self, position: usize) -> Option<&[u8]> {
+        self.payloads.get(position).and_then(Option::as_deref)
+    }
 }
 
 fn write_varint(mut value: u64, output: &mut Vec<u8>) {
@@ -212,22 +228,42 @@ fn read_varint(input: &[u8], position: &mut usize) -> Result<u64, IndexError> {
 }
 
 /// Encodes one deduplicated leaf item with delta-varint tuple identifiers.
+#[cfg(test)]
 pub(crate) fn encode_leaf_posting(key: &[u8], tids: &[Tid]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(6 + key.len() + tids.len());
-    payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
-    payload.extend_from_slice(key);
-    payload.extend_from_slice(&(tids.len() as u32).to_le_bytes());
+    encode_leaf_posting_with(key, tids, &[])
+}
+
+/// Encodes one deduplicated leaf item with optional per-tuple payloads.
+///
+/// A payload of `None` is encoded as a zero length marker; `Some(bytes)` is
+/// encoded as `bytes.len() + 1` followed by the bytes.
+pub(crate) fn encode_leaf_posting_with(
+    key: &[u8],
+    tids: &[Tid],
+    payloads: &[Option<Vec<u8>>],
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(6 + key.len() + tids.len());
+    output.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    output.extend_from_slice(key);
+    output.extend_from_slice(&(tids.len() as u32).to_le_bytes());
     let mut previous = 0u64;
     for (position, tid) in tids.iter().enumerate() {
         let raw = tid.raw();
         if position == 0 {
-            write_varint(raw, &mut payload);
+            write_varint(raw, &mut output);
         } else {
-            write_varint(raw - previous, &mut payload);
+            write_varint(raw - previous, &mut output);
         }
         previous = raw;
+        match payloads.get(position).and_then(Option::as_deref) {
+            Some(payload) => {
+                write_varint(payload.len() as u64 + 1, &mut output);
+                output.extend_from_slice(payload);
+            }
+            None => write_varint(0, &mut output),
+        }
     }
-    payload
+    output
 }
 
 /// Decodes one deduplicated leaf item.
@@ -249,6 +285,7 @@ pub(crate) fn decode_leaf_posting(payload: &[u8]) -> Result<LeafPosting, IndexEr
     let count = u32::from_le_bytes(count_bytes) as usize;
     let mut position = 6 + key_len;
     let mut tids = Vec::with_capacity(count.min(1024));
+    let mut payloads = Vec::with_capacity(count.min(1024));
     let mut previous = 0u64;
     for index in 0..count {
         let value = read_varint(payload, &mut position)?;
@@ -266,13 +303,30 @@ pub(crate) fn decode_leaf_posting(payload: &[u8]) -> Result<LeafPosting, IndexEr
         };
         tids.push(Tid::new(raw));
         previous = raw;
+        let marker = read_varint(payload, &mut position)?;
+        if marker == 0 {
+            payloads.push(None);
+        } else {
+            let length = usize::try_from(marker - 1)
+                .map_err(|_| IndexError::Corrupt("posting payload is too long".into()))?;
+            let end = position
+                .checked_add(length)
+                .filter(|end| *end <= payload.len())
+                .ok_or_else(|| IndexError::Corrupt("posting payload overruns its item".into()))?;
+            payloads.push(Some(payload[position..end].to_vec()));
+            position = end;
+        }
     }
     if position != payload.len() {
         return Err(IndexError::Corrupt(
             "posting item has trailing bytes".into(),
         ));
     }
-    Ok(LeafPosting { key, tids })
+    Ok(LeafPosting {
+        key,
+        tids,
+        payloads,
+    })
 }
 
 /// Reads every deduplicated leaf item from `page`.

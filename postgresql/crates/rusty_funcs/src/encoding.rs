@@ -3,9 +3,10 @@
 use std::cmp::Ordering;
 
 use rusty_encoding::{
-    CollationRegistry, Encoding, char_length as encoded_char_length, convert_from_utf8,
-    convert_to_utf8, initcap as fold_initcap, like_escape, lower as fold_lower,
-    octet_length as encoded_octet_length, upper as fold_upper,
+    CollationRegistry, Encoding, NormalizationForm, char_length as encoded_char_length,
+    convert_from_utf8, convert_to_utf8, initcap as fold_initcap,
+    is_normalized as encoding_is_normalized, like_escape, lower as fold_lower,
+    normalize as encoding_normalize, octet_length as encoded_octet_length, upper as fold_upper,
 };
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_TEXT};
@@ -23,6 +24,39 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "char_length", text, OID_INT4, true, length)?;
     scalar(registry, "octet_length", text, OID_INT4, true, octet_length)?;
     scalar(registry, "bit_length", text, OID_INT4, true, bit_length)?;
+    scalar(
+        registry,
+        "bit_length",
+        &[OID_BYTEA],
+        OID_INT4,
+        true,
+        bit_length_bytea,
+    )?;
+    scalar(registry, "normalize", text, OID_TEXT, true, normalize)?;
+    scalar(
+        registry,
+        "normalize",
+        text_text,
+        OID_TEXT,
+        true,
+        normalize_form,
+    )?;
+    scalar(
+        registry,
+        "is_normalized",
+        text,
+        OID_BOOL,
+        true,
+        is_normalized,
+    )?;
+    scalar(
+        registry,
+        "is_normalized",
+        text_text,
+        OID_BOOL,
+        true,
+        is_normalized_form,
+    )?;
     scalar(registry, "lower", text, OID_TEXT, true, lower)?;
     scalar(registry, "upper", text, OID_TEXT, true, upper)?;
     scalar(registry, "initcap", text, OID_TEXT, true, initcap)?;
@@ -135,6 +169,67 @@ fn bit_length(args: &[Datum]) -> Result<Datum, FuncError> {
     i32::try_from(bits)
         .map(Datum::Int4)
         .map_err(|_| FuncError::Overflow)
+}
+
+/// `bit_length(bytea)`.
+fn bit_length_bytea(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let bits = bytes.len().checked_mul(8).ok_or(FuncError::Overflow)?;
+    i32::try_from(bits)
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// Parses a normalization form name, defaulting to NFC.
+fn normalization_form(args: &[Datum], index: usize) -> Result<NormalizationForm, FuncError> {
+    let Some(form) = args.get(index) else {
+        return Ok(NormalizationForm::Nfc);
+    };
+    let form = match form {
+        Datum::Text(form) => form,
+        other => return Err(wrong_type("text", Some(other))),
+    };
+    match form.to_ascii_uppercase().as_str() {
+        "NFC" => Ok(NormalizationForm::Nfc),
+        "NFD" => Ok(NormalizationForm::Nfd),
+        "NFKC" => Ok(NormalizationForm::Nfkc),
+        "NFKD" => Ok(NormalizationForm::Nfkd),
+        _ => Err(FuncError::InvalidArgument(
+            "invalid normalization form".into(),
+        )),
+    }
+}
+
+/// `normalize(text)`.
+fn normalize(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Text(encoding_normalize(
+        text,
+        NormalizationForm::Nfc,
+    )))
+}
+
+/// `normalize(text, form)`.
+fn normalize_form(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let form = normalization_form(args, 1)?;
+    Ok(Datum::Text(encoding_normalize(text, form)))
+}
+
+/// `is_normalized(text)`.
+fn is_normalized(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Bool(encoding_is_normalized(
+        text,
+        NormalizationForm::Nfc,
+    )))
+}
+
+/// `is_normalized(text, form)`.
+fn is_normalized_form(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let form = normalization_form(args, 1)?;
+    Ok(Datum::Bool(encoding_is_normalized(text, form)))
 }
 
 /// `lower(text)`.

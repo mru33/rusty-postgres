@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusty_client::Client;
 
 use crate::BenchError;
+use crate::compare::{CompareReport, compare_values};
 use crate::dsn::Dsn;
 use crate::report::{Json, format_fixed, render_table};
 use crate::runner::{self, RunConfig, RunReport, WorkloadSource};
@@ -60,6 +61,10 @@ pub struct SelfbenchConfig {
     pub markdown_output: PathBuf,
     /// Keep the temporary data directory (useful for debugging).
     pub keep_data_dir: bool,
+    /// Attempt to create indexes during setup.
+    pub indexes: bool,
+    /// Optional baseline JSON report to compare against.
+    pub compare_baseline: Option<PathBuf>,
 }
 
 impl Default for SelfbenchConfig {
@@ -81,6 +86,8 @@ impl Default for SelfbenchConfig {
             json_output: PathBuf::from("tmp/bench-report.json"),
             markdown_output: PathBuf::from("tmp/bench-report.md"),
             keep_data_dir: false,
+            indexes: true,
+            compare_baseline: None,
         }
     }
 }
@@ -263,8 +270,40 @@ pub struct StorageResult {
     pub database_bytes: Option<u64>,
     /// Sum of `pg_total_relation_size` over the benchmark tables.
     pub table_bytes: Option<u64>,
-    /// Error from the size mode, if it failed.
+    /// Sum of index sizes.
+    pub index_bytes: Option<u64>,
+    /// Where the byte counts came from.
+    pub source: String,
+    /// Per-table detail.
+    pub per_table: Vec<TableStorage>,
+    /// Error from the server size functions, if they failed.
     pub error: Option<String>,
+}
+
+/// Storage for one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableStorage {
+    /// Table name.
+    pub name: String,
+    /// Size from the server's relation-size function.
+    pub total_bytes: Option<u64>,
+    /// Index bytes.
+    pub index_bytes: Option<u64>,
+    /// Bytes counted from files in the data directory.
+    pub file_bytes: Option<u64>,
+}
+
+/// The machine and build profile a report was produced on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Environment {
+    /// CPU model, or the target architecture when unavailable.
+    pub cpu: String,
+    /// Total memory in bytes, when available.
+    pub memory_bytes: Option<u64>,
+    /// Build profile inferred from the server binary path.
+    pub profile: String,
+    /// Operating system and architecture.
+    pub platform: String,
 }
 
 /// A failed selfbench step.
@@ -281,6 +320,8 @@ pub struct SelfbenchFailure {
 pub struct SelfbenchReport {
     /// Server command description.
     pub server: String,
+    /// Environment and build profile.
+    pub environment: Environment,
     /// Client counts that were run.
     pub clients: Vec<usize>,
     /// Access methods that were run.
@@ -289,6 +330,8 @@ pub struct SelfbenchReport {
     pub cases: Vec<BenchmarkCase>,
     /// Storage measurements per access method.
     pub storage: Vec<StorageResult>,
+    /// Comparison against a baseline report, when requested.
+    pub comparison: Option<CompareReport>,
     /// Failures that did not abort the whole run.
     pub failures: Vec<SelfbenchFailure>,
 }
@@ -298,6 +341,24 @@ impl SelfbenchReport {
     pub fn to_json(&self) -> Json {
         Json::Object(vec![
             ("server".to_owned(), Json::string(&self.server)),
+            (
+                "environment".to_owned(),
+                Json::Object(vec![
+                    ("cpu".to_owned(), Json::string(&self.environment.cpu)),
+                    (
+                        "memory_bytes".to_owned(),
+                        Json::optional_u64(self.environment.memory_bytes),
+                    ),
+                    (
+                        "profile".to_owned(),
+                        Json::string(&self.environment.profile),
+                    ),
+                    (
+                        "platform".to_owned(),
+                        Json::string(&self.environment.platform),
+                    ),
+                ]),
+            ),
             (
                 "clients".to_owned(),
                 Json::Array(
@@ -364,6 +425,37 @@ impl SelfbenchReport {
                                     Json::optional_u64(storage.table_bytes),
                                 ),
                                 (
+                                    "index_bytes".to_owned(),
+                                    Json::optional_u64(storage.index_bytes),
+                                ),
+                                ("source".to_owned(), Json::string(&storage.source)),
+                                (
+                                    "per_table".to_owned(),
+                                    Json::Array(
+                                        storage
+                                            .per_table
+                                            .iter()
+                                            .map(|table| {
+                                                Json::Object(vec![
+                                                    ("name".to_owned(), Json::string(&table.name)),
+                                                    (
+                                                        "total_bytes".to_owned(),
+                                                        Json::optional_u64(table.total_bytes),
+                                                    ),
+                                                    (
+                                                        "index_bytes".to_owned(),
+                                                        Json::optional_u64(table.index_bytes),
+                                                    ),
+                                                    (
+                                                        "file_bytes".to_owned(),
+                                                        Json::optional_u64(table.file_bytes),
+                                                    ),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                                (
                                     "error".to_owned(),
                                     storage.error.clone().map_or(Json::Null, Json::String),
                                 ),
@@ -371,6 +463,12 @@ impl SelfbenchReport {
                         })
                         .collect(),
                 ),
+            ),
+            (
+                "comparison".to_owned(),
+                self.comparison
+                    .as_ref()
+                    .map_or(Json::Null, CompareReport::to_json),
             ),
             (
                 "failures".to_owned(),
@@ -396,7 +494,16 @@ impl SelfbenchReport {
 
     /// Renders the report as a human-readable text report.
     pub fn render_table(&self) -> String {
-        let mut out = format!("server: {}\n\nresults\n", self.server);
+        let mut out = format!(
+            "server: {}\nprofile: {}\ncpu: {}\nmemory bytes: {}\nplatform: {}\n\nresults\n",
+            self.server,
+            self.environment.profile,
+            self.environment.cpu,
+            self.environment
+                .memory_bytes
+                .map_or("-".to_owned(), |value| value.to_string()),
+            self.environment.platform,
+        );
         let rows: Vec<Vec<String>> = self
             .cases
             .iter()
@@ -440,14 +547,60 @@ impl SelfbenchReport {
                         storage
                             .table_bytes
                             .map_or("-".to_owned(), |value| value.to_string()),
+                        storage
+                            .index_bytes
+                            .map_or("-".to_owned(), |value| value.to_string()),
+                        storage.source.clone(),
                         storage.error.clone().unwrap_or_default(),
                     ]
                 })
                 .collect();
             out.push_str(&render_table(
-                &["am", "database bytes", "table bytes", "error"],
+                &[
+                    "am",
+                    "database bytes",
+                    "table bytes",
+                    "index bytes",
+                    "source",
+                    "error",
+                ],
                 &rows,
             ));
+            out.push('\n');
+
+            let detail: Vec<Vec<String>> = self
+                .storage
+                .iter()
+                .flat_map(|storage| {
+                    storage.per_table.iter().map(move |table| {
+                        vec![
+                            storage.access_method.clone(),
+                            table.name.clone(),
+                            table
+                                .total_bytes
+                                .map_or("-".to_owned(), |value| value.to_string()),
+                            table
+                                .index_bytes
+                                .map_or("-".to_owned(), |value| value.to_string()),
+                            table
+                                .file_bytes
+                                .map_or("-".to_owned(), |value| value.to_string()),
+                        ]
+                    })
+                })
+                .collect();
+            if !detail.is_empty() {
+                out.push_str(&render_table(
+                    &["am", "table", "total bytes", "index bytes", "file bytes"],
+                    &detail,
+                ));
+                out.push('\n');
+            }
+        }
+
+        if let Some(comparison) = &self.comparison {
+            out.push_str("comparison\n");
+            out.push_str(&comparison.render_table());
             out.push('\n');
         }
 
@@ -468,6 +621,15 @@ impl SelfbenchReport {
         let mut out = String::new();
         out.push_str("# rusty_bench selfbench\n\n");
         out.push_str(&format!("Server: `{}`\n\n", self.server));
+        out.push_str(&format!(
+            "- Build profile: {}\n- CPU: {}\n- Memory: {}\n- Platform: {}\n\n",
+            self.environment.profile,
+            self.environment.cpu,
+            self.environment
+                .memory_bytes
+                .map_or("-".to_owned(), |value| value.to_string()),
+            self.environment.platform,
+        ));
         out.push_str(&format!(
             "Clients: {}\n\nAccess methods: {}\n\n",
             self.clients
@@ -503,11 +665,13 @@ impl SelfbenchReport {
         }
 
         out.push_str("\n## Storage\n\n");
-        out.push_str("| access method | database bytes | table bytes | error |\n");
-        out.push_str("| --- | --- | --- | --- |\n");
+        out.push_str(
+            "| access method | database bytes | table bytes | index bytes | source | error |\n",
+        );
+        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
         for storage in &self.storage {
             out.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} |\n",
                 md_cell(&storage.access_method),
                 storage
                     .database_bytes
@@ -515,8 +679,70 @@ impl SelfbenchReport {
                 storage
                     .table_bytes
                     .map_or("-".to_owned(), |value| value.to_string()),
+                storage
+                    .index_bytes
+                    .map_or("-".to_owned(), |value| value.to_string()),
+                md_cell(&storage.source),
                 md_cell(storage.error.as_deref().unwrap_or("")),
             ));
+        }
+
+        let detail: Vec<(&StorageResult, &TableStorage)> = self
+            .storage
+            .iter()
+            .flat_map(|storage| storage.per_table.iter().map(move |table| (storage, table)))
+            .collect();
+        if !detail.is_empty() {
+            out.push_str("\n### Per table\n\n");
+            out.push_str("| access method | table | total bytes | index bytes | file bytes |\n");
+            out.push_str("| --- | --- | --- | --- | --- |\n");
+            for (storage, table) in detail {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    md_cell(&storage.access_method),
+                    md_cell(&table.name),
+                    table
+                        .total_bytes
+                        .map_or("-".to_owned(), |value| value.to_string()),
+                    table
+                        .index_bytes
+                        .map_or("-".to_owned(), |value| value.to_string()),
+                    table
+                        .file_bytes
+                        .map_or("-".to_owned(), |value| value.to_string()),
+                ));
+            }
+        }
+
+        if let Some(comparison) = &self.comparison {
+            out.push_str("\n## Comparison\n\n");
+            out.push_str(&format!(
+                "Regression threshold: {}%\n\n",
+                format_fixed(comparison.threshold * 100.0, 2)
+            ));
+            out.push_str("| metric | baseline | current | delta % | flag |\n");
+            out.push_str("| --- | --- | --- | --- | --- |\n");
+            for metric in &comparison.metrics {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    md_cell(&metric.metric),
+                    metric
+                        .baseline
+                        .map_or("-".to_owned(), |value| format_fixed(value, 3)),
+                    metric
+                        .current
+                        .map_or("-".to_owned(), |value| format_fixed(value, 3)),
+                    metric
+                        .relative
+                        .map_or("-".to_owned(), |value| format_fixed(value * 100.0, 2)),
+                    if metric.regression { "REGRESSION" } else { "" },
+                ));
+            }
+        }
+
+        out.push_str("\n## Analysis\n\n");
+        for line in self.analysis_lines() {
+            out.push_str(&format!("- {line}\n"));
         }
 
         out.push_str("\n## Failures\n\n");
@@ -532,6 +758,74 @@ impl SelfbenchReport {
             }
         }
         out
+    }
+
+    /// Short observations derived from the measured cases.
+    pub fn analysis_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some((case, p99)) = self
+            .cases
+            .iter()
+            .filter_map(|case| case.p99_us.map(|p99| (case, p99)))
+            .max_by_key(|(_, p99)| *p99)
+        {
+            lines.push(format!(
+                "Highest p99: {} on {} with {} client(s) at {p99} us.",
+                case.workload, case.access_method, case.clients
+            ));
+        }
+
+        let average_p50 = |workload: &str, access_method: &str| -> Option<f64> {
+            let values: Vec<u64> = self
+                .cases
+                .iter()
+                .filter(|case| case.workload == workload && case.access_method == access_method)
+                .filter_map(|case| case.p50_us)
+                .collect();
+            if values.is_empty() {
+                None
+            } else {
+                Some(values.iter().sum::<u64>() as f64 / values.len() as f64)
+            }
+        };
+
+        for access_method in &self.access_methods {
+            let scan = average_p50("scan", access_method);
+            let oltp = average_p50("oltp", access_method);
+            if let (Some(scan), Some(oltp)) = (scan, oltp) {
+                if scan > oltp * 5.0 {
+                    lines.push(format!(
+                        "{access_method}: scan-bound; mean scan p50 is {} us versus {} us for OLTP.",
+                        format_fixed(scan, 0),
+                        format_fixed(oltp, 0)
+                    ));
+                }
+            }
+            let tpcb_errors: u64 = self
+                .cases
+                .iter()
+                .filter(|case| {
+                    case.access_method == *access_method && case.workload.starts_with("tpcb")
+                })
+                .map(|case| case.errors)
+                .sum();
+            if tpcb_errors > 0 {
+                lines.push(format!(
+                    "{access_method}: {tpcb_errors} TPC-B transaction error(s); the error column carries the server message."
+                ));
+            }
+        }
+
+        if self.storage.iter().any(|storage| storage.error.is_some()) {
+            lines.push(
+                "Storage functions were unavailable for at least one access method; the report records the server error and any data-directory fallback.".to_owned(),
+            );
+        }
+        lines.push(
+            "Latency covers client round trip and server execution. The harness does not collect lock-wait or fsync counters, so those contributions are not separated."
+                .to_owned(),
+        );
+        lines
     }
 
     /// Writes the JSON and Markdown reports.
@@ -569,10 +863,12 @@ pub fn run_selfbench(config: &SelfbenchConfig) -> Result<SelfbenchReport, BenchE
             binaries.server.display(),
             binaries.initdb.display()
         ),
+        environment: collect_environment(&binaries.server),
         clients: config.clients.clone(),
         access_methods: config.access_methods.clone(),
         cases: Vec::new(),
         storage: Vec::new(),
+        comparison: None,
         failures: Vec::new(),
     };
 
@@ -588,6 +884,13 @@ pub fn run_selfbench(config: &SelfbenchConfig) -> Result<SelfbenchReport, BenchE
                 message: error.to_string(),
             }),
         }
+    }
+
+    if let Some(baseline) = &config.compare_baseline {
+        let text = std::fs::read_to_string(baseline)?;
+        let baseline = Json::parse(&text)
+            .map_err(|error| BenchError::Parse(format!("{}: {error}", baseline.display())))?;
+        report.comparison = Some(compare_values(&baseline, &report.to_json(), 0.10));
     }
 
     report.write_files(config)?;
@@ -625,41 +928,39 @@ fn run_access_method(
     let mut failures = Vec::new();
 
     for spec in workload_specs() {
-        if let Err(error) = setup_workload(&dsn, spec, config) {
-            failures.push(SelfbenchFailure {
-                stage: format!("setup {}", spec.name),
-                message: error.to_string(),
-            });
-            continue;
-        }
-        for &clients in &config.clients {
-            let run_config = RunConfig {
-                dsn: dsn.clone(),
-                workload: WorkloadSource::Builtin(spec.kind),
-                clients,
-                duration: config.duration,
-                transactions: config.transactions,
-                scale: config.scale,
-                seed: config.seed,
-                initialize: false,
-            };
-            match run_bounded(run_config, config.query_timeout) {
-                Ok(report) => {
-                    cases.push(case_from_report(access_method, spec.name, clients, &report))
-                }
-                Err(BoundedRunError::Timeout) => {
-                    session.stop();
-                    return Err(BenchError::Config(format!(
-                        "{} with {clients} client(s) exceeded the query timeout of {} ms",
-                        spec.name,
-                        config.query_timeout.as_millis()
-                    )));
-                }
-                Err(BoundedRunError::Failed(error)) => failures.push(SelfbenchFailure {
-                    stage: format!("{} clients={clients}", spec.name),
+        let outcome = match setup_workload(&dsn, spec, config) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                failures.push(SelfbenchFailure {
+                    stage: format!("setup {}", spec.name),
                     message: error.to_string(),
-                }),
+                });
+                continue;
             }
+        };
+        failures.extend(outcome.failures);
+        run_matrix(
+            config,
+            &dsn,
+            access_method,
+            WorkloadSource::Builtin(spec.kind),
+            spec.name,
+            &mut cases,
+            &mut failures,
+        )?;
+
+        if spec.kind == BuiltinKind::Tpcb && outcome.indexed {
+            let lookup_path = session.root.path.join("tpcb_lookup.sql");
+            std::fs::write(&lookup_path, tpcb_lookup_script(config.scale))?;
+            run_matrix(
+                config,
+                &dsn,
+                access_method,
+                WorkloadSource::Script(lookup_path),
+                "tpcb_lookup",
+                &mut cases,
+                &mut failures,
+            )?;
         }
     }
 
@@ -671,7 +972,12 @@ fn run_access_method(
                 .map(|table| (*table).to_owned())
         })
         .collect();
-    let storage = measure_storage(&dsn, access_method, &tables);
+    let storage = measure_storage(
+        &dsn,
+        &session.root.path.join("data"),
+        access_method,
+        &tables,
+    );
 
     session.stop();
     Ok(AccessMethodOutcome {
@@ -681,7 +987,61 @@ fn run_access_method(
     })
 }
 
-fn measure_storage(dsn: &Dsn, access_method: &str, tables: &[String]) -> StorageResult {
+fn run_matrix(
+    config: &SelfbenchConfig,
+    dsn: &Dsn,
+    access_method: &str,
+    workload: WorkloadSource,
+    name: &str,
+    cases: &mut Vec<BenchmarkCase>,
+    failures: &mut Vec<SelfbenchFailure>,
+) -> Result<(), BenchError> {
+    for &clients in &config.clients {
+        let run_config = RunConfig {
+            dsn: dsn.clone(),
+            workload: workload.clone(),
+            clients,
+            duration: config.duration,
+            transactions: config.transactions,
+            scale: config.scale,
+            seed: config.seed,
+            initialize: false,
+        };
+        match run_bounded(run_config, config.query_timeout) {
+            Ok(report) => cases.push(case_from_report(access_method, name, clients, &report)),
+            Err(BoundedRunError::Timeout) => {
+                return Err(BenchError::Config(format!(
+                    "{name} with {clients} client(s) exceeded the query timeout of {} ms",
+                    config.query_timeout.as_millis()
+                )));
+            }
+            Err(BoundedRunError::Failed(error)) => failures.push(SelfbenchFailure {
+                stage: format!("{name} clients={clients}"),
+                message: error.to_string(),
+            }),
+        }
+    }
+    Ok(())
+}
+
+fn tpcb_lookup_script(scale: u32) -> String {
+    let accounts = u64::from(scale.max(1)) * 100_000;
+    let mut sql = String::new();
+    for step in 0..100u64 {
+        let aid = (step * 7_919) % accounts + 1;
+        sql.push_str(&format!(
+            "SELECT abalance FROM pgbench_accounts WHERE aid = {aid};\n"
+        ));
+    }
+    sql
+}
+
+fn measure_storage(
+    dsn: &Dsn,
+    data_dir: &Path,
+    access_method: &str,
+    tables: &[String],
+) -> StorageResult {
     let mut client = match Client::connect(dsn.to_client_options()) {
         Ok(client) => client,
         Err(error) => {
@@ -689,13 +1049,15 @@ fn measure_storage(dsn: &Dsn, access_method: &str, tables: &[String]) -> Storage
                 access_method: access_method.to_owned(),
                 database_bytes: None,
                 table_bytes: None,
+                index_bytes: None,
+                source: "none".to_owned(),
+                per_table: Vec::new(),
                 error: Some(error.to_string()),
             };
         }
     };
     let database = storage::database_sizes(&mut client, &["postgres".to_owned()]);
     let table = storage::table_sizes(&mut client, tables);
-    let _ = client.close();
 
     let mut errors = Vec::new();
     let database_bytes = match database {
@@ -705,22 +1067,206 @@ fn measure_storage(dsn: &Dsn, access_method: &str, tables: &[String]) -> Storage
             None
         }
     };
-    let table_bytes = match table {
-        Ok(sizes) => Some(sizes.iter().map(|table| table.total).sum()),
+    let mut source = "server size functions".to_owned();
+    let (per_table, table_bytes, index_bytes) = match table {
+        Ok(sizes) => {
+            let per_table: Vec<TableStorage> = sizes
+                .iter()
+                .map(|table| TableStorage {
+                    name: table.name.clone(),
+                    total_bytes: Some(table.total),
+                    index_bytes: Some(table.index_total()),
+                    file_bytes: None,
+                })
+                .collect();
+            let table_bytes = sizes.iter().map(|table| table.total).sum();
+            let index_bytes = sizes.iter().map(|table| table.index_total()).sum();
+            (per_table, Some(table_bytes), Some(index_bytes))
+        }
         Err(error) => {
             errors.push(format!("table size: {error}"));
-            None
+            let fallback = file_size_fallback(&mut client, data_dir, tables);
+            if let Some(error) = fallback.error {
+                errors.push(error);
+            }
+            source = fallback.source;
+            (
+                fallback.per_table,
+                fallback.table_bytes,
+                fallback.index_bytes,
+            )
         }
     };
+    let _ = client.close();
+
     StorageResult {
         access_method: access_method.to_owned(),
         database_bytes,
         table_bytes,
+        index_bytes,
+        source,
+        per_table,
         error: if errors.is_empty() {
             None
         } else {
             Some(errors.join("; "))
         },
+    }
+}
+
+struct FileSizeFallback {
+    per_table: Vec<TableStorage>,
+    table_bytes: Option<u64>,
+    index_bytes: Option<u64>,
+    source: String,
+    error: Option<String>,
+}
+
+fn file_size_fallback(client: &mut Client, data_dir: &Path, tables: &[String]) -> FileSizeFallback {
+    let base = data_dir.join("base");
+    let mut per_table = Vec::new();
+    let mut errors = Vec::new();
+    let mut resolved = 0u64;
+
+    for table in tables {
+        match relation_oid(client, table) {
+            Ok(Some(oid)) => {
+                resolved += 1;
+                let file_bytes = oid_file_size(&base, oid);
+                let index_bytes = index_oids(client, oid)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|oid| oid_file_size(&base, *oid))
+                    .sum();
+                per_table.push(TableStorage {
+                    name: table.clone(),
+                    total_bytes: None,
+                    index_bytes: Some(index_bytes),
+                    file_bytes: Some(file_bytes),
+                });
+            }
+            Ok(None) => per_table.push(TableStorage {
+                name: table.clone(),
+                total_bytes: None,
+                index_bytes: None,
+                file_bytes: None,
+            }),
+            Err(error) => errors.push(format!("{table}: {error}")),
+        }
+    }
+
+    if resolved == 0 {
+        let total = path_size(data_dir).unwrap_or(0);
+        return FileSizeFallback {
+            per_table: Vec::new(),
+            table_bytes: Some(total),
+            index_bytes: None,
+            source: "data directory total".to_owned(),
+            error: Some(format!(
+                "could not resolve relation files{}{}",
+                if errors.is_empty() { "" } else { ": " },
+                errors.join("; ")
+            )),
+        };
+    }
+
+    let table_bytes = per_table
+        .iter()
+        .map(|table| table.file_bytes.unwrap_or(0) + table.index_bytes.unwrap_or(0))
+        .sum();
+    let index_bytes = per_table
+        .iter()
+        .map(|table| table.index_bytes.unwrap_or(0))
+        .sum();
+    FileSizeFallback {
+        per_table,
+        table_bytes: Some(table_bytes),
+        index_bytes: Some(index_bytes),
+        source: "data directory file sizes".to_owned(),
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+    }
+}
+
+fn relation_oid(client: &mut Client, table: &str) -> Result<Option<u64>, String> {
+    let literal = sql_literal(table);
+    let queries = [
+        format!("SELECT oid FROM pg_class WHERE relname::text = {literal}"),
+        format!("SELECT oid FROM pg_class WHERE relname = {literal}"),
+    ];
+    let mut last_error = None;
+    for sql in queries {
+        match client.simple_query(&sql) {
+            Ok(results) => return Ok(first_cell_u64(&results)),
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "pg_class lookup failed".to_owned()))
+}
+
+fn index_oids(client: &mut Client, table_oid: u64) -> Result<Vec<u64>, String> {
+    let sql = format!(
+        "SELECT c.oid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+         WHERE i.indrelid = {table_oid}"
+    );
+    let results = client
+        .simple_query(&sql)
+        .map_err(|error| error.to_string())?;
+    Ok(results
+        .iter()
+        .flat_map(|result| result.rows.iter())
+        .filter_map(|row| row.first().and_then(|value| value.as_deref()))
+        .filter_map(|value| std::str::from_utf8(value).ok())
+        .filter_map(|value| value.parse().ok())
+        .collect())
+}
+
+fn first_cell_u64(results: &[rusty_client::QueryResult]) -> Option<u64> {
+    results
+        .iter()
+        .flat_map(|result| result.rows.iter())
+        .next()
+        .and_then(|row| row.first())
+        .and_then(|value| value.as_deref())
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn oid_file_size(base: &Path, oid: u64) -> u64 {
+    let prefix = oid.to_string();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == prefix
+            || name.starts_with(&format!("{prefix}_"))
+            || name.starts_with(&format!("{prefix}."))
+        {
+            total += path_size(&entry.path()).unwrap_or(0);
+        }
+    }
+    total
+}
+
+fn path_size(path: &Path) -> std::io::Result<u64> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        let mut total = 0;
+        for entry in std::fs::read_dir(path)? {
+            total += path_size(&entry?.path())?;
+        }
+        Ok(total)
+    } else {
+        Ok(metadata.len())
     }
 }
 
@@ -745,11 +1291,16 @@ fn case_from_report(
     }
 }
 
+struct SetupOutcome {
+    indexed: bool,
+    failures: Vec<SelfbenchFailure>,
+}
+
 fn setup_workload(
     dsn: &Dsn,
     spec: WorkloadSpec,
     config: &SelfbenchConfig,
-) -> Result<(), BenchError> {
+) -> Result<SetupOutcome, BenchError> {
     let mut client = Client::connect(dsn.to_client_options())?;
     for statement in setup_statements(spec, config) {
         client.simple_query(&statement).map_err(|error| {
@@ -764,8 +1315,36 @@ fn setup_workload(
                 BenchError::Config(format!("seeding {} failed: {error}", seed.table))
             })?;
     }
+
+    let mut failures = Vec::new();
+    let mut indexed = false;
+    if config.indexes {
+        let statements = index_statements(spec.kind);
+        indexed = !statements.is_empty();
+        for statement in statements {
+            if let Err(error) = client.simple_query(statement) {
+                indexed = false;
+                failures.push(SelfbenchFailure {
+                    stage: format!("index {}", spec.name),
+                    message: format!("statement {statement:?} failed: {error}"),
+                });
+            }
+        }
+    }
     let _ = client.close();
-    Ok(())
+    Ok(SetupOutcome { indexed, failures })
+}
+
+fn index_statements(kind: BuiltinKind) -> Vec<&'static str> {
+    match kind {
+        BuiltinKind::Tpcb => vec![
+            "CREATE INDEX pgbench_accounts_aid_idx ON pgbench_accounts (aid)",
+            "CREATE INDEX pgbench_tellers_tid_idx ON pgbench_tellers (tid)",
+            "CREATE INDEX pgbench_branches_bid_idx ON pgbench_branches (bid)",
+        ],
+        BuiltinKind::Oltp => vec!["CREATE INDEX oltp_kv_id_idx ON oltp_kv (id)"],
+        BuiltinKind::Scan => vec!["CREATE INDEX scan_data_id_idx ON scan_data (id)"],
+    }
 }
 
 /// Schema statements for a fresh cluster.
@@ -1158,6 +1737,48 @@ fn wait_for_ready(child: &mut Child, dsn: &Dsn, timeout: Duration) -> Result<(),
     }
 }
 
+fn collect_environment(server_bin: &Path) -> Environment {
+    let cpu = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| parse_cpu_model(&text))
+        .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+    let memory_bytes = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| parse_mem_total(&text));
+    Environment {
+        cpu,
+        memory_bytes,
+        profile: profile_from_path(server_bin),
+        platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+    }
+}
+
+fn parse_cpu_model(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == "model name" && !value.trim().is_empty()).then(|| value.trim().to_owned())
+    })
+}
+
+fn parse_mem_total(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemTotal:")?;
+        let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        Some(kib * 1024)
+    })
+}
+
+fn profile_from_path(path: &Path) -> String {
+    if path
+        .components()
+        .any(|component| component.as_os_str() == "release")
+    {
+        "release".to_owned()
+    } else {
+        "debug".to_owned()
+    }
+}
+
 struct TempDir {
     path: PathBuf,
     keep: bool,
@@ -1388,6 +2009,12 @@ mod tests {
     fn report_renders_all_sections() {
         let report = SelfbenchReport {
             server: "postgres + initdb".to_owned(),
+            environment: Environment {
+                cpu: "test cpu".to_owned(),
+                memory_bytes: Some(1024),
+                profile: "debug".to_owned(),
+                platform: "linux x86_64".to_owned(),
+            },
             clients: vec![1, 4],
             access_methods: vec!["heap".to_owned(), "rustycolumnar".to_owned()],
             cases: vec![BenchmarkCase {
@@ -1407,8 +2034,17 @@ mod tests {
                 access_method: "heap".to_owned(),
                 database_bytes: Some(4096),
                 table_bytes: Some(2048),
+                index_bytes: Some(1024),
+                source: "server size functions".to_owned(),
+                per_table: vec![TableStorage {
+                    name: "public.t".to_owned(),
+                    total_bytes: Some(2048),
+                    index_bytes: Some(1024),
+                    file_bytes: None,
+                }],
                 error: None,
             }],
+            comparison: None,
             failures: vec![SelfbenchFailure {
                 stage: "setup tpcb".to_owned(),
                 message: "ERROR 42883: missing function".to_owned(),
@@ -1422,11 +2058,14 @@ mod tests {
         assert!(table.contains("4096"));
         assert!(table.contains("failures"));
         assert!(table.contains("42883"));
+        assert!(table.contains("test cpu"));
 
         let markdown = report.render_markdown();
         assert!(markdown.starts_with("# rusty_bench selfbench"));
         assert!(markdown.contains("| heap | scan | 4 | 20.50 |"));
         assert!(markdown.contains("## Storage"));
+        assert!(markdown.contains("### Per table"));
+        assert!(markdown.contains("## Analysis"));
         assert!(markdown.contains("**setup tpcb**: ERROR 42883"));
     }
 
@@ -1434,6 +2073,7 @@ mod tests {
     fn json_schema_has_the_expected_shape() {
         let report = SelfbenchReport {
             server: "server".to_owned(),
+            environment: Environment::default(),
             clients: vec![1],
             access_methods: vec!["heap".to_owned()],
             cases: vec![BenchmarkCase {
@@ -1453,8 +2093,12 @@ mod tests {
                 access_method: "heap".to_owned(),
                 database_bytes: Some(1),
                 table_bytes: Some(2),
+                index_bytes: Some(3),
+                source: "server size functions".to_owned(),
+                per_table: Vec::new(),
                 error: None,
             }],
+            comparison: None,
             failures: Vec::new(),
         };
         let json = Json::parse(&report.render_json()).unwrap();
@@ -1466,10 +2110,12 @@ mod tests {
             keys,
             [
                 "server",
+                "environment",
                 "clients",
                 "access_methods",
                 "results",
                 "storage",
+                "comparison",
                 "failures"
             ]
         );
@@ -1496,16 +2142,114 @@ mod tests {
         };
         let report = SelfbenchReport {
             server: "server".to_owned(),
+            environment: Environment::default(),
             clients: vec![1],
             access_methods: vec!["heap".to_owned()],
             cases: Vec::new(),
             storage: Vec::new(),
+            comparison: None,
             failures: Vec::new(),
         };
         report.write_files(&config).unwrap();
         assert!(dir.join("nested/report.json").is_file());
         assert!(dir.join("report.md").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn environment_parsers() {
+        let cpuinfo = "processor\t: 0\nmodel name\t: Example CPU 123\n";
+        assert_eq!(parse_cpu_model(cpuinfo).as_deref(), Some("Example CPU 123"));
+        assert_eq!(parse_cpu_model("processor: 0\n"), None);
+        assert_eq!(
+            parse_mem_total("MemTotal:       16384 kB\nMemFree: 1 kB\n"),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
+        assert_eq!(
+            profile_from_path(Path::new("/tmp/target/release/postgres")),
+            "release"
+        );
+        assert_eq!(
+            profile_from_path(Path::new("/tmp/target/debug/postgres")),
+            "debug"
+        );
+    }
+
+    #[test]
+    fn oid_file_size_counts_only_matching_relations() {
+        let dir = temp_dir("oid_size");
+        let base = dir.join("base");
+        std::fs::create_dir_all(base.join("123_columnar")).unwrap();
+        std::fs::write(base.join("123"), b"0123456789").unwrap();
+        std::fs::write(base.join("123_columnar/part"), b"12345").unwrap();
+        std::fs::write(base.join("1234"), vec![0u8; 100]).unwrap();
+        assert_eq!(oid_file_size(&base, 123), 15);
+        assert_eq!(oid_file_size(&base, 999), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn baseline_comparison_flags_regressions() {
+        let baseline = Json::Object(vec![(
+            "results".to_owned(),
+            Json::Array(vec![Json::Object(vec![
+                ("tps".to_owned(), Json::f64(100.0, 2)),
+                ("p99_us".to_owned(), Json::u64(100)),
+            ])]),
+        )]);
+        let report = SelfbenchReport {
+            server: "server".to_owned(),
+            environment: Environment::default(),
+            clients: vec![1],
+            access_methods: vec!["heap".to_owned()],
+            cases: vec![BenchmarkCase {
+                access_method: "heap".to_owned(),
+                workload: "tpcb".to_owned(),
+                clients: 1,
+                transactions: 1,
+                errors: 0,
+                tps: 80.0,
+                p50_us: Some(120),
+                p95_us: Some(120),
+                p99_us: Some(120),
+                rows_per_second: None,
+                error: None,
+            }],
+            storage: Vec::new(),
+            comparison: None,
+            failures: Vec::new(),
+        };
+        let comparison = compare_values(&baseline, &report.to_json(), 0.10);
+        assert_eq!(comparison.regressions(), 2);
+        assert!(
+            comparison
+                .metrics
+                .iter()
+                .find(|metric| metric.metric == "results.0.tps")
+                .unwrap()
+                .regression
+        );
+        let below = compare_values(&baseline, &report.to_json(), 0.50);
+        assert_eq!(below.regressions(), 0);
+    }
+
+    #[test]
+    fn indexed_tpcb_helpers_are_bounded() {
+        let script = tpcb_lookup_script(1);
+        assert_eq!(script.lines().count(), 100);
+        for line in script.lines() {
+            let aid: u64 = line
+                .split("aid = ")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(';')
+                .parse()
+                .unwrap();
+            assert!((1..=100_000).contains(&aid));
+        }
+        assert_eq!(index_statements(BuiltinKind::Tpcb).len(), 3);
+        assert_eq!(index_statements(BuiltinKind::Oltp).len(), 1);
     }
 
     #[test]

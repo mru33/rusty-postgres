@@ -16,6 +16,7 @@
 
 pub mod ast;
 pub mod deparse;
+pub mod jsonpath;
 pub mod lexer;
 pub mod parser;
 pub mod span;

@@ -55,6 +55,9 @@ pub const OID_TSVECTOR: u32 = 3614;
 /// `tsquery`.
 pub const OID_TSQUERY: u32 = 3615;
 
+/// `jsonpath`.
+pub const OID_JSONPATH: u32 = 4072;
+
 /// `float4` (`real`).
 pub const OID_FLOAT4: u32 = 700;
 

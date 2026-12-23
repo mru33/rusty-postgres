@@ -104,3 +104,54 @@ a {
 :root[data-theme='dark'] table {
   border-color: var(--line);
 }
+
+/* Shared confirmation dialog used by admin pages. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(15, 23, 42, 0.4);
+}
+
+.dialog {
+  width: min(28rem, 100%);
+  padding: 1.1rem;
+  border-radius: 0.7rem;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 24px 60px -28px rgba(15, 23, 42, 0.7);
+}
+
+.dialog h2 {
+  font-size: 1.05rem;
+}
+
+.dialog p {
+  margin: 0.5rem 0 0.9rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.dialog-actions button {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 0.82rem;
+}
+
+.dialog-actions button.danger {
+  border-color: #fda29b;
+  background: var(--danger);
+  color: #fff;
+}

@@ -22,6 +22,7 @@ rusty_sql = { path = "../rusty_sql" }
 rusty_storage = { path = "../rusty_storage" }
 rusty_tls = { path = "../rusty_tls" }
 rusty_types = { path = "../rusty_types" }
+rusty_vacuum = { path = "../rusty_vacuum" }
 rusty_wal = { path = "../rusty_wal" }
 
 [dev-dependencies]

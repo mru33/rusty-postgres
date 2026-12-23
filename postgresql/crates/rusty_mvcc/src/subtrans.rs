@@ -16,6 +16,100 @@ use crate::xid::TransactionId;
 /// Parent slots per SLRU page.
 pub const SUBTRANS_SLOTS_PER_PAGE: u32 = PAGE_SIZE as u32 / 4;
 
+/// Maximum number of parent links a snapshot caches.
+pub const SUBXID_CACHE_CAPACITY: usize = 64;
+
+/// A bounded subxid-to-parent cache carried by a snapshot.
+///
+/// Recent subtransaction links are resolved here without touching the
+/// subtransaction SLRU. Once [`SubxidCache::CAPACITY`] entries are stored the
+/// cache is marked overflowed and further links stay in the SLRU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubxidCache {
+    entries: BTreeMap<TransactionId, TransactionId>,
+    capacity: usize,
+    overflowed: bool,
+}
+
+impl SubxidCache {
+    /// Entries stored by [`SubxidCache::new`].
+    pub const CAPACITY: usize = SUBXID_CACHE_CAPACITY;
+
+    /// Creates an empty cache with the default capacity.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(Self::CAPACITY)
+    }
+
+    /// Creates an empty cache with an explicit capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            capacity,
+            overflowed: false,
+        }
+    }
+
+    /// Stores `child -> parent`.
+    ///
+    /// Returns `false` when the cache is full; the link then has to be read
+    /// from the SLRU.
+    pub fn insert(&mut self, child: TransactionId, parent: TransactionId) -> bool {
+        if self.entries.contains_key(&child) {
+            return true;
+        }
+        if self.entries.len() >= self.capacity {
+            self.overflowed = true;
+            return false;
+        }
+        self.entries.insert(child, parent);
+        true
+    }
+
+    /// Returns the cached parent of `child`.
+    #[must_use]
+    pub fn get(&self, child: TransactionId) -> Option<TransactionId> {
+        self.entries.get(&child).copied()
+    }
+
+    /// Returns the number of cached links.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no link is cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the configured capacity.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns `true` when a link did not fit and lives only in the SLRU.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Removes every link and the overflow marker.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.overflowed = false;
+    }
+}
+
+impl Default for SubxidCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Stores child-to-parent transaction mappings.
 #[derive(Debug)]
 pub struct SubtransStore {
@@ -220,6 +314,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn subxid_cache_stores_parent_links() {
+        let mut cache = super::SubxidCache::new();
+        assert!(cache.is_empty());
+        assert!(cache.insert(xid(10), xid(5)));
+        assert!(cache.insert(xid(11), xid(10)));
+        assert_eq!(cache.get(xid(10)), Some(xid(5)));
+        assert_eq!(cache.get(xid(11)), Some(xid(10)));
+        assert_eq!(cache.get(xid(12)), None);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.overflowed());
+        assert_eq!(cache.capacity(), super::SubxidCache::CAPACITY);
+    }
+
+    #[test]
+    fn subxid_cache_overflows_to_the_slru() {
+        let mut cache = super::SubxidCache::with_capacity(2);
+        assert!(cache.insert(xid(10), xid(5)));
+        assert!(cache.insert(xid(11), xid(5)));
+        assert!(!cache.insert(xid(12), xid(5)));
+        assert!(cache.overflowed());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(xid(12)), None);
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(!cache.overflowed());
     }
 
     #[test]

@@ -37,7 +37,8 @@ use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
     CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
     OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
-    UnaryKind, UpdateQuery, Var,
+    UnaryKind, UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion,
+    WindowFrameMode, WindowFuncExpr,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -393,7 +394,8 @@ fn analyze_from_item(
             JoinConstraint::None => {}
             JoinConstraint::On(expr) => {
                 let ctx = Ctx::new(catalog, rtable, outer);
-                let analyzed = analyze_expr(expr, &ctx, false)?;
+                let no_window = ctx.without_windows();
+                let analyzed = analyze_expr(expr, &no_window, false)?;
                 quals.push(analyze_boolean(analyzed, expr.span, "JOIN/ON")?);
             }
             JoinConstraint::Using(idents) => {
@@ -572,9 +574,7 @@ fn hide_column(rtable: &mut [RangeTblEntry], indexes: &[usize], name: &str) {
 struct Ctx<'a> {
     catalog: &'a Catalog,
     levels: Vec<&'a [RangeTblEntry]>,
-    #[allow(dead_code)]
     windows: Vec<sql::NamedWindow>,
-    #[allow(dead_code)]
     allow_windows: bool,
 }
 
@@ -607,7 +607,6 @@ impl<'a> Ctx<'a> {
     }
 
     /// A copy of this context that rejects window functions.
-    #[allow(dead_code)]
     fn without_windows(&self) -> Ctx<'_> {
         Ctx {
             catalog: self.catalog,
@@ -1126,6 +1125,14 @@ fn analyze_expr(
             feature: "composite field access".to_owned(),
             position: position(expr.span),
         }),
+        ExprKind::JsonFunction(_) => Err(PlannerError::Unsupported {
+            feature: "JSON functions".to_owned(),
+            position: position(expr.span),
+        }),
+        ExprKind::JsonTable(_) => Err(PlannerError::Unsupported {
+            feature: "JSON_TABLE".to_owned(),
+            position: position(expr.span),
+        }),
     }
 }
 
@@ -1449,11 +1456,8 @@ fn analyze_function(
         });
     }
 
-    if call.over.is_some() {
-        return Err(PlannerError::Unsupported {
-            feature: format!("window function \"{name}\""),
-            position,
-        });
+    if let Some(over) = &call.over {
+        return analyze_window_function(call, over, ctx);
     }
 
     if name == "grouping" {
@@ -1579,6 +1583,243 @@ fn analyze_function(
     })
 }
 
+/// Resolves and analyzes a window function call (`name(...) OVER ...`).
+fn analyze_window_function(
+    call: &sql::FunctionCall,
+    window_ref: &sql::WindowRef,
+    ctx: &Ctx<'_>,
+) -> Result<Expr, PlannerError> {
+    let position = position(call.span);
+    if !ctx.allow_windows {
+        return Err(PlannerError::Window {
+            message: "window functions are not allowed here".to_owned(),
+            position,
+        });
+    }
+    let name = function_basename(&call.name);
+    let no_window = ctx.without_windows();
+    let (partition_by, order_by_items, frame_clause) = resolve_window_spec(ctx, window_ref)?;
+    let partition_by = partition_by
+        .iter()
+        .map(|expr| analyze_expr(expr, &no_window, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let order_by = analyze_order_by(&order_by_items, &no_window, &[])?;
+    let frame = analyze_window_frame(frame_clause.as_ref(), !order_by.is_empty(), &no_window)?;
+
+    if call.filter.is_some() {
+        return Err(PlannerError::Unsupported {
+            feature: format!("FILTER on window function \"{name}\""),
+            position,
+        });
+    }
+    if call.distinct {
+        return Err(PlannerError::Unsupported {
+            feature: format!("DISTINCT in window function \"{name}\""),
+            position,
+        });
+    }
+    let mut args = Vec::new();
+    for arg in &call.args {
+        match arg {
+            FunctionArg::Expr(expr) => args.push(analyze_expr(expr, &no_window, true)?),
+        }
+    }
+    let result_type =
+        window_result_type(&name, &args, call.star).ok_or_else(|| PlannerError::Unsupported {
+            feature: format!("window function \"{name}\""),
+            position,
+        })?;
+    validate_window_arguments(&name, &args, call.star, position)?;
+    Ok(Expr::WindowFunc(WindowFuncExpr {
+        name,
+        args,
+        distinct: false,
+        star: call.star,
+        filter: None,
+        partition_by,
+        order_by,
+        frame,
+        result_type,
+    }))
+}
+
+/// Raw parts of a resolved window specification: partition expressions,
+/// order-by items and an optional frame clause.
+type WindowSpecParts = (
+    Vec<SqlExpr>,
+    Vec<sql::OrderByItem>,
+    Option<sql::WindowFrame>,
+);
+
+/// Resolves a window reference (named window or inline spec) into raw
+/// partition/order/frame parts.
+fn resolve_window_spec(
+    ctx: &Ctx<'_>,
+    window_ref: &sql::WindowRef,
+) -> Result<WindowSpecParts, PlannerError> {
+    match window_ref {
+        sql::WindowRef::Named(name) => {
+            let window = lookup_named_window(ctx, name)?;
+            merge_window_spec(ctx, &window.spec, 0)
+        }
+        sql::WindowRef::Spec(spec) => merge_window_spec(ctx, spec, 0),
+    }
+}
+
+fn lookup_named_window<'a>(
+    ctx: &'a Ctx<'_>,
+    name: &SqlIdent,
+) -> Result<&'a sql::NamedWindow, PlannerError> {
+    ctx.windows
+        .iter()
+        .find(|window| window.name.value == name.value)
+        .ok_or_else(|| PlannerError::UndefinedObject {
+            name: format!("window \"{}\"", name.value),
+            position: position(name.span),
+        })
+}
+
+fn merge_window_spec(
+    ctx: &Ctx<'_>,
+    spec: &sql::WindowSpec,
+    depth: usize,
+) -> Result<WindowSpecParts, PlannerError> {
+    if depth > 16 {
+        return Err(PlannerError::Syntax {
+            message: "window definition cycles are not allowed".to_owned(),
+            position: position(spec.span),
+        });
+    }
+    let (mut partition_by, mut order_by, mut frame) = match &spec.base {
+        Some(base) => {
+            let window = lookup_named_window(ctx, base)?;
+            merge_window_spec(ctx, &window.spec, depth + 1)?
+        }
+        None => (Vec::new(), Vec::new(), None),
+    };
+    if !spec.partition_by.is_empty() {
+        partition_by = spec.partition_by.clone();
+    }
+    if !spec.order_by.is_empty() {
+        order_by = spec.order_by.clone();
+    }
+    if spec.frame.is_some() {
+        frame = spec.frame.clone();
+    }
+    Ok((partition_by, order_by, frame))
+}
+
+fn analyze_window_frame(
+    frame: Option<&sql::WindowFrame>,
+    has_order_by: bool,
+    ctx: &Ctx<'_>,
+) -> Result<WindowFrame, PlannerError> {
+    let Some(frame) = frame else {
+        return Ok(WindowFrame::default_for(has_order_by));
+    };
+    let mode = match frame.mode {
+        sql::FrameMode::Rows => WindowFrameMode::Rows,
+        sql::FrameMode::Range => WindowFrameMode::Range,
+        sql::FrameMode::Groups => WindowFrameMode::Groups,
+    };
+    let start = analyze_frame_bound(&frame.start, ctx)?;
+    let end = match &frame.end {
+        Some(bound) => analyze_frame_bound(bound, ctx)?,
+        None => WindowFrameBound::CurrentRow,
+    };
+    if matches!(start, WindowFrameBound::UnboundedFollowing)
+        || matches!(end, WindowFrameBound::UnboundedPreceding)
+    {
+        return Err(PlannerError::Window {
+            message: "frame start cannot be UNBOUNDED FOLLOWING and frame end cannot be UNBOUNDED PRECEDING"
+                .to_owned(),
+            position: position(frame.span),
+        });
+    }
+    let exclusion = match frame.exclusion.unwrap_or(sql::FrameExclusion::NoOthers) {
+        sql::FrameExclusion::NoOthers => WindowFrameExclusion::NoOthers,
+        sql::FrameExclusion::CurrentRow => WindowFrameExclusion::CurrentRow,
+        sql::FrameExclusion::Group => WindowFrameExclusion::Group,
+        sql::FrameExclusion::Ties => WindowFrameExclusion::Ties,
+    };
+    Ok(WindowFrame {
+        mode,
+        start,
+        end,
+        exclusion,
+    })
+}
+
+fn analyze_frame_bound(
+    bound: &sql::FrameBound,
+    ctx: &Ctx<'_>,
+) -> Result<WindowFrameBound, PlannerError> {
+    match bound {
+        sql::FrameBound::UnboundedPreceding => Ok(WindowFrameBound::UnboundedPreceding),
+        sql::FrameBound::Preceding(expr) => Ok(WindowFrameBound::Preceding(Box::new(
+            analyze_expr(expr, ctx, false)?,
+        ))),
+        sql::FrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
+        sql::FrameBound::Following(expr) => Ok(WindowFrameBound::Following(Box::new(
+            analyze_expr(expr, ctx, false)?,
+        ))),
+        sql::FrameBound::UnboundedFollowing => Ok(WindowFrameBound::UnboundedFollowing),
+    }
+}
+
+fn validate_window_arguments(
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    position: Option<usize>,
+) -> Result<(), PlannerError> {
+    let arity_ok = match name {
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => {
+            !star && args.is_empty()
+        }
+        "ntile" => !star && args.len() == 1,
+        "lag" | "lead" => !star && (1..=3).contains(&args.len()),
+        "first_value" | "last_value" => !star && args.len() == 1,
+        "nth_value" => !star && args.len() == 2,
+        "count" => star || args.len() == 1,
+        "sum" | "avg" | "min" | "max" => !star && args.len() == 1,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err(PlannerError::Syntax {
+            message: format!("window function {name} has the wrong number of arguments"),
+            position,
+        });
+    }
+    if matches!(name, "sum" | "avg") {
+        let arg_type = args[0].expr_type();
+        if !crate::types::is_numeric(arg_type) && arg_type != OID_UNKNOWN {
+            return Err(PlannerError::TypeMismatch {
+                message: format!("function {name}({}) does not exist", type_name(arg_type)),
+                position,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn window_result_type(name: &str, args: &[Expr], star: bool) -> Option<u32> {
+    match name {
+        "row_number" | "rank" | "dense_rank" => Some(OID_INT8),
+        "percent_rank" | "cume_dist" => Some(OID_FLOAT8),
+        "ntile" => Some(OID_INT4),
+        "lag" | "lead" | "first_value" | "last_value" | "nth_value" => {
+            args.first().map(Expr::expr_type)
+        }
+        "count" => {
+            let _ = star;
+            Some(OID_INT8)
+        }
+        "sum" | "avg" | "min" | "max" => Some(aggregate_result_type(name, args)),
+        _ => None,
+    }
+}
+
 /// Resolves a raw type name to a type OID.
 ///
 /// Built-in PostgreSQL spellings are recognized directly. Names outside this
@@ -1654,23 +1895,25 @@ fn analyze_simple_query(
 ) -> Result<SelectQuery, PlannerError> {
     let mut rtable = Vec::new();
     let jointree = analyze_from_items(catalog, &simple.from, &mut rtable, outer)?;
-    let ctx = Ctx::new(catalog, &rtable, outer);
+    let mut ctx = Ctx::new(catalog, &rtable, outer);
+    ctx.windows = simple.window.clone();
+    let no_window = ctx.without_windows();
 
     let target_list = analyze_target_list(&simple.targets, &ctx, true)?;
 
     let where_clause = match &simple.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &ctx, false)?;
+            let analyzed = analyze_expr(selection, &no_window, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &ctx, &target_list)?;
+    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &no_window, &target_list)?;
 
     let having = match &simple.having {
         Some(having) => {
-            let analyzed = analyze_expr(having, &ctx, true)?;
+            let analyzed = analyze_expr(having, &no_window, true)?;
             Some(analyze_boolean(analyzed, having.span, "HAVING")?)
         }
         None => None,

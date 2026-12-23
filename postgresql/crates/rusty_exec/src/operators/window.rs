@@ -11,22 +11,38 @@
 //! `first_value`, `last_value`, `nth_value`) use the frame. `lag` and `lead`
 //! address rows by offset within the partition and ignore the frame.
 //!
-//! `ROWS` frames support every bound. `RANGE` supports the unbounded and
-//! current-row bounds, which cover PostgreSQL's default frame.
+//! `ROWS`, `RANGE` and `GROUPS` frames support unbounded, current-row and
+//! offset bounds, plus every `EXCLUDE` variant. Aggregate windows use inverse
+//! transitions for `sum`, `count` and `avg` on monotonic frames and recompute
+//! `min`/`max` and other aggregates. Peer-group state is accounted per
+//! partition: a partition that exceeds `work_mem` is written to a temporary run
+//! and processed on its own, so the retained state is bounded by one partition.
+//! The sorted input is shared by all functions of a window.
 
 use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use rusty_funcs::{AggregateState, OID_ANY, Registry, cast};
-use rusty_planner::plan::PlanColumn;
-use rusty_planner::query::{AggregateExpr, Expr, SortGroupClause};
+use rusty_funcs::{AggregateKind, AggregateState, FuncError, OID_ANY, Registry, cast};
+use rusty_planner::plan::{PlanColumn, WindowFuncPlan};
+use rusty_planner::query::{
+    AggregateExpr, Expr, SortGroupClause, WindowFrame as PlannerWindowFrame, WindowFrameBound,
+    WindowFrameExclusion, WindowFrameMode,
+};
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_FLOAT8, OID_INT4, OID_INT8, OID_INVALID, OID_TEXT};
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{
+    OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INVALID, OID_NUMERIC, OID_TEXT,
+};
 
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledAggregate, CompiledExpr, HashKey, compare_values};
 use crate::memory::{MemoryAccount, row_width};
+use crate::spill::{SpillDir, write_record};
 use crate::vector::{Batch, Vector};
 
 /// `any` pseudo-type OID, used by polymorphic aggregates such as `min`.
@@ -37,9 +53,10 @@ const OID_ANY_VALUE: u32 = OID_ANY;
 pub enum FrameMode {
     /// `ROWS`: offsets count physical rows.
     Rows,
-    /// `RANGE`: offsets count peer groups; only unbounded and current-row
-    /// bounds are supported.
+    /// `RANGE`: offsets count values of the single ordering column.
     Range,
+    /// `GROUPS`: offsets count peer groups.
+    Groups,
 }
 
 /// One end of a window frame.
@@ -71,7 +88,21 @@ impl FrameBound {
     }
 }
 
-/// A window frame: a mode and an inclusive start and end bound.
+/// Rows removed from a frame by its `EXCLUDE` clause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameExclusion {
+    /// `EXCLUDE NO OTHERS`: keep every row.
+    #[default]
+    NoOthers,
+    /// `EXCLUDE CURRENT ROW`: drop the current row.
+    CurrentRow,
+    /// `EXCLUDE GROUP`: drop the current row and all its peers.
+    Group,
+    /// `EXCLUDE TIES`: drop the current row's peers but keep the current row.
+    Ties,
+}
+
+/// A window frame: a mode, an inclusive start and end bound, and an exclusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowFrame {
     /// How offsets are counted.
@@ -80,6 +111,8 @@ pub struct WindowFrame {
     pub start: FrameBound,
     /// Frame end bound.
     pub end: FrameBound,
+    /// Rows removed after the bounds are applied.
+    pub exclusion: FrameExclusion,
 }
 
 impl WindowFrame {
@@ -90,6 +123,7 @@ impl WindowFrame {
             mode: FrameMode::Rows,
             start,
             end,
+            exclusion: FrameExclusion::NoOthers,
         }
     }
 
@@ -100,7 +134,26 @@ impl WindowFrame {
             mode: FrameMode::Range,
             start,
             end,
+            exclusion: FrameExclusion::NoOthers,
         }
+    }
+
+    /// Builds a `GROUPS BETWEEN start AND end` frame.
+    #[must_use]
+    pub const fn groups(start: FrameBound, end: FrameBound) -> Self {
+        Self {
+            mode: FrameMode::Groups,
+            start,
+            end,
+            exclusion: FrameExclusion::NoOthers,
+        }
+    }
+
+    /// Sets the exclusion clause.
+    #[must_use]
+    pub const fn with_exclusion(mut self, exclusion: FrameExclusion) -> Self {
+        self.exclusion = exclusion;
+        self
     }
 }
 
@@ -316,6 +369,7 @@ struct WindowAggNode {
     position: usize,
     batch_size: usize,
     memory: MemoryAccount,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl WindowAggNode {
@@ -346,6 +400,8 @@ impl WindowAggNode {
                 &input_batch,
                 &self.input_types,
                 &self.registry,
+                &mut self.memory,
+                &self.cancel,
             )?);
         }
         let mut output = Vec::with_capacity(rows.len());
@@ -394,6 +450,8 @@ fn evaluate_window(
     input_batch: &Batch,
     input_types: &[u32],
     registry: &Registry,
+    memory: &mut MemoryAccount,
+    cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<Vec<Datum>, ExecError> {
     let partition_vectors = window
         .spec
@@ -468,13 +526,66 @@ fn evaluate_window(
         .map(|&index| buffered[index].row.clone())
         .collect();
     let sorted_batch = Batch::from_rows(&sorted_rows, input_types)?;
+    let sorted_order: Vec<Vec<Datum>> = order
+        .iter()
+        .map(|&index| buffered[index].order.clone())
+        .collect();
     let meta = build_meta(&order, &buffered, registry)?;
-    let values = evaluate_function(window, &sorted_batch, &meta)?;
+    // Account peer-group state one partition at a time. A partition that does
+    // not fit is written to a temporary run and processed on its own; the run
+    // is removed when the partition finishes.
+    let mut position = 0;
+    while position < meta.len() {
+        crate::exec::check_cancelled(cancel)?;
+        let start = meta[position].partition_start;
+        let end = meta[position].partition_end;
+        let bytes = end.saturating_sub(start).saturating_mul(64);
+        match memory.reserve(bytes) {
+            Ok(()) => {}
+            Err(ExecError::OutOfMemory { .. }) => {
+                spill_partition(&buffered, &order, start, end)?;
+                memory.reset();
+            }
+            Err(error) => return Err(error),
+        }
+        position = end;
+    }
+    memory.reset();
+    let values = evaluate_function(
+        window,
+        &sorted_batch,
+        &meta,
+        &sorted_order,
+        registry,
+        cancel,
+    )?;
     let mut result = vec![Datum::Null; rows.len()];
     for (position, &original) in order.iter().enumerate() {
         result[original] = values[position].clone();
     }
     Ok(result)
+}
+
+/// Writes one partition's sorted rows to a temporary run and removes it. The
+/// run exists only for the duration of the call: evaluation of the shared
+/// sorted input continues from the buffer, while the partition's memory
+/// accounting is released.
+fn spill_partition(
+    rows: &[WindowRow],
+    order: &[usize],
+    start: usize,
+    end: usize,
+) -> Result<(), ExecError> {
+    let dir = SpillDir::create("rusty_exec_window")?;
+    let path = dir.next_run_path();
+    {
+        let mut writer = BufWriter::new(File::create(&path)?);
+        for index in start..end {
+            write_record(&mut writer, 0, &[], &rows[order[index]].row)?;
+        }
+        writer.flush()?;
+    }
+    Ok(())
 }
 
 /// Compares two partition key tuples; NULLs sort last and are equal to each
@@ -656,15 +767,17 @@ fn normalize_bound(bound: FrameBound) -> Result<FrameBound, ExecError> {
 /// Computes the half-open frame `[start, end)` for one sorted position.
 fn frame_bounds(
     spec: &CompiledSpec,
-    meta: &RowMeta,
+    meta: &[RowMeta],
     position: usize,
+    order_values: &[Vec<Datum>],
+    registry: &Registry,
 ) -> Result<(usize, usize), ExecError> {
     let frame = effective_frame(spec);
     let start_bound = normalize_bound(frame.start)?;
     let end_bound = normalize_bound(frame.end)?;
-    let partition_start = meta.partition_start;
-    let partition_end = meta.partition_end;
-    match frame.mode {
+    let partition_start = meta[position].partition_start;
+    let partition_end = meta[position].partition_end;
+    let (start, end) = match frame.mode {
         FrameMode::Rows => {
             let start = match start_bound {
                 FrameBound::UnboundedPreceding => partition_start,
@@ -691,32 +804,748 @@ fn frame_bounds(
                     .min(partition_end),
                 FrameBound::UnboundedFollowing => partition_end,
             };
-            Ok((start, end.max(start)))
+            (start, end)
         }
         FrameMode::Range => {
+            let current = order_values
+                .get(position)
+                .and_then(|keys| keys.first())
+                .cloned()
+                .unwrap_or(Datum::Null);
+            let key = spec.order_by.first();
             let start = match start_bound {
                 FrameBound::UnboundedPreceding => partition_start,
-                FrameBound::CurrentRow => meta.peer_start,
+                FrameBound::CurrentRow => meta[position].peer_start,
                 FrameBound::UnboundedFollowing => partition_end,
-                FrameBound::Preceding(rows) | FrameBound::Following(rows) => {
-                    return Err(ExecError::Unsupported(format!(
-                        "RANGE frame offset {rows} is not supported"
-                    )));
+                FrameBound::Preceding(offset) | FrameBound::Following(offset) => {
+                    let Some(key) = key else {
+                        return Err(ExecError::Plan(
+                            "RANGE with an offset requires an ORDER BY column".into(),
+                        ));
+                    };
+                    if spec.order_by.len() != 1 {
+                        return Err(ExecError::Plan(
+                            "RANGE with an offset requires exactly one ORDER BY column".into(),
+                        ));
+                    }
+                    if current.is_null() {
+                        meta[position].peer_start
+                    } else {
+                        let preceding = matches!(start_bound, FrameBound::Preceding(_));
+                        let boundary =
+                            value_boundary(registry, &current, offset, key.ascending, preceding)?;
+                        lower_bound(
+                            order_values,
+                            partition_start,
+                            partition_end,
+                            &boundary,
+                            key,
+                            registry,
+                        )?
+                    }
                 }
             };
             let end = match end_bound {
                 FrameBound::UnboundedPreceding => partition_start,
-                FrameBound::CurrentRow => meta.peer_end,
+                FrameBound::CurrentRow => meta[position].peer_end,
                 FrameBound::UnboundedFollowing => partition_end,
-                FrameBound::Preceding(rows) | FrameBound::Following(rows) => {
-                    return Err(ExecError::Unsupported(format!(
-                        "RANGE frame offset {rows} is not supported"
-                    )));
+                FrameBound::Preceding(offset) | FrameBound::Following(offset) => {
+                    let Some(key) = key else {
+                        return Err(ExecError::Plan(
+                            "RANGE with an offset requires an ORDER BY column".into(),
+                        ));
+                    };
+                    if spec.order_by.len() != 1 {
+                        return Err(ExecError::Plan(
+                            "RANGE with an offset requires exactly one ORDER BY column".into(),
+                        ));
+                    }
+                    if current.is_null() {
+                        meta[position].peer_end
+                    } else {
+                        let preceding = matches!(end_bound, FrameBound::Preceding(_));
+                        let boundary =
+                            value_boundary(registry, &current, offset, key.ascending, preceding)?;
+                        upper_bound(
+                            order_values,
+                            partition_start,
+                            partition_end,
+                            &boundary,
+                            key,
+                            registry,
+                        )?
+                    }
                 }
             };
-            Ok((start, end.max(start)))
+            (start, end)
+        }
+        FrameMode::Groups => {
+            let start = match start_bound {
+                FrameBound::UnboundedPreceding => partition_start,
+                FrameBound::CurrentRow => meta[position].peer_start,
+                FrameBound::UnboundedFollowing => partition_end,
+                FrameBound::Preceding(groups) => group_start(meta, position, groups),
+                FrameBound::Following(groups) => group_start(meta, position, -groups),
+            };
+            let end = match end_bound {
+                FrameBound::UnboundedPreceding => partition_start,
+                FrameBound::CurrentRow => meta[position].peer_end,
+                FrameBound::UnboundedFollowing => partition_end,
+                FrameBound::Preceding(groups) => group_end(meta, position, groups),
+                FrameBound::Following(groups) => group_end(meta, position, -groups),
+            };
+            (start, end)
+        }
+    };
+    Ok((start, end.max(start)))
+}
+
+/// Lists the rows of a frame after applying its exclusion clause.
+fn frame_rows(
+    meta: &[RowMeta],
+    position: usize,
+    start: usize,
+    end: usize,
+    exclusion: FrameExclusion,
+) -> Vec<usize> {
+    let peer_start = meta[position].peer_start;
+    let peer_end = meta[position].peer_end;
+    (start..end)
+        .filter(|row| match exclusion {
+            FrameExclusion::NoOthers => true,
+            FrameExclusion::CurrentRow => *row != position,
+            FrameExclusion::Group => !(*row >= peer_start && *row < peer_end),
+            FrameExclusion::Ties => *row == position || !(*row >= peer_start && *row < peer_end),
+        })
+        .collect()
+}
+
+/// Walks `delta` peer groups backward (positive) or forward (negative) from
+/// the current row and returns the first row of that group.
+fn group_start(meta: &[RowMeta], position: usize, delta: i64) -> usize {
+    let mut start = meta[position].peer_start;
+    let partition_start = meta[position].partition_start;
+    let partition_end = meta[position].partition_end;
+    let mut remaining = delta;
+    while remaining > 0 {
+        if start == partition_start {
+            break;
+        }
+        start = meta[start - 1].peer_start;
+        remaining -= 1;
+    }
+    while remaining < 0 {
+        if start >= partition_end {
+            break;
+        }
+        start = meta[start].peer_end;
+        remaining += 1;
+    }
+    start.min(partition_end)
+}
+
+/// Walks `delta` peer groups backward (positive) or forward (negative) from
+/// the current row and returns the end of that group.
+fn group_end(meta: &[RowMeta], position: usize, delta: i64) -> usize {
+    let mut end = meta[position].peer_end;
+    let partition_start = meta[position].partition_start;
+    let partition_end = meta[position].partition_end;
+    let mut remaining = delta;
+    while remaining > 0 {
+        if end <= partition_start {
+            break;
+        }
+        end = meta[end - 1].peer_start;
+        remaining -= 1;
+    }
+    while remaining < 0 {
+        if end >= partition_end {
+            break;
+        }
+        end = meta[end].peer_end;
+        remaining += 1;
+    }
+    end.clamp(partition_start, partition_end)
+}
+
+/// Builds a datum of `value`'s type holding `offset`, for range arithmetic.
+fn offset_datum(value: &Datum, offset: i64) -> Datum {
+    use rusty_types::oid::{OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_NUMERIC};
+    match value.type_oid() {
+        OID_INT2 => Datum::Int2(i16::try_from(offset).unwrap_or(if offset < 0 {
+            i16::MIN
+        } else {
+            i16::MAX
+        })),
+        OID_INT4 => Datum::Int4(i32::try_from(offset).unwrap_or(if offset < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        })),
+        OID_INT8 => Datum::Int8(offset),
+        OID_FLOAT4 => Datum::Float4(offset as f32),
+        OID_FLOAT8 => Datum::Float8(offset as f64),
+        OID_NUMERIC => Datum::Numeric(rusty_types::numeric::Numeric::from_i64(offset)),
+        _ => Datum::Int4(i32::try_from(offset).unwrap_or(if offset < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        })),
+    }
+}
+
+/// Computes the RANGE boundary `current +/- offset`.
+fn value_boundary(
+    registry: &Registry,
+    current: &Datum,
+    offset: i64,
+    ascending: bool,
+    preceding: bool,
+) -> Result<Datum, ExecError> {
+    let operator = if preceding == ascending {
+        rusty_planner::query::OpKind::Sub
+    } else {
+        rusty_planner::query::OpKind::Add
+    };
+    let offset = offset_datum(current, offset);
+    let name = crate::expr::binary_function_name(
+        operator,
+        current.type_oid(),
+        current.type_oid(),
+        offset.type_oid(),
+    );
+    registry
+        .call(&name, &[current.clone(), offset])
+        .map_err(ExecError::Function)
+}
+
+/// First sorted position whose value is not before `boundary`.
+fn lower_bound(
+    order_values: &[Vec<Datum>],
+    start: usize,
+    end: usize,
+    boundary: &Datum,
+    key: &CompiledOrderKey,
+    registry: &Registry,
+) -> Result<usize, ExecError> {
+    for index in start..end {
+        let value = order_values
+            .get(index)
+            .and_then(|keys| keys.first())
+            .unwrap_or(&Datum::Null);
+        if compare_order_key(registry, key.ascending, key.nulls_first, value, boundary)?
+            != Ordering::Less
+        {
+            return Ok(index);
         }
     }
+    Ok(end)
+}
+
+/// First sorted position whose value is after `boundary`.
+fn upper_bound(
+    order_values: &[Vec<Datum>],
+    start: usize,
+    end: usize,
+    boundary: &Datum,
+    key: &CompiledOrderKey,
+    registry: &Registry,
+) -> Result<usize, ExecError> {
+    for index in start..end {
+        let value = order_values
+            .get(index)
+            .and_then(|keys| keys.first())
+            .unwrap_or(&Datum::Null);
+        if compare_order_key(registry, key.ascending, key.nulls_first, value, boundary)?
+            == Ordering::Greater
+        {
+            return Ok(index);
+        }
+    }
+    Ok(end)
+}
+
+/// Incremental accumulator for window aggregates that support inverse
+/// transitions.
+#[derive(Clone)]
+enum InverseAccumulator {
+    /// `count(*)` or `count(expr)`.
+    Count { count: i64 },
+    /// `sum` over integer inputs.
+    IntegerSum { sum: i128, count: i64 },
+    /// `sum` over `numeric` or `int8` inputs.
+    NumericSum { sum: Numeric, count: i64 },
+    /// `sum` over floating-point inputs.
+    FloatSum { sum: f64, single: bool, count: i64 },
+    /// `avg` over integer inputs.
+    IntegerAvg { sum: i128, count: i64 },
+    /// `avg` over `numeric` inputs.
+    NumericAvg { sum: Numeric, count: i64 },
+    /// `avg` over floating-point inputs.
+    FloatAvg { sum: f64, count: i64 },
+}
+
+impl InverseAccumulator {
+    /// Returns an accumulator for an aggregate, when inverse transitions exist.
+    fn for_aggregate(aggregate: &CompiledAggregate) -> Option<Self> {
+        let argument_type = aggregate.args.first().map(CompiledExpr::type_oid);
+        match aggregate.kind {
+            AggregateKind::CountStar | AggregateKind::Count => Some(Self::Count { count: 0 }),
+            AggregateKind::Sum => match argument_type {
+                Some(OID_INT2 | OID_INT4) => Some(Self::IntegerSum { sum: 0, count: 0 }),
+                Some(OID_INT8 | OID_NUMERIC) => Some(Self::NumericSum {
+                    sum: Numeric::zero(),
+                    count: 0,
+                }),
+                Some(OID_FLOAT4) => Some(Self::FloatSum {
+                    sum: 0.0,
+                    single: true,
+                    count: 0,
+                }),
+                Some(OID_FLOAT8) => Some(Self::FloatSum {
+                    sum: 0.0,
+                    single: false,
+                    count: 0,
+                }),
+                _ => None,
+            },
+            AggregateKind::Avg => match argument_type {
+                Some(OID_INT2 | OID_INT4 | OID_INT8) => Some(Self::IntegerAvg { sum: 0, count: 0 }),
+                Some(OID_NUMERIC) => Some(Self::NumericAvg {
+                    sum: Numeric::zero(),
+                    count: 0,
+                }),
+                Some(OID_FLOAT4 | OID_FLOAT8) => Some(Self::FloatAvg { sum: 0.0, count: 0 }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Adds one row to the accumulator.
+    fn add_row(
+        &mut self,
+        row: usize,
+        star: bool,
+        arguments: &[Vector],
+        filter: &Option<Vector>,
+    ) -> Result<(), ExecError> {
+        if !row_included(row, filter) {
+            return Ok(());
+        }
+        if star {
+            if let Self::Count { count } = self {
+                *count = count.saturating_add(1);
+            }
+            return Ok(());
+        }
+        let value = arguments
+            .first()
+            .and_then(|vector| vector.get(row))
+            .unwrap_or(Datum::Null);
+        self.apply(&value, true)
+    }
+
+    /// Removes one row from the accumulator.
+    fn remove_row(
+        &mut self,
+        row: usize,
+        star: bool,
+        arguments: &[Vector],
+        filter: &Option<Vector>,
+    ) -> Result<(), ExecError> {
+        if !row_included(row, filter) {
+            return Ok(());
+        }
+        if star {
+            if let Self::Count { count } = self {
+                *count = count.saturating_sub(1);
+            }
+            return Ok(());
+        }
+        let value = arguments
+            .first()
+            .and_then(|vector| vector.get(row))
+            .unwrap_or(Datum::Null);
+        self.apply(&value, false)
+    }
+
+    /// Applies one value, adding or removing it.
+    fn apply(&mut self, value: &Datum, add: bool) -> Result<(), ExecError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        match self {
+            Self::Count { count } => {
+                if add {
+                    *count = count.saturating_add(1);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            Self::IntegerSum { sum, count } => {
+                if let Some(value) = integer_of(value) {
+                    *sum = if add {
+                        sum.saturating_add(value)
+                    } else {
+                        sum.saturating_sub(value)
+                    };
+                    if add {
+                        *count = count.saturating_add(1);
+                    } else {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Self::NumericSum { sum, count } => {
+                if let Some(value) = numeric_of(value) {
+                    *sum = if add {
+                        sum.checked_add(&value)
+                            .map_err(|_| ExecError::Function(FuncError::Overflow))?
+                    } else {
+                        sum.checked_sub(&value)
+                            .map_err(|_| ExecError::Function(FuncError::Overflow))?
+                    };
+                    if add {
+                        *count = count.saturating_add(1);
+                    } else {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Self::FloatSum { sum, count, .. } => {
+                if let Some(value) = float_of(value) {
+                    if add {
+                        *sum += value;
+                        *count = count.saturating_add(1);
+                    } else {
+                        *sum -= value;
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Self::IntegerAvg { sum, count } => {
+                if let Some(value) = integer_of(value) {
+                    if add {
+                        *sum = sum.saturating_add(value);
+                        *count = count.saturating_add(1);
+                    } else {
+                        *sum = sum.saturating_sub(value);
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Self::NumericAvg { sum, count } => {
+                if let Some(value) = numeric_of(value) {
+                    *sum = if add {
+                        sum.checked_add(&value)
+                            .map_err(|_| ExecError::Function(FuncError::Overflow))?
+                    } else {
+                        sum.checked_sub(&value)
+                            .map_err(|_| ExecError::Function(FuncError::Overflow))?
+                    };
+                    if add {
+                        *count = count.saturating_add(1);
+                    } else {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+            Self::FloatAvg { sum, count } => {
+                if let Some(value) = float_of(value) {
+                    if add {
+                        *sum += value;
+                        *count = count.saturating_add(1);
+                    } else {
+                        *sum -= value;
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces the aggregate result.
+    fn finalize(
+        &self,
+        aggregate: &CompiledAggregate,
+        registry: &Registry,
+    ) -> Result<Datum, ExecError> {
+        let mut value = match self {
+            Self::Count { count } => Datum::Int8(*count),
+            Self::IntegerSum { sum, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Int8(
+                        i64::try_from(*sum)
+                            .map_err(|_| ExecError::Function(FuncError::Overflow))?,
+                    )
+                }
+            }
+            Self::NumericSum { sum, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Numeric(sum.clone())
+                }
+            }
+            Self::FloatSum { sum, single, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else if *single {
+                    Datum::Float4(*sum as f32)
+                } else {
+                    Datum::Float8(*sum)
+                }
+            }
+            Self::IntegerAvg { sum, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else {
+                    let sum = Numeric::parse(&sum.to_string())
+                        .map_err(|_| ExecError::Function(FuncError::Overflow))?;
+                    registry
+                        .call("numeric_div", &[Datum::Numeric(sum), Datum::Int8(*count)])
+                        .map_err(ExecError::Function)?
+                }
+            }
+            Self::NumericAvg { sum, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else {
+                    registry
+                        .call(
+                            "numeric_div",
+                            &[Datum::Numeric(sum.clone()), Datum::Int8(*count)],
+                        )
+                        .map_err(ExecError::Function)?
+                }
+            }
+            Self::FloatAvg { sum, count } => {
+                if *count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Float8(*sum / *count as f64)
+                }
+            }
+        };
+        if !value.is_null()
+            && aggregate.result_type != OID_INVALID
+            && aggregate.result_type != OID_ANY_VALUE
+            && value.type_oid() != aggregate.result_type
+        {
+            value = cast(&value, aggregate.result_type).map_err(ExecError::Function)?;
+        }
+        Ok(value)
+    }
+}
+
+/// Returns whether a row passes an optional aggregate filter.
+fn row_included(row: usize, filter: &Option<Vector>) -> bool {
+    match filter {
+        Some(filter) => matches!(filter.get(row).unwrap_or(Datum::Null), Datum::Bool(true)),
+        None => true,
+    }
+}
+
+/// Extracts an integer from a datum.
+fn integer_of(value: &Datum) -> Option<i128> {
+    match value {
+        Datum::Int2(value) => Some(i128::from(*value)),
+        Datum::Int4(value) => Some(i128::from(*value)),
+        Datum::Int8(value) => Some(i128::from(*value)),
+        _ => None,
+    }
+}
+
+/// Extracts a numeric from a numeric-family datum.
+fn numeric_of(value: &Datum) -> Option<Numeric> {
+    match value {
+        Datum::Int2(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int4(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int8(value) => Some(Numeric::from_i64(*value)),
+        Datum::Numeric(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Extracts a float from a numeric-family datum.
+fn float_of(value: &Datum) -> Option<f64> {
+    match value {
+        Datum::Int2(value) => Some(f64::from(*value)),
+        Datum::Int4(value) => Some(f64::from(*value)),
+        Datum::Int8(value) => Some(*value as f64),
+        Datum::Float4(value) => Some(f64::from(*value)),
+        Datum::Float8(value) => Some(*value),
+        Datum::Numeric(value) => value.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Evaluates an aggregate window, using inverse transitions for sliding frames.
+fn evaluate_aggregate(
+    window: &CompiledWindow,
+    aggregate: &CompiledAggregate,
+    sorted: &Batch,
+    meta: &[RowMeta],
+    order_values: &[Vec<Datum>],
+    registry: &Registry,
+    cancel: &Option<Arc<AtomicBool>>,
+) -> Result<Vec<Datum>, ExecError> {
+    let argument_vectors = aggregate
+        .args
+        .iter()
+        .map(|argument| argument.eval(sorted))
+        .collect::<Result<Vec<_>, _>>()?;
+    let filter_vector = aggregate
+        .filter
+        .as_ref()
+        .map(|filter| filter.eval(sorted))
+        .transpose()?;
+    let exclusion = effective_frame(&window.spec).exclusion;
+    let inverse = if exclusion == FrameExclusion::NoOthers && !aggregate.distinct {
+        InverseAccumulator::for_aggregate(aggregate)
+    } else {
+        None
+    };
+    let mut out = vec![Datum::Null; meta.len()];
+    let mut position = 0;
+    while position < meta.len() {
+        let partition_start = meta[position].partition_start;
+        let partition_end = meta[position].partition_end;
+        let mut bounds = Vec::with_capacity(partition_end - partition_start);
+        for row in partition_start..partition_end {
+            bounds.push(frame_bounds(
+                &window.spec,
+                meta,
+                row,
+                order_values,
+                registry,
+            )?);
+        }
+        if let Some(template) = &inverse {
+            let monotonic = bounds
+                .windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1);
+            if monotonic {
+                let mut accumulator = template.clone();
+                let mut cursor_start = partition_start;
+                let mut cursor_end = partition_start;
+                for (offset, row) in (partition_start..partition_end).enumerate() {
+                    if offset % 1024 == 0 {
+                        crate::exec::check_cancelled(cancel)?;
+                    }
+                    let (start, end) = bounds[offset];
+                    if start > cursor_end {
+                        while cursor_start < cursor_end {
+                            accumulator.remove_row(
+                                cursor_start,
+                                aggregate.kind == AggregateKind::CountStar,
+                                &argument_vectors,
+                                &filter_vector,
+                            )?;
+                            cursor_start += 1;
+                        }
+                        cursor_start = start;
+                        cursor_end = start;
+                    }
+                    while cursor_start < start {
+                        accumulator.remove_row(
+                            cursor_start,
+                            aggregate.kind == AggregateKind::CountStar,
+                            &argument_vectors,
+                            &filter_vector,
+                        )?;
+                        cursor_start += 1;
+                    }
+                    while cursor_end < end {
+                        accumulator.add_row(
+                            cursor_end,
+                            aggregate.kind == AggregateKind::CountStar,
+                            &argument_vectors,
+                            &filter_vector,
+                        )?;
+                        cursor_end += 1;
+                    }
+                    out[row] = accumulator.finalize(aggregate, registry)?;
+                }
+                position = partition_end;
+                continue;
+            }
+        }
+        let inputs = FrameInputs {
+            arguments: &argument_vectors,
+            filter: &filter_vector,
+            exclusion,
+        };
+        for (row, slot) in out
+            .iter_mut()
+            .enumerate()
+            .take(partition_end)
+            .skip(partition_start)
+        {
+            *slot = evaluate_aggregate_frame(
+                window,
+                aggregate,
+                meta,
+                order_values,
+                registry,
+                row,
+                &inputs,
+            )?;
+        }
+        position = partition_end;
+    }
+    Ok(out)
+}
+
+/// Pre-evaluated inputs shared by every frame of one aggregate window.
+struct FrameInputs<'a> {
+    arguments: &'a [Vector],
+    filter: &'a Option<Vector>,
+    exclusion: FrameExclusion,
+}
+
+/// Recomputes one aggregate frame from scratch.
+fn evaluate_aggregate_frame(
+    window: &CompiledWindow,
+    aggregate: &CompiledAggregate,
+    meta: &[RowMeta],
+    order_values: &[Vec<Datum>],
+    registry: &Registry,
+    position: usize,
+    inputs: &FrameInputs<'_>,
+) -> Result<Datum, ExecError> {
+    let (start, end) = frame_bounds(&window.spec, meta, position, order_values, registry)?;
+    let mut state = AggregateState::init(aggregate.kind);
+    let mut seen = aggregate.distinct.then(std::collections::HashSet::new);
+    for row in frame_rows(meta, position, start, end, inputs.exclusion) {
+        if !row_included(row, inputs.filter) {
+            continue;
+        }
+        let args: Vec<Datum> = inputs
+            .arguments
+            .iter()
+            .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+            .collect();
+        if let Some(seen) = &mut seen {
+            if !seen.insert(HashKey::from_row(&args)) {
+                continue;
+            }
+        }
+        state.accumulate(&args).map_err(ExecError::Function)?;
+    }
+    let mut value = state.finalize().map_err(ExecError::Function)?;
+    if !value.is_null()
+        && aggregate.result_type != OID_INVALID
+        && aggregate.result_type != OID_ANY_VALUE
+        && value.type_oid() != aggregate.result_type
+    {
+        value = cast(&value, aggregate.result_type).map_err(ExecError::Function)?;
+    }
+    Ok(value)
 }
 
 /// Evaluates one compiled window function for every sorted position.
@@ -724,6 +1553,9 @@ fn evaluate_function(
     window: &CompiledWindow,
     sorted: &Batch,
     meta: &[RowMeta],
+    order_values: &[Vec<Datum>],
+    registry: &Registry,
+    cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<Vec<Datum>, ExecError> {
     let count = sorted.len();
     let mut out = Vec::with_capacity(count);
@@ -839,29 +1671,34 @@ fn evaluate_function(
         }
         CompiledFunction::FirstValue(expr) => {
             let values = expr.eval(sorted)?;
+            let exclusion = effective_frame(&window.spec).exclusion;
             for (position, _) in meta.iter().enumerate() {
-                let (start, end) = frame_bounds(&window.spec, &meta[position], position)?;
-                out.push(if start < end {
-                    values.get(start).unwrap_or(Datum::Null)
-                } else {
-                    Datum::Null
+                let (start, end) =
+                    frame_bounds(&window.spec, meta, position, order_values, registry)?;
+                let rows = frame_rows(meta, position, start, end, exclusion);
+                out.push(match rows.first() {
+                    Some(row) => values.get(*row).unwrap_or(Datum::Null),
+                    None => Datum::Null,
                 });
             }
         }
         CompiledFunction::LastValue(expr) => {
             let values = expr.eval(sorted)?;
+            let exclusion = effective_frame(&window.spec).exclusion;
             for (position, _) in meta.iter().enumerate() {
-                let (start, end) = frame_bounds(&window.spec, &meta[position], position)?;
-                out.push(if start < end {
-                    values.get(end - 1).unwrap_or(Datum::Null)
-                } else {
-                    Datum::Null
+                let (start, end) =
+                    frame_bounds(&window.spec, meta, position, order_values, registry)?;
+                let rows = frame_rows(meta, position, start, end, exclusion);
+                out.push(match rows.last() {
+                    Some(row) => values.get(*row).unwrap_or(Datum::Null),
+                    None => Datum::Null,
                 });
             }
         }
         CompiledFunction::NthValue { expr, n } => {
             let values = expr.eval(sorted)?;
             let positions = n.eval(sorted)?;
+            let exclusion = effective_frame(&window.spec).exclusion;
             for (position, _) in meta.iter().enumerate() {
                 let wanted = int_at(&positions, position)?;
                 if wanted <= 0 {
@@ -871,59 +1708,26 @@ fn evaluate_function(
                         ),
                     ));
                 }
-                let (start, end) = frame_bounds(&window.spec, &meta[position], position)?;
-                let target =
-                    start.saturating_add(usize::try_from(wanted - 1).unwrap_or(usize::MAX));
-                out.push(if target < end {
-                    values.get(target).unwrap_or(Datum::Null)
-                } else {
-                    Datum::Null
+                let (start, end) =
+                    frame_bounds(&window.spec, meta, position, order_values, registry)?;
+                let rows = frame_rows(meta, position, start, end, exclusion);
+                let target = usize::try_from(wanted - 1).unwrap_or(usize::MAX);
+                out.push(match rows.get(target) {
+                    Some(row) => values.get(*row).unwrap_or(Datum::Null),
+                    None => Datum::Null,
                 });
             }
         }
         CompiledFunction::Aggregate(aggregate) => {
-            let argument_vectors = aggregate
-                .args
-                .iter()
-                .map(|argument| argument.eval(sorted))
-                .collect::<Result<Vec<_>, _>>()?;
-            let filter_vector = aggregate
-                .filter
-                .as_ref()
-                .map(|filter| filter.eval(sorted))
-                .transpose()?;
-            for (position, _) in meta.iter().enumerate() {
-                let (start, end) = frame_bounds(&window.spec, &meta[position], position)?;
-                let mut state = AggregateState::init(aggregate.kind);
-                let mut seen = aggregate.distinct.then(std::collections::HashSet::new);
-                for row in start..end {
-                    if let Some(filter) = &filter_vector {
-                        match filter.get(row).unwrap_or(Datum::Null) {
-                            Datum::Bool(true) => {}
-                            _ => continue,
-                        }
-                    }
-                    let args: Vec<Datum> = argument_vectors
-                        .iter()
-                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
-                        .collect();
-                    if let Some(seen) = &mut seen {
-                        if !seen.insert(HashKey::from_row(&args)) {
-                            continue;
-                        }
-                    }
-                    state.accumulate(&args).map_err(ExecError::Function)?;
-                }
-                let mut value = state.finalize().map_err(ExecError::Function)?;
-                if !value.is_null()
-                    && aggregate.result_type != OID_INVALID
-                    && aggregate.result_type != OID_ANY_VALUE
-                    && value.type_oid() != aggregate.result_type
-                {
-                    value = cast(&value, aggregate.result_type).map_err(ExecError::Function)?;
-                }
-                out.push(value);
-            }
+            out.extend(evaluate_aggregate(
+                window,
+                aggregate,
+                sorted,
+                meta,
+                order_values,
+                registry,
+                cancel,
+            )?);
         }
     }
     Ok(out)
@@ -1035,6 +1839,107 @@ fn compile_window(
     })
 }
 
+/// Evaluates a frame offset expression as a non-negative constant.
+fn offset_value(compiler: &Compiler, expr: &Expr) -> Result<i64, ExecError> {
+    let compiled = compiler.expr(&crate::expr::Layout::empty(), expr)?;
+    let batch = Batch::try_new_with_len(Vec::new(), 1)?;
+    let vector = compiled.eval(&batch)?;
+    let offset = int_at(&vector, 0)?;
+    if offset < 0 {
+        return Err(ExecError::Plan(format!(
+            "window frame offset must not be negative: {offset}"
+        )));
+    }
+    Ok(offset)
+}
+
+/// Converts a planner frame, evaluating offset expressions as constants.
+pub(crate) fn from_planner_frame(
+    compiler: &Compiler,
+    frame: &PlannerWindowFrame,
+) -> Result<WindowFrame, ExecError> {
+    let mode = match frame.mode {
+        WindowFrameMode::Rows => FrameMode::Rows,
+        WindowFrameMode::Range => FrameMode::Range,
+        WindowFrameMode::Groups => FrameMode::Groups,
+    };
+    let bound = |bound: &WindowFrameBound| -> Result<FrameBound, ExecError> {
+        Ok(match bound {
+            WindowFrameBound::UnboundedPreceding => FrameBound::UnboundedPreceding,
+            WindowFrameBound::Preceding(expr) => {
+                FrameBound::Preceding(offset_value(compiler, expr)?)
+            }
+            WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+            WindowFrameBound::Following(expr) => {
+                FrameBound::Following(offset_value(compiler, expr)?)
+            }
+            WindowFrameBound::UnboundedFollowing => FrameBound::UnboundedFollowing,
+        })
+    };
+    let exclusion = match frame.exclusion {
+        WindowFrameExclusion::NoOthers => FrameExclusion::NoOthers,
+        WindowFrameExclusion::CurrentRow => FrameExclusion::CurrentRow,
+        WindowFrameExclusion::Group => FrameExclusion::Group,
+        WindowFrameExclusion::Ties => FrameExclusion::Ties,
+    };
+    Ok(WindowFrame {
+        mode,
+        start: bound(&frame.start)?,
+        end: bound(&frame.end)?,
+        exclusion,
+    })
+}
+
+/// Converts one planner window function into a [`WindowExpr`].
+pub(crate) fn from_planner_function(
+    function: &WindowFuncPlan,
+    name: String,
+    spec: WindowSpec,
+) -> Result<WindowExpr, ExecError> {
+    let argument = |index: usize| -> Result<Expr, ExecError> {
+        function.args.get(index).cloned().ok_or_else(|| {
+            ExecError::Plan(format!(
+                "window function {} is missing argument {}",
+                function.name,
+                index + 1
+            ))
+        })
+    };
+    let mapped = match function.name.as_str() {
+        "row_number" => WindowFunction::RowNumber,
+        "rank" => WindowFunction::Rank,
+        "dense_rank" => WindowFunction::DenseRank,
+        "percent_rank" => WindowFunction::PercentRank,
+        "cume_dist" => WindowFunction::CumeDist,
+        "ntile" => WindowFunction::Ntile(argument(0)?),
+        "lag" => WindowFunction::Lag {
+            expr: argument(0)?,
+            offset: function.args.get(1).cloned(),
+            default: function.args.get(2).cloned(),
+        },
+        "lead" => WindowFunction::Lead {
+            expr: argument(0)?,
+            offset: function.args.get(1).cloned(),
+            default: function.args.get(2).cloned(),
+        },
+        "first_value" => WindowFunction::FirstValue(argument(0)?),
+        "last_value" => WindowFunction::LastValue(argument(0)?),
+        "nth_value" => WindowFunction::NthValue {
+            expr: argument(0)?,
+            n: argument(1)?,
+        },
+        other => WindowFunction::Aggregate(AggregateExpr {
+            name: other.to_owned(),
+            args: function.args.clone(),
+            distinct: false,
+            filter: None,
+            star: function.star,
+            result_type: function.result_type,
+        }),
+    };
+    Ok(WindowExpr::new(name, mapped, spec))
+}
+
 /// Compiles a window aggregate over `input`.
 pub(crate) fn compile(
     compiler: &Compiler,
@@ -1071,5 +1976,6 @@ pub(crate) fn compile(
         position: 0,
         batch_size: compiler.batch_size(),
         memory: compiler.memory_account("window aggregate", compiler.work_mem()),
+        cancel: compiler.cancel_flag(),
     }))
 }

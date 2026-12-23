@@ -47,7 +47,7 @@ fn table(columns: usize, target_rows: usize) -> (TempDir, ColumnarTable) {
     let options = TableOptions {
         target_rows,
         batch_size: 2,
-        sorted_by: Vec::new(),
+        ..TableOptions::default()
     };
     let table = ColumnarTable::create(dir.path(), columns, options).expect("create table");
     (dir, table)
@@ -143,7 +143,7 @@ fn reopen_reads_flushed_parts() {
     let options = TableOptions {
         target_rows: 3,
         batch_size: 2,
-        sorted_by: Vec::new(),
+        ..TableOptions::default()
     };
     {
         let mut table = ColumnarTable::create(dir.path(), 2, options).expect("create table");
@@ -300,7 +300,7 @@ fn delete_vector_hides_rows_and_persists() {
         TableOptions {
             target_rows: 3,
             batch_size: 2,
-            sorted_by: Vec::new(),
+            ..TableOptions::default()
         },
     )
     .expect("create");
@@ -433,7 +433,7 @@ fn footer_corruption_is_detected() {
         TableOptions {
             target_rows: 4,
             batch_size: 2,
-            sorted_by: Vec::new(),
+            ..TableOptions::default()
         },
     )
     .expect("create");

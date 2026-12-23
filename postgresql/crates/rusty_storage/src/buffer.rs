@@ -25,10 +25,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::async_io::AsyncIo;
 use crate::error::StorageError;
 use crate::failpoint::{Failpoint, FailpointKind};
 use crate::latch::{Latch, LatchWriteGuard};
-use crate::page::Page;
+use crate::page::{Page, PageCodec};
+use crate::smgr::{CacheAdvice, RelationFile};
 use crate::wal::WalWriterHandle;
 
 /// Number of clock-sweep "second chances" a buffer gets after use.
@@ -110,6 +112,56 @@ pub struct BufferPoolConfig {
     pub prefault: bool,
 }
 
+/// Whether buffer pages are checksum-verified.
+///
+/// The default is [`Checksums::Off`], which accepts pages produced by callers
+/// that do not maintain the page checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Checksums {
+    /// Verify checksums on read and refresh them on write.
+    On,
+    /// Do not touch the checksum field.
+    #[default]
+    Off,
+}
+
+/// How far ahead the buffer pool records read-ahead requests.
+///
+/// The default is [`PrefetchPolicy::Off`]. A policy only records requests;
+/// [`BufferPool::read_ahead`] performs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefetchPolicy {
+    /// Record nothing.
+    #[default]
+    Off,
+    /// Record the next block after each read.
+    WillNeed,
+    /// Record the next two blocks after each read.
+    Sequential,
+}
+
+impl PrefetchPolicy {
+    /// Returns how many blocks ahead this policy records.
+    #[must_use]
+    pub fn lookahead(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::WillNeed => 1,
+            Self::Sequential => 2,
+        }
+    }
+
+    /// Returns the page-cache advice matching this policy.
+    #[must_use]
+    pub fn advice(self) -> Option<CacheAdvice> {
+        match self {
+            Self::Off => None,
+            Self::WillNeed => Some(CacheAdvice::WillNeed),
+            Self::Sequential => Some(CacheAdvice::Sequential),
+        }
+    }
+}
+
 /// Result of one memory-advice request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryAdviceOutcome {
@@ -163,6 +215,7 @@ fn apply_memory_advice(
 struct BufferSlot {
     tag: Option<BufferTag>,
     page: Page,
+    compressed: Option<Vec<u8>>,
     usage_count: u32,
     pin_count: AtomicU32,
     dirty: bool,
@@ -192,6 +245,7 @@ impl ShardInner {
             .map(|_| BufferSlot {
                 tag: None,
                 page: Page::new(),
+                compressed: None,
                 usage_count: 0,
                 pin_count: AtomicU32::new(0),
                 dirty: false,
@@ -235,6 +289,7 @@ impl ShardInner {
             };
             slot.dirty = false;
             slot.lsn = 0;
+            slot.compressed = None;
 
             if let Some(tag) = evicted {
                 self.index.remove(&tag);
@@ -281,6 +336,10 @@ pub struct BufferPool {
     wal: Option<WalWriterHandle>,
     failpoint: Latch<Option<Arc<dyn Failpoint>>>,
     last_checkpoint: Latch<Option<Checkpoint>>,
+    checksums: Latch<Checksums>,
+    codec: Latch<Option<PageCodec>>,
+    prefetch_policy: Latch<PrefetchPolicy>,
+    prefetch_requests: Latch<VecDeque<BufferTag>>,
 }
 
 impl BufferPool {
@@ -334,6 +393,10 @@ impl BufferPool {
             wal: None,
             failpoint: Latch::new(None),
             last_checkpoint: Latch::new(None),
+            checksums: Latch::new(Checksums::Off),
+            codec: Latch::new(None),
+            prefetch_policy: Latch::new(PrefetchPolicy::Off),
+            prefetch_requests: Latch::new(VecDeque::new()),
         }
     }
 
@@ -347,6 +410,56 @@ impl BufferPool {
     /// Installs or clears the crash-simulation hook.
     pub fn set_failpoint(&self, failpoint: Option<Arc<dyn Failpoint>>) {
         *self.failpoint.write() = failpoint;
+    }
+
+    /// Selects whether pages are checksum-verified.
+    pub fn set_checksums(&self, checksums: Checksums) {
+        *self.checksums.write() = checksums;
+    }
+
+    /// Returns the checksum policy.
+    #[must_use]
+    pub fn checksums(&self) -> Checksums {
+        *self.checksums.read()
+    }
+
+    /// Installs or clears the optional page compression hook.
+    pub fn set_page_codec(&self, codec: Option<PageCodec>) {
+        *self.codec.write() = codec;
+    }
+
+    /// Returns the installed page compression hook.
+    #[must_use]
+    pub fn page_codec(&self) -> Option<PageCodec> {
+        *self.codec.read()
+    }
+
+    /// Sets the read-ahead policy.
+    pub fn set_prefetch_policy(&self, policy: PrefetchPolicy) {
+        *self.prefetch_policy.write() = policy;
+    }
+
+    /// Returns the read-ahead policy.
+    #[must_use]
+    pub fn prefetch_policy(&self) -> PrefetchPolicy {
+        *self.prefetch_policy.read()
+    }
+
+    /// Returns the recorded read-ahead requests, oldest first.
+    #[must_use]
+    pub fn prefetch_requests(&self) -> Vec<BufferTag> {
+        self.prefetch_requests.read().iter().copied().collect()
+    }
+
+    /// Returns the page-cache advice selected by the current policy.
+    #[must_use]
+    pub fn prefetch_advice(&self) -> Option<CacheAdvice> {
+        self.prefetch_policy().advice()
+    }
+
+    /// Clears the recorded read-ahead requests.
+    pub fn clear_prefetch_requests(&self) {
+        self.prefetch_requests.write().clear();
     }
 
     /// Returns the pool configuration.
@@ -450,29 +563,65 @@ impl BufferPool {
     ///
     /// The returned buffer is **pinned**; the caller must call
     /// [`unpin`](Self::unpin) when finished. `loader` runs without the shard
-    /// latch held and must not re-enter the pool.
+    /// latch held and must not re-enter the pool. When a prefetch policy is
+    /// active, the next block is recorded as a read-ahead request.
     ///
     /// # Errors
     ///
-    /// Returns the loader's error, or [`StorageError::OutOfBuffers`] when every
-    /// buffer in the tag's shard is pinned.
+    /// Returns the loader's error, [`StorageError::Corrupt`] when checksums are
+    /// on and the page checksum does not match, or
+    /// [`StorageError::OutOfBuffers`] when every buffer in the tag's shard is
+    /// pinned.
     pub fn read<F>(&self, tag: BufferTag, loader: F) -> Result<BufferId, StorageError>
     where
         F: FnOnce(BufferTag) -> Result<Page, StorageError>,
     {
+        self.read_inner(tag, loader, true)
+    }
+
+    fn read_inner<F>(
+        &self,
+        tag: BufferTag,
+        loader: F,
+        record_prefetch: bool,
+    ) -> Result<BufferId, StorageError>
+    where
+        F: FnOnce(BufferTag) -> Result<Page, StorageError>,
+    {
         let shard = self.shard_for(tag);
+        let checksums = *self.checksums.read();
+        let codec = *self.codec.read();
         {
             let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
+                if checksums == Checksums::On && !inner.slots[index].page.verify_checksum() {
+                    return Err(StorageError::Corrupt(format!(
+                        "buffer {index} failed its page checksum"
+                    )));
+                }
                 inner.slots[index].usage_count = USAGE_MAX;
                 inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
                 inner.stats.hits += 1;
-                return Ok(BufferId::new(shard, index));
+                let id = BufferId::new(shard, index);
+                drop(inner);
+                if record_prefetch {
+                    self.note_prefetch(tag);
+                }
+                return Ok(id);
             }
             inner.stats.misses += 1;
         }
 
         let page = loader(tag)?;
+        if checksums == Checksums::On && !page.verify_checksum() {
+            return Err(StorageError::Corrupt(format!(
+                "loaded page for {tag:?} failed its checksum"
+            )));
+        }
+        let compressed = match codec {
+            Some(codec) => Some(codec.compress(page.as_bytes())?),
+            None => None,
+        };
         let lsn = page.lsn();
 
         let mut inner = self.lock_shard(shard);
@@ -480,7 +629,12 @@ impl BufferPool {
             inner.slots[index].usage_count = USAGE_MAX;
             inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
             inner.stats.hits += 1;
-            return Ok(BufferId::new(shard, index));
+            let id = BufferId::new(shard, index);
+            drop(inner);
+            if record_prefetch {
+                self.note_prefetch(tag);
+            }
+            return Ok(id);
         }
         drop(inner);
 
@@ -491,7 +645,12 @@ impl BufferPool {
                 inner.slots[index].usage_count = USAGE_MAX;
                 inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
                 inner.stats.hits += 1;
-                return Ok(BufferId::new(shard, index));
+                let id = BufferId::new(shard, index);
+                drop(inner);
+                if record_prefetch {
+                    self.note_prefetch(tag);
+                }
+                return Ok(id);
             }
             match inner.evict_one() {
                 Ok(index) => {
@@ -499,6 +658,7 @@ impl BufferPool {
                         let slot = &mut inner.slots[index];
                         slot.tag = Some(tag);
                         slot.page = page;
+                        slot.compressed = compressed;
                         slot.usage_count = USAGE_MAX;
                         slot.pin_count.store(1, Ordering::SeqCst);
                         slot.dirty = false;
@@ -506,7 +666,12 @@ impl BufferPool {
                         slot.version = slot.version.wrapping_add(1);
                     }
                     inner.index.insert(tag, index);
-                    return Ok(BufferId::new(shard, index));
+                    let id = BufferId::new(shard, index);
+                    drop(inner);
+                    if record_prefetch {
+                        self.note_prefetch(tag);
+                    }
+                    return Ok(id);
                 }
                 Err(StorageError::OutOfBuffers) => {}
                 Err(err) => return Err(err),
@@ -519,6 +684,83 @@ impl BufferPool {
         }
     }
 
+    fn note_prefetch(&self, tag: BufferTag) {
+        let lookahead = self.prefetch_policy().lookahead();
+        if lookahead == 0 {
+            return;
+        }
+        let mut requests = self.prefetch_requests.write();
+        for delta in 1..=lookahead {
+            if let Some(block) = tag.block.checked_add(delta as u32) {
+                requests.push_back(BufferTag::new(tag.rel, block));
+            }
+        }
+        while requests.len() > 4096 {
+            requests.pop_front();
+        }
+    }
+
+    /// Loads the recorded read-ahead requests through `loader`.
+    ///
+    /// Missing pages are read and immediately unpinned. Returns how many pages
+    /// were loaded. New requests generated by these reads are not recorded, so
+    /// one call performs a bounded amount of work.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the loader's or pool's error.
+    pub fn read_ahead<F>(&self, mut loader: F) -> Result<usize, StorageError>
+    where
+        F: FnMut(BufferTag) -> Result<Page, StorageError>,
+    {
+        let requests: Vec<BufferTag> = self.prefetch_requests.write().drain(..).collect();
+        let mut loaded = 0;
+        for tag in requests {
+            if self.contains(tag) {
+                continue;
+            }
+            let id = self.read_inner(tag, &mut loader, false)?;
+            self.unpin(id)?;
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Loads the recorded read-ahead requests through an [`AsyncIo`] engine.
+    ///
+    /// This is the asynchronous counterpart of [`read_ahead`](Self::read_ahead):
+    /// each missing block is read through `relation` and `io`, then inserted
+    /// into the pool and unpinned. Returns how many pages were loaded.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the relation, async-I/O or pool error.
+    pub fn read_ahead_async(
+        &self,
+        relation: &mut RelationFile,
+        io: &mut AsyncIo,
+    ) -> Result<usize, StorageError> {
+        let requests: Vec<BufferTag> = self.prefetch_requests.write().drain(..).collect();
+        let mut loaded = 0;
+        for tag in requests {
+            if self.contains(tag) {
+                continue;
+            }
+            let id = self.read_inner(
+                tag,
+                |_| {
+                    let mut page = Page::new();
+                    relation.read_block_async(tag.block, &mut page, io)?;
+                    Ok(page)
+                },
+                false,
+            )?;
+            self.unpin(id)?;
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
     /// Stores `page` for `tag`, marking the buffer dirty.
     ///
     /// The returned buffer is pinned; call [`unpin`](Self::unpin) when done.
@@ -528,6 +770,15 @@ impl BufferPool {
     /// Returns [`StorageError::OutOfBuffers`] when a new buffer is needed and
     /// every buffer in the tag's shard is pinned.
     pub fn write(&self, tag: BufferTag, page: Page) -> Result<BufferId, StorageError> {
+        let mut page = page;
+        let checksums = *self.checksums.read();
+        if checksums == Checksums::On {
+            page.update_checksum();
+        }
+        let compressed = match *self.codec.read() {
+            Some(codec) => Some(codec.compress(page.as_bytes())?),
+            None => None,
+        };
         let shard = self.shard_for(tag);
         let page_lsn = page.lsn();
         self.lock_shard(shard).stats.writes += 1;
@@ -537,6 +788,7 @@ impl BufferPool {
             if let Some(&index) = inner.index.get(&tag) {
                 let slot = &mut inner.slots[index];
                 slot.page = page;
+                slot.compressed = compressed;
                 slot.dirty = true;
                 slot.usage_count = USAGE_MAX;
                 slot.pin_count.fetch_add(1, Ordering::SeqCst);
@@ -550,6 +802,7 @@ impl BufferPool {
                         let slot = &mut inner.slots[index];
                         slot.tag = Some(tag);
                         slot.page = page;
+                        slot.compressed = compressed;
                         slot.usage_count = USAGE_MAX;
                         slot.pin_count.store(1, Ordering::SeqCst);
                         slot.dirty = true;
@@ -673,12 +926,62 @@ impl BufferPool {
 
     /// Returns a copy of a buffer's page.
     ///
+    /// When a compression hook is installed the page is decompressed, and when
+    /// checksums are enabled the result is verified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Corrupt`] for an out-of-range id, a failed
+    /// decompression or a bad checksum.
+    pub fn page(&self, id: BufferId) -> Result<Page, StorageError> {
+        let codec = *self.codec.read();
+        let checksums = *self.checksums.read();
+        let inner = self.buffer(id)?;
+        let slot = &inner.slots[id.slot];
+        let page = match &slot.compressed {
+            Some(bytes) => {
+                let codec = codec.ok_or_else(|| {
+                    StorageError::Corrupt(format!(
+                        "buffer {} holds compressed bytes without a codec",
+                        id.slot
+                    ))
+                })?;
+                Page::from_bytes(&codec.decompress(bytes)?)?
+            }
+            None => slot.page.clone(),
+        };
+        if checksums == Checksums::On && !page.verify_checksum() {
+            return Err(StorageError::Corrupt(format!(
+                "buffer {} failed its page checksum",
+                id.slot
+            )));
+        }
+        Ok(page)
+    }
+
+    /// Returns the stored compressed length of a buffer, if it is compressed.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
-    pub fn page(&self, id: BufferId) -> Result<Page, StorageError> {
+    pub fn compressed_len(&self, id: BufferId) -> Result<Option<usize>, StorageError> {
         let inner = self.buffer(id)?;
-        Ok(inner.slots[id.slot].page.clone())
+        Ok(inner.slots[id.slot].compressed.as_ref().map(Vec::len))
+    }
+
+    #[cfg(test)]
+    fn corrupt_compressed(&self, id: BufferId) {
+        let mut inner = self.buffer(id).unwrap();
+        if let Some(bytes) = inner.slots[id.slot].compressed.as_mut() {
+            bytes[0] ^= 0xFF;
+        }
+    }
+
+    #[cfg(test)]
+    fn corrupt_page(&self, id: BufferId) {
+        let mut inner = self.buffer(id).unwrap();
+        let last = crate::page::PAGE_SIZE - 1;
+        inner.slots[id.slot].page.as_bytes_mut()[last] ^= 0xFF;
     }
 
     /// Runs `f` on a buffer's page while the shard latch is held.
@@ -721,6 +1024,24 @@ impl BufferPool {
             flushed += self.flush_shard(shard, &mut writer, wal, failpoint.as_deref())?;
         }
         Ok(flushed)
+    }
+
+    /// Flushes every dirty buffer into `relation` through an [`AsyncIo`]
+    /// engine.
+    ///
+    /// Each page keeps its pin until its submission completes. When
+    /// `io_uring` is unavailable the engine writes synchronously, so the
+    /// on-disk result is identical.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the relation, WAL or async-I/O error.
+    pub fn flush_async(
+        &self,
+        relation: &mut RelationFile,
+        io: &mut AsyncIo,
+    ) -> Result<usize, StorageError> {
+        self.flush(|tag, page| relation.write_block_async(tag.block, page, io))
     }
 
     /// Flushes every dirty buffer, then records the redo LSN.
@@ -992,14 +1313,17 @@ fn prepare_wal(
 #[cfg(test)]
 mod tests {
     use super::{
-        BufferPool, BufferPoolConfig, BufferStats, BufferTag, MemoryAdviceOutcome, Shard,
-        USAGE_MAX, apply_memory_advice,
+        BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checksums, MemoryAdviceOutcome,
+        PrefetchPolicy, Shard, USAGE_MAX, apply_memory_advice,
     };
+    use crate::async_io::AsyncIo;
     use crate::error::StorageError;
-    use crate::page::Page;
+    use crate::page::{Page, PageCodec};
+    use crate::smgr::{CacheAdvice, RelationFile};
     use crate::test_support::TempDir;
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::fd::AsRawFd;
+    use std::sync::Arc;
 
     fn tag(block: u32) -> BufferTag {
         BufferTag::new(1, block)
@@ -1500,5 +1824,248 @@ mod tests {
     fn shards_are_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<Shard>(), 64);
         assert_eq!(std::mem::size_of::<Shard>() % 64, 0);
+    }
+
+    fn test_compress(bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        let mut encoded = vec![0xAB];
+        encoded.extend_from_slice(bytes);
+        Ok(encoded)
+    }
+
+    fn test_decompress(bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        match bytes.split_first() {
+            Some((0xAB, rest)) => Ok(rest.to_vec()),
+            _ => Err(StorageError::Corrupt(
+                "compressed page is missing its marker".into(),
+            )),
+        }
+    }
+
+    fn test_codec() -> PageCodec {
+        PageCodec::new(test_compress, test_decompress)
+    }
+
+    fn retry<T>(mut op: impl FnMut() -> Result<T, StorageError>) -> T {
+        loop {
+            match op() {
+                Ok(value) => return value,
+                Err(StorageError::OutOfBuffers) => std::thread::yield_now(),
+                Err(err) => panic!("unexpected pool error: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn prefetch_off_records_nothing() {
+        let pool = BufferPool::new(8);
+        assert_eq!(pool.prefetch_policy(), PrefetchPolicy::Off);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert!(pool.prefetch_requests().is_empty());
+        assert_eq!(pool.prefetch_advice(), None);
+    }
+
+    #[test]
+    fn prefetch_willneed_records_the_next_block() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.prefetch_requests(), vec![tag(1)]);
+        assert_eq!(pool.prefetch_advice(), Some(CacheAdvice::WillNeed));
+    }
+
+    #[test]
+    fn prefetch_sequential_records_two_blocks() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::Sequential);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.prefetch_requests(), vec![tag(1), tag(2)]);
+        assert_eq!(pool.prefetch_advice(), Some(CacheAdvice::Sequential));
+        assert_eq!(PrefetchPolicy::Sequential.lookahead(), 2);
+    }
+
+    #[test]
+    fn read_ahead_loads_recorded_pages() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert!(!pool.contains(tag(1)));
+        assert_eq!(pool.read_ahead(load).unwrap(), 1);
+        assert!(pool.contains(tag(1)));
+        assert!(pool.prefetch_requests().is_empty());
+    }
+
+    #[test]
+    fn async_read_ahead_loads_pages() {
+        let dir = TempDir::new("async_read_ahead");
+        let path = dir.join("rel");
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(9);
+        let mut relation = RelationFile::create(&path).unwrap();
+        relation.extend_to(2).unwrap();
+        relation.write_block(1, &page).unwrap();
+        relation.fsync().unwrap();
+
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.prefetch_requests(), vec![tag(1)]);
+
+        let mut io = AsyncIo::new(8);
+        assert_eq!(pool.read_ahead_async(&mut relation, &mut io).unwrap(), 1);
+        assert!(pool.contains(tag(1)));
+        let id = pool
+            .read(tag(1), |_| panic!("page was prefetched"))
+            .unwrap();
+        assert_eq!(pool.page(id).unwrap().prune_xid(), 9);
+        pool.unpin(id).unwrap();
+    }
+
+    #[test]
+    fn checksums_on_roundtrip_and_detect_corruption() {
+        let pool = BufferPool::new(8);
+        assert_eq!(pool.checksums(), Checksums::Off);
+        pool.set_checksums(Checksums::On);
+        let mut page = Page::new();
+        page.init();
+        page.insert_item(b"checksummed").unwrap();
+        let id = pool.write(tag(0), page).unwrap();
+        assert!(pool.page(id).unwrap().verify_checksum());
+
+        pool.corrupt_page(id);
+        assert!(matches!(pool.page(id), Err(StorageError::Corrupt(_))));
+        pool.unpin(id).unwrap();
+    }
+
+    #[test]
+    fn checksums_off_accepts_a_corrupt_page() {
+        let pool = BufferPool::new(8);
+        let mut page = Page::new();
+        page.init();
+        let id = pool.write(tag(0), page).unwrap();
+        pool.corrupt_page(id);
+        assert!(pool.page(id).is_ok());
+        pool.unpin(id).unwrap();
+    }
+
+    #[test]
+    fn compression_roundtrip_through_the_pool() {
+        let pool = BufferPool::new(8);
+        assert!(pool.page_codec().is_none());
+        pool.set_page_codec(Some(test_codec()));
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(42);
+        let id = pool.write(tag(0), page.clone()).unwrap();
+        assert!(pool.compressed_len(id).unwrap().is_some());
+        let decoded = pool.page(id).unwrap();
+        assert_eq!(decoded.prune_xid(), 42);
+        assert_eq!(decoded.as_bytes(), page.as_bytes());
+        pool.unpin(id).unwrap();
+    }
+
+    #[test]
+    fn compression_detects_corrupt_bytes() {
+        let pool = BufferPool::new(8);
+        pool.set_page_codec(Some(test_codec()));
+        let mut page = Page::new();
+        page.init();
+        let id = pool.write(tag(0), page).unwrap();
+        pool.corrupt_compressed(id);
+        assert!(matches!(pool.page(id), Err(StorageError::Corrupt(_))));
+        pool.unpin(id).unwrap();
+    }
+
+    #[test]
+    fn async_flush_matches_sync_flush() {
+        let dir = TempDir::new("async_flush");
+        let async_path = dir.join("async_rel");
+        let sync_path = dir.join("sync_rel");
+        let async_pool = BufferPool::new(8);
+        let sync_pool = BufferPool::new(8);
+        for block in 0..3 {
+            let mut page = Page::new();
+            page.init();
+            page.set_prune_xid(block + 1);
+            let id = async_pool
+                .write(BufferTag::new(1, block), page.clone())
+                .unwrap();
+            async_pool.unpin(id).unwrap();
+            let id = sync_pool.write(BufferTag::new(1, block), page).unwrap();
+            sync_pool.unpin(id).unwrap();
+        }
+        let mut async_relation = RelationFile::create(&async_path).unwrap();
+        let mut sync_relation = RelationFile::create(&sync_path).unwrap();
+        let mut io = AsyncIo::new(8);
+        let async_count = async_pool
+            .flush_async(&mut async_relation, &mut io)
+            .unwrap();
+        let sync_count = sync_pool
+            .flush(|tag, page| sync_relation.write_block(tag.block, page))
+            .unwrap();
+        assert_eq!(async_count, 3);
+        assert_eq!(sync_count, 3);
+        async_relation.fsync().unwrap();
+        sync_relation.fsync().unwrap();
+        assert_eq!(
+            std::fs::read(&async_path).unwrap(),
+            std::fs::read(&sync_path).unwrap()
+        );
+        assert!(io.submissions() + io.fallbacks() >= 3);
+    }
+
+    #[test]
+    fn async_flush_uses_the_synchronous_fallback() {
+        let dir = TempDir::new("async_flush_fallback");
+        let path = dir.join("rel");
+        let pool = BufferPool::new(4);
+        let id = pool.write(tag(0), dirty_page(5)).unwrap();
+        pool.unpin(id).unwrap();
+        let mut relation = RelationFile::create(&path).unwrap();
+        let mut io = AsyncIo::synchronous();
+        assert_eq!(pool.flush_async(&mut relation, &mut io).unwrap(), 1);
+        relation.fsync().unwrap();
+        assert!(io.fallbacks() >= 1);
+        assert_eq!(io.submissions(), 0);
+    }
+
+    #[test]
+    fn concurrent_checksummed_reads_and_writes() {
+        const THREADS: usize = 8;
+        const ITERATIONS: u32 = 200;
+        let pool = Arc::new(BufferPool::new(64));
+        pool.set_checksums(Checksums::On);
+        let relations = distinct_relations(&BufferPool::new(64), THREADS);
+        std::thread::scope(|scope| {
+            for &relation in relations.iter().take(THREADS) {
+                let pool = Arc::clone(&pool);
+                scope.spawn(move || {
+                    let tag = BufferTag::new(relation, 0);
+                    for step in 0..ITERATIONS {
+                        let mut page = Page::new();
+                        page.init();
+                        page.set_prune_xid(step + 1);
+                        let expected = page.clone();
+                        let id = retry(|| pool.write(tag, page.clone()));
+                        pool.unpin(id).unwrap();
+                        let id = retry(|| {
+                            pool.read(tag, |_| {
+                                let mut page = expected.clone();
+                                page.update_checksum();
+                                Ok(page)
+                            })
+                        });
+                        assert_eq!(pool.page(id).unwrap().prune_xid(), step + 1);
+                        pool.unpin(id).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(pool.stats().writes >= (THREADS as u64) * u64::from(ITERATIONS));
     }
 }

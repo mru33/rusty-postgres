@@ -279,6 +279,7 @@ define_keywords! {
     List => "LIST",
     Locked => "LOCKED",
     Materialized => "MATERIALIZED",
+    Merge => "MERGE",
     Next => "NEXT",
     Nowait => "NOWAIT",
     Of => "OF",

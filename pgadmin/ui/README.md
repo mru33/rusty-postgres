@@ -46,7 +46,8 @@ header so they can be cancelled individually.
 
 - `/login` - session form
 - `/dashboard` - connections, running queries, sessions, last error, service,
-  database, uptime and version cards; auto-refresh with a configurable interval
+  database, uptime and version cards; auto-refresh with a configurable interval;
+  Prometheus `/metrics` mini-dashboard with SVG sparklines and a duration histogram
 - `/workbench` - object browser, multi-tab SQL editor, history, saved queries and
   results grid
 - `/erd` - SVG ER diagram: tables from `pg_catalog`, foreign-key lines, draggable
@@ -57,8 +58,16 @@ header so they can be cancelled individually.
   interval and `pg_terminate_backend` action
 - `/profiles` - connection profiles: create, edit, delete (confirmation),
   test connection, connect/disconnect
+- `/users` - admin-only user administration: create, rename, role changes,
+  password reset, enable/disable and delete with confirmation
+- `/audit` - admin-only audit log with pagination, event/user/time filters,
+  auto-refresh toggle and CSV export
 - `/settings` - theme, page size, editor font size and refresh interval
 - `/**` - 404 page
+
+Users and audit routes are guarded by `adminGuard` and hidden from the sidebar
+for non-admins. A `401`/`403` response triggers a toast and redirect through
+`authErrorInterceptor`.
 
 ## State design
 
@@ -83,6 +92,12 @@ All state is signals-based:
 - `SettingsStore` - theme, result page size, editor font size and refresh
   interval, persisted to `localStorage` and applied through CSS variables.
 - `SavedQueriesStore` - named snippets persisted to `localStorage`.
+- `UsersStore` - admin user list plus create/rename/role/enabled/password/delete
+  mutations driven by server responses and a shared error signal.
+- `AuditStore` - audit page entries, total/offset/limit, filter signals
+  (event class, user, time range) and a filtered-page CSV export.
+- `SessionService` - authenticated flag plus the signed-in `AdminUser`, with
+  `role`/`isAdmin` computed signals used by guards and the shell.
 - `ToastService` - notification queue with a signal-held timer registry.
 - Components use `input()`/`output()`/`model()` signals; `ResultGrid` derives
   filtered, sorted and paginated rows with `computed`.
@@ -110,6 +125,13 @@ All state is signals-based:
   errors are shown in the activity page.
 - Settings and saved queries are per-browser; the dark theme swaps the core CSS
   variables, while a few accent controls keep light surface colors.
+- `/api/audit` only supports offset/limit, so event/user/time filters apply to
+  the currently loaded page rather than the whole audit log.
+- Metric sparkline history is kept in memory for the last 24 dashboard
+  refreshes; only the current `/metrics` text is parsed on each refresh.
+- User changes invalidate server sessions. The UI refreshes its own session after
+  changing itself, while other open tabs are redirected to login on the next
+  `401`.
 
 ## Development
 
@@ -143,13 +165,14 @@ available.
 
 ```
 src/app/
-  core/          API client, stores (catalog/query/profiles/erd/backup/activity/
-                 settings/saved queries/toasts), guard, models, utilities
+  core/          API client, stores (catalog/query/profiles/users/audit/erd/
+                 backup/activity/settings/saved queries/toasts), guards,
+                 interceptor, models, metrics/query utilities
   components/    object browser, SQL editor, result grid, query error/history,
                  saved queries, profile list/form, connection picker, status bar,
                  toast host
   pages/         login, dashboard, workbench, erd, backup, activity, profiles,
-                 settings, not-found
-  app.ts         shell: sidebar, breadcrumbs, theme toggle, session controls
+                 users, audit, settings, not-found
+  app.ts         shell: role-aware sidebar, breadcrumbs, theme toggle, session
   app.routes.ts  guarded routes and 404
 ```

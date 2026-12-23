@@ -943,7 +943,12 @@ impl Parser<'_> {
     fn parse_get_diagnostics(&mut self) -> Result<Stmt> {
         let start = self.position();
         self.expect_word("get")?;
-        self.eat_word("current");
+        let stacked = if self.eat_word("stacked") {
+            true
+        } else {
+            self.eat_word("current");
+            false
+        };
         self.expect_word("diagnostics")?;
         let mut items = Vec::new();
         loop {
@@ -979,6 +984,7 @@ impl Parser<'_> {
         self.expect_semicolon()?;
         Ok(Stmt::GetDiagnostics {
             items,
+            stacked,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
         })
     }

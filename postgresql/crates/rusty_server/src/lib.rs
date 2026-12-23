@@ -35,6 +35,20 @@
 //! - [`state`] holds per-session state.
 //! - [`version`] centralizes version strings.
 //!
+//! ## System catalogs
+//!
+//! The `pg_catalog` relations stored by `rusty_catalog` are registered as
+//! ordinary queryable heap relations, so `FROM pg_class` resolves through the
+//! implicit `pg_catalog` search-path entry. `CREATE TABLE`, `CREATE INDEX` and
+//! `DROP INDEX` write or remove the matching `pg_class`, `pg_attribute` and
+//! `pg_index` rows inside the statement's transaction, and reads in the same
+//! transaction see them through the command-id rules. Direct `INSERT`,
+//! `UPDATE` and `DELETE` on system catalogs are rejected with `42501`.
+//!
+//! A few columns that `psql` reads (such as `pg_attribute.atthasdef` and
+//! `pg_database.datcollate`) are supplied as compatibility attributes by the
+//! scan layer when the stored system relation definition does not carry them.
+//!
 //! ## Table access methods
 //!
 //! `rustycolumnar` is the default, per ADR-0003. Both access methods share the

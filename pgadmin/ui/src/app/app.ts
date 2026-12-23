@@ -26,6 +26,8 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
   activity: 'Server activity',
   profiles: 'Connections',
   settings: 'Settings',
+  users: 'Users',
+  audit: 'Audit log',
   login: 'Sign in',
 };
 

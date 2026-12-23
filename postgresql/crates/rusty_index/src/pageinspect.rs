@@ -37,6 +37,8 @@ pub const FLAG_BUCKET: u16 = 1 << 6;
 pub const FLAG_OVERFLOW: u16 = 1 << 7;
 /// The item belongs to a free page.
 pub const FLAG_FREE: u16 = 1 << 8;
+/// The leaf posting carries an `INCLUDE` payload.
+pub const FLAG_PAYLOAD: u16 = 1 << 9;
 
 /// A decoded page header.
 #[derive(Debug, Clone, PartialEq, Eq)]

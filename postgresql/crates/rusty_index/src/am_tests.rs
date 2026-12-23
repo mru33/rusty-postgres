@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::layout;
 use crate::{
-    ArrayOps, BTreeIndex, BrinIndex, GinIndex, GinQuery, GistIndex, HashIndex, IndexAm, IndexError,
-    IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey, PointBoxOpClass, RangeKey,
-    RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid, range_query, spgist_query,
+    ArrayOps, BTreeIndex, BrinIndex, BuildState, GinIndex, GinQuery, GistIndex, HashIndex, IndexAm,
+    IndexError, IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey, PointBoxOpClass,
+    RangeKey, RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid, range_query,
+    spgist_query,
 };
 
 struct TempDir {
@@ -1667,4 +1668,220 @@ fn pageinspect_spgist_decodes_inner_nodes() {
     let items = index.index_items(root).unwrap();
     assert!(!items.is_empty());
     assert!(items.iter().all(|item| item.3 == crate::FLAG_INTERNAL));
+}
+
+#[test]
+fn payload_roundtrip_and_index_only_retrieval() {
+    let (_dir, mut index) = new_index("payload_roundtrip", false);
+    index
+        .insert_with_payload(b"k", Tid::new(2), b"second")
+        .unwrap();
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"first")
+        .unwrap();
+    assert_eq!(index.search(b"k").unwrap(), vec![Tid::new(1), Tid::new(2)]);
+    assert_eq!(
+        index.search_payloads(b"k").unwrap(),
+        vec![
+            (Tid::new(1), Some(b"first".to_vec())),
+            (Tid::new(2), Some(b"second".to_vec())),
+        ]
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn payload_entries_without_payload_report_none() {
+    let (_dir, mut index) = new_index("payload_none", false);
+    index.insert(b"k", Tid::new(1)).unwrap();
+    index
+        .insert_with_payload(b"k", Tid::new(2), b"payload")
+        .unwrap();
+    assert_eq!(
+        index.search_payloads(b"k").unwrap(),
+        vec![
+            (Tid::new(1), None),
+            (Tid::new(2), Some(b"payload".to_vec()))
+        ]
+    );
+}
+
+#[test]
+fn index_only_scan_uses_the_visibility_hook() {
+    let (_dir, mut index) = new_index("payload_visibility", false);
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"one")
+        .unwrap();
+    index
+        .insert_with_payload(b"k", Tid::new(2), b"two")
+        .unwrap();
+    let entries = index
+        .search_index_only(b"k", |tid| tid == Tid::new(1))
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(!entries[0].heap_fetch);
+    assert!(entries[1].heap_fetch);
+    assert_eq!(entries[0].payload.as_deref(), Some(b"one".as_slice()));
+}
+
+#[test]
+fn payload_delete_keeps_the_posting_aligned() {
+    let (_dir, mut index) = new_index("payload_delete", false);
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"one")
+        .unwrap();
+    index
+        .insert_with_payload(b"k", Tid::new(2), b"two")
+        .unwrap();
+    assert!(index.delete(b"k", Tid::new(1)).unwrap());
+    assert_eq!(
+        index.search_payloads(b"k").unwrap(),
+        vec![(Tid::new(2), Some(b"two".to_vec()))]
+    );
+    assert!(index.delete(b"k", Tid::new(2)).unwrap());
+    assert!(index.search(b"k").unwrap().is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn payload_survives_reopen() {
+    let dir = TempDir::new("payload_reopen");
+    let path = dir.join("idx");
+    {
+        let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+        index
+            .insert_with_payload(b"k", Tid::new(9), b"persisted")
+            .unwrap();
+        index.check().unwrap();
+    }
+    let mut index: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    assert_eq!(
+        index.search_payloads(b"k").unwrap(),
+        vec![(Tid::new(9), Some(b"persisted".to_vec()))]
+    );
+}
+
+#[test]
+fn oversized_payload_is_rejected() {
+    let (_dir, mut index) = new_index("payload_too_large", false);
+    let payload = vec![0u8; MAX_KEY_SIZE + 1];
+    assert!(matches!(
+        index.insert_with_payload(b"k", Tid::new(1), &payload),
+        Err(IndexError::KeyTooLarge { .. })
+    ));
+}
+
+#[test]
+fn pageinspect_marks_payload_items() {
+    let (_dir, mut index) = new_index("payload_pageinspect", false);
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"value")
+        .unwrap();
+    let items = index.index_items(index.root_block()).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].3 & crate::FLAG_PAYLOAD != 0);
+    assert!(items[0].3 & crate::FLAG_LEAF != 0);
+}
+
+#[test]
+fn fresh_index_is_valid() {
+    let (_dir, index) = new_index("build_fresh", false);
+    assert_eq!(index.build_state(), BuildState::Valid);
+}
+
+#[test]
+fn build_state_persists_across_reopen() {
+    let dir = TempDir::new("build_reopen");
+    let path = dir.join("idx");
+    {
+        let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+        index.begin_build().unwrap();
+        assert_eq!(index.build_state(), BuildState::Building);
+    }
+    let index: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    assert_eq!(index.build_state(), BuildState::Building);
+}
+
+#[test]
+fn incomplete_build_is_rejected_by_validate() {
+    let (_dir, mut index) = new_index("build_incomplete", false);
+    index.begin_build().unwrap();
+    assert!(matches!(index.validate(), Err(IndexError::Corrupt(_))));
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.message.contains("build state"))
+    );
+}
+
+#[test]
+fn resumable_build_finishes_and_validates_across_reopen() {
+    let dir = TempDir::new("build_resume");
+    let path = dir.join("idx");
+    let entries: Vec<(Vec<u8>, Tid)> = (0..10u32)
+        .map(|number| (key(number), Tid::new(u64::from(number))))
+        .collect();
+    {
+        let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+        index.begin_build().unwrap();
+        index.insert(&key(0), Tid::new(0)).unwrap();
+    }
+    let mut index: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    assert_eq!(index.build_state(), BuildState::Building);
+    assert_eq!(index.resume_build(&entries).unwrap(), 9);
+    index.finish_build().unwrap();
+    assert_eq!(index.build_state(), BuildState::Ready);
+    index.validate().unwrap();
+    assert_eq!(index.build_state(), BuildState::Valid);
+    for (key, tid) in &entries {
+        assert_eq!(index.search(key).unwrap(), vec![*tid]);
+    }
+}
+
+#[test]
+fn ready_build_is_detected_until_validated() {
+    let (_dir, mut index) = new_index("build_ready", false);
+    index.begin_build().unwrap();
+    index.insert(b"a", Tid::new(1)).unwrap();
+    index.finish_build().unwrap();
+    assert_eq!(index.build_state(), BuildState::Ready);
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    index.validate().unwrap();
+    assert_eq!(index.build_state(), BuildState::Valid);
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn amcheck_reports_corrupted_payload_length() {
+    let (_dir, mut index) = new_index("payload_corrupt", false);
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"value")
+        .unwrap();
+    let root = index.root_block();
+    let mut page = index.store.read(root).unwrap();
+    let header = layout::read_header(&page).unwrap();
+    let mut corrupt = Vec::new();
+    corrupt.extend_from_slice(&1u16.to_le_bytes());
+    corrupt.push(b'k');
+    corrupt.extend_from_slice(&1u32.to_le_bytes());
+    corrupt.push(1);
+    corrupt.push(100);
+    layout::rebuild(&mut page, &header, &[corrupt]).unwrap();
+    index.store.write(root, &mut page).unwrap();
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    assert_eq!(report.errors[0].block, Some(root));
+}
+
+#[test]
+fn bulk_build_marks_the_index_valid() {
+    let (_dir, mut index) = new_index("build_bulk", false);
+    index.begin_build().unwrap();
+    let entries = vec![(key(1), Tid::new(1)), (key(2), Tid::new(2))];
+    index.bulk_build(&entries).unwrap();
+    assert_eq!(index.build_state(), BuildState::Valid);
 }

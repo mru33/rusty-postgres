@@ -28,12 +28,13 @@ use crate::plan::{
     AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, HashAggregate, HashJoin,
     IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, NestedLoopJoin, NodeStats, Plan,
     PlanColumn, Project, ResultPlan, SeqScan, SetOpPlan, Sort, SubPlan, SubqueryScan, Unique,
-    UpdatePlan, ValuesPlan, concat_schema, schema_width,
+    UpdatePlan, ValuesPlan, WindowAggPlan, WindowFuncPlan, concat_schema, schema_width,
 };
 use crate::query::{
     AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
     InsertSource, JoinTree, JoinType, OpKind, Query, RangeTblEntry, SelectQuery, SortGroupClause,
-    TargetEntry, UpdateQuery, Var,
+    TargetEntry, UpdateQuery, Var, WindowFrame, WindowFrameExclusion, WindowFrameMode,
+    WindowFuncExpr,
 };
 
 /// A planner bound to one catalog and cost model.
@@ -160,6 +161,9 @@ impl<'a> Planner<'a> {
         }
 
         plan = self.plan_aggregation(plan, query);
+
+        let windows = collect_window_functions(query);
+        plan = self.plan_windows(plan, &windows);
 
         if query.distinct && query.distinct_on.is_empty() {
             plan = self.plan_distinct(plan, &query.target_list);
@@ -1117,6 +1121,10 @@ impl<'a> Planner<'a> {
             return plan;
         }
 
+        if !query.grouping_sets.is_empty() {
+            return self.plan_grouping_sets(plan, query, &aggregates);
+        }
+
         let groups = if query.group_by.is_empty() {
             1.0
         } else {
@@ -1145,6 +1153,148 @@ impl<'a> Planner<'a> {
             Some(having) => apply_filters(plan, vec![having.clone()], &self.model),
             None => plan,
         }
+    }
+
+    /// Plans an explicit list of grouping sets as one aggregate per set,
+    /// combined with `Append` when there is more than one set.
+    fn plan_grouping_sets(&self, input: Plan, query: &SelectQuery, aggregates: &[Expr]) -> Plan {
+        let mut inputs = Vec::with_capacity(query.grouping_sets.len());
+        let mut total_rows = 0.0;
+        let mut extra_cost = 0.0;
+        for set in &query.grouping_sets {
+            let groups = if set.is_empty() {
+                1.0
+            } else {
+                estimate_groups(input.rows(), set.len())
+            };
+            let cost =
+                self.model
+                    .hash_aggregate(input.cost(), input.rows(), groups, aggregates.len());
+            extra_cost += cost.total - input.cost().total;
+            total_rows += groups;
+            let mut schema: Vec<PlanColumn> = set
+                .iter()
+                .map(|expr| PlanColumn::new(expr_label(expr), expr.expr_type()))
+                .collect();
+            for aggregate in aggregates {
+                schema.push(PlanColumn::new(
+                    expr_label(aggregate),
+                    aggregate.expr_type(),
+                ));
+            }
+            let width = schema_width(&schema).max(1);
+            inputs.push(Plan::HashAggregate(HashAggregate {
+                input: Box::new(input.clone()),
+                group_by: set.clone(),
+                aggregates: aggregates.to_vec(),
+                schema,
+                stats: NodeStats::new(cost, groups, width),
+            }));
+        }
+
+        let mut plan = if inputs.len() == 1 {
+            inputs.remove(0)
+        } else {
+            let mut schema: Vec<PlanColumn> = query
+                .group_by
+                .iter()
+                .map(|expr| PlanColumn::new(expr_label(expr), expr.expr_type()))
+                .collect();
+            for aggregate in aggregates {
+                schema.push(PlanColumn::new(
+                    expr_label(aggregate),
+                    aggregate.expr_type(),
+                ));
+            }
+            let width = schema_width(&schema).max(1);
+            let cost = Cost::new(input.cost().startup, input.cost().total + extra_cost);
+            Plan::Append(AppendPlan {
+                inputs,
+                schema,
+                stats: NodeStats::new(cost, total_rows, width),
+            })
+        };
+
+        if let Some(having) = &query.having {
+            plan = apply_filters(plan, vec![having.clone()], &self.model);
+        }
+        plan
+    }
+
+    fn plan_windows(&self, mut plan: Plan, windows: &[WindowFuncExpr]) -> Plan {
+        if windows.is_empty() {
+            return plan;
+        }
+        let mut groups: Vec<WindowGroup> = Vec::new();
+        for window in windows {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                group.partition_by == window.partition_by
+                    && group.order_by == window.order_by
+                    && group.frame == window.frame
+            }) {
+                group.functions.push(window.clone());
+            } else {
+                groups.push(WindowGroup {
+                    partition_by: window.partition_by.clone(),
+                    order_by: window.order_by.clone(),
+                    frame: window.frame.clone(),
+                    functions: vec![window.clone()],
+                });
+            }
+        }
+
+        for WindowGroup {
+            partition_by,
+            order_by,
+            frame,
+            functions,
+        } in groups
+        {
+            let mut sort_keys: Vec<SortGroupClause> = partition_by
+                .iter()
+                .map(|expr| SortGroupClause {
+                    expr: expr.clone(),
+                    ascending: true,
+                    nulls_first: false,
+                })
+                .collect();
+            sort_keys.extend(order_by.clone());
+            if !sort_keys.is_empty()
+                && !crate::index::pathkeys_satisfy(&plan.pathkeys(), &sort_keys)
+            {
+                plan = self.plan_sort(plan, &sort_keys);
+            }
+
+            let mut schema = plan.schema().to_vec();
+            let mut planned_functions = Vec::with_capacity(functions.len());
+            for function in &functions {
+                schema.push(PlanColumn::new(&function.name, function.result_type));
+                planned_functions.push(WindowFuncPlan {
+                    name: function.name.clone(),
+                    args: function.args.clone(),
+                    star: function.star,
+                    frame: function.frame.clone(),
+                    result_type: function.result_type,
+                });
+            }
+            let width = schema_width(&schema).max(1);
+            let rows = plan.rows();
+            let cost = self.model.window_agg(
+                plan.cost(),
+                rows,
+                planned_functions.len(),
+                frame_cost_factor(&frame),
+            );
+            plan = Plan::WindowAgg(WindowAggPlan {
+                input: Box::new(plan),
+                partition_by,
+                order_by,
+                functions: planned_functions,
+                schema,
+                stats: NodeStats::new(cost, rows, width),
+            });
+        }
+        plan
     }
 
     fn plan_distinct(&self, plan: Plan, target_list: &[TargetEntry]) -> Plan {
@@ -1352,6 +1502,14 @@ pub fn plan_query(query: &Query, catalog: &Catalog) -> Result<Plan, PlannerError
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Window functions that share partition keys, ordering and frame.
+struct WindowGroup {
+    partition_by: Vec<Expr>,
+    order_by: Vec<SortGroupClause>,
+    frame: WindowFrame,
+    functions: Vec<WindowFuncExpr>,
+}
 
 struct WhereParts {
     scan_filters: BTreeMap<usize, Vec<Expr>>,
@@ -1586,6 +1744,37 @@ fn distinct_sort_keys(query: &SelectQuery) -> Vec<crate::query::SortGroupClause>
 const DISABLE_PATH_COST: f64 = 1.0e10;
 
 /// Columns referenced by a query, as `(range-table index, attribute number)`.
+/// Every window function in the query's select list, `ORDER BY` and
+/// `DISTINCT ON` expressions, without duplicates.
+fn collect_window_functions(query: &SelectQuery) -> Vec<WindowFuncExpr> {
+    let mut windows = Vec::new();
+    for entry in &query.target_list {
+        entry.expr.collect_windows(&mut windows);
+    }
+    for clause in &query.sort_clause {
+        clause.expr.collect_windows(&mut windows);
+    }
+    for expr in &query.distinct_on {
+        expr.collect_windows(&mut windows);
+    }
+    windows
+}
+
+/// Rough per-row cost factor for a window frame.
+fn frame_cost_factor(frame: &WindowFrame) -> f64 {
+    let mode = match frame.mode {
+        WindowFrameMode::Rows => 1.0,
+        WindowFrameMode::Range => 2.0,
+        WindowFrameMode::Groups => 2.5,
+    };
+    let exclusion = if frame.exclusion == WindowFrameExclusion::NoOthers {
+        0.0
+    } else {
+        0.5
+    };
+    mode + exclusion
+}
+
 fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
     let mut vars = Vec::new();
     for entry in &query.target_list {

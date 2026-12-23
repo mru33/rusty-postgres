@@ -4,7 +4,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use rusty_wal::waldump::waldump;
+use rusty_wal::waldump::waldump_decoded;
 use rusty_wal::{DEFAULT_SEGMENT_SIZE, Lsn, TimelineId};
 
 fn parse_lsn(text: &str) -> Option<Lsn> {
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         eprintln!("usage: rusty_waldump <wal-dir> [start-lsn] [end-lsn]");
         return ExitCode::FAILURE;
     }
-    match waldump(
+    match waldump_decoded(
         Path::new(&dir),
         TimelineId::FIRST,
         DEFAULT_SEGMENT_SIZE,

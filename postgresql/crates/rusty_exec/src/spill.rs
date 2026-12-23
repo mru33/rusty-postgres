@@ -240,6 +240,10 @@ fn encode_datum(value: &Datum, out: &mut Vec<u8>) {
             out.push(27);
             encode_text(value.as_str(), out);
         }
+        Datum::JsonPath(value) => {
+            out.push(28);
+            encode_text(&value.to_string(), out);
+        }
         Datum::Range(_) | Datum::Multirange(_) => out.push(22),
     }
 }
@@ -293,6 +297,7 @@ fn decode_datum(cursor: &mut Cursor<&[u8]>) -> io::Result<Datum> {
         25 => Datum::TsQuery(read_text(cursor)?.parse().map_err(invalid)?),
         26 => Datum::Money(Money::from_cents(i64::from_le_bytes(read_array(cursor)?))),
         27 => Datum::Xml(Xml::parse(&read_text(cursor)?).map_err(invalid)?),
+        28 => Datum::JsonPath(read_text(cursor)?.parse().map_err(invalid)?),
         22 => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

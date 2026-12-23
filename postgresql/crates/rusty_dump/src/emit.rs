@@ -424,11 +424,9 @@ fn header_sql(encoding: &str) -> String {
     format!(
         "--\n-- PostgreSQL database dump\n--\n\n\
          SET statement_timeout = 0;\n\
-         SET lock_timeout = 0;\n\
          SET client_encoding = {};\n\
          SET standard_conforming_strings = on;\n\
-         SELECT pg_catalog.set_config('search_path', '', false);\n\
-         SET check_function_bodies = false;\n\
+         SET search_path = '';\n\
          SET client_min_messages = warning;\n\n",
         quote_literal(encoding)
     )
@@ -903,17 +901,22 @@ fn plan_sequences(builder: &mut Builder<'_>, catalog: &Catalog) {
             .as_ref()
             .map(|owned| qualified_name(&owned.schema, &owned.table));
         let parameters = &sequence.parameters;
-        let mut sql = format!("CREATE SEQUENCE {quoted}\n");
-        sql.push_str(&format!("    START WITH {}\n", parameters.start));
-        sql.push_str(&format!("    INCREMENT BY {}\n", parameters.increment));
-        sql.push_str(&format!("    MINVALUE {}\n", parameters.min));
-        sql.push_str(&format!("    MAXVALUE {}\n", parameters.max));
-        sql.push_str(&format!("    CACHE {}\n", parameters.cache));
-        sql.push_str(if parameters.cycle {
-            "    CYCLE;\n"
+        let mut sql = format!("CREATE SEQUENCE {quoted}");
+        if sequence.parameters_known {
+            sql.push('\n');
+            sql.push_str(&format!("    START WITH {}\n", parameters.start));
+            sql.push_str(&format!("    INCREMENT BY {}\n", parameters.increment));
+            sql.push_str(&format!("    MINVALUE {}\n", parameters.min));
+            sql.push_str(&format!("    MAXVALUE {}\n", parameters.max));
+            sql.push_str(&format!("    CACHE {}\n", parameters.cache));
+            sql.push_str(if parameters.cycle {
+                "    CYCLE;\n"
+            } else {
+                "    NO CYCLE;\n"
+            });
         } else {
-            "    NO CYCLE;\n"
-        });
+            sql.push_str(";\n");
+        }
         builder.entry_with_drop(
             EntryKind::Sequence,
             quoted.clone(),

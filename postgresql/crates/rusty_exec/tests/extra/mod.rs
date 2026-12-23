@@ -1,6 +1,11 @@
 //! Push pipeline and external-sort tests, included by `executor.rs`.
 
 use super::*;
+use rusty_exec::{TableCursor, TableProvider};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn push_rows(executor: &Executor, plan: &Plan) -> Vec<Vec<Datum>> {
     executor
@@ -274,4 +279,187 @@ fn hash_join_memory_limit_is_a_clean_error() {
         plan_error(&executor, &plan),
         ExecError::OutOfMemory { .. }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Metrics, cancellation and parallel scan
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyzed_execution_collects_node_metrics() {
+    let executor = executor();
+    let plan = filter(
+        scan(main_oid(), 1, &main_schema()),
+        compare(OpKind::Eq, var(1, 2, "grp", OID_TEXT), text_const("a")),
+        &main_schema(),
+    );
+    let (batches, analyzed) = executor.execute_analyzed(&plan).unwrap();
+    let rows: Vec<Vec<Datum>> = batches.iter().flat_map(Batch::rows).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(analyzed.total_rows, 2);
+    assert!(!analyzed.nodes.is_empty());
+    let text = analyzed.render();
+    assert!(text.contains("actual time="));
+    assert!(text.contains("loops=1"));
+    assert!(text.contains("Planning Time:"));
+    assert!(text.contains("Execution Time:"));
+    assert!(text.contains("Memory: peak"));
+}
+
+#[test]
+fn analyzed_sort_reports_memory_peak() {
+    let executor = executor();
+    let plan = sort(
+        scan(main_oid(), 1, &main_schema()),
+        vec![sort_key(var(1, 1, "id", OID_INT4), true, false)],
+        &main_schema(),
+    );
+    let (_, analyzed) = executor.execute_analyzed(&plan).unwrap();
+    assert!(analyzed.memory_peak > 0);
+    assert!(analyzed.nodes.iter().any(|node| node.memory_peak > 0));
+}
+
+#[test]
+fn cancelled_flag_stops_execution() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let mut executor = Executor::with_config(ExecConfig::default().with_cancel(Arc::clone(&flag)));
+    executor.add_in_memory_table(main_oid(), main_table());
+    let error = executor
+        .execute(&scan(main_oid(), 1, &main_schema()))
+        .unwrap_err();
+    assert!(matches!(&error, ExecError::Cancelled));
+    assert_eq!(error.sqlstate(), "57014");
+}
+
+/// A provider whose cursor flips a cancel flag after a few batches.
+struct CancellingProvider {
+    flag: Arc<AtomicBool>,
+    schema: Vec<PlanColumn>,
+    rows: Vec<Vec<Datum>>,
+    flip_after: usize,
+}
+
+struct CancellingCursor {
+    flag: Arc<AtomicBool>,
+    types: Vec<u32>,
+    rows: Vec<Vec<Datum>>,
+    position: usize,
+    batches: usize,
+    flip_after: usize,
+}
+
+impl TableProvider for CancellingProvider {
+    fn schema(&self) -> Vec<PlanColumn> {
+        self.schema.clone()
+    }
+
+    fn scan(&self, _batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
+        Ok(Box::new(CancellingCursor {
+            flag: Arc::clone(&self.flag),
+            types: self.schema.iter().map(|column| column.type_oid).collect(),
+            rows: self.rows.clone(),
+            position: 0,
+            batches: 0,
+            flip_after: self.flip_after,
+        }))
+    }
+}
+
+impl TableCursor for CancellingCursor {
+    fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        if self.position >= self.rows.len() {
+            return Ok(None);
+        }
+        let row = self.rows[self.position].clone();
+        self.position += 1;
+        self.batches += 1;
+        if self.batches >= self.flip_after {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+        Ok(Some(Batch::from_rows(&[row], &self.types)?))
+    }
+}
+
+#[test]
+fn cancellation_is_checked_between_batches() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut executor = Executor::with_config(ExecConfig::default().with_cancel(Arc::clone(&flag)));
+    executor.register_provider(
+        main_oid(),
+        CancellingProvider {
+            flag,
+            schema: main_schema(),
+            rows: main_rows(),
+            flip_after: 3,
+        },
+    );
+    let error = executor
+        .execute(&scan(main_oid(), 1, &main_schema()))
+        .unwrap_err();
+    assert!(matches!(error, ExecError::Cancelled));
+}
+
+fn wide_table() -> InMemoryTable {
+    let rows: Vec<Vec<Datum>> = (0..100)
+        .map(|index| {
+            vec![
+                Datum::Int4(index),
+                Datum::Text(format!("r{index}")),
+                Datum::Int4(index * 2),
+            ]
+        })
+        .collect();
+    InMemoryTable::from_rows(main_schema(), rows).unwrap()
+}
+
+fn parallel_executor(workers: usize, batch_size: usize) -> Executor {
+    let mut executor = Executor::with_config(
+        ExecConfig::with_batch_size(batch_size).with_parallel_workers(workers),
+    );
+    executor.add_in_memory_table(main_oid(), wide_table());
+    executor
+}
+
+#[test]
+fn parallel_scan_matches_serial_scan() {
+    let plan = scan(main_oid(), 1, &main_schema());
+    let serial = run(&parallel_executor(0, 10), &plan);
+    let parallel = run(&parallel_executor(4, 10), &plan);
+    assert_eq!(serial.len(), 100);
+    assert_eq!(serial, parallel);
+}
+
+#[test]
+fn parallel_scan_worker_counts_agree() {
+    let plan = scan(main_oid(), 1, &main_schema());
+    assert_eq!(
+        run(&parallel_executor(1, 10), &plan),
+        run(&parallel_executor(4, 10), &plan)
+    );
+}
+
+#[test]
+fn parallel_scan_with_ordering_is_deterministic() {
+    let plan = sort(
+        scan(main_oid(), 1, &main_schema()),
+        vec![sort_key(var(1, 3, "value", OID_INT4), false, true)],
+        &main_schema(),
+    );
+    assert_eq!(
+        run(&parallel_executor(0, 10), &plan),
+        run(&parallel_executor(4, 10), &plan)
+    );
+}
+
+#[test]
+fn parallel_scan_with_filter_matches() {
+    let plan = filter(
+        scan(main_oid(), 1, &main_schema()),
+        compare(OpKind::Gt, var(1, 1, "id", OID_INT4), int4_const(50)),
+        &main_schema(),
+    );
+    assert_eq!(
+        run(&parallel_executor(0, 10), &plan),
+        run(&parallel_executor(4, 10), &plan)
+    );
 }

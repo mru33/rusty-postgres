@@ -458,6 +458,21 @@ impl CostModel {
         Cost::new(input.startup, input.total + cpu)
     }
 
+    /// Costs a window aggregation.
+    ///
+    /// Each input row is charged `cpu_operator_cost` per window function,
+    /// scaled by `frame_factor`: a rough measure of how many peer rows a frame
+    /// must consider (`ROWS` is cheapest, `RANGE`/`GROUPS` cost more, and an
+    /// `EXCLUDE` clause adds to it).
+    #[must_use]
+    pub fn window_agg(&self, input: Cost, rows: f64, functions: usize, frame_factor: f64) -> Cost {
+        let cpu = rows.max(0.0)
+            * self.cpu_operator_cost
+            * functions.max(1) as f64
+            * (1.0 + frame_factor.max(0.0));
+        Cost::new(input.startup, input.total + cpu)
+    }
+
     /// Costs writing `rows` tuples into a relation.
     #[must_use]
     pub fn modify_table(&self, input: Cost, rows: f64) -> Cost {

@@ -179,8 +179,11 @@ pub struct Attribute {
     pub not_null: bool,
     /// Default expression as raw SQL text, or `None`.
     ///
-    /// The catalog stores the expression text; parsing and planning happen in
-    /// the SQL layer. PostgreSQL stores a parsed `pg_node_tree` instead.
+    /// This is a projection of the `pg_attrdef` row with the same
+    /// `(adrelid, adnum)` key: the expression lives in `pg_attrdef.adbin` and
+    /// is copied here when the catalog is loaded or changed. Parsing and
+    /// planning happen in the SQL layer; PostgreSQL also stores a parsed
+    /// `pg_node_tree` in `pg_attrdef`.
     pub default_expr: Option<String>,
     /// Attribute number (`attnum`): positive for user columns, negative for
     /// system columns.

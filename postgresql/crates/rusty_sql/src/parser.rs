@@ -158,6 +158,35 @@ impl Parser {
         }
     }
 
+    fn peek_word(&self) -> Option<String> {
+        match &self.peek().kind {
+            TokenKind::Ident(value) => Some(value.clone()),
+            TokenKind::Keyword(keyword) => Some(keyword.as_str().to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    fn check_word(&self, word: &str) -> bool {
+        self.peek_word().as_deref() == Some(word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.check_word(word) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<Token, ParseError> {
+        if self.check_word(word) {
+            Ok(self.advance())
+        } else {
+            Err(self.syntax_error())
+        }
+    }
+
     fn check_punct(&self, punct: Punct) -> bool {
         matches!(self.peek().kind, TokenKind::Punct(actual) if actual == punct)
     }
@@ -391,6 +420,7 @@ impl Parser {
             Some(Keyword::Insert) => Ok(Statement::Insert(self.parse_insert()?)),
             Some(Keyword::Update) => Ok(Statement::Update(self.parse_update()?)),
             Some(Keyword::Delete) => Ok(Statement::Delete(self.parse_delete()?)),
+            Some(Keyword::Merge) => Ok(Statement::Merge(self.parse_merge()?)),
             Some(Keyword::Create) => self.parse_create(start),
             Some(Keyword::Drop) => Ok(Statement::Drop(self.parse_drop(start)?)),
             Some(Keyword::Alter) => Ok(Statement::AlterTable(self.parse_alter_table(start)?)),
@@ -460,7 +490,7 @@ impl Parser {
             } else if self.check_keyword(Keyword::Fetch) {
                 let fetch_start = self.peek().span.start;
                 self.advance();
-                fetch = Some(self.parse_fetch_clause(fetch_start)?);
+                fetch = Some(Box::new(self.parse_fetch_clause(fetch_start)?));
             } else {
                 break;
             }
@@ -614,6 +644,12 @@ impl Parser {
                 delete.span = with_span.merge(delete.span);
                 delete.with = Some(with);
                 Ok(Statement::Delete(delete))
+            }
+            Some(Keyword::Merge) => {
+                let mut merge = self.parse_merge()?;
+                merge.span = with_span.merge(merge.span);
+                merge.with = Some(with);
+                Ok(Statement::Merge(merge))
             }
             None if self.check_punct(Punct::LeftParen) => {
                 Ok(Statement::Select(self.parse_select_stmt_with(Some(with))?))
@@ -1573,7 +1609,7 @@ impl Parser {
                 self.parse_interval_literal()
             }
             TokenKind::Ident(ref word)
-                if matches!(word.as_str(), "date" | "time" | "timestamp")
+                if matches!(word.as_str(), "date" | "time" | "timestamp" | "jsonpath")
                     && self.starts_typed_literal() =>
             {
                 self.parse_typed_literal()
@@ -1636,7 +1672,7 @@ impl Parser {
 
     fn starts_typed_literal(&self) -> bool {
         match self.peek().kind {
-            TokenKind::Ident(ref word) if word == "date" => {
+            TokenKind::Ident(ref word) if word == "date" || word == "jsonpath" => {
                 matches!(self.token_at(1).kind, TokenKind::String(_))
             }
             TokenKind::Ident(ref word) if word == "time" || word == "timestamp" => {
@@ -1785,6 +1821,21 @@ impl Parser {
     }
 
     fn parse_function_call(&mut self, name: ObjectName, start: usize) -> Result<Expr, ParseError> {
+        if name.parts.len() == 1 {
+            match name.parts[0].value.as_str() {
+                "json_exists" => {
+                    return self.parse_json_function(start, JsonFunctionKind::Exists);
+                }
+                "json_value" => {
+                    return self.parse_json_function(start, JsonFunctionKind::Value);
+                }
+                "json_query" => {
+                    return self.parse_json_function(start, JsonFunctionKind::Query);
+                }
+                "json_table" => return self.parse_json_table(start),
+                _ => {}
+            }
+        }
         self.expect_punct(Punct::LeftParen)?;
         let mut distinct = false;
         let mut star = false;
@@ -1844,6 +1895,222 @@ impl Parser {
                 span,
             }),
             span,
+        })
+    }
+
+    fn parse_json_function(
+        &mut self,
+        start: usize,
+        kind: JsonFunctionKind,
+    ) -> Result<Expr, ParseError> {
+        self.expect_punct(Punct::LeftParen)?;
+        let context = Box::new(self.parse_expr()?);
+        self.expect_punct(Punct::Comma)?;
+        let path = Box::new(self.parse_expr()?);
+        let returning = if self.eat_keyword(Keyword::Returning) {
+            Some(self.parse_simple_type_name()?)
+        } else {
+            None
+        };
+        let format_json = if self.eat_word("format") {
+            self.expect_keyword(Keyword::Json)?;
+            true
+        } else {
+            false
+        };
+        let mut on_empty = None;
+        let mut on_error = None;
+        while !self.check_punct(Punct::RightParen) {
+            let behavior = self.parse_json_behavior()?;
+            self.expect_keyword(Keyword::On)?;
+            if self.eat_word("empty") {
+                on_empty = Some(behavior);
+            } else if self.eat_word("error") {
+                on_error = Some(behavior);
+            } else {
+                return Err(self.syntax_error());
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        Ok(Expr {
+            kind: ExprKind::JsonFunction(Box::new(JsonFunction {
+                kind,
+                context,
+                path,
+                returning,
+                format_json,
+                on_empty,
+                on_error,
+                span: self.span_from(start),
+            })),
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_json_table(&mut self, start: usize) -> Result<Expr, ParseError> {
+        self.expect_punct(Punct::LeftParen)?;
+        let context = Box::new(self.parse_expr()?);
+        self.expect_punct(Punct::Comma)?;
+        let path = Box::new(self.parse_expr()?);
+        if self.eat_keyword(Keyword::As) {
+            let _ = self.parse_ident()?;
+        }
+        let mut columns = Vec::new();
+        if self.eat_word("columns") {
+            self.expect_punct(Punct::LeftParen)?;
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    columns.push(self.parse_json_table_column()?);
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
+        let mut on_error = None;
+        while !self.check_punct(Punct::RightParen) {
+            let behavior = self.parse_json_behavior()?;
+            self.expect_keyword(Keyword::On)?;
+            if self.eat_word("error") {
+                on_error = Some(behavior);
+            } else {
+                return Err(self.syntax_error());
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        Ok(Expr {
+            kind: ExprKind::JsonTable(Box::new(JsonTableExpr {
+                context,
+                path,
+                columns,
+                on_error,
+                span: self.span_from(start),
+            })),
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_json_table_column(&mut self) -> Result<JsonTableColumn, ParseError> {
+        let start = self.peek().span.start;
+        let name = self.parse_ident()?;
+        if self.eat_keyword(Keyword::For) {
+            self.expect_word("ordinality")?;
+            return Ok(JsonTableColumn {
+                name,
+                type_name: None,
+                path: None,
+                ordinality: true,
+                on_empty: None,
+                on_error: None,
+                span: self.span_from(start),
+            });
+        }
+        let type_name = Some(self.parse_simple_type_name()?);
+        if self.eat_word("format") {
+            self.expect_keyword(Keyword::Json)?;
+        }
+        let path = if self.eat_word("path") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let mut on_empty = None;
+        let mut on_error = None;
+        while !self.check_punct(Punct::Comma) && !self.check_punct(Punct::RightParen) {
+            let behavior = self.parse_json_behavior()?;
+            self.expect_keyword(Keyword::On)?;
+            if self.eat_word("empty") {
+                on_empty = Some(behavior);
+            } else if self.eat_word("error") {
+                on_error = Some(behavior);
+            } else {
+                return Err(self.syntax_error());
+            }
+        }
+        Ok(JsonTableColumn {
+            name,
+            type_name,
+            path,
+            ordinality: false,
+            on_empty,
+            on_error,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_json_behavior(&mut self) -> Result<JsonBehavior, ParseError> {
+        let start = self.peek().span.start;
+        let (kind, expr) = if self.eat_word("error") {
+            (JsonBehaviorKind::Error, None)
+        } else if self.eat_word("null") {
+            (JsonBehaviorKind::Null, None)
+        } else if self.eat_word("default") {
+            (
+                JsonBehaviorKind::Default,
+                Some(Box::new(self.parse_expr()?)),
+            )
+        } else if self.eat_word("empty") {
+            if self.eat_word("array") {
+                (JsonBehaviorKind::EmptyArray, None)
+            } else if self.eat_word("object") {
+                (JsonBehaviorKind::EmptyObject, None)
+            } else {
+                (JsonBehaviorKind::Empty, None)
+            }
+        } else if self.eat_word("true") {
+            (JsonBehaviorKind::True, None)
+        } else if self.eat_word("false") {
+            (JsonBehaviorKind::False, None)
+        } else if self.eat_word("unknown") {
+            (JsonBehaviorKind::Unknown, None)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(JsonBehavior {
+            kind,
+            expr,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_simple_type_name(&mut self) -> Result<TypeName, ParseError> {
+        let start = self.peek().span.start;
+        let word = match self.peek().kind {
+            TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_ident()?.value,
+            TokenKind::Keyword(keyword) => {
+                self.advance();
+                keyword.as_str().to_ascii_lowercase()
+            }
+            _ => return Err(self.syntax_error()),
+        };
+        let mut modifiers = Vec::new();
+        if self.eat_punct(Punct::LeftParen) {
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    modifiers.push(self.parse_expr()?);
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
+        let mut array_dims = Vec::new();
+        while self.eat_punct(Punct::LeftBracket) {
+            if self.eat_punct(Punct::RightBracket) {
+                array_dims.push(None);
+            } else {
+                let bound = self.parse_expr()?;
+                self.expect_punct(Punct::RightBracket)?;
+                array_dims.push(Some(bound));
+            }
+        }
+        Ok(TypeName {
+            words: vec![word],
+            modifiers,
+            array_dims,
+            span: self.span_from(start),
         })
     }
 
@@ -2122,6 +2389,7 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let overriding = self.parse_overriding_opt()?;
         let source = if self.eat_keyword(Keyword::Values) {
             let mut rows = Vec::new();
             loop {
@@ -2158,6 +2426,7 @@ impl Parser {
             with: None,
             table,
             columns,
+            overriding,
             source,
             on_conflict,
             returning,
@@ -2296,6 +2565,109 @@ impl Parser {
             using,
             selection,
             returning,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_overriding_opt(&mut self) -> Result<Option<Overriding>, ParseError> {
+        if !self.eat_word("overriding") {
+            return Ok(None);
+        }
+        let kind = if self.eat_word("system") {
+            Overriding::System
+        } else if self.eat_word("user") {
+            Overriding::User
+        } else {
+            return Err(self.syntax_error());
+        };
+        self.expect_word("value")?;
+        Ok(Some(kind))
+    }
+
+    fn parse_merge(&mut self) -> Result<MergeStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Merge)?;
+        self.expect_keyword(Keyword::Into)?;
+        let target = self.parse_object_name()?;
+        let target_alias = self.parse_optional_alias()?;
+        self.expect_keyword(Keyword::Using)?;
+        let source = self.parse_from_relation()?;
+        self.expect_keyword(Keyword::On)?;
+        let on = self.parse_expr()?;
+        let mut whens = Vec::new();
+        while self.check_keyword(Keyword::When) {
+            whens.push(self.parse_merge_when()?);
+        }
+        if whens.is_empty() {
+            return Err(self.syntax_error());
+        }
+        let returning = if self.eat_keyword(Keyword::Returning) {
+            self.parse_select_items()?
+        } else {
+            Vec::new()
+        };
+        Ok(MergeStmt {
+            with: None,
+            target,
+            target_alias,
+            source,
+            on,
+            whens,
+            returning,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_merge_when(&mut self) -> Result<MergeWhen, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::When)?;
+        let matched = if self.eat_keyword(Keyword::Not) {
+            self.expect_word("matched")?;
+            false
+        } else {
+            self.expect_word("matched")?;
+            true
+        };
+        let condition = if self.eat_keyword(Keyword::And) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::Then)?;
+        let action = if self.eat_keyword(Keyword::Update) {
+            self.expect_keyword(Keyword::Set)?;
+            MergeAction::Update {
+                assignments: self.parse_assignments()?,
+            }
+        } else if self.eat_keyword(Keyword::Delete) {
+            MergeAction::Delete
+        } else if self.eat_keyword(Keyword::Insert) {
+            let columns = if self.eat_punct(Punct::LeftParen) {
+                let columns = self.parse_ident_list()?;
+                self.expect_punct(Punct::RightParen)?;
+                columns
+            } else {
+                Vec::new()
+            };
+            let overriding = self.parse_overriding_opt()?;
+            self.expect_keyword(Keyword::Values)?;
+            self.expect_punct(Punct::LeftParen)?;
+            let values = self.parse_expr_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            MergeAction::Insert {
+                columns,
+                overriding,
+                values,
+            }
+        } else {
+            self.expect_keyword(Keyword::Do)?;
+            self.expect_keyword(Keyword::Nothing)?;
+            MergeAction::DoNothing
+        };
+        Ok(MergeWhen {
+            matched,
+            condition,
+            action,
             span: self.span_from(start),
         })
     }
@@ -3065,13 +3437,20 @@ impl Parser {
     fn parse_copy(&mut self) -> Result<CopyStmt, ParseError> {
         let start = self.peek().span.start;
         self.expect_keyword(Keyword::Copy)?;
-        let table = self.parse_object_name()?;
-        let columns = if self.eat_punct(Punct::LeftParen) {
-            let columns = self.parse_ident_list()?;
+        let (table, query, columns) = if self.eat_punct(Punct::LeftParen) {
+            let query = self.parse_select_stmt()?;
             self.expect_punct(Punct::RightParen)?;
-            columns
+            (None, Some(Box::new(query)), Vec::new())
         } else {
-            Vec::new()
+            let table = self.parse_object_name()?;
+            let columns = if self.eat_punct(Punct::LeftParen) {
+                let columns = self.parse_ident_list()?;
+                self.expect_punct(Punct::RightParen)?;
+                columns
+            } else {
+                Vec::new()
+            };
+            (Some(table), None, columns)
         };
         let direction = if self.eat_keyword(Keyword::From) {
             CopyDirection::From
@@ -3089,12 +3468,25 @@ impl Parser {
         } else {
             CopyTarget::File(self.parse_string()?)
         };
+        let options = self.parse_copy_options()?;
+        Ok(CopyStmt {
+            table,
+            columns,
+            query,
+            direction,
+            target,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_copy_options(&mut self) -> Result<Vec<CopyOption>, ParseError> {
         let mut options = Vec::new();
         let _ = self.eat_keyword(Keyword::With);
         if self.eat_punct(Punct::LeftParen) {
             while !self.check_punct(Punct::RightParen) {
                 let (name, name_span) = self.parse_option_name()?;
-                let value = self.parse_option_value();
+                let value = self.parse_copy_option_value(true);
                 options.push(CopyOption {
                     name,
                     value,
@@ -3108,7 +3500,7 @@ impl Parser {
         } else {
             while !self.at_end() {
                 let (name, name_span) = self.parse_option_name()?;
-                let value = self.parse_option_value();
+                let value = self.parse_copy_option_value(false);
                 options.push(CopyOption {
                     name,
                     value,
@@ -3116,14 +3508,30 @@ impl Parser {
                 });
             }
         }
-        Ok(CopyStmt {
-            table,
-            columns,
-            direction,
-            target,
-            options,
-            span: self.span_from(start),
-        })
+        Ok(options)
+    }
+
+    fn parse_copy_option_value(&mut self, allow_word: bool) -> Option<CopyOptionValue> {
+        if self.check_punct(Punct::LeftParen) {
+            self.advance();
+            let columns = self.parse_ident_list().ok()?;
+            if !self.eat_punct(Punct::RightParen) {
+                return None;
+            }
+            return Some(CopyOptionValue::Columns(columns));
+        }
+        let value = match &self.peek().kind {
+            TokenKind::String(value) => CopyOptionValue::String(value.clone()),
+            TokenKind::Number(value) => CopyOptionValue::Number(value.clone()),
+            TokenKind::Operator(op) if op == "*" => CopyOptionValue::Star,
+            TokenKind::Ident(value) if allow_word => CopyOptionValue::Word(value.clone()),
+            TokenKind::Keyword(keyword) if allow_word => {
+                CopyOptionValue::Word(keyword.as_str().to_ascii_lowercase())
+            }
+            _ => return None,
+        };
+        self.advance();
+        Some(value)
     }
 
     fn parse_prepare(&mut self) -> Result<PrepareStmt, ParseError> {

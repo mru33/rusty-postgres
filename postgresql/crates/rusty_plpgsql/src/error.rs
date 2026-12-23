@@ -46,6 +46,21 @@ pub mod sqlstate {
     pub const STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER: &str = "0Z002";
 }
 
+/// Secondary error fields exposed by `GET STACKED DIAGNOSTICS`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ErrorFields {
+    /// Name of the column associated with the error.
+    pub column_name: Option<String>,
+    /// Name of the constraint associated with the error.
+    pub constraint_name: Option<String>,
+    /// Name of the table associated with the error.
+    pub table_name: Option<String>,
+    /// Name of the schema associated with the error.
+    pub schema_name: Option<String>,
+    /// Name of the data type associated with the error.
+    pub datatype_name: Option<String>,
+}
+
 /// An error raised while compiling or executing PL/pgSQL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlpgsqlError {
@@ -61,6 +76,8 @@ pub struct PlpgsqlError {
     pub position: Option<usize>,
     /// Context entries, innermost first.
     pub context: Box<[String]>,
+    /// Optional object fields for stacked diagnostics.
+    pub fields: Option<Box<ErrorFields>>,
 }
 
 impl PlpgsqlError {
@@ -74,6 +91,7 @@ impl PlpgsqlError {
             hint: None,
             position: None,
             context: Box::default(),
+            fields: None,
         }
     }
 
@@ -144,3 +162,57 @@ impl std::error::Error for PlpgsqlError {}
 
 /// Convenience result type for PL/pgSQL operations.
 pub type Result<T> = std::result::Result<T, PlpgsqlError>;
+
+/// Returns the SQLSTATE code for a named exception condition.
+///
+/// The recognized names mirror PostgreSQL's common condition names, including
+/// `division_by_zero` (`22012`), `no_data_found` (`P0002`), `too_many_rows`
+/// (`P0003`), `unique_violation` (`23505`), `null_value_not_allowed`
+/// (`22004`), `raise_exception` (`P0001`), `assert_failure` (`P0004`),
+/// `case_not_found` (`20000`), `query_canceled` (`57014`),
+/// `feature_not_supported` (`0A000`), `numeric_value_out_of_range` (`22003`),
+/// `invalid_text_representation` (`22P02`), `undefined_column` (`42703`),
+/// `undefined_function` (`42883`), `undefined_table` (`42P01`),
+/// `datatype_mismatch` (`42804`), `invalid_cursor_name` (`34000`) and
+/// `syntax_error` (`42601`).
+#[must_use]
+pub fn condition_sqlstate(name: &str) -> Option<&'static str> {
+    let code = match name {
+        "successful_completion" => "00000",
+        "warning" => "01000",
+        "no_data" => "02000",
+        "no_data_found" => "P0002",
+        "too_many_rows" => "P0003",
+        "case_not_found" => "20000",
+        "connection_exception" => "08000",
+        "feature_not_supported" => "0A000",
+        "invalid_transaction_termination" => "2D000",
+        "invalid_cursor_name" => "34000",
+        "stacked_diagnostics_accessed_without_active_handler" => "0Z002",
+        "invalid_parameter_value" => "22023",
+        "invalid_text_representation" => "22P02",
+        "division_by_zero" => "22012",
+        "numeric_value_out_of_range" => "22003",
+        "null_value_not_allowed" => "22004",
+        "string_data_right_truncation" => "22001",
+        "unique_violation" => "23505",
+        "foreign_key_violation" => "23503",
+        "not_null_violation" => "23502",
+        "check_violation" => "23514",
+        "raise_exception" => "P0001",
+        "assert_failure" => "P0004",
+        "query_canceled" => "57014",
+        "program_limit_exceeded" => "54001",
+        "syntax_error" => "42601",
+        "undefined_column" => "42703",
+        "undefined_table" => "42P01",
+        "undefined_function" => "42883",
+        "undefined_object" => "42704",
+        "duplicate_table" => "42P07",
+        "datatype_mismatch" => "42804",
+        "undefined_parameter" => "42P02",
+        "invalid_sql_statement_name" => "26000",
+        _ => return None,
+    };
+    Some(code)
+}

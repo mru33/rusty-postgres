@@ -11,6 +11,7 @@ use crate::encoding;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
 use crate::jsonb;
+use crate::math;
 use crate::misc;
 use crate::money;
 use crate::network;
@@ -30,6 +31,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     pattern::register(registry)?;
     compare::register(registry)?;
     datetime::register(registry)?;
+    math::register(registry)?;
     range::register(registry)?;
     uuid::register(registry)?;
     network::register(registry)?;

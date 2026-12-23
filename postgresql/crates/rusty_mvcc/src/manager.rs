@@ -12,13 +12,14 @@
 //! 1. `inner` - the transaction table, active set, next xid and prepared state,
 //! 2. `snapshots` - the registry of live snapshots,
 //! 3. `clog` - transaction commit status,
-//! 4. `subtrans` - subtransaction parent links,
-//! 5. `xidgen` - the batch-reservation lock inside [`XidGen`], taken only while
+//! 4. `commit_ts` - commit and abort timestamps,
+//! 5. `subtrans` - subtransaction parent links,
+//! 6. `xidgen` - the batch-reservation lock inside [`XidGen`], taken only while
 //!    `inner` is held or by a standalone caller.
 //!
-//! Most methods take a single lock at a time. `assign_xid`, `commit` and
-//! `abort` take `inner` and then `clog` (and `subtrans` for `assign_xid`);
-//! everything else releases one lock before taking the next.
+//! Most methods take a single lock at a time. `assign_xid` takes `inner`, then
+//! `clog`, then `subtrans`; `commit` and `abort` take `inner`, then `clog`,
+//! then `commit_ts`; everything else releases one lock before taking the next.
 //!
 //! # Subtransactions
 //!
@@ -41,6 +42,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::clog::{Clog, TransactionStatus};
+use crate::commit_ts::{CommitTimestamp, CommitTimestampStore};
 use crate::error::MvccError;
 use crate::snapshot::{Snapshot, SnapshotBuilder, TransactionTable};
 use crate::snapshot_registry::{SnapshotGuard, SnapshotRegistry};
@@ -239,6 +241,7 @@ fn unknown_handle(handle: TransactionHandle) -> MvccError {
 pub struct TransactionManager {
     inner: Mutex<Inner>,
     clog: Mutex<Clog>,
+    commit_ts: Mutex<CommitTimestampStore>,
     subtrans: Arc<Mutex<SubtransStore>>,
     snapshots: Arc<SnapshotRegistry>,
     xidgen: XidGen,
@@ -337,6 +340,7 @@ impl TransactionManager {
         Self {
             inner: Mutex::new(Inner::new(next_xid, twophase)),
             clog: Mutex::new(clog),
+            commit_ts: Mutex::new(CommitTimestampStore::in_memory()),
             subtrans: Arc::new(Mutex::new(SubtransStore::in_memory())),
             snapshots: Arc::new(SnapshotRegistry::new()),
             xidgen,
@@ -362,6 +366,17 @@ impl TransactionManager {
     /// Returns the subtransaction parent store.
     pub fn subtrans(&self) -> MutexGuard<'_, SubtransStore> {
         crate::lock(&self.subtrans)
+    }
+
+    /// Returns the commit timestamp store.
+    pub fn commit_ts(&self) -> MutexGuard<'_, CommitTimestampStore> {
+        crate::lock(&self.commit_ts)
+    }
+
+    /// Returns the recorded commit timestamp outcome for `xid`.
+    #[must_use]
+    pub fn commit_timestamp(&self, xid: TransactionId) -> CommitTimestamp {
+        crate::lock(&self.commit_ts).commit_timestamp(xid)
     }
 
     /// Returns the snapshot registry.
@@ -587,6 +602,12 @@ impl TransactionManager {
         inner.active.remove(&handle);
         if parent.is_none() {
             inner.resolve_descendants(handle, TransactionStatus::Committed, &mut clog)?;
+            let mut xids = Vec::new();
+            inner.collect_xids(handle, &mut xids);
+            let mut commit_ts = crate::lock(&self.commit_ts);
+            for xid in xids {
+                commit_ts.record_commit_now(xid)?;
+            }
         }
         Ok(())
     }
@@ -613,6 +634,12 @@ impl TransactionManager {
         }
         inner.abort_tree(handle, &mut clog)?;
         inner.active.remove(&handle);
+        let mut xids = Vec::new();
+        inner.collect_xids(handle, &mut xids);
+        let mut commit_ts = crate::lock(&self.commit_ts);
+        for xid in xids {
+            commit_ts.record_abort(xid)?;
+        }
         Ok(())
     }
 
@@ -867,6 +894,13 @@ impl TransactionManager {
                     TransactionStatus::Committed => TransactionState::Committed,
                     _ => TransactionState::Aborted,
                 };
+            }
+        }
+        let mut commit_ts = crate::lock(&self.commit_ts);
+        for xid in record.xids() {
+            match status {
+                TransactionStatus::Committed => commit_ts.record_commit_now(*xid)?,
+                _ => commit_ts.record_abort(*xid)?,
             }
         }
         Ok(())
@@ -1309,6 +1343,40 @@ mod tests {
         assert!(first.is_older_than(m.next_xid()));
         let handle = m.begin();
         assert_eq!(m.assign_xid(handle).unwrap(), xid(100 + XID_BATCH_SIZE));
+    }
+
+    #[test]
+    fn commit_timestamps_are_recorded() {
+        let m = manager();
+        let handle = m.begin();
+        let assigned = m.assign_xid(handle).unwrap();
+        assert!(m.commit_timestamp(assigned).is_in_progress());
+        m.commit(handle).unwrap();
+        assert!(m.commit_timestamp(assigned).is_committed());
+        assert!(m.commit_timestamp(assigned).as_micros().unwrap() > 0);
+    }
+
+    #[test]
+    fn abort_timestamps_are_recorded() {
+        let m = manager();
+        let handle = m.begin();
+        let assigned = m.assign_xid(handle).unwrap();
+        m.abort(handle).unwrap();
+        assert!(m.commit_timestamp(assigned).is_aborted());
+    }
+
+    #[test]
+    fn subtransaction_timestamp_resolves_with_parent() {
+        let m = manager();
+        let top = m.begin();
+        let top_xid = m.assign_xid(top).unwrap();
+        let sub = m.begin_subtransaction().unwrap();
+        let sub_xid = m.assign_xid(sub).unwrap();
+        m.commit(sub).unwrap();
+        assert!(m.commit_timestamp(sub_xid).is_in_progress());
+        m.commit(top).unwrap();
+        assert!(m.commit_timestamp(top_xid).is_committed());
+        assert!(m.commit_timestamp(sub_xid).is_committed());
     }
 
     #[test]

@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod async_io;
 pub mod buffer;
 pub mod checksum;
 pub mod error;
@@ -32,9 +33,10 @@ pub mod page;
 pub mod smgr;
 pub mod wal;
 
+pub use async_io::{AsyncIo, AsyncIoMode};
 pub use buffer::{
-    BufferId, BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checkpoint,
-    MemoryAdviceOutcome, MemoryAdviceReport, USAGE_MAX,
+    BufferId, BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checkpoint, Checksums,
+    MemoryAdviceOutcome, MemoryAdviceReport, PrefetchPolicy, USAGE_MAX,
 };
 pub use checksum::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
 pub use error::StorageError;
@@ -43,7 +45,7 @@ pub use fork::{FreeSpaceMap, MAX_FORK_BLOCKS, VisibilityMap, fsm_path, vm_path};
 pub use latch::{Latch, LatchReadGuard, LatchWriteGuard};
 pub use page::{
     ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, MAXALIGN, PAGE_HEADER_SIZE,
-    PAGE_LAYOUT_VERSION, PAGE_SIZE, PAGE_SIZE_VERSION, Page,
+    PAGE_LAYOUT_VERSION, PAGE_SIZE, PAGE_SIZE_VERSION, Page, PageCodec,
 };
 pub use smgr::{
     AlignedBuffer, CacheAdvice, DIRECT_IO_LENGTH_ALIGNMENT, DIRECT_IO_MEMORY_ALIGNMENT,

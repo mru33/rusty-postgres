@@ -39,10 +39,11 @@ use std::thread;
 use rusty_catalog::{
     Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry, IndexEntry,
     Namespace, Oid, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION,
-    PG_DATABASE_RELATION, PG_INDEX_RELATION, RelKind, Relation, RelationOptions, RoleEntry,
+    PG_DATABASE_RELATION, PG_DESCRIPTION_RELATION, PG_INDEX_RELATION, RelKind, Relation,
+    RelationOptions, RoleEntry,
 };
 use rusty_columnar::{
-    ColumnarTable, MvccScan, RowId, ScanRequest, TableOptions as ColumnarOptions,
+    ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
 };
 use rusty_exec::{
     Batch, ExecConfig, ExecError, Executor, IndexProvider, KeyRange, TableCursor, TableProvider,
@@ -53,12 +54,15 @@ use rusty_heap::{HeapTable, Tid};
 use rusty_index::{BTreeIndex, OrdComparator};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
-use rusty_planner::plan::{Plan, PlanColumn};
+use rusty_planner::plan::{Plan, PlanColumn, Project};
+use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
 use rusty_sql::ast::{
-    ColumnConstraintKind, CopyStmt, CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt,
-    IndexColumn, ObjectName, Statement,
+    AlterTableAction, AlterTableStmt, AnalyzeStmt, ColumnConstraintKind, CommentStmt, CopyStmt,
+    CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt, ExprKind, IndexColumn,
+    InsertSource, ObjectName, Statement, TruncateStmt, VacuumStmt,
 };
+use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_storage::BufferPool;
 use rusty_types::Datum;
 use rusty_types::oid;
@@ -91,6 +95,8 @@ pub(crate) struct TxnContext {
     pub repeatable_read: bool,
     /// Current command id within the transaction.
     pub command_id: u32,
+    /// Backend pid owning the session, used for temporary relations.
+    pub backend_pid: i32,
 }
 
 impl TxnContext {
@@ -107,9 +113,11 @@ impl TxnContext {
         self.command_id = 0;
     }
 
-    /// Clears the transaction context.
+    /// Clears the transaction context, keeping the session identity.
     pub(crate) fn clear(&mut self) {
+        let backend_pid = self.backend_pid;
         *self = Self::default();
+        self.backend_pid = backend_pid;
     }
 }
 
@@ -184,6 +192,10 @@ enum Request {
         target: Option<String>,
         reply: SyncSender<(TxnContext, Result<QueryResult, DbError>)>,
     },
+    DropTemporary {
+        session_id: i32,
+        reply: SyncSender<Result<(), DbError>>,
+    },
 }
 
 struct EngineInner {
@@ -194,6 +206,7 @@ struct EngineInner {
     clog: Clog,
     next_xid: TransactionId,
     active: BTreeSet<u32>,
+    temporary: BTreeMap<i32, BTreeSet<u32>>,
     next_xid_path: PathBuf,
     relations_path: PathBuf,
     _wal: Option<WalWriter>,
@@ -374,6 +387,7 @@ impl Engine {
             clog,
             next_xid,
             active: BTreeSet::new(),
+            temporary: BTreeMap::new(),
             next_xid_path,
             relations_path,
             _wal: wal,
@@ -452,6 +466,20 @@ impl Engine {
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
         *context = updated;
         result
+    }
+
+    /// Drops the temporary relations of a finished session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] when a temporary relation cannot be removed.
+    pub(crate) fn drop_temporary(&self, session_id: i32) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::DropTemporary {
+            session_id,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
     }
 
     /// Returns the number of columns a `COPY` statement moves.
@@ -687,6 +715,13 @@ fn engine_loop(requests: Receiver<Request>) {
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
+            }
+            Request::DropTemporary { session_id, reply } => {
+                let result = match inner.as_mut() {
+                    Some(inner) => inner.drop_temporary(session_id),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
             }
         }
     }
@@ -1201,6 +1236,7 @@ struct HeapProvider {
     store: Rc<RefCell<HeapStore>>,
     oid: Oid,
     schema: Vec<PlanColumn>,
+    mapping: Vec<Option<usize>>,
     method: AccessMethod,
 }
 
@@ -1216,10 +1252,7 @@ impl TableProvider for HeapProvider {
             .map_err(exec_from_db)?;
         let rows = rows
             .into_iter()
-            .map(|mut row| {
-                pad_row(&mut row, &self.schema);
-                row
-            })
+            .map(|row| project_row(row, &self.schema, &self.mapping))
             .collect();
         Ok(Box::new(HeapCursor {
             rows,
@@ -1239,10 +1272,10 @@ impl TableProvider for HeapProvider {
         Ok(tids
             .iter()
             .map(|tid| {
-                by_tid.get(&tid.raw()).cloned().map(|mut row| {
-                    pad_row(&mut row, &self.schema);
-                    row
-                })
+                by_tid
+                    .get(&tid.raw())
+                    .cloned()
+                    .map(|row| project_row(row, &self.schema, &self.mapping))
             })
             .collect())
     }
@@ -1454,6 +1487,7 @@ impl EngineInner {
             command_id,
             batch_size.max(1),
             access_method,
+            context.backend_pid,
         );
 
         self.end_statement(&mut context, implicit, result.is_ok());
@@ -1558,13 +1592,23 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         access_method: &str,
+        session_id: i32,
     ) -> Result<QueryResult, DbError> {
         match statement {
             Statement::CreateTable(create) => {
-                self.create_table(create, access_method, xid, command_id)
+                self.create_table(create, access_method, xid, command_id, session_id)
             }
             Statement::CreateIndex(create) => self.create_index(create, snapshot, xid, command_id),
             Statement::Drop(drop) => self.drop_statement(drop, snapshot, xid, command_id),
+            Statement::AlterTable(alter) => {
+                self.alter_table(alter, snapshot, xid, command_id)
+            }
+            Statement::Truncate(truncate) => {
+                self.truncate(truncate, snapshot, xid, command_id)
+            }
+            Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
+            Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
+            Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
             Statement::Select(_) => self.select(statement, snapshot, xid, batch_size),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
                 self.modify(statement, snapshot, xid, command_id, batch_size)
@@ -1582,6 +1626,7 @@ impl EngineInner {
         access_method: &str,
         xid: TransactionId,
         command_id: CommandId,
+        session_id: i32,
     ) -> Result<QueryResult, DbError> {
         let method = match access_method {
             "heap" => AccessMethod::Heap,
@@ -1593,9 +1638,6 @@ impl EngineInner {
                 ));
             }
         };
-        if create.temporary {
-            return Err(DbError::feature_not_supported("TEMPORARY tables"));
-        }
         if !create.constraints.is_empty() {
             return Err(DbError::feature_not_supported("table constraints"));
         }
@@ -1665,6 +1707,12 @@ impl EngineInner {
         self.relations.insert(oid.value(), storage);
         self.persist_relations()?;
         self.write_relation_rows(oid, xid, command_id)?;
+        if create.temporary {
+            self.temporary
+                .entry(session_id)
+                .or_default()
+                .insert(oid.value());
+        }
         Ok(QueryResult::command("CREATE TABLE"))
     }
 
@@ -1974,6 +2022,60 @@ impl EngineInner {
         registry
     }
 
+    fn resolve_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
+        match name.parts.len() {
+            1 => self
+                .catalog
+                .relation(&name.parts[0].value)
+                .map_err(|_| undefined_relation(&name.parts[0].value)),
+            2 => {
+                let namespace = self
+                    .catalog
+                    .namespace(&name.parts[0].value)
+                    .map_err(|_| {
+                        DbError::new(
+                            sqlstate::INVALID_SCHEMA_NAME,
+                            format!("schema \"{}\" does not exist", name.parts[0].value),
+                        )
+                    })?;
+                self.catalog
+                    .relation_in(namespace.oid, &name.parts[1].value)
+                    .map_err(|_| undefined_relation(&name.parts[1].value))
+            }
+            _ => Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "improper qualified name (too many dotted names)",
+            )),
+        }
+    }
+
+    /// Fills an omitted INSERT column list with `DEFAULT` expressions when a
+    /// VALUES row names fewer columns than the relation has.
+    fn normalize_insert(&self, statement: &Statement) -> Result<Statement, DbError> {
+        let Statement::Insert(insert) = statement else {
+            return Ok(statement.clone());
+        };
+        let Ok(relation) = self.resolve_relation(&insert.table) else {
+            return Ok(statement.clone());
+        };
+        let count = relation.visible_attributes().count();
+        let mut insert = insert.clone();
+        if insert.columns.is_empty()
+            && let InsertSource::Values(rows) = &mut insert.source
+        {
+            for row in rows {
+                while row.len() < count {
+                    let span = row.last().map_or(insert.span, |expression| expression.span);
+                    row.push(rusty_sql::ast::Expr {
+                        kind: ExprKind::Default,
+                        span,
+                    });
+                }
+            }
+        }
+        Ok(Statement::Insert(insert))
+    }
+
     /// Refuses ad-hoc DML against system catalog relations before analysis.
     fn reject_system_modification(&self, statement: &Statement) -> Result<(), DbError> {
         let name = match statement {
@@ -2138,6 +2240,662 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE INDEX"))
     }
 
+    /// Rebuilds the in-memory catalog, optionally renaming or removing
+    /// relations. Indexes in `excluded_indexes` are left out.
+    fn rebuild_catalog(
+        &mut self,
+        mut transform: impl FnMut(&mut Relation) -> bool,
+        excluded_indexes: &BTreeSet<u32>,
+    ) -> Result<(), DbError> {
+        let target = {
+            let source = &self.catalog;
+            let mut target = Catalog::new();
+            for namespace in source.namespaces() {
+                target.add_namespace(namespace.clone()).map_err(catalog_error)?;
+            }
+            for role in source.roles() {
+                target.add_role(role.clone()).map_err(catalog_error)?;
+            }
+            for database in source.databases() {
+                target.add_database(database.clone()).map_err(catalog_error)?;
+            }
+            for entry in source.types() {
+                target.add_type(entry.clone()).map_err(catalog_error)?;
+            }
+            let mut kept = Vec::new();
+            for relation in source.relations() {
+                let mut relation = relation.clone();
+                if transform(&mut relation) {
+                    kept.push(relation.oid);
+                    target.add_relation(relation).map_err(catalog_error)?;
+                }
+            }
+            for function in source.functions() {
+                target.add_function(function.clone()).map_err(catalog_error)?;
+            }
+            for relation in kept {
+                for index in source.indexes_on(relation) {
+                    if !excluded_indexes.contains(&index.oid.value()) {
+                        target.add_index(index.clone()).map_err(catalog_error)?;
+                    }
+                }
+                for constraint in source.constraints_on(relation) {
+                    target.add_constraint(constraint.clone()).map_err(catalog_error)?;
+                }
+            }
+            let search_path: Vec<String> = source.search_path().to_vec();
+            let search_path: Vec<&str> = search_path.iter().map(String::as_str).collect();
+            target.set_search_path(&search_path).map_err(catalog_error)?;
+            target
+        };
+        self.catalog = target;
+        Ok(())
+    }
+
+    /// Deletes the system catalog rows of a relation.
+    fn remove_relation_rows(
+        &mut self,
+        relation_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let raw = relation_oid.value();
+        let class_oid = self.system_column(PG_CLASS_RELATION, "oid")?;
+        self.delete_system_rows(
+            PG_CLASS_RELATION,
+            |row| row.get(class_oid) == Some(&Datum::Oid(raw)),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        let attrelid = self.system_column(PG_ATTRIBUTE_RELATION, "attrelid")?;
+        self.delete_system_rows(
+            PG_ATTRIBUTE_RELATION,
+            |row| row.get(attrelid) == Some(&Datum::Oid(raw)),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    fn drop_temporary(&mut self, session_id: i32) -> Result<(), DbError> {
+        let Some(oids) = self.temporary.remove(&session_id) else {
+            return Ok(());
+        };
+        let xid = self.assign_xid()?;
+        let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
+        let mut excluded_indexes = BTreeSet::new();
+        for oid in &oids {
+            let relation_oid = Oid::new(*oid);
+            let index_oids: Vec<u32> = self
+                .indexes
+                .values()
+                .filter(|index| index.entry.relation == relation_oid)
+                .map(|index| index.entry.oid.value())
+                .collect();
+            for index_oid in index_oids {
+                self.indexes.remove(&index_oid);
+                let _ = fs::remove_file(index_path(&self.data_dir, index_oid));
+                self.remove_index_rows(
+                    Oid::new(index_oid),
+                    &snapshot,
+                    xid,
+                    CommandId::MAX,
+                )?;
+                excluded_indexes.insert(index_oid);
+            }
+            self.remove_relation_rows(relation_oid, &snapshot, xid, CommandId::MAX)?;
+            if let Some(storage) = self.relations.remove(oid) {
+                match storage {
+                    TableStorage::Heap(_) => {
+                        let path = relation_path(&self.data_dir, *oid);
+                        let _ = fs::remove_file(&path);
+                        for suffix in [".fsm", ".vm", ".toast"] {
+                            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+                        }
+                    }
+                    TableStorage::Columnar(_) => {
+                        let _ = fs::remove_dir_all(columnar_path(&self.data_dir, *oid));
+                    }
+                }
+            }
+        }
+        self.rebuild_catalog(|relation| !oids.contains(&relation.oid.value()), &excluded_indexes)?;
+        self.clog
+            .set_status(xid, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.active.remove(&xid.as_u32());
+        self.persist_relations()?;
+        Ok(())
+    }
+
+    fn target_relation_oids(
+        &self,
+        tables: &[rusty_sql::ast::VacuumRelation],
+    ) -> Result<Vec<Oid>, DbError> {
+        if tables.is_empty() {
+            return Ok(self
+                .relations
+                .keys()
+                .filter_map(|oid| self.catalog.relation_by_oid(Oid::new(*oid)).ok())
+                .filter(|relation| !relation.is_system())
+                .map(|relation| relation.oid)
+                .collect());
+        }
+        tables
+            .iter()
+            .map(|relation| self.resolve_relation(&relation.table).map(|relation| relation.oid))
+            .collect()
+    }
+
+    fn truncate(
+        &mut self,
+        truncate: &TruncateStmt,
+        _snapshot: &Snapshot,
+        _xid: TransactionId,
+        _command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        for name in &truncate.tables {
+            let relation = self.resolve_relation(name)?.clone();
+            if relation.is_system() {
+                return Err(DbError::new(
+                    "42501",
+                    format!("permission denied for table {}", relation.name),
+                ));
+            }
+            let oid = relation.oid;
+            let method = AccessMethod::from_name(&relation.options.access_method);
+            let column_count = relation.visible_attributes().count();
+            self.relations.remove(&oid.value());
+            match method {
+                AccessMethod::Heap => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    let _ = fs::remove_file(&path);
+                    for suffix in [".fsm", ".vm", ".toast"] {
+                        let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+                    }
+                    let table = HeapTable::create(&path).map_err(heap_error)?;
+                    self.relations
+                        .insert(oid.value(), TableStorage::Heap(Box::new(table)));
+                }
+                AccessMethod::Columnar => {
+                    let path = columnar_path(&self.data_dir, oid.value());
+                    let _ = fs::remove_dir_all(&path);
+                    let table =
+                        ColumnarTable::create(&path, column_count, ColumnarOptions::default())
+                            .map_err(columnar_error)?;
+                    self.relations
+                        .insert(oid.value(), TableStorage::Columnar(Box::new(table)));
+                }
+            }
+            let index_oids: Vec<u32> = self
+                .indexes
+                .values()
+                .filter(|index| index.entry.relation == oid)
+                .map(|index| index.entry.oid.value())
+                .collect();
+            for index_oid in index_oids {
+                if let Some(index) = self.indexes.get_mut(&index_oid) {
+                    index.rows.clear();
+                    let path = index_path(&self.data_dir, index_oid);
+                    let btree =
+                        BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+                    index.btree = btree;
+                }
+            }
+        }
+        Ok(QueryResult::command("TRUNCATE TABLE"))
+    }
+
+    fn analyze(
+        &mut self,
+        analyze: &AnalyzeStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<QueryResult, DbError> {
+        let oids = self.target_relation_oids(&analyze.tables)?;
+        for oid in oids {
+            let method = self.relation_method(oid)?;
+            let storage =
+                ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+            match storage {
+                TableStorage::Heap(table) => {
+                    table
+                        .analyze(snapshot, &self.clog, xid)
+                        .map_err(heap_error)?;
+                }
+                TableStorage::Columnar(table) => {
+                    table.analyze().map_err(columnar_error)?;
+                }
+            }
+        }
+        Ok(QueryResult::command("ANALYZE"))
+    }
+
+    fn vacuum(
+        &mut self,
+        vacuum: &VacuumStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<QueryResult, DbError> {
+        let oids = self.target_relation_oids(&vacuum.tables)?;
+        let oldest_xmin = self
+            .active
+            .first()
+            .map(|raw| TransactionId::from_u32(*raw))
+            .unwrap_or(self.next_xid);
+        for oid in oids {
+            let relation = self.catalog.relation_by_oid(oid).map_err(catalog_error)?.clone();
+            if relation.is_system() {
+                continue;
+            }
+            let method = AccessMethod::from_name(&relation.options.access_method);
+            match method {
+                AccessMethod::Heap => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    self.relations.remove(&oid.value());
+                    let driver = VacuumDriver::new(
+                        &path,
+                        VacuumOptions::new().with_analyze(vacuum.analyze),
+                    );
+                    let params = VacuumParams::new(snapshot, &self.clog, xid, oldest_xmin);
+                    let outcome = driver.vacuum(&params).map_err(vacuum_error)?;
+                    let table = HeapTable::open(&path).map_err(heap_error)?;
+                    self.relations
+                        .insert(oid.value(), TableStorage::Heap(Box::new(table)));
+                    let dead: BTreeSet<u64> = outcome
+                        .dead_tids
+                        .iter()
+                        .map(|tid| {
+                            let (block, offset) = rusty_vacuum::heap_tid(*tid);
+                            encode_heap_tid(Tid::new(block, offset))
+                        })
+                        .collect();
+                    for index in self
+                        .indexes
+                        .values_mut()
+                        .filter(|index| index.entry.relation == oid)
+                    {
+                        index.rows.retain(|row| !dead.contains(&row.tid));
+                    }
+                }
+                AccessMethod::Columnar => {
+                    let storage =
+                        ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Columnar(table) = storage else {
+                        return Err(wrong_storage());
+                    };
+                    table.vacuum_mvcc(oldest_xmin, &self.clog).map_err(columnar_error)?;
+                }
+            }
+        }
+        Ok(QueryResult::command("VACUUM"))
+    }
+
+    fn comment(
+        &mut self,
+        comment: &CommentStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let kind = comment.object_type.to_ascii_uppercase();
+        let (object_oid, object_sub_id) = match kind.as_str() {
+            "TABLE" => (self.resolve_relation(&comment.object)?.oid, 0),
+            "INDEX" => {
+                let name = comment
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let oid = self
+                    .indexes
+                    .values()
+                    .find(|index| index.entry.name == name)
+                    .map(|index| index.entry.oid)
+                    .ok_or_else(|| {
+                        DbError::new("42704", format!("index \"{name}\" does not exist"))
+                    })?;
+                (oid, 0)
+            }
+            "COLUMN" => {
+                let parts = &comment.object.parts;
+                if parts.len() < 2 {
+                    return Err(DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        "COMMENT ON COLUMN requires table.column",
+                    ));
+                }
+                let column = parts.last().expect("checked length").value.clone();
+                let table_name = ObjectName {
+                    parts: parts[..parts.len() - 1].to_vec(),
+                    span: comment.object.span,
+                };
+                let relation = self.resolve_relation(&table_name)?;
+                let attribute = relation
+                    .attribute(&column)
+                    .map_err(|_| DbError::undefined_column(&column))?;
+                (relation.oid, i32::from(attribute.attnum))
+            }
+            other => {
+                return Err(DbError::feature_not_supported(&format!(
+                    "COMMENT ON {other}"
+                )));
+            }
+        };
+        let objoid = self.system_column(PG_DESCRIPTION_RELATION, "objoid")?;
+        let classoid = self.system_column(PG_DESCRIPTION_RELATION, "classoid")?;
+        let subid = self.system_column(PG_DESCRIPTION_RELATION, "objsubid")?;
+        self.delete_system_rows(
+            PG_DESCRIPTION_RELATION,
+            |row| {
+                row.get(objoid) == Some(&Datum::Oid(object_oid.value()))
+                    && row.get(classoid) == Some(&Datum::Oid(PG_CLASS_RELATION.value()))
+                    && row.get(subid) == Some(&Datum::Int4(object_sub_id))
+            },
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        if let Some(text) = &comment.comment {
+            self.insert_system_row(
+                PG_DESCRIPTION_RELATION,
+                &[
+                    ("objoid", Datum::Oid(object_oid.value())),
+                    ("classoid", Datum::Oid(PG_CLASS_RELATION.value())),
+                    ("objsubid", Datum::Int4(object_sub_id)),
+                    ("description", Datum::Text(text.clone())),
+                ],
+                xid,
+                command_id,
+            )?;
+        }
+        Ok(QueryResult::command("COMMENT"))
+    }
+
+    fn insert_class_row(
+        &mut self,
+        relation: &Relation,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let relnatts = i16::try_from(relation.visible_attributes().count()).unwrap_or(i16::MAX);
+        self.insert_system_row(
+            PG_CLASS_RELATION,
+            &[
+                ("oid", Datum::Oid(relation.oid.value())),
+                ("relname", Datum::Text(relation.name.clone())),
+                ("relnamespace", Datum::Oid(relation.namespace.value())),
+                ("relkind", Datum::Text(relation.relkind.code().to_string())),
+                ("relowner", Datum::Oid(relation.owner.value())),
+                ("relam", Datum::Oid(0)),
+                ("relfilenode", Datum::Oid(relation.oid.value())),
+                ("relpersistence", Datum::Text("p".to_owned())),
+                ("relnatts", Datum::Int2(relnatts)),
+            ],
+            xid,
+            command_id,
+        )
+    }
+
+    fn insert_attribute_row(
+        &mut self,
+        relation_oid: Oid,
+        attribute: &Attribute,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        self.insert_system_row(
+            PG_ATTRIBUTE_RELATION,
+            &[
+                ("attrelid", Datum::Oid(relation_oid.value())),
+                ("attname", Datum::Text(attribute.name.clone())),
+                ("atttypid", Datum::Oid(attribute.type_oid.value())),
+                ("attnum", Datum::Int2(attribute.attnum)),
+                ("atttypmod", Datum::Int4(attribute.typmod)),
+                ("attnotnull", Datum::Bool(attribute.not_null)),
+                ("attisdropped", Datum::Bool(attribute.dropped)),
+                ("atthasdef", Datum::Bool(attribute.default_expr.is_some())),
+            ],
+            xid,
+            command_id,
+        )
+    }
+
+    fn delete_attribute_row(
+        &mut self,
+        relation_oid: Oid,
+        attnum: i16,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let attrelid = self.system_column(PG_ATTRIBUTE_RELATION, "attrelid")?;
+        let attnum_position = self.system_column(PG_ATTRIBUTE_RELATION, "attnum")?;
+        let raw = relation_oid.value();
+        self.delete_system_rows(
+            PG_ATTRIBUTE_RELATION,
+            |row| {
+                row.get(attrelid) == Some(&Datum::Oid(raw))
+                    && row.get(attnum_position) == Some(&Datum::Int2(attnum))
+            },
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    fn delete_class_row(
+        &mut self,
+        relation_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let oid = self.system_column(PG_CLASS_RELATION, "oid")?;
+        let raw = relation_oid.value();
+        self.delete_system_rows(
+            PG_CLASS_RELATION,
+            |row| row.get(oid) == Some(&Datum::Oid(raw)),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    fn alter_table(
+        &mut self,
+        alter: &AlterTableStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let initial = match self.resolve_relation(&alter.table) {
+            Ok(relation) => relation.clone(),
+            Err(error) => {
+                if alter.if_exists {
+                    return Ok(QueryResult::command("ALTER TABLE"));
+                }
+                return Err(error);
+            }
+        };
+        if initial.is_system() {
+            return Err(DbError::new(
+                "42501",
+                format!("permission denied for table {}", initial.name),
+            ));
+        }
+
+        for action in &alter.actions {
+            let relation = self.resolve_relation(&alter.table)?.clone();
+            let oid = relation.oid;
+            match action {
+                AlterTableAction::AddColumn {
+                    if_not_exists,
+                    column,
+                } => {
+                    if relation.attribute(&column.name.value).is_ok() {
+                        if *if_not_exists {
+                            continue;
+                        }
+                        return Err(DbError::new(
+                            "42701",
+                            format!("column \"{}\" of relation \"{}\" already exists", column.name.value, relation.name),
+                        ));
+                    }
+                    let mut not_null = false;
+                    for constraint in &column.constraints {
+                        match &constraint.kind {
+                            ColumnConstraintKind::NotNull => not_null = true,
+                            ColumnConstraintKind::Null => {}
+                            other => {
+                                return Err(DbError::feature_not_supported(&format!(
+                                    "column constraint {}",
+                                    constraint_name(other)
+                                )));
+                            }
+                        }
+                    }
+                    let type_oid = column_type_oid(&column.type_name.words)?;
+                    let attnum = relation
+                        .columns
+                        .iter()
+                        .map(|attribute| attribute.attnum)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let attribute = Attribute::new(&column.name.value, Oid::new(type_oid), attnum)
+                        .map_err(catalog_error)?
+                        .with_not_null(not_null);
+                    self.catalog
+                        .add_attribute(oid, attribute.clone())
+                        .map_err(catalog_error)?;
+                    self.insert_attribute_row(oid, &attribute, xid, command_id)?;
+                }
+                AlterTableAction::DropColumn { if_exists, name } => {
+                    let attribute = match relation.attribute(&name.value) {
+                        Ok(attribute) => attribute.clone(),
+                        Err(_) if *if_exists => continue,
+                        Err(_) => return Err(DbError::undefined_column(&name.value)),
+                    };
+                    self.catalog
+                        .drop_attribute(oid, attribute.attnum)
+                        .map_err(catalog_error)?;
+                    self.delete_attribute_row(oid, attribute.attnum, snapshot, xid, command_id)?;
+                }
+                AlterTableAction::RenameColumn { old, new } => {
+                    let attribute = relation
+                        .attribute(&old.value)
+                        .map_err(|_| DbError::undefined_column(&old.value))?
+                        .clone();
+                    let attnum = attribute.attnum;
+                    self.rebuild_catalog(
+                        |candidate| {
+                            if candidate.oid == oid {
+                                for stored in &mut candidate.columns {
+                                    if stored.attnum == attnum {
+                                        stored.name = new.value.clone();
+                                    }
+                                }
+                            }
+                            true
+                        },
+                        &BTreeSet::new(),
+                    )?;
+                    self.delete_attribute_row(oid, attnum, snapshot, xid, command_id)?;
+                    let renamed = self
+                        .catalog
+                        .attribute_by_number(oid, attnum)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.insert_attribute_row(oid, &renamed, xid, command_id)?;
+                }
+                AlterTableAction::RenameTable(new) => {
+                    self.rebuild_catalog(
+                        |candidate| {
+                            if candidate.oid == oid {
+                                candidate.name = new.value.clone();
+                            }
+                            true
+                        },
+                        &BTreeSet::new(),
+                    )?;
+                    self.delete_class_row(oid, snapshot, xid, command_id)?;
+                    let renamed = self
+                        .catalog
+                        .relation_by_oid(oid)
+                        .map_err(catalog_error)?
+                        .clone();
+                    self.insert_class_row(&renamed, xid, command_id)?;
+                }
+            }
+        }
+        self.persist_relations()?;
+        Ok(QueryResult::command("ALTER TABLE"))
+    }
+
+    /// Drops one table, its indexes and its storage.
+    fn drop_table(
+        &mut self,
+        name: &ObjectName,
+        if_exists: bool,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let relation = match self.resolve_relation(name) {
+            Ok(relation) => relation.clone(),
+            Err(error) => {
+                if if_exists {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        if relation.is_system() {
+            return Err(DbError::new(
+                "42501",
+                format!("permission denied for table {}", relation.name),
+            ));
+        }
+        let oid = relation.oid;
+        let index_oids: Vec<u32> = self
+            .indexes
+            .values()
+            .filter(|index| index.entry.relation == oid)
+            .map(|index| index.entry.oid.value())
+            .collect();
+        for index_oid in &index_oids {
+            self.indexes.remove(index_oid);
+            let _ = fs::remove_file(index_path(&self.data_dir, *index_oid));
+            self.remove_index_rows(Oid::new(*index_oid), snapshot, xid, command_id)?;
+        }
+        self.remove_relation_rows(oid, snapshot, xid, command_id)?;
+        if let Some(storage) = self.relations.remove(&oid.value()) {
+            match storage {
+                TableStorage::Heap(_) => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    let _ = fs::remove_file(&path);
+                    for suffix in [".fsm", ".vm", ".toast"] {
+                        let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+                    }
+                }
+                TableStorage::Columnar(_) => {
+                    let _ = fs::remove_dir_all(columnar_path(&self.data_dir, oid.value()));
+                }
+            }
+        }
+        let excluded_indexes: BTreeSet<u32> = index_oids.into_iter().collect();
+        self.rebuild_catalog(|candidate| candidate.oid != oid, &excluded_indexes)?;
+        self.persist_relations()?;
+        Ok(())
+    }
+
     fn drop_statement(
         &mut self,
         drop: &DropStmt,
@@ -2145,38 +2903,89 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
-        if drop.object_type != DropObjectType::Index {
-            return Err(DbError::feature_not_supported("DROP of this object type"));
-        }
-        for name in &drop.names {
-            let name = name
-                .parts
-                .last()
-                .map(|part| part.value.clone())
-                .unwrap_or_default();
-            let oid = self
-                .indexes
-                .iter()
-                .find(|(_, index)| index.entry.name == name)
-                .map(|(oid, _)| *oid);
-            match oid {
-                Some(oid) => {
-                    self.indexes.remove(&oid);
-                    let path = index_path(&self.data_dir, oid);
-                    let _ = fs::remove_file(path);
-                    self.remove_index_rows(Oid::new(oid), snapshot, xid, command_id)?;
+        match drop.object_type {
+            DropObjectType::Table => {
+                for name in &drop.names {
+                    self.drop_table(name, drop.if_exists, snapshot, xid, command_id)?;
                 }
-                None if drop.if_exists => {}
-                None => {
-                    return Err(DbError::new(
-                        "42704",
-                        format!("index \"{name}\" does not exist"),
-                    ));
+                Ok(QueryResult::command("DROP TABLE"))
+            }
+            DropObjectType::Index => {
+                let mut dropped = BTreeSet::new();
+                for name in &drop.names {
+                    let name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    let oid = self
+                        .indexes
+                        .iter()
+                        .find(|(_, index)| index.entry.name == name)
+                        .map(|(oid, _)| *oid);
+                    match oid {
+                        Some(oid) => {
+                            self.indexes.remove(&oid);
+                            let _ = fs::remove_file(index_path(&self.data_dir, oid));
+                            self.remove_index_rows(Oid::new(oid), snapshot, xid, command_id)?;
+                            dropped.insert(oid);
+                        }
+                        None if drop.if_exists => {}
+                        None => {
+                            return Err(DbError::new(
+                                "42704",
+                                format!("index \"{name}\" does not exist"),
+                            ));
+                        }
+                    }
                 }
+                if !dropped.is_empty() {
+                    self.rebuild_catalog(|_| true, &dropped)?;
+                }
+                self.persist_relations()?;
+                Ok(QueryResult::command("DROP INDEX"))
+            }
+            other => {
+                let tag = match other {
+                    DropObjectType::Table => "DROP TABLE",
+                    DropObjectType::Index => "DROP INDEX",
+                    DropObjectType::View => "DROP VIEW",
+                    DropObjectType::Sequence => "DROP SEQUENCE",
+                    DropObjectType::Schema => "DROP SCHEMA",
+                    DropObjectType::Database => "DROP DATABASE",
+                    DropObjectType::Type => "DROP TYPE",
+                    DropObjectType::Function => "DROP FUNCTION",
+                };
+                if drop.if_exists {
+                    return Ok(QueryResult::command(tag));
+                }
+                let name = drop
+                    .names
+                    .first()
+                    .and_then(|name| name.parts.last())
+                    .map(|part| part.value.as_str())
+                    .unwrap_or("");
+                let error = match other {
+                    DropObjectType::Schema => DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{name}\" does not exist"),
+                    ),
+                    DropObjectType::Database => DbError::new(
+                        sqlstate::INVALID_CATALOG_NAME,
+                        format!("database \"{name}\" does not exist"),
+                    ),
+                    DropObjectType::Function => DbError::new(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        format!("function {name} does not exist"),
+                    ),
+                    _ => DbError::new(
+                        sqlstate::UNDEFINED_OBJECT,
+                        format!("object \"{name}\" does not exist"),
+                    ),
+                };
+                Err(error)
             }
         }
-        self.persist_relations()?;
-        Ok(QueryResult::command("DROP INDEX"))
     }
 
     /// Drops index entries that do not point at a live row and rewrites each
@@ -2400,7 +3209,8 @@ impl EngineInner {
         batch_size: usize,
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
-        let plan = self.plan(statement)?;
+        let statement = self.normalize_insert(statement)?;
+        let plan = self.plan(&statement)?;
         let (relation_oid, returning) = match &plan {
             Plan::Insert(node) => (node.relation_oid, &node.returning),
             Plan::Update(node) => (node.relation_oid, &node.returning),
@@ -2769,9 +3579,12 @@ impl EngineInner {
     }
 
     fn copy_shape(&self, statement: &CopyStmt) -> Result<CopyShape, DbError> {
-        let namespace = self.resolve_namespace(&statement.table)?;
-        let name = statement
+        let table = statement
             .table
+            .as_ref()
+            .ok_or_else(|| DbError::feature_not_supported("COPY of a query"))?;
+        let namespace = self.resolve_namespace(table)?;
+        let name = table
             .parts
             .last()
             .map(|part| part.value.clone())
@@ -2899,7 +3712,7 @@ fn rewrite_index_only(plan: Plan) -> Plan {
         }
         Plan::Sort(mut node) => {
             node.input = Box::new(rewrite_index_only(*node.input));
-            Plan::Sort(node)
+            rewrite_sort_columns(Plan::Sort(node))
         }
         Plan::Limit(mut node) => {
             node.input = Box::new(rewrite_index_only(*node.input));
@@ -2935,6 +3748,50 @@ fn rewrite_index_only(plan: Plan) -> Plan {
     }
 }
 
+/// Makes a sort above a projection resolvable by extending the projection with
+/// the sort expressions, then trimming them from the output.
+fn rewrite_sort_columns(plan: Plan) -> Plan {
+    let Plan::Sort(mut sort) = plan else {
+        return plan;
+    };
+    let Plan::Project(mut project) = *sort.input else {
+        return Plan::Sort(sort);
+    };
+    let original_targets = project.target_list.clone();
+    let original_schema = project.schema.clone();
+    let original_stats = project.stats;
+    for key in &sort.sort_keys {
+        if project
+            .target_list
+            .iter()
+            .any(|target| target.expr == key.expr)
+        {
+            continue;
+        }
+        let resno = project.target_list.len() + 1;
+        project.target_list.push(TargetEntry {
+            resno,
+            name: "?sort?".to_owned(),
+            expr: key.expr.clone(),
+        });
+        project
+            .schema
+            .push(PlanColumn::new("?sort?", key.expr.expr_type()));
+    }
+    if project.target_list.len() == original_targets.len() {
+        sort.input = Box::new(Plan::Project(project));
+        return Plan::Sort(sort);
+    }
+    sort.input = Box::new(Plan::Project(project));
+    sort.schema = sort.input.schema().to_vec();
+    Plan::Project(Project {
+        input: Box::new(Plan::Sort(sort)),
+        target_list: original_targets,
+        schema: original_schema,
+        stats: original_stats,
+    })
+}
+
 /// Compiles and drains a plan with the workspace executor.
 fn run_executor(
     catalog: &Catalog,
@@ -2952,12 +3809,14 @@ fn run_executor(
     for oid in oids {
         let relation_oid = Oid::new(oid);
         let schema = relation_schema(catalog, relation_oid)?;
+        let mapping = column_mapping(catalog, relation_oid)?;
         executor.register_provider(
             relation_oid,
             HeapProvider {
                 store: Rc::clone(&store),
                 oid: relation_oid,
                 schema,
+                mapping,
                 method: relation_access_method(catalog, relation_oid)?,
             },
         );
@@ -3048,6 +3907,13 @@ fn index_error(error: rusty_index::IndexError) -> DbError {
     DbError::new(sqlstate::INTERNAL_ERROR, format!("index error: {error}"))
 }
 
+fn vacuum_error(error: rusty_vacuum::VacuumError) -> DbError {
+    DbError::new(
+        sqlstate::INTERNAL_ERROR,
+        format!("vacuum error: {error}"),
+    )
+}
+
 fn columnar_error(error: rusty_columnar::TableError) -> DbError {
     DbError::new(
         sqlstate::INTERNAL_ERROR,
@@ -3079,6 +3945,17 @@ struct CopyOptions {
     header: bool,
 }
 
+fn copy_option_text(value: Option<&rusty_sql::ast::CopyOptionValue>) -> Option<String> {
+    match value {
+        Some(
+            rusty_sql::ast::CopyOptionValue::Word(text)
+            | rusty_sql::ast::CopyOptionValue::String(text)
+            | rusty_sql::ast::CopyOptionValue::Number(text),
+        ) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
     let mut options = CopyOptions {
         format: CopyFormatKind::Text,
@@ -3088,7 +3965,8 @@ fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
     let mut delimiter_set = false;
     for option in &statement.options {
         let name = option.name.to_ascii_uppercase();
-        let value = option.value.as_deref();
+        let value_text = copy_option_text(option.value.as_ref());
+        let value = value_text.as_deref();
         match name.as_str() {
             "FORMAT" => {
                 options.format = match value.unwrap_or("").to_ascii_uppercase().as_str() {
@@ -3353,8 +4231,16 @@ fn returning_fields(
 fn is_write(statement: &Statement) -> bool {
     match statement {
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-        Statement::CreateTable(_) | Statement::CreateIndex(_) => true,
-        Statement::Drop(drop) => drop.object_type == DropObjectType::Index,
+        Statement::CreateTable(_)
+        | Statement::CreateIndex(_)
+        | Statement::AlterTable(_)
+        | Statement::Truncate(_)
+        | Statement::Vacuum(_)
+        | Statement::Comment(_) => true,
+        Statement::Drop(drop) => matches!(
+            drop.object_type,
+            DropObjectType::Index | DropObjectType::Table
+        ),
         _ => false,
     }
 }
@@ -3466,6 +4352,10 @@ fn encode_heap_tid(tid: Tid) -> u64 {
 /// Encodes a columnar row identifier as the executor's opaque 64-bit value.
 fn encode_row_id(id: RowId) -> u64 {
     (id.part << 32) | u64::from(id.row)
+}
+
+fn undefined_relation(name: &str) -> DbError {
+    DbError::new("42P01", format!("relation \"{name}\" does not exist"))
 }
 
 fn unique_violation(index: &str) -> DbError {
@@ -3582,12 +4472,53 @@ fn alias_value(name: &str) -> Datum {
     }
 }
 
-/// Pads a stored row with compatibility columns.
-fn pad_row(row: &mut Vec<Datum>, schema: &[PlanColumn]) {
-    while row.len() < schema.len() {
-        let name = &schema[row.len()].name;
-        row.push(alias_value(name));
-    }
+/// Projects a stored row onto the visible schema, filling compatibility
+/// columns that have no stored data.
+fn project_row(
+    row: Vec<Datum>,
+    schema: &[PlanColumn],
+    mapping: &[Option<usize>],
+) -> Vec<Datum> {
+    schema
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            mapping
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|position| row.get(position).cloned())
+                .unwrap_or_else(|| alias_value(&column.name))
+        })
+        .collect()
+}
+
+/// Maps each visible column to its position in the stored tuple. `None` marks
+/// a compatibility column with no stored value.
+fn column_mapping(catalog: &Catalog, relation_oid: Oid) -> Result<Vec<Option<usize>>, DbError> {
+    let relation = catalog
+        .relation_by_oid(relation_oid)
+        .map_err(catalog_error)?;
+    Ok(relation
+        .visible_attributes()
+        .map(|attribute| {
+            if is_alias_column(&attribute.name) {
+                None
+            } else {
+                relation
+                    .columns
+                    .iter()
+                    .position(|stored| stored.attnum == attribute.attnum)
+            }
+        })
+        .collect())
+}
+
+fn is_alias_column(name: &str) -> bool {
+    matches!(
+        name,
+        "atthasdef" | "datcollate" | "datctype" | "datconnlimit" | "rolvaliduntil"
+    )
 }
 
 fn apply_snapshot(catalog: &mut Catalog, snapshot: &CatalogSnapshot) -> Result<(), DbError> {

@@ -401,6 +401,7 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
         Datum::TimestampTz(value) => JsonValue::String(value.to_string()),
         Datum::Interval(value) => JsonValue::String(value.to_string()),
         Datum::Json(text) | Datum::Jsonb(text) => JsonValue::parse(text)?,
+        Datum::JsonPath(value) => JsonValue::String(value.to_string()),
         Datum::Array(items) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {

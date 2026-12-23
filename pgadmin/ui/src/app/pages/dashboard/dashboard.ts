@@ -5,6 +5,14 @@ import { toQueryError } from '../../core/api-error';
 import { Health, QueryError, Status } from '../../core/models';
 import { QueryStore } from '../../core/query.store';
 import { SettingsStore } from '../../core/settings.store';
+import {
+  MetricFamily,
+  counterTotal,
+  gaugeValue,
+  histogramBuckets,
+  parsePrometheus,
+  sparklinePath,
+} from '../../core/metrics';
 
 interface Card {
   label: string;
@@ -12,6 +20,30 @@ interface Card {
   hint?: string;
   tone?: 'ok' | 'warn' | 'muted';
 }
+
+interface MetricPoint {
+  requests: number;
+  queries: number;
+  errors: number;
+  sessions: number;
+}
+
+interface MetricCard {
+  label: string;
+  value: number;
+  path: string;
+}
+
+interface HistogramBar {
+  le: string;
+  count: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const METRIC_HISTORY_LIMIT = 24;
 
 @Component({
   selector: 'app-dashboard',
@@ -29,6 +61,62 @@ export class Dashboard {
   protected readonly loading = signal(false);
   protected readonly lastUpdated = signal<Date | null>(null);
   protected readonly intervalSeconds = this.settings.autoRefreshSeconds;
+
+  protected readonly metrics = signal<MetricFamily[]>([]);
+  protected readonly metricHistory = signal<MetricPoint[]>([]);
+  protected readonly metricsError = signal<QueryError | null>(null);
+
+  protected readonly metricCards = computed<MetricCard[]>(() => {
+    const history = this.metricHistory();
+    const latest = history[history.length - 1];
+    return [
+      {
+        label: 'HTTP requests',
+        value: latest?.requests ?? 0,
+        path: sparklinePath(history.map((point) => point.requests)),
+      },
+      {
+        label: 'Queries executed',
+        value: latest?.queries ?? 0,
+        path: sparklinePath(history.map((point) => point.queries)),
+      },
+      {
+        label: 'Query errors',
+        value: latest?.errors ?? 0,
+        path: sparklinePath(history.map((point) => point.errors)),
+      },
+      {
+        label: 'Active sessions',
+        value: latest?.sessions ?? 0,
+        path: sparklinePath(history.map((point) => point.sessions)),
+      },
+    ];
+  });
+
+  protected readonly histogramBars = computed<HistogramBar[]>(() => {
+    const buckets = histogramBuckets(
+      this.metrics(),
+      'pgadmin_http_request_duration_seconds',
+    );
+    const max = Math.max(1, ...buckets.map((bucket) => bucket.count));
+    const chartWidth = 260;
+    const chartHeight = 54;
+    const gap = 4;
+    const barWidth = Math.max(
+      4,
+      (chartWidth - gap * Math.max(0, buckets.length - 1)) / Math.max(1, buckets.length),
+    );
+    return buckets.map((bucket, index) => {
+      const height = Math.round((bucket.count / max) * (chartHeight - 14));
+      return {
+        ...bucket,
+        x: index * (barWidth + gap),
+        y: chartHeight - height,
+        width: barWidth,
+        height,
+      };
+    });
+  });
 
   protected readonly healthy = computed(
     () =>
@@ -114,6 +202,7 @@ export class Dashboard {
   protected refresh(): void {
     this.loading.set(true);
     this.error.set(null);
+    this.metricsError.set(null);
     forkJoin({ status: this.api.status(), health: this.api.health() }).subscribe({
       next: ({ status, health }) => {
         this.status.set(status);
@@ -126,6 +215,25 @@ export class Dashboard {
         this.loading.set(false);
       },
     });
+
+    this.api.metrics().subscribe({
+      next: (text) => this.applyMetrics(text),
+      error: (error: unknown) => this.metricsError.set(toQueryError(error)),
+    });
+  }
+
+  private applyMetrics(text: string): void {
+    const families = parsePrometheus(text);
+    this.metrics.set(families);
+    const point: MetricPoint = {
+      requests: counterTotal(families, 'pgadmin_http_requests_total'),
+      queries: counterTotal(families, 'pgadmin_queries_executed_total'),
+      errors: counterTotal(families, 'pgadmin_query_errors_total'),
+      sessions: gaugeValue(families, 'pgadmin_sessions_active'),
+    };
+    this.metricHistory.update((history) =>
+      [...history, point].slice(-METRIC_HISTORY_LIMIT),
+    );
   }
 
   protected setIntervalSeconds(value: string): void {

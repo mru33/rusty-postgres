@@ -49,6 +49,7 @@ fn table(columns: usize, target_rows: usize, sorted_by: Vec<usize>) -> (TempDir,
         target_rows,
         batch_size: 4,
         sorted_by,
+        ..TableOptions::default()
     };
     let table = ColumnarTable::create(dir.path(), columns, options).expect("create table");
     (dir, table)
@@ -98,6 +99,7 @@ fn sorted_by_orders_parts_and_persists() {
         target_rows: 8,
         batch_size: 4,
         sorted_by: vec![0],
+        ..TableOptions::default()
     };
     {
         let mut table = ColumnarTable::create(dir.path(), 1, options).expect("create");

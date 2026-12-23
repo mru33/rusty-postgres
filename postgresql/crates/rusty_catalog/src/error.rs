@@ -90,6 +90,18 @@ impl From<std::io::Error> for CatalogError {
     }
 }
 
+impl From<rusty_index::IndexError> for CatalogError {
+    fn from(err: rusty_index::IndexError) -> Self {
+        match err {
+            rusty_index::IndexError::Corrupt(message) => Self::Corrupt(message),
+            rusty_index::IndexError::Duplicate => {
+                Self::Duplicate("duplicate key in a system index".into())
+            }
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CatalogError;

@@ -24,11 +24,14 @@
 //! boolean logic, the common text functions, and basic date/time arithmetic
 //! and field extraction. Pattern matching (`LIKE`, `ILIKE`, `SIMILAR TO` and
 //! the POSIX regex operators) is backed by `rusty_regex` and `rusty_encoding`,
-//! encoding conversion and case folding by `rusty_encoding`, and JSONB
-//! operators by `rusty_types`. Range and multirange constructors, accessors
-//! and operators, UUID generation and comparison, network address functions,
-//! array manipulation, text search, money arithmetic and XML validation are
-//! built on `rusty_types`' value types.
+//! encoding conversion, case folding and Unicode normalization by
+//! `rusty_encoding`, and JSONB operators by `rusty_types`. Range and
+//! multirange constructors, accessors and operators, UUID generation and
+//! comparison, network address functions, array manipulation, text search,
+//! money arithmetic and XML validation are built on `rusty_types`' value
+//! types. Statistical, ordered-set, bitwise and JSON aggregates are provided
+//! by [`AggregateState`], alongside mathematical helpers such as `gcd`,
+//! `factorial`, `width_bucket`, `degrees` and `radians`.
 //!
 //! ## Example
 //!
@@ -56,14 +59,19 @@
 //! multirange cannot be mixed in one operator call. Arrays carry no dimension
 //! metadata, so lower bounds are always 1 and multidimensional bounds come
 //! from nesting alone; `pg_typeof` infers an array's element type from its
-//! first non-null element. `array_fill` is unsupported, `macaddr8` is
-//! unsupported, `quote_ident` does not consult PostgreSQL's keyword list, and
+//! first non-null element. `array_fill` is unsupported, `array_shuffle`
+//! deterministically reverses instead of shuffling, and `macaddr8` is
+//! unsupported. `quote_ident` uses a subset of PostgreSQL's keyword list, and
 //! `to_char` implements a basic template subset. Text-search configuration
 //! names are accepted but dictionaries and stopwords are not applied, and
 //! `ts_headline`, `xmlconcat`, `xpath` and `cash_words` report
 //! [`FuncError::Unsupported`]. XML content well-formedness is checked by
-//! wrapping the text in a synthetic root element. Numeric division still works
-//! on the `i128` fast path, so operands outside its range report overflow.
+//! wrapping the text in a synthetic root element. Statistical aggregates
+//! accumulate in `f64`; `numeric` results are rendered to 16 fractional
+//! digits, and the percentile aggregates take `(value, fraction)` as two
+//! ordinary arguments rather than PostgreSQL's `WITHIN GROUP` syntax. Numeric
+//! division still works on the `i128` fast path, so operands outside its range
+//! report overflow.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -80,6 +88,7 @@ mod encoding;
 mod error;
 mod function;
 mod jsonb;
+mod math;
 mod misc;
 mod money;
 mod network;

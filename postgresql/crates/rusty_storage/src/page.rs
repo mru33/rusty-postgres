@@ -11,6 +11,7 @@
 
 use crate::checksum::{page_checksum16, verify_page_checksum};
 use crate::error::StorageError;
+use std::fmt;
 
 /// Size of a storage page in bytes (PostgreSQL's `BLCKSZ`).
 pub const PAGE_SIZE: usize = 8192;
@@ -139,6 +140,55 @@ impl ItemId {
     #[must_use]
     pub fn is_unused(self) -> bool {
         self.flags() == LP_UNUSED
+    }
+}
+
+/// Optional callbacks that compress and decompress page images.
+///
+/// The default for a [`crate::buffer::BufferPool`] is no codec at all, so
+/// pages are stored verbatim. A codec is only a storage hook: the buffer pool
+/// still exposes whole [`Page`] values, and a decompression failure is reported
+/// as [`StorageError::Corrupt`].
+#[derive(Clone, Copy)]
+pub struct PageCodec {
+    compress_fn: fn(&[u8]) -> Result<Vec<u8>, StorageError>,
+    decompress_fn: fn(&[u8]) -> Result<Vec<u8>, StorageError>,
+}
+
+impl PageCodec {
+    /// Creates a codec from a compression and a decompression callback.
+    pub fn new(
+        compress_fn: fn(&[u8]) -> Result<Vec<u8>, StorageError>,
+        decompress_fn: fn(&[u8]) -> Result<Vec<u8>, StorageError>,
+    ) -> Self {
+        Self {
+            compress_fn,
+            decompress_fn,
+        }
+    }
+
+    /// Compresses a page image.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the compression callback's error.
+    pub fn compress(&self, page: &[u8]) -> Result<Vec<u8>, StorageError> {
+        (self.compress_fn)(page)
+    }
+
+    /// Decompresses a page image.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the decompression callback's error.
+    pub fn decompress(&self, bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        (self.decompress_fn)(bytes)
+    }
+}
+
+impl fmt::Debug for PageCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PageCodec")
     }
 }
 
@@ -806,6 +856,47 @@ mod tests {
         ));
         assert!(matches!(
             Page::from_bytes(&[0u8; PAGE_SIZE + 1]),
+            Err(StorageError::InvalidPage)
+        ));
+    }
+
+    fn test_compress(bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        let mut encoded = vec![0xAB];
+        encoded.extend_from_slice(bytes);
+        Ok(encoded)
+    }
+
+    fn test_decompress(bytes: &[u8]) -> Result<Vec<u8>, StorageError> {
+        match bytes.split_first() {
+            Some((0xAB, rest)) => Ok(rest.to_vec()),
+            _ => Err(StorageError::Corrupt(
+                "compressed page is missing its marker".into(),
+            )),
+        }
+    }
+
+    #[test]
+    fn page_codec_roundtrips() {
+        let codec = super::PageCodec::new(test_compress, test_decompress);
+        let page = page();
+        let encoded = codec.compress(page.as_bytes()).unwrap();
+        let decoded = codec.decompress(&encoded).unwrap();
+        assert_eq!(decoded, page.as_bytes());
+        assert_eq!(Page::from_bytes(&decoded).unwrap().lower(), page.lower());
+    }
+
+    #[test]
+    fn page_codec_rejects_corrupt_input() {
+        let codec = super::PageCodec::new(test_compress, test_decompress);
+        let page = page();
+        let mut encoded = codec.compress(page.as_bytes()).unwrap();
+        encoded[0] = 0x00;
+        assert!(matches!(
+            codec.decompress(&encoded),
+            Err(StorageError::Corrupt(_))
+        ));
+        assert!(matches!(
+            Page::from_bytes(&codec.decompress(&[0xAB]).unwrap()),
             Err(StorageError::InvalidPage)
         ));
     }

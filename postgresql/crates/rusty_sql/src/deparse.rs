@@ -392,6 +392,8 @@ impl Deparser {
 
     fn expr(&mut self, expr: &Expr) {
         match &expr.kind {
+            ExprKind::JsonFunction(function) => self.json_function(function),
+            ExprKind::JsonTable(table) => self.json_table(table),
             ExprKind::ColumnRef(column) => {
                 for (index, part) in column.parts.iter().enumerate() {
                     if index > 0 {
@@ -771,6 +773,142 @@ impl Deparser {
         }
         self.space();
         self.kw("END");
+    }
+
+    fn json_function(&mut self, function: &JsonFunction) {
+        match function.kind {
+            JsonFunctionKind::Exists => self.kw("JSON_EXISTS"),
+            JsonFunctionKind::Value => self.kw("JSON_VALUE"),
+            JsonFunctionKind::Query => self.kw("JSON_QUERY"),
+        }
+        self.push_char('(');
+        self.expr(&function.context);
+        self.push(", ");
+        self.expr(&function.path);
+        if let Some(returning) = &function.returning {
+            self.space();
+            self.kw("RETURNING");
+            self.space();
+            self.type_name(returning);
+        }
+        if function.format_json {
+            self.space();
+            self.kw("FORMAT");
+            self.space();
+            self.kw("JSON");
+        }
+        if let Some(on_empty) = &function.on_empty {
+            self.space();
+            self.json_behavior(on_empty);
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("EMPTY");
+        }
+        if let Some(on_error) = &function.on_error {
+            self.space();
+            self.json_behavior(on_error);
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("ERROR");
+        }
+        self.push_char(')');
+    }
+
+    fn json_table(&mut self, table: &JsonTableExpr) {
+        self.kw("JSON_TABLE");
+        self.push_char('(');
+        self.expr(&table.context);
+        self.push(", ");
+        self.expr(&table.path);
+        if !table.columns.is_empty() {
+            self.space();
+            self.kw("COLUMNS");
+            self.space();
+            self.push_char('(');
+            for (index, column) in table.columns.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.json_table_column(column);
+            }
+            self.push_char(')');
+        }
+        if let Some(on_error) = &table.on_error {
+            self.space();
+            self.json_behavior(on_error);
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("ERROR");
+        }
+        self.push_char(')');
+    }
+
+    fn json_table_column(&mut self, column: &JsonTableColumn) {
+        self.ident(&column.name);
+        if column.ordinality {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            self.kw("ORDINALITY");
+            return;
+        }
+        if let Some(type_name) = &column.type_name {
+            self.space();
+            self.type_name(type_name);
+        }
+        if let Some(path) = &column.path {
+            self.space();
+            self.kw("PATH");
+            self.space();
+            self.expr(path);
+        }
+        if let Some(on_empty) = &column.on_empty {
+            self.space();
+            self.json_behavior(on_empty);
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("EMPTY");
+        }
+        if let Some(on_error) = &column.on_error {
+            self.space();
+            self.json_behavior(on_error);
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("ERROR");
+        }
+    }
+
+    fn json_behavior(&mut self, behavior: &JsonBehavior) {
+        match behavior.kind {
+            JsonBehaviorKind::Error => self.kw("ERROR"),
+            JsonBehaviorKind::Null => self.kw("NULL"),
+            JsonBehaviorKind::Default => {
+                self.kw("DEFAULT");
+                if let Some(expr) = &behavior.expr {
+                    self.space();
+                    self.expr(expr);
+                }
+            }
+            JsonBehaviorKind::Empty => self.kw("EMPTY"),
+            JsonBehaviorKind::EmptyArray => {
+                self.kw("EMPTY");
+                self.space();
+                self.kw("ARRAY");
+            }
+            JsonBehaviorKind::EmptyObject => {
+                self.kw("EMPTY");
+                self.space();
+                self.kw("OBJECT");
+            }
+            JsonBehaviorKind::True => self.kw("TRUE"),
+            JsonBehaviorKind::False => self.kw("FALSE"),
+            JsonBehaviorKind::Unknown => self.kw("UNKNOWN"),
+        }
     }
 
     fn function_call(&mut self, call: &FunctionCall) {
@@ -1455,7 +1593,7 @@ impl Deparser {
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
-            Statement::Merge(_) => self.kw("MERGE"),
+            Statement::Merge(merge) => self.merge_stmt(merge),
             Statement::Empty(_) => self.push_char(';'),
         }
     }
@@ -1479,6 +1617,10 @@ impl Deparser {
             self.push_char('(');
             self.ident_list(&insert.columns);
             self.push_char(')');
+        }
+        if let Some(overriding) = insert.overriding {
+            self.space();
+            self.overriding(overriding);
         }
         self.space();
         match &insert.source {
@@ -1641,12 +1783,162 @@ impl Deparser {
         }
     }
 
+    fn merge_stmt(&mut self, merge: &MergeStmt) {
+        self.dml_with(&merge.with);
+        self.kw("MERGE");
+        self.space();
+        self.kw("INTO");
+        self.space();
+        self.object_name(&merge.target);
+        if let Some(alias) = &merge.target_alias {
+            self.space();
+            self.kw("AS");
+            self.space();
+            self.ident(alias);
+        }
+        self.space();
+        self.kw("USING");
+        self.space();
+        self.deparse_from_relation(&merge.source);
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.expr(&merge.on);
+        for when in &merge.whens {
+            self.space();
+            self.merge_when(when);
+        }
+        if !merge.returning.is_empty() {
+            self.space();
+            self.kw("RETURNING");
+            self.space();
+            self.select_items(&merge.returning);
+        }
+    }
+
+    fn merge_when(&mut self, when: &MergeWhen) {
+        self.kw("WHEN");
+        self.space();
+        if !when.matched {
+            self.kw("NOT");
+            self.space();
+        }
+        self.kw("MATCHED");
+        if let Some(condition) = &when.condition {
+            self.space();
+            self.kw("AND");
+            self.space();
+            self.expr(condition);
+        }
+        self.space();
+        self.kw("THEN");
+        self.space();
+        match &when.action {
+            MergeAction::Update { assignments } => {
+                self.kw("UPDATE");
+                self.space();
+                self.kw("SET");
+                self.space();
+                self.assignments(assignments);
+            }
+            MergeAction::Delete => self.kw("DELETE"),
+            MergeAction::DoNothing => {
+                self.kw("DO");
+                self.space();
+                self.kw("NOTHING");
+            }
+            MergeAction::Insert {
+                columns,
+                overriding,
+                values,
+            } => {
+                self.kw("INSERT");
+                if !columns.is_empty() {
+                    self.space();
+                    self.push_char('(');
+                    self.ident_list(columns);
+                    self.push_char(')');
+                }
+                if let Some(overriding) = overriding {
+                    self.space();
+                    self.overriding(*overriding);
+                }
+                self.space();
+                self.kw("VALUES");
+                self.space();
+                self.push_char('(');
+                self.expr_list(values);
+                self.push_char(')');
+            }
+        }
+    }
+
+    fn overriding(&mut self, overriding: Overriding) {
+        self.kw("OVERRIDING");
+        self.space();
+        match overriding {
+            Overriding::System => self.kw("SYSTEM"),
+            Overriding::User => self.kw("USER"),
+        }
+        self.space();
+        self.kw("VALUE");
+    }
     fn select_items(&mut self, items: &[SelectItem]) {
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 self.push(", ");
             }
             self.select_item(item);
+        }
+    }
+
+    fn reference(&mut self, reference: &Reference) {
+        self.kw("REFERENCES");
+        self.space();
+        self.object_name(&reference.table);
+        if !reference.columns.is_empty() {
+            self.space();
+            self.push_char('(');
+            self.ident_list(&reference.columns);
+            self.push_char(')');
+        }
+        if let Some(action) = reference.on_delete {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("DELETE");
+            self.space();
+            self.reference_action(action);
+        }
+        if let Some(action) = reference.on_update {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("UPDATE");
+            self.space();
+            self.reference_action(action);
+        }
+    }
+
+    fn reference_action(&mut self, action: ReferenceAction) {
+        match action {
+            ReferenceAction::Cascade => self.kw("CASCADE"),
+            ReferenceAction::Restrict => self.kw("RESTRICT"),
+            ReferenceAction::NoAction => {
+                self.kw("NO");
+                self.space();
+                self.kw("ACTION");
+            }
+            ReferenceAction::SetNull => {
+                self.kw("SET");
+                self.space();
+                self.kw("NULL");
+            }
+            ReferenceAction::SetDefault => {
+                self.kw("SET");
+                self.space();
+                self.kw("DEFAULT");
+            }
         }
     }
 
@@ -1697,56 +1989,6 @@ impl Deparser {
                 self.kw("COLLATE");
                 self.space();
                 self.object_name(name);
-            }
-        }
-    }
-
-    fn reference(&mut self, reference: &Reference) {
-        self.kw("REFERENCES");
-        self.space();
-        self.object_name(&reference.table);
-        if !reference.columns.is_empty() {
-            self.space();
-            self.push_char('(');
-            self.ident_list(&reference.columns);
-            self.push_char(')');
-        }
-        if let Some(action) = reference.on_delete {
-            self.space();
-            self.kw("ON");
-            self.space();
-            self.kw("DELETE");
-            self.space();
-            self.reference_action(action);
-        }
-        if let Some(action) = reference.on_update {
-            self.space();
-            self.kw("ON");
-            self.space();
-            self.kw("UPDATE");
-            self.space();
-            self.reference_action(action);
-        }
-    }
-
-    fn reference_action(&mut self, action: ReferenceAction) {
-        match action {
-            ReferenceAction::Cascade => self.kw("CASCADE"),
-            ReferenceAction::Restrict => self.kw("RESTRICT"),
-            ReferenceAction::NoAction => {
-                self.kw("NO");
-                self.space();
-                self.kw("ACTION");
-            }
-            ReferenceAction::SetNull => {
-                self.kw("SET");
-                self.space();
-                self.kw("NULL");
-            }
-            ReferenceAction::SetDefault => {
-                self.kw("SET");
-                self.space();
-                self.kw("DEFAULT");
             }
         }
     }
@@ -2268,10 +2510,27 @@ impl Deparser {
         }
     }
 
+    fn option_word(&mut self, word: &str) {
+        let bare = !word.is_empty()
+            && !word.starts_with(|c: char| c.is_ascii_digit())
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if bare {
+            self.push(word);
+        } else {
+            self.quoted_ident(word);
+        }
+    }
+
     fn copy_stmt(&mut self, copy: &CopyStmt) {
         self.kw("COPY");
         self.space();
-        self.object_name(&copy.table);
+        if let Some(query) = &copy.query {
+            self.push_char('(');
+            self.push(&self.compact_select_text(query));
+            self.push_char(')');
+        } else if let Some(table) = &copy.table {
+            self.object_name(table);
+        }
         if !copy.columns.is_empty() {
             self.space();
             self.push_char('(');
@@ -2306,7 +2565,17 @@ impl Deparser {
                 self.push(&option.name);
                 if let Some(value) = &option.value {
                     self.space();
-                    self.raw_option_value(value);
+                    match value {
+                        CopyOptionValue::Word(word) => self.option_word(word),
+                        CopyOptionValue::Number(word) => self.push(word),
+                        CopyOptionValue::String(text) => self.string_literal(text),
+                        CopyOptionValue::Star => self.push_char('*'),
+                        CopyOptionValue::Columns(columns) => {
+                            self.push_char('(');
+                            self.ident_list(columns);
+                            self.push_char(')');
+                        }
+                    }
                 }
             }
             self.push_char(')');

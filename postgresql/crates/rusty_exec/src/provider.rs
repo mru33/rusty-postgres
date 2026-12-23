@@ -16,7 +16,7 @@ use crate::index::Tid;
 use crate::vector::Batch;
 
 /// A cursor over the rows of a table, producing batches of a bounded size.
-pub trait TableCursor {
+pub trait TableCursor: Send {
     /// Returns the next batch, or `None` when the scan is exhausted.
     ///
     /// # Errors

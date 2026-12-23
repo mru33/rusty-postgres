@@ -261,7 +261,9 @@ impl RecordKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto_provider::CHACHA20_POLY1305_PROVIDER;
+    use crate::crypto_provider::{
+        AES_128_GCM_PROVIDER, AES_256_GCM_PROVIDER, CHACHA20_POLY1305_PROVIDER, CryptoProvider,
+    };
 
     fn keys() -> RecordKeys {
         RecordKeys::new(&[0x11; KEY_LEN], &[0x22; IV_LEN]).expect("valid key")
@@ -467,5 +469,30 @@ mod tests {
             .expect("next secret");
         let mut receiver = RecordKeys::from_traffic(&next).expect("new keys");
         assert!(receiver.decrypt(&record).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_record_roundtrip_and_tamper_rejection() {
+        for provider in [
+            &AES_128_GCM_PROVIDER as &dyn CryptoProvider,
+            &AES_256_GCM_PROVIDER as &dyn CryptoProvider,
+        ] {
+            let key = vec![0x33; provider.key_len()];
+            let iv = vec![0x44; provider.iv_len()];
+            let mut sender = RecordKeys::with_provider(provider, &key, &iv).expect("keys");
+            let mut receiver = RecordKeys::with_provider(provider, &key, &iv).expect("keys");
+            let record = sender
+                .encrypt(ContentType::ApplicationData, b"aes payload")
+                .expect("encrypt");
+            let (content_type, plaintext) = receiver.decrypt(&record).expect("decrypt");
+            assert_eq!(content_type, ContentType::ApplicationData);
+            assert_eq!(plaintext, b"aes payload");
+
+            let mut tampered = record;
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x01;
+            let mut fresh = RecordKeys::with_provider(provider, &key, &iv).expect("keys");
+            assert!(fresh.decrypt(&tampered).is_err());
+        }
     }
 }

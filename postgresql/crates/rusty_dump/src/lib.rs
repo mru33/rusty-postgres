@@ -66,6 +66,16 @@ pub enum DumpError {
     Unsupported(String),
 }
 
+impl DumpError {
+    /// The SQLSTATE code carried by a server error, if any.
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Client(error) => error.sqlstate(),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for DumpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

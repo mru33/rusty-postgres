@@ -24,6 +24,9 @@
 //! * [`fpi`] - full-page writes and torn-page repair.
 //! * [`archiver`] - archival, restore and the background archiver.
 //! * [`replication`] - WAL retention for replication slots.
+//! * [`commit_ts`] - commit timestamp records and the `pg_commit_ts` SLRU.
+//! * [`wal_summary`] - per-segment relation/block summaries.
+//! * [`wal_records`] - heap and logical record payloads used by tooling.
 //! * [`waldump`] - a small record dumper and its command-line front end.
 //!
 //! Everything is safe Rust.  `fsync` is performed through [`rusty_sys`], the
@@ -34,6 +37,7 @@
 
 pub mod ab_control;
 pub mod archiver;
+pub mod commit_ts;
 pub mod control;
 pub mod error;
 pub mod fpi;
@@ -49,11 +53,17 @@ pub mod rotation;
 pub mod segment;
 pub mod timeline;
 pub mod two_phase;
+pub mod wal_records;
+pub mod wal_summary;
 pub mod waldump;
 pub mod writer;
 
 pub use ab_control::{AB_CONTROL_SIZE, AB_SLOT_SIZE, AbControl, AbSlot};
 pub use archiver::{ArchiveConfig, ArchiveReport, Archiver, BackgroundArchiver};
+pub use commit_ts::{
+    COMMIT_TS_ENTRY_SIZE, CommitTimestampRecord, CommitTimestampStore, DEFAULT_COMMIT_TS_ENTRIES,
+    XACT_COMMIT,
+};
 pub use control::{Checkpointer, ControlFile, ControlFileState};
 pub use error::WalError;
 pub use fpi::{
@@ -79,6 +89,12 @@ pub use two_phase::{
     TwoPhaseManager, TwoPhaseRecord, XACT_ABORT_PREPARED, XACT_COMMIT_PREPARED, XACT_PREPARE,
     XACT_RMID,
 };
+pub use wal_records::{
+    HEAP_DELETE, HEAP_INSERT, HEAP_RMID, HEAP_UPDATE, HeapRecord, LOGICAL_MESSAGE, LOGICAL_RMID,
+    LogicalRecord, heap_op_name,
+};
+pub use wal_summary::{BlockRange, SegmentSummary, WalSummarizer};
+pub use waldump::{format_record, format_record_decoded, rmid_name};
 pub use writer::{CommitRequest, GroupCommitQueue, WalConfig, WalWriter};
 
 #[cfg(test)]

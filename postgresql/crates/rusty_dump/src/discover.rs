@@ -17,10 +17,18 @@ use crate::catalog::{
 };
 use crate::quote::{comment_statement, qualified_name, quote_ident, quote_literal};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Flavor {
+    #[default]
+    Postgres,
+    Rusty,
+}
+
 /// A connection holding a consistent snapshot open.
 #[derive(Debug)]
 pub struct Snapshot {
     client: Client,
+    flavor: Flavor,
 }
 
 /// Table rows read for a data block.
@@ -56,8 +64,11 @@ impl Snapshot {
         // An empty search path makes the server's deparse functions emit
         // schema-qualified names, which is what a restore with an empty
         // search path needs.
-        client.simple_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
-        Ok(Self { client })
+        client.simple_query("SET search_path = ''")?;
+        Ok(Self {
+            client,
+            flavor: Flavor::Postgres,
+        })
     }
 
     /// Begins a snapshot that reuses an exported snapshot identifier.
@@ -74,8 +85,11 @@ impl Snapshot {
             "SET TRANSACTION SNAPSHOT {}",
             quote_literal(snapshot)
         ))?;
-        client.simple_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
-        Ok(Self { client })
+        client.simple_query("SET search_path = ''")?;
+        Ok(Self {
+            client,
+            flavor: Flavor::Postgres,
+        })
     }
 
     /// Exports the current snapshot for other connections.
@@ -113,6 +127,7 @@ impl Snapshot {
     /// Returns an error for a failed catalog query or an unexpected result
     /// shape.
     pub fn discover(&mut self) -> Result<Catalog, DumpError> {
+        self.flavor = self.detect_flavor()?;
         let mut catalog = Catalog {
             database: self.database()?,
             schemas: self.schemas()?,
@@ -199,12 +214,33 @@ impl Snapshot {
         Ok(())
     }
 
+    fn detect_flavor(&mut self) -> Result<Flavor, DumpError> {
+        let result = query_result(&mut self.client, "SELECT version()")?;
+        let text = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_deref())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        Ok(if text.contains("Rusty PostgreSQL") {
+            Flavor::Rusty
+        } else {
+            Flavor::Postgres
+        })
+    }
+
     fn database(&mut self) -> Result<Database, DumpError> {
-        let rows = Rows::fetch(&mut self.client, DATABASE_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            DATABASE_RUSTY_SQL
+        } else {
+            DATABASE_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let row = rows.first()?;
         Ok(Database {
             name: rows.text(row, "name")?.to_owned(),
-            encoding: rows.text(row, "encoding")?.to_owned(),
+            encoding: encoding_name(rows.i64(row, "encoding_code")?),
             owner: rows.text(row, "owner")?.to_owned(),
             acl: split_acl(rows.text(row, "acl")?),
             comment: none_if_empty(rows.text(row, "comment")?),
@@ -214,7 +250,12 @@ impl Snapshot {
     }
 
     fn schemas(&mut self) -> Result<Vec<Schema>, DumpError> {
-        let rows = Rows::fetch(&mut self.client, SCHEMAS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            SCHEMAS_RUSTY_SQL
+        } else {
+            SCHEMAS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let mut schemas = Vec::new();
         for row in &rows.rows {
             schemas.push(Schema {
@@ -228,7 +269,12 @@ impl Snapshot {
     }
 
     fn extensions(&mut self) -> Result<Vec<Extension>, DumpError> {
-        let rows = Rows::fetch(&mut self.client, EXTENSIONS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            EXTENSIONS_RUSTY_SQL
+        } else {
+            EXTENSIONS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let mut extensions = Vec::new();
         for row in &rows.rows {
             extensions.push(Extension {
@@ -243,7 +289,12 @@ impl Snapshot {
     fn types(&mut self) -> Result<Vec<Type>, DumpError> {
         let mut types = Vec::new();
 
-        let rows = Rows::fetch(&mut self.client, ENUM_TYPES_SQL)?;
+        let enum_sql = if self.flavor == Flavor::Rusty {
+            ENUM_TYPES_RUSTY_SQL
+        } else {
+            ENUM_TYPES_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, enum_sql)?;
         for row in &rows.rows {
             let labels = rows
                 .text(row, "labels")?
@@ -259,6 +310,10 @@ impl Snapshot {
                 comment: none_if_empty(rows.text(row, "comment")?),
                 kind: TypeKind::Enum(labels),
             });
+        }
+        if self.flavor == Flavor::Rusty {
+            types.sort_by_key(|entry| entry.oid);
+            return Ok(types);
         }
 
         let rows = Rows::fetch(&mut self.client, COMPOSITE_TYPES_SQL)?;
@@ -332,7 +387,12 @@ impl Snapshot {
     }
 
     fn sequences(&mut self) -> Result<Vec<Sequence>, DumpError> {
-        let rows = Rows::fetch(&mut self.client, SEQUENCES_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            SEQUENCES_RUSTY_SQL
+        } else {
+            SEQUENCES_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let mut sequences = Vec::new();
         for row in &rows.rows {
             let last_value = rows.i64_opt(row, "last_value")?;
@@ -363,6 +423,7 @@ impl Snapshot {
                     cache: rows.i64(row, "cache")?,
                     cycle: rows.boolean(row, "cycle")?,
                 },
+                parameters_known: self.flavor != Flavor::Rusty,
                 last_value,
                 is_called: last_value.is_some(),
                 owned_by,
@@ -372,7 +433,12 @@ impl Snapshot {
     }
 
     fn relations(&mut self) -> Result<Vec<Relation>, DumpError> {
-        let rows = Rows::fetch(&mut self.client, RELATIONS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            RELATIONS_RUSTY_SQL
+        } else {
+            RELATIONS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let mut relations = Vec::new();
         for row in &rows.rows {
             let parent_schema = rows.text(row, "parent_schema")?;
@@ -417,6 +483,9 @@ impl Snapshot {
     }
 
     fn functions(&mut self) -> Result<Vec<Function>, DumpError> {
+        if self.flavor == Flavor::Rusty {
+            return self.rusty_functions();
+        }
         let rows = Rows::fetch(&mut self.client, FUNCTIONS_SQL)?;
         let mut functions = Vec::new();
         for row in &rows.rows {
@@ -438,15 +507,111 @@ impl Snapshot {
         Ok(functions)
     }
 
+    fn rusty_functions(&mut self) -> Result<Vec<Function>, DumpError> {
+        let type_rows = Rows::fetch(&mut self.client, TYPE_NAMES_RUSTY_SQL)?;
+        let mut type_names = BTreeMap::new();
+        for row in &type_rows.rows {
+            let oid: u32 = type_rows
+                .text(row, "oid")?
+                .parse()
+                .map_err(|_| DumpError::Catalog("bad type OID".to_owned()))?;
+            type_names.insert(
+                oid,
+                format_type_rusty(
+                    type_rows.text(row, "schema")?,
+                    type_rows.text(row, "name")?,
+                    type_rows.text(row, "category")?,
+                    type_rows.text(row, "element_type")?,
+                    -1,
+                ),
+            );
+        }
+        let rows = Rows::fetch(&mut self.client, FUNCTIONS_RUSTY_SQL)?;
+        let mut functions = Vec::new();
+        for row in &rows.rows {
+            let arguments = rows
+                .text(row, "argtypes")?
+                .split_whitespace()
+                .filter_map(|oid| oid.parse::<u32>().ok())
+                .map(|oid| {
+                    type_names
+                        .get(&oid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("oid_{oid}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let return_type = rows
+                .text(row, "rettype")?
+                .parse::<u32>()
+                .ok()
+                .and_then(|oid| type_names.get(&oid).cloned())
+                .unwrap_or_else(|| "void".to_owned());
+            let kind = match rows.text(row, "kind")? {
+                "p" => FunctionKind::Procedure,
+                _ => FunctionKind::Function,
+            };
+            let schema = rows.text(row, "schema")?;
+            let name = rows.text(row, "name")?;
+            let keyword = match kind {
+                FunctionKind::Procedure => "PROCEDURE",
+                FunctionKind::Function => "FUNCTION",
+            };
+            let mut sql = format!(
+                "CREATE OR REPLACE {keyword} {}({arguments})",
+                qualified_name(schema, name)
+            );
+            if kind == FunctionKind::Function {
+                sql.push_str(&format!(" RETURNS {return_type}"));
+            }
+            sql.push_str(&format!(
+                " LANGUAGE sql AS {};\n",
+                quote_literal(rows.text(row, "source")?)
+            ));
+            functions.push(Function {
+                oid: rows.oid(row, "oid")?,
+                schema: schema.to_owned(),
+                name: name.to_owned(),
+                arguments,
+                owner: rows.text(row, "owner")?.to_owned(),
+                acl: split_acl(rows.text(row, "acl")?),
+                comment: None,
+                definition: sql,
+                kind,
+            });
+        }
+        Ok(functions)
+    }
+
     fn triggers(&mut self) -> Result<Vec<Trigger>, DumpError> {
-        let rows = Rows::fetch(&mut self.client, TRIGGERS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            TRIGGERS_RUSTY_SQL
+        } else {
+            TRIGGERS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let mut triggers = Vec::new();
         for row in &rows.rows {
+            let schema = rows.text(row, "schema")?;
+            let table = rows.text(row, "table_name")?;
+            let name = rows.text(row, "name")?;
+            let definition = if self.flavor == Flavor::Rusty {
+                rusty_trigger_definition(
+                    schema,
+                    table,
+                    name,
+                    rows.i64(row, "tgtype")?,
+                    rows.text(row, "function_schema")?,
+                    rows.text(row, "function_name")?,
+                )
+            } else {
+                rows.text(row, "definition")?.to_owned()
+            };
             triggers.push(Trigger {
-                schema: rows.text(row, "schema")?.to_owned(),
-                table: rows.text(row, "table_name")?.to_owned(),
-                name: rows.text(row, "name")?.to_owned(),
-                definition: rows.text(row, "definition")?.to_owned(),
+                schema: schema.to_owned(),
+                table: table.to_owned(),
+                name: name.to_owned(),
+                definition,
                 comment: none_if_empty(rows.text(row, "comment")?),
             });
         }
@@ -454,6 +619,9 @@ impl Snapshot {
     }
 
     fn extras(&mut self) -> Result<Vec<ExtraObject>, DumpError> {
+        if self.flavor == Flavor::Rusty {
+            return Ok(Vec::new());
+        }
         let mut extras = Vec::new();
 
         let rows = Rows::fetch(&mut self.client, POLICIES_SQL)?;
@@ -917,7 +1085,12 @@ impl Snapshot {
     }
 
     fn attach_columns(&mut self, catalog: &mut Catalog) -> Result<(), DumpError> {
-        let rows = Rows::fetch(&mut self.client, COLUMNS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            COLUMNS_RUSTY_SQL
+        } else {
+            COLUMNS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let positions: BTreeMap<(String, String), usize> = catalog
             .relations
             .iter()
@@ -932,7 +1105,16 @@ impl Snapshot {
             let Some(&index) = positions.get(&key) else {
                 continue;
             };
-            let type_name = rows.text(row, "type_name")?.to_owned();
+            let mut type_name = rows.text(row, "type_name")?.to_owned();
+            if type_name.is_empty() {
+                type_name = format_type_rusty(
+                    rows.text(row, "type_schema")?,
+                    rows.text(row, "base_type")?,
+                    rows.text(row, "type_category")?,
+                    rows.text(row, "element_type")?,
+                    i32::try_from(rows.i64(row, "type_mod")?).unwrap_or(-1),
+                );
+            }
             let identity = match rows.text(row, "identity")? {
                 "a" => Identity::Always,
                 "d" => Identity::ByDefault,
@@ -974,7 +1156,12 @@ impl Snapshot {
     }
 
     fn attach_constraints(&mut self, catalog: &mut Catalog) -> Result<(), DumpError> {
-        let rows = Rows::fetch(&mut self.client, CONSTRAINTS_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            CONSTRAINTS_RUSTY_SQL
+        } else {
+            CONSTRAINTS_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let positions: BTreeMap<(String, String), usize> = catalog
             .relations
             .iter()
@@ -1001,20 +1188,48 @@ impl Snapshot {
                     )));
                 }
             };
-            let referenced = rows.text(row, "referenced_table")?;
+            let (definition, referenced) = if self.flavor == Flavor::Rusty {
+                let referenced_schema = rows.text(row, "referenced_schema")?;
+                let referenced_table = rows.text(row, "referenced_table")?;
+                let referenced = if referenced_schema.is_empty() || referenced_table.is_empty() {
+                    String::new()
+                } else {
+                    qualified_name(referenced_schema, referenced_table)
+                };
+                let Some(definition) = rusty_constraint_definition(
+                    &catalog.relations[index],
+                    kind,
+                    rows.text(row, "conkey")?,
+                    rows.text(row, "consrc")?,
+                    &referenced,
+                ) else {
+                    continue;
+                };
+                (definition, referenced)
+            } else {
+                (
+                    rows.text(row, "definition")?.to_owned(),
+                    rows.text(row, "referenced_table")?.to_owned(),
+                )
+            };
             catalog.relations[index].constraints.push(Constraint {
                 name: rows.text(row, "name")?.to_owned(),
                 kind,
-                definition: rows.text(row, "definition")?.to_owned(),
+                definition,
                 comment: none_if_empty(rows.text(row, "comment")?),
-                referenced_table: none_if_empty(referenced),
+                referenced_table: none_if_empty(&referenced),
             });
         }
         Ok(())
     }
 
     fn attach_indexes(&mut self, catalog: &mut Catalog) -> Result<(), DumpError> {
-        let rows = Rows::fetch(&mut self.client, INDEXES_SQL)?;
+        let sql = if self.flavor == Flavor::Rusty {
+            INDEXES_RUSTY_SQL
+        } else {
+            INDEXES_SQL
+        };
+        let rows = Rows::fetch(&mut self.client, sql)?;
         let positions: BTreeMap<(String, String), usize> = catalog
             .relations
             .iter()
@@ -1029,10 +1244,30 @@ impl Snapshot {
             let Some(&index) = positions.get(&key) else {
                 continue;
             };
+            let name = rows.text(row, "name")?.to_owned();
+            let (definition, comment) = if self.flavor == Flavor::Rusty {
+                (
+                    rusty_index_definition(
+                        &catalog.relations[index],
+                        &name,
+                        rows.text(row, "access_method")?,
+                        rows.boolean(row, "is_unique")?,
+                        rows.text(row, "indkey")?,
+                        rows.text(row, "indexprs")?,
+                        rows.text(row, "indpred")?,
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    rows.text(row, "definition")?.to_owned(),
+                    none_if_empty(rows.text(row, "comment")?),
+                )
+            };
             catalog.relations[index].indexes.push(Index {
-                name: rows.text(row, "name")?.to_owned(),
-                definition: rows.text(row, "definition")?.to_owned(),
-                comment: none_if_empty(rows.text(row, "comment")?),
+                name,
+                definition,
+                comment,
                 owner: rows.text(row, "owner")?.to_owned(),
             });
         }
@@ -1078,6 +1313,223 @@ impl Snapshot {
             .simple_query("RELEASE SAVEPOINT rusty_sequence_values")?;
         Ok(())
     }
+}
+
+/// Builds a constraint definition from the columns our server stores.
+fn rusty_constraint_definition(
+    relation: &Relation,
+    kind: ConstraintKind,
+    conkey: &str,
+    consrc: &str,
+    referenced: &str,
+) -> Option<String> {
+    let columns = constraint_column_list(relation, conkey);
+    match kind {
+        ConstraintKind::PrimaryKey if !columns.is_empty() => {
+            Some(format!("PRIMARY KEY ({columns})"))
+        }
+        ConstraintKind::Unique if !columns.is_empty() => Some(format!("UNIQUE ({columns})")),
+        ConstraintKind::ForeignKey if !columns.is_empty() && !referenced.is_empty() => {
+            Some(format!("FOREIGN KEY ({columns}) REFERENCES {referenced}"))
+        }
+        ConstraintKind::Check => {
+            let expression = consrc.trim();
+            if expression.is_empty() {
+                None
+            } else {
+                Some(format!("CHECK ({expression})"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn constraint_column_list(relation: &Relation, conkey: &str) -> String {
+    conkey
+        .split_whitespace()
+        .filter_map(|item| item.parse::<usize>().ok())
+        .filter_map(|number| relation.columns.get(number.saturating_sub(1)))
+        .map(|column| quote_ident(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Builds a `CREATE TRIGGER` statement from our server's `pg_trigger` row.
+fn rusty_trigger_definition(
+    schema: &str,
+    table: &str,
+    name: &str,
+    tgtype: i64,
+    function_schema: &str,
+    function_name: &str,
+) -> String {
+    let mut events = Vec::new();
+    if tgtype & 4 != 0 {
+        events.push("INSERT");
+    }
+    if tgtype & 16 != 0 {
+        events.push("UPDATE");
+    }
+    if tgtype & 8 != 0 {
+        events.push("DELETE");
+    }
+    if tgtype & 32 != 0 {
+        events.push("TRUNCATE");
+    }
+    let timing = if tgtype & 2 != 0 {
+        "BEFORE"
+    } else if tgtype & 64 != 0 {
+        "INSTEAD OF"
+    } else {
+        "AFTER"
+    };
+    let level = if tgtype & 1 != 0 {
+        "FOR EACH ROW"
+    } else {
+        "FOR EACH STATEMENT"
+    };
+    format!(
+        "CREATE TRIGGER {} {timing} {} ON {} {level} EXECUTE FUNCTION {}()",
+        quote_ident(name),
+        events.join(" OR "),
+        qualified_name(schema, table),
+        qualified_name(function_schema, function_name)
+    )
+}
+
+/// Builds a `CREATE INDEX` statement from the columns our server stores.
+fn rusty_index_definition(
+    relation: &Relation,
+    name: &str,
+    access_method: &str,
+    unique: bool,
+    indkey: &str,
+    indexprs: &str,
+    indpred: &str,
+) -> String {
+    let mut expressions = indexprs.split('\u{1f}').filter(|item| !item.is_empty());
+    let mut items = Vec::new();
+    for item in indkey.split_whitespace() {
+        let number: i32 = item.parse().unwrap_or(-1);
+        if number == 0 {
+            if let Some(expression) = expressions.next() {
+                items.push(expression.to_owned());
+            }
+        } else if let Some(column) = relation
+            .columns
+            .get(usize::try_from(number).unwrap_or(0).saturating_sub(1))
+        {
+            items.push(quote_ident(&column.name));
+        }
+    }
+    let mut sql = format!(
+        "CREATE {}INDEX {} ON {} USING {} ({})",
+        if unique { "UNIQUE " } else { "" },
+        quote_ident(name),
+        relation.qualified_name(),
+        access_method,
+        items.join(", ")
+    );
+    if !indpred.is_empty() {
+        sql.push_str(&format!(" WHERE {indpred}"));
+    }
+    sql
+}
+
+/// Formats a type from the pieces our server exposes, like `format_type`.
+fn format_type_rusty(
+    schema: &str,
+    name: &str,
+    category: &str,
+    element: &str,
+    typmod: i32,
+) -> String {
+    if category == "A" && !element.is_empty() {
+        format!("{}[]", format_named_type(schema, element, typmod))
+    } else {
+        format_named_type(schema, name, typmod)
+    }
+}
+
+fn format_named_type(schema: &str, name: &str, typmod: i32) -> String {
+    let mut out = if schema.is_empty() || schema == "pg_catalog" {
+        name.to_owned()
+    } else {
+        format!("{}.{}", quote_ident(schema), name)
+    };
+    if typmod < 0 {
+        return out;
+    }
+    match name {
+        "varchar" | "bpchar" | "character varying" | "character" => {
+            out.push_str(&format!("({})", typmod - 4));
+        }
+        "numeric" | "decimal" => {
+            let adjusted = typmod - 4;
+            let precision = (adjusted >> 16) & 0xffff;
+            let scale = adjusted & 0xffff;
+            if scale > 0 {
+                out.push_str(&format!("({precision},{scale})"));
+            } else {
+                out.push_str(&format!("({precision})"));
+            }
+        }
+        "bit" | "varbit" | "timestamp" | "timestamptz" | "time" | "timetz" | "interval" => {
+            out.push_str(&format!("({typmod})"));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Maps a PostgreSQL encoding number to its canonical name.
+///
+/// The numbers are stable PostgreSQL catalog values, so this works without
+/// `pg_encoding_to_char`.
+fn encoding_name(code: i64) -> String {
+    let name = match code {
+        0 => "SQL_ASCII",
+        1 => "EUC_JP",
+        2 => "EUC_CN",
+        3 => "EUC_KR",
+        4 => "EUC_TW",
+        5 => "EUC_JIS_2004",
+        6 => "UTF8",
+        7 => "MULE_INTERNAL",
+        8 => "LATIN1",
+        9 => "LATIN2",
+        10 => "LATIN3",
+        11 => "LATIN4",
+        12 => "LATIN5",
+        13 => "LATIN6",
+        14 => "LATIN7",
+        15 => "LATIN8",
+        16 => "LATIN9",
+        17 => "LATIN10",
+        20 => "WIN866",
+        21 => "WIN874",
+        22 => "KOI8R",
+        23 => "WIN1251",
+        24 => "WIN1252",
+        25 => "ISO_8859_5",
+        26 => "ISO_8859_6",
+        27 => "ISO_8859_7",
+        28 => "ISO_8859_8",
+        29 => "WIN1250",
+        30 => "WIN1253",
+        31 => "WIN1254",
+        32 => "WIN1255",
+        33 => "KOI8U",
+        34 => "SJIS",
+        35 => "BIG5",
+        36 => "GBK",
+        37 => "UHC",
+        38 => "GB18030",
+        39 => "JOHAB",
+        40 => "SHIFT_JIS_2004",
+        other => return format!("ENCODING_{other}"),
+    };
+    name.to_owned()
 }
 
 fn split_acl(acl: &str) -> Vec<String> {
@@ -1217,10 +1669,156 @@ impl Rows {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relation() -> Relation {
+        Relation {
+            schema: "public".to_owned(),
+            name: "t".to_owned(),
+            columns: vec![
+                Column {
+                    name: "id".to_owned(),
+                    ..Column::default()
+                },
+                Column {
+                    name: "name".to_owned(),
+                    ..Column::default()
+                },
+            ],
+            ..Relation::default()
+        }
+    }
+
+    #[test]
+    fn encoding_names_are_mapped() {
+        assert_eq!(encoding_name(6), "UTF8");
+        assert_eq!(encoding_name(0), "SQL_ASCII");
+        assert_eq!(encoding_name(999), "ENCODING_999");
+    }
+
+    #[test]
+    fn builtin_types_are_not_schema_qualified() {
+        assert_eq!(format_type_rusty("pg_catalog", "int4", "N", "", -1), "int4");
+        assert_eq!(format_type_rusty("pg_catalog", "text", "S", "", -1), "text");
+    }
+
+    #[test]
+    fn user_types_are_schema_qualified() {
+        assert_eq!(
+            format_type_rusty("app", "mood", "E", "", -1),
+            "\"app\".\"mood\""
+        );
+    }
+
+    #[test]
+    fn array_types_use_the_element_type() {
+        assert_eq!(
+            format_type_rusty("pg_catalog", "_int4", "A", "int4", -1),
+            "int4[]"
+        );
+        assert_eq!(
+            format_type_rusty("app", "_mood", "A", "mood", -1),
+            "\"app\".\"mood\"[]"
+        );
+    }
+
+    #[test]
+    fn numeric_typmods_are_formatted() {
+        let typmod = ((10 << 16) | 2) + 4;
+        assert_eq!(
+            format_type_rusty("pg_catalog", "numeric", "N", "", typmod),
+            "numeric(10,2)"
+        );
+    }
+
+    #[test]
+    fn varchar_typmods_are_formatted() {
+        assert_eq!(
+            format_type_rusty("pg_catalog", "varchar", "S", "", 14),
+            "varchar(10)"
+        );
+    }
+
+    #[test]
+    fn primary_key_definitions_use_column_names() {
+        assert_eq!(
+            rusty_constraint_definition(&relation(), ConstraintKind::PrimaryKey, "1 2", "", ""),
+            Some("PRIMARY KEY (\"id\", \"name\")".to_owned())
+        );
+    }
+
+    #[test]
+    fn foreign_key_definitions_reference_the_table() {
+        assert_eq!(
+            rusty_constraint_definition(
+                &relation(),
+                ConstraintKind::ForeignKey,
+                "1",
+                "",
+                "\"app\".\"users\""
+            ),
+            Some("FOREIGN KEY (\"id\") REFERENCES \"app\".\"users\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn check_definitions_use_the_stored_source() {
+        assert_eq!(
+            rusty_constraint_definition(&relation(), ConstraintKind::Check, "", "id > 0", ""),
+            Some("CHECK (id > 0)".to_owned())
+        );
+        assert_eq!(
+            rusty_constraint_definition(&relation(), ConstraintKind::Check, "", "", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn index_definitions_list_columns() {
+        assert_eq!(
+            rusty_index_definition(&relation(), "idx", "btree", true, "2", "", ""),
+            "CREATE UNIQUE INDEX \"idx\" ON \"public\".\"t\" USING btree (\"name\")"
+        );
+    }
+
+    #[test]
+    fn index_definitions_include_expressions_and_predicates() {
+        assert_eq!(
+            rusty_index_definition(
+                &relation(),
+                "idx",
+                "btree",
+                false,
+                "0",
+                "lower(name)",
+                "id > 0"
+            ),
+            "CREATE INDEX \"idx\" ON \"public\".\"t\" USING btree (lower(name)) WHERE id > 0"
+        );
+    }
+
+    #[test]
+    fn trigger_definitions_encode_timing_events_and_level() {
+        assert_eq!(
+            rusty_trigger_definition("public", "t", "trg", 2 | 1 | 4, "public", "f"),
+            "CREATE TRIGGER \"trg\" BEFORE INSERT ON \"public\".\"t\" FOR EACH ROW EXECUTE FUNCTION \"public\".\"f\"()"
+        );
+    }
+
+    #[test]
+    fn trigger_definitions_support_multiple_events() {
+        let definition = rusty_trigger_definition("public", "t", "trg", 16 | 8, "public", "f");
+        assert!(definition.starts_with("CREATE TRIGGER \"trg\" AFTER UPDATE OR DELETE"));
+        assert!(definition.ends_with("FOR EACH STATEMENT EXECUTE FUNCTION \"public\".\"f\"()"));
+    }
+}
+
 const DATABASE_SQL: &str = r#"
 SELECT d.datname AS name,
-       pg_encoding_to_char(d.encoding) AS encoding,
-       pg_get_userbyid(d.datdba) AS owner,
+       d.encoding AS encoding_code,
+       pg_get_userbyid(d.datdba) AS "owner",
        coalesce(array_to_string(d.datacl, ' '), '') AS acl,
        coalesce(shobj_description(d.oid, 'pg_database'), '') AS comment,
        d.datcollate AS collate,
@@ -1229,12 +1827,38 @@ FROM pg_catalog.pg_database d
 WHERE d.datname = pg_catalog.current_database()
 "#;
 
+const DATABASE_RUSTY_SQL: &str = r#"
+SELECT d.datname AS name,
+       d.encoding AS encoding_code,
+       coalesce(u.rolname, '') AS "owner",
+       coalesce(array_to_string(d.datacl, ' '), '') AS acl,
+       '' AS comment,
+       '' AS collate,
+       '' AS ctype
+FROM pg_catalog.pg_database d
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = d.datdba
+WHERE d.datname = pg_catalog.current_database()
+"#;
+
 const SCHEMAS_SQL: &str = r#"
 SELECT n.nspname AS name,
-       pg_get_userbyid(n.nspowner) AS owner,
+       pg_get_userbyid(n.nspowner) AS "owner",
        coalesce(array_to_string(n.nspacl, ' '), '') AS acl,
        coalesce(obj_description(n.oid, 'pg_namespace'), '') AS comment
 FROM pg_catalog.pg_namespace n
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname NOT LIKE 'pg_temp_%'
+ORDER BY n.nspname
+"#;
+
+const SCHEMAS_RUSTY_SQL: &str = r#"
+SELECT n.nspname AS name,
+       coalesce(u.rolname, '') AS "owner",
+       coalesce(array_to_string(n.nspacl, ' '), '') AS acl,
+       '' AS comment
+FROM pg_catalog.pg_namespace n
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = n.nspowner
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND n.nspname NOT LIKE 'pg_temp_%'
@@ -1251,15 +1875,26 @@ WHERE e.extname <> 'plpgsql'
 ORDER BY e.extname
 "#;
 
+const EXTENSIONS_RUSTY_SQL: &str = r#"
+SELECT e.extname AS name,
+       n.nspname AS schema,
+       '' AS comment
+FROM pg_catalog.pg_extension e
+JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+WHERE e.extname <> 'plpgsql'
+ORDER BY e.extname
+"#;
+
 const ENUM_TYPES_SQL: &str = r#"
 SELECT t.oid::bigint AS oid,
        n.nspname AS schema,
        t.typname AS name,
-       pg_get_userbyid(t.typowner) AS owner,
+       pg_get_userbyid(t.typowner) AS "owner",
        coalesce(array_to_string(t.typacl, ' '), '') AS acl,
        coalesce(obj_description(t.oid, 'pg_type'), '') AS comment,
-       (SELECT string_agg(e.enumlabel, E'\n' ORDER BY e.enumsortorder)
-        FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid) AS labels
+       (SELECT string_agg(ordered.label, E'\n') FROM
+          (SELECT e.enumlabel AS label FROM pg_catalog.pg_enum e
+           WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) ordered) AS labels
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 WHERE t.typtype = 'e'
@@ -1271,11 +1906,29 @@ WHERE t.typtype = 'e'
 ORDER BY t.oid
 "#;
 
+const ENUM_TYPES_RUSTY_SQL: &str = r#"
+SELECT t.oid::text AS oid,
+       n.nspname AS schema,
+       t.typname AS name,
+       '' AS "owner",
+       '' AS acl,
+       '' AS comment,
+       (SELECT string_agg(ordered.label, E'\n') FROM
+          (SELECT e.enumlabel AS label FROM pg_catalog.pg_enum e
+           WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) ordered) AS labels
+FROM pg_catalog.pg_type t
+JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND EXISTS (SELECT 1 FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid)
+ORDER BY t.oid
+"#;
+
 const COMPOSITE_TYPES_SQL: &str = r#"
 SELECT t.oid::bigint AS oid,
        n.nspname AS schema,
        t.typname AS name,
-       pg_get_userbyid(t.typowner) AS owner,
+       pg_get_userbyid(t.typowner) AS "owner",
        coalesce(array_to_string(t.typacl, ' '), '') AS acl,
        coalesce(obj_description(t.oid, 'pg_type'), '') AS comment
 FROM pg_catalog.pg_type t
@@ -1308,7 +1961,7 @@ const DOMAIN_TYPES_SQL: &str = r#"
 SELECT t.oid::bigint AS oid,
        n.nspname AS schema,
        t.typname AS name,
-       pg_get_userbyid(t.typowner) AS owner,
+       pg_get_userbyid(t.typowner) AS "owner",
        coalesce(array_to_string(t.typacl, ' '), '') AS acl,
        coalesce(obj_description(t.oid, 'pg_type'), '') AS comment,
        pg_catalog.format_type(t.typbasetype, t.typtypmod) AS base_type,
@@ -1346,7 +1999,7 @@ const SEQUENCES_SQL: &str = r#"
 SELECT c.oid::bigint AS oid,
        n.nspname AS schema,
        c.relname AS name,
-       pg_get_userbyid(c.relowner) AS owner,
+       pg_get_userbyid(c.relowner) AS "owner",
        coalesce(array_to_string(c.relacl, ' '), '') AS acl,
        coalesce(obj_description(c.oid, 'pg_class'), '') AS comment,
        s.seqstart AS start,
@@ -1385,12 +2038,45 @@ WHERE c.relkind = 'S'
 ORDER BY n.nspname, c.relname
 "#;
 
+const SEQUENCES_RUSTY_SQL: &str = r#"
+SELECT c.oid::text AS oid,
+       n.nspname AS schema,
+       c.relname AS name,
+       coalesce(u.rolname, '') AS "owner",
+       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
+       '' AS comment,
+       1 AS start,
+       1 AS increment,
+       1 AS min,
+       1000 AS max,
+       1 AS cache,
+       false AS cycle,
+       coalesce((SELECT pn.nspname FROM pg_catalog.pg_depend d
+                 JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
+                 JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_schema,
+       coalesce((SELECT pc.relname FROM pg_catalog.pg_depend d
+                 JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_table,
+       coalesce((SELECT pa.attname FROM pg_catalog.pg_depend d
+                 JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_column,
+       '' AS last_value
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
+WHERE c.relkind = 'S'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+ORDER BY n.nspname, c.relname
+"#;
+
 const RELATIONS_SQL: &str = r#"
 SELECT c.oid::bigint AS oid,
        n.nspname AS schema,
        c.relname AS name,
        c.relkind::text AS relkind,
-       pg_get_userbyid(c.relowner) AS owner,
+       pg_get_userbyid(c.relowner) AS "owner",
        coalesce(array_to_string(c.relacl, ' '), '') AS acl,
        coalesce(obj_description(c.oid, 'pg_class'), '') AS comment,
        CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END AS definition,
@@ -1418,6 +2104,35 @@ WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
       SELECT 1 FROM pg_catalog.pg_depend d
       WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
     OR c.oid IN (SELECT unnest(e.extconfig) FROM pg_catalog.pg_extension e))
+ORDER BY n.nspname, c.relname
+"#;
+
+const RELATIONS_RUSTY_SQL: &str = r#"
+SELECT c.oid::text AS oid,
+       n.nspname AS schema,
+       c.relname AS name,
+       c.relkind::text AS relkind,
+       coalesce(u.rolname, '') AS "owner",
+       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
+       '' AS comment,
+       coalesce((SELECT rw.ev_action FROM pg_catalog.pg_rewrite rw
+                 WHERE rw.ev_class = c.oid AND rw.ev_action IS NOT NULL LIMIT 1), '') AS definition,
+       '' AS partition_bound,
+       '' AS partition_key,
+       '' AS parent_schema,
+       '' AS parent_table,
+       '' AS foreign_server,
+       false AS extension_config
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
+WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname NOT LIKE 'pg_temp_%'
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_depend d
+      WHERE d.objid = c.oid AND d.deptype = 'e')
 ORDER BY n.nspname, c.relname
 "#;
 
@@ -1451,7 +2166,41 @@ WHERE a.attnum > 0
 ORDER BY n.nspname, c.relname, a.attnum
 "#;
 
+const COLUMNS_RUSTY_SQL: &str = r#"
+SELECT n.nspname AS schema,
+       c.relname AS table_name,
+       a.attname AS name,
+       '' AS type_name,
+       a.attnotnull AS not_null,
+       coalesce(d.adbin, '') AS default_expr,
+       '' AS identity,
+       '' AS generated,
+       '' AS comment,
+       coalesce(array_to_string(a.attacl, ' '), '') AS acl,
+       '' AS serial_sequence,
+       tn.nspname AS type_schema,
+       t.typname AS base_type,
+       t.typcategory::text AS type_category,
+       coalesce(et.typname, '') AS element_type,
+       a.atttypmod AS type_mod
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+LEFT JOIN pg_catalog.pg_type et ON et.oid = t.typelem
+LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'p', 'f', 'm', 'v')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname NOT LIKE 'pg_temp_%'
+ORDER BY n.nspname, c.relname, a.attnum
+"#;
+
 const CONSTRAINTS_SQL: &str = r#"
+
 SELECT n.nspname AS schema,
        c.relname AS table_name,
        con.conname AS name,
@@ -1477,13 +2226,35 @@ WHERE con.contype IN ('p', 'u', 'f', 'c', 'x')
 ORDER BY n.nspname, c.relname, con.conname
 "#;
 
+const CONSTRAINTS_RUSTY_SQL: &str = r#"
+SELECT n.nspname AS schema,
+       c.relname AS table_name,
+       con.conname AS name,
+       con.contype::text AS kind,
+       '' AS definition,
+       '' AS comment,
+       coalesce(fn.nspname, '') AS referenced_schema,
+       coalesce(fc.relname, '') AS referenced_table,
+       coalesce(con.conkey, '') AS conkey,
+       coalesce(con.consrc, '') AS consrc
+FROM pg_catalog.pg_constraint con
+JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
+LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
+WHERE con.contype IN ('p', 'u', 'f', 'c', 'x')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+ORDER BY n.nspname, c.relname, con.conname
+"#;
+
 const INDEXES_SQL: &str = r#"
 SELECT n.nspname AS schema,
        c.relname AS table_name,
        ic.relname AS name,
        pg_get_indexdef(i.indexrelid) AS definition,
        coalesce(obj_description(i.indexrelid, 'pg_class'), '') AS comment,
-       pg_get_userbyid(ic.relowner) AS owner
+       pg_get_userbyid(ic.relowner) AS "owner"
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
@@ -1506,12 +2277,40 @@ WHERE i.indisvalid
 ORDER BY n.nspname, c.relname, ic.relname
 "#;
 
+const INDEXES_RUSTY_SQL: &str = r#"
+SELECT tn.nspname AS schema,
+       tc.relname AS table_name,
+       ic.relname AS name,
+       '' AS definition,
+       '' AS comment,
+       coalesce(u.rolname, '') AS "owner",
+       am.amname AS access_method,
+       i.indisunique AS is_unique,
+       i.indisprimary AS is_primary,
+       coalesce(i.indkey, '') AS indkey,
+       coalesce(i.indexprs, '') AS indexprs,
+       coalesce(i.indpred, '') AS indpred
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = ic.relowner
+JOIN pg_catalog.pg_am am ON am.oid = i.indam
+WHERE i.indisvalid
+  AND NOT i.indisprimary
+  AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND tn.nspname NOT LIKE 'pg_toast%'
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid)
+ORDER BY tn.nspname, tc.relname, ic.relname
+"#;
+
 const FUNCTIONS_SQL: &str = r#"
 SELECT p.oid::bigint AS oid,
        n.nspname AS schema,
        p.proname AS name,
        pg_get_function_identity_arguments(p.oid) AS arguments,
-       pg_get_userbyid(p.proowner) AS owner,
+       pg_get_userbyid(p.proowner) AS "owner",
        coalesce(array_to_string(p.proacl, ' '), '') AS acl,
        coalesce(obj_description(p.oid, 'pg_proc'), '') AS comment,
        pg_get_functiondef(p.oid) AS definition,
@@ -1524,6 +2323,37 @@ WHERE p.prokind IN ('f', 'p')
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
       WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+ORDER BY p.oid
+"#;
+
+const TYPE_NAMES_RUSTY_SQL: &str = r#"
+SELECT t.oid::text AS oid,
+       n.nspname AS schema,
+       t.typname AS name,
+       t.typcategory::text AS category,
+       coalesce(et.typname, '') AS element_type
+FROM pg_catalog.pg_type t
+JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+LEFT JOIN pg_catalog.pg_type et ON et.oid = t.typelem
+ORDER BY t.oid
+"#;
+
+const FUNCTIONS_RUSTY_SQL: &str = r#"
+SELECT p.oid::text AS oid,
+       n.nspname AS schema,
+       p.proname AS name,
+       coalesce(u.rolname, '') AS "owner",
+       coalesce(array_to_string(p.proacl, ' '), '') AS acl,
+       p.prorettype::text AS rettype,
+       p.proargtypes AS argtypes,
+       p.prosrc AS source,
+       p.prokind::text AS kind
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+LEFT JOIN pg_catalog.pg_authid u ON u.oid = p.proowner
+WHERE p.prokind IN ('f', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
 ORDER BY p.oid
 "#;
 
@@ -1546,6 +2376,27 @@ WHERE NOT t.tgisinternal
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
       WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname, t.tgname
+"#;
+
+const TRIGGERS_RUSTY_SQL: &str = r#"
+SELECT n.nspname AS schema,
+       c.relname AS table_name,
+       t.tgname AS name,
+       '' AS definition,
+       '' AS comment,
+       t.tgtype AS tgtype,
+       t.tgenabled::text AS enabled,
+       pn.nspname AS function_schema,
+       p.proname AS function_name
+FROM pg_catalog.pg_trigger t
+JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
+WHERE NOT t.tgisinternal
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
 ORDER BY n.nspname, c.relname, t.tgname
 "#;
 
@@ -1575,7 +2426,7 @@ ORDER BY n.nspname, c.relname, p.polname
 
 const PUBLICATIONS_SQL: &str = r#"
 SELECT p.pubname AS name,
-       pg_get_userbyid(p.pubowner) AS owner,
+       pg_get_userbyid(p.pubowner) AS "owner",
        p.puballtables AS all_tables,
        p.pubinsert AS do_insert,
        p.pubupdate AS do_update,
@@ -1594,7 +2445,7 @@ ORDER BY p.pubname
 
 const SUBSCRIPTIONS_SQL: &str = r#"
 SELECT s.subname AS name,
-       pg_get_userbyid(s.subowner) AS owner,
+       pg_get_userbyid(s.subowner) AS "owner",
        s.subenabled AS enabled,
        s.subconninfo AS conninfo,
        coalesce(s.subslotname, '') AS slot,
@@ -1610,7 +2461,7 @@ ORDER BY s.subname
 const COLLATIONS_SQL: &str = r#"
 SELECT n.nspname AS schema,
        c.collname AS name,
-       pg_get_userbyid(c.collowner) AS owner,
+       pg_get_userbyid(c.collowner) AS "owner",
        c.collprovider::text AS provider,
        coalesce(c.collcollate, '') AS collate,
        coalesce(c.collctype, '') AS ctype,
@@ -1631,7 +2482,7 @@ const STATISTICS_SQL: &str = r#"
 SELECT n.nspname AS schema,
        s.stxname AS name,
        coalesce(c.relname, '') AS table_name,
-       pg_get_userbyid(s.stxowner) AS owner,
+       pg_get_userbyid(s.stxowner) AS "owner",
        coalesce(pg_get_statisticsobjdef(s.oid), '') AS definition,
        coalesce(obj_description(s.oid, 'pg_statistic_ext'), '') AS comment
 FROM pg_catalog.pg_statistic_ext s
@@ -1711,7 +2562,7 @@ ORDER BY 1
 
 const EVENT_TRIGGERS_SQL: &str = r#"
 SELECT e.evtname AS name,
-       pg_get_userbyid(e.evtowner) AS owner,
+       pg_get_userbyid(e.evtowner) AS "owner",
        e.evtevent AS event,
        e.evtenabled::text AS enabled,
        coalesce((SELECT string_agg(quote_literal(t), ', ' ORDER BY t)
@@ -1730,7 +2581,7 @@ ORDER BY e.evtname
 
 const FOREIGN_SERVERS_SQL: &str = r#"
 SELECT s.srvname AS name,
-       pg_get_userbyid(s.srvowner) AS owner,
+       pg_get_userbyid(s.srvowner) AS "owner",
        f.fdwname AS fdw,
        coalesce(s.srvtype, '') AS server_type,
        coalesce(s.srvversion, '') AS version,

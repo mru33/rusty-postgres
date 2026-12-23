@@ -13,12 +13,13 @@ use rusty_types::Datum;
 
 use crate::bitmap::DeleteVector;
 use crate::bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
-use crate::column::{self, ColumnKind, ZoneMap, check_count, put_u32, put_u64};
+use crate::column::{self, ColumnKind, CompressionPolicy, ZoneMap, check_count, put_u32, put_u64};
 use crate::error::TableError;
 use crate::part::{
     self, ChunkDescriptor, MvccChunks, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
 };
 use crate::predicate::{Key, Predicate};
+use crate::rowmap::{RowIdMap, StableRowId};
 use crate::statistics::TableStatistics;
 
 /// A table row: one datum per column.
@@ -204,7 +205,7 @@ impl RowId {
 }
 
 /// Configuration of a columnar table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableOptions {
     /// Rows per row group and per flushed part.
     pub target_rows: usize,
@@ -212,6 +213,10 @@ pub struct TableOptions {
     pub batch_size: usize,
     /// Columns rows are sorted by when parts are written.
     pub sorted_by: Vec<usize>,
+    /// Policy for the optional LZ4 block stage.
+    pub compression: CompressionPolicy,
+    /// Minimum fractional saving required by [`CompressionPolicy::Auto`].
+    pub min_compression_gain: f64,
 }
 
 impl Default for TableOptions {
@@ -220,6 +225,8 @@ impl Default for TableOptions {
             target_rows: 65_536,
             batch_size: 1_024,
             sorted_by: Vec::new(),
+            compression: CompressionPolicy::Auto,
+            min_compression_gain: 0.0,
         }
     }
 }
@@ -464,7 +471,7 @@ pub struct BulkStats {
 /// number of parts instead of one part per row.
 pub struct BulkWriter<'a> {
     table: &'a mut ColumnarTable,
-    buffer: Vec<RowVersion>,
+    buffer: Vec<(StableRowId, RowVersion)>,
     xid: TransactionId,
     cid: CommandId,
     rows_written: u64,
@@ -488,11 +495,10 @@ impl<'a> BulkWriter<'a> {
     /// Buffers one row, flushing when the target size is reached.
     pub fn append(&mut self, row: &Row) -> Result<(), TableError> {
         self.table.validate_row(row)?;
-        self.buffer.push(RowVersion::new(
-            row.clone(),
-            self.xid,
-            TransactionId::INVALID,
-            self.cid,
+        let stable = self.table.row_id_map.reserve();
+        self.buffer.push((
+            stable,
+            RowVersion::new(row.clone(), self.xid, TransactionId::INVALID, self.cid),
         ));
         self.rows_written += 1;
         if self.buffer.len() >= self.table.options.target_rows.max(1) {
@@ -514,14 +520,28 @@ impl<'a> BulkWriter<'a> {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        sort_versions(&mut self.buffer, &self.table.options.sorted_by);
+        sort_entries(&mut self.buffer, &self.table.options.sorted_by);
         let target = self.table.options.target_rows.max(1);
-        let versions = std::mem::take(&mut self.buffer);
-        for chunk in versions.chunks(target) {
-            if self.table.write_part_versions(chunk, 0)? > 0 {
-                self.parts_written += 1;
+        let entries = std::mem::take(&mut self.buffer);
+        for chunk in entries.chunks(target) {
+            let versions: Vec<RowVersion> =
+                chunk.iter().map(|(_, version)| version.clone()).collect();
+            let Some(part) = self.table.create_part_versions(&versions, 0)? else {
+                continue;
+            };
+            for (offset, (stable, _)) in chunk.iter().enumerate() {
+                self.table.row_id_map.set(
+                    *stable,
+                    RowId {
+                        part: part.id(),
+                        row: offset as u32,
+                    },
+                );
             }
+            self.table.parts.push(part);
+            self.parts_written += 1;
         }
+        self.table.persist_row_map()?;
         Ok(())
     }
 
@@ -535,15 +555,21 @@ impl<'a> BulkWriter<'a> {
     }
 }
 
+#[derive(Debug)]
+struct StoredRow {
+    stable: StableRowId,
+    version: RowVersion,
+}
+
 #[derive(Debug, Default)]
 struct RowStore {
-    rows: Vec<Option<RowVersion>>,
+    rows: Vec<Option<StoredRow>>,
 }
 
 impl RowStore {
-    fn insert(&mut self, version: RowVersion) -> u32 {
+    fn insert(&mut self, version: RowVersion, stable: StableRowId) -> u32 {
         let index = self.rows.len() as u32;
-        self.rows.push(Some(version));
+        self.rows.push(Some(StoredRow { stable, version }));
         index
     }
 
@@ -559,28 +585,29 @@ impl RowStore {
 
     fn mark_deleted(&mut self, index: u32, xmax: TransactionId, cid: CommandId) -> bool {
         match self.rows.get_mut(index as usize) {
-            Some(Some(version)) if !version.xmax.is_valid() => {
-                version.xmax = xmax;
-                version.cid = cid;
+            Some(Some(stored)) if !stored.version.xmax.is_valid() => {
+                stored.version.xmax = xmax;
+                stored.version.cid = cid;
                 true
             }
             _ => false,
         }
     }
 
-    fn versions(&self) -> impl Iterator<Item = (u32, &RowVersion)> {
-        self.rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, version)| version.as_ref().map(|version| (index as u32, version)))
+    fn versions(&self) -> impl Iterator<Item = (u32, StableRowId, &RowVersion)> {
+        self.rows.iter().enumerate().filter_map(|(index, stored)| {
+            stored
+                .as_ref()
+                .map(|stored| (index as u32, stored.stable, &stored.version))
+        })
     }
 
     fn live_count(&self) -> usize {
-        self.rows.iter().filter(|version| version.is_some()).count()
+        self.rows.iter().filter(|stored| stored.is_some()).count()
     }
 
     fn deleted_count(&self) -> usize {
-        self.rows.iter().filter(|version| version.is_none()).count()
+        self.rows.iter().filter(|stored| stored.is_none()).count()
     }
 
     fn clear(&mut self) {
@@ -598,6 +625,7 @@ pub struct ColumnarTable {
     options: TableOptions,
     parts: Vec<Part>,
     row_store: RowStore,
+    row_id_map: RowIdMap,
     next_part_id: u64,
 }
 
@@ -614,12 +642,15 @@ impl ColumnarTable {
         let path = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&path)?;
         write_meta(&path, column_count, &options)?;
+        let row_id_map = RowIdMap::new();
+        std::fs::write(path.join("rowids.map"), row_id_map.encode())?;
         Ok(Self {
             path,
             column_count,
             options,
             parts: Vec::new(),
             row_store: RowStore::default(),
+            row_id_map,
             next_part_id: 1,
         })
     }
@@ -644,12 +675,18 @@ impl ColumnarTable {
             parts.push(part);
         }
         parts.sort_by_key(Part::id);
+        let row_id_map = match std::fs::read(path.join("rowids.map")) {
+            Ok(bytes) => RowIdMap::decode(&bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => RowIdMap::new(),
+            Err(err) => return Err(err.into()),
+        };
         Ok(Self {
             path,
             column_count,
             options,
             parts,
             row_store: RowStore::default(),
+            row_id_map,
             next_part_id,
         })
     }
@@ -696,6 +733,20 @@ impl ColumnarTable {
         self.parts.iter().map(Part::stats).collect()
     }
 
+    /// Stable row id map for index integration.
+    #[must_use]
+    pub fn row_id_map(&self) -> &RowIdMap {
+        &self.row_id_map
+    }
+
+    fn persist_row_map(&self) -> Result<(), TableError> {
+        std::fs::write(
+            self.path.join("rowids.map"),
+            self.row_id_map.without_row_store().encode(),
+        )?;
+        Ok(())
+    }
+
     /// Planner statistics stored in the part footers, if `ANALYZE` has run.
     #[must_use]
     pub fn statistics(&self) -> Option<&TableStatistics> {
@@ -739,18 +790,6 @@ impl ColumnarTable {
         Ok(Some(Part::open(id, &path)?))
     }
 
-    fn write_part_versions(
-        &mut self,
-        versions: &[RowVersion],
-        vacuum_horizon: u32,
-    ) -> Result<usize, TableError> {
-        let Some(part) = self.create_part_versions(versions, vacuum_horizon)? else {
-            return Ok(0);
-        };
-        self.parts.push(part);
-        Ok(versions.len())
-    }
-
     fn build_part(
         &self,
         versions: &[RowVersion],
@@ -768,7 +807,11 @@ impl ColumnarTable {
                     .iter()
                     .map(|version| version.row[column].clone())
                     .collect();
-                let encoded = column::encode_chunk(&values)?;
+                let encoded = column::encode_chunk_with(
+                    &values,
+                    self.options.compression,
+                    self.options.min_compression_gain,
+                )?;
                 let bloom = build_bloom(encoded.kind, &values);
                 chunks.push(append_encoded(&mut data, column as u32, encoded, bloom));
             }
@@ -819,18 +862,34 @@ impl ColumnarTable {
 
     /// Flushes every row-store version into parts.
     pub fn flush(&mut self) -> Result<usize, TableError> {
-        let versions: Vec<RowVersion> = self
+        let mut entries: Vec<(StableRowId, RowVersion)> = self
             .row_store
             .versions()
-            .map(|(_, version)| version.clone())
+            .map(|(_, stable, version)| (stable, version.clone()))
             .collect();
-        if versions.is_empty() {
+        if entries.is_empty() {
             self.row_store.clear();
             return Ok(0);
         }
-        let flushed = self.write_part_versions(&versions, 0)?;
+        sort_entries(&mut entries, &self.options.sorted_by);
+        let versions: Vec<RowVersion> =
+            entries.iter().map(|(_, version)| version.clone()).collect();
+        let part = self
+            .create_part_versions(&versions, 0)?
+            .ok_or_else(|| TableError::corrupt("empty flush produced no part"))?;
+        for (offset, (stable, _)) in entries.iter().enumerate() {
+            self.row_id_map.set(
+                *stable,
+                RowId {
+                    part: part.id(),
+                    row: offset as u32,
+                },
+            );
+        }
+        self.parts.push(part);
         self.row_store.clear();
-        Ok(flushed)
+        self.persist_row_map()?;
+        Ok(entries.len())
     }
 
     /// Merges all parts and row-store versions into fresh parts.
@@ -843,19 +902,17 @@ impl ColumnarTable {
         let parts_before = self.parts.len() as u64;
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
-        let mut versions = Vec::new();
-        for part in &self.parts {
-            versions.extend(read_part_versions(part, self.column_count)?);
-        }
-        let kept: Vec<RowVersion> = versions
+        let entries = self.collect_part_entries()?;
+        let kept: Vec<(StableRowId, RowVersion)> = entries
             .into_iter()
-            .filter(|version| version.xmax != TransactionId::FROZEN)
+            .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
             .collect();
         for part in &self.parts {
             std::fs::remove_file(part.path())?;
         }
         self.parts.clear();
-        self.write_part_versions(&kept, 0)?;
+        self.write_entries(kept.clone(), 0)?;
+        self.retain_stable(&kept)?;
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
         let parts_after = self.parts.len() as u64;
@@ -886,13 +943,10 @@ impl ColumnarTable {
         let parts_before = self.parts.len() as u64;
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
-        let mut versions = Vec::new();
-        for part in &self.parts {
-            versions.extend(read_part_versions(part, self.column_count)?);
-        }
-        let kept: Vec<RowVersion> = versions
+        let entries = self.collect_part_entries()?;
+        let kept: Vec<(StableRowId, RowVersion)> = entries
             .into_iter()
-            .filter(|version| version.xmax != TransactionId::FROZEN)
+            .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
             .collect();
         for part in &self.parts {
             std::fs::remove_file(part.path())?;
@@ -900,9 +954,55 @@ impl ColumnarTable {
         self.parts.clear();
         self.options.sorted_by = columns.to_vec();
         write_meta(&self.path, self.column_count, &self.options)?;
-        self.write_part_versions(&kept, 0)?;
+        self.write_entries(kept.clone(), 0)?;
+        self.retain_stable(&kept)?;
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
+        let parts_after = self.parts.len() as u64;
+        Ok(CompactionStats {
+            parts_before,
+            parts_after,
+            rows_before,
+            rows_after,
+            rows_removed: rows_before.saturating_sub(rows_after),
+            bytes_before,
+            bytes_after,
+            parts_merged: parts_before.saturating_sub(parts_after),
+            parts_removed: 0,
+            rows_rewritten: rows_after,
+        })
+    }
+
+    /// Rewrites every part with a new compression policy.
+    ///
+    /// `min_gain` is the fractional saving required by
+    /// [`CompressionPolicy::Auto`] and is ignored by the other policies.
+    pub fn reencode(
+        &mut self,
+        compression: CompressionPolicy,
+        min_gain: f64,
+    ) -> Result<CompactionStats, TableError> {
+        if !min_gain.is_finite() || !(0.0..=1.0).contains(&min_gain) {
+            return Err(TableError::invalid_row(
+                "minimum compression gain must be between 0 and 1",
+            ));
+        }
+        self.flush()?;
+        let parts_before = self.parts.len() as u64;
+        let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
+        let entries = self.collect_part_entries()?;
+        for part in &self.parts {
+            std::fs::remove_file(part.path())?;
+        }
+        self.parts.clear();
+        self.options.compression = compression;
+        self.options.min_compression_gain = min_gain;
+        write_meta(&self.path, self.column_count, &self.options)?;
+        self.write_entries(entries.clone(), 0)?;
+        self.retain_stable(&entries)?;
+        let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_after = entries.len() as u64;
         let parts_after = self.parts.len() as u64;
         Ok(CompactionStats {
             parts_before,
@@ -945,15 +1045,13 @@ impl ColumnarTable {
 
         let mut parts_merged = 0;
         if self.parts.len() >= options.min_parts.max(2) {
-            let mut versions = Vec::new();
-            for part in &self.parts {
-                versions.extend(read_part_versions(part, self.column_count)?);
-            }
+            let entries = self.collect_part_entries()?;
             for part in &self.parts {
                 std::fs::remove_file(part.path())?;
             }
             self.parts.clear();
-            self.write_part_versions(&versions, horizon.as_u32())?;
+            self.write_entries(entries.clone(), horizon.as_u32())?;
+            self.retain_stable(&entries)?;
             parts_merged = parts_after_vacuum.saturating_sub(self.parts.len() as u64);
         }
         let parts_after = self.parts.len() as u64;
@@ -1016,16 +1114,88 @@ impl ColumnarTable {
         self.vacuum_mvcc(horizon.oldest_xmin(), clog)
     }
 
+    fn collect_part_entries(&self) -> Result<Vec<(StableRowId, RowVersion)>, TableError> {
+        let reverse: BTreeMap<RowId, StableRowId> = self
+            .row_id_map
+            .entries()
+            .map(|(stable, row)| (row, stable))
+            .collect();
+        let mut entries = Vec::new();
+        let mut placeholder = u64::MAX;
+        for part in &self.parts {
+            for (index, version) in read_part_versions(part, self.column_count)?
+                .into_iter()
+                .enumerate()
+            {
+                let physical = RowId {
+                    part: part.id(),
+                    row: index as u32,
+                };
+                let stable = reverse.get(&physical).copied().unwrap_or_else(|| {
+                    let stable = StableRowId::from_u64(placeholder);
+                    placeholder = placeholder.wrapping_sub(1);
+                    stable
+                });
+                entries.push((stable, version));
+            }
+        }
+        Ok(entries)
+    }
+
+    fn write_entries(
+        &mut self,
+        mut entries: Vec<(StableRowId, RowVersion)>,
+        horizon: u32,
+    ) -> Result<usize, TableError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        sort_entries(&mut entries, &self.options.sorted_by);
+        let versions: Vec<RowVersion> =
+            entries.iter().map(|(_, version)| version.clone()).collect();
+        let part = self
+            .create_part_versions(&versions, horizon)?
+            .ok_or_else(|| TableError::corrupt("non-empty rewrite produced no part"))?;
+        for (offset, (stable, _)) in entries.iter().enumerate() {
+            self.row_id_map.set(
+                *stable,
+                RowId {
+                    part: part.id(),
+                    row: offset as u32,
+                },
+            );
+        }
+        self.parts.push(part);
+        Ok(entries.len())
+    }
+
+    fn retain_stable(&mut self, entries: &[(StableRowId, RowVersion)]) -> Result<(), TableError> {
+        let kept: std::collections::BTreeSet<StableRowId> =
+            entries.iter().map(|(stable, _)| *stable).collect();
+        let row_store: std::collections::BTreeSet<StableRowId> = self
+            .row_id_map
+            .entries()
+            .filter(|(_, row)| row.part == RowId::ROW_STORE)
+            .map(|(stable, _)| stable)
+            .collect();
+        self.row_id_map
+            .retain(|stable| kept.contains(&stable) || row_store.contains(&stable));
+        self.persist_row_map()
+    }
+
     /// Appends row versions directly to the row store without flushing.
     fn append_row_store(&mut self, versions: &[RowVersion]) -> Result<Vec<RowId>, TableError> {
         let mut ids = Vec::with_capacity(versions.len());
         for version in versions {
             self.validate_row(&version.row)?;
-            let index = self.row_store.insert(version.clone());
-            ids.push(RowId {
+            let physical = RowId {
                 part: RowId::ROW_STORE,
-                row: index,
-            });
+                row: self.row_store.rows.len() as u32,
+            };
+            let stable = self.row_id_map.allocate(physical);
+            let index = self.row_store.insert(version.clone(), stable);
+            debug_assert_eq!(index, physical.row);
+            ids.push(physical);
         }
         Ok(ids)
     }
@@ -1178,7 +1348,7 @@ impl ColumnarTable {
             }
         }
 
-        for (index, version) in self.row_store.versions() {
+        for (index, _, version) in self.row_store.versions() {
             if !version_visible(version, context) {
                 stats.rows_filtered += 1;
                 continue;
@@ -1304,82 +1474,87 @@ impl ColumnarTable {
         };
 
         for slot in &mut self.row_store.rows {
-            let Some(version) = slot else {
+            let Some(stored) = slot else {
                 continue;
             };
-            if statuses.transaction_status(version.xmin) == TransactionStatus::Aborted {
+            if statuses.transaction_status(stored.version.xmin) == TransactionStatus::Aborted {
+                let stable = stored.stable;
                 *slot = None;
+                self.row_id_map.remove(stable);
                 stats.rows_removed += 1;
                 continue;
             }
-            if version.xmax.is_valid()
-                && version.xmax != TransactionId::FROZEN
-                && statuses.transaction_status(version.xmax) == TransactionStatus::Aborted
+            if stored.version.xmax.is_valid()
+                && stored.version.xmax != TransactionId::FROZEN
+                && statuses.transaction_status(stored.version.xmax) == TransactionStatus::Aborted
             {
-                version.xmax = TransactionId::INVALID;
+                stored.version.xmax = TransactionId::INVALID;
                 stats.xmax_cleared += 1;
             }
         }
 
-        let mut index = 0;
-        while index < self.parts.len() {
-            let old = &self.parts[index];
-            stats.row_groups_before += old.footer().row_groups.len() as u64;
-            let old_delete_entries = old.footer().delete_vector.count_ones() as u64;
-            let versions = read_part_versions(old, self.column_count)?;
-            let mut kept = Vec::with_capacity(versions.len());
-            for mut version in versions {
-                let xmin_status = if version.xmin == TransactionId::FROZEN {
-                    TransactionStatus::Committed
-                } else {
-                    statuses.transaction_status(version.xmin)
-                };
-                if xmin_status == TransactionStatus::Aborted {
-                    stats.rows_removed += 1;
-                    continue;
-                }
-                if version.xmax == TransactionId::FROZEN {
-                    stats.rows_removed += 1;
-                    continue;
-                }
-                if version.xmax.is_valid() {
-                    match statuses.transaction_status(version.xmax) {
-                        TransactionStatus::Aborted => {
-                            version.xmax = TransactionId::INVALID;
-                            stats.xmax_cleared += 1;
-                        }
-                        TransactionStatus::Committed => {
-                            if version.xmax == horizon || version.xmax.is_older_than(horizon) {
-                                stats.rows_removed += 1;
-                                continue;
-                            }
-                        }
-                        TransactionStatus::InProgress | TransactionStatus::SubCommitted => {}
+        stats.row_groups_before = self
+            .parts
+            .iter()
+            .map(|part| part.footer().row_groups.len() as u64)
+            .sum();
+        let old_delete_entries: u64 = self
+            .parts
+            .iter()
+            .map(|part| part.footer().delete_vector.count_ones() as u64)
+            .sum();
+        let entries = self.collect_part_entries()?;
+        let mut kept = Vec::with_capacity(entries.len());
+        for (stable, mut version) in entries {
+            let xmin_status = if version.xmin == TransactionId::FROZEN {
+                TransactionStatus::Committed
+            } else {
+                statuses.transaction_status(version.xmin)
+            };
+            if xmin_status == TransactionStatus::Aborted {
+                stats.rows_removed += 1;
+                continue;
+            }
+            if version.xmax == TransactionId::FROZEN {
+                stats.rows_removed += 1;
+                continue;
+            }
+            if version.xmax.is_valid() {
+                match statuses.transaction_status(version.xmax) {
+                    TransactionStatus::Aborted => {
+                        version.xmax = TransactionId::INVALID;
+                        stats.xmax_cleared += 1;
                     }
+                    TransactionStatus::Committed => {
+                        if version.xmax == horizon || version.xmax.is_older_than(horizon) {
+                            stats.rows_removed += 1;
+                            continue;
+                        }
+                    }
+                    TransactionStatus::InProgress | TransactionStatus::SubCommitted => {}
                 }
-                if xmin_status == TransactionStatus::Committed
-                    && version.xmax == TransactionId::INVALID
-                    && (version.xmin == horizon || version.xmin.is_older_than(horizon))
-                {
-                    version.xmin = TransactionId::FROZEN;
-                    stats.rows_frozen += 1;
-                }
-                kept.push(version);
             }
-            let old_path = old.path().to_path_buf();
-            std::fs::remove_file(&old_path)?;
-            self.parts.remove(index);
-            let new_part = self.create_part_versions(&kept, horizon.as_u32())?;
-            let new_delete_entries = kept
-                .iter()
-                .filter(|version| version.xmax.is_valid())
-                .count() as u64;
-            stats.delete_entries_removed += old_delete_entries.saturating_sub(new_delete_entries);
-            if let Some(part) = new_part {
-                self.parts.insert(index, part);
-                index += 1;
+            if xmin_status == TransactionStatus::Committed
+                && version.xmax == TransactionId::INVALID
+                && (version.xmin == horizon || version.xmin.is_older_than(horizon))
+            {
+                version.xmin = TransactionId::FROZEN;
+                stats.rows_frozen += 1;
             }
+            kept.push((stable, version));
         }
+        for part in &self.parts {
+            std::fs::remove_file(part.path())?;
+        }
+        self.parts.clear();
+        self.write_entries(kept.clone(), horizon.as_u32())?;
+        self.retain_stable(&kept)?;
+        let new_delete_entries: u64 = self
+            .parts
+            .iter()
+            .map(|part| part.footer().delete_vector.count_ones() as u64)
+            .sum();
+        stats.delete_entries_removed = old_delete_entries.saturating_sub(new_delete_entries);
 
         stats.row_groups_after = self
             .parts
@@ -1598,7 +1773,7 @@ impl TableAm for ColumnarTable {
             }
         }
 
-        for (index, version) in self.row_store.versions() {
+        for (index, _, version) in self.row_store.versions() {
             let row = &version.row;
             let mut values = Vec::with_capacity(request.columns.len());
             let mut keep = true;
@@ -1718,30 +1893,28 @@ impl TableAm for ColumnarTable {
 
     fn vacuum(&mut self) -> Result<VacuumStats, TableError> {
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let parts_before = self.parts.len() as u64;
+        let needs_rewrite = self
+            .parts
+            .iter()
+            .any(|part| !part.footer().delete_vector.is_clear());
         let mut rewritten = 0;
         let mut removed = 0;
-        let mut index = 0;
-        while index < self.parts.len() {
-            if self.parts[index].footer().delete_vector.is_clear() {
-                index += 1;
-                continue;
-            }
-            let old = &self.parts[index];
-            let deleted = old.footer().delete_vector.count_ones() as u64;
-            let versions = read_part_versions(old, self.column_count)?;
-            let kept: Vec<RowVersion> = versions
-                .into_iter()
-                .filter(|version| version.xmax != TransactionId::FROZEN)
+        if needs_rewrite {
+            let entries = self.collect_part_entries()?;
+            let kept: Vec<(StableRowId, RowVersion)> = entries
+                .iter()
+                .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
+                .cloned()
                 .collect();
-            let old_path = old.path().to_path_buf();
-            std::fs::remove_file(&old_path)?;
-            self.parts.remove(index);
-            if !kept.is_empty() {
-                self.write_part_versions(&kept, 0)?;
+            removed = (entries.len() - kept.len()) as u64;
+            for part in &self.parts {
+                std::fs::remove_file(part.path())?;
             }
-            rewritten += 1;
-            removed += deleted;
-            index += 1;
+            self.parts.clear();
+            self.write_entries(kept.clone(), 0)?;
+            self.retain_stable(&kept)?;
+            rewritten = parts_before;
         }
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         Ok(VacuumStats {
@@ -1869,24 +2042,33 @@ fn compare_datum(left: &Datum, right: &Datum) -> Ordering {
     left.to_string().cmp(&right.to_string())
 }
 
+fn compare_rows(left: &Row, right: &Row, columns: &[usize]) -> Ordering {
+    for &column in columns {
+        let ordering = match (left.get(column), right.get(column)) {
+            (Some(left), Some(right)) => compare_datum(left, right),
+            (None, None) => Ordering::Equal,
+            (None, _) => Ordering::Less,
+            (_, None) => Ordering::Greater,
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
 fn sort_versions(versions: &mut [RowVersion], columns: &[usize]) {
     if columns.is_empty() {
         return;
     }
-    versions.sort_by(|left, right| {
-        for &column in columns {
-            let ordering = match (left.row.get(column), right.row.get(column)) {
-                (Some(left), Some(right)) => compare_datum(left, right),
-                (None, None) => Ordering::Equal,
-                (None, _) => Ordering::Less,
-                (_, None) => Ordering::Greater,
-            };
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
-        }
-        Ordering::Equal
-    });
+    versions.sort_by(|left, right| compare_rows(&left.row, &right.row, columns));
+}
+
+fn sort_entries(entries: &mut [(StableRowId, RowVersion)], columns: &[usize]) {
+    if columns.is_empty() {
+        return;
+    }
+    entries.sort_by(|left, right| compare_rows(&left.1.row, &right.1.row, columns));
 }
 
 fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], TableError> {
@@ -2072,6 +2254,8 @@ fn write_meta(path: &Path, column_count: usize, options: &TableOptions) -> Resul
     for &column in &options.sorted_by {
         put_u32(&mut bytes, column as u32);
     }
+    bytes.push(options.compression.tag());
+    put_u64(&mut bytes, options.min_compression_gain.to_bits());
     let checksum = crc32c(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     std::fs::write(path.join("table.meta"), bytes)?;
@@ -2130,6 +2314,18 @@ fn read_meta(path: &Path) -> Result<(usize, TableOptions), TableError> {
         }
         sorted_by.push(column);
     }
+    let compression_byte = *bytes
+        .get(cursor)
+        .ok_or_else(|| TableError::corrupt("table metadata is truncated"))?;
+    cursor += 1;
+    let compression = CompressionPolicy::from_tag(compression_byte)?;
+    let min_gain_bits = take_u64(&bytes, &mut cursor)?;
+    let min_gain = f64::from_bits(min_gain_bits);
+    let min_compression_gain = if min_gain.is_finite() && (0.0..=1.0).contains(&min_gain) {
+        min_gain
+    } else {
+        0.0
+    };
     let stored = take_u32(&bytes, &mut cursor)?;
     if crc32c(&bytes[..cursor - 4]) != stored {
         return Err(TableError::corrupt("table metadata checksum mismatch"));
@@ -2147,6 +2343,8 @@ fn read_meta(path: &Path) -> Result<(usize, TableOptions), TableError> {
             target_rows: usize::try_from(target_rows).unwrap_or(65_536).max(1),
             batch_size: usize::try_from(batch_size).unwrap_or(1_024).max(1),
             sorted_by,
+            compression,
+            min_compression_gain,
         },
     ))
 }

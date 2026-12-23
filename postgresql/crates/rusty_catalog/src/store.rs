@@ -23,10 +23,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusty_heap::HeapTable;
+use rusty_heap::{HeapTable, Tid as HeapTid};
+use rusty_index::{BTreeIndex, Tid as IndexTid};
 use rusty_mvcc::{
     CommandId, HeapTupleHeader, Snapshot, TransactionHandle, TransactionId, TransactionManager,
 };
+use rusty_types::Datum;
 
 use crate::acl::Privileges;
 use crate::cache::{
@@ -41,20 +43,24 @@ use crate::index::IndexEntry;
 use crate::meta::{CatalogMeta, read_meta, write_meta};
 use crate::namespace::Namespace;
 use crate::oid::{
-    Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION,
-    PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION, PG_DATABASE_RELATION,
-    PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_EXTENSION_RELATION,
-    PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION, PG_PROC_RELATION,
-    PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION, PG_STATISTIC_RELATION,
-    PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
+    Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTH_MEMBERS_RELATION,
+    PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
+    PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
+    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION,
+    PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION,
+    PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, RelKind, Relation};
 use crate::role::RoleEntry;
-use crate::system::{ACCESS_METHODS, AuxRow, CatalogRow, SYSTEM_RELATIONS, datum_oid, oid_datum};
+use crate::system::{
+    ACCESS_METHODS, AuxRow, CatalogRow, SYSTEM_INDEXES, SYSTEM_RELATIONS, datum_oid,
+    encode_system_index_key, oid_datum, system_index,
+};
 use crate::type_entry::TypeEntry;
 
 const BASE_DIR: &str = "base";
 const DATABASE_DIR: &str = "1";
+const INDEX_DIR: &str = "index";
 const PG_XACT_DIR: &str = "pg_xact";
 const PG_WAL_DIR: &str = "pg_wal";
 
@@ -66,6 +72,7 @@ const LOAD_ORDER: &[Oid] = &[
     PG_AM_RELATION,
     PG_NAMESPACE_RELATION,
     PG_AUTHID_RELATION,
+    PG_AUTH_MEMBERS_RELATION,
     PG_DATABASE_RELATION,
     PG_TYPE_RELATION,
     PG_CLASS_RELATION,
@@ -104,15 +111,30 @@ const REQUIRED_NONEMPTY: &[Oid] = &[
 ];
 
 /// A durable catalog backed by heap-stored system relations.
-#[derive(Debug)]
 pub struct CatalogStore {
     root: PathBuf,
     catalog: Catalog,
     heaps: BTreeMap<Oid, HeapTable>,
+    indexes: BTreeMap<Oid, BTreeIndex>,
     access_methods: BTreeMap<Oid, String>,
     manager: TransactionManager,
     meta: CatalogMeta,
     cache: CatalogCache,
+}
+
+impl std::fmt::Debug for CatalogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogStore")
+            .field("root", &self.root)
+            .field("catalog", &self.catalog)
+            .field("heaps", &self.heaps.keys().collect::<Vec<_>>())
+            .field("indexes", &self.indexes.keys().collect::<Vec<_>>())
+            .field("access_methods", &self.access_methods)
+            .field("manager", &self.manager)
+            .field("meta", &self.meta)
+            .field("cache", &self.cache)
+            .finish()
+    }
 }
 
 impl CatalogStore {
@@ -146,12 +168,14 @@ impl CatalogStore {
             root,
             catalog,
             heaps: BTreeMap::new(),
+            indexes: BTreeMap::new(),
             access_methods,
             manager,
             meta,
             cache: CatalogCache::new(meta.generation),
         };
         store.create_heaps()?;
+        store.create_indexes()?;
         store.write_bootstrap_rows()?;
         Ok(store)
     }
@@ -176,12 +200,14 @@ impl CatalogStore {
             root,
             catalog: Catalog::new(),
             heaps: BTreeMap::new(),
+            indexes: BTreeMap::new(),
             access_methods: BTreeMap::new(),
             manager,
             meta,
             cache: CatalogCache::new(meta.generation),
         };
         store.open_heaps()?;
+        store.open_indexes()?;
         store.load()?;
         Ok(store)
     }
@@ -204,6 +230,44 @@ impl CatalogStore {
 
     fn wal_path(&self, oid: Oid) -> PathBuf {
         self.root.join(PG_WAL_DIR).join(oid.value().to_string())
+    }
+
+    /// Returns the path of a system index's B-tree file.
+    pub fn index_path(&self, oid: Oid) -> PathBuf {
+        Self::index_path_in(&self.root, oid)
+    }
+
+    fn index_path_in(root: &Path, oid: Oid) -> PathBuf {
+        root.join(BASE_DIR)
+            .join(DATABASE_DIR)
+            .join(INDEX_DIR)
+            .join(oid.value().to_string())
+    }
+
+    /// Creates the B-tree files of every system index.
+    ///
+    /// Storage is non-unique. Logical uniqueness is enforced by the catalog
+    /// entries and by MVCC visibility, and a row rewrite can leave an old and
+    /// a new entry for one key until the old tuple is cleaned up.
+    fn create_indexes(&mut self) -> Result<(), CatalogError> {
+        fs::create_dir_all(self.root.join(BASE_DIR).join(DATABASE_DIR).join(INDEX_DIR))?;
+        for definition in SYSTEM_INDEXES {
+            let path = Self::index_path_in(&self.root, definition.oid);
+            let index = BTreeIndex::create(&path, false)?;
+            self.indexes.insert(definition.oid, index);
+        }
+        Ok(())
+    }
+
+    fn open_indexes(&mut self) -> Result<(), CatalogError> {
+        for definition in SYSTEM_INDEXES {
+            let path = Self::index_path_in(&self.root, definition.oid);
+            let index = BTreeIndex::open(&path).map_err(|err| {
+                CatalogError::Storage(format!("opening system index {}: {err}", definition.name))
+            })?;
+            self.indexes.insert(definition.oid, index);
+        }
+        Ok(())
     }
 
     /// Returns the in-memory catalog.
@@ -366,6 +430,116 @@ impl CatalogStore {
         }
     }
 
+    /// Resolves `key` through a system index's B-tree.
+    ///
+    /// Index entries are heap tuple identifiers; each one is fetched through
+    /// MVCC, so entries left by aborted transactions are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] for an unknown index,
+    /// [`CatalogError::InvalidOperation`] for a malformed key, and
+    /// [`CatalogError::Corrupt`] or [`CatalogError::Storage`] for index and
+    /// heap failures.
+    pub fn lookup_by_index(
+        &mut self,
+        index_name: &str,
+        key: &[Datum],
+    ) -> Result<Vec<ObjectAddress>, CatalogError> {
+        let definition = system_index(index_name)
+            .ok_or_else(|| CatalogError::NotFound(format!("system index \"{index_name}\"")))?;
+        if key.len() != definition.columns.len() {
+            return Err(CatalogError::InvalidOperation(format!(
+                "index {} takes {} key columns, got {}",
+                index_name,
+                definition.columns.len(),
+                key.len()
+            )));
+        }
+        let encoded = crate::system::encode_index_key(key)?;
+        let tids = {
+            let index = self.indexes.get_mut(&definition.oid).ok_or_else(|| {
+                CatalogError::Storage(format!("missing system index {}", definition.name))
+            })?;
+            index.search(&encoded)?
+        };
+        let snapshot = self.manager.snapshot();
+        let current_xid = self.manager.current_xid();
+        let heap = self.heaps.get(&definition.relation).ok_or_else(|| {
+            CatalogError::Storage(format!(
+                "missing system relation OID {}",
+                definition.relation.value()
+            ))
+        })?;
+        let clog = self.manager.clog();
+        let mut result = Vec::new();
+        for tid in tids {
+            let heap_tid = decode_heap_tid(tid);
+            let Some(tuple) = heap.fetch_visible(heap_tid, &snapshot, &clog, current_xid)? else {
+                continue;
+            };
+            let row = CatalogRow::decode(definition.relation, &tuple.values, &self.access_methods)?;
+            match &row {
+                CatalogRow::Dependency(dependency) => match index_name {
+                    "pg_depend_depender_index" => result.push(dependency.referenced),
+                    "pg_depend_reference_index" => result.push(dependency.dependent),
+                    _ => result.extend(row.object_addresses()),
+                },
+                _ => result.extend(row.object_addresses()),
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        Ok(result)
+    }
+
+    /// Runs the B-tree consistency check on every system index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Corrupt`] when a B-tree invariant is violated.
+    pub fn check_indexes(&mut self) -> Result<(), CatalogError> {
+        for definition in SYSTEM_INDEXES {
+            let index = self.indexes.get_mut(&definition.oid).ok_or_else(|| {
+                CatalogError::Storage(format!("missing system index {}", definition.name))
+            })?;
+            index.check()?;
+        }
+        Ok(())
+    }
+
+    /// Computes and stores `pg_statistic` rows for a user relation from a
+    /// sample of its rows.
+    ///
+    /// The executor supplies the sample. For every column this records the
+    /// null fraction, the number of distinct values, a most-common-value list
+    /// with frequencies and an equi-depth histogram.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] for an unknown relation,
+    /// [`CatalogError::InvalidOperation`] for a system relation and storage
+    /// errors from the catalog writes.
+    pub fn analyze_relation(
+        &mut self,
+        relation: Oid,
+        sample: &[Vec<Datum>],
+    ) -> Result<usize, CatalogError> {
+        let entry = self.catalog.relation_by_oid(relation)?;
+        if entry.is_system() {
+            return Err(CatalogError::InvalidOperation(format!(
+                "cannot analyze system relation \"{}\"",
+                entry.name
+            )));
+        }
+        let rows = statistics_rows(relation, sample)?;
+        let count = rows.len();
+        let mut transaction = self.transaction()?;
+        transaction.replace_relation_statistics(relation, rows)?;
+        transaction.commit()?;
+        Ok(count)
+    }
+
     /// Flushes every heap, persists the commit log and rewrites the header.
     ///
     /// # Errors
@@ -430,6 +604,12 @@ impl CatalogStore {
                 .map(CatalogRow::Namespace),
         );
         rows.extend(self.catalog.roles().cloned().map(CatalogRow::Role));
+        rows.extend(
+            self.catalog
+                .auth_members()
+                .copied()
+                .map(CatalogRow::AuthMember),
+        );
         rows.extend(self.catalog.databases().cloned().map(CatalogRow::Database));
         rows.extend(self.catalog.types().cloned().map(CatalogRow::Type));
         for relation in self.catalog.relations() {
@@ -511,6 +691,7 @@ impl CatalogStore {
             CatalogRow::Function(entry) => self.catalog.add_function(entry),
             CatalogRow::Database(entry) => self.catalog.add_database(entry),
             CatalogRow::Role(entry) => self.catalog.add_role(entry),
+            CatalogRow::AuthMember(entry) => self.catalog.add_auth_member(entry),
             CatalogRow::Index(entry) => self.catalog.add_index(entry),
             CatalogRow::Constraint(entry) => self.catalog.add_constraint(entry),
             CatalogRow::Dependency(entry) => self.catalog.add_dependency(entry),
@@ -518,7 +699,19 @@ impl CatalogStore {
                 self.access_methods.insert(oid, name);
                 Ok(())
             }
-            CatalogRow::Aux(row) => self.catalog.add_aux_row(row),
+            CatalogRow::Aux(row) => {
+                let attrdef = if row.catalog == PG_ATTRDEF_RELATION {
+                    Some(attrdef_values(&row)?)
+                } else {
+                    None
+                };
+                self.catalog.add_aux_row(row)?;
+                if let Some((relation, attnum, expression)) = attrdef {
+                    self.catalog
+                        .set_attribute_default(relation, attnum, Some(expression))?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -544,6 +737,8 @@ impl CatalogStore {
             staged,
             invalidations: Vec::new(),
             dirty: BTreeSet::new(),
+            member_deletes: Vec::new(),
+            index_deletes: Vec::new(),
             finished: false,
         })
     }
@@ -845,6 +1040,10 @@ impl CatalogStore {
                 self.revoke_role(role, member)?;
                 Ok(member)
             }
+            (DdlKind::Analyze, DdlPayload::Analyze(relation, sample)) => {
+                self.analyze_relation(relation, &sample)?;
+                Ok(relation)
+            }
             (kind, payload) => Err(CatalogError::InvalidOperation(format!(
                 "DDL kind {kind:?} does not accept payload {payload:?}"
             ))),
@@ -866,6 +1065,8 @@ pub struct CatalogTransaction<'a> {
     staged: Catalog,
     invalidations: Vec<InvalidationMessage>,
     dirty: BTreeSet<ObjectAddress>,
+    member_deletes: Vec<Oid>,
+    index_deletes: Vec<(Oid, Vec<u8>, IndexTid)>,
     finished: bool,
 }
 
@@ -1214,29 +1415,31 @@ impl CatalogTransaction<'_> {
     ///
     /// Returns the same errors as [`Catalog::grant_role`].
     pub fn grant_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
-        self.staged.grant_role(role, member)?;
-        self.dirty
-            .insert(ObjectAddress::new(PG_AUTHID_RELATION, member));
-        self.invalidations.push(InvalidationMessage::key(
-            PG_AUTHID_RELATION,
-            CacheKey::Oid(member),
-        ));
+        if let Some(entry) = self.staged.grant_role(role, member)? {
+            self.write_row(CatalogRow::AuthMember(entry))?;
+            self.invalidations.push(InvalidationMessage::key(
+                PG_AUTH_MEMBERS_RELATION,
+                CacheKey::Oid(entry.oid),
+            ));
+        }
         Ok(())
     }
 
     /// Revokes role `role` from `member`.
     ///
+    /// The `pg_auth_members` row is deleted when the transaction commits.
+    ///
     /// # Errors
     ///
     /// Returns the same errors as [`Catalog::revoke_role`].
     pub fn revoke_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
-        self.staged.revoke_role(role, member)?;
-        self.dirty
-            .insert(ObjectAddress::new(PG_AUTHID_RELATION, member));
-        self.invalidations.push(InvalidationMessage::key(
-            PG_AUTHID_RELATION,
-            CacheKey::Oid(member),
-        ));
+        if let Some(entry) = self.staged.revoke_role(role, member)? {
+            self.member_deletes.push(entry.oid);
+            self.invalidations.push(InvalidationMessage::key(
+                PG_AUTH_MEMBERS_RELATION,
+                CacheKey::Oid(entry.oid),
+            ));
+        }
         Ok(())
     }
 
@@ -1250,6 +1453,65 @@ impl CatalogTransaction<'_> {
         self.staged.add_aux_row(row.clone())?;
         self.write_row(CatalogRow::Aux(row))?;
         self.invalidations.push(InvalidationMessage::all(catalog));
+        Ok(())
+    }
+
+    /// Replaces the auxiliary row with the same natural key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Catalog::add_aux_row`].
+    pub fn replace_aux_row(&mut self, row: AuxRow) -> Result<(), CatalogError> {
+        let catalog = row.catalog;
+        let key = row.key()?;
+        if self.staged.aux_row_by_key(catalog, &key).is_ok() {
+            self.delete_matching(catalog, |existing| {
+                matches!(
+                    existing,
+                    CatalogRow::Aux(aux) if aux.key().ok().as_deref() == Some(key.as_slice())
+                )
+            })?;
+            self.staged.remove_aux_row_by_key(catalog, &key)?;
+        }
+        self.staged.add_aux_row(row.clone())?;
+        self.write_row(CatalogRow::Aux(row))?;
+        self.invalidations.push(InvalidationMessage::all(catalog));
+        Ok(())
+    }
+
+    /// Replaces every `pg_statistic` row of `relation` with `rows`.
+    ///
+    /// Statistics for columns that are no longer present are removed, matching
+    /// a fresh `ANALYZE` of the whole relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Catalog::add_aux_row`].
+    pub fn replace_relation_statistics(
+        &mut self,
+        relation: Oid,
+        rows: Vec<AuxRow>,
+    ) -> Result<(), CatalogError> {
+        let stale: Vec<Vec<u8>> = self
+            .staged
+            .aux_rows(PG_STATISTIC_RELATION)
+            .filter(|row| row.values.first().and_then(datum_oid) == Some(relation))
+            .map(AuxRow::key)
+            .collect::<Result<_, _>>()?;
+        for key in &stale {
+            self.staged
+                .remove_aux_row_by_key(PG_STATISTIC_RELATION, key)?;
+        }
+        self.delete_matching(PG_STATISTIC_RELATION, |row| {
+            matches!(
+                row,
+                CatalogRow::Aux(aux)
+                    if aux.values.first().and_then(datum_oid) == Some(relation)
+            )
+        })?;
+        for row in rows {
+            self.add_aux_row(row)?;
+        }
         Ok(())
     }
 
@@ -1303,14 +1565,6 @@ impl CatalogTransaction<'_> {
                     CatalogRow::Function(entry),
                 )
             }
-            PG_AUTHID_RELATION => {
-                let entry = self.staged.role_by_oid(object.object)?.clone();
-                self.replace_row(
-                    PG_AUTHID_RELATION,
-                    |row| matches!(row, CatalogRow::Role(role) if role.oid == object.object),
-                    CatalogRow::Role(entry),
-                )
-            }
             other => Err(CatalogError::InvalidOperation(format!(
                 "ACLs are not stored for catalog OID {}",
                 other.value()
@@ -1335,7 +1589,48 @@ impl CatalogTransaction<'_> {
         let heap = self.store.heaps.get(&relation).ok_or_else(|| {
             CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
         })?;
-        heap.insert(header, &values)?;
+        let tid = heap.insert(header, &values)?;
+        self.index_row(relation, &values, tid)
+    }
+
+    /// Adds the row's entries to every system index defined on its relation.
+    fn index_row(
+        &mut self,
+        relation: Oid,
+        values: &[Datum],
+        tid: HeapTid,
+    ) -> Result<(), CatalogError> {
+        for definition in SYSTEM_INDEXES
+            .iter()
+            .filter(|definition| definition.relation == relation)
+        {
+            let key = encode_system_index_key(definition, values)?;
+            let index = self.store.indexes.get_mut(&definition.oid).ok_or_else(|| {
+                CatalogError::Storage(format!("missing system index {}", definition.name))
+            })?;
+            let _inserted = index.insert(&key, encode_heap_tid(tid))?;
+        }
+        Ok(())
+    }
+
+    /// Queues index-entry removal for a tuple that is being deleted.
+    ///
+    /// Entries are removed only after the transaction commits, so an abort
+    /// leaves the index pointing at the still-visible tuple.
+    fn defer_index_delete(
+        &mut self,
+        relation: Oid,
+        values: &[Datum],
+        tid: HeapTid,
+    ) -> Result<(), CatalogError> {
+        for definition in SYSTEM_INDEXES
+            .iter()
+            .filter(|definition| definition.relation == relation)
+        {
+            let key = encode_system_index_key(definition, values)?;
+            self.index_deletes
+                .push((definition.oid, key, encode_heap_tid(tid)));
+        }
         Ok(())
     }
 
@@ -1363,6 +1658,7 @@ impl CatalogTransaction<'_> {
                 CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
             })?;
             if heap.delete(tuple.tid, self.xid, self.cid)? {
+                self.defer_index_delete(relation, &tuple.values, tuple.tid)?;
                 deleted += 1;
             }
         }
@@ -1380,12 +1676,19 @@ impl CatalogTransaction<'_> {
     /// Returns [`CatalogError::Storage`] when the header or commit log cannot
     /// be written. The transaction is aborted in that case.
     pub fn commit(mut self) -> Result<(), CatalogError> {
-        if !self.dirty.is_empty() {
+        let member_deletes = std::mem::take(&mut self.member_deletes);
+        let dirty = std::mem::take(&mut self.dirty);
+        if !dirty.is_empty() || !member_deletes.is_empty() {
             // A subsequent command id makes rows written earlier in this
-            // transaction visible to the rewrite scan, so each object is
-            // replaced exactly once.
+            // transaction visible to the delete and rewrite scans, so each
+            // object is touched exactly once.
             self.cid = self.store.manager.advance_command_id();
-            let dirty = std::mem::take(&mut self.dirty);
+            for oid in member_deletes {
+                self.delete_matching(
+                    PG_AUTH_MEMBERS_RELATION,
+                    |row| matches!(row, CatalogRow::AuthMember(entry) if entry.oid == oid),
+                )?;
+            }
             for object in dirty {
                 self.rewrite_object(object)?;
             }
@@ -1403,6 +1706,15 @@ impl CatalogTransaction<'_> {
         let invalidations = std::mem::take(&mut self.invalidations);
         self.store.cache.invalidate(generation, &invalidations);
         self.finished = true;
+        let deletes = std::mem::take(&mut self.index_deletes);
+        for (index_oid, key, tid) in deletes {
+            if let Some(index) = self.store.indexes.get_mut(&index_oid) {
+                match index.delete(&key, tid) {
+                    Ok(_) | Err(rusty_index::IndexError::NotFound) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1489,6 +1801,8 @@ pub enum DdlKind {
     GrantRole,
     /// Revoke a role from a member.
     RevokeRole,
+    /// Analyze a relation from a row sample.
+    Analyze,
 }
 
 /// The payload of a [`CatalogStore::apply_ddl`] request.
@@ -1530,4 +1844,131 @@ pub enum DdlPayload {
     GrantRole(Oid, Oid),
     /// `(role, member)` for [`DdlKind::RevokeRole`].
     RevokeRole(Oid, Oid),
+    /// `(relation, sample rows)` for [`DdlKind::Analyze`].
+    Analyze(Oid, Vec<Vec<Datum>>),
+}
+
+/// Packs a heap tuple identifier into the index's opaque 64-bit value.
+fn encode_heap_tid(tid: HeapTid) -> IndexTid {
+    IndexTid::new((u64::from(tid.block()) << 16) | u64::from(tid.offset()))
+}
+
+/// Unpacks an index tuple identifier back into a heap TID.
+fn decode_heap_tid(tid: IndexTid) -> HeapTid {
+    let raw = tid.raw();
+    HeapTid::new(
+        u32::try_from(raw >> 16).unwrap_or(u32::MAX),
+        u16::try_from(raw & 0xFFFF).unwrap_or(u16::MAX),
+    )
+}
+
+/// Extracts `(relation, attnum, default expression)` from a `pg_attrdef` row.
+fn attrdef_values(row: &AuxRow) -> Result<(Oid, i16, String), CatalogError> {
+    let relation = row
+        .values
+        .get(1)
+        .and_then(datum_oid)
+        .ok_or_else(|| CatalogError::Corrupt("pg_attrdef.adrelid is not an OID".into()))?;
+    let attnum = match row.values.get(2) {
+        Some(Datum::Int2(value)) => *value,
+        _ => {
+            return Err(CatalogError::Corrupt(
+                "pg_attrdef.adnum is not an int2".into(),
+            ));
+        }
+    };
+    let expression = match row.values.get(3) {
+        Some(Datum::Text(value)) => value.clone(),
+        _ => {
+            return Err(CatalogError::Corrupt("pg_attrdef.adbin is not text".into()));
+        }
+    };
+    Ok((relation, attnum, expression))
+}
+
+/// Builds `pg_statistic` rows for every column of a sample.
+fn statistics_rows(relation: Oid, sample: &[Vec<Datum>]) -> Result<Vec<AuxRow>, CatalogError> {
+    if sample.is_empty() {
+        return Ok(Vec::new());
+    }
+    let row_count = sample.len();
+    let width = sample.iter().map(Vec::len).max().unwrap_or(0);
+    let mut rows = Vec::new();
+    for column in 0..width {
+        let mut nulls = 0usize;
+        let mut groups: BTreeMap<String, (Datum, usize)> = BTreeMap::new();
+        let mut ordered: Vec<(String, Datum)> = Vec::new();
+        for row in sample {
+            match row.get(column) {
+                Some(value) if !value.is_null() => {
+                    let text = value.to_string();
+                    groups
+                        .entry(text.clone())
+                        .or_insert_with(|| (value.clone(), 0))
+                        .1 += 1;
+                    ordered.push((text, value.clone()));
+                }
+                _ => nulls += 1,
+            }
+        }
+        let null_fraction = nulls as f32 / row_count as f32;
+        let distinct = groups.len() as f32;
+
+        let mut mcv: Vec<(String, usize, Datum)> = groups
+            .into_iter()
+            .map(|(text, (value, count))| (text, count, value))
+            .collect();
+        mcv.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        mcv.truncate(10);
+        let mcv_values = mcv
+            .iter()
+            .map(|(_, _, value)| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let mcv_frequencies = mcv
+            .iter()
+            .map(|(_, count, _)| format!("{:.6}", *count as f64 / row_count as f64))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let histogram: Vec<String> = if ordered.len() >= 2 {
+            (0..=10)
+                .map(|step| {
+                    let position = step * (ordered.len() - 1) / 10;
+                    ordered[position].1.to_string()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let histogram_values = histogram.join("\u{1f}");
+        let average_width = if ordered.is_empty() {
+            0
+        } else {
+            ordered.iter().map(|(text, _)| text.len()).sum::<usize>() / ordered.len()
+        };
+        let attnum = i16::try_from(column + 1).map_err(|_| {
+            CatalogError::InvalidOperation(
+                "pg_statistic cannot represent more than i16::MAX columns".into(),
+            )
+        })?;
+        let stakind2 = if histogram.is_empty() { 0 } else { 2 };
+        let values = vec![
+            oid_datum(relation),
+            Datum::Int2(attnum),
+            Datum::Bool(false),
+            Datum::Float4(null_fraction),
+            Datum::Int4(i32::try_from(average_width).unwrap_or(i32::MAX)),
+            Datum::Float4(distinct),
+            Datum::Int2(1),
+            Datum::Int2(stakind2),
+            Datum::Text(mcv_frequencies),
+            Datum::Text(mcv_values),
+            Datum::Text(String::new()),
+            Datum::Text(histogram_values),
+        ];
+        rows.push(AuxRow::new(PG_STATISTIC_RELATION, values)?);
+    }
+    Ok(rows)
 }

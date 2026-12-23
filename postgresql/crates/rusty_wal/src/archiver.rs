@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::error::WalError;
 use crate::fsutil::fsync_dir;
+use crate::replication::ReplicationSlots;
 use crate::segment::SegmentNaming;
 
 /// Command templates used by the archiver.
@@ -70,6 +71,7 @@ pub struct Archiver {
     wal_dir: PathBuf,
     naming: SegmentNaming,
     config: ArchiveConfig,
+    slots: ReplicationSlots,
 }
 
 impl Archiver {
@@ -79,7 +81,29 @@ impl Archiver {
             wal_dir: wal_dir.into(),
             naming,
             config,
+            slots: ReplicationSlots::new(),
         }
+    }
+
+    /// Attaches replication slots that pin WAL segments.
+    pub fn with_slots(mut self, slots: ReplicationSlots) -> Self {
+        self.slots = slots;
+        self
+    }
+
+    /// Replaces the replication slots that pin WAL segments.
+    pub fn set_slots(&mut self, slots: ReplicationSlots) {
+        self.slots = slots;
+    }
+
+    /// The replication slots pinning WAL.
+    pub fn slots(&self) -> &ReplicationSlots {
+        &self.slots
+    }
+
+    /// Segments that must be retained through `through`.
+    pub fn retained_segments(&self, through: u64) -> Vec<u64> {
+        self.slots.retained_segments(&self.naming, through)
     }
 
     /// The WAL directory.
@@ -94,11 +118,15 @@ impl Archiver {
 
     /// Renames every sealed segment to `.ready`.
     ///
-    /// Segments that already have a `.ready` or `.done` file are left alone.
-    /// The directory is fsynced when anything was renamed.
+    /// Segments that already have a `.ready` or `.done` file, and segments
+    /// still retained by a replication slot, are left alone.  The directory is
+    /// fsynced when anything was renamed.
     pub fn prepare_ready(&self) -> Result<Vec<u64>, WalError> {
         let mut renamed = Vec::new();
         for segment in self.segments_with_suffix(".sealed")? {
+            if !self.slots.can_recycle(&self.naming, segment) {
+                continue;
+            }
             let sealed = self.naming.sealed_path(&self.wal_dir, segment);
             let ready = self.naming.ready_path(&self.wal_dir, segment);
             let done = self.naming.done_path(&self.wal_dir, segment);
@@ -135,9 +163,13 @@ impl Archiver {
 
     /// Archives one segment.
     ///
-    /// Returns `false` when there is nothing to do (no `.ready` file, or a
-    /// `.done` marker already exists).
+    /// Returns `false` when there is nothing to do (no `.ready` file, a
+    /// `.done` marker already exists, or a replication slot still retains the
+    /// segment).
     pub fn archive_segment(&self, segment: u64) -> Result<bool, WalError> {
+        if !self.slots.can_recycle(&self.naming, segment) {
+            return Ok(false);
+        }
         let ready = self.naming.ready_path(&self.wal_dir, segment);
         let done = self.naming.done_path(&self.wal_dir, segment);
         if !ready.exists() || done.exists() {
@@ -382,6 +414,7 @@ mod tests {
     use std::fs;
 
     use super::{ArchiveConfig, Archiver, BackgroundArchiver, expand_template};
+    use crate::replication::ReplicationSlots;
     use crate::segment::SegmentNaming;
     use crate::test_support::TempDir;
     use crate::timeline::TimelineId;
@@ -510,6 +543,31 @@ mod tests {
         assert!(archiver.restore_segment(0).is_err());
         let no_command = Archiver::new(wal.path(), naming, ArchiveConfig::default());
         assert!(no_command.restore_segment(0).is_err());
+    }
+
+    #[test]
+    fn replication_slots_prevent_archiving_retained_segments() {
+        let wal = TempDir::new("archive_slots_wal");
+        let archive = TempDir::new("archive_slots_dest");
+        let naming = naming();
+        fs::write(naming.sealed_path(wal.path(), 1), b"one").unwrap();
+        fs::write(naming.sealed_path(wal.path(), 4), b"four").unwrap();
+        let mut slots = ReplicationSlots::new();
+        slots.upsert("standby", naming.segment_start(3));
+        let mut archiver = archiver(&wal, &archive, "cp").with_slots(slots);
+        assert_eq!(archiver.retained_segments(4), vec![3, 4]);
+
+        let report = archiver.archive_pending().unwrap();
+        assert_eq!(report.prepared, [1]);
+        assert_eq!(report.archived, [1]);
+        assert!(naming.sealed_path(wal.path(), 4).exists());
+        assert!(!naming.ready_path(wal.path(), 4).exists());
+
+        archiver.set_slots(ReplicationSlots::new());
+        let report = archiver.archive_pending().unwrap();
+        assert_eq!(report.prepared, [4]);
+        assert_eq!(report.archived, [4]);
+        assert!(naming.done_path(wal.path(), 4).exists());
     }
 
     #[test]

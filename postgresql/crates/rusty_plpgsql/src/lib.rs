@@ -51,6 +51,20 @@
 //! `P0004`. Polymorphic `anyelement`/`anyarray` parameters bind to the actual
 //! argument types ([`OID_ANYELEMENT`], [`OID_ANYARRAY`]).
 //!
+//! Trigger functions are compiled with [`PlpgsqlFunction::compile_trigger`]
+//! and run with [`PlpgsqlFunction::call_trigger`], which installs `TG_NAME`,
+//! `TG_WHEN`, `TG_LEVEL`, `TG_OP`, `TG_RELID`, `TG_TABLE_NAME`,
+//! `TG_TABLE_SCHEMA`, `TG_ARGV`, and assignable `NEW`/`OLD` records from a
+//! [`TriggerContext`]. The trigger's `WHEN` clause is evaluated by the server
+//! before the function runs and is not visible here. `GET STACKED
+//! DIAGNOSTICS` reads the active exception's fields, and exception conditions
+//! match exact SQLSTATE codes, SQLSTATE class prefixes, or the named
+//! conditions listed by [`condition_sqlstate`].
+//!
+//! Package-qualified routine names such as `pkg.f(...)` are passed to the
+//! [`FunctionResolver`] unchanged; `CREATE PACKAGE` DDL itself belongs to the
+//! server's SQL layer, not to this crate.
+//!
 //! Unsupported constructs: array-slicing assignment, `ARRAY(SELECT ...)`, and
 //! field access on arbitrary expressions.
 
@@ -71,14 +85,16 @@ mod memory_spi;
 mod parser;
 mod resolver;
 mod spi;
+mod trigger;
 mod types;
 mod value;
 
-pub use error::{PlpgsqlError, Result, sqlstate};
+pub use error::{ErrorFields, PlpgsqlError, Result, condition_sqlstate, sqlstate};
 pub use exec::{
     CallResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITERATIONS, Notice, NoticeLevel, ParamDef,
-    ParamMode, PlpgsqlFunction, RoutineKind,
+    ParamMode, PlpgsqlFunction, RoutineKind, TriggerResult,
 };
 pub use memory_spi::MemorySpi;
 pub use resolver::{FunctionResolver, FunctionSignature};
 pub use spi::{Spi, SpiError, SpiPlan, SpiResult, SpiSavepoint};
+pub use trigger::{TriggerContext, TriggerLevel, TriggerOp, TriggerWhen};

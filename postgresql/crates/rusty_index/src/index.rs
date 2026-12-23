@@ -31,11 +31,65 @@ use crate::tid::Tid;
 /// same idea to our leaf payload (`key + tid`) and internal downlinks.
 pub const MAX_KEY_SIZE: usize = 2700;
 
+/// One entry produced by an index-only scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexOnlyEntry {
+    /// Heap tuple identifier.
+    pub tid: Tid,
+    /// Stored `INCLUDE` payload, when the entry has one.
+    pub payload: Option<Vec<u8>>,
+    /// Whether the heap must still be visited for visibility or missing data.
+    pub heap_fetch: bool,
+}
+
+/// A tuple identifier paired with its optional `INCLUDE` payload.
+pub type PayloadEntry = (Tid, Option<Vec<u8>>);
+
 const META_BLOCK: u32 = 0;
 const META_MAGIC: u32 = 0x5258_4D50;
-const FORMAT_VERSION: u32 = 2;
-const META_LEN: usize = 32;
+const FORMAT_VERSION: u32 = 3;
+const META_LEN: usize = 36;
 const FLAG_UNIQUE: u32 = 1;
+
+/// The persisted state of an index build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildState {
+    /// The index is complete and usable.
+    Valid,
+    /// Every entry has been inserted but the index has not been validated.
+    Ready,
+    /// A build is in progress and the index must not be used for queries.
+    Building,
+}
+
+impl BuildState {
+    const fn as_u32(self) -> u32 {
+        match self {
+            Self::Valid => 0,
+            Self::Ready => 1,
+            Self::Building => 2,
+        }
+    }
+
+    fn from_u32(value: u32) -> Result<Self, IndexError> {
+        match value {
+            0 => Ok(Self::Valid),
+            1 => Ok(Self::Ready),
+            2 => Ok(Self::Building),
+            other => Err(IndexError::Corrupt(format!("unknown build state {other}"))),
+        }
+    }
+
+    /// Returns a short lowercase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Ready => "ready",
+            Self::Building => "building",
+        }
+    }
+}
 
 /// The contents of the metapage.
 #[derive(Debug, Clone)]
@@ -46,6 +100,7 @@ pub(crate) struct Meta {
     pub(crate) item_type: u32,
     pub(crate) flags: u32,
     pub(crate) free_head: u32,
+    pub(crate) build_state: BuildState,
 }
 
 impl Meta {
@@ -63,6 +118,7 @@ impl Meta {
         bytes[20..24].copy_from_slice(&self.item_type.to_le_bytes());
         bytes[24..28].copy_from_slice(&self.flags.to_le_bytes());
         bytes[28..32].copy_from_slice(&self.free_head.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.build_state.as_u32().to_le_bytes());
         bytes
     }
 
@@ -92,6 +148,9 @@ impl Meta {
             item_type: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
             flags: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
             free_head: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
+            build_state: BuildState::from_u32(u32::from_le_bytes([
+                bytes[32], bytes[33], bytes[34], bytes[35],
+            ]))?,
         })
     }
 }
@@ -190,7 +249,9 @@ fn postings_to_entries(postings: &[LeafPosting]) -> Vec<LeafEntry> {
 fn encode_postings(postings: &[LeafPosting]) -> Vec<Vec<u8>> {
     postings
         .iter()
-        .map(|posting| layout::encode_leaf_posting(&posting.key, &posting.tids))
+        .map(|posting| {
+            layout::encode_leaf_posting_with(&posting.key, &posting.tids, &posting.payloads)
+        })
         .collect()
 }
 
@@ -202,8 +263,15 @@ fn merge_postings<C: KeyComparator>(mut postings: Vec<LeafPosting>) -> Vec<LeafP
             && C::compare(&last.key, &posting.key) == std::cmp::Ordering::Equal
         {
             last.tids.extend(posting.tids);
-            last.tids.sort_unstable();
-            last.tids.dedup();
+            last.payloads.extend(posting.payloads);
+            let mut entries: Vec<(Tid, Option<Vec<u8>>)> =
+                last.tids.drain(..).zip(last.payloads.drain(..)).collect();
+            entries.sort_by_key(|(tid, _)| *tid);
+            entries.dedup_by_key(|(tid, _)| *tid);
+            for (tid, payload) in entries {
+                last.tids.push(tid);
+                last.payloads.push(payload);
+            }
         } else {
             merged.push(posting);
         }
@@ -260,6 +328,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
             item_type: OID_INVALID,
             flags: if unique { FLAG_UNIQUE } else { 0 },
             free_head: INVALID_BLOCK,
+            build_state: BuildState::Valid,
         };
         write_meta(&mut store, &meta)?;
         Ok(Self {
@@ -318,6 +387,100 @@ impl<C: KeyComparator> BTreeIndex<C> {
         self.meta.root
     }
 
+    /// Returns the persisted build state.
+    #[must_use]
+    pub fn build_state(&self) -> BuildState {
+        self.meta.build_state
+    }
+
+    /// Starts (or restarts) a resumable build.
+    ///
+    /// The state is persisted as [`BuildState::Building`]. Entries inserted
+    /// while building remain searchable, but [`validate`](Self::validate)
+    /// rejects the index until the build is finished and validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Storage`] / [`IndexError::Corrupt`] on I/O errors.
+    pub fn begin_build(&mut self) -> Result<(), IndexError> {
+        self.meta.build_state = BuildState::Building;
+        write_meta(&mut self.store, &self.meta)
+    }
+
+    /// Inserts every missing entry from `sorted` and reports how many were new.
+    ///
+    /// The input must be sorted by `(key, tid)` like [`bulk_build`](Self::bulk_build).
+    /// Re-running the call after a crash is idempotent: entries already present
+    /// are skipped. The build state stays [`BuildState::Building`]; call
+    /// [`finish_build`](Self::finish_build) afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when the input is unsorted, the index is
+    /// not building, or a page cannot be read.
+    pub fn resume_build(&mut self, sorted: &[(Vec<u8>, Tid)]) -> Result<u64, IndexError> {
+        if self.meta.build_state != BuildState::Building {
+            return Err(IndexError::Corrupt(format!(
+                "cannot resume a build in state {}",
+                self.meta.build_state.as_str()
+            )));
+        }
+        for pair in sorted.windows(2) {
+            if C::compare(&pair[0].0, &pair[1].0) == std::cmp::Ordering::Greater {
+                return Err(IndexError::Corrupt(
+                    "resume input is not sorted by key".into(),
+                ));
+            }
+        }
+        let mut inserted = 0u64;
+        for (key, tid) in sorted {
+            let present = self.search(key)?.iter().any(|existing| existing == tid)
+                || (self.meta.unique() && !self.search(key)?.is_empty());
+            if !present && self.insert(key, *tid)? {
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// Marks a build as ready for validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when no build is in progress.
+    pub fn finish_build(&mut self) -> Result<(), IndexError> {
+        if self.meta.build_state != BuildState::Building {
+            return Err(IndexError::Corrupt(
+                "cannot finish a build that is not in progress".into(),
+            ));
+        }
+        self.meta.build_state = BuildState::Ready;
+        write_meta(&mut self.store, &self.meta)
+    }
+
+    /// Validates a completed build and promotes it to [`BuildState::Valid`].
+    ///
+    /// A [`BuildState::Building`] index is rejected immediately. A
+    /// [`BuildState::Ready`] index is checked and then marked valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when the build is incomplete or the
+    /// structure is invalid.
+    pub fn validate(&mut self) -> Result<(), IndexError> {
+        match self.meta.build_state {
+            BuildState::Building => Err(IndexError::Corrupt(
+                "index build is still in progress".into(),
+            )),
+            BuildState::Ready => {
+                self.check()?;
+                self.meta.build_state = BuildState::Valid;
+                write_meta(&mut self.store, &self.meta)
+            }
+            BuildState::Valid => self.check(),
+        }
+    }
+
     fn check_key(key: &[u8]) -> Result<(), IndexError> {
         if key.len() > MAX_KEY_SIZE {
             return Err(IndexError::KeyTooLarge {
@@ -372,8 +535,38 @@ impl<C: KeyComparator> BTreeIndex<C> {
     /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
     /// corruption.
     pub fn insert(&mut self, key: &[u8], tid: Tid) -> Result<bool, IndexError> {
+        self.insert_entry(key, tid, None)
+    }
+
+    /// Inserts `(key, tid)` together with an `INCLUDE` payload.
+    ///
+    /// The payload is stored in the leaf posting next to the tuple identifier,
+    /// so an index-only scan can return it without visiting the heap. The
+    /// payload must not exceed [`MAX_KEY_SIZE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key or payload and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
+    /// corruption.
+    pub fn insert_with_payload(
+        &mut self,
+        key: &[u8],
+        tid: Tid,
+        payload: &[u8],
+    ) -> Result<bool, IndexError> {
+        Self::check_key(payload)?;
+        self.insert_entry(key, tid, Some(payload))
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: &[u8],
+        tid: Tid,
+        payload: Option<&[u8]>,
+    ) -> Result<bool, IndexError> {
         Self::check_key(key)?;
-        let outcome = self.insert_at(self.meta.root, key, tid)?;
+        let outcome = self.insert_at(self.meta.root, key, tid, payload)?;
         let inserted = outcome.inserted();
         if let InsertOutcome::Split {
             left_high,
@@ -404,12 +597,18 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(inserted)
     }
 
-    fn insert_at(&mut self, block: u32, key: &[u8], tid: Tid) -> Result<InsertOutcome, IndexError> {
+    fn insert_at(
+        &mut self,
+        block: u32,
+        key: &[u8],
+        tid: Tid,
+        payload: Option<&[u8]>,
+    ) -> Result<InsertOutcome, IndexError> {
         let page = self.store.read(block)?;
         let header = layout::read_header(&page)?;
         match header.kind {
-            PageKind::Leaf => self.insert_into_leaf(block, page, header, key, tid),
-            PageKind::Internal => self.insert_into_internal(block, page, header, key, tid),
+            PageKind::Leaf => self.insert_into_leaf(block, page, header, key, tid, payload),
+            PageKind::Internal => self.insert_into_internal(block, page, header, key, tid, payload),
             PageKind::Free => Err(IndexError::Corrupt(format!(
                 "insert reached free page {block}"
             ))),
@@ -423,6 +622,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         header: PageHeader,
         key: &[u8],
         tid: Tid,
+        payload: Option<&[u8]>,
     ) -> Result<InsertOutcome, IndexError> {
         let mut postings = layout::read_leaf_postings(&page)?;
         let position = postings
@@ -445,15 +645,20 @@ impl<C: KeyComparator> BTreeIndex<C> {
             });
         }
         if existing {
-            let tids = &mut postings[position].tids;
-            let tid_position = tids.partition_point(|entry| *entry < tid);
-            tids.insert(tid_position, tid);
+            let tid_position = postings[position]
+                .tids
+                .partition_point(|entry| *entry < tid);
+            postings[position].tids.insert(tid_position, tid);
+            postings[position]
+                .payloads
+                .insert(tid_position, payload.map(<[u8]>::to_vec));
         } else {
             postings.insert(
                 position,
                 LeafPosting {
                     key: key.to_vec(),
                     tids: vec![tid],
+                    payloads: vec![payload.map(<[u8]>::to_vec)],
                 },
             );
         }
@@ -479,7 +684,14 @@ impl<C: KeyComparator> BTreeIndex<C> {
         let costs: Vec<usize> = postings
             .iter()
             .map(|posting| {
-                layout::item_cost(layout::encode_leaf_posting(&posting.key, &posting.tids).len())
+                layout::item_cost(
+                    layout::encode_leaf_posting_with(
+                        &posting.key,
+                        &posting.tids,
+                        &posting.payloads,
+                    )
+                    .len(),
+                )
             })
             .collect();
         let split = choose_split(&costs)?;
@@ -546,6 +758,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         header: PageHeader,
         key: &[u8],
         tid: Tid,
+        payload: Option<&[u8]>,
     ) -> Result<InsertOutcome, IndexError> {
         let mut entries = layout::read_internal_entries(&page)?;
         if entries.is_empty() {
@@ -559,7 +772,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
             find_child_full::<C>(&entries, key, tid)
         };
         let child = entries[position].child;
-        let outcome = self.insert_at(child, key, tid)?;
+        let outcome = self.insert_at(child, key, tid, payload)?;
         let inserted = outcome.inserted();
         match outcome {
             InsertOutcome::Done { high_key, .. } => entries[position].high = high_key,
@@ -673,9 +886,14 @@ impl<C: KeyComparator> BTreeIndex<C> {
     /// corruption.
     pub fn search(&mut self, key: &[u8]) -> Result<Vec<Tid>, IndexError> {
         Self::check_key(key)?;
-        // Descend to the leftmost leaf that can contain `key`, then walk right
-        // while equal keys may continue on the next leaf (a key can span pages
-        // when there are many duplicate keys).
+        let mut result = Vec::new();
+        for posting in self.matching_postings(key)? {
+            result.extend(posting.tids);
+        }
+        Ok(result)
+    }
+
+    fn matching_postings(&mut self, key: &[u8]) -> Result<Vec<LeafPosting>, IndexError> {
         let mut block = self.find_leaf(key)?;
         let mut result = Vec::new();
         let mut steps = 0u32;
@@ -690,7 +908,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
             for posting in postings {
                 match C::compare(&posting.key, key) {
                     std::cmp::Ordering::Less => {}
-                    std::cmp::Ordering::Equal => result.extend(posting.tids),
+                    std::cmp::Ordering::Equal => result.push(posting),
                     std::cmp::Ordering::Greater => {
                         saw_greater = true;
                         break;
@@ -708,6 +926,53 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 ));
             }
         }
+    }
+
+    /// Returns every stored `INCLUDE` payload for `key`.
+    ///
+    /// Each tuple is `(tid, payload)`; `None` means the entry was inserted
+    /// without a payload. Tuple identifiers are in index order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::KeyTooLarge`] for an oversized key and
+    /// [`IndexError::Corrupt`] / [`IndexError::Storage`] on I/O or page
+    /// corruption.
+    pub fn search_payloads(&mut self, key: &[u8]) -> Result<Vec<PayloadEntry>, IndexError> {
+        Self::check_key(key)?;
+        let mut result = Vec::new();
+        for posting in self.matching_postings(key)? {
+            for (position, tid) in posting.tids.iter().enumerate() {
+                result.push((*tid, posting.payload(position).map(<[u8]>::to_vec)));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns index-only scan entries, using the caller's visibility hook.
+    ///
+    /// `all_visible(tid)` should report whether the heap visibility map marks
+    /// the tuple's page all-visible. When it returns `true` the heap fetch can
+    /// be skipped; otherwise [`IndexOnlyEntry::heap_fetch`] is `true` even if a
+    /// payload is present, because the payload alone cannot prove visibility.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`search_payloads`](Self::search_payloads).
+    pub fn search_index_only(
+        &mut self,
+        key: &[u8],
+        mut all_visible: impl FnMut(Tid) -> bool,
+    ) -> Result<Vec<IndexOnlyEntry>, IndexError> {
+        let payloads = self.search_payloads(key)?;
+        Ok(payloads
+            .into_iter()
+            .map(|(tid, payload)| IndexOnlyEntry {
+                tid,
+                payload,
+                heap_fetch: !all_visible(tid),
+            })
+            .collect())
     }
 
     /// Returns an iterator over all entries with `start <= key <= end`.
@@ -826,11 +1091,15 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 postings.remove(position);
                 deleted = true;
             } else {
-                let tids = &mut postings[position].tids;
-                if let Some(tid_position) = tids.iter().position(|entry| *entry == tid) {
-                    tids.remove(tid_position);
+                let tid_position = postings[position]
+                    .tids
+                    .iter()
+                    .position(|entry| *entry == tid);
+                if let Some(tid_position) = tid_position {
+                    postings[position].tids.remove(tid_position);
+                    postings[position].payloads.remove(tid_position);
                     deleted = true;
-                    if tids.is_empty() {
+                    if postings[position].tids.is_empty() {
                         postings.remove(position);
                     }
                 }
@@ -998,6 +1267,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
 
         self.store.truncate(1)?;
         self.meta.free_head = INVALID_BLOCK;
+        self.meta.build_state = BuildState::Valid;
 
         if sorted.is_empty() {
             let block = self.store.alloc()?;
@@ -1015,17 +1285,22 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 && C::compare(&last.key, key) == std::cmp::Ordering::Equal
             {
                 last.tids.push(*tid);
+                last.payloads.push(None);
             } else {
-                postings.push(LeafPosting {
-                    key: key.clone(),
-                    tids: vec![*tid],
-                });
+                postings.push(LeafPosting::new(key.clone(), vec![*tid]));
             }
         }
         let leaf_costs: Vec<usize> = postings
             .iter()
             .map(|posting| {
-                layout::item_cost(layout::encode_leaf_posting(&posting.key, &posting.tids).len())
+                layout::item_cost(
+                    layout::encode_leaf_posting_with(
+                        &posting.key,
+                        &posting.tids,
+                        &posting.payloads,
+                    )
+                    .len(),
+                )
             })
             .collect();
         let leaf_ranges = partition_costs(&leaf_costs, layout::capacity());
@@ -1319,7 +1594,13 @@ impl<C: KeyComparator> BTreeIndex<C> {
         match header.kind {
             PageKind::Leaf => {
                 leaves.push(block);
-                let postings = layout::read_leaf_postings(&page)?;
+                let postings = match layout::read_leaf_postings(&page) {
+                    Ok(postings) => postings,
+                    Err(IndexError::Corrupt(message)) => {
+                        return Err(IndexError::Corrupt(format!("block {block}: {message}")));
+                    }
+                    Err(other) => return Err(other),
+                };
                 let mut previous: Option<Vec<u8>> = None;
                 for posting in &postings {
                     if posting.key.len() > MAX_KEY_SIZE {
@@ -1337,6 +1618,19 @@ impl<C: KeyComparator> BTreeIndex<C> {
                         return Err(IndexError::Corrupt(format!(
                             "leaf {block} has several tuple identifiers for one key in a unique index"
                         )));
+                    }
+                    if posting.payloads.len() != posting.tids.len() {
+                        return Err(IndexError::Corrupt(format!(
+                            "leaf {block} has mismatched posting payloads"
+                        )));
+                    }
+                    for payload in posting.payloads.iter().flatten() {
+                        if payload.len() > MAX_KEY_SIZE {
+                            return Err(IndexError::Corrupt(format!(
+                                "leaf {block} holds a {}-byte payload",
+                                payload.len()
+                            )));
+                        }
                     }
                     if let Some(previous_key) = &previous {
                         match C::compare(previous_key, &posting.key) {
@@ -1424,6 +1718,16 @@ impl<C: KeyComparator> BTreeIndex<C> {
         let pages = u64::from(self.store.nblocks());
         let entries = self.len().unwrap_or(0);
         let mut report = CheckReport::new(pages, entries);
+        if self.meta.build_state != BuildState::Valid {
+            report.push(crate::amcheck::CheckError::new(
+                None,
+                None,
+                format!(
+                    "index build state is {} instead of valid",
+                    self.meta.build_state.as_str()
+                ),
+            ));
+        }
         if let Err(error) = self.check() {
             report.push_error(error);
         }
@@ -1464,8 +1768,14 @@ impl<C: KeyComparator> PageInspect for BTreeIndex<C> {
         let mut items = Vec::new();
         match header.kind {
             PageKind::Leaf => {
-                for (item, entry) in layout::read_leaf_entries(&page)?.into_iter().enumerate() {
-                    items.push((item as u32, entry.key, Some(entry.tid), FLAG_LEAF));
+                for (item, posting) in layout::read_leaf_postings(&page)?.into_iter().enumerate() {
+                    for (position, tid) in posting.tids.iter().enumerate() {
+                        let mut flags = FLAG_LEAF;
+                        if posting.payloads[position].is_some() {
+                            flags |= crate::pageinspect::FLAG_PAYLOAD;
+                        }
+                        items.push((item as u32, posting.key.clone(), Some(*tid), flags));
+                    }
                 }
             }
             PageKind::Internal => {

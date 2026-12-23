@@ -29,15 +29,15 @@ use crate::function::{FunctionEntry, FunctionKind, Volatility};
 use crate::index::IndexEntry;
 use crate::namespace::Namespace;
 use crate::oid::{
-    Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION,
-    PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION, PG_DATABASE_RELATION,
-    PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_EXTENSION_RELATION,
-    PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION, PG_PROC_RELATION,
-    PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION, PG_STATISTIC_RELATION,
-    PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
+    Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTH_MEMBERS_RELATION,
+    PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
+    PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
+    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION, PG_POLICY_RELATION,
+    PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION,
+    PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, Persistence, RelKind, Relation, RelationOptions};
-use crate::role::RoleEntry;
+use crate::role::{AuthMemberEntry, RoleEntry};
 use crate::type_entry::{TypeCategory, TypeEntry};
 
 // Type OIDs used by the system relation schemas.
@@ -121,7 +121,6 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("atttypmod", INT4, true),
             col("attnotnull", BOOL, true),
             col("attisdropped", BOOL, true),
-            col("attdef", TEXT, false),
             col("attacl", Oid::new(1034), false),
         ],
     },
@@ -173,7 +172,17 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("rolbypassrls", BOOL, true),
             col("rolconnlimit", INT4, true),
             col("rolpassword", TEXT, false),
-            col("rolmembers", TEXT, true),
+        ],
+    },
+    SystemRelation {
+        oid: PG_AUTH_MEMBERS_RELATION,
+        name: "pg_auth_members",
+        columns: &[
+            col("oid", OID, true),
+            col("roleid", OID, true),
+            col("member", OID, true),
+            col("grantor", OID, true),
+            col("admin_option", BOOL, true),
         ],
     },
     SystemRelation {
@@ -299,6 +308,12 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("stanullfrac", FLOAT4, true),
             col("stawidth", INT4, true),
             col("stadistinct", FLOAT4, true),
+            col("stakind1", INT2, true),
+            col("stakind2", INT2, true),
+            col("stanumbers1", TEXT, false),
+            col("stavalues1", TEXT, false),
+            col("stanumbers2", TEXT, false),
+            col("stavalues2", TEXT, false),
         ],
     },
     SystemRelation {
@@ -569,6 +584,13 @@ pub const SYSTEM_INDEXES: &[SystemIndex] = &[
         unique: true,
     },
     SystemIndex {
+        oid: Oid::new(2694),
+        name: "pg_auth_members_role_member_index",
+        relation: PG_AUTH_MEMBERS_RELATION,
+        columns: &["roleid", "member"],
+        unique: true,
+    },
+    SystemIndex {
         oid: Oid::new(2678),
         name: "pg_index_indexrelid_index",
         relation: PG_INDEX_RELATION,
@@ -695,6 +717,40 @@ pub fn encode_index_key(values: &[Datum]) -> Result<Vec<u8>, CatalogError> {
         }
     }
     Ok(bytes)
+}
+
+/// Encodes the key of a system index from a system relation row.
+///
+/// The index's column names are resolved against the relation's schema, then
+/// the selected values are encoded with [`encode_index_key`].
+///
+/// # Errors
+///
+/// Returns [`CatalogError::NotFound`] for an unknown relation and
+/// [`CatalogError::InvalidOperation`] for an unknown column or an unencodable
+/// key value.
+pub fn encode_system_index_key(
+    index: &SystemIndex,
+    values: &[Datum],
+) -> Result<Vec<u8>, CatalogError> {
+    let relation = system_relation(index.relation).ok_or_else(|| {
+        CatalogError::NotFound(format!("system relation OID {}", index.relation.value()))
+    })?;
+    let mut key = Vec::with_capacity(index.columns.len());
+    for column in index.columns {
+        let position = relation
+            .columns
+            .iter()
+            .position(|candidate| candidate.name == *column)
+            .ok_or_else(|| {
+                CatalogError::InvalidOperation(format!(
+                    "index {} names unknown column {column}",
+                    index.name
+                ))
+            })?;
+        key.push(values.get(position).cloned().unwrap_or(Datum::Null));
+    }
+    encode_index_key(&key)
 }
 
 /// A row of an auxiliary system catalog.
@@ -1041,6 +1097,8 @@ pub enum CatalogRow {
     Database(DatabaseEntry),
     /// A `pg_authid` row.
     Role(RoleEntry),
+    /// A `pg_auth_members` row.
+    AuthMember(AuthMemberEntry),
     /// A `pg_index` row.
     Index(IndexEntry),
     /// A `pg_constraint` row.
@@ -1069,6 +1127,7 @@ impl CatalogRow {
             Self::Function(_) => PG_PROC_RELATION,
             Self::Database(_) => PG_DATABASE_RELATION,
             Self::Role(_) => PG_AUTHID_RELATION,
+            Self::AuthMember(_) => PG_AUTH_MEMBERS_RELATION,
             Self::Index(_) => PG_INDEX_RELATION,
             Self::Constraint(_) => PG_CONSTRAINT_RELATION,
             Self::Dependency(_) => PG_DEPEND_RELATION,
@@ -1129,10 +1188,6 @@ impl CatalogRow {
                 Datum::Int4(attribute.typmod),
                 Datum::Bool(attribute.not_null),
                 Datum::Bool(attribute.dropped),
-                attribute
-                    .default_expr
-                    .as_ref()
-                    .map_or(Datum::Null, |expression| text_datum(expression.clone())),
                 acl_datum(&attribute.acl),
             ],
             Self::Type(entry) => vec![
@@ -1182,7 +1237,13 @@ impl CatalogRow {
                     .password
                     .as_ref()
                     .map_or(Datum::Null, |password| text_datum(password.clone())),
-                oid_list(&entry.memberships),
+            ],
+            Self::AuthMember(entry) => vec![
+                oid_datum(entry.oid),
+                oid_datum(entry.role),
+                oid_datum(entry.member),
+                oid_datum(entry.grantor),
+                Datum::Bool(entry.admin_option),
             ],
             Self::Index(entry) => vec![
                 oid_datum(entry.oid),
@@ -1321,13 +1382,11 @@ impl CatalogRow {
                 let typmod = req_i32(values, 4, relation, "atttypmod")?;
                 let not_null = req_bool(values, 5, relation, "attnotnull")?;
                 let dropped = req_bool(values, 6, relation, "attisdropped")?;
-                let default_expr = opt_text(values, 7, relation, "attdef")?;
-                let acl = req_acl(values, 8, relation, "attacl")?;
+                let acl = req_acl(values, 7, relation, "attacl")?;
                 let mut attribute = Attribute::new(name, type_oid, attnum)?;
                 attribute.typmod = typmod;
                 attribute.not_null = not_null;
                 attribute.dropped = dropped;
-                attribute.default_expr = default_expr;
                 attribute.acl = acl;
                 Ok(Self::Attribute {
                     relation,
@@ -1410,12 +1469,21 @@ impl CatalogRow {
                 entry.bypass_rls = req_bool(values, 8, relation, "rolbypassrls")?;
                 entry.connection_limit = req_i32(values, 9, relation, "rolconnlimit")?;
                 entry.password = opt_text(values, 10, relation, "rolpassword")?;
-                entry.memberships = parse_oid_list(
-                    &req_text(values, 11, relation, "rolmembers")?,
-                    relation,
-                    "rolmembers",
-                )?;
                 Ok(Self::Role(entry))
+            }
+            PG_AUTH_MEMBERS_RELATION => {
+                let oid = req_oid(values, 0, relation, "oid")?;
+                let role = req_oid(values, 1, relation, "roleid")?;
+                let member = req_oid(values, 2, relation, "member")?;
+                let grantor = req_oid(values, 3, relation, "grantor")?;
+                let admin_option = req_bool(values, 4, relation, "admin_option")?;
+                Ok(Self::AuthMember(AuthMemberEntry {
+                    oid,
+                    role,
+                    member,
+                    grantor,
+                    admin_option,
+                }))
             }
             PG_DATABASE_RELATION => {
                 let oid = req_oid(values, 0, relation, "oid")?;
@@ -1514,6 +1582,7 @@ impl CatalogRow {
             Self::Attribute { relation, .. } => *relation == oid,
             Self::Index(index) => index.relation == oid,
             Self::Constraint(constraint) => constraint.relation == oid,
+            Self::AuthMember(entry) => entry.role == oid || entry.member == oid,
             Self::Dependency(dependency) => {
                 (dependency.dependent.class == PG_CLASS_RELATION
                     && dependency.dependent.object == oid)
@@ -1527,6 +1596,36 @@ impl CatalogRow {
             | Self::Role(_)
             | Self::AccessMethod { .. }
             | Self::Aux(_) => false,
+        }
+    }
+
+    /// Returns the catalog addresses this row identifies.
+    ///
+    /// Dependency rows contribute nothing here; index lookups handle their
+    /// two ends explicitly.
+    pub fn object_addresses(&self) -> Vec<ObjectAddress> {
+        match self {
+            Self::Namespace(entry) => vec![ObjectAddress::new(PG_NAMESPACE_RELATION, entry.oid)],
+            Self::Relation(entry) => vec![ObjectAddress::new(PG_CLASS_RELATION, entry.oid)],
+            Self::Attribute {
+                relation,
+                attribute,
+            } => vec![ObjectAddress::with_sub_id(
+                PG_ATTRIBUTE_RELATION,
+                *relation,
+                u32::try_from(attribute.attnum).unwrap_or(0),
+            )],
+            Self::Type(entry) => vec![ObjectAddress::new(PG_TYPE_RELATION, entry.oid)],
+            Self::Function(entry) => vec![ObjectAddress::new(PG_PROC_RELATION, entry.oid)],
+            Self::Database(entry) => vec![ObjectAddress::new(PG_DATABASE_RELATION, entry.oid)],
+            Self::Role(entry) => vec![ObjectAddress::new(PG_AUTHID_RELATION, entry.oid)],
+            Self::AuthMember(entry) => {
+                vec![ObjectAddress::new(PG_AUTH_MEMBERS_RELATION, entry.oid)]
+            }
+            Self::Index(entry) => vec![ObjectAddress::new(PG_INDEX_RELATION, entry.oid)],
+            Self::Constraint(entry) => vec![ObjectAddress::new(PG_CONSTRAINT_RELATION, entry.oid)],
+            Self::AccessMethod { oid, .. } => vec![ObjectAddress::new(PG_AM_RELATION, *oid)],
+            Self::Dependency(_) | Self::Aux(_) => Vec::new(),
         }
     }
 

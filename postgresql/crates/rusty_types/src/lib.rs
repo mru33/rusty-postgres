@@ -25,10 +25,12 @@ pub mod datum;
 pub mod error;
 pub mod json;
 pub mod jsonb;
+pub mod jsonpath;
 pub mod money;
 pub mod network;
 pub mod numeric;
 pub mod oid;
+pub mod output;
 pub mod range;
 pub mod tsquery;
 pub mod tsvector;
@@ -42,9 +44,11 @@ pub use datum::Datum;
 pub use error::TypeError;
 pub use json::{JsonError, JsonValue};
 pub use jsonb::Jsonb;
+pub use jsonpath::{JsonPath, JsonPathError};
 pub use money::Money;
 pub use network::{Cidr, Inet, MacAddr};
 pub use numeric::Numeric;
+pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZone};
 pub use range::{
     Bound, DateMultirange, DateRange, Int4Multirange, Int4Range, Int8Multirange, Int8Range,
     Multirange, MultirangeDatum, NumericMultirange, NumericRange, Range, RangeDatum,

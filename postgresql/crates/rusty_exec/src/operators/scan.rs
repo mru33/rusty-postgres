@@ -1,14 +1,14 @@
 //! Sequential scan over a [`TableProvider`].
 //!
-//! With `parallel_workers > 1` the scan first materializes the provider's
-//! batches, then hands morsels to worker threads through a work-stealing deque
-//! scheduler. Results are reassembled in morsel order, so a parallel scan
-//! produces exactly the rows of the serial scan in the same order. A later
-//! `Sort` therefore sees the same input and produces the same ordered output.
+//! With `parallel_workers > 1` the table cursor is moved into a producer
+//! thread that publishes morsels to a work-stealing deque set; worker threads
+//! consume their own deque and steal from the back of others. Results are
+//! reassembled in morsel order, so a parallel scan produces exactly the rows of
+//! the serial scan in the same order and a downstream `Sort` stays
+//! deterministic.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rusty_planner::plan::{PlanColumn, SeqScan};
@@ -18,13 +18,16 @@ use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, Layout};
 use crate::memory::{MemoryAccount, row_width};
 use crate::operators::predicate_mask;
-use crate::provider::{TableCursor, TableProvider};
+use crate::provider::TableCursor;
 use crate::vector::Batch;
+
+/// One morsel: its source order and the produced batch.
+type Morsel = (usize, Batch);
 
 /// A work-stealing deque set: every worker owns a local deque and steals from
 /// the back of another worker's deque when its own is empty.
 struct WorkStealingQueue {
-    locals: Vec<Mutex<VecDeque<usize>>>,
+    locals: Vec<Mutex<VecDeque<Morsel>>>,
     next: AtomicUsize,
 }
 
@@ -40,7 +43,7 @@ impl WorkStealingQueue {
     }
 
     /// Pushes a morsel round-robin onto a local deque.
-    fn push(&self, morsel: usize) {
+    fn push(&self, morsel: Morsel) {
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.locals.len();
         if let Ok(mut deque) = self.locals[index].lock() {
             deque.push_back(morsel);
@@ -48,7 +51,7 @@ impl WorkStealingQueue {
     }
 
     /// Takes work from the worker's own deque, then steals from other deques.
-    fn take(&self, worker: usize) -> Option<usize> {
+    fn take(&self, worker: usize) -> Option<Morsel> {
         if let Ok(mut deque) = self.locals[worker].lock() {
             if let Some(morsel) = deque.pop_front() {
                 return Some(morsel);
@@ -66,70 +69,109 @@ impl WorkStealingQueue {
     }
 }
 
-/// A cursor that reads a table with a pool of worker threads.
+/// A cursor that reads a table with a producer and a pool of worker threads.
 struct ParallelCursor {
-    provider: Rc<dyn TableProvider>,
+    cursor: Option<Box<dyn TableCursor>>,
     workers: usize,
-    batch_size: usize,
     work_mem: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
     output: Option<VecDeque<Batch>>,
 }
 
 impl ParallelCursor {
-    /// Creates a parallel cursor over `provider`.
+    /// Creates a parallel cursor over an already opened table cursor.
     fn new(
-        provider: Rc<dyn TableProvider>,
+        cursor: Box<dyn TableCursor>,
         workers: usize,
-        batch_size: usize,
         work_mem: Option<usize>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
-            provider,
+            cursor: Some(cursor),
             workers,
-            batch_size,
             work_mem,
+            cancel,
             output: None,
         }
     }
 
-    /// Reads the provider and processes the morsels on worker threads.
-    fn gather(&self) -> Result<Vec<Batch>, ExecError> {
-        let mut cursor = self.provider.scan(self.batch_size)?;
-        let mut memory = MemoryAccount::new("parallel scan", self.work_mem);
-        let mut batches = Vec::new();
-        while let Some(batch) = cursor.next_batch()? {
-            let bytes: usize = batch.rows().iter().map(|row| row_width(row)).sum();
-            memory.reserve(bytes)?;
-            batches.push(batch);
-        }
-        if self.workers <= 1 || batches.len() <= 1 {
-            return Ok(batches);
-        }
-        let workers = self.workers.min(batches.len());
-        let batches = Arc::new(batches);
+    /// Runs the producer and workers, returning morsels in source order.
+    fn gather(&mut self) -> Result<Vec<Batch>, ExecError> {
+        let cursor = self
+            .cursor
+            .take()
+            .ok_or_else(|| ExecError::Plan("parallel scan cursor was already consumed".into()))?;
+        let workers = self.workers.max(1);
         let queue = Arc::new(WorkStealingQueue::new(workers));
-        for index in 0..batches.len() {
-            queue.push(index);
-        }
-        let (sender, receiver) = mpsc::channel::<(usize, Batch)>();
+        let done = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None::<ExecError>));
+        let (sender, receiver) = mpsc::channel::<Morsel>();
+
         std::thread::scope(|scope| {
+            let producer_queue = Arc::clone(&queue);
+            let producer_done = Arc::clone(&done);
+            let producer_error = Arc::clone(&error);
+            let producer_cancel = self.cancel.clone();
+            scope.spawn(move || {
+                let mut cursor = cursor;
+                let mut index = 0usize;
+                loop {
+                    if producer_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        *producer_error.lock().expect("error lock") = Some(ExecError::Cancelled);
+                        break;
+                    }
+                    match cursor.next_batch() {
+                        Ok(Some(batch)) => {
+                            producer_queue.push((index, batch));
+                            index += 1;
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            *producer_error.lock().expect("error lock") = Some(error);
+                            break;
+                        }
+                    }
+                }
+                producer_done.store(true, Ordering::Release);
+            });
+
             for worker in 0..workers {
                 let queue = Arc::clone(&queue);
-                let batches = Arc::clone(&batches);
+                let done = Arc::clone(&done);
                 let sender = sender.clone();
                 scope.spawn(move || {
-                    while let Some(index) = queue.take(worker) {
-                        if sender.send((index, batches[index].clone())).is_err() {
+                    loop {
+                        if let Some(morsel) = queue.take(worker) {
+                            if sender.send(morsel).is_err() {
+                                break;
+                            }
+                        } else if done.load(Ordering::Acquire) {
                             break;
+                        } else {
+                            std::thread::yield_now();
                         }
                     }
                 });
             }
             drop(sender);
         });
-        let mut results: Vec<(usize, Batch)> = receiver.into_iter().collect();
+
+        if let Some(error) = error.lock().expect("error lock").take() {
+            return Err(error);
+        }
+        let mut results: Vec<Morsel> = receiver.into_iter().collect();
         results.sort_by_key(|(index, _)| *index);
-        Ok(results.into_iter().map(|(_, batch)| batch).collect())
+        let batches: Vec<Batch> = results.into_iter().map(|(_, batch)| batch).collect();
+
+        let mut memory = MemoryAccount::new("parallel scan", self.work_mem);
+        for batch in &batches {
+            let bytes: usize = batch.rows().iter().map(|row| row_width(row)).sum();
+            memory.reserve(bytes)?;
+        }
+        Ok(batches)
     }
 }
 
@@ -183,15 +225,16 @@ impl ExecNode for ScanNode {
 /// Compiles a [`SeqScan`].
 pub(crate) fn compile(compiler: &Compiler, node: &SeqScan) -> Result<Box<dyn ExecNode>, ExecError> {
     let provider = compiler.provider(node.relation_oid)?;
+    let cursor = provider.scan(compiler.batch_size())?;
     let cursor: Box<dyn TableCursor> = if compiler.parallel_workers() > 1 {
         Box::new(ParallelCursor::new(
-            Rc::clone(&provider),
+            cursor,
             compiler.parallel_workers(),
-            compiler.batch_size(),
             compiler.work_mem(),
+            compiler.cancel_flag(),
         ))
     } else {
-        provider.scan(compiler.batch_size())?
+        cursor
     };
     let layout = Layout::from_scan(node.rte_index, &node.schema);
     let filter = node

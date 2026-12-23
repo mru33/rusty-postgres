@@ -47,6 +47,10 @@ pub enum SqlState {
     GroupingError,
     /// `42P10`: invalid column reference (for example a bad ordinal).
     InvalidColumnReference,
+    /// `42P20`: windowing error (window function in the wrong clause).
+    WindowingError,
+    /// `42704`: an object referenced by name does not exist.
+    UndefinedObject,
     /// `0A000`: the feature is not implemented by this planner.
     FeatureNotSupported,
     /// `42601`: malformed statement.
@@ -67,6 +71,8 @@ impl SqlState {
             Self::DatatypeMismatch => "42804",
             Self::GroupingError => "42803",
             Self::InvalidColumnReference => "42P10",
+            Self::WindowingError => "42P20",
+            Self::UndefinedObject => "42704",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
         }
@@ -85,6 +91,8 @@ impl SqlState {
             Self::DatatypeMismatch => "datatype_mismatch",
             Self::GroupingError => "grouping_error",
             Self::InvalidColumnReference => "invalid_column_reference",
+            Self::WindowingError => "windowing_error",
+            Self::UndefinedObject => "undefined_object",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",
         }
@@ -158,6 +166,20 @@ pub enum PlannerError {
         /// 1-based source position, when known.
         position: Option<usize>,
     },
+    /// A window function appears where SQL does not allow one.
+    Window {
+        /// Description of the problem.
+        message: String,
+        /// 1-based source position, when known.
+        position: Option<usize>,
+    },
+    /// A named object (for example a window name) does not exist.
+    UndefinedObject {
+        /// The name that was looked up.
+        name: String,
+        /// 1-based source position, when known.
+        position: Option<usize>,
+    },
     /// The construct is valid SQL but not implemented by this planner.
     Unsupported {
         /// The feature that is missing.
@@ -224,6 +246,8 @@ impl PlannerError {
             Self::TypeMismatch { .. } => SqlState::DatatypeMismatch,
             Self::Grouping { .. } => SqlState::GroupingError,
             Self::InvalidColumnReference { .. } => SqlState::InvalidColumnReference,
+            Self::Window { .. } => SqlState::WindowingError,
+            Self::UndefinedObject { .. } => SqlState::UndefinedObject,
             Self::Unsupported { .. } => SqlState::FeatureNotSupported,
             Self::Syntax { .. } => SqlState::SyntaxError,
         }
@@ -248,6 +272,8 @@ impl PlannerError {
             | Self::TypeMismatch { position, .. }
             | Self::Grouping { position, .. }
             | Self::InvalidColumnReference { position, .. }
+            | Self::Window { position, .. }
+            | Self::UndefinedObject { position, .. }
             | Self::Unsupported { position, .. }
             | Self::Syntax { position, .. } => *position,
         }
@@ -269,6 +295,8 @@ impl PlannerError {
             Self::InvalidColumnReference { message, .. } => {
                 Self::InvalidColumnReference { message, position }
             }
+            Self::Window { message, .. } => Self::Window { message, position },
+            Self::UndefinedObject { name, .. } => Self::UndefinedObject { name, position },
             Self::Unsupported { feature, .. } => Self::Unsupported { feature, position },
             Self::Syntax { message, .. } => Self::Syntax { message, position },
         }
@@ -295,7 +323,9 @@ impl fmt::Display for PlannerError {
             Self::TypeMismatch { message, .. }
             | Self::Grouping { message, .. }
             | Self::InvalidColumnReference { message, .. }
+            | Self::Window { message, .. }
             | Self::Syntax { message, .. } => message.clone(),
+            Self::UndefinedObject { name, .. } => format!("{name} does not exist"),
             Self::Unsupported { feature, .. } => format!("{feature} is not supported"),
         };
         f.write_str(&message)?;

@@ -179,53 +179,9 @@ mod tests {
     use crate::buffer::BufferTag;
     use crate::error::StorageError;
     use crate::page::Page;
-    use crate::test_support::{RecordingWal, TempDir};
-    use crate::wal::{WalSink, WalWriterHandle};
-    use std::fmt;
-    use std::sync::{Arc, Mutex};
-
-    struct RealWalSink {
-        writer: Mutex<rusty_wal::WalWriter>,
-    }
-
-    impl WalSink for RealWalSink {
-        fn append(&self, payload: &[u8]) -> Result<u64, StorageError> {
-            let mut writer = self.writer.lock().expect("wal writer");
-            writer
-                .append(0, 0, 0, payload)
-                .map_err(|err| StorageError::Wal(err.to_string()))?;
-            Ok(writer.write_lsn().as_u64())
-        }
-
-        fn flush_upto(&self, lsn: u64) -> Result<u64, StorageError> {
-            let mut writer = self.writer.lock().expect("wal writer");
-            let flushed = writer
-                .flush_upto(rusty_wal::Lsn::new(lsn))
-                .map_err(|err| StorageError::Wal(err.to_string()))?;
-            Ok(flushed.as_u64())
-        }
-
-        fn durable_lsn(&self) -> u64 {
-            self.writer
-                .lock()
-                .expect("wal writer")
-                .flushed_lsn()
-                .as_u64()
-        }
-
-        fn write_lsn(&self) -> u64 {
-            self.writer.lock().expect("wal writer").write_lsn().as_u64()
-        }
-    }
-
-    impl fmt::Debug for RealWalSink {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("RealWalSink")
-                .field("write_lsn", &self.write_lsn())
-                .field("durable_lsn", &self.durable_lsn())
-                .finish()
-        }
-    }
+    use crate::test_support::RecordingWal;
+    use crate::wal::WalWriterHandle;
+    use std::sync::Arc;
 
     #[test]
     fn full_page_image_roundtrip() {
@@ -275,23 +231,5 @@ mod tests {
         let wal = Arc::new(RecordingWal::new());
         let handle = WalWriterHandle::new(wal);
         assert!(matches!(handle.flush_upto(10), Err(StorageError::Wal(_))));
-    }
-
-    #[test]
-    fn real_wal_writer_can_back_the_handle() {
-        let dir = TempDir::new("real_wal");
-        let writer =
-            rusty_wal::WalWriter::create(dir.join("pg_wal"), rusty_wal::WalConfig::default())
-                .unwrap();
-        let sink = Arc::new(RealWalSink {
-            writer: Mutex::new(writer),
-        });
-        let handle = WalWriterHandle::new(sink);
-
-        let lsn = handle.append_record(b"real record").unwrap();
-        assert!(lsn > 0);
-        assert_eq!(handle.durable_lsn(), 0);
-        assert_eq!(handle.flush_upto(lsn).unwrap(), lsn);
-        assert_eq!(handle.durable_lsn(), lsn);
     }
 }

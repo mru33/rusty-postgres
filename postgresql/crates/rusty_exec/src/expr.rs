@@ -1652,7 +1652,12 @@ impl<'a> ExprCompiler<'a> {
 }
 
 /// Returns the registry function implementing a binary operator.
-fn binary_function_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32) -> String {
+pub(crate) fn binary_function_name(
+    op: OpKind,
+    result_type: u32,
+    left_type: u32,
+    right_type: u32,
+) -> String {
     match op {
         OpKind::Eq => "eq".into(),
         OpKind::NotEq => "ne".into(),

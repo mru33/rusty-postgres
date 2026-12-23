@@ -30,7 +30,7 @@ pub(crate) fn encode(input: &[u8]) -> String {
 /// Decodes padded base64, rejecting invalid characters or padding.
 pub(crate) fn decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
 

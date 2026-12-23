@@ -16,7 +16,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::error::MvccError;
-use crate::subtrans::SubtransStore;
+use crate::subtrans::{SubtransStore, SubxidCache};
 use crate::xid::{CommandId, TransactionId};
 
 /// Number of subtransaction ids a snapshot keeps before compressing them to
@@ -52,6 +52,7 @@ pub struct Snapshot {
     curcid: CommandId,
     suboverflowed: bool,
     subtrans: Option<Arc<Mutex<SubtransStore>>>,
+    subxid_cache: SubxidCache,
 }
 
 impl PartialEq for Snapshot {
@@ -87,6 +88,7 @@ impl Snapshot {
             curcid,
             suboverflowed: false,
             subtrans: None,
+            subxid_cache: SubxidCache::new(),
         }
     }
 
@@ -97,6 +99,7 @@ impl Snapshot {
         curcid: CommandId,
         suboverflowed: bool,
         subtrans: Option<Arc<Mutex<SubtransStore>>>,
+        subxid_cache: SubxidCache,
     ) -> Self {
         xip.sort_unstable_by_key(|xid| xid.as_u32());
         xip.dedup();
@@ -107,6 +110,7 @@ impl Snapshot {
             curcid,
             suboverflowed,
             subtrans,
+            subxid_cache,
         }
     }
 
@@ -146,6 +150,12 @@ impl Snapshot {
         self.subtrans.as_ref()
     }
 
+    /// Returns the snapshot's recent subxid parent cache.
+    #[must_use]
+    pub fn subxid_cache(&self) -> &SubxidCache {
+        &self.subxid_cache
+    }
+
     /// Replaces the current command id.
     pub fn set_curcid(&mut self, curcid: CommandId) {
         self.curcid = curcid;
@@ -170,11 +180,31 @@ impl Snapshot {
         if self.contains(xid) {
             return true;
         }
-        if self.suboverflowed
-            && let Some(store) = &self.subtrans
-        {
-            let top = crate::lock(store).top_parent(xid);
-            return self.contains(top);
+        if self.suboverflowed {
+            return self.subxid_in_progress(xid);
+        }
+        false
+    }
+
+    fn subxid_in_progress(&self, xid: TransactionId) -> bool {
+        let mut current = xid;
+        for _ in 0..=self.subxid_cache.len() {
+            if self.contains(current) {
+                return true;
+            }
+            match self.subxid_cache.get(current) {
+                Some(parent) => current = parent,
+                None => {
+                    if !self.subxid_cache.overflowed() {
+                        return false;
+                    }
+                    if let Some(store) = &self.subtrans {
+                        let top = crate::lock(store).top_parent(current);
+                        return self.contains(top);
+                    }
+                    return false;
+                }
+            }
         }
         false
     }
@@ -223,6 +253,7 @@ pub struct SnapshotBuilder {
     max_subxids: usize,
     suboverflowed: bool,
     subtrans: Option<Arc<Mutex<SubtransStore>>>,
+    subxid_cache: SubxidCache,
 }
 
 impl SnapshotBuilder {
@@ -237,6 +268,7 @@ impl SnapshotBuilder {
             max_subxids: MAX_SUBXIDS,
             suboverflowed: false,
             subtrans: None,
+            subxid_cache: SubxidCache::new(),
         }
     }
 
@@ -279,6 +311,7 @@ impl SnapshotBuilder {
     /// Returns [`MvccError::SubXidOverflow`] only when the hard cap
     /// [`MAX_SNAPSHOT_XIP`] is reached and compression is impossible.
     pub fn add_xip(&mut self, xid: TransactionId) -> Result<(), MvccError> {
+        self.cache_parent(xid);
         if self.suboverflowed {
             let top = self.resolve_top(xid);
             if !self.xip.contains(&top) {
@@ -316,6 +349,17 @@ impl SnapshotBuilder {
         match &self.subtrans {
             Some(store) => crate::lock(store).top_parent(xid),
             None => xid,
+        }
+    }
+
+    fn cache_parent(&mut self, xid: TransactionId) {
+        if self.subxid_cache.overflowed() {
+            return;
+        }
+        if let Some(store) = &self.subtrans
+            && let Some(parent) = crate::lock(store).parent(xid)
+        {
+            self.subxid_cache.insert(xid, parent);
         }
     }
 
@@ -358,6 +402,7 @@ impl SnapshotBuilder {
             self.curcid,
             self.suboverflowed,
             self.subtrans,
+            self.subxid_cache,
         )
     }
 }
@@ -492,6 +537,29 @@ mod tests {
         assert!(snap.xid_in_progress(xid(50)));
         assert!(snap.xid_in_progress(xid(199)));
         assert!(!snap.xid_in_progress(xid(500)));
+        assert!(snap.subxid_cache().overflowed());
+    }
+
+    #[test]
+    fn snapshot_resolves_recent_subxids_from_the_cache() {
+        let mut store = SubtransStore::in_memory();
+        store.set_parent(xid(10), xid(5)).unwrap();
+        store.set_parent(xid(11), xid(5)).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let mut builder = SnapshotBuilder::new()
+            .with_bounds(xid(3), xid(100))
+            .with_max_subxids(1)
+            .with_subtrans(store);
+        builder.add_xip(xid(10)).unwrap();
+        builder.add_xip(xid(11)).unwrap();
+        let snap = builder.build();
+        assert!(snap.suboverflowed());
+        assert_eq!(snap.xip(), &[xid(5)]);
+        assert_eq!(snap.subxid_cache().get(xid(10)), Some(xid(5)));
+        assert_eq!(snap.subxid_cache().get(xid(11)), Some(xid(5)));
+        assert!(!snap.subxid_cache().overflowed());
+        assert!(snap.xid_in_progress(xid(10)));
+        assert!(snap.xid_in_progress(xid(11)));
     }
 
     struct FakeTable {

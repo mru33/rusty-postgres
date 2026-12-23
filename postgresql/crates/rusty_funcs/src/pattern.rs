@@ -3,7 +3,7 @@
 
 use rusty_regex::{Captures, Regex, similar_to_regex_with_escape};
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
 
 use crate::encoding::like_with_escape;
 use crate::error::FuncError;
@@ -139,6 +139,102 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         true,
         substring_pattern,
+    )?;
+    scalar(
+        registry,
+        "regexp_count",
+        &[OID_TEXT, OID_TEXT],
+        OID_INT4,
+        true,
+        regexp_count,
+    )?;
+    scalar(
+        registry,
+        "regexp_count",
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        OID_INT4,
+        true,
+        regexp_count_flags,
+    )?;
+    scalar(
+        registry,
+        "regexp_count",
+        &[OID_TEXT, OID_TEXT, OID_TEXT, OID_INT4],
+        OID_INT4,
+        true,
+        regexp_count_start,
+    )?;
+    scalar(
+        registry,
+        "regexp_instr",
+        &[OID_TEXT, OID_TEXT],
+        OID_INT4,
+        true,
+        regexp_instr,
+    )?;
+    scalar(
+        registry,
+        "regexp_instr",
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        OID_INT4,
+        true,
+        regexp_instr_flags,
+    )?;
+    scalar(
+        registry,
+        "regexp_instr",
+        &[OID_TEXT, OID_TEXT, OID_TEXT, OID_INT4],
+        OID_INT4,
+        true,
+        regexp_instr_start,
+    )?;
+    scalar(
+        registry,
+        "regexp_instr",
+        &[OID_TEXT, OID_TEXT, OID_TEXT, OID_INT4, OID_INT4],
+        OID_INT4,
+        true,
+        regexp_instr_nth,
+    )?;
+    scalar(
+        registry,
+        "regexp_substr",
+        &[OID_TEXT, OID_TEXT],
+        OID_TEXT,
+        true,
+        regexp_substr,
+    )?;
+    scalar(
+        registry,
+        "regexp_substr",
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        OID_TEXT,
+        true,
+        regexp_substr_flags,
+    )?;
+    scalar(
+        registry,
+        "regexp_substr",
+        &[OID_TEXT, OID_TEXT, OID_TEXT, OID_INT4],
+        OID_TEXT,
+        true,
+        regexp_substr_start,
+    )?;
+    scalar(
+        registry,
+        "regexp_like",
+        &[OID_TEXT, OID_TEXT],
+        OID_BOOL,
+        true,
+        regexp_like,
+    )?;
+    scalar(
+        registry,
+        "regexp_like",
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        OID_BOOL,
+        true,
+        regexp_like_flags,
     )?;
     Ok(())
 }
@@ -504,4 +600,158 @@ fn substring_pattern(args: &[Datum]) -> Result<Datum, FuncError> {
             .map_or(Datum::Null, |group| Datum::Text(group.to_owned()))),
         None => Ok(Datum::Null),
     }
+}
+
+/// Parses optional flags, defaulting to none.
+fn flags_arg(args: &[Datum], index: usize) -> Result<RegexFlags, FuncError> {
+    match args.get(index) {
+        None | Some(Datum::Null) => Ok(RegexFlags::default()),
+        Some(Datum::Text(flags)) => parse_flags(flags),
+        Some(other) => Err(wrong_type("text", Some(other))),
+    }
+}
+
+/// Parses an optional 1-based start position, defaulting to 1.
+fn start_arg(args: &[Datum], index: usize) -> i32 {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => *value,
+        _ => 1,
+    }
+}
+
+/// Parses an optional match number, defaulting to 1.
+fn nth_arg(args: &[Datum], index: usize) -> i32 {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => *value,
+        _ => 1,
+    }
+}
+
+/// Converts a 1-based character position to a byte offset.
+fn start_offset(text: &str, start: i32) -> usize {
+    if start <= 1 {
+        return 0;
+    }
+    let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    text.char_indices()
+        .nth(skip)
+        .map_or(text.len(), |(offset, _)| offset)
+}
+
+/// Converts a byte offset to a 1-based character position.
+fn char_position(text: &str, offset: usize) -> i32 {
+    i32::try_from(text[..offset].chars().count() + 1).unwrap_or(i32::MAX)
+}
+
+/// Counts regular-expression matches.
+fn count_impl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let flags = flags_arg(args, 2)?;
+    let start = start_offset(text, start_arg(args, 3));
+    let regex = compile(pattern, flags.ignore_case)?;
+    let count = regex.find_iter(&text[start..]).count();
+    i32::try_from(count)
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `regexp_count(text, pattern)`.
+fn regexp_count(args: &[Datum]) -> Result<Datum, FuncError> {
+    count_impl(args)
+}
+
+/// `regexp_count(text, pattern, flags)`.
+fn regexp_count_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    count_impl(args)
+}
+
+/// `regexp_count(text, pattern, flags, start)`.
+fn regexp_count_start(args: &[Datum]) -> Result<Datum, FuncError> {
+    count_impl(args)
+}
+
+/// Finds the position of a regular-expression match.
+fn instr_impl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let flags = flags_arg(args, 2)?;
+    let start = start_offset(text, start_arg(args, 3));
+    let nth = nth_arg(args, 4);
+    let regex = compile(pattern, flags.ignore_case)?;
+    if nth < 1 {
+        return Ok(Datum::Int4(0));
+    }
+    let found = regex.find_iter(&text[start..]).nth(nth as usize - 1);
+    Ok(Datum::Int4(match found {
+        Some(found) => char_position(text, start + found.start),
+        None => 0,
+    }))
+}
+
+/// `regexp_instr(text, pattern)`.
+fn regexp_instr(args: &[Datum]) -> Result<Datum, FuncError> {
+    instr_impl(args)
+}
+
+/// `regexp_instr(text, pattern, flags)`.
+fn regexp_instr_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    instr_impl(args)
+}
+
+/// `regexp_instr(text, pattern, flags, start)`.
+fn regexp_instr_start(args: &[Datum]) -> Result<Datum, FuncError> {
+    instr_impl(args)
+}
+
+/// `regexp_instr(text, pattern, flags, start, n)`.
+fn regexp_instr_nth(args: &[Datum]) -> Result<Datum, FuncError> {
+    instr_impl(args)
+}
+
+/// Returns the first matching substring from a start position.
+fn substr_impl(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let flags = flags_arg(args, 2)?;
+    let start = start_offset(text, start_arg(args, 3));
+    let regex = compile(pattern, flags.ignore_case)?;
+    Ok(match regex.find(&text[start..]) {
+        Some(found) => Datum::Text(found.as_str(&text[start..]).to_owned()),
+        None => Datum::Null,
+    })
+}
+
+/// `regexp_substr(text, pattern)`.
+fn regexp_substr(args: &[Datum]) -> Result<Datum, FuncError> {
+    substr_impl(args)
+}
+
+/// `regexp_substr(text, pattern, flags)`.
+fn regexp_substr_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    substr_impl(args)
+}
+
+/// `regexp_substr(text, pattern, flags, start)`.
+fn regexp_substr_start(args: &[Datum]) -> Result<Datum, FuncError> {
+    substr_impl(args)
+}
+
+/// Tests whether a pattern matches.
+fn like_impl_regex(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let flags = flags_arg(args, 2)?;
+    let regex = compile(pattern, flags.ignore_case)?;
+    Ok(Datum::Bool(regex.is_match(text)))
+}
+
+/// `regexp_like(text, pattern)`.
+fn regexp_like(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl_regex(args)
+}
+
+/// `regexp_like(text, pattern, flags)`.
+fn regexp_like_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    like_impl_regex(args)
 }

@@ -973,6 +973,109 @@ impl Expr {
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
+    /// Appends every window function call in the expression to `out`, without
+    /// duplicates.
+    pub fn collect_windows(&self, out: &mut Vec<WindowFuncExpr>) {
+        if let Self::WindowFunc(window) = self {
+            if !out.contains(window) {
+                out.push(window.clone());
+            }
+            for expr in window.expressions() {
+                expr.collect_windows(out);
+            }
+            return;
+        }
+        match self {
+            Self::Op { left, right, .. } | Self::IsDistinctFrom { left, right, .. } => {
+                left.collect_windows(out);
+                right.collect_windows(out);
+            }
+            Self::Unary { expr, .. }
+            | Self::Not(expr)
+            | Self::IsNull { expr, .. }
+            | Self::IsBool { expr, .. }
+            | Self::Cast { expr, .. } => expr.collect_windows(out),
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                expr.collect_windows(out);
+                low.collect_windows(out);
+                high.collect_windows(out);
+            }
+            Self::InList { expr, list, .. } => {
+                expr.collect_windows(out);
+                for item in list {
+                    item.collect_windows(out);
+                }
+            }
+            Self::Like { expr, pattern, .. } => {
+                expr.collect_windows(out);
+                pattern.collect_windows(out);
+            }
+            Self::Bool { args, .. }
+            | Self::Row(args)
+            | Self::Greatest { args, .. }
+            | Self::Least { args, .. }
+            | Self::Coalesce { args, .. }
+            | Self::Func { args, .. } => {
+                for arg in args {
+                    arg.collect_windows(out);
+                }
+            }
+            Self::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand {
+                    operand.collect_windows(out);
+                }
+                for (when, then) in whens {
+                    when.collect_windows(out);
+                    then.collect_windows(out);
+                }
+                if let Some(else_result) = else_result {
+                    else_result.collect_windows(out);
+                }
+            }
+            Self::NullIf { left, right, .. } => {
+                left.collect_windows(out);
+                right.collect_windows(out);
+            }
+            Self::Array { elements, .. } => {
+                for element in elements {
+                    element.collect_windows(out);
+                }
+            }
+            Self::InSubquery { expr, .. } => expr.collect_windows(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_windows(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_windows(out);
+                array.collect_windows(out);
+            }
+            Self::Aggregate(aggregate) => {
+                for arg in &aggregate.args {
+                    arg.collect_windows(out);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    filter.collect_windows(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_windows(out);
+                }
+            }
+            Self::WindowFunc(_)
+            | Self::ScalarSubquery(_)
+            | Self::Exists(_)
+            | Self::Var(_)
+            | Self::Const(_)
+            | Self::Param(_)
+            | Self::Default => {}
+        }
+    }
 }
 
 /// A column of a query's output target list.

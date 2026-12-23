@@ -4,9 +4,12 @@
 //! multidimensional values are handled by nesting and the lower bound is
 //! always 1.
 
-use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_INT4, OID_TEXT};
+use std::cmp::Ordering;
 
+use rusty_types::datum::Datum;
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT4_ARRAY, OID_TEXT};
+
+use crate::compare::compare_values;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility};
 use crate::oid_names::OID_TEXT_ARRAY;
@@ -150,6 +153,54 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         false,
         array_to_string_null,
+    )?;
+    scalar(
+        registry,
+        "array_positions",
+        &[OID_ANY, OID_ANY],
+        OID_INT4_ARRAY,
+        false,
+        array_positions,
+    )?;
+    scalar(
+        registry,
+        "array_dims",
+        &[OID_ANY],
+        OID_TEXT,
+        true,
+        array_dims,
+    )?;
+    scalar(
+        registry,
+        "array_shuffle",
+        &[OID_ANY],
+        OID_ANY,
+        true,
+        array_shuffle,
+    )?;
+    scalar(
+        registry,
+        "array_sort",
+        &[OID_ANY],
+        OID_ANY,
+        true,
+        array_sort,
+    )?;
+    scalar(
+        registry,
+        "array_sort",
+        &[OID_ANY, OID_BOOL],
+        OID_ANY,
+        true,
+        array_sort_descending,
+    )?;
+    scalar(
+        registry,
+        "array_sort",
+        &[OID_ANY, OID_BOOL, OID_BOOL],
+        OID_ANY,
+        true,
+        array_sort_full,
     )?;
 
     registry.register_builtin(
@@ -497,5 +548,126 @@ fn write_joined(
                 *wrote = true;
             }
         }
+    }
+}
+
+/// `array_positions(array, element)`.
+fn array_positions(args: &[Datum]) -> Result<Datum, FuncError> {
+    if args.first().is_none_or(Datum::is_null) {
+        return Ok(Datum::Null);
+    }
+    let items = array_arg(args, 0)?;
+    let target = args.get(1).cloned().unwrap_or(Datum::Null);
+    let positions: Vec<Datum> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| **item == target)
+        .map(|(index, _)| Datum::Int4(index as i32 + 1))
+        .collect();
+    Ok(Datum::Array(positions))
+}
+
+/// Returns the length of every dimension of a nested array.
+fn dimension_lengths(items: &[Datum]) -> Vec<usize> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut lengths = vec![items.len()];
+    if let Some(Datum::Array(inner)) = items.first() {
+        lengths.extend(dimension_lengths(inner));
+    }
+    lengths
+}
+
+/// `array_dims(array)`.
+fn array_dims(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = array_arg(args, 0)?;
+    let lengths = dimension_lengths(items);
+    if lengths.is_empty() {
+        return Ok(Datum::Null);
+    }
+    let mut text = String::new();
+    for length in lengths {
+        text.push_str(&format!("[1:{length}]"));
+    }
+    Ok(Datum::Text(text))
+}
+
+/// `array_shuffle(array)`.
+///
+/// Deterministic stub: the array is reversed rather than shuffled, so results
+/// are reproducible without a random source.
+fn array_shuffle(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut items = array_arg(args, 0)?.to_vec();
+    items.reverse();
+    Ok(Datum::Array(items))
+}
+
+/// Extracts an optional boolean argument.
+fn bool_arg(args: &[Datum], index: usize) -> Option<bool> {
+    match args.get(index) {
+        Some(Datum::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// `array_sort(array)`.
+fn array_sort(args: &[Datum]) -> Result<Datum, FuncError> {
+    sort_array(args, false, false)
+}
+
+/// `array_sort(array, descending)`.
+fn array_sort_descending(args: &[Datum]) -> Result<Datum, FuncError> {
+    sort_array(args, bool_arg(args, 1).unwrap_or(false), false)
+}
+
+/// `array_sort(array, descending, nulls_first)`.
+fn array_sort_full(args: &[Datum]) -> Result<Datum, FuncError> {
+    sort_array(
+        args,
+        bool_arg(args, 1).unwrap_or(false),
+        bool_arg(args, 2).unwrap_or(false),
+    )
+}
+
+/// Sorts an array with the registry's cross-type comparison.
+fn sort_array(args: &[Datum], descending: bool, nulls_first: bool) -> Result<Datum, FuncError> {
+    let items = array_arg(args, 0)?;
+    let mut values = items.to_vec();
+    let mut failure = None;
+    values.sort_by(|left, right| {
+        let ordering = match (left.is_null(), right.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => {
+                if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (false, false) => match compare_values(left, right) {
+                Ok(ordering) => ordering,
+                Err(error) => {
+                    failure = Some(error);
+                    Ordering::Equal
+                }
+            },
+        };
+        if descending && !left.is_null() && !right.is_null() {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(Datum::Array(values)),
     }
 }

@@ -21,6 +21,7 @@ use crate::eval::{EvalContext, eval};
 use crate::parser::parse_program;
 use crate::resolver::{FunctionResolver, FunctionSignature};
 use crate::spi::{Spi, SpiResult};
+use crate::trigger::TriggerContext;
 use crate::types::{
     as_bool_or_false, as_i64, as_text_or_empty, coerce, func_error, is_array_type, is_polymorphic,
     resolve_polymorphic, type_oid_for_name,
@@ -108,6 +109,8 @@ pub enum RoutineKind {
     /// A procedure: invoked with `CALL`, may run `COMMIT`/`ROLLBACK`, and
     /// returns `OUT` parameters as a result row.
     Procedure,
+    /// A trigger function: receives `TG_*` variables plus `NEW`/`OLD`.
+    Trigger,
 }
 
 /// One declared function parameter.
@@ -233,6 +236,16 @@ impl Default for CallResult {
             notices: Vec::new(),
         }
     }
+}
+
+/// The outcome of a trigger-function call.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TriggerResult {
+    /// The row returned by `RETURN NEW`/`RETURN OLD`, or `None` for
+    /// `RETURN NULL`.
+    pub row: Option<Vec<(String, Datum)>>,
+    /// Messages raised during execution.
+    pub notices: Vec<Notice>,
 }
 
 /// A compiled PL/pgSQL function body.
@@ -509,6 +522,101 @@ impl PlpgsqlFunction {
         Ok(CallResult {
             value,
             rows,
+            notices: runtime.notices,
+        })
+    }
+
+    /// Compiles a trigger function body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PlpgsqlError`] with SQLSTATE `42601` when the body cannot be
+    /// parsed.
+    pub fn compile_trigger(source: &str) -> Result<Self> {
+        Ok(Self::compile(source, &[], 0)?.with_kind(RoutineKind::Trigger))
+    }
+
+    /// Runs a trigger function with the given `TG_*`, `NEW` and `OLD`
+    /// context.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body.
+    pub fn call_trigger(
+        &mut self,
+        context: &TriggerContext,
+        spi: &mut impl Spi,
+    ) -> Result<TriggerResult> {
+        let mut resolver = NoopResolver;
+        self.call_trigger_with_resolver(context, spi, &mut resolver)
+    }
+
+    /// Runs a trigger function with a resolver for nested calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body.
+    pub fn call_trigger_with_resolver(
+        &mut self,
+        context: &TriggerContext,
+        spi: &mut impl Spi,
+        resolver: &mut dyn FunctionResolver,
+    ) -> Result<TriggerResult> {
+        self.call_trigger_with_resolver_dyn(context, spi, resolver)
+    }
+
+    /// Runs a trigger function with a resolver and a trait-object SPI.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SQLSTATE-carrying [`PlpgsqlError`] raised by the body.
+    pub fn call_trigger_with_resolver_dyn(
+        &mut self,
+        context: &TriggerContext,
+        spi: &mut dyn Spi,
+        resolver: &mut dyn FunctionResolver,
+    ) -> Result<TriggerResult> {
+        let _guard = DepthGuard::enter(self.max_depth)?;
+        let mut runtime = Runtime::new(
+            spi,
+            Vec::new(),
+            self.max_iterations,
+            self.statement_timeout,
+            resolver,
+            &self.source,
+            RoutineKind::Trigger,
+        );
+        runtime.frames.push(Frame::new());
+        install_trigger_variables(&mut runtime, context);
+        let control = match runtime.exec_block(&self.program) {
+            Ok(control) => control,
+            Err(error) => return Err(self.annotate(error)),
+        };
+        match control {
+            Control::Normal | Control::Return => {}
+            Control::Exit(_) | Control::Continue(_) => {
+                return Err(PlpgsqlError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "EXIT and CONTINUE cannot be used outside a loop",
+                ));
+            }
+        }
+        let row = match runtime.return_value.take() {
+            Some(PlValue::Row(row)) => Some(row.fields),
+            Some(PlValue::Scalar(Datum::Null)) | None => None,
+            Some(PlValue::Scalar(other)) => {
+                if other.is_null() {
+                    None
+                } else {
+                    return Err(PlpgsqlError::new(
+                        sqlstate::DATATYPE_MISMATCH,
+                        "trigger function must return a record or NULL",
+                    ));
+                }
+            }
+        };
+        Ok(TriggerResult {
+            row,
             notices: runtime.notices,
         })
     }
@@ -1009,6 +1117,13 @@ impl<'a> Runtime<'a> {
         self.diagnostics.detail = error.detail.as_ref().map(|detail| detail.to_string());
         self.diagnostics.hint = error.hint.as_ref().map(|hint| hint.to_string());
         self.diagnostics.context = Some(error.context.join("\n"));
+        if let Some(fields) = &error.fields {
+            self.diagnostics.column_name = fields.column_name.clone();
+            self.diagnostics.constraint_name = fields.constraint_name.clone();
+            self.diagnostics.table_name = fields.table_name.clone();
+            self.diagnostics.schema_name = fields.schema_name.clone();
+            self.diagnostics.datatype_name = fields.datatype_name.clone();
+        }
     }
 
     // -- statements --------------------------------------------------------
@@ -1229,10 +1344,29 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(Control::Normal)
             }
-            Stmt::GetDiagnostics { items, .. } => {
-                for (target, item) in items {
-                    let value = self.diagnostic_value(*item);
-                    self.assign(target, PlValue::Scalar(value))?;
+            Stmt::GetDiagnostics { items, stacked, .. } => {
+                if *stacked {
+                    if !self.handler_active {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
+                            "GET STACKED DIAGNOSTICS cannot be called outside an exception handler",
+                        ));
+                    }
+                    let error = self.current_error.clone().ok_or_else(|| {
+                        PlpgsqlError::new(
+                            sqlstate::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
+                            "GET STACKED DIAGNOSTICS cannot be called outside an exception handler",
+                        )
+                    })?;
+                    for (target, item) in items {
+                        let value = stacked_diagnostic_value(&error, *item);
+                        self.assign(target, PlValue::Scalar(value))?;
+                    }
+                } else {
+                    for (target, item) in items {
+                        let value = self.diagnostic_value(*item);
+                        self.assign(target, PlValue::Scalar(value))?;
+                    }
                 }
                 Ok(Control::Normal)
             }
@@ -1491,6 +1625,7 @@ impl<'a> Runtime<'a> {
         let mut message_text: Option<String> = None;
         let mut detail: Option<String> = None;
         let mut hint: Option<String> = None;
+        let mut fields = crate::error::ErrorFields::default();
         if message.is_none() && options.is_empty() {
             if let Some(error) = &self.current_error {
                 return Err(error.clone());
@@ -1520,11 +1655,11 @@ impl<'a> Runtime<'a> {
                 RaiseOptionKind::Message => message_text = Some(text),
                 RaiseOptionKind::Detail => detail = Some(text),
                 RaiseOptionKind::Hint => hint = Some(text),
-                RaiseOptionKind::Column
-                | RaiseOptionKind::Constraint
-                | RaiseOptionKind::Table
-                | RaiseOptionKind::Schema
-                | RaiseOptionKind::Datatype => {}
+                RaiseOptionKind::Column => fields.column_name = Some(text),
+                RaiseOptionKind::Constraint => fields.constraint_name = Some(text),
+                RaiseOptionKind::Table => fields.table_name = Some(text),
+                RaiseOptionKind::Schema => fields.schema_name = Some(text),
+                RaiseOptionKind::Datatype => fields.datatype_name = Some(text),
             }
         }
         let message = message_text.or(formatted).unwrap_or_default();
@@ -1555,6 +1690,9 @@ impl<'a> Runtime<'a> {
                 );
                 error.detail = detail.map(String::into_boxed_str);
                 error.hint = hint.map(String::into_boxed_str);
+                if fields != crate::error::ErrorFields::default() {
+                    error.fields = Some(Box::new(fields));
+                }
                 Err(error)
             }
         }
@@ -1634,9 +1772,11 @@ impl<'a> Runtime<'a> {
             ExprKind::Function(call) => {
                 let name = call
                     .name
-                    .last()
-                    .map(|ident| ident.value.clone())
-                    .unwrap_or_default();
+                    .parts
+                    .iter()
+                    .map(|part| part.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
                 let args = crate::eval::eval_call_arguments(&call.args, self)?;
                 (name, args)
             }
@@ -2526,6 +2666,71 @@ fn array_dimensions(value: &Datum) -> usize {
     }
 }
 
+/// Declares the `TG_*`, `NEW` and `OLD` variables of a trigger body.
+fn install_trigger_variables(runtime: &mut Runtime<'_>, context: &TriggerContext) {
+    let argv = Datum::Array(
+        context
+            .argv
+            .iter()
+            .map(|arg| Datum::Text(arg.clone()))
+            .collect(),
+    );
+    let new = context.new.as_ref().map_or(PlValue::null(), |fields| {
+        PlValue::Row(Row {
+            fields: fields.clone(),
+        })
+    });
+    let old = context.old.as_ref().map_or(PlValue::null(), |fields| {
+        PlValue::Row(Row {
+            fields: fields.clone(),
+        })
+    });
+    let frame = &mut runtime.frames[0];
+    let text = |value: &str| VarSlot::new(PlValue::Scalar(Datum::Text(value.to_owned())), OID_TEXT);
+    frame.declare("tg_name".to_owned(), text(&context.name));
+    frame.declare("tg_when".to_owned(), text(context.when.as_str()));
+    frame.declare("tg_level".to_owned(), text(context.level.as_str()));
+    frame.declare("tg_op".to_owned(), text(context.op.as_str()));
+    frame.declare("tg_table_name".to_owned(), text(&context.table_name));
+    frame.declare("tg_table_schema".to_owned(), text(&context.table_schema));
+    frame.declare(
+        "tg_relid".to_owned(),
+        VarSlot::new(PlValue::Scalar(Datum::Oid(context.relid)), 26),
+    );
+    frame.declare(
+        "tg_argv".to_owned(),
+        VarSlot::new(PlValue::Scalar(argv), OID_INVALID),
+    );
+    frame.declare("new".to_owned(), VarSlot::new(new, OID_INVALID));
+    frame.declare("old".to_owned(), VarSlot::new(old, OID_INVALID));
+}
+
+/// Returns the value of a stacked diagnostics item.
+fn stacked_diagnostic_value(error: &PlpgsqlError, item: DiagnosticItem) -> Datum {
+    let text = |value: &Option<String>| Datum::Text(value.clone().unwrap_or_default());
+    let field = |select: fn(&crate::error::ErrorFields) -> &Option<String>| match &error.fields {
+        Some(fields) => text(select(fields)),
+        None => Datum::Text(String::new()),
+    };
+    match item {
+        DiagnosticItem::ReturnedSqlstate => Datum::Text(error.sqlstate.clone()),
+        DiagnosticItem::MessageText => Datum::Text(error.message.clone()),
+        DiagnosticItem::PgExceptionDetail => text(&error.detail.as_ref().map(|d| d.to_string())),
+        DiagnosticItem::PgExceptionHint => text(&error.hint.as_ref().map(|h| h.to_string())),
+        DiagnosticItem::PgExceptionContext | DiagnosticItem::PgContext => {
+            Datum::Text(error.context.join("\n"))
+        }
+        DiagnosticItem::ColumnName => field(|fields| &fields.column_name),
+        DiagnosticItem::ConstraintName => field(|fields| &fields.constraint_name),
+        DiagnosticItem::TableName => field(|fields| &fields.table_name),
+        DiagnosticItem::SchemaName => field(|fields| &fields.schema_name),
+        DiagnosticItem::PgDatatypeName => field(|fields| &fields.datatype_name),
+        DiagnosticItem::RowCount | DiagnosticItem::ResultOid | DiagnosticItem::PgRoutineOid => {
+            Datum::Null
+        }
+    }
+}
+
 /// Returns `true` when a handler matches `sqlstate`.
 fn handler_matches(handler: &ExceptionHandler, sqlstate: &str) -> bool {
     handler
@@ -2545,7 +2750,7 @@ fn condition_matches(condition: &Condition, sqlstate: &str) -> bool {
                 sqlstate.starts_with(code)
             }
         }
-        Condition::Name(name) => sqlstate_for_name(name).is_some_and(|code| {
+        Condition::Name(name) => crate::error::condition_sqlstate(name).is_some_and(|code| {
             if code.len() >= 5 {
                 sqlstate == code
             } else {
@@ -2555,54 +2760,12 @@ fn condition_matches(condition: &Condition, sqlstate: &str) -> bool {
     }
 }
 
-/// Maps a PostgreSQL condition name to its SQLSTATE code.
-fn sqlstate_for_name(name: &str) -> Option<&'static str> {
-    let code = match name {
-        "successful_completion" => "00000",
-        "warning" => "01000",
-        "no_data" => "02000",
-        "no_data_found" => "P0002",
-        "too_many_rows" => "P0003",
-        "case_not_found" => "20000",
-        "connection_exception" => "08000",
-        "feature_not_supported" => "0A000",
-        "invalid_transaction_termination" => "2D000",
-        "invalid_cursor_name" => "34000",
-        "stacked_diagnostics_accessed_without_active_handler" => "0Z002",
-        "invalid_parameter_value" => "22023",
-        "invalid_text_representation" => "22P02",
-        "division_by_zero" => "22012",
-        "numeric_value_out_of_range" => "22003",
-        "null_value_not_allowed" => "22004",
-        "string_data_right_truncation" => "22001",
-        "unique_violation" => "23505",
-        "foreign_key_violation" => "23503",
-        "not_null_violation" => "23502",
-        "check_violation" => "23514",
-        "raise_exception" => "P0001",
-        "assert_failure" => "P0004",
-        "query_canceled" => "57014",
-        "program_limit_exceeded" => "54001",
-        "syntax_error" => "42601",
-        "undefined_column" => "42703",
-        "undefined_table" => "42P01",
-        "undefined_function" => "42883",
-        "undefined_object" => "42704",
-        "duplicate_table" => "42P07",
-        "datatype_mismatch" => "42804",
-        "undefined_parameter" => "42P02",
-        "invalid_sql_statement_name" => "26000",
-        _ => return None,
-    };
-    Some(code)
-}
-
 /// Resolves a user-written `ERRCODE` value to a five-character SQLSTATE.
 fn normalize_errcode(text: &str) -> Result<String> {
     if text.len() == 5 {
         return Ok(text.to_ascii_uppercase());
     }
-    sqlstate_for_name(&text.to_ascii_lowercase())
+    crate::error::condition_sqlstate(&text.to_ascii_lowercase())
         .map(str::to_owned)
         .ok_or_else(|| {
             PlpgsqlError::new(

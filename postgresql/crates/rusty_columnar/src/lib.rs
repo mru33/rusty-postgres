@@ -29,8 +29,11 @@ mod bits;
 mod bloom;
 mod column;
 mod error;
+mod index;
 mod predicate;
+mod rowmap;
 mod statistics;
+mod stats_view;
 
 pub mod bitpack;
 pub mod delta;
@@ -47,16 +50,19 @@ pub mod worker;
 
 pub use bitmap::DeleteVector;
 pub use bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
-pub use column::{ColumnKind, Recipe, ZoneMap, ZoneValue};
+pub use column::{ColumnKind, CompressionPolicy, Recipe, ZoneMap, ZoneValue};
 pub use error::{CodecError, TableError};
+pub use index::IndexBridge;
 pub use part::{
     ChunkDescriptor, ColumnStats, MvccChunks, Part, PartFooter, PartStats, RowGroupDirectory,
 };
 pub use predicate::Predicate;
+pub use rowmap::{RowIdMap, StableRowId};
 pub use statistics::{
     ColumnStatistics, DISTINCT_CAP, HISTOGRAM_BUCKETS, HistogramBucket, MCV_LIMIT, McvEntry,
     TableStatistics,
 };
+pub use stats_view::{PartStatsRow, StatsView};
 pub use table::{
     AnalyzeStats, BulkStats, BulkWriter, ClogSnapshot, ColumnAnalysis, ColumnarTable,
     CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, Row, RowBatch, RowId,

@@ -228,6 +228,96 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         make_timestamp,
     )?;
+    scalar(
+        registry,
+        "date_bin",
+        &[OID_INTERVAL, OID_TIMESTAMP, OID_TIMESTAMP],
+        OID_TIMESTAMP,
+        true,
+        date_bin,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4, OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4, OID_INT4, OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4, OID_INT4, OID_INT4, OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "make_interval",
+        &[
+            OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_FLOAT8,
+        ],
+        OID_INTERVAL,
+        true,
+        make_interval,
+    )?;
+    scalar(
+        registry,
+        "justify_days",
+        &[OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        justify_days,
+    )?;
+    scalar(
+        registry,
+        "justify_hours",
+        &[OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        justify_hours,
+    )?;
+    scalar(
+        registry,
+        "justify_interval",
+        &[OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        justify_interval,
+    )?;
     Ok(())
 }
 
@@ -368,6 +458,7 @@ fn date_field(field: &str, date: Date, value: &Datum) -> Result<Datum, FuncError
         "decade" => Ok(numeric_int(i64::from(year.div_euclid(10)))),
         "millennium" => Ok(numeric_int(i64::from((year - 1).div_euclid(1000) + 1))),
         "epoch" => Ok(numeric_int(date.days_since_unix_epoch() * 86_400)),
+        "julian" => Ok(numeric_int(i64::from(date.days()) + 2_451_545)),
         _ => Err(unknown_unit(field, value)),
     }
 }
@@ -395,6 +486,11 @@ fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<D
             i128::from(timestamp.micros()) + i128::from(UNIX_TO_POSTGRES_SECONDS) * 1_000_000,
             6,
         ),
+        "julian" => {
+            let days = i128::from(date.days()) + 2_451_545;
+            let fraction = (i128::from(time.micros()) + 43_200) / 86_400;
+            numeric_scaled(days * 1_000_000 + fraction - 500_000, 6)
+        }
         _ => date_field(field, date, value),
     }
 }
@@ -807,4 +903,125 @@ fn make_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     Timestamp::from_date_time(date, time)
         .map(Datum::Timestamp)
         .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))
+}
+
+/// Extracts an interval argument.
+fn interval_arg(args: &[Datum], index: usize) -> Result<Interval, FuncError> {
+    match args.get(index) {
+        Some(Datum::Interval(value)) => Ok(*value),
+        other => Err(wrong_type("interval", other)),
+    }
+}
+
+/// Reads an optional `int4` argument, defaulting to zero.
+fn optional_int4(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        None => Ok(0),
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Reads an optional `float8` argument, defaulting to zero.
+fn optional_float8(args: &[Datum], index: usize) -> Result<f64, FuncError> {
+    match args.get(index) {
+        None => Ok(0.0),
+        Some(Datum::Float8(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => Ok(f64::from(*value)),
+        other => Err(wrong_type("double precision", other)),
+    }
+}
+
+/// `date_bin(stride, source, origin)`.
+fn date_bin(args: &[Datum]) -> Result<Datum, FuncError> {
+    let stride = interval_arg(args, 0)?;
+    let source = timestamp_arg(args, 1)?;
+    let origin = timestamp_arg(args, 2)?;
+    if stride.months != 0 {
+        return Err(FuncError::InvalidArgument(
+            "timestamps cannot be binned into intervals containing months or years".into(),
+        ));
+    }
+    let stride_micros =
+        i128::from(stride.days) * i128::from(MICROS_PER_DAY) + i128::from(stride.micros);
+    if stride_micros <= 0 {
+        return Err(FuncError::InvalidArgument(
+            "stride must be greater than zero".into(),
+        ));
+    }
+    let difference = i128::from(source.micros()) - i128::from(origin.micros());
+    let bins = difference.div_euclid(stride_micros);
+    let result = i128::from(origin.micros()) + bins * stride_micros;
+    let result = i64::try_from(result).map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::Timestamp(Timestamp::from_micros(result)))
+}
+
+/// `make_interval(years, months, weeks, days, hours, mins, secs)` with every
+/// argument optional from the right.
+fn make_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let years = optional_int4(args, 0)?;
+    let months = optional_int4(args, 1)?;
+    let weeks = optional_int4(args, 2)?;
+    let days = optional_int4(args, 3)?;
+    let hours = optional_int4(args, 4)?;
+    let minutes = optional_int4(args, 5)?;
+    let seconds = optional_float8(args, 6)?;
+
+    let months = i64::from(years)
+        .checked_mul(12)
+        .and_then(|value| value.checked_add(i64::from(months)))
+        .ok_or(FuncError::Overflow)?;
+    let days = i64::from(weeks)
+        .checked_mul(7)
+        .and_then(|value| value.checked_add(i64::from(days)))
+        .ok_or(FuncError::Overflow)?;
+    let micros = f64::from(hours) * 3_600_000_000.0
+        + f64::from(minutes) * 60_000_000.0
+        + seconds * 1_000_000.0;
+    if !micros.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    let months = i32::try_from(months).map_err(|_| FuncError::Overflow)?;
+    let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
+    let micros = micros.round();
+    if micros < i64::MIN as f64 || micros > i64::MAX as f64 {
+        return Err(FuncError::Overflow);
+    }
+    Ok(Datum::Interval(Interval::new(months, days, micros as i64)))
+}
+
+/// `justify_hours(interval)`.
+fn justify_hours(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = interval_arg(args, 0)?;
+    let days = interval.micros / MICROS_PER_DAY;
+    let micros = interval.micros % MICROS_PER_DAY;
+    let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
+    let days = interval.days.checked_add(days).ok_or(FuncError::Overflow)?;
+    Ok(Datum::Interval(Interval::new(
+        interval.months,
+        days,
+        micros,
+    )))
+}
+
+/// `justify_days(interval)`.
+fn justify_days(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = interval_arg(args, 0)?;
+    let months = interval.days / 30;
+    let days = interval.days % 30;
+    let months = interval
+        .months
+        .checked_add(months)
+        .ok_or(FuncError::Overflow)?;
+    Ok(Datum::Interval(Interval::new(
+        months,
+        days,
+        interval.micros,
+    )))
+}
+
+/// `justify_interval(interval)`.
+fn justify_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let justified = justify_hours(args)?;
+    justify_days(&[justified])
 }

@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::crypto_provider::default_provider;
+use crate::crypto_provider::{AES_128_GCM_PROVIDER, AES_256_GCM_PROVIDER, default_provider};
+use crate::handshake::TLS_AES_128_GCM_SHA256;
 use crate::identity::{AnonymousIdentity, CertificateKey};
 use crate::session::{MemorySessionCache, SessionCache};
 use crate::test_support::{NOW_2025, TestKey, build_ca, build_leaf, memory_pair, pem};
@@ -493,4 +494,84 @@ fn psk_binder_mismatch_is_rejected() {
     let result = TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock());
     assert!(matches!(result, Err(TlsError::Alert(51))));
     assert!(server_thread.join().expect("server thread").is_err());
+}
+
+#[test]
+fn aes_128_gcm_handshake_and_record_roundtrip() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<u16, String> {
+        let identity = anonymous();
+        let config = ServerConfig {
+            identity: &identity,
+            client_ca: None,
+            require_client_certificate: false,
+            session_cache: None,
+            provider: &AES_128_GCM_PROVIDER,
+        };
+        let mut stream = TlsAcceptor::accept_with_config(server_end, &config).map_err(describe)?;
+        let suite = stream.cipher_suite();
+        let message = stream.read_application_data().map_err(describe)?;
+        stream.write_application_data(&message).map_err(describe)?;
+        stream.close().map_err(describe)?;
+        Ok(suite)
+    });
+
+    let config = ClientConfig {
+        provider: &AES_128_GCM_PROVIDER,
+        ..ClientConfig::default()
+    };
+    let mut stream =
+        TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock())
+            .expect("AES-128 handshake");
+    assert_eq!(stream.cipher_suite(), TLS_AES_128_GCM_SHA256);
+    stream.write_application_data(b"aes record").expect("write");
+    assert_eq!(stream.read_application_data().expect("read"), b"aes record");
+    assert_eq!(
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("server"),
+        TLS_AES_128_GCM_SHA256
+    );
+}
+
+#[test]
+fn aes_256_gcm_is_not_negotiated() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let identity = anonymous();
+        TlsAcceptor::accept(server_end, &identity)
+            .map(|_| ())
+            .map_err(describe)
+    });
+
+    let config = ClientConfig {
+        provider: &AES_256_GCM_PROVIDER,
+        ..ClientConfig::default()
+    };
+    let result = TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock());
+    assert!(matches!(result, Err(TlsError::Alert(40))));
+    assert!(server_thread.join().expect("server thread").is_err());
+}
+
+#[test]
+fn key_update_from_server() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let identity = anonymous();
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.key_update(false).map_err(describe)?;
+        stream.write_all(b"after update").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let mut stream = TlsConnector::connect(client_end, "localhost", None).expect("handshake");
+    assert_eq!(
+        stream.read_application_data().expect("read"),
+        b"after update"
+    );
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
 }

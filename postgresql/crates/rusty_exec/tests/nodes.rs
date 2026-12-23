@@ -520,6 +520,7 @@ fn planner_window_agg_stub_is_a_pass_through() {
         input: Box::new(int_values(&[Some(1), Some(2)], "k")),
         partition_by: Vec::new(),
         order_by: Vec::new(),
+        functions: Vec::new(),
         schema: vec![column("k", OID_INT4)],
         stats: stats(),
     });

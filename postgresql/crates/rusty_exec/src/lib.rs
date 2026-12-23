@@ -97,7 +97,7 @@ pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
 pub use index::{InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap};
 pub use metrics::{AnalyzedPlan, NodeMetrics};
 pub use operators::window::{
-    FrameBound, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
+    FrameBound, FrameExclusion, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
 };
 pub use provider::{InMemoryTable, TableCursor, TableProvider, TableSink};
 pub use push::{CollectSink, Pipeline, PushSink};

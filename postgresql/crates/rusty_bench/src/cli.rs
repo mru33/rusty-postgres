@@ -461,6 +461,26 @@ fn parse_selfbench(items: &[String]) -> Result<SelfbenchConfig, BenchError> {
                 }
                 config.keep_data_dir = true;
             }
+            "--indexes" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--indexes does not take a value".to_owned(),
+                    ));
+                }
+                config.indexes = true;
+            }
+            "--no-indexes" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--no-indexes does not take a value".to_owned(),
+                    ));
+                }
+                config.indexes = false;
+            }
+            "--compare-baseline" => {
+                config.compare_baseline =
+                    Some(PathBuf::from(args.value(inline, "--compare-baseline")?));
+            }
             other => {
                 return Err(BenchError::Config(format!(
                     "unknown option {other} for selfbench"
@@ -612,6 +632,8 @@ SELFBENCH:
     --json-out FILE         JSON report (default tmp/bench-report.json)
     --md-out FILE           Markdown report (default tmp/bench-report.md)
     --keep                  Keep the temporary data directory
+    --no-indexes            Do not attempt CREATE INDEX during setup
+    --compare-baseline FILE Compare the new report against this JSON file
 
 OUTPUT:
     --json                  Machine-readable JSON
@@ -1025,6 +1047,9 @@ mod tests {
             "a.json",
             "--md-out=b.md",
             "--keep",
+            "--no-indexes",
+            "--compare-baseline",
+            "baseline.json",
             "--server",
             "/tmp/postgres",
         ]);
@@ -1042,6 +1067,11 @@ mod tests {
         assert_eq!(config.json_output, PathBuf::from("a.json"));
         assert_eq!(config.markdown_output, PathBuf::from("b.md"));
         assert!(config.keep_data_dir);
+        assert!(!config.indexes);
+        assert_eq!(
+            config.compare_baseline,
+            Some(PathBuf::from("baseline.json"))
+        );
         assert_eq!(config.server_bin, Some(PathBuf::from("/tmp/postgres")));
     }
 

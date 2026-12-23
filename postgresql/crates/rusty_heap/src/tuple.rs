@@ -36,6 +36,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::HeapError;
+use crate::toast::Compression;
 
 /// Magic number at the start of every encoded tuple (`b"RT"`).
 pub const TUPLE_MAGIC: u16 = 0x5254;
@@ -51,8 +52,12 @@ pub const MAX_TUPLE_SIZE: usize = 1024 * 1024;
 pub const VALUE_ALIGN: usize = 8;
 /// Bit of the descriptor length field marking an out-of-line value.
 pub const EXTERNAL_LENGTH_FLAG: u32 = 1 << 31;
+/// Bit of the descriptor length field marking an inline compressed value.
+pub const COMPRESSED_LENGTH_FLAG: u32 = 1 << 30;
+/// Mask selecting the payload length bits of a descriptor.
+pub const LENGTH_MASK: u32 = !(EXTERNAL_LENGTH_FLAG | COMPRESSED_LENGTH_FLAG);
 /// Size of the pointer stored for an out-of-line value.
-pub const EXTERNAL_POINTER_SIZE: usize = 12;
+pub const EXTERNAL_POINTER_SIZE: usize = 16;
 
 const MAGIC_OFFSET: usize = 0;
 const VERSION_OFFSET: usize = 2;
@@ -79,6 +84,43 @@ pub trait ToastWriter {
     ///
     /// Returns [`HeapError`] when the value cannot be stored.
     fn store(&mut self, type_oid: u32, bytes: &[u8]) -> Result<u64, HeapError>;
+
+    /// Offers a compressed representation of a value for `column`.
+    ///
+    /// The default keeps values uncompressed. A writer that knows the column's
+    /// compression setting returns the compressed bytes and their codec when
+    /// compression is worthwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when compression fails.
+    fn maybe_compress(
+        &mut self,
+        column: usize,
+        type_oid: u32,
+        bytes: &[u8],
+    ) -> Result<Option<(Vec<u8>, Compression)>, HeapError> {
+        let _ = (column, type_oid, bytes);
+        Ok(None)
+    }
+
+    /// Stores `bytes` for `column`, recording which codec was applied.
+    ///
+    /// The default ignores the column and codec and calls [`store`](Self::store).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the value cannot be stored.
+    fn store_column(
+        &mut self,
+        column: usize,
+        type_oid: u32,
+        bytes: &[u8],
+        compression: Compression,
+    ) -> Result<u64, HeapError> {
+        let _ = (column, compression);
+        self.store(type_oid, bytes)
+    }
 }
 
 /// Resolves an out-of-line value.
@@ -198,6 +240,7 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         | Datum::TsVector(_)
         | Datum::TsQuery(_)
         | Datum::Money(_)
+        | Datum::JsonPath(_)
         | Datum::Xml(_) => Err(HeapError::UnsupportedType(datum.type_oid())),
     }
 }
@@ -446,12 +489,21 @@ pub fn encode_tuple_external(
         if payload.len() > MAX_TUPLE_SIZE {
             return Err(HeapError::TooLarge);
         }
-        if payload.len() > threshold {
-            let toast_id = toast.store(type_oid, &payload)?;
-            let total_len = u32::try_from(payload.len()).map_err(|_| HeapError::TooLarge)?;
+        let compressed = toast.maybe_compress(index, type_oid, &payload)?;
+        let (chosen, compression) = match compressed {
+            Some((compressed, compression)) if compressed.len() < payload.len() => {
+                (compressed, compression)
+            }
+            _ => (payload, Compression::None),
+        };
+        if chosen.len() > threshold {
+            let toast_id = toast.store_column(index, type_oid, &chosen, compression)?;
+            let total_len = u32::try_from(chosen.len()).map_err(|_| HeapError::TooLarge)?;
             let mut pointer = Vec::with_capacity(EXTERNAL_POINTER_SIZE);
             pointer.extend_from_slice(&toast_id.to_le_bytes());
             pointer.extend_from_slice(&total_len.to_le_bytes());
+            pointer.push(compression.tag());
+            pointer.resize(EXTERNAL_POINTER_SIZE, 0);
             descriptors.push((
                 type_oid,
                 EXTERNAL_LENGTH_FLAG
@@ -459,9 +511,14 @@ pub fn encode_tuple_external(
             ));
             value_bytes.extend_from_slice(&pointer);
         } else {
-            let len = u32::try_from(payload.len()).map_err(|_| HeapError::TooLarge)?;
-            descriptors.push((type_oid, len));
-            value_bytes.extend_from_slice(&payload);
+            let len = u32::try_from(chosen.len()).map_err(|_| HeapError::TooLarge)?;
+            let flag = if compression == Compression::None {
+                0
+            } else {
+                COMPRESSED_LENGTH_FLAG
+            };
+            descriptors.push((type_oid, flag | len));
+            value_bytes.extend_from_slice(&chosen);
         }
         let aligned = align_up(value_bytes.len()).ok_or(HeapError::TooLarge)?;
         value_bytes.resize(aligned, 0);
@@ -627,8 +684,14 @@ pub fn decode_tuple_with(
             continue;
         }
         let external = length_field & EXTERNAL_LENGTH_FLAG != 0;
-        let length = usize::try_from(length_field & !EXTERNAL_LENGTH_FLAG)
-            .map_err(|_| HeapError::TooLarge)?;
+        let compressed = length_field & COMPRESSED_LENGTH_FLAG != 0;
+        if external && compressed {
+            return Err(corrupt(
+                "external attribute also carries the inline compression flag",
+            ));
+        }
+        let length =
+            usize::try_from(length_field & LENGTH_MASK).map_err(|_| HeapError::TooLarge)?;
         position = align_up(position).ok_or(HeapError::TooLarge)?;
         let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
         let payload = bytes
@@ -644,6 +707,7 @@ pub fn decode_tuple_with(
             }
             let toast_id = read_u64(payload, 0)?;
             let total_len = read_u32(payload, 8)?;
+            let compression = Compression::from_tag(payload[12])?;
             if total_len as usize > MAX_TUPLE_SIZE {
                 return Err(HeapError::TooLarge);
             }
@@ -651,23 +715,184 @@ pub fn decode_tuple_with(
             if fetched.len() != total_len as usize {
                 return Err(corrupt("toast reader returned the wrong number of bytes"));
             }
-            values.push(decode_datum(type_oid, &fetched)?);
+            let value = compression.decompress(&fetched)?;
+            values.push(decode_datum(type_oid, &value)?);
         } else {
-            values.push(decode_datum(type_oid, payload)?);
+            let value = if compressed {
+                Compression::Lz4.decompress(payload)?
+            } else {
+                payload.to_vec()
+            };
+            values.push(decode_datum(type_oid, &value)?);
         }
     }
     Ok((header, values))
 }
 
+/// Byte sizes of one encoded tuple.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TupleSizes {
+    /// Bytes stored inline in the heap tuple (including the header, null
+    /// bitmap, descriptors, inline values and external pointers).
+    pub inline: usize,
+    /// Total bytes stored out of line, summed over external attributes.
+    pub external: usize,
+    /// Inline plus external bytes.
+    pub total: usize,
+}
+
+/// Returns the inline, external and total sizes of an encoded tuple.
+///
+/// External attributes are not fetched: their recorded stored length is used.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed descriptors and
+/// [`HeapError::TooLarge`] for an overflowing size.
+pub fn tuple_sizes(bytes: &[u8]) -> Result<TupleSizes, HeapError> {
+    let attr_count = usize::from(validate_fixed(bytes)?);
+    let bitmap_len = attr_count.div_ceil(8);
+    let descriptors_start = TUPLE_HEADER_SIZE
+        .checked_add(bitmap_len)
+        .ok_or(HeapError::TooLarge)?;
+    let values_start = align_up(
+        descriptors_start
+            .checked_add(
+                attr_count
+                    .checked_mul(DESCRIPTOR_SIZE)
+                    .ok_or(HeapError::TooLarge)?,
+            )
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+    if values_start > bytes.len() {
+        return Err(corrupt(
+            "tuple attribute area starts past the end of the tuple",
+        ));
+    }
+    let mut external = 0usize;
+    let mut position = values_start;
+    for index in 0..attr_count {
+        let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
+        let type_oid = read_u32(bytes, descriptor)?;
+        let length_field = read_u32(bytes, descriptor + 4)?;
+        let is_null = bytes[TUPLE_HEADER_SIZE + index / 8] & (1 << (index % 8)) != 0;
+        if is_null {
+            if length_field != 0 || type_oid != OID_INVALID {
+                return Err(corrupt("null attribute carries a type OID or length"));
+            }
+            continue;
+        }
+        let is_external = length_field & EXTERNAL_LENGTH_FLAG != 0;
+        let length =
+            usize::try_from(length_field & LENGTH_MASK).map_err(|_| HeapError::TooLarge)?;
+        position = align_up(position).ok_or(HeapError::TooLarge)?;
+        let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
+        if bytes.get(position..end).is_none() {
+            return Err(corrupt("attribute payload runs past the end of the tuple"));
+        }
+        position = end;
+        if is_external {
+            if length != EXTERNAL_POINTER_SIZE {
+                return Err(corrupt("external attribute pointer has the wrong size"));
+            }
+            let total_len = read_u32(bytes, end - EXTERNAL_POINTER_SIZE + 8)?;
+            external = external
+                .checked_add(total_len as usize)
+                .ok_or(HeapError::TooLarge)?;
+        }
+    }
+    let total = bytes
+        .len()
+        .checked_add(external)
+        .ok_or(HeapError::TooLarge)?;
+    Ok(TupleSizes {
+        inline: bytes.len(),
+        external,
+        total,
+    })
+}
+
+/// Returns the toast ids referenced by a tuple's external attributes.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] for malformed descriptors.
+pub fn external_ids(bytes: &[u8]) -> Result<Vec<u64>, HeapError> {
+    let attr_count = usize::from(validate_fixed(bytes)?);
+    let bitmap_len = attr_count.div_ceil(8);
+    let descriptors_start = TUPLE_HEADER_SIZE
+        .checked_add(bitmap_len)
+        .ok_or(HeapError::TooLarge)?;
+    let values_start = align_up(
+        descriptors_start
+            .checked_add(
+                attr_count
+                    .checked_mul(DESCRIPTOR_SIZE)
+                    .ok_or(HeapError::TooLarge)?,
+            )
+            .ok_or(HeapError::TooLarge)?,
+    )
+    .ok_or(HeapError::TooLarge)?;
+    if values_start > bytes.len() {
+        return Err(corrupt(
+            "tuple attribute area starts past the end of the tuple",
+        ));
+    }
+    let mut ids = Vec::new();
+    let mut position = values_start;
+    for index in 0..attr_count {
+        let descriptor = descriptors_start + index * DESCRIPTOR_SIZE;
+        let type_oid = read_u32(bytes, descriptor)?;
+        let length_field = read_u32(bytes, descriptor + 4)?;
+        let is_null = bytes[TUPLE_HEADER_SIZE + index / 8] & (1 << (index % 8)) != 0;
+        if is_null {
+            if length_field != 0 || type_oid != OID_INVALID {
+                return Err(corrupt("null attribute carries a type OID or length"));
+            }
+            continue;
+        }
+        let is_external = length_field & EXTERNAL_LENGTH_FLAG != 0;
+        let length =
+            usize::try_from(length_field & LENGTH_MASK).map_err(|_| HeapError::TooLarge)?;
+        position = align_up(position).ok_or(HeapError::TooLarge)?;
+        let end = position.checked_add(length).ok_or(HeapError::TooLarge)?;
+        if bytes.get(position..end).is_none() {
+            return Err(corrupt("attribute payload runs past the end of the tuple"));
+        }
+        position = end;
+        if is_external {
+            if length != EXTERNAL_POINTER_SIZE {
+                return Err(corrupt("external attribute pointer has the wrong size"));
+            }
+            ids.push(read_u64(bytes, end - EXTERNAL_POINTER_SIZE)?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Returns the encoded payload size of a datum, or zero for null.
+///
+/// # Errors
+///
+/// Returns [`HeapError::UnsupportedType`] for an unrepresentable datum.
+pub fn attribute_size(datum: &Datum) -> Result<usize, HeapError> {
+    if datum.is_null() {
+        return Ok(0);
+    }
+    Ok(encode_datum(datum)?.1.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, MAX_ATTRIBUTES, MAX_TUPLE_SIZE,
-        TUPLE_HEADER_SIZE, TUPLE_MAGIC, ToastReader, ToastWriter, decode_header, decode_tuple,
-        decode_tuple_with, encode_tuple, encode_tuple_external, overwrite_ctid, overwrite_header,
-        tuple_ctid,
+        COMPRESSED_LENGTH_FLAG, EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, MAX_ATTRIBUTES,
+        MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, ToastReader, ToastWriter, attribute_size,
+        decode_header, decode_tuple, decode_tuple_with, encode_tuple, encode_tuple_external,
+        external_ids, overwrite_ctid, overwrite_header, tuple_ctid, tuple_sizes,
     };
     use crate::error::HeapError;
+    use crate::toast::Compression;
     use rusty_mvcc::{CommandId, HeapTupleHeader, TransactionId};
     use rusty_types::Datum;
     use rusty_types::datetime::{Date, Interval, Time, Timestamp};
@@ -902,6 +1127,64 @@ mod tests {
         }
     }
 
+    struct CompressingToast {
+        values: RefCell<BTreeMap<u64, Vec<u8>>>,
+        next: RefCell<u64>,
+        inline_columns: Vec<usize>,
+    }
+
+    impl CompressingToast {
+        fn new(inline_columns: Vec<usize>) -> Self {
+            Self {
+                values: RefCell::new(BTreeMap::new()),
+                next: RefCell::new(1),
+                inline_columns,
+            }
+        }
+    }
+
+    impl ToastWriter for CompressingToast {
+        fn store(&mut self, _type_oid: u32, bytes: &[u8]) -> Result<u64, HeapError> {
+            let mut next = self.next.borrow_mut();
+            let id = *next;
+            *next += 1;
+            self.values.borrow_mut().insert(id, bytes.to_vec());
+            Ok(id)
+        }
+
+        fn maybe_compress(
+            &mut self,
+            column: usize,
+            _type_oid: u32,
+            bytes: &[u8],
+        ) -> Result<Option<(Vec<u8>, Compression)>, HeapError> {
+            if !self.inline_columns.contains(&column) {
+                return Ok(None);
+            }
+            let compressed = Compression::Lz4.compress(bytes)?;
+            if compressed.len() < bytes.len() {
+                Ok(Some((compressed, Compression::Lz4)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    impl ToastReader for CompressingToast {
+        fn fetch(&self, toast_id: u64, total_len: u32) -> Result<Vec<u8>, HeapError> {
+            let value = self
+                .values
+                .borrow()
+                .get(&toast_id)
+                .cloned()
+                .ok_or_else(|| HeapError::Corrupt("missing toast value".into()))?;
+            if value.len() != total_len as usize {
+                return Err(HeapError::Corrupt("toast length mismatch".into()));
+            }
+            Ok(value)
+        }
+    }
+
     #[test]
     fn external_values_roundtrip_through_toast() {
         let mut toast = FakeToast::new();
@@ -992,6 +1275,79 @@ mod tests {
         assert_eq!(decoded, values);
         assert!(matches!(
             tuple_ctid(&bytes[..4]),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn inline_compressed_value_roundtrips() {
+        let mut toast = CompressingToast::new(vec![0]);
+        let text = "compress me ".repeat(200);
+        let bytes = encode_tuple_external(
+            &header(),
+            &[Datum::Text(text.clone())],
+            usize::MAX,
+            &mut toast,
+        )
+        .unwrap();
+        let descriptor = TUPLE_HEADER_SIZE + 1;
+        let length = u32::from_le_bytes(bytes[descriptor + 4..descriptor + 8].try_into().unwrap());
+        assert_ne!(length & COMPRESSED_LENGTH_FLAG, 0);
+        assert_eq!(length & EXTERNAL_LENGTH_FLAG, 0);
+        let (_, values) = decode_tuple_with(&bytes, &toast).unwrap();
+        assert_eq!(values, vec![Datum::Text(text)]);
+    }
+
+    #[test]
+    fn external_compressed_value_roundtrips() {
+        let mut toast = CompressingToast::new(vec![0]);
+        let text = "external and compressed ".repeat(200);
+        let bytes =
+            encode_tuple_external(&header(), &[Datum::Text(text.clone())], 1, &mut toast).unwrap();
+        let descriptor = TUPLE_HEADER_SIZE + 1;
+        let length = u32::from_le_bytes(bytes[descriptor + 4..descriptor + 8].try_into().unwrap());
+        assert_ne!(length & EXTERNAL_LENGTH_FLAG, 0);
+        let pointer = super::align_up(TUPLE_HEADER_SIZE + 1 + super::DESCRIPTOR_SIZE).unwrap();
+        assert_eq!(bytes[pointer + 12], Compression::Lz4.tag());
+        let (_, values) = decode_tuple_with(&bytes, &toast).unwrap();
+        assert_eq!(values, vec![Datum::Text(text)]);
+    }
+
+    #[test]
+    fn tuple_sizes_count_inline_and_external_bytes() {
+        let mut toast = FakeToast::new();
+        let values = vec![Datum::Text("x".repeat(200)), Datum::Int4(5)];
+        let bytes = encode_tuple_external(&header(), &values, 10, &mut toast).unwrap();
+        let sizes = tuple_sizes(&bytes).unwrap();
+        assert_eq!(sizes.inline, bytes.len());
+        assert!(sizes.external > 0);
+        assert_eq!(sizes.total, sizes.inline + sizes.external);
+        let ids = external_ids(&bytes).unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn attribute_size_matches_the_encoding() {
+        assert_eq!(attribute_size(&Datum::Null).unwrap(), 0);
+        assert_eq!(attribute_size(&Datum::Int4(7)).unwrap(), 4);
+        assert_eq!(attribute_size(&Datum::Int8(7)).unwrap(), 8);
+        assert_eq!(attribute_size(&Datum::Text("abc".into())).unwrap(), 3);
+        assert!(matches!(
+            attribute_size(&Datum::Array(vec![Datum::Int4(1)])),
+            Err(HeapError::UnsupportedType(0))
+        ));
+    }
+
+    #[test]
+    fn corrupt_inline_compressed_payload_is_rejected() {
+        let mut toast = CompressingToast::new(vec![0]);
+        let text = "corrupt me ".repeat(100);
+        let mut bytes =
+            encode_tuple_external(&header(), &[Datum::Text(text)], usize::MAX, &mut toast).unwrap();
+        let start = super::align_up(TUPLE_HEADER_SIZE + 1 + super::DESCRIPTOR_SIZE).unwrap();
+        bytes[start] ^= 0xFF;
+        assert!(matches!(
+            decode_tuple_with(&bytes, &toast),
             Err(HeapError::Corrupt(_))
         ));
     }

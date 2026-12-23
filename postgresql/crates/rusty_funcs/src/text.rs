@@ -4,6 +4,7 @@
 //! bytes, matching PostgreSQL's behavior in a UTF-8 database. `octet_length`
 //! and `starts_with` are the byte-oriented exceptions.
 
+use rusty_regex::Regex;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
 
@@ -96,6 +97,47 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         false,
         quote_nullable,
+    )?;
+    scalar(
+        registry,
+        "substr",
+        &[OID_TEXT, OID_INT4, OID_INT4],
+        OID_TEXT,
+        true,
+        substring,
+    )?;
+    scalar(registry, "substr", text_int, OID_TEXT, true, substring_from)?;
+    scalar(
+        registry,
+        "substring",
+        text_text_text,
+        OID_TEXT,
+        true,
+        substring_similar,
+    )?;
+    scalar(
+        registry,
+        "overlay",
+        &[OID_TEXT, OID_TEXT, OID_INT4],
+        OID_TEXT,
+        true,
+        overlay,
+    )?;
+    scalar(
+        registry,
+        "overlay",
+        &[OID_TEXT, OID_TEXT, OID_INT4, OID_INT4],
+        OID_TEXT,
+        true,
+        overlay_with_length,
+    )?;
+    scalar(
+        registry,
+        "translate",
+        text_text_text,
+        OID_TEXT,
+        true,
+        translate,
     )?;
     Ok(())
 }
@@ -523,12 +565,156 @@ pub(crate) fn quote_identifier(text: &str) -> String {
                 || character.is_ascii_digit()
                 || character == '_'
                 || character == '$'
-        });
+        })
+        && !is_keyword(text);
     if safe {
         text.to_owned()
     } else {
         format!("\"{}\"", text.replace('"', "\"\""))
     }
+}
+
+/// Whether a word is a SQL keyword that must be quoted as an identifier.
+///
+/// The list covers PostgreSQL's reserved words and the common non-reserved
+/// keywords that appear in SQL text.
+fn is_keyword(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "all",
+        "analyse",
+        "analyze",
+        "and",
+        "any",
+        "array",
+        "as",
+        "asc",
+        "asymmetric",
+        "authorization",
+        "between",
+        "bigint",
+        "binary",
+        "bit",
+        "boolean",
+        "both",
+        "case",
+        "cast",
+        "char",
+        "character",
+        "check",
+        "coalesce",
+        "collate",
+        "column",
+        "constraint",
+        "create",
+        "cross",
+        "current_catalog",
+        "current_date",
+        "current_role",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "dec",
+        "decimal",
+        "default",
+        "deferrable",
+        "desc",
+        "distinct",
+        "do",
+        "else",
+        "end",
+        "except",
+        "exists",
+        "extract",
+        "false",
+        "fetch",
+        "float",
+        "for",
+        "foreign",
+        "freeze",
+        "from",
+        "full",
+        "grant",
+        "group",
+        "having",
+        "ilike",
+        "in",
+        "initially",
+        "inner",
+        "inout",
+        "int",
+        "integer",
+        "intersect",
+        "into",
+        "is",
+        "isnull",
+        "join",
+        "lateral",
+        "leading",
+        "left",
+        "like",
+        "limit",
+        "localtime",
+        "localtimestamp",
+        "national",
+        "natural",
+        "nchar",
+        "none",
+        "not",
+        "notnull",
+        "null",
+        "nullif",
+        "numeric",
+        "offset",
+        "on",
+        "only",
+        "or",
+        "order",
+        "out",
+        "outer",
+        "overlaps",
+        "overlay",
+        "placing",
+        "position",
+        "precision",
+        "primary",
+        "real",
+        "references",
+        "returning",
+        "right",
+        "row",
+        "select",
+        "session_user",
+        "setof",
+        "similar",
+        "smallint",
+        "some",
+        "substring",
+        "symmetric",
+        "table",
+        "tablesample",
+        "then",
+        "time",
+        "timestamp",
+        "to",
+        "trailing",
+        "treat",
+        "trim",
+        "true",
+        "union",
+        "unique",
+        "user",
+        "using",
+        "values",
+        "varchar",
+        "variadic",
+        "verbose",
+        "when",
+        "where",
+        "window",
+        "with",
+    ];
+    KEYWORDS.binary_search(&word).is_ok()
 }
 
 /// `quote_literal(text)`.
@@ -553,4 +739,123 @@ fn quote_nullable(args: &[Datum]) -> Result<Datum, FuncError> {
         Some(Datum::Text(text)) => Datum::Text(quote_literal_text(text)),
         Some(other) => return Err(wrong_type("text", Some(other))),
     })
+}
+
+/// `substring(text similar pattern escape escape)`.
+fn substring_similar(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let escape = match text_arg(args, 2)? {
+        "" => None,
+        escape => {
+            let mut characters = escape.chars();
+            match (characters.next(), characters.next()) {
+                (Some(escape), None) => Some(escape),
+                _ => return Err(FuncError::InvalidArgument("invalid escape string".into())),
+            }
+        }
+    };
+    let source = similar_pattern_to_regex(pattern, escape)?;
+    let regex =
+        Regex::new(&source).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    match regex.captures(text) {
+        Some(captures) if captures.len() > 1 => Ok(captures
+            .get(1)
+            .map_or(Datum::Null, |group| Datum::Text(group.to_owned()))),
+        Some(captures) => Ok(captures
+            .get(0)
+            .map_or(Datum::Null, |group| Datum::Text(group.to_owned()))),
+        None => Ok(Datum::Null),
+    }
+}
+
+/// Translates a `SIMILAR TO` pattern to an unanchored regular expression.
+fn similar_pattern_to_regex(pattern: &str, escape: Option<char>) -> Result<String, FuncError> {
+    let mut out = String::new();
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        if Some(character) == escape {
+            match characters.next() {
+                Some(literal) => push_regex_escaped(&mut out, literal),
+                None => {
+                    return Err(FuncError::InvalidArgument(
+                        "pattern must not end with escape character".into(),
+                    ));
+                }
+            }
+        } else {
+            match character {
+                '%' => out.push_str(".*"),
+                '_' => out.push('.'),
+                '|' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' => out.push(character),
+                other => push_regex_escaped(&mut out, other),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Appends a character to a regex, escaping metacharacters.
+fn push_regex_escaped(out: &mut String, character: char) {
+    if matches!(
+        character,
+        '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+    ) {
+        out.push('\\');
+    }
+    out.push(character);
+}
+
+/// `overlay(text placing text from int)`.
+fn overlay(args: &[Datum]) -> Result<Datum, FuncError> {
+    overlay_impl(args, None)
+}
+
+/// `overlay(text placing text from int for int)`.
+fn overlay_with_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    overlay_impl(args, Some(int_arg(args, 3)?))
+}
+
+/// Replaces a span of `target` with `replacement`.
+fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError> {
+    let target = text_arg(args, 0)?;
+    let replacement = text_arg(args, 1)?;
+    let start = int_arg(args, 2)?;
+    if let Some(length) = length {
+        if length < 0 {
+            return Err(FuncError::InvalidArgument(
+                "negative substring length not allowed".into(),
+            ));
+        }
+    }
+    let characters: Vec<char> = target.chars().collect();
+    let start = usize::try_from(start.max(1) - 1).unwrap_or(usize::MAX);
+    let start = start.min(characters.len());
+    let span = length
+        .map(|length| usize::try_from(length).unwrap_or(usize::MAX))
+        .unwrap_or_else(|| replacement.chars().count());
+    let end = start.saturating_add(span).min(characters.len());
+    let mut out: String = characters[..start].iter().collect();
+    out.push_str(replacement);
+    out.extend(characters[end..].iter());
+    Ok(Datum::Text(out))
+}
+
+/// `translate(text, from, to)`.
+fn translate(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let from: Vec<char> = text_arg(args, 1)?.chars().collect();
+    let to: Vec<char> = text_arg(args, 2)?.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match from.iter().position(|candidate| *candidate == character) {
+            Some(index) => {
+                if let Some(replacement) = to.get(index) {
+                    out.push(*replacement);
+                }
+            }
+            None => out.push(character),
+        }
+    }
+    Ok(Datum::Text(out))
 }

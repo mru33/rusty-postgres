@@ -195,6 +195,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         engine: shared.engine(),
         txn: TxnContext {
             repeatable_read,
+            backend_pid,
             ..TxnContext::default()
         },
         state,
@@ -248,6 +249,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     // An open transaction is rolled back when the connection ends.
     if let Some(engine) = session.engine.clone() {
         let _ = engine.rollback(&mut session.txn);
+        let _ = engine.drop_temporary(session.state.backend_pid);
     }
 
     if session.state.gucs.get("log_connections") == Some("on") {
@@ -495,6 +497,33 @@ impl Session {
             };
             match outcome {
                 Ok(result) => encode_result(out, &result, true),
+                Err(error) => self.report_error(out, &error),
+            }
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
+        if let Some(target) = parse_reset(sql) {
+            let outcome = target.and_then(|target| match target {
+                Some(name) => self
+                    .state
+                    .gucs
+                    .reset(&name, GucSource::Session)
+                    .map_err(|error| error.to_db_error()),
+                None => {
+                    let names: Vec<String> = self
+                        .state
+                        .gucs
+                        .settings()
+                        .map(|(name, _)| name.to_owned())
+                        .collect();
+                    for name in names {
+                        let _ = self.state.gucs.reset(&name, GucSource::Session);
+                    }
+                    Ok(())
+                }
+            });
+            match outcome {
+                Ok(()) => out.extend(command_complete("RESET")),
                 Err(error) => self.report_error(out, &error),
             }
             out.extend(ready_for_query(self.state.tx_status));
@@ -987,6 +1016,26 @@ fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
     Some(Ok(target))
 }
 
+/// Parses `RESET name` and `RESET ALL`, which the SQL parser does not model.
+fn parse_reset(sql: &str) -> Option<Result<Option<String>, DbError>> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("reset") {
+        return None;
+    }
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        return Some(Err(DbError::new(
+            sqlstate::SYNTAX_ERROR,
+            "RESET requires a parameter name or ALL",
+        )));
+    }
+    if rest.len() == 1 && rest[0].eq_ignore_ascii_case("all") {
+        return Some(Ok(None));
+    }
+    Some(Ok(Some(rest.join(" "))))
+}
+
 /// Whether `Describe` should ask the engine for the statement's row shape.
 fn engine_describes(statement: &Statement) -> bool {
     matches!(
@@ -998,7 +1047,12 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Explain(_)
             | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
-    ) || matches!(statement, Statement::Drop(drop) if drop.object_type == rusty_sql::ast::DropObjectType::Index)
+            | Statement::AlterTable(_)
+            | Statement::Truncate(_)
+            | Statement::Vacuum(_)
+            | Statement::Analyze(_)
+            | Statement::Comment(_)
+    ) || matches!(statement, Statement::Drop(_))
 }
 
 /// Whether a statement needs the storage engine instead of the constant
@@ -1010,8 +1064,13 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::Insert(_)
         | Statement::Update(_)
         | Statement::Delete(_)
-        | Statement::Explain(_) => true,
-        Statement::Drop(drop) => drop.object_type == rusty_sql::ast::DropObjectType::Index,
+        | Statement::Explain(_)
+        | Statement::AlterTable(_)
+        | Statement::Truncate(_)
+        | Statement::Vacuum(_)
+        | Statement::Analyze(_)
+        | Statement::Comment(_) => true,
+        Statement::Drop(_) => true,
         Statement::Select(select) => select_needs_engine(select),
         _ => false,
     }

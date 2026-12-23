@@ -45,6 +45,32 @@ pub enum AggregateKind {
     ArrayAgg,
     /// `range_agg(range_or_multirange)`: merges ranges into a multirange.
     RangeAgg,
+    /// `stddev(expr)`: sample standard deviation.
+    Stddev,
+    /// `stddev_pop(expr)`: population standard deviation.
+    StddevPop,
+    /// `variance(expr)`: sample variance.
+    Variance,
+    /// `var_pop(expr)`: population variance.
+    VarPop,
+    /// `corr(y, x)`: correlation coefficient.
+    Corr,
+    /// `covar_pop(y, x)`: population covariance.
+    CovarPop,
+    /// `covar_samp(y, x)`: sample covariance.
+    CovarSamp,
+    /// `percentile_cont(fraction)`: interpolated percentile.
+    PercentileCont,
+    /// `percentile_disc(fraction)`: first value at or above the fraction.
+    PercentileDisc,
+    /// `mode()`: the most frequent value.
+    Mode,
+    /// `bit_and(expr)`: bitwise AND of integer values.
+    BitAnd,
+    /// `bit_or(expr)`: bitwise OR of integer values.
+    BitOr,
+    /// `json_agg(expr)`: collects values into a JSON array.
+    JsonAgg,
 }
 
 /// Registers the built-in aggregates.
@@ -220,6 +246,157 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         AggregateKind::StringAgg,
     )?;
+    aggregate(
+        registry,
+        "stddev",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::Stddev,
+    )?;
+    aggregate(
+        registry,
+        "stddev",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::Stddev,
+    )?;
+    aggregate(
+        registry,
+        "stddev_pop",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::StddevPop,
+    )?;
+    aggregate(
+        registry,
+        "stddev_pop",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::StddevPop,
+    )?;
+    aggregate(
+        registry,
+        "variance",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::Variance,
+    )?;
+    aggregate(
+        registry,
+        "variance",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::Variance,
+    )?;
+    aggregate(
+        registry,
+        "var_pop",
+        &[OID_NUMERIC],
+        OID_NUMERIC,
+        true,
+        AggregateKind::VarPop,
+    )?;
+    aggregate(
+        registry,
+        "var_pop",
+        &[OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::VarPop,
+    )?;
+    for (name, kind) in [
+        ("corr", AggregateKind::Corr),
+        ("covar_pop", AggregateKind::CovarPop),
+        ("covar_samp", AggregateKind::CovarSamp),
+    ] {
+        registry.register_builtin(
+            name,
+            &[OID_FLOAT8, OID_FLOAT8],
+            OID_FLOAT8,
+            FunctionKind::Aggregate,
+            Volatility::Immutable,
+            true,
+            Implementation::Aggregate(kind),
+        )?;
+    }
+    aggregate(
+        registry,
+        "percentile_cont",
+        &[OID_ANY, OID_FLOAT8],
+        OID_FLOAT8,
+        true,
+        AggregateKind::PercentileCont,
+    )?;
+    aggregate(
+        registry,
+        "percentile_disc",
+        &[OID_ANY, OID_FLOAT8],
+        OID_ANY,
+        true,
+        AggregateKind::PercentileDisc,
+    )?;
+    aggregate(
+        registry,
+        "mode",
+        &[OID_ANY],
+        OID_ANY,
+        true,
+        AggregateKind::Mode,
+    )?;
+    aggregate(
+        registry,
+        "every",
+        &[OID_BOOL],
+        OID_BOOL,
+        true,
+        AggregateKind::BoolAnd,
+    )?;
+    aggregate(
+        registry,
+        "bit_and",
+        &[OID_INT4],
+        OID_INT4,
+        true,
+        AggregateKind::BitAnd,
+    )?;
+    aggregate(
+        registry,
+        "bit_and",
+        &[OID_INT8],
+        OID_INT8,
+        true,
+        AggregateKind::BitAnd,
+    )?;
+    aggregate(
+        registry,
+        "bit_or",
+        &[OID_INT4],
+        OID_INT4,
+        true,
+        AggregateKind::BitOr,
+    )?;
+    aggregate(
+        registry,
+        "bit_or",
+        &[OID_INT8],
+        OID_INT8,
+        true,
+        AggregateKind::BitOr,
+    )?;
+    aggregate(
+        registry,
+        "json_agg",
+        &[OID_ANY],
+        rusty_types::oid::OID_JSON,
+        false,
+        AggregateKind::JsonAgg,
+    )?;
     Ok(())
 }
 
@@ -261,6 +438,23 @@ enum State {
     Array(Vec<Datum>),
     /// Merged ranges, typed by the first input.
     Range(Option<RangeAccumulator>),
+    /// Numeric samples for statistics aggregates.
+    Statistic {
+        values: Vec<f64>,
+        pairs: Vec<(f64, f64)>,
+        floating: bool,
+    },
+    /// Sorted-at-finalize values for percentile aggregates.
+    Percentile {
+        values: Vec<Datum>,
+        fraction: Option<f64>,
+    },
+    /// Value frequencies for `mode`.
+    Mode(Vec<(Datum, usize)>),
+    /// Bitwise accumulator.
+    Bits { value: Option<i64>, wide: bool },
+    /// Collected JSON values for `json_agg`.
+    Json(Vec<rusty_types::json::JsonValue>),
 }
 
 /// The typed multirange being built by `range_agg`.
@@ -308,6 +502,27 @@ impl AggregateState {
             AggregateKind::JsonbAgg => State::Jsonb(Vec::new()),
             AggregateKind::ArrayAgg => State::Array(Vec::new()),
             AggregateKind::RangeAgg => State::Range(None),
+            AggregateKind::Stddev
+            | AggregateKind::StddevPop
+            | AggregateKind::Variance
+            | AggregateKind::VarPop
+            | AggregateKind::Corr
+            | AggregateKind::CovarPop
+            | AggregateKind::CovarSamp => State::Statistic {
+                values: Vec::new(),
+                pairs: Vec::new(),
+                floating: false,
+            },
+            AggregateKind::PercentileCont | AggregateKind::PercentileDisc => State::Percentile {
+                values: Vec::new(),
+                fraction: None,
+            },
+            AggregateKind::Mode => State::Mode(Vec::new()),
+            AggregateKind::BitAnd | AggregateKind::BitOr => State::Bits {
+                value: None,
+                wide: false,
+            },
+            AggregateKind::JsonAgg => State::Json(Vec::new()),
         };
         Self { kind, state }
     }
@@ -431,6 +646,92 @@ impl AggregateState {
                     crate::range::extend_accumulator(accumulator, value)?;
                 }
             }
+            State::Statistic {
+                values,
+                pairs,
+                floating,
+            } => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if value.is_null() {
+                    return Ok(());
+                }
+                if matches!(value, Datum::Float4(_) | Datum::Float8(_)) {
+                    *floating = true;
+                }
+                let number = datum_as_f64(value)?;
+                if matches!(
+                    kind,
+                    AggregateKind::Corr | AggregateKind::CovarPop | AggregateKind::CovarSamp
+                ) {
+                    let other = args
+                        .get(1)
+                        .ok_or_else(|| missing_argument("second value"))?;
+                    if other.is_null() {
+                        return Ok(());
+                    }
+                    pairs.push((number, datum_as_f64(other)?));
+                } else {
+                    values.push(number);
+                }
+            }
+            State::Percentile { values, fraction } => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if value.is_null() {
+                    return Ok(());
+                }
+                let requested = args.get(1).ok_or_else(|| missing_argument("fraction"))?;
+                if requested.is_null() {
+                    return Ok(());
+                }
+                let requested = datum_as_f64(requested)?;
+                if !(0.0..=1.0).contains(&requested) {
+                    return Err(FuncError::InvalidArgument(format!(
+                        "percentile value {requested} is not between 0 and 1"
+                    )));
+                }
+                *fraction = Some(requested);
+                values.push(value.clone());
+            }
+            State::Mode(counts) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if value.is_null() {
+                    return Ok(());
+                }
+                match counts.iter_mut().find(|(existing, _)| existing == value) {
+                    Some((_, count)) => *count += 1,
+                    None => counts.push((value.clone(), 1)),
+                }
+            }
+            State::Bits {
+                value: current,
+                wide,
+            } => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                let (number, is_wide) = match value {
+                    Datum::Null => return Ok(()),
+                    Datum::Int4(value) => (i64::from(*value), false),
+                    Datum::Int8(value) => (*value, true),
+                    other => return Err(wrong_type("integer", other)),
+                };
+                *wide |= is_wide;
+                *current = Some(match (*current, kind) {
+                    (Some(previous), AggregateKind::BitOr) => previous | number,
+                    (Some(previous), _) => previous & number,
+                    (None, _) => number,
+                });
+            }
+            State::Json(values) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                let json = rusty_types::jsonb::to_jsonb(value).map_err(|error| match error {
+                    rusty_types::JsonError::Unsupported => {
+                        FuncError::Unsupported("jsonb number is outside the supported range".into())
+                    }
+                    _ => FuncError::InvalidArgument(format!(
+                        "invalid input syntax for type json: \"{value}\""
+                    )),
+                })?;
+                values.push(json.into_value());
+            }
         }
         Ok(())
     }
@@ -508,8 +809,202 @@ impl AggregateState {
                     rusty_types::range::MultirangeDatum::Timestamp(ranges),
                 )),
             }),
+            State::Statistic {
+                values,
+                pairs,
+                floating,
+            } => finalize_statistic(kind, &values, &pairs, floating),
+            State::Percentile {
+                mut values,
+                fraction,
+            } => finalize_percentile(kind, &mut values, fraction),
+            State::Mode(counts) => {
+                let mut best: Option<(Datum, usize)> = None;
+                for (value, count) in counts {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, best_count)| count > *best_count)
+                    {
+                        best = Some((value, count));
+                    }
+                }
+                Ok(best.map_or(Datum::Null, |(value, _)| value))
+            }
+            State::Bits { value, wide } => Ok(match value {
+                None => Datum::Null,
+                Some(value) if wide => Datum::Int8(value),
+                Some(value) => Datum::Int4(value as i32),
+            }),
+            State::Json(values) => {
+                if values.is_empty() {
+                    Ok(Datum::Null)
+                } else {
+                    Ok(Datum::Json(
+                        rusty_types::json::JsonValue::Array(values).to_string(),
+                    ))
+                }
+            }
         }
     }
+}
+
+/// Converts a numeric-family datum to `f64` for statistical aggregates.
+fn datum_as_f64(value: &Datum) -> Result<f64, FuncError> {
+    match value {
+        Datum::Int2(value) => Ok(f64::from(*value)),
+        Datum::Int4(value) => Ok(f64::from(*value)),
+        Datum::Int8(value) => Ok(*value as f64),
+        Datum::Float4(value) => Ok(f64::from(*value)),
+        Datum::Float8(value) => Ok(*value),
+        Datum::Numeric(value) => Ok(value.to_string().parse().unwrap_or(f64::NAN)),
+        other => Err(wrong_type("numeric", other)),
+    }
+}
+
+/// Renders a statistical result: `numeric` for exact inputs, `float8` for
+/// floating-point inputs.
+fn statistic_result(value: f64, floating: bool) -> Datum {
+    if floating {
+        return Datum::Float8(value);
+    }
+    Numeric::parse(&format!("{value:.16}"))
+        .map(Datum::Numeric)
+        .unwrap_or(Datum::Float8(value))
+}
+
+/// Finalizes a statistical aggregate.
+fn finalize_statistic(
+    kind: AggregateKind,
+    values: &[f64],
+    pairs: &[(f64, f64)],
+    floating: bool,
+) -> Result<Datum, FuncError> {
+    let result = match kind {
+        AggregateKind::Variance | AggregateKind::Stddev => {
+            if values.len() < 2 {
+                return Ok(Datum::Null);
+            }
+            let variance = sample_variance(values);
+            if kind == AggregateKind::Stddev {
+                variance.sqrt()
+            } else {
+                variance
+            }
+        }
+        AggregateKind::VarPop | AggregateKind::StddevPop => {
+            if values.is_empty() {
+                return Ok(Datum::Null);
+            }
+            let variance = population_variance(values);
+            if kind == AggregateKind::StddevPop {
+                variance.sqrt()
+            } else {
+                variance
+            }
+        }
+        AggregateKind::CovarPop => {
+            if pairs.is_empty() {
+                return Ok(Datum::Null);
+            }
+            covariance(pairs, false)
+        }
+        AggregateKind::CovarSamp => {
+            if pairs.len() < 2 {
+                return Ok(Datum::Null);
+            }
+            covariance(pairs, true)
+        }
+        AggregateKind::Corr => {
+            if pairs.len() < 2 {
+                return Ok(Datum::Null);
+            }
+            let xx = population_variance(&pairs.iter().map(|(_, x)| *x).collect::<Vec<_>>());
+            let yy = population_variance(&pairs.iter().map(|(y, _)| *y).collect::<Vec<_>>());
+            covariance(pairs, false) / (xx.sqrt() * yy.sqrt())
+        }
+        _ => return Ok(Datum::Null),
+    };
+    Ok(statistic_result(result, floating))
+}
+
+/// Arithmetic mean.
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Population variance.
+fn population_variance(values: &[f64]) -> f64 {
+    let mean = mean(values);
+    values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / values.len() as f64
+}
+
+/// Sample variance.
+fn sample_variance(values: &[f64]) -> f64 {
+    let mean = mean(values);
+    values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / (values.len() as f64 - 1.0)
+}
+
+/// Covariance of pairs, population or sample.
+fn covariance(pairs: &[(f64, f64)], sample: bool) -> f64 {
+    let mean_y = pairs.iter().map(|(y, _)| *y).sum::<f64>() / pairs.len() as f64;
+    let mean_x = pairs.iter().map(|(_, x)| *x).sum::<f64>() / pairs.len() as f64;
+    let total: f64 = pairs.iter().map(|(y, x)| (y - mean_y) * (x - mean_x)).sum();
+    if sample {
+        total / (pairs.len() as f64 - 1.0)
+    } else {
+        total / pairs.len() as f64
+    }
+}
+
+/// Finalizes a percentile aggregate.
+fn finalize_percentile(
+    kind: AggregateKind,
+    values: &mut Vec<Datum>,
+    fraction: Option<f64>,
+) -> Result<Datum, FuncError> {
+    let Some(fraction) = fraction else {
+        return Ok(Datum::Null);
+    };
+    values.retain(|value| !value.is_null());
+    if values.is_empty() {
+        return Ok(Datum::Null);
+    }
+    let mut failure = None;
+    values.sort_by(|left, right| match compare_values(left, right) {
+        Ok(ordering) => ordering,
+        Err(error) => {
+            failure = Some(error);
+            Ordering::Equal
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let length = values.len();
+    if kind == AggregateKind::PercentileDisc {
+        let index = ((fraction * length as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(length - 1);
+        return Ok(values[index].clone());
+    }
+    let position = fraction * (length - 1) as f64;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    let low = datum_as_f64(&values[lower])?;
+    let high = datum_as_f64(&values[upper])?;
+    let weight = position - lower as f64;
+    Ok(Datum::Float8(low + (high - low) * weight))
 }
 
 /// Finalizes an `avg` from its sum and count.

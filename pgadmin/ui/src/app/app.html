@@ -58,6 +58,26 @@
           <span class="nav-icon" aria-hidden="true">⛁</span>
           Connections
         </a>
+        @if (session.isAdmin()) {
+          <a
+            routerLink="/users"
+            routerLinkActive="active"
+            #usersLink="routerLinkActive"
+            [attr.aria-current]="usersLink.isActive ? 'page' : null"
+          >
+            <span class="nav-icon" aria-hidden="true">♟</span>
+            Users
+          </a>
+          <a
+            routerLink="/audit"
+            routerLinkActive="active"
+            #auditLink="routerLinkActive"
+            [attr.aria-current]="auditLink.isActive ? 'page' : null"
+          >
+            <span class="nav-icon" aria-hidden="true">☰</span>
+            Audit log
+          </a>
+        }
         <a
           routerLink="/settings"
           routerLinkActive="active"
@@ -112,6 +132,7 @@
         </nav>
 
         <div class="session">
+          <span class="role-badge" [attr.data-role]="session.role()">{{ session.role() }}</span>
           <span class="user">{{ session.username() }}</span>
           <button
             type="button"

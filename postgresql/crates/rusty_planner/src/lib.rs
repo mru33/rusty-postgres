@@ -46,5 +46,6 @@ pub use query::{
     AggregateExpr, AnyAllQuantifier, Assignment, Const, ConstValue, CreateColumn, CreateTableQuery,
     DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType, Query,
     RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery, Var,
+    WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
 };
 pub use rewrite::{RewriteOutcome, rewrite};

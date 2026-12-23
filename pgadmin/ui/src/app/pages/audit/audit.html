@@ -1,0 +1,130 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Audit log</h1>
+      <p class="subtitle">
+        Admin-only record of logins, profile changes and user administration.
+      </p>
+    </div>
+    <div class="head-actions">
+      <label class="auto">
+        <input #auto type="checkbox" [checked]="autoRefresh()" (change)="autoRefresh.set(auto.checked)" />
+        <span>Auto-refresh ({{ settings.autoRefreshSeconds() }}s)</span>
+      </label>
+      <button type="button" (click)="store.load()" [disabled]="store.loading()">
+        {{ store.loading() ? 'Loading…' : 'Refresh' }}
+      </button>
+    </div>
+  </header>
+
+  @if (store.error(); as error) {
+    <div class="banner error" role="alert">
+      {{ error.message }}
+      @if (error.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+      }
+    </div>
+  }
+
+  <section class="filters" aria-label="Audit filters">
+    <label>
+      <span>Event class</span>
+      <select #classSelect [value]="store.eventClass()" (change)="store.eventClass.set(classSelect.value)">
+        @for (eventClass of store.eventClasses(); track eventClass) {
+          <option [value]="eventClass">
+            {{ eventClass === 'all' ? 'All events' : eventClass }}
+          </option>
+        }
+      </select>
+    </label>
+
+    <label>
+      <span>User / target</span>
+      <input #userInput type="search" [value]="store.userFilter()" (input)="store.userFilter.set(userInput.value)" placeholder="alice" />
+    </label>
+
+    <label>
+      <span>From</span>
+      <input #fromInput type="datetime-local" [value]="store.from()" (input)="store.from.set(fromInput.value)" />
+    </label>
+
+    <label>
+      <span>To</span>
+      <input #toInput type="datetime-local" [value]="store.to()" (input)="store.to.set(toInput.value)" />
+    </label>
+
+    <div class="filter-actions">
+      <button type="button" class="secondary" (click)="store.clearFilters()">Clear filters</button>
+      <button type="button" class="secondary" (click)="exportCsv()" [disabled]="store.filteredEntries().length === 0">
+        Export CSV
+      </button>
+    </div>
+  </section>
+
+  <div class="table-wrap">
+    <table>
+      <caption class="sr-only">Audit entries</caption>
+      <thead>
+        <tr>
+          <th scope="col">Time</th>
+          <th scope="col">Actor</th>
+          <th scope="col">Event</th>
+          <th scope="col">Target</th>
+          <th scope="col">Outcome</th>
+          <th scope="col">Detail</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (entry of store.filteredEntries(); track entry.id) {
+          <tr>
+            <td class="nowrap">{{ time(entry.at) }}</td>
+            <td>
+              {{ entry.actor_name ?? '—' }}
+              @if (entry.actor_id !== null) {
+                <span class="muted">#{{ entry.actor_id }}</span>
+              }
+            </td>
+            <td>
+              <span class="event-class">{{ eventClass(entry.action) }}</span>
+              <code>{{ entry.action }}</code>
+            </td>
+            <td>{{ entry.target ?? '—' }}</td>
+            <td>
+              <span class="outcome" [attr.data-outcome]="entry.outcome">{{ entry.outcome }}</span>
+            </td>
+            <td class="detail">{{ entry.detail ?? '—' }}</td>
+          </tr>
+        } @empty {
+          <tr>
+            <td colspan="6" class="empty">
+              @if (store.loading()) {
+                Loading audit entries…
+              } @else {
+                No entries match the current filters on this page.
+              }
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <footer class="pager">
+    <span>
+      {{ store.filteredEntries().length }} shown · server total {{ store.total() }}
+      · page {{ store.page() }} / {{ store.pageCount() }}
+    </span>
+    <div class="pager-buttons">
+      <button type="button" (click)="store.previousPage()" [disabled]="store.offset() === 0 || store.loading()">
+        Previous
+      </button>
+      <button
+        type="button"
+        (click)="store.nextPage()"
+        [disabled]="store.offset() + store.limit() >= store.total() || store.loading()"
+      >
+        Next
+      </button>
+    </div>
+  </footer>
+</section>

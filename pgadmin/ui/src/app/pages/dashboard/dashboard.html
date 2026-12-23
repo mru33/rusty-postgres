@@ -52,4 +52,51 @@
       </article>
     }
   </div>
+
+  <section class="metrics" aria-labelledby="metrics-title">
+    <header class="metrics-head">
+      <h2 id="metrics-title">Metrics</h2>
+      <span class="metrics-source"><code>/metrics</code> · Prometheus text</span>
+    </header>
+
+    @if (metricsError(); as failure) {
+      <div class="error" role="alert">
+        <span>{{ failure.message }}</span>
+        @if (failure.sqlstate) {
+          <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
+        }
+      </div>
+    }
+
+    <div class="metric-grid">
+      @for (card of metricCards(); track card.label) {
+        <article class="metric-card">
+          <h3>{{ card.label }}</h3>
+          <p class="metric-value">{{ card.value }}</p>
+          <svg
+            class="spark"
+            viewBox="0 0 120 32"
+            preserveAspectRatio="none"
+            role="img"
+            [attr.aria-label]="card.label + ' trend'"
+          >
+            <path [attr.d]="card.path" />
+          </svg>
+        </article>
+      }
+    </div>
+
+    @if (histogramBars().length > 0) {
+      <div class="histogram">
+        <h3>HTTP request duration (cumulative buckets)</h3>
+        <svg viewBox="0 0 260 54" role="img" aria-label="HTTP request duration histogram">
+          @for (bar of histogramBars(); track bar.le) {
+            <rect [attr.x]="bar.x" [attr.y]="bar.y" [attr.width]="bar.width" [attr.height]="bar.height" rx="1">
+              <title>{{ bar.le }}s: {{ bar.count }}</title>
+            </rect>
+          }
+        </svg>
+      </div>
+    }
+  </section>
 </section>

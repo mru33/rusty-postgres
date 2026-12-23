@@ -920,25 +920,35 @@ impl ExecNode for PassThroughNode {
     }
 }
 
-/// Compiles the planner's structural [`WindowAggPlan`].
+/// Compiles the planner's [`WindowAggPlan`] into the window operator.
 ///
-/// The plan carries partitioning and ordering but no window function list, so
-/// it can only be executed as a schema-preserving pass-through. Rich window
-/// expressions run through [`crate::Executor::execute_window`].
+/// Each planner function becomes a [`crate::WindowExpr`] over the node's
+/// partition keys and order keys, with its own frame. Functions sharing a
+/// specification reuse the operator's sorted input.
 pub(crate) fn compile_window_agg(
     compiler: &Compiler,
     node: &WindowAggPlan,
 ) -> Result<Box<dyn ExecNode>, ExecError> {
-    let input = compiler.compile_plan(&node.input)?;
-    if input.schema().len() != node.schema.len() {
-        return Err(ExecError::Unsupported(
-            "planner WindowAgg has no window function list to compute extra columns".into(),
-        ));
+    if node.functions.is_empty() {
+        let input = compiler.compile_plan(&node.input)?;
+        return Ok(Box::new(PassThroughNode {
+            schema: node.schema.clone(),
+            input,
+        }));
     }
-    Ok(Box::new(PassThroughNode {
-        schema: node.schema.clone(),
-        input,
-    }))
+    let input_width = node.input.schema().len();
+    let mut windows = Vec::with_capacity(node.functions.len());
+    for (index, function) in node.functions.iter().enumerate() {
+        let frame = super::window::from_planner_frame(compiler, &function.frame)?;
+        let spec = super::window::WindowSpec::new(node.partition_by.clone(), node.order_by.clone())
+            .with_frame(frame);
+        let name = node
+            .schema
+            .get(input_width + index)
+            .map_or_else(|| function.name.clone(), |column| column.name.clone());
+        windows.push(super::window::from_planner_function(function, name, spec)?);
+    }
+    super::window::compile(compiler, &node.input, &windows)
 }
 
 /// Rejects `CREATE TABLE` at execution time: it is a catalog and storage

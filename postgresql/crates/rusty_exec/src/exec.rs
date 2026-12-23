@@ -612,6 +612,11 @@ impl Compiler<'_> {
             Plan::Insert(node) => operators::dml::compile_insert(self, node),
             Plan::Update(node) => operators::dml::compile_update(self, node),
             Plan::Delete(node) => operators::dml::compile_delete(self, node),
+            #[allow(unreachable_patterns)]
+            other => Err(ExecError::Unsupported(format!(
+                "plan node {} is not executable",
+                other.node_name()
+            ))),
         }
     }
 
@@ -828,11 +833,16 @@ impl Compiler<'_> {
             )),
             Plan::Result(_) => Ok(Layout::empty()),
             Plan::Values(node) => Ok(Layout::from_columns(&node.schema)),
-            Plan::WindowAgg(node) => self.layout_of(&node.input),
+            Plan::WindowAgg(node) => Ok(Layout::from_scan(1, &node.schema)),
             Plan::CreateTable(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Update(node) => self.layout_of(&node.input),
             Plan::Delete(node) => self.layout_of(&node.input),
+            #[allow(unreachable_patterns)]
+            other => Err(ExecError::Unsupported(format!(
+                "plan node {} is not executable",
+                other.node_name()
+            ))),
         }
     }
 

@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use rusty_client::{Client, ClientOptions};
+use rusty_dump::DumpError;
 use rusty_dump::archive;
 use rusty_dump::cli::{ConnectionParams, RestoreOptions};
 use rusty_dump::files;
@@ -24,6 +25,7 @@ Options:
   -t, --table=NAME         restore only matching tables (repeatable)
       --section=SECTION    restore pre-data, data or post-data (repeatable)
   -j, --jobs=NUM           parallel restore workers (directory format)
+  -1, --single-transaction restore as one transaction
   -s, --schema-only        restore schema objects only
   -a, --data-only          restore data and sequence values only
   -c, --clean              emit drop statements first
@@ -68,12 +70,15 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pg_restore: error: {error}");
+            if let Some(code) = error.sqlstate() {
+                eprintln!("pg_restore: SQLSTATE {code}");
+            }
             ExitCode::from(1)
         }
     }
 }
 
-fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
+fn run(options: &RestoreOptions) -> Result<(), DumpError> {
     let settings = RestoreSettings {
         tables: options.tables.clone(),
         sections: options.sections.clone(),
@@ -84,6 +89,7 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
         clean: options.clean,
         if_exists: options.if_exists,
         create: options.create,
+        single_transaction: options.single_transaction,
     };
     let input = read_input(options)?;
 
@@ -97,7 +103,9 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
         }
         if options.connection.database.is_some() {
             if options.create {
-                return Err("--create with --dbname is not supported; emit SQL instead".into());
+                return Err(DumpError::Unsupported(
+                    "--create with --dbname; emit SQL instead".to_owned(),
+                ));
             }
             let params = options.connection.resolve(|name| std::env::var(name).ok());
             restore::restore_directory(path, &settings, options.jobs.max(1), || {
@@ -119,15 +127,19 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
     let plain = !archive::is_archive(&input) && !files::is_tar(&input);
     if plain {
         if options.list {
-            return Err("--list requires an archive".into());
+            return Err(DumpError::InvalidOption(
+                "--list requires an archive".to_owned(),
+            ));
         }
         if !options.tables.is_empty() || !options.sections.is_empty() {
-            return Err("--table and --section filtering require an archive".into());
+            return Err(DumpError::InvalidOption(
+                "--table and --section filtering require an archive".to_owned(),
+            ));
         }
         if options.connection.database.is_some() {
-            return Err(
-                "plain SQL input cannot be restored with --dbname; pipe it into psql".into(),
-            );
+            return Err(DumpError::Unsupported(
+                "plain SQL input with --dbname; pipe it into psql".to_owned(),
+            ));
         }
         let mut out = output(options)?;
         out.write_all(&input)?;
@@ -155,9 +167,15 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
 
     if options.connection.database.is_some() {
         let params = options.connection.resolve(|name| std::env::var(name).ok());
-        let mut client = Client::connect(client_options(&params))?;
-        restore::restore_through_client(&mut client, &archive, &settings)?;
-        client.close()?;
+        if options.jobs > 1 {
+            restore::restore_archive_parallel(&archive, &settings, options.jobs, || {
+                Client::connect(client_options(&params)).map_err(DumpError::from)
+            })?;
+        } else {
+            let mut client = Client::connect(client_options(&params))?;
+            restore::restore_through_client(&mut client, &archive, &settings)?;
+            client.close()?;
+        }
     } else {
         let mut out = output(options)?;
         restore::restore_archive(&mut out, &archive, &settings)?;
@@ -183,7 +201,7 @@ enum Input {
     Directory(std::path::PathBuf),
 }
 
-fn read_input(options: &RestoreOptions) -> Result<Input, Box<dyn std::error::Error>> {
+fn read_input(options: &RestoreOptions) -> Result<Input, DumpError> {
     match options.input.as_deref() {
         None => {
             let mut bytes = Vec::new();
@@ -200,7 +218,7 @@ fn read_input(options: &RestoreOptions) -> Result<Input, Box<dyn std::error::Err
     }
 }
 
-fn output(options: &RestoreOptions) -> Result<Box<dyn Write>, Box<dyn std::error::Error>> {
+fn output(options: &RestoreOptions) -> Result<Box<dyn Write>, DumpError> {
     Ok(match &options.file {
         Some(path) => Box::new(File::create(path)?),
         None => Box::new(io::stdout().lock()),

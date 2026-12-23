@@ -435,6 +435,8 @@ pub struct RestoreOptions {
     pub create: bool,
     /// `-j`/`--jobs`, the number of parallel restore workers.
     pub jobs: usize,
+    /// `-1`/`--single-transaction`.
+    pub single_transaction: bool,
     /// `--help`.
     pub help: bool,
     /// `--version`.
@@ -499,6 +501,11 @@ impl RestoreOptions {
                 "option --if-exists requires option -c/--clean",
             ));
         }
+        if self.single_transaction && self.jobs > 1 {
+            return Err(CliError::Conflict(
+                "options -1/--single-transaction and -j/--jobs cannot be used together",
+            ));
+        }
         Ok(())
     }
 
@@ -542,6 +549,10 @@ impl RestoreOptions {
             "jobs" => {
                 let value = take_value(inline, arguments, index, &option)?;
                 self.jobs = parse_jobs(&option, &value)?;
+            }
+            "single-transaction" => {
+                reject_inline(inline, &option)?;
+                self.single_transaction = true;
             }
             "list" => {
                 reject_inline(inline, &option)?;
@@ -602,6 +613,7 @@ impl RestoreOptions {
             let option = format!("-{flag}");
             match flag {
                 'l' => self.list = true,
+                '1' => self.single_transaction = true,
                 's' => self.schema_only = true,
                 'a' => self.data_only = true,
                 'c' => self.clean = true,
@@ -860,6 +872,7 @@ mod tests {
             "users",
             "--table=public.orders",
             "--section=data",
+            "-1",
             "-s",
             "-c",
             "--if-exists",
@@ -872,6 +885,7 @@ mod tests {
         assert!(options.list);
         assert_eq!(options.tables, ["users", "public.orders"]);
         assert_eq!(options.sections, [Section::Data]);
+        assert!(options.single_transaction);
         assert!(options.schema_only);
         assert!(options.clean);
         assert!(options.if_exists);
@@ -899,6 +913,10 @@ mod tests {
         assert!(matches!(restore(&["-s", "-a"]), Err(CliError::Conflict(_))));
         assert!(matches!(
             restore(&["--if-exists"]),
+            Err(CliError::Conflict(_))
+        ));
+        assert!(matches!(
+            restore(&["-1", "-j", "2"]),
             Err(CliError::Conflict(_))
         ));
     }

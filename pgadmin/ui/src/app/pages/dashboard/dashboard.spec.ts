@@ -47,5 +47,10 @@ describe('Dashboard', () => {
       version: '0.1.0',
       uptime_seconds: 10,
     });
+    http
+      .expectOne('/metrics')
+      .flush(
+        '# TYPE pgadmin_sessions_active gauge\npgadmin_sessions_active 1\n',
+      );
   }
 });

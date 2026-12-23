@@ -202,6 +202,26 @@
   font-size: 0.82rem;
 }
 
+.role-badge {
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  background: #2a3342;
+  color: #cbd5e1;
+  font-size: 0.64rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.role-badge[data-role='admin'] {
+  background: #7a2e10;
+  color: #ffe6da;
+}
+
+.role-badge[data-role='operator'] {
+  background: #1e3a5f;
+  color: #d1e9ff;
+}
+
 .ghost {
   background: transparent;
   border: 1px solid #3b4657;

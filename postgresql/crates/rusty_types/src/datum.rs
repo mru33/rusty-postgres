@@ -6,14 +6,15 @@ use crate::array;
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
+use crate::jsonpath::JsonPath;
 use crate::money::Money;
 use crate::network::{Cidr, Inet, MacAddr};
 use crate::numeric::Numeric;
 use crate::oid::{
     OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
-    OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC,
-    OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR,
-    OID_UUID, OID_XML,
+    OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MONEY,
+    OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY,
+    OID_TSVECTOR, OID_UUID, OID_XML,
 };
 use crate::range::{MultirangeDatum, RangeDatum};
 use crate::tsquery::TsQuery;
@@ -72,6 +73,8 @@ pub enum Datum {
     /// consumers. Use [`Datum::jsonb`] to build it from a [`Jsonb`] and
     /// [`Datum::as_jsonb`] to parse it.
     Jsonb(String),
+    /// `jsonpath`.
+    JsonPath(JsonPath),
     /// An array of datums.
     Array(Vec<Datum>),
     /// A range value.
@@ -127,6 +130,7 @@ impl Datum {
             Self::Interval(_) => OID_INTERVAL,
             Self::Json(_) => OID_JSON,
             Self::Jsonb(_) => OID_JSONB,
+            Self::JsonPath(_) => OID_JSONPATH,
             Self::Range(value) => value.type_oid(),
             Self::Multirange(value) => value.type_oid(),
             Self::Uuid(_) => OID_UUID,
@@ -161,6 +165,7 @@ impl Datum {
             Self::Interval(_) => "interval",
             Self::Json(_) => "json",
             Self::Jsonb(_) => "jsonb",
+            Self::JsonPath(_) => "jsonpath",
             Self::Array(_) => "array",
             Self::Range(value) => value.type_name(),
             Self::Multirange(value) => value.type_name(),
@@ -258,6 +263,7 @@ impl fmt::Display for Datum {
                 Ok(value) => write!(f, "{value}"),
                 Err(_) => f.write_str(value),
             },
+            Self::JsonPath(value) => write!(f, "{value}"),
             Self::Array(values) => f.write_str(&array::format(values)),
             Self::Range(value) => write!(f, "{value}"),
             Self::Multirange(value) => write!(f, "{value}"),

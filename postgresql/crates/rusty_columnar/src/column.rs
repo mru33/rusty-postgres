@@ -38,6 +38,52 @@ pub enum Recipe {
     Lz4 = 201,
 }
 
+/// Policy for the optional LZ4 block stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionPolicy {
+    /// Apply LZ4 when it saves at least the configured gain.
+    #[default]
+    Auto,
+    /// Never apply the LZ4 block stage.
+    None,
+    /// Apply LZ4 whenever it makes the payload smaller.
+    Lz4,
+}
+
+impl CompressionPolicy {
+    /// The one-byte tag stored in table metadata.
+    #[must_use]
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::None => 1,
+            Self::Lz4 => 2,
+        }
+    }
+
+    /// Parses a policy tag.
+    pub fn from_tag(tag: u8) -> Result<Self, TableError> {
+        match tag {
+            0 => Ok(Self::Auto),
+            1 => Ok(Self::None),
+            2 => Ok(Self::Lz4),
+            other => Err(TableError::corrupt(format!(
+                "unknown compression policy {other}"
+            ))),
+        }
+    }
+
+    /// A short name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Lz4 => "lz4",
+        }
+    }
+}
+
 impl Recipe {
     /// The one-byte tag stored in the footer.
     #[must_use]
@@ -461,21 +507,41 @@ fn encode_recipe(
     }
 }
 
-/// Applies the LZ4 block stage only when it makes the payload smaller.
-fn maybe_lz4(recipe: Recipe, payload: Vec<u8>) -> Result<(Vec<u8>, bool), TableError> {
-    if recipe == Recipe::Lz4 || payload.is_empty() {
+/// Applies the LZ4 block stage when the policy allows it and it pays off.
+fn maybe_lz4(
+    recipe: Recipe,
+    payload: Vec<u8>,
+    policy: CompressionPolicy,
+    min_gain: f64,
+) -> Result<(Vec<u8>, bool), TableError> {
+    if recipe == Recipe::Lz4 || payload.is_empty() || policy == CompressionPolicy::None {
         return Ok((payload, false));
     }
     let compressed = lz4::compress(&payload)?;
-    if compressed.len() < payload.len() {
+    let gain = 1.0 - compressed.len() as f64 / payload.len() as f64;
+    let threshold = match policy {
+        CompressionPolicy::Auto => min_gain.clamp(0.0, 1.0),
+        CompressionPolicy::Lz4 => 0.0,
+        CompressionPolicy::None => 1.0,
+    };
+    if gain > threshold || (threshold == 0.0 && compressed.len() < payload.len()) {
         Ok((compressed, true))
     } else {
         Ok((payload, false))
     }
 }
 
-/// Encodes one column of a row group.
+/// Encodes one column of a row group with the default compression policy.
 pub(crate) fn encode_chunk(values: &[Datum]) -> Result<EncodedChunk, TableError> {
+    encode_chunk_with(values, CompressionPolicy::Auto, 0.0)
+}
+
+/// Encodes one column of a row group with an explicit compression policy.
+pub(crate) fn encode_chunk_with(
+    values: &[Datum],
+    policy: CompressionPolicy,
+    min_gain: f64,
+) -> Result<EncodedChunk, TableError> {
     let null_count = values.iter().filter(|value| value.is_null()).count() as u64;
     let non_null: Vec<&Datum> = values.iter().filter(|value| !value.is_null()).collect();
     let kind = match non_null.first() {
@@ -520,7 +586,7 @@ pub(crate) fn encode_chunk(values: &[Datum]) -> Result<EncodedChunk, TableError>
     }
     payload.extend_from_slice(&body);
     let encoded_len = payload.len() as u64;
-    let (payload, lz4) = maybe_lz4(recipe, payload)?;
+    let (payload, lz4) = maybe_lz4(recipe, payload, policy, min_gain)?;
 
     Ok(EncodedChunk {
         kind,
@@ -1014,7 +1080,8 @@ mod tests {
     #[test]
     fn lz4_stage_is_applied_only_when_smaller() {
         let zeros = vec![0u8; 4096];
-        let (payload, applied) = maybe_lz4(Recipe::BitPack, zeros.clone()).expect("stage");
+        let (payload, applied) =
+            maybe_lz4(Recipe::BitPack, zeros.clone(), CompressionPolicy::Auto, 0.0).expect("stage");
         assert!(applied);
         assert!(payload.len() < zeros.len());
 
@@ -1027,11 +1094,18 @@ mod tests {
                 (state >> 33) as u8
             })
             .collect();
-        let (payload, applied) = maybe_lz4(Recipe::BitPack, random.clone()).expect("stage");
+        let (payload, applied) = maybe_lz4(
+            Recipe::BitPack,
+            random.clone(),
+            CompressionPolicy::Auto,
+            0.0,
+        )
+        .expect("stage");
         assert!(!applied);
         assert_eq!(payload, random);
 
-        let (payload, applied) = maybe_lz4(Recipe::Lz4, zeros).expect("stage");
+        let (payload, applied) =
+            maybe_lz4(Recipe::Lz4, zeros, CompressionPolicy::Auto, 0.0).expect("stage");
         assert!(!applied);
         assert_eq!(payload.len(), 4096);
     }

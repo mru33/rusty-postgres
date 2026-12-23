@@ -10,6 +10,8 @@ const LEGACY_VERSION: u16 = 0x0303;
 pub const CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 /// The `TLS_AES_128_GCM_SHA256` cipher suite.
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+/// The `TLS_AES_256_GCM_SHA384` cipher suite.
+pub const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
 /// The `x25519` named group.
 pub const X25519_GROUP: u16 = 0x001d;
 /// The `ed25519` signature scheme.

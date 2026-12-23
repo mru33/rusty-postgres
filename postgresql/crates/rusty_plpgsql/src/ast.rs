@@ -280,6 +280,8 @@ pub(crate) enum Stmt {
     GetDiagnostics {
         /// `target = item` pairs.
         items: Vec<(Target, DiagnosticItem)>,
+        /// Whether `STACKED` was written.
+        stacked: bool,
         /// Source span.
         span: Span,
     },

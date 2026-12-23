@@ -13,6 +13,8 @@
 //!   horizon.
 //! * [`clog`] - the commit log (`pg_xact`), an in-memory page cache with
 //!   file-backed persistence through [`rusty_storage`] relation files.
+//! * [`commit_ts`] - persisted commit and abort timestamps per transaction.
+//! * [`visibility_map`] - a checksummed all-visible bitmap for heap blocks.
 //! * [`subtrans`] - a `pg_subtrans`-style parent lookup for subtransactions.
 //! * [`multixact`] - multixact ids, members and their SLRU-backed store.
 //! * [`twophase`] - prepared transaction state in a `pg_twophase`-style
@@ -39,6 +41,7 @@
 #![deny(missing_docs)]
 
 pub mod clog;
+pub mod commit_ts;
 pub mod error;
 pub mod manager;
 pub mod multixact;
@@ -48,6 +51,7 @@ pub mod subtrans;
 pub mod tuple;
 pub mod twophase;
 pub mod vacuum;
+pub mod visibility_map;
 pub mod xid;
 pub mod xidgen;
 
@@ -58,15 +62,17 @@ pub use clog::{
     CLOG_PAGES_PER_SEGMENT, CLOG_XACTS_PER_BYTE, CLOG_XACTS_PER_PAGE, CLOG_XACTS_PER_SEGMENT, Clog,
     SyncHook, TransactionStatus,
 };
+pub use commit_ts::{CommitTimestamp, CommitTimestampStore};
 pub use error::MvccError;
 pub use manager::{TransactionHandle, TransactionManager};
 pub use multixact::{MultiXactId, MultiXactMember, MultiXactStatus, MultiXactStore};
 pub use snapshot::{MAX_SNAPSHOT_XIP, MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
 pub use snapshot_registry::{SnapshotGuard, SnapshotRegistry};
-pub use subtrans::SubtransStore;
+pub use subtrans::{SUBXID_CACHE_CAPACITY, SubtransStore, SubxidCache};
 pub use tuple::{HeapTupleHeader, InfoMask, Visibility};
 pub use twophase::{PreparedTransaction, TwoPhaseStore};
 pub use vacuum::{FreezeHorizon, FreezePlan, RelationFrozenXid, VacuumStats, can_freeze, xid_age};
+pub use visibility_map::{VM_BITS_PER_PAGE, VisibilityMap};
 pub use xid::{CommandId, TransactionId};
 pub use xidgen::{XID_BATCH_SIZE, XidGen};
 

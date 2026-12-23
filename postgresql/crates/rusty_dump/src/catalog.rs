@@ -351,6 +351,8 @@ pub struct Sequence {
     pub comment: Option<String>,
     /// Sequence parameters.
     pub parameters: SequenceParameters,
+    /// Whether `parameters` were read from the catalog rather than defaulted.
+    pub parameters_known: bool,
     /// Current value, if it could be read.
     pub last_value: Option<i64>,
     /// Whether `last_value` has been returned by `nextval`.

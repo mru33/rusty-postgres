@@ -22,10 +22,50 @@ export interface Credentials {
   password: string;
 }
 
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface AdminUser {
+  id: number;
+  name: string;
+  role: UserRole;
+  enabled: boolean;
+  created_at: number;
+}
+
 export interface SessionResponse {
   authenticated: boolean;
   csrf_token: string;
   expires_in: number;
+  user: AdminUser;
+}
+
+export interface UsersResponse {
+  users: AdminUser[];
+}
+
+export interface CreateUserRequest {
+  name: string;
+  password: string;
+  role: UserRole;
+  enabled: boolean;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: number;
+  actor_id: number | null;
+  actor_name: string | null;
+  action: string;
+  target: string | null;
+  outcome: string;
+  detail: string | null;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  total: number;
+  offset: number;
+  limit: number;
 }
 
 export interface ConnectionProfile {
@@ -37,6 +77,7 @@ export interface ConnectionProfile {
   database: string;
   has_password: boolean;
   read_only: boolean;
+  owner_id?: number;
 }
 
 export interface NewProfile {

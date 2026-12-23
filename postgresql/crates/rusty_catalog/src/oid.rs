@@ -121,6 +121,9 @@ pub const PG_CLASS_RELATION: Oid = Oid::new(1259);
 /// OID of the `pg_authid` relation.
 pub const PG_AUTHID_RELATION: Oid = Oid::new(1260);
 
+/// OID of the `pg_auth_members` relation.
+pub const PG_AUTH_MEMBERS_RELATION: Oid = Oid::new(1261);
+
 /// OID of the `pg_database` relation.
 pub const PG_DATABASE_RELATION: Oid = Oid::new(1262);
 

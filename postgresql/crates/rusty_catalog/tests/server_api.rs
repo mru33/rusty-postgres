@@ -125,6 +125,10 @@ fn every_aux_catalog_persists_and_reopens() {
     let mut store = create_store(&root);
     let mut seeded = Vec::new();
     for (position, aux) in AUX_CATALOGS.iter().enumerate() {
+        // pg_attrdef is tied to real attributes and has its own test.
+        if aux.oid == PG_ATTRDEF_RELATION {
+            continue;
+        }
         let seed = 40_000 + u32::try_from(position).unwrap();
         let values = aux_values(aux.oid, seed);
         store
@@ -812,10 +816,8 @@ fn role_membership_persists() {
     assert!(
         store
             .catalog()
-            .role_by_oid(alice)
-            .unwrap()
-            .memberships
-            .contains(&group)
+            .auth_members()
+            .any(|entry| entry.role == group && entry.member == alice)
     );
     assert!(store.catalog().effective_roles(alice).contains(&group));
     store.close().expect("close");

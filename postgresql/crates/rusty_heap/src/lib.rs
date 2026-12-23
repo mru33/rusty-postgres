@@ -13,7 +13,8 @@
 //! * [`fsm`] - the free space map, kept in memory and persisted in a `*.fsm`
 //!   fork, plus the [`vm`] visibility map.
 //! * [`toast`] - out-of-line storage for large values in a `*.toast` fork,
-//!   chained as page-sized chunks and reassembled on read.
+//!   chunked, indexed by a `*.toast.idx` relation, optionally LZ4-compressed
+//!   per column and reassembled on read.
 //!
 //! [`HeapTable`] ties them together and implements `create`, `open`,
 //! `insert`, `update`, `delete`, [`HeapTable::scan`], [`HeapTable::vacuum`] and
@@ -46,12 +47,13 @@ pub use heap::{
 };
 pub use rusty_mvcc::VacuumStats;
 pub use store::{PageStore, fork_path};
-pub use toast::ToastRelation;
+pub use toast::{Compression, ToastRelation, ToastVacuumStats};
 pub use tuple::{
-    EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, INVALID_CTID_BLOCK, MAX_ATTRIBUTES,
-    MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, TUPLE_VERSION, ToastReader, ToastWriter,
-    decode_header, decode_tuple, decode_tuple_with, encode_tuple, encode_tuple_external,
-    overwrite_ctid, overwrite_header, tuple_ctid,
+    COMPRESSED_LENGTH_FLAG, EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, INVALID_CTID_BLOCK,
+    LENGTH_MASK, MAX_ATTRIBUTES, MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, TUPLE_VERSION,
+    ToastReader, ToastWriter, TupleSizes, attribute_size, decode_header, decode_tuple,
+    decode_tuple_with, encode_tuple, encode_tuple_external, external_ids, overwrite_ctid,
+    overwrite_header, tuple_ctid, tuple_sizes,
 };
 pub use vm::{VisibilityMap, VisibilitySnapshot};
 pub use wal::{HEAP_RMID, HeapRecord, HeapRecordKind, HeapRedo};

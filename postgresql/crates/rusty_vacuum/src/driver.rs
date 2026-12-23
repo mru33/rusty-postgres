@@ -16,24 +16,22 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rusty_heap::{
-    FreeSpaceMap, HeapTable, PageStore, TableStats, fork_path,
-    heap::FSM_FORK_SUFFIX,
-    page::{prune_page, set_item_id, with_item_mut},
-    tuple::{decode_header, overwrite_header},
-    vm::VisibilityMap,
+    FreeSpaceMap, HeapTable, PageStore, TableStats, fork_path, heap::FSM_FORK_SUFFIX,
+    page::prune_page, vm::VisibilityMap,
 };
-use rusty_mvcc::{Clog, Snapshot, TransactionId, TransactionStatus};
-use rusty_storage::{ItemId, LP_DEAD, LP_REDIRECT, LP_UNUSED, PAGE_SIZE};
+use rusty_mvcc::{Clog, Snapshot, TransactionId};
+use rusty_storage::{LP_NORMAL, PAGE_SIZE};
 
 use crate::dead_tids::{DeadTidStats, DeadTidStore};
 use crate::error::VacuumError;
 use crate::horizon::VacuumHorizon;
 use crate::index_vacuum::{
-    IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, index_tid,
-    vacuum_indexes_parallel,
+    IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, vacuum_indexes_parallel,
 };
-use crate::liveness::{page_all_visible, tuple_dead, xmin_status};
+use crate::liveness::page_all_visible;
+use crate::scan;
 use crate::stats::VacuumStats;
+use crate::toast_vacuum::{ToastVacuumStats, vacuum_toast};
 use crate::wraparound::WraparoundGuard;
 
 /// Knobs of one vacuum run.
@@ -55,6 +53,10 @@ pub struct VacuumOptions {
     /// Whether every eligible tuple is frozen, regardless of the freeze
     /// horizon. Emergency wraparound vacuum sets this.
     pub aggressive_freeze: bool,
+    /// Worker threads used for the heap pass. One keeps the pass serial.
+    pub scan_workers: usize,
+    /// Whether orphaned TOAST chunks are removed after the heap pass.
+    pub vacuum_toast: bool,
 }
 
 impl VacuumOptions {
@@ -115,6 +117,20 @@ impl VacuumOptions {
         }
         self
     }
+
+    /// Sets the number of heap-pass worker threads (one keeps it serial).
+    #[must_use]
+    pub fn with_scan_workers(mut self, scan_workers: usize) -> Self {
+        self.scan_workers = scan_workers;
+        self
+    }
+
+    /// Enables or disables TOAST vacuum dispatch.
+    #[must_use]
+    pub fn with_toast_vacuum(mut self, vacuum_toast: bool) -> Self {
+        self.vacuum_toast = vacuum_toast;
+        self
+    }
 }
 
 impl Default for VacuumOptions {
@@ -126,6 +142,8 @@ impl Default for VacuumOptions {
             analyze: false,
             dead_tid_budget: 0,
             aggressive_freeze: false,
+            scan_workers: 1,
+            vacuum_toast: true,
         }
     }
 }
@@ -177,6 +195,10 @@ pub struct VacuumOutcome {
     pub visibility_map: VisibilityMap,
     /// Relation blocks left after truncation.
     pub relation_blocks: u32,
+    /// Worker partitions the heap pass used.
+    pub scan_workers: usize,
+    /// TOAST cleanup counters.
+    pub toast: ToastVacuumStats,
     /// Refreshed statistics when analyze was requested.
     pub table_stats: Option<TableStats>,
     /// Index entries removed by the index step.
@@ -312,7 +334,6 @@ impl VacuumDriver {
         let mut dead_tids =
             DeadTidStore::new(self.options.dead_tid_budget, fork_path(&self.path, ".dead"));
         let mut visibility = VisibilityMap::new();
-        let mut oldest_unfrozen: Option<TransactionId> = None;
 
         let store = PageStore::open(&self.path)?;
         let blocks = u32::try_from(store.nblocks()?)
@@ -320,65 +341,33 @@ impl VacuumDriver {
         let mut fsm = FreeSpaceMap::open_or_create(fork_path(&self.path, FSM_FORK_SUFFIX), blocks)?;
 
         // First pass: mark dead tuples, freeze old ones and remember dead TIDs.
-        for block in 0..blocks {
-            stats.pages_scanned += 1;
-            let mut page = store.read(block)?;
-            page.validate()?;
-            let count = page.item_count();
-            for index in 0..count {
-                let id = page.item_id(index)?;
-                let offset = u16::try_from(index)
-                    .map_err(|_| VacuumError::Config("line pointer index exceeds u16".into()))?;
-                if id.flags() == LP_DEAD {
-                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)))?;
-                    continue;
-                }
-                if matches!(id.flags(), LP_UNUSED | LP_REDIRECT) {
-                    continue;
-                }
-                let header = decode_header(page.get_item(index)?)?;
-                let status = xmin_status(&header, params.clog);
-                if tuple_dead(
-                    &header,
-                    status,
-                    params.clog,
-                    params.snapshot,
-                    params.current_xid,
-                    params.oldest_xmin,
-                ) {
-                    let marker = ItemId::encode(id.offset(), id.length(), LP_DEAD)?;
-                    set_item_id(&mut page, index, marker)?;
-                    stats.tuples_removed += 1;
-                    stats.bytes_reclaimed += u64::from(id.length());
-                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)))?;
-                    continue;
-                }
-                if header.is_frozen() {
-                    continue;
-                }
-                let freezable = if self.options.aggressive_freeze {
-                    status == TransactionStatus::Committed
-                        && header.xmin() != params.current_xid
-                        && !params.snapshot.xid_in_progress(header.xmin())
-                        && header.xmin().is_older_than(params.snapshot.xmax())
-                } else {
-                    status == TransactionStatus::Committed && horizon.can_freeze(header.xmin())
-                };
-                if freezable {
-                    let mut frozen = header;
-                    frozen.mark_frozen();
-                    with_item_mut(&mut page, index, |bytes| overwrite_header(bytes, &frozen))?;
-                    stats.tuples_frozen += 1;
-                } else {
-                    oldest_unfrozen = Some(match oldest_unfrozen {
-                        Some(current) if current.is_older_than(header.xmin()) => current,
-                        _ => header.xmin(),
-                    });
-                }
-            }
-            store.write(block, &page)?;
-            fsm.set(block, u16::try_from(page.free_space()).unwrap_or(u16::MAX));
+        let scan_context = scan::PassContext {
+            path: &self.path,
+            current_xid: params.current_xid,
+            oldest_xmin: params.oldest_xmin,
+            aggressive: self.options.aggressive_freeze,
+            horizon: &horizon,
+        };
+        let pass = if self.options.scan_workers > 1 {
+            scan::parallel_heap_pass(
+                &scan_context,
+                params.snapshot,
+                params.clog,
+                blocks,
+                self.options.scan_workers,
+            )?
+        } else {
+            scan::heap_pass(&scan_context, params.snapshot, params.clog, blocks)?
+        };
+        let scan_workers = pass.workers;
+        stats.merge(&pass.stats);
+        for (block, free) in pass.free_space {
+            fsm.set(block, free);
         }
+        for tid in pass.dead_tids {
+            dead_tids.insert(tid)?;
+        }
+        let oldest_unfrozen = pass.oldest_unfrozen;
 
         // Index step: remove every entry that pointed at a dead heap tuple.
         let dead_tid_stats = dead_tids.stats();
@@ -391,10 +380,21 @@ impl VacuumDriver {
 
         // Second pass: prune dead line pointers and redirect stubs, defragment.
         let mut last_nonempty = None;
+        let mut referenced_toast = BTreeSet::new();
         for block in 0..blocks {
             let mut page = store.read(block)?;
             page.validate()?;
             prune_page(&mut page, |_| Ok(false))?;
+            if self.options.vacuum_toast {
+                for index in 0..page.item_count() {
+                    let id = page.item_id(index)?;
+                    if id.flags() != LP_NORMAL {
+                        continue;
+                    }
+                    referenced_toast
+                        .extend(rusty_heap::tuple::external_ids(page.get_item(index)?)?);
+                }
+            }
             if page.item_count() > 0 {
                 last_nonempty = Some(block);
             }
@@ -429,6 +429,12 @@ impl VacuumDriver {
         };
         fsm.flush()?;
 
+        let toast = if self.options.vacuum_toast {
+            vacuum_toast(&self.path, &referenced_toast)?
+        } else {
+            ToastVacuumStats::default()
+        };
+
         if horizon.advance(oldest_unfrozen) {
             stats.horizon_advanced = true;
         }
@@ -448,6 +454,8 @@ impl VacuumDriver {
             dead_tid_stats,
             visibility_map: visibility,
             relation_blocks,
+            scan_workers,
+            toast,
             table_stats,
             indexes_vacuumed,
             index_workers,
@@ -458,7 +466,7 @@ impl VacuumDriver {
 
 /// Shrinks the relation at `path` to `nblocks` blocks and removes segment
 /// files past the new end.
-fn truncate_relation(path: &Path, nblocks: u32) -> Result<(), VacuumError> {
+pub(crate) fn truncate_relation(path: &Path, nblocks: u32) -> Result<(), VacuumError> {
     if nblocks == 0 {
         std::fs::OpenOptions::new()
             .write(true)

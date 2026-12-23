@@ -1789,3 +1789,91 @@ fn function_call_over_the_wire() {
     client.close().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn binary_copy_in_rejects_text_response() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t FROM STDIN WITH (FORMAT binary)".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_in_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::CopyFail(reason) => {
+                assert!(reason.contains("format"), "{reason}");
+            }
+            other => panic!("expected CopyFail, got {other:?}"),
+        }
+        let fields = pgwire::ErrorFields::new("ERROR", "57014", "COPY from stdin failed");
+        write_message(&mut stream, &pgwire::error_response(&fields));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let error = client
+        .copy_in_binary(
+            "COPY t FROM STDIN WITH (FORMAT binary)",
+            &[vec![Some(vec![0, 0, 0, 1])]],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Unsupported(ref message) if message.contains("expected")),
+        "unexpected error: {error:?}"
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn binary_copy_out_rejects_text_response() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t TO STDOUT WITH (FORMAT binary)".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        write_message(&mut stream, &copy_data(b"1\n"));
+        write_message(&mut stream, &copy_done());
+        write_message(&mut stream, &pgwire::command_complete("COPY 1"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let error = client
+        .copy_out_binary("COPY t TO STDOUT WITH (FORMAT binary)")
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Unsupported(ref message) if message.contains("expected")),
+        "unexpected error: {error:?}"
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}

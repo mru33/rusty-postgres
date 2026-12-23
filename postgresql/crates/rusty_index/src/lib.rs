@@ -90,11 +90,11 @@ pub use gin::{GinBitmap, GinIndex, GinQuery};
 pub use gin_opclass::{ArrayOps, GinOpClass, JsonbOps, TextOps};
 pub use gist::{GistIndex, GistMatch, OpClass, RangeKey, RangeOp, RangeOpClass, range_query};
 pub use hash::HashIndex;
-pub use index::{BTreeIndex, MAX_KEY_SIZE, RangeIter};
+pub use index::{BTreeIndex, BuildState, IndexOnlyEntry, MAX_KEY_SIZE, PayloadEntry, RangeIter};
 pub use key::{KeyComparator, OrdComparator};
 pub use pageinspect::{
-    FLAG_BUCKET, FLAG_DIRECTORY, FLAG_FREE, FLAG_INTERNAL, FLAG_LEAF, FLAG_OVERFLOW, FLAG_PENDING,
-    FLAG_POSTING, FLAG_SUMMARY, IndexItem, IndexStat, PageHeaderInfo, PageInspect,
+    FLAG_BUCKET, FLAG_DIRECTORY, FLAG_FREE, FLAG_INTERNAL, FLAG_LEAF, FLAG_OVERFLOW, FLAG_PAYLOAD,
+    FLAG_PENDING, FLAG_POSTING, FLAG_SUMMARY, IndexItem, IndexStat, PageHeaderInfo, PageInspect,
 };
 pub use spgist::{
     PointBoxKey, PointBoxOpClass, SpGistIndex, SpGistKey, SpGistMatch, SpGistOp, SpGistOpClass,

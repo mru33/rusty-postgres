@@ -49,7 +49,9 @@ fn category(free: u16) -> u8 {
 fn minimum_category(min_bytes: usize) -> u8 {
     match u16::try_from(min_bytes) {
         Ok(min) if min <= 1 => 0,
-        Ok(min) => u8::try_from(16 - (min - 1).leading_zeros()).unwrap_or(MAX_CATEGORY),
+        Ok(min) => u8::try_from(16 - (min - 1).leading_zeros())
+            .unwrap_or(MAX_CATEGORY)
+            .min(MAX_CATEGORY),
         Err(_) => MAX_CATEGORY,
     }
 }
@@ -163,6 +165,9 @@ impl FreeSpaceMap {
     /// the request and falls back on an exact check inside each category.
     #[must_use]
     pub fn find_page(&self, min_bytes: usize) -> Option<u32> {
+        if min_bytes > PAGE_SIZE {
+            return None;
+        }
         let needed = u16::try_from(min_bytes).unwrap_or(u16::MAX);
         for level in minimum_category(min_bytes)..=MAX_CATEGORY {
             let Some(blocks) = self.categories.get(&level) else {

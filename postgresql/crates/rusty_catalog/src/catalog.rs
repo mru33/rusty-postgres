@@ -33,7 +33,7 @@ use crate::oid::{
     PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, RelKind, Relation};
-use crate::role::RoleEntry;
+use crate::role::{AuthMemberEntry, RoleEntry};
 use crate::system::{AuxRow, datum_oid, encode_index_key, system_index};
 use crate::type_entry::TypeEntry;
 
@@ -64,6 +64,8 @@ pub struct Catalog {
     database_names: HashMap<String, Oid>,
     roles: BTreeMap<Oid, RoleEntry>,
     role_names: HashMap<String, Oid>,
+    auth_members: BTreeMap<Oid, AuthMemberEntry>,
+    auth_member_keys: HashMap<(Oid, Oid), Oid>,
     aux: BTreeMap<(Oid, Vec<u8>), AuxRow>,
     dependencies: Vec<Dependency>,
     oid_allocator: OidAllocator,
@@ -88,6 +90,8 @@ impl Catalog {
             database_names: HashMap::new(),
             roles: BTreeMap::new(),
             role_names: HashMap::new(),
+            auth_members: BTreeMap::new(),
+            auth_member_keys: HashMap::new(),
             aux: BTreeMap::new(),
             dependencies: Vec::new(),
             oid_allocator: OidAllocator::new(),
@@ -555,6 +559,40 @@ impl Catalog {
                 ))
             })?;
         attribute.dropped = true;
+        Ok(())
+    }
+
+    /// Sets or clears the default expression projected onto an attribute.
+    ///
+    /// The durable source of defaults is `pg_attrdef`; this updates the
+    /// in-memory projection while the catalog store loads or changes that
+    /// relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the relation or attribute number
+    /// does not exist.
+    pub fn set_attribute_default(
+        &mut self,
+        relation: Oid,
+        attnum: i16,
+        default_expr: Option<String>,
+    ) -> Result<(), CatalogError> {
+        let relation_entry = self
+            .relations
+            .get_mut(&relation)
+            .ok_or_else(|| CatalogError::NotFound(format!("relation OID {}", relation.value())))?;
+        let attribute = relation_entry
+            .columns
+            .iter_mut()
+            .find(|attribute| attribute.attnum == attnum)
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!(
+                    "attribute number {attnum} of relation \"{}\"",
+                    relation_entry.name
+                ))
+            })?;
+        attribute.default_expr = default_expr;
         Ok(())
     }
 
@@ -1125,8 +1163,12 @@ impl Catalog {
         if let Some(entry) = self.roles.get(&role)
             && (entry.inherit || entry.superuser)
         {
-            for member_of in &entry.memberships {
-                self.collect_roles(*member_of, result);
+            for membership in self
+                .auth_members
+                .values()
+                .filter(|membership| membership.member == role)
+            {
+                self.collect_roles(membership.role, result);
             }
         }
     }
@@ -1267,11 +1309,18 @@ impl Catalog {
 
     /// Grants role `role` to `member`.
     ///
+    /// Returns the new `pg_auth_members` entry, or `None` when the membership
+    /// already exists.
+    ///
     /// # Errors
     ///
     /// Returns [`CatalogError::NotFound`] for an unknown role and
     /// [`CatalogError::InvalidOperation`] for self-membership or a cycle.
-    pub fn grant_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
+    pub fn grant_role(
+        &mut self,
+        role: Oid,
+        member: Oid,
+    ) -> Result<Option<AuthMemberEntry>, CatalogError> {
         if role == member {
             return Err(CatalogError::InvalidOperation(
                 "a role cannot be a member of itself".into(),
@@ -1280,34 +1329,59 @@ impl Catalog {
         if !self.roles.contains_key(&role) {
             return Err(CatalogError::NotFound(format!("role OID {}", role.value())));
         }
+        if !self.roles.contains_key(&member) {
+            return Err(CatalogError::NotFound(format!(
+                "role OID {}",
+                member.value()
+            )));
+        }
         if self.role_reaches(role, member) {
             return Err(CatalogError::InvalidOperation(
                 "role membership would form a cycle".into(),
             ));
         }
-        let entry = self
-            .roles
-            .get_mut(&member)
-            .ok_or_else(|| CatalogError::NotFound(format!("role OID {}", member.value())))?;
-        if !entry.memberships.contains(&role) {
-            entry.memberships.push(role);
-            entry.memberships.sort_unstable();
+        if let Some(oid) = self.auth_member_keys.get(&(role, member)) {
+            return self
+                .auth_members
+                .get(oid)
+                .copied()
+                .map(Some)
+                .ok_or_else(|| {
+                    CatalogError::Corrupt(format!(
+                        "pg_auth_members key ({}, {}) points at missing OID {}",
+                        role.value(),
+                        member.value(),
+                        oid.value()
+                    ))
+                });
         }
-        Ok(())
+        let oid = self.allocate_oid()?;
+        let entry = AuthMemberEntry::new(oid, role, member, Oid::INVALID);
+        self.add_auth_member(entry)?;
+        Ok(Some(entry))
     }
 
     /// Revokes role `role` from `member`.
     ///
-    /// # Errors
-    ///
-    /// Returns [`CatalogError::NotFound`] for an unknown member role.
-    pub fn revoke_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
-        let entry = self
-            .roles
-            .get_mut(&member)
-            .ok_or_else(|| CatalogError::NotFound(format!("role OID {}", member.value())))?;
-        entry.memberships.retain(|member_of| *member_of != role);
-        Ok(())
+    /// Returns the removed `pg_auth_members` entry, or `None` when no such
+    /// membership exists.
+    pub fn revoke_role(
+        &mut self,
+        role: Oid,
+        member: Oid,
+    ) -> Result<Option<AuthMemberEntry>, CatalogError> {
+        let Some(oid) = self.auth_member_keys.remove(&(role, member)) else {
+            return Ok(None);
+        };
+        let entry = self.auth_members.remove(&oid).ok_or_else(|| {
+            CatalogError::Corrupt(format!(
+                "pg_auth_members key ({}, {}) points at missing OID {}",
+                role.value(),
+                member.value(),
+                oid.value()
+            ))
+        })?;
+        Ok(Some(entry))
     }
 
     /// Returns `true` when `target` is reachable from `start` through role
@@ -1322,11 +1396,85 @@ impl Catalog {
             if role == target {
                 return true;
             }
-            if let Some(entry) = self.roles.get(&role) {
-                stack.extend(entry.memberships.iter().copied());
+            for membership in self
+                .auth_members
+                .values()
+                .filter(|membership| membership.member == role)
+            {
+                stack.push(membership.role);
             }
         }
         false
+    }
+
+    // -----------------------------------------------------------------------
+    // Role membership
+    // -----------------------------------------------------------------------
+
+    /// Inserts a `pg_auth_members` row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] for an unknown role or member,
+    /// [`CatalogError::Duplicate`] for an existing OID or `(role, member)`
+    /// pair.
+    pub fn add_auth_member(&mut self, entry: AuthMemberEntry) -> Result<(), CatalogError> {
+        if !self.roles.contains_key(&entry.role) {
+            return Err(CatalogError::NotFound(format!(
+                "role OID {}",
+                entry.role.value()
+            )));
+        }
+        if !self.roles.contains_key(&entry.member) {
+            return Err(CatalogError::NotFound(format!(
+                "role OID {}",
+                entry.member.value()
+            )));
+        }
+        if self.auth_members.contains_key(&entry.oid) {
+            return Err(CatalogError::Duplicate(format!(
+                "pg_auth_members OID {}",
+                entry.oid.value()
+            )));
+        }
+        if self
+            .auth_member_keys
+            .contains_key(&(entry.role, entry.member))
+        {
+            return Err(CatalogError::Duplicate(format!(
+                "pg_auth_members ({}, {})",
+                entry.role.value(),
+                entry.member.value()
+            )));
+        }
+        self.oid_allocator.reserve(entry.oid);
+        self.auth_member_keys
+            .insert((entry.role, entry.member), entry.oid);
+        self.auth_members.insert(entry.oid, entry);
+        Ok(())
+    }
+
+    /// Looks up a `pg_auth_members` row by OID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no row has that OID.
+    pub fn auth_member_by_oid(&self, oid: Oid) -> Result<&AuthMemberEntry, CatalogError> {
+        self.auth_members
+            .get(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("pg_auth_members OID {}", oid.value())))
+    }
+
+    /// Looks up the membership of `member` in `role`.
+    pub fn auth_member(&self, role: Oid, member: Oid) -> Option<&AuthMemberEntry> {
+        self.auth_member_keys
+            .get(&(role, member))
+            .and_then(|oid| self.auth_members.get(oid))
+    }
+
+    /// Iterates over every `pg_auth_members` row in OID order.
+    pub fn auth_members(&self) -> impl Iterator<Item = &AuthMemberEntry> {
+        self.auth_members.values()
     }
 
     // -----------------------------------------------------------------------
@@ -1402,6 +1550,24 @@ impl Catalog {
     pub fn remove_aux_row(&mut self, catalog: Oid, key: &[Datum]) -> Result<AuxRow, CatalogError> {
         let encoded = encode_index_key(key)?;
         self.aux.remove(&(catalog, encoded)).ok_or_else(|| {
+            CatalogError::NotFound(format!(
+                "row in auxiliary catalog OID {} with key {key:?}",
+                catalog.value()
+            ))
+        })
+    }
+
+    /// Removes an auxiliary row by catalog and encoded key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no row matches.
+    pub fn remove_aux_row_by_key(
+        &mut self,
+        catalog: Oid,
+        key: &[u8],
+    ) -> Result<AuxRow, CatalogError> {
+        self.aux.remove(&(catalog, key.to_vec())).ok_or_else(|| {
             CatalogError::NotFound(format!(
                 "row in auxiliary catalog OID {} with key {key:?}",
                 catalog.value()

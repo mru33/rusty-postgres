@@ -1,0 +1,304 @@
+//! End-to-end roundtrip against the Rusty server.
+//!
+//! Each test starts a fresh cluster with `rusty_initdb`, serves it with
+//! `rusty_server` on an ephemeral port, and talks to it with `rusty_client`.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rusty_client::{Client, ClientOptions, SslMode};
+use rusty_server::ServerHandle;
+
+struct Cluster {
+    directory: PathBuf,
+    handle: ServerHandle,
+    port: u16,
+}
+
+impl Cluster {
+    fn start(tag: &str) -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("rusty_dump_e2e_{}_{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = std::io::empty();
+        rusty_initdb::run(
+            [
+                OsString::from("-D"),
+                directory.clone().into_os_string(),
+                OsString::from("-U"),
+                OsString::from("postgres"),
+                OsString::from("--auth=trust"),
+            ],
+            &mut input,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "initdb failed: {error}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            )
+        });
+
+        let port = free_port();
+        let mut config = rusty_server::Config::new();
+        config
+            .set("data_directory", &directory.to_string_lossy())
+            .expect("data directory");
+        config.set("port", &port.to_string()).expect("port");
+        config
+            .set("listen_addresses", "127.0.0.1")
+            .expect("listen address");
+        let handle = rusty_server::Server::start(config).expect("start server");
+        Self {
+            directory,
+            handle,
+            port,
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(
+            ClientOptions::new("postgres")
+                .with_host("127.0.0.1")
+                .with_port(self.port)
+                .with_database("postgres")
+                .with_sslmode(SslMode::Disable),
+        )
+        .expect("connect")
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.handle.shutdown();
+        self.handle.wait();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("address").port()
+}
+
+fn run_tool(tool: &str, arguments: &[&str]) -> String {
+    let output = Command::new(tool)
+        .args(arguments)
+        .output()
+        .unwrap_or_else(|error| panic!("could not run {tool}: {error}"));
+    assert!(
+        output.status.success(),
+        "{tool} {:?} failed\nstdout:\n{}\nstderr:\n{}",
+        arguments,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn text_rows(client: &mut Client, sql: &str) -> Vec<Vec<String>> {
+    let results = client.simple_query(sql).expect("query");
+    results
+        .into_iter()
+        .flat_map(|result| result.rows)
+        .map(|row| {
+            row.into_iter()
+                .map(|value| match value {
+                    Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    None => "NULL".to_owned(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn normalize(sql: &str) -> Vec<String> {
+    sql.lines()
+        .filter(|line| {
+            !line.starts_with("--") && !line.starts_with("SET ") && !line.trim().is_empty()
+        })
+        .map(|line| line.trim_end().to_owned())
+        .collect()
+}
+
+fn dump_schema(port: u16, path: &Path) {
+    let port = port.to_string();
+    let path = path.to_string_lossy().into_owned();
+    run_tool(
+        env!("CARGO_BIN_EXE_pg_dump"),
+        &[
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "--schema-only",
+            "--no-owner",
+            "--no-acl",
+            "-f",
+            &path,
+        ],
+    );
+}
+
+#[test]
+fn dump_and_restore_roundtrip_on_our_server() {
+    let source = Cluster::start("source");
+    let target_plain = Cluster::start("target_plain");
+    let target_custom = Cluster::start("target_custom");
+    let scratch = std::env::temp_dir().join(format!(
+        "rusty_dump_e2e_scratch_{}_{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    std::fs::create_dir_all(&scratch).expect("scratch");
+
+    let mut client = source.client();
+    client
+        .simple_query(
+            "CREATE SCHEMA app;
+             CREATE TYPE app.mood AS ENUM ('happy', 'sad');
+             CREATE SEQUENCE app.order_seq START WITH 10;
+             CREATE TABLE app.users (
+                 id integer PRIMARY KEY,
+                 name text NOT NULL DEFAULT 'anon',
+                 mood app.mood,
+                 score integer CHECK (score >= 0),
+                 email text UNIQUE
+             );
+             CREATE TABLE app.orders (
+                 id integer PRIMARY KEY,
+                 user_id integer NOT NULL REFERENCES app.users(id),
+                 total numeric(10,2) DEFAULT 0,
+                 CONSTRAINT total_nonneg CHECK (total >= 0)
+             );
+             CREATE INDEX orders_user_idx ON app.orders (user_id);
+             CREATE VIEW app.user_totals AS
+                 SELECT u.id, u.name, coalesce(sum(o.total), 0) AS total
+                 FROM app.users u LEFT JOIN app.orders o ON o.user_id = u.id
+                 GROUP BY u.id, u.name;
+             CREATE FUNCTION app.double(n integer) RETURNS integer
+                 LANGUAGE sql AS 'SELECT $1 * 2';
+             INSERT INTO app.users (id, name, mood, score, email) VALUES
+                 (1, 'alice', 'happy', 10, 'alice@example.test'),
+                 (2, 'bob', NULL, 0, NULL),
+                 (3, E'li\\tne', 'sad', 3, 'li@example.test');
+             INSERT INTO app.orders (id, user_id, total) VALUES (1, 1, 12.50), (2, 2, 0);
+             SELECT nextval('app.order_seq');",
+        )
+        .expect("create schema");
+    client.close().expect("close source");
+
+    let source_port = source.port.to_string();
+    let plain = scratch.join("plain.sql");
+    let plain_path = plain.to_string_lossy().into_owned();
+    run_tool(
+        env!("CARGO_BIN_EXE_pg_dump"),
+        &[
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &source_port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "--no-owner",
+            "--no-acl",
+            "--inserts",
+            "--column-inserts",
+            "-f",
+            &plain_path,
+        ],
+    );
+    let custom = scratch.join("custom.dump");
+    let custom_path = custom.to_string_lossy().into_owned();
+    run_tool(
+        env!("CARGO_BIN_EXE_pg_dump"),
+        &[
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &source_port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "--no-owner",
+            "--no-acl",
+            "-Fc",
+            "-f",
+            &custom_path,
+        ],
+    );
+
+    let plain_sql = std::fs::read_to_string(&plain).expect("read plain");
+    let mut target_client = target_plain.client();
+    target_client
+        .simple_query(&plain_sql)
+        .expect("restore plain SQL");
+    target_client.close().expect("close target");
+
+    let custom_port = target_custom.port.to_string();
+    run_tool(
+        env!("CARGO_BIN_EXE_pg_restore"),
+        &[
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &custom_port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "--no-owner",
+            "--no-acl",
+            &custom_path,
+        ],
+    );
+
+    let source_schema = scratch.join("source_schema.sql");
+    dump_schema(source.port, &source_schema);
+    let source_text = std::fs::read_to_string(&source_schema).expect("source schema");
+
+    let mut source_client = source.client();
+    for (label, target) in [("plain", &target_plain), ("custom", &target_custom)] {
+        let target_schema = scratch.join(format!("target_schema_{label}.sql"));
+        dump_schema(target.port, &target_schema);
+        let target_text = std::fs::read_to_string(&target_schema).expect("target schema");
+        assert_eq!(
+            normalize(&target_text),
+            normalize(&source_text),
+            "schema differs after {label} restore"
+        );
+
+        let mut target_client = target.client();
+        for query in [
+            "SELECT id, name, mood, score, email FROM app.users ORDER BY id",
+            "SELECT id, user_id, total FROM app.orders ORDER BY id",
+            "SELECT id, name, total FROM app.user_totals ORDER BY id",
+            "SELECT id, name, mood, score FROM app.users WHERE email IS NULL ORDER BY id",
+        ] {
+            assert_eq!(
+                text_rows(&mut target_client, query),
+                text_rows(&mut source_client, query),
+                "rows differ for {query} after {label} restore"
+            );
+        }
+        target_client.close().expect("close target");
+    }
+    source_client.close().expect("close source");
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

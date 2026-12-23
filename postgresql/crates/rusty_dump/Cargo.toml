@@ -8,3 +8,7 @@ description = "pg_dump/pg_restore-compatible logical dump tool for Rusty Postgre
 
 [dependencies]
 rusty_client = { path = "../rusty_client" }
+
+[dev-dependencies]
+rusty_initdb = { path = "../rusty_initdb" }
+rusty_server = { path = "../rusty_server" }

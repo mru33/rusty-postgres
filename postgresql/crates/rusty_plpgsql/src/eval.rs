@@ -252,6 +252,13 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
                 .last()
                 .map(|ident| ident.value.clone())
                 .unwrap_or_default();
+            let qualified = call
+                .name
+                .parts
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
             if call.star {
                 return Err(unsupported());
             }
@@ -262,7 +269,7 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
                 match outcome {
                     Ok(value) => Ok(value),
                     Err(rusty_funcs::FuncError::UndefinedFunction { .. }) => {
-                        match context.call_function(&name, &args) {
+                        match context.call_function(&qualified, &args) {
                             Some(result) => result,
                             None => Err(undefined_function_error(&name, &values)),
                         }
@@ -270,7 +277,7 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
                     Err(error) => Err(func_error(error)),
                 }
             } else {
-                match context.call_function(&name, &args) {
+                match context.call_function(&qualified, &args) {
                     Some(result) => result,
                     None => Err(undefined_function_error(&name, &values)),
                 }
@@ -339,9 +346,11 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             Some(result) => result,
             None => Err(unsupported()),
         },
-        ExprKind::ArraySubquery(_) | ExprKind::FieldAccess { .. } | ExprKind::Default => {
-            Err(unsupported())
-        }
+        ExprKind::ArraySubquery(_)
+        | ExprKind::FieldAccess { .. }
+        | ExprKind::Default
+        | ExprKind::JsonFunction(_)
+        | ExprKind::JsonTable(_) => Err(unsupported()),
     }
 }
 

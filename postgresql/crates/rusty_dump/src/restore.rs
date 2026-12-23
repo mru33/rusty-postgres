@@ -31,6 +31,8 @@ pub struct RestoreSettings {
     pub if_exists: bool,
     /// Emit `CREATE DATABASE` and `\connect`.
     pub create: bool,
+    /// Wrap a client restore in one transaction.
+    pub single_transaction: bool,
 }
 
 /// Writes an archive as plain SQL.
@@ -233,6 +235,31 @@ pub fn restore_through_client(
         ));
     }
     prepare_client(client)?;
+    if settings.single_transaction {
+        client.simple_query("BEGIN")?;
+    }
+    let result = restore_archive_body(client, archive, settings);
+    match result {
+        Ok(()) => {
+            if settings.single_transaction {
+                client.simple_query("COMMIT")?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if settings.single_transaction {
+                let _ = client.simple_query("ROLLBACK");
+            }
+            Err(error)
+        }
+    }
+}
+
+fn restore_archive_body(
+    client: &mut Client,
+    archive: &Archive,
+    settings: &RestoreSettings,
+) -> Result<(), DumpError> {
     if settings.clean {
         for record in archive.records.iter().rev() {
             let Record::Entry(entry) = record else {
@@ -280,8 +307,9 @@ pub fn restore_through_client(
 
 fn prepare_client(client: &mut Client) -> Result<(), DumpError> {
     client.simple_query("SET standard_conforming_strings = on")?;
-    client.simple_query("SET check_function_bodies = false")?;
-    client.simple_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
+    // Optional on servers that do not know the parameter.
+    let _ = client.simple_query("SET check_function_bodies = false");
+    client.simple_query("SET search_path = ''")?;
     Ok(())
 }
 
@@ -306,9 +334,54 @@ where
 {
     let toc = std::fs::read(path.join(crate::files::TOC_NAME))?;
     let archive = crate::archive::read(&mut toc.as_slice())?;
+    restore_with_workers(&archive, settings, jobs, connect, |ordinal, _block| {
+        Ok(std::fs::read(path.join(format!("{ordinal}.dat")))?)
+    })
+}
 
+/// Restores an in-memory archive through client connections.
+///
+/// Data blocks are restored by `jobs` worker connections, each created by
+/// `connect`, and the data-section SQL entries run afterwards.
+///
+/// # Errors
+///
+/// Returns an error if a connection fails or the server rejects a statement.
+pub fn restore_archive_parallel<F>(
+    archive: &Archive,
+    settings: &RestoreSettings,
+    jobs: usize,
+    connect: F,
+) -> Result<(), DumpError>
+where
+    F: Fn() -> Result<Client, DumpError> + Sync,
+{
+    restore_with_workers(archive, settings, jobs, connect, |_ordinal, block| {
+        Ok(block.data.clone())
+    })
+}
+
+fn restore_with_workers<F, L>(
+    archive: &Archive,
+    settings: &RestoreSettings,
+    jobs: usize,
+    connect: F,
+    load: L,
+) -> Result<(), DumpError>
+where
+    F: Fn() -> Result<Client, DumpError> + Sync,
+    L: Fn(u32, &DataBlock) -> Result<Vec<u8>, DumpError> + Sync,
+{
+    if settings.single_transaction && jobs > 1 {
+        return Err(DumpError::Unsupported(
+            "--single-transaction cannot be combined with parallel restore workers".to_owned(),
+        ));
+    }
     let mut main = connect()?;
     prepare_client(&mut main)?;
+    if settings.single_transaction {
+        main.simple_query("BEGIN")?;
+    }
 
     if settings.clean {
         for record in archive.records.iter().rev() {
@@ -354,7 +427,8 @@ where
     let jobs = jobs.max(1);
     if jobs == 1 || data_blocks.len() <= 1 {
         for (ordinal, block) in &data_blocks {
-            restore_data_file(&mut main, path, *ordinal, block)?;
+            let data = load(*ordinal, block)?;
+            restore_data(&mut main, block, &data)?;
         }
     } else {
         let chunk = data_blocks.len().div_ceil(jobs).max(1);
@@ -364,14 +438,15 @@ where
             .collect();
         std::thread::scope(|scope| -> Result<(), DumpError> {
             let connect = &connect;
+            let load = &load;
             let mut handles = Vec::new();
             for chunk in chunks {
-                let path = path.to_path_buf();
                 handles.push(scope.spawn(move || -> Result<(), DumpError> {
                     let mut client = connect()?;
                     prepare_client(&mut client)?;
                     for (ordinal, block) in &chunk {
-                        restore_data_file(&mut client, &path, *ordinal, block)?;
+                        let data = load(*ordinal, block)?;
+                        restore_data(&mut client, block, &data)?;
                     }
                     client.close()?;
                     Ok(())
@@ -400,23 +475,20 @@ where
             }
         }
     }
+    if settings.single_transaction {
+        main.simple_query("COMMIT")?;
+    }
     main.close()?;
     Ok(())
 }
 
-fn restore_data_file(
-    client: &mut Client,
-    path: &Path,
-    ordinal: u32,
-    block: &DataBlock,
-) -> Result<(), DumpError> {
-    let data = std::fs::read(path.join(format!("{ordinal}.dat")))?;
+fn restore_data(client: &mut Client, block: &DataBlock, data: &[u8]) -> Result<(), DumpError> {
     if block.sql.is_empty() {
-        let sql = std::str::from_utf8(&data)
+        let sql = std::str::from_utf8(data)
             .map_err(|_| DumpError::Unsupported("data file is not valid UTF-8".to_owned()))?;
         client.simple_query(sql)?;
     } else {
-        client.copy_in(&block.sql, &data)?;
+        client.copy_in(&block.sql, data)?;
     }
     Ok(())
 }

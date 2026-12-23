@@ -11,4 +11,3 @@ rusty_sys = { path = "../rusty_sys" }
 
 [dev-dependencies]
 rusty_mem = { path = "../rusty_mem" }
-rusty_wal = { path = "../rusty_wal" }

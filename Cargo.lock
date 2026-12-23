@@ -24,6 +24,7 @@ name = "rusty_catalog"
 version = "0.1.0"
 dependencies = [
  "rusty_heap",
+ "rusty_index",
  "rusty_mvcc",
  "rusty_storage",
  "rusty_types",
@@ -34,7 +35,9 @@ name = "rusty_client"
 version = "0.1.0"
 dependencies = [
  "rusty_crypto",
+ "rusty_initdb",
  "rusty_pgwire",
+ "rusty_server",
  "rusty_tls",
 ]
 
@@ -42,6 +45,7 @@ dependencies = [
 name = "rusty_columnar"
 version = "0.1.0"
 dependencies = [
+ "rusty_index",
  "rusty_mvcc",
  "rusty_storage",
  "rusty_types",
@@ -56,6 +60,8 @@ name = "rusty_dump"
 version = "0.1.0"
 dependencies = [
  "rusty_client",
+ "rusty_initdb",
+ "rusty_server",
 ]
 
 [[package]]
@@ -87,6 +93,7 @@ dependencies = [
 name = "rusty_heap"
 version = "0.1.0"
 dependencies = [
+ "rusty_columnar",
  "rusty_mvcc",
  "rusty_storage",
  "rusty_types",
@@ -194,6 +201,7 @@ dependencies = [
  "rusty_storage",
  "rusty_tls",
  "rusty_types",
+ "rusty_vacuum",
  "rusty_wal",
 ]
 
@@ -222,7 +230,6 @@ version = "0.1.0"
 dependencies = [
  "rusty_mem",
  "rusty_sys",
- "rusty_wal",
 ]
 
 [[package]]

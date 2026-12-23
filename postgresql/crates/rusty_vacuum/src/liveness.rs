@@ -10,10 +10,18 @@ use crate::error::VacuumError;
 ///
 /// A frozen tuple is treated as committed regardless of the commit log.
 pub(crate) fn xmin_status(header: &HeapTupleHeader, clog: &Clog) -> TransactionStatus {
+    xmin_status_with(header, |xid| clog.get_status(xid))
+}
+
+/// Resolves the inserting transaction's status through a status lookup.
+pub(crate) fn xmin_status_with(
+    header: &HeapTupleHeader,
+    status_of: impl Fn(TransactionId) -> TransactionStatus,
+) -> TransactionStatus {
     if header.is_frozen() {
         TransactionStatus::Committed
     } else {
-        clog.get_status(header.xmin())
+        status_of(header.xmin())
     }
 }
 
@@ -31,6 +39,26 @@ pub(crate) fn tuple_dead(
     current_xid: TransactionId,
     oldest_xmin: TransactionId,
 ) -> bool {
+    tuple_dead_with(
+        header,
+        xmin_status,
+        |xid| clog.get_status(xid),
+        snapshot,
+        current_xid,
+        oldest_xmin,
+    )
+}
+
+/// Returns `true` when no snapshot can ever see this tuple version again,
+/// resolving `xmax` through a status lookup.
+pub(crate) fn tuple_dead_with(
+    header: &HeapTupleHeader,
+    xmin_status: TransactionStatus,
+    xmax_status: impl Fn(TransactionId) -> TransactionStatus,
+    snapshot: &Snapshot,
+    current_xid: TransactionId,
+    oldest_xmin: TransactionId,
+) -> bool {
     match xmin_status {
         TransactionStatus::Aborted => return true,
         TransactionStatus::InProgress | TransactionStatus::SubCommitted => return false,
@@ -43,7 +71,7 @@ pub(crate) fn tuple_dead(
     if xmax == current_xid || snapshot.xid_in_progress(xmax) {
         return false;
     }
-    match clog.get_status(xmax) {
+    match xmax_status(xmax) {
         TransactionStatus::Committed => xmax.is_older_than(oldest_xmin),
         _ => false,
     }

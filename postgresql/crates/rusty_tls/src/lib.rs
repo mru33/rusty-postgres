@@ -9,16 +9,20 @@
 //! - The TLS 1.3 key schedule with HKDF-SHA-256 ([`KeySchedule`],
 //!   [`hkdf_expand_label`], [`derive_secret`]).
 //! - Handshake messages ([`ClientHello`], [`ServerHello`],
-//!   [`EncryptedExtensions`], [`CertificateMessage`],
-//!   [`CertificateVerify`], [`Finished`]).
-//! - The record layer with ChaCha20-Poly1305 ([`RecordKeys`]).
+//!   [`EncryptedExtensions`], [`CertificateRequest`], [`CertificateMessage`],
+//!   [`CertificateVerify`], [`KeyUpdate`], [`NewSessionTicket`], [`Finished`]).
+//! - The record layer with ChaCha20-Poly1305 or AES-GCM ([`RecordKeys`],
+//!   [`CryptoProvider`]).
 //! - Client and server state machines over any [`std::io::Read`] +
 //!   [`std::io::Write`] stream ([`TlsAcceptor`], [`TlsConnector`],
-//!   [`TlsStream`]).
+//!   [`TlsStream`]), including HelloRetryRequest, mutual authentication and
+//!   PSK resumption.
 //!
-//! The only cipher suite is `TLS_CHACHA20_POLY1305_SHA256` and the only key
-//! exchange group is `x25519`, matching what this project's PostgreSQL
-//! endpoints negotiate.
+//! The cipher suites are `TLS_CHACHA20_POLY1305_SHA256` (the default),
+//! `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, negotiated in that
+//! preference order. AES-256-GCM records are implemented, but its SHA-384
+//! handshake key schedule is not, so it is not selected during a handshake.
+//! The only key exchange group is `x25519`.
 //!
 //! # Authentication
 //!
@@ -27,6 +31,12 @@
 //! PEM CA bundle, check the certificate validity window and match the
 //! requested server name against subjectAltName DNS entries
 //! ([`TlsConnector::connect`], [`TlsConnector::connect_at`]).
+//!
+//! A server configured with a client CA sends a [`CertificateRequest`], and
+//! the client answers with its own Certificate and CertificateVerify. Sessions
+//! can be resumed through a [`SessionCache`] using the tickets issued in
+//! [`NewSessionTicket`] messages, and either side can rotate keys with
+//! [`TlsStream::key_update`].
 //!
 //! [`AnonymousIdentity`] remains available for in-memory tests and other
 //! already-trusted channels. It performs the key exchange, key schedule and
@@ -63,15 +73,16 @@ mod test_support;
 mod x25519;
 
 pub use crypto_provider::{
-    AES_128_GCM_PROVIDER, Aes128GcmProvider, CHACHA20_POLY1305_PROVIDER, ChaCha20Poly1305Provider,
-    CryptoProvider, default_provider, provider_for_suite,
+    AES_128_GCM_PROVIDER, AES_256_GCM_PROVIDER, Aes128GcmProvider, Aes256GcmProvider,
+    CHACHA20_POLY1305_PROVIDER, ChaCha20Poly1305Provider, CryptoProvider, default_provider,
+    provider_for_suite,
 };
 pub use error::TlsError;
 pub use handshake::{
     ALPN_POSTGRESQL, CHACHA20_POLY1305_SHA256, CertificateEntry, CertificateMessage,
     CertificateRequest, CertificateVerify, ClientHello, ECDSA_P256_SHA256, ED25519_SIGNATURE,
     EncryptedExtensions, Finished, KeyShareEntry, KeyUpdate, NewSessionTicket, PskIdentity,
-    ServerHello, TLS_AES_128_GCM_SHA256, TLS13_VERSION, X25519_GROUP,
+    ServerHello, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS13_VERSION, X25519_GROUP,
 };
 pub use identity::{AnonymousIdentity, CertificateKey, ServerIdentity};
 pub use keyschedule::{

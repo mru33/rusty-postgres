@@ -2,12 +2,16 @@
 
 use rusty_catalog::Oid;
 use rusty_exec::{
-    Batch, ExecConfig, ExecError, Executor, FrameBound, InMemoryTable, WindowExpr, WindowFrame,
-    WindowFunction, WindowSpec,
+    Batch, ExecConfig, ExecError, Executor, FrameBound, FrameExclusion, InMemoryTable, WindowExpr,
+    WindowFrame, WindowFunction, WindowSpec,
 };
 use rusty_planner::cost::Cost;
-use rusty_planner::plan::{Limit, NodeStats, Plan, PlanColumn, SeqScan};
-use rusty_planner::query::{AggregateExpr, Const, ConstValue, Expr, SortGroupClause, Var};
+use rusty_planner::plan::{
+    Limit, NodeStats, Plan, PlanColumn, SeqScan, WindowAggPlan, WindowFuncPlan,
+};
+use rusty_planner::query::{
+    AggregateExpr, Const, ConstValue, Expr, SortGroupClause, Var, WindowFrame as PlannerWindowFrame,
+};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT};
 
@@ -17,6 +21,10 @@ fn relation_oid() -> Oid {
 
 fn stats() -> NodeStats {
     NodeStats::new(Cost::new(0.0, 1.0), 1.0, 8)
+}
+
+fn column(name: &str, type_oid: u32) -> PlanColumn {
+    PlanColumn::new(name, type_oid)
 }
 
 fn schema() -> Vec<PlanColumn> {
@@ -474,20 +482,25 @@ fn range_current_row_selects_only_peers() {
 }
 
 #[test]
-fn range_with_offset_is_rejected() {
+fn range_with_offset_is_supported() {
     let executor = executor();
     let frame = WindowFrame::range(FrameBound::preceding(1), FrameBound::CurrentRow);
-    let error = executor
-        .execute_window(
-            &scan(),
-            &[WindowExpr::new(
-                "w",
-                aggregate_function("sum", Some(value()), false, OID_INT8),
-                spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
-            )],
-        )
-        .unwrap_err();
-    assert!(matches!(error, ExecError::Unsupported(_)));
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(10),
+            Datum::Int8(30),
+            Datum::Int8(30),
+            Datum::Int8(10),
+            Datum::Int8(20),
+            Datum::Int8(80),
+        ]
+    );
 }
 
 #[test]
@@ -712,4 +725,381 @@ fn count_star_counts_rows_including_nulls() {
     );
     assert_eq!(count.len(), 6);
     assert!(count.iter().all(|pair| pair.1 == Datum::Int8(6)));
+}
+
+fn run_windows(executor: &Executor, windows: &[WindowExpr]) -> Vec<Vec<Datum>> {
+    executor
+        .execute_window(&scan(), windows)
+        .unwrap()
+        .iter()
+        .flat_map(Batch::rows)
+        .collect()
+}
+
+#[test]
+fn groups_frame_uses_peer_groups() {
+    let executor = executor();
+    let frame = WindowFrame::groups(FrameBound::preceding(1), FrameBound::following(1));
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(60),
+            Datum::Int8(120),
+            Datum::Int8(60),
+            Datum::Int8(60),
+            Datum::Int8(120),
+            Datum::Int8(100),
+        ]
+    );
+}
+
+#[test]
+fn groups_unbounded_through_current() {
+    let executor = executor();
+    let frame = WindowFrame::groups(FrameBound::UnboundedPreceding, FrameBound::CurrentRow);
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(20),
+            Datum::Int8(60),
+            Datum::Int8(20),
+            Datum::Int8(120),
+            Datum::Int8(60),
+            Datum::Int8(120),
+        ]
+    );
+}
+
+#[test]
+fn range_offset_frame_ascending() {
+    let executor = executor();
+    let frame = WindowFrame::range(FrameBound::preceding(5), FrameBound::following(5));
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    let expected = [
+        Datum::Int8(20),
+        Datum::Int8(40),
+        Datum::Int8(20),
+        Datum::Null,
+        Datum::Int8(40),
+        Datum::Int8(60),
+    ];
+    for (pair, expected) in result.iter().zip(expected) {
+        assert_eq!(pair.1, expected, "id {}", pair.0);
+    }
+}
+
+#[test]
+fn range_offset_frame_descending() {
+    let executor = executor();
+    let frame = WindowFrame::range(FrameBound::preceding(5), FrameBound::following(5));
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), false, false)]).with_frame(frame),
+    );
+    let expected = [
+        Datum::Int8(20),
+        Datum::Int8(40),
+        Datum::Int8(20),
+        Datum::Null,
+        Datum::Int8(40),
+        Datum::Int8(60),
+    ];
+    for (pair, expected) in result.iter().zip(expected) {
+        assert_eq!(pair.1, expected, "id {}", pair.0);
+    }
+}
+
+#[test]
+fn exclude_current_row() {
+    let executor = executor();
+    let frame = WindowFrame::rows(FrameBound::preceding(1), FrameBound::following(1))
+        .with_exclusion(FrameExclusion::CurrentRow);
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(20),
+            Datum::Int8(20),
+            Datum::Int8(20),
+            Datum::Int8(30),
+            Datum::Int8(60),
+            Datum::Int8(20),
+        ]
+    );
+}
+
+#[test]
+fn exclude_group() {
+    let executor = executor();
+    let frame = WindowFrame::range(
+        FrameBound::UnboundedPreceding,
+        FrameBound::UnboundedFollowing,
+    )
+    .with_exclusion(FrameExclusion::Group);
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(100),
+            Datum::Int8(80),
+            Datum::Int8(100),
+            Datum::Int8(120),
+            Datum::Int8(80),
+            Datum::Int8(60),
+        ]
+    );
+}
+
+#[test]
+fn exclude_ties() {
+    let executor = executor();
+    let frame = WindowFrame::range(
+        FrameBound::UnboundedPreceding,
+        FrameBound::UnboundedFollowing,
+    )
+    .with_exclusion(FrameExclusion::Ties);
+    let result = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(110),
+            Datum::Int8(100),
+            Datum::Int8(110),
+            Datum::Int8(120),
+            Datum::Int8(100),
+            Datum::Int8(120),
+        ]
+    );
+}
+
+#[test]
+fn sliding_avg_uses_inverse_transitions() {
+    let executor = executor();
+    let frame = WindowFrame::rows(FrameBound::preceding(1), FrameBound::following(1));
+    let result = run_one(
+        &executor,
+        aggregate_function("avg", Some(value()), false, OID_NUMERIC),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    let rendered = values(&result)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let expected = ["15", "13.333", "15", "15", "40", "40"];
+    for (value, expected) in rendered.iter().zip(expected) {
+        assert!(
+            value.starts_with(expected),
+            "expected {expected}, got {value}"
+        );
+    }
+}
+
+#[test]
+fn sliding_count_counts_non_null_values() {
+    let executor = executor();
+    let frame = WindowFrame::rows(FrameBound::preceding(1), FrameBound::following(1));
+    let result = run_one(
+        &executor,
+        aggregate_function("count", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&result),
+        vec![
+            Datum::Int8(2),
+            Datum::Int8(3),
+            Datum::Int8(2),
+            Datum::Int8(2),
+            Datum::Int8(2),
+            Datum::Int8(2),
+        ]
+    );
+}
+
+#[test]
+fn sliding_min_and_max_use_the_fallback() {
+    let executor = executor();
+    let frame = WindowFrame::rows(FrameBound::preceding(1), FrameBound::following(1));
+    let min = run_one(
+        &executor,
+        aggregate_function("min", Some(value()), false, OID_INT4),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&min),
+        vec![
+            Datum::Int4(10),
+            Datum::Int4(10),
+            Datum::Int4(10),
+            Datum::Int4(10),
+            Datum::Int4(20),
+            Datum::Int4(20),
+        ]
+    );
+    let max = run_one(
+        &executor,
+        aggregate_function("max", Some(value()), false, OID_INT4),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    assert_eq!(
+        values(&max),
+        vec![
+            Datum::Int4(20),
+            Datum::Int4(20),
+            Datum::Int4(20),
+            Datum::Int4(20),
+            Datum::Int4(60),
+            Datum::Int4(60),
+        ]
+    );
+}
+
+#[test]
+fn inverse_and_fallback_agree() {
+    let executor = executor();
+    let frame = WindowFrame::rows(FrameBound::preceding(1), FrameBound::following(1));
+    let inverse = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(id(), true, false)]).with_frame(frame),
+    );
+    let fallback = run_one(
+        &executor,
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(id(), true, false)])
+            .with_frame(frame.with_exclusion(FrameExclusion::Ties)),
+    );
+    assert_eq!(values(&inverse), values(&fallback));
+}
+
+#[test]
+fn multiple_functions_share_one_spec() {
+    let executor = executor();
+    let shared = spec(Vec::new(), vec![order(id(), true, false)]);
+    let rows = run_windows(
+        &executor,
+        &[
+            WindowExpr::new("rn", WindowFunction::RowNumber, shared.clone()),
+            WindowExpr::new(
+                "running",
+                aggregate_function("sum", Some(value()), false, OID_INT8),
+                shared,
+            ),
+        ],
+    );
+    assert_eq!(rows[0][3], Datum::Int8(1));
+    assert_eq!(rows[0][4], Datum::Int8(10));
+    assert_eq!(rows[5][3], Datum::Int8(6));
+    assert_eq!(rows[5][4], Datum::Int8(120));
+}
+
+#[test]
+fn frame_evaluation_is_batch_size_invariant() {
+    let windows = [WindowExpr::new(
+        "w",
+        aggregate_function("sum", Some(value()), false, OID_INT8),
+        spec(Vec::new(), vec![order(value(), true, false)]).with_frame(
+            WindowFrame::groups(FrameBound::preceding(1), FrameBound::following(1))
+                .with_exclusion(FrameExclusion::Ties),
+        ),
+    )];
+    let small = run_windows(&configured(ExecConfig::row_mode()), &windows);
+    let large = run_windows(&configured(ExecConfig::with_batch_size(1024)), &windows);
+    assert_eq!(small, large);
+}
+
+#[test]
+fn partition_spill_preserves_rows() {
+    let window = WindowExpr::new(
+        "rn",
+        WindowFunction::RowNumber,
+        spec(
+            vec![var(2, "grp", OID_TEXT)],
+            vec![order(id(), true, false)],
+        ),
+    );
+    let in_memory = {
+        let executor = executor();
+        executor
+            .execute_window(&scan(), std::slice::from_ref(&window))
+            .unwrap()
+    };
+    let spilled = {
+        let executor = configured(ExecConfig::default().with_work_mem(400));
+        executor
+            .execute_window(&scan(), std::slice::from_ref(&window))
+            .unwrap()
+    };
+    let rows =
+        |batches: &[Batch]| -> Vec<Vec<Datum>> { batches.iter().flat_map(Batch::rows).collect() };
+    assert_eq!(rows(&in_memory), rows(&spilled));
+}
+
+#[test]
+fn planner_window_agg_compiles_its_function_list() {
+    let executor = executor();
+    let plan = Plan::WindowAgg(WindowAggPlan {
+        input: Box::new(scan()),
+        partition_by: vec![var(2, "grp", OID_TEXT)],
+        order_by: vec![order(id(), true, false)],
+        functions: vec![WindowFuncPlan {
+            name: "row_number".into(),
+            args: Vec::new(),
+            star: false,
+            frame: PlannerWindowFrame::default_for(true),
+            result_type: OID_INT8,
+        }],
+        schema: vec![
+            column("id", OID_INT4),
+            column("grp", OID_TEXT),
+            column("value", OID_INT4),
+            column("row_number", OID_INT8),
+        ],
+        stats: stats(),
+    });
+    let rows = executor
+        .execute(&plan)
+        .unwrap()
+        .iter()
+        .flat_map(Batch::rows)
+        .map(|row| row[3].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            Datum::Int8(1),
+            Datum::Int8(1),
+            Datum::Int8(2),
+            Datum::Int8(1),
+            Datum::Int8(2),
+            Datum::Int8(3),
+        ]
+    );
 }

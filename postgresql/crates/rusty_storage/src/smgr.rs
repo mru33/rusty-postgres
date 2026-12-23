@@ -24,6 +24,7 @@ use rusty_sys::{
     fdatasync, fsync, ftruncate, open_path,
 };
 
+use crate::async_io::AsyncIo;
 use crate::error::StorageError;
 use crate::page::{PAGE_SIZE, Page};
 
@@ -324,7 +325,95 @@ impl RelationFile {
         Ok(())
     }
 
-    /// Grows (or shrinks) the relation so it holds exactly `nblocks` blocks.
+    /// Reads `block` into `page` through an [`AsyncIo`] engine.
+    ///
+    /// The page buffer is borrowed by the submission until it completes, so it
+    /// cannot move while the kernel owns it. Falls back to positioned I/O when
+    /// `io_uring` is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the block cannot be read or is short.
+    pub fn read_block_async(
+        &mut self,
+        block: u32,
+        page: &mut Page,
+        io: &mut AsyncIo,
+    ) -> Result<(), StorageError> {
+        let advice = self.advice;
+        let mut advice_failed = false;
+        let read;
+        {
+            let file = self.ensure_segment(segment_number(block))?;
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            if advice != CacheAdvice::Normal {
+                advice_failed = fadvise(
+                    file.as_raw_fd(),
+                    offset as i64,
+                    PAGE_SIZE as i64,
+                    advice.as_posix(),
+                )
+                .is_err();
+            }
+            read = io.read(file, page.as_bytes_mut(), offset)?;
+        }
+        if advice != CacheAdvice::Normal {
+            self.advice_calls += 1;
+            if advice_failed {
+                self.advice_failures += 1;
+            }
+        }
+        if read != PAGE_SIZE {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("short async read: {read} of {PAGE_SIZE} bytes"),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes `page` to `block` through an [`AsyncIo`] engine.
+    ///
+    /// Missing space is preallocated before submission. Falls back to
+    /// positioned I/O when `io_uring` is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the block cannot be written.
+    pub fn write_block_async(
+        &mut self,
+        block: u32,
+        page: &Page,
+        io: &mut AsyncIo,
+    ) -> Result<(), StorageError> {
+        let advice = self.advice;
+        let mut advice_failed = false;
+        {
+            let file = self.ensure_segment(segment_number(block))?;
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            let needed = offset + PAGE_SIZE as u64;
+            if file.metadata()?.len() < needed {
+                ftruncate(file.as_raw_fd(), needed as i64)?;
+            }
+            if advice != CacheAdvice::Normal {
+                advice_failed = fadvise(
+                    file.as_raw_fd(),
+                    offset as i64,
+                    PAGE_SIZE as i64,
+                    advice.as_posix(),
+                )
+                .is_err();
+            }
+            io.write(file, page.as_bytes(), offset)?;
+        }
+        if advice != CacheAdvice::Normal {
+            self.advice_calls += 1;
+            if advice_failed {
+                self.advice_failures += 1;
+            }
+        }
+        Ok(())
+    }
     ///
     /// # Errors
     ///

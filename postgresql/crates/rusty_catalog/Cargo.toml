@@ -8,6 +8,7 @@ description = "System catalog, bootstrap definitions and durable catalog store f
 
 [dependencies]
 rusty_heap = { path = "../rusty_heap" }
+rusty_index = { path = "../rusty_index" }
 rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_storage = { path = "../rusty_storage" }
 rusty_types = { path = "../rusty_types" }

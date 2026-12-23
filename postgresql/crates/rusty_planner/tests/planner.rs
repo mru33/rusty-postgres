@@ -6,8 +6,8 @@ use rusty_planner::{
     analyze_statement, explain, plan_query,
 };
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_DATE, OID_INT2, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
+    OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
 };
 
 fn add_table(catalog: &mut Catalog, name: &str, columns: &[(&str, u32)]) {
@@ -1392,10 +1392,9 @@ fn bit_and_hex_strings_map_to_text_and_bytea() {
 }
 
 #[test]
-fn window_function_calls_report_0a000() {
-    let err = error("SELECT count(*) OVER () FROM users");
-    assert_eq!(err.code(), "0A000");
-    assert!(err.to_string().contains("window"));
+fn window_function_calls_are_planned() {
+    let plan = plan("SELECT count(*) OVER () FROM users");
+    assert!(has_node(&plan, "WindowAgg"));
 }
 
 #[test]
@@ -1441,4 +1440,227 @@ fn create_table_plan_renders_in_explain() {
     let text = explain(&plan);
     assert!(text.contains("Create Table on metrics"));
     assert!(text.contains("Access Method: columnar"));
+}
+
+// ---------------------------------------------------------------------------
+// Window functions
+// ---------------------------------------------------------------------------
+
+fn count_nodes(plan: &Plan, name: &str) -> usize {
+    let mut count = usize::from(plan.node_name() == name);
+    for child in plan.children() {
+        count += count_nodes(child, name);
+    }
+    count
+}
+
+#[test]
+fn single_window_function_is_planned() {
+    let plan = plan("SELECT row_number() OVER () FROM users");
+    assert!(has_node(&plan, "WindowAgg"));
+}
+
+#[test]
+fn window_partition_and_order_insert_a_sort() {
+    let plan = plan("SELECT row_number() OVER (PARTITION BY active ORDER BY id) FROM users");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::WindowAgg(window)
+            if !window.partition_by.is_empty() && !window.order_by.is_empty()
+    )));
+    assert!(has_node(&plan, "Sort"));
+}
+
+#[test]
+fn shared_window_specs_share_one_window_agg() {
+    let plan = plan("SELECT row_number() OVER (ORDER BY id), rank() OVER (ORDER BY id) FROM users");
+    assert_eq!(count_nodes(&plan, "WindowAgg"), 1);
+}
+
+#[test]
+fn different_order_specs_chain_window_aggs() {
+    let plan =
+        plan("SELECT row_number() OVER (ORDER BY id), rank() OVER (ORDER BY name) FROM users");
+    assert_eq!(count_nodes(&plan, "WindowAgg"), 2);
+}
+
+#[test]
+fn different_frames_chain_window_aggs() {
+    let plan = plan(
+        "SELECT row_number() OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
+         rank() OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM users",
+    );
+    assert_eq!(count_nodes(&plan, "WindowAgg"), 2);
+}
+
+#[test]
+fn frame_variants_are_rendered() {
+    let rows = explain(&plan(
+        "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM users",
+    ));
+    assert!(
+        rows.contains("ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+        "{rows}"
+    );
+
+    let excluded = explain(&plan(
+        "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM users",
+    ));
+    assert!(excluded.contains("EXCLUDE TIES"), "{excluded}");
+
+    let groups = explain(&plan(
+        "SELECT sum(id) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM users",
+    ));
+    assert!(
+        groups.contains("GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+        "{groups}"
+    );
+}
+
+#[test]
+fn default_frame_is_range_unbounded_to_current_row_when_ordered() {
+    let text = explain(&plan("SELECT row_number() OVER (ORDER BY id) FROM users"));
+    assert!(
+        text.contains("RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+        "{text}"
+    );
+}
+
+#[test]
+fn named_window_is_resolved() {
+    let plan =
+        plan("SELECT row_number() OVER w FROM users WINDOW w AS (PARTITION BY active ORDER BY id)");
+    let text = explain(&plan);
+    assert!(text.contains("Partition Key: users.active"), "{text}");
+    assert!(text.contains("Order Key: users.id"), "{text}");
+}
+
+#[test]
+fn named_window_inherits_from_its_base() {
+    let plan = plan(
+        "SELECT row_number() OVER w2 FROM users \
+         WINDOW w AS (PARTITION BY active), w2 AS (w ORDER BY id)",
+    );
+    let text = explain(&plan);
+    assert!(text.contains("Partition Key: users.active"), "{text}");
+    assert!(text.contains("Order Key: users.id"), "{text}");
+}
+
+#[test]
+fn missing_named_window_is_42704() {
+    let err = error("SELECT row_number() OVER missing FROM users");
+    assert_eq!(err.code(), "42704");
+}
+
+#[test]
+fn window_in_where_is_42p20() {
+    let err = error("SELECT id FROM users WHERE row_number() OVER () = 1");
+    assert_eq!(err.code(), "42P20");
+}
+
+#[test]
+fn window_in_group_by_is_42p20() {
+    let err = error("SELECT id FROM users GROUP BY row_number() OVER ()");
+    assert_eq!(err.code(), "42P20");
+}
+
+#[test]
+fn window_in_having_is_42p20() {
+    let err = error("SELECT count(*) FROM users HAVING row_number() OVER () = 1");
+    assert_eq!(err.code(), "42P20");
+}
+
+#[test]
+fn distinct_is_applied_after_windows() {
+    let plan = plan("SELECT DISTINCT row_number() OVER () FROM users");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::HashAggregate(aggregate)
+            if plan_contains(&aggregate.input, |inner| matches!(inner, Plan::WindowAgg(_)))
+    )));
+}
+
+#[test]
+fn window_over_grouped_output() {
+    let plan =
+        plan("SELECT active, sum(count(*)) OVER (ORDER BY active) FROM users GROUP BY active");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::WindowAgg(window)
+            if plan_contains(&window.input, |inner| matches!(inner, Plan::HashAggregate(_)))
+    )));
+}
+
+#[test]
+fn window_function_result_types() {
+    for (sql, expected) in [
+        ("SELECT row_number() OVER () FROM users", OID_INT8),
+        ("SELECT percent_rank() OVER () FROM users", OID_FLOAT8),
+        ("SELECT ntile(2) OVER () FROM users", OID_INT4),
+        ("SELECT lag(id) OVER () FROM users", OID_INT4),
+        ("SELECT avg(id) OVER () FROM users", OID_NUMERIC),
+        ("SELECT count(*) OVER () FROM users", OID_INT8),
+    ] {
+        let query = analyze_one(sql);
+        let Query::Select(select) = query else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.target_list[0].type_oid(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn invalid_window_argument_count_is_42601() {
+    let err = error("SELECT ntile() OVER () FROM users");
+    assert_eq!(err.code(), "42601");
+}
+
+#[test]
+fn unknown_window_function_is_0a000() {
+    let err = error("SELECT mystery() OVER () FROM users");
+    assert_eq!(err.code(), "0A000");
+}
+
+#[test]
+fn filter_on_a_window_function_is_0a000() {
+    let err = error("SELECT count(*) FILTER (WHERE active) OVER () FROM users");
+    assert_eq!(err.code(), "0A000");
+}
+
+#[test]
+fn sort_is_reused_when_a_later_window_extends_the_order() {
+    let plan =
+        plan("SELECT row_number() OVER (ORDER BY id, name), rank() OVER (ORDER BY id) FROM users");
+    assert_eq!(count_nodes(&plan, "WindowAgg"), 2);
+    assert_eq!(count_nodes(&plan, "Sort"), 1);
+}
+
+#[test]
+fn window_in_order_by_only_is_planned() {
+    let plan = plan("SELECT id FROM users ORDER BY row_number() OVER (ORDER BY id)");
+    assert!(has_node(&plan, "WindowAgg"));
+}
+
+#[test]
+fn count_star_window_renders_its_star() {
+    let text = explain(&plan("SELECT count(*) OVER () FROM users"));
+    assert!(text.contains("count(*)"), "{text}");
+}
+
+#[test]
+fn explain_golden_window_agg() {
+    let plan = plan("SELECT row_number() OVER (PARTITION BY active ORDER BY id) FROM users");
+    let expected = "\
+Project  (cost=22.50..99.83 rows=1000 width=8)
+  Output: row_number() OVER (PARTITION BY users.active ORDER BY users.id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  ->  WindowAgg  (cost=22.50..89.83 rows=1000 width=45)
+        Partition Key: users.active
+        Order Key: users.id
+        Frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        Window Functions: row_number()
+        ->  Sort  (cost=22.50..82.33 rows=1000 width=61)
+              Sort Key: users.active, users.id
+              ->  Seq Scan on users  (cost=10.00..22.50 rows=1000 width=61)
+";
+    assert_eq!(explain(&plan), expected);
 }

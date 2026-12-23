@@ -1,0 +1,201 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Users</h1>
+      <p class="subtitle">
+        Admin-only account management. Sessions are invalidated when a user changes.
+      </p>
+    </div>
+    <button type="button" (click)="store.load()" [disabled]="store.loading()">
+      {{ store.loading() ? 'Loading…' : 'Refresh' }}
+    </button>
+  </header>
+
+  @if (store.error(); as error) {
+    <div class="banner error" role="alert">
+      <div>
+        <strong>{{ error.message }}</strong>
+        @if (error.sqlstate) {
+          <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+        }
+        @if (errorHint(); as hint) {
+          <p class="hint">{{ hint }}</p>
+        }
+      </div>
+    </div>
+  }
+
+  <div class="layout">
+    <section class="panel" aria-labelledby="user-list-title">
+      <header class="panel-head">
+        <h2 id="user-list-title">Accounts</h2>
+        <span class="count">{{ store.users().length }}</span>
+      </header>
+
+      <ul class="users">
+        @for (user of store.users(); track user.id) {
+          <li class="user" [class.selected]="user.id === selectedId()">
+            <div class="identity">
+              <span class="name">{{ user.name }}</span>
+              <span class="badge" [attr.data-role]="user.role">{{ user.role }}</span>
+              <span class="badge" [class.off]="!user.enabled">
+                {{ user.enabled ? 'enabled' : 'disabled' }}
+              </span>
+              @if (user.id === session.userId()) {
+                <span class="badge self">you</span>
+              }
+            </div>
+            <div class="meta">
+              <span>#{{ user.id }}</span>
+              <span>created {{ date(user.created_at) }}</span>
+            </div>
+            <button type="button" class="edit" (click)="select(user.id)">Edit</button>
+          </li>
+        } @empty {
+          <li class="empty">
+            @if (store.loading()) {
+              Loading users…
+            } @else {
+              No users returned.
+            }
+          </li>
+        }
+      </ul>
+    </section>
+
+    <div class="side">
+      <section class="panel" aria-labelledby="create-title">
+        <header class="panel-head">
+          <h2 id="create-title">Create user</h2>
+        </header>
+        <form class="form" (submit)="create($event)">
+          <label>
+            <span>Name</span>
+            <input #nameInput [value]="createName()" (input)="createName.set(nameInput.value)" />
+          </label>
+          <label>
+            <span>Password</span>
+            <input
+              #passwordInput
+              type="password"
+              autocomplete="new-password"
+              [value]="createPassword()"
+              (input)="createPassword.set(passwordInput.value)"
+            />
+          </label>
+          <label>
+            <span>Role</span>
+            <select #roleSelect [value]="createRole()" (change)="setCreateRole(roleSelect.value)">
+              @for (role of roles; track role) {
+                <option [value]="role">{{ role }}</option>
+              }
+            </select>
+          </label>
+          <label class="check">
+            <input
+              #enabledInput
+              type="checkbox"
+              [checked]="createEnabled()"
+              (change)="createEnabled.set(enabledInput.checked)"
+            />
+            <span>Enabled</span>
+          </label>
+          <button type="submit" [disabled]="!canCreate()">
+            {{ store.saving() ? 'Saving…' : 'Create user' }}
+          </button>
+        </form>
+      </section>
+
+      @if (selectedUser(); as user) {
+        <section class="panel" aria-labelledby="edit-title">
+          <header class="panel-head">
+            <h2 id="edit-title">Edit {{ user.name }}</h2>
+            <button type="button" class="close" (click)="selectedId.set(null)" aria-label="Close editor">
+              ×
+            </button>
+          </header>
+
+          <div class="field-group">
+            <label>
+              <span>Name</span>
+              <input #editNameInput [value]="editName()" (input)="editName.set(editNameInput.value)" />
+            </label>
+            <button type="button" (click)="saveName()" [disabled]="store.saving()">Rename</button>
+          </div>
+
+          <div class="field-group">
+            <label>
+              <span>Role</span>
+              <select #editRoleSelect [value]="editRole()" (change)="setEditRole(editRoleSelect.value)">
+                @for (role of roles; track role) {
+                  <option [value]="role">{{ role }}</option>
+                }
+              </select>
+            </label>
+            <button
+              type="button"
+              (click)="applyRole()"
+              [disabled]="store.saving() || editRole() === user.role"
+            >
+              Apply role
+            </button>
+          </div>
+
+          <div class="field-group">
+            <label>
+              <span>New password</span>
+              <input
+                #newPasswordInput
+                type="password"
+                autocomplete="new-password"
+                [value]="newPassword()"
+                (input)="newPassword.set(newPasswordInput.value)"
+                placeholder="write-only"
+              />
+            </label>
+            <button
+              type="button"
+              (click)="resetPassword()"
+              [disabled]="store.saving() || newPassword().length === 0"
+            >
+              Reset password
+            </button>
+          </div>
+
+          <div class="danger-row">
+            <button type="button" class="secondary" (click)="toggleEnabled()" [disabled]="store.saving()">
+              {{ user.enabled ? 'Disable account' : 'Enable account' }}
+            </button>
+            <button type="button" class="danger" (click)="requestDelete(user)" [disabled]="store.saving()">
+              Delete user
+            </button>
+          </div>
+        </section>
+      }
+    </div>
+  </div>
+</section>
+
+@if (pendingDelete(); as user) {
+  <div class="dialog-backdrop" (click)="cancelDelete()">
+    <div
+      class="dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-user-title"
+      aria-describedby="delete-user-text"
+      (click)="$event.stopPropagation()"
+      (keydown.escape)="cancelDelete()"
+    >
+      <h2 id="delete-user-title">Delete user?</h2>
+      <p id="delete-user-text">
+        “{{ user.name }}” ({{ user.role }}) will be deleted and their sessions invalidated.
+        This cannot be undone.
+      </p>
+      <div class="dialog-actions">
+        <button type="button" autofocus (click)="cancelDelete()">Cancel</button>
+        <button type="button" class="danger" (click)="confirmDelete()">Delete</button>
+      </div>
+    </div>
+  </div>
+}

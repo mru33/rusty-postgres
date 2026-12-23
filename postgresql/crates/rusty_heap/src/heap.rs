@@ -43,8 +43,8 @@ use crate::page::{
 use crate::store::{PageStore, fork_path};
 use crate::toast::ToastRelation;
 use crate::tuple::{
-    INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_external, overwrite_ctid,
-    overwrite_header, tuple_ctid,
+    INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_external, external_ids,
+    overwrite_ctid, overwrite_header, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
 use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
@@ -842,6 +842,7 @@ impl HeapTable {
         current_xid: TransactionId,
     ) -> Result<VacuumStats, HeapError> {
         let mut stats = VacuumStats::new();
+        let mut live_toast = BTreeSet::new();
         for block in 0..self.nblocks() {
             stats.pages_scanned += 1;
             let (free, redirects_left, all_visible) = self.modify_main(block, |page| {
@@ -854,7 +855,10 @@ impl HeapTable {
                         continue;
                     }
                     stats.tuples_scanned += 1;
-                    let mut header = decode_header(page.get_item(index)?)?;
+                    let (mut header, toast_ids) = {
+                        let item_bytes = page.get_item(index)?;
+                        (decode_header(item_bytes)?, external_ids(item_bytes)?)
+                    };
                     let xmin_status = if header.is_frozen() {
                         TransactionStatus::Committed
                     } else {
@@ -872,10 +876,13 @@ impl HeapTable {
                         let marker = ItemId::encode(id.offset(), id.length(), LP_DEAD)?;
                         set_item_id(page, index, marker)?;
                         removed += 1;
-                    } else if !header.is_frozen() && horizon.can_freeze(header.xmin()) {
-                        header.mark_frozen();
-                        with_item_mut(page, index, |bytes| overwrite_header(bytes, &header))?;
-                        stats.record_frozen();
+                    } else {
+                        live_toast.extend(toast_ids);
+                        if !header.is_frozen() && horizon.can_freeze(header.xmin()) {
+                            header.mark_frozen();
+                            with_item_mut(page, index, |bytes| overwrite_header(bytes, &header))?;
+                            stats.record_frozen();
+                        }
                     }
                 }
 
@@ -974,6 +981,7 @@ impl HeapTable {
             }
         }
         stats.horizon_advanced = false;
+        lock(&self.toast).vacuum(&live_toast)?;
         lock(&self.vm).flush()?;
         Ok(stats)
     }
@@ -2937,5 +2945,168 @@ mod tests {
             .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
             .unwrap();
         assert_eq!(rows.len(), 100);
+    }
+
+    fn toast_lock(table: &HeapTable) -> std::sync::MutexGuard<'_, crate::toast::ToastRelation> {
+        table.toast.lock().unwrap()
+    }
+
+    #[test]
+    fn compressed_text_bytea_and_json_roundtrip() {
+        use crate::toast::Compression;
+        let dir = TempDir::new("heap_compressed_types");
+        let mut table = table(&dir);
+        {
+            let mut toast = toast_lock(&table);
+            for column in 0..3 {
+                toast.set_column_compression(column, Compression::Lz4);
+            }
+        }
+        let mut clog = Clog::in_memory();
+        let values = vec![
+            Datum::Text("compress me ".repeat(1000)),
+            Datum::Bytea(vec![7u8; 5000]),
+            Datum::Json("{\"key\":\"value\"} ".repeat(500)),
+        ];
+        insert(&mut table, &mut clog, 10, &values);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, values);
+    }
+
+    #[test]
+    fn compressed_value_can_stay_inline() {
+        use crate::toast::Compression;
+        let dir = TempDir::new("heap_inline_compressed");
+        let mut table = table(&dir);
+        table.set_toast_threshold(10_000);
+        toast_lock(&table).set_column_compression(0, Compression::Lz4);
+        let mut clog = Clog::in_memory();
+        let text = "abcd".repeat(200);
+        insert(&mut table, &mut clog, 10, &[Datum::Text(text.clone())]);
+        let page = table.main.read(0).unwrap();
+        let bytes = page.get_item(0).unwrap();
+        let sizes = crate::tuple::tuple_sizes(bytes).unwrap();
+        assert_eq!(sizes.external, 0);
+        assert!(bytes.len() < text.len(), "the inline value was compressed");
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows[0].values, vec![Datum::Text(text)]);
+    }
+
+    #[test]
+    fn compressed_value_goes_external_when_large() {
+        use crate::toast::Compression;
+        let dir = TempDir::new("heap_external_compressed");
+        let mut table = table(&dir);
+        table.set_toast_threshold(64);
+        toast_lock(&table).set_column_compression(0, Compression::Lz4);
+        let mut clog = Clog::in_memory();
+        let text = "external compressed ".repeat(500);
+        insert(&mut table, &mut clog, 10, &[Datum::Text(text.clone())]);
+        let page = table.main.read(0).unwrap();
+        let sizes = crate::tuple::tuple_sizes(page.get_item(0).unwrap()).unwrap();
+        assert!(sizes.external > 0);
+        assert!(toast_lock(&table).index_len() > 0);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows[0].values, vec![Datum::Text(text)]);
+    }
+
+    #[test]
+    fn toast_index_survives_reopen() {
+        let dir = TempDir::new("heap_toast_index_reopen");
+        let path = dir.join("heap");
+        {
+            let mut table = HeapTable::create(&path).unwrap();
+            table.set_toast_threshold(32);
+            let mut clog = Clog::in_memory();
+            insert(
+                &mut table,
+                &mut clog,
+                10,
+                &[Datum::Text("reopen ".repeat(500))],
+            );
+            assert!(toast_lock(&table).index_len() > 0);
+            table.flush().unwrap();
+        }
+        let table = HeapTable::open(&path).unwrap();
+        assert!(toast_lock(&table).index_len() > 0);
+        let clog = committed_clog([10]);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows[0].values, vec![Datum::Text("reopen ".repeat(500))]);
+    }
+
+    #[test]
+    fn toast_orphans_are_removed_after_delete_and_vacuum() {
+        let dir = TempDir::new("heap_toast_delete_vacuum");
+        let mut table = table(&dir);
+        table.set_toast_threshold(32);
+        let mut clog = Clog::in_memory();
+        let tid = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("delete me ".repeat(500))],
+        );
+        assert!(toast_lock(&table).index_len() > 0);
+        table.delete(tid, xid(20), cid(1)).unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert_eq!(toast_lock(&table).index_len(), 0);
+        assert!(
+            table
+                .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn toast_orphans_are_removed_after_update_and_vacuum() {
+        let dir = TempDir::new("heap_toast_update_vacuum");
+        let mut table = table(&dir);
+        table.set_toast_threshold(32);
+        let mut clog = Clog::in_memory();
+        let root = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("old ".repeat(500))],
+        );
+        let old_id = crate::tuple::external_ids(table.main.read(0).unwrap().get_item(0).unwrap())
+            .unwrap()[0];
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Text("new ".repeat(500))])
+            .unwrap();
+        let new_page = table.main.read(new.block()).unwrap();
+        let new_id =
+            crate::tuple::external_ids(new_page.get_item(usize::from(new.offset())).unwrap())
+                .unwrap()[0];
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let toast = toast_lock(&table);
+        assert!(!toast.contains(old_id));
+        assert!(toast.contains(new_id));
     }
 }

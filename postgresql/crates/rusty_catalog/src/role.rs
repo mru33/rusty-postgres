@@ -32,8 +32,6 @@ pub struct RoleEntry {
     pub connection_limit: i32,
     /// Hashed password (`rolpassword`), or `None` when no password is set.
     pub password: Option<String>,
-    /// Roles granted to this role, directly (`pg_auth_members` equivalent).
-    pub memberships: Vec<Oid>,
 }
 
 impl RoleEntry {
@@ -56,7 +54,6 @@ impl RoleEntry {
             bypass_rls: false,
             connection_limit: -1,
             password: None,
-            memberships: Vec::new(),
         })
     }
 
@@ -89,12 +86,38 @@ impl RoleEntry {
         self.password = Some(password.into());
         self
     }
+}
 
-    /// Adds a role membership.
-    pub fn with_membership(mut self, role: Oid) -> Self {
-        if !self.memberships.contains(&role) {
-            self.memberships.push(role);
+/// One `pg_auth_members` row: `member` is a member of `role`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthMemberEntry {
+    /// Row OID (`pg_auth_members.oid`).
+    pub oid: Oid,
+    /// The granted role (`roleid`).
+    pub role: Oid,
+    /// The role receiving the membership (`member`).
+    pub member: Oid,
+    /// The role that made the grant (`grantor`).
+    pub grantor: Oid,
+    /// Whether the member may re-grant the role (`admin_option`).
+    pub admin_option: bool,
+}
+
+impl AuthMemberEntry {
+    /// Creates a membership without admin option.
+    pub const fn new(oid: Oid, role: Oid, member: Oid, grantor: Oid) -> Self {
+        Self {
+            oid,
+            role,
+            member,
+            grantor,
+            admin_option: false,
         }
+    }
+
+    /// Sets the admin option.
+    pub const fn with_admin_option(mut self, admin_option: bool) -> Self {
+        self.admin_option = admin_option;
         self
     }
 }

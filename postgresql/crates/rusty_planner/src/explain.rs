@@ -246,6 +246,17 @@ fn node_details(plan: &Plan) -> Vec<String> {
                         .join(", ")
                 ));
             }
+            if let Some(first) = node.functions.first() {
+                details.push(format!("Frame: {}", render_window_frame(&first.frame)));
+            }
+            details.push(format!(
+                "Window Functions: {}",
+                node.functions
+                    .iter()
+                    .map(render_window_function)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
             details
         }
         Plan::CreateTable(node) => vec![format!("Access Method: {}", node.access_method)],
@@ -347,6 +358,47 @@ fn returning_details(returning: &[crate::query::TargetEntry]) -> Vec<String> {
     }
 }
 
+fn render_window_function(function: &crate::plan::WindowFuncPlan) -> String {
+    format!(
+        "{}({})",
+        function.name,
+        if function.star {
+            "*".to_owned()
+        } else {
+            function
+                .args
+                .iter()
+                .map(render_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    )
+}
+
+fn render_window_frame(frame: &crate::query::WindowFrame) -> String {
+    let mut text = format!(
+        "{} BETWEEN {} AND {}",
+        frame.mode.as_str(),
+        render_frame_bound(&frame.start),
+        render_frame_bound(&frame.end)
+    );
+    if frame.exclusion != crate::query::WindowFrameExclusion::NoOthers {
+        text.push_str(&format!(" EXCLUDE {}", frame.exclusion.as_str()));
+    }
+    text
+}
+
+fn render_frame_bound(bound: &crate::query::WindowFrameBound) -> String {
+    use crate::query::WindowFrameBound;
+    match bound {
+        WindowFrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_owned(),
+        WindowFrameBound::Preceding(expr) => format!("{} PRECEDING", render_expr(expr)),
+        WindowFrameBound::CurrentRow => "CURRENT ROW".to_owned(),
+        WindowFrameBound::Following(expr) => format!("{} FOLLOWING", render_expr(expr)),
+        WindowFrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_owned(),
+    }
+}
+
 fn render_sort_key(key: &crate::query::SortGroupClause) -> String {
     let mut text = render_expr(&key.expr);
     if !key.ascending {
@@ -367,11 +419,6 @@ fn render_sort_key(key: &crate::query::SortGroupClause) -> String {
 #[must_use]
 pub fn render_expr(expr: &Expr) -> String {
     match expr {
-        Expr::WindowFunc(window) => window.name.clone(),
-        Expr::Grouping { args, .. } => format!(
-            "GROUPING({})",
-            args.iter().map(render_expr).collect::<Vec<_>>().join(", ")
-        ),
         Expr::Var(var) => format!("{}.{}", var.relation, var.name),
         Expr::Const(constant) => render_const(constant),
         Expr::Param(param) => format!("${}", param.number),
@@ -583,6 +630,54 @@ pub fn render_expr(expr: &Expr) -> String {
             op.symbol(),
             quantifier.as_str(),
             render_expr(array)
+        ),
+        Expr::WindowFunc(window) => {
+            let mut text = format!(
+                "{}({})",
+                window.name,
+                if window.star {
+                    "*".to_owned()
+                } else {
+                    window
+                        .args
+                        .iter()
+                        .map(render_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+            text.push_str(" OVER (");
+            let mut parts = Vec::new();
+            if !window.partition_by.is_empty() {
+                parts.push(format!(
+                    "PARTITION BY {}",
+                    window
+                        .partition_by
+                        .iter()
+                        .map(render_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !window.order_by.is_empty() {
+                parts.push(format!(
+                    "ORDER BY {}",
+                    window
+                        .order_by
+                        .iter()
+                        .map(render_sort_key)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            parts.push(render_window_frame(&window.frame));
+            text.push_str(&parts.join(" "));
+            text.push(')');
+            text
+        }
+        Expr::Grouping { args, .. } => format!(
+            "GROUPING({})",
+            args.iter().map(render_expr).collect::<Vec<_>>().join(", ")
         ),
         Expr::Default => "DEFAULT".to_owned(),
     }

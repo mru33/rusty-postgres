@@ -70,16 +70,6 @@ pub struct TypeName {
     pub span: Span,
 }
 
-/// A `MERGE` statement.
-///
-/// The parser fills in the fields as MERGE support grows; only the source span
-/// is consumed today.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MergeStmt {
-    /// Source span of the statement.
-    pub span: Span,
-}
-
 /// A complete SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -178,7 +168,7 @@ pub struct SelectStmt {
     /// `OFFSET` expression.
     pub offset: Option<Expr>,
     /// `FETCH FIRST ... ROWS ONLY` clause.
-    pub fetch: Option<FetchClause>,
+    pub fetch: Option<Box<FetchClause>>,
     /// `FOR UPDATE`/`FOR SHARE` row-locking clauses.
     pub locking: Vec<LockingClause>,
     /// Source span of the whole statement.
@@ -518,6 +508,8 @@ pub struct InsertStmt {
     pub table: ObjectName,
     /// Optional target column list.
     pub columns: Vec<Ident>,
+    /// `OVERRIDING SYSTEM/USER VALUE`, if written.
+    pub overriding: Option<Overriding>,
     /// The row source.
     pub source: InsertSource,
     /// Optional `ON CONFLICT` clause.
@@ -537,6 +529,15 @@ pub enum InsertSource {
     Select(Box<SelectStmt>),
     /// `DEFAULT VALUES`.
     DefaultValues,
+}
+
+/// An `OVERRIDING` clause of `INSERT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overriding {
+    /// `OVERRIDING SYSTEM VALUE`
+    System,
+    /// `OVERRIDING USER VALUE`
+    User,
 }
 
 /// An `ON CONFLICT` clause.
@@ -622,6 +623,63 @@ pub struct DeleteStmt {
     pub returning: Vec<SelectItem>,
     /// Source span.
     pub span: Span,
+}
+
+/// A `MERGE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeStmt {
+    /// An optional leading `WITH` clause.
+    pub with: Option<WithClause>,
+    /// The target table.
+    pub target: ObjectName,
+    /// Optional target alias.
+    pub target_alias: Option<Ident>,
+    /// The source relation.
+    pub source: FromRelation,
+    /// The `ON` join condition.
+    pub on: Expr,
+    /// The `WHEN` clauses, in source order.
+    pub whens: Vec<MergeWhen>,
+    /// `RETURNING` items.
+    pub returning: Vec<SelectItem>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One `WHEN ... THEN ...` clause of a [`MergeStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeWhen {
+    /// `true` for `WHEN MATCHED`, `false` for `WHEN NOT MATCHED`.
+    pub matched: bool,
+    /// Optional `AND` condition.
+    pub condition: Option<Expr>,
+    /// The action to take.
+    pub action: MergeAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The action of a [`MergeWhen`] clause.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    /// `UPDATE SET ...`
+    Update {
+        /// The assignments.
+        assignments: Vec<Assignment>,
+    },
+    /// `DELETE`
+    Delete,
+    /// `DO NOTHING`
+    DoNothing,
+    /// `INSERT [(columns)] [OVERRIDING ...] VALUES (...)`
+    Insert {
+        /// Optional column list.
+        columns: Vec<Ident>,
+        /// Optional `OVERRIDING` clause.
+        overriding: Option<Overriding>,
+        /// The inserted values.
+        values: Vec<Expr>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,10 +1114,12 @@ pub struct ExplainOption {
 /// A `COPY` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CopyStmt {
-    /// Source/target table.
-    pub table: ObjectName,
+    /// Source/target table, absent for `COPY (query) TO ...`.
+    pub table: Option<ObjectName>,
     /// Optional column list.
     pub columns: Vec<Ident>,
+    /// A parenthesized query source for `COPY (query) TO ...`.
+    pub query: Option<Box<SelectStmt>>,
     /// Copy direction.
     pub direction: CopyDirection,
     /// Where data comes from or goes to.
@@ -1097,10 +1157,25 @@ pub enum CopyTarget {
 pub struct CopyOption {
     /// Option name, upper-cased.
     pub name: String,
-    /// Optional raw option value.
-    pub value: Option<String>,
+    /// Optional option value.
+    pub value: Option<CopyOptionValue>,
     /// Source span.
     pub span: Span,
+}
+
+/// A value of a [`CopyOption`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOptionValue {
+    /// A bare word (for example `csv` or `true`).
+    Word(String),
+    /// A quoted string.
+    String(String),
+    /// A numeric literal, kept as text.
+    Number(String),
+    /// `*`, as in `FORCE_QUOTE *`.
+    Star,
+    /// A parenthesized column list.
+    Columns(Vec<Ident>),
 }
 
 /// A `PREPARE` statement.
@@ -1364,6 +1439,10 @@ pub enum ExprKind {
     Interval(IntervalLiteral),
     /// A typed string literal such as `DATE '2020-01-01'`.
     TypedLiteral(TypedLiteral),
+    /// A SQL/JSON function such as `JSON_VALUE(...)`.
+    JsonFunction(Box<JsonFunction>),
+    /// A `JSON_TABLE(...)` expression.
+    JsonTable(Box<JsonTableExpr>),
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
 }
@@ -1391,6 +1470,106 @@ pub struct TypedLiteral {
     pub type_name: TypeName,
     /// The literal text.
     pub value: String,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kind of a [`JsonFunction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFunctionKind {
+    /// `JSON_EXISTS`
+    Exists,
+    /// `JSON_VALUE`
+    Value,
+    /// `JSON_QUERY`
+    Query,
+}
+
+/// A SQL/JSON function expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonFunction {
+    /// Which function.
+    pub kind: JsonFunctionKind,
+    /// The context expression.
+    pub context: Box<Expr>,
+    /// The path expression.
+    pub path: Box<Expr>,
+    /// Optional `RETURNING type`.
+    pub returning: Option<TypeName>,
+    /// Whether `FORMAT JSON` was written.
+    pub format_json: bool,
+    /// Optional `... ON EMPTY` behavior.
+    pub on_empty: Option<JsonBehavior>,
+    /// Optional `... ON ERROR` behavior.
+    pub on_error: Option<JsonBehavior>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A JSON behavior used by `ON EMPTY`/`ON ERROR`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonBehavior {
+    /// What to do.
+    pub kind: JsonBehaviorKind,
+    /// The expression of a `DEFAULT` behavior.
+    pub expr: Option<Box<Expr>>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kinds of [`JsonBehavior`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonBehaviorKind {
+    /// `ERROR`
+    Error,
+    /// `NULL`
+    Null,
+    /// `DEFAULT expression`
+    Default,
+    /// `EMPTY`
+    Empty,
+    /// `EMPTY ARRAY`
+    EmptyArray,
+    /// `EMPTY OBJECT`
+    EmptyObject,
+    /// `TRUE`
+    True,
+    /// `FALSE`
+    False,
+    /// `UNKNOWN`
+    Unknown,
+}
+
+/// A `JSON_TABLE(...)` expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonTableExpr {
+    /// The context expression.
+    pub context: Box<Expr>,
+    /// The row path expression.
+    pub path: Box<Expr>,
+    /// The `COLUMNS (...)` definitions.
+    pub columns: Vec<JsonTableColumn>,
+    /// Optional `... ON ERROR` behavior.
+    pub on_error: Option<JsonBehavior>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One column definition of a [`JsonTableExpr`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonTableColumn {
+    /// Column name.
+    pub name: Ident,
+    /// Column type, absent for `FOR ORDINALITY`.
+    pub type_name: Option<TypeName>,
+    /// Optional `PATH` expression.
+    pub path: Option<Expr>,
+    /// Whether this is a `FOR ORDINALITY` column.
+    pub ordinality: bool,
+    /// Optional `... ON EMPTY` behavior.
+    pub on_empty: Option<JsonBehavior>,
+    /// Optional `... ON ERROR` behavior.
+    pub on_error: Option<JsonBehavior>,
     /// Source span.
     pub span: Span,
 }

@@ -14,6 +14,11 @@
 //!   plus parallel index cleanup.
 //! * [`dead_tids`] - bounded dead-TID storage with a spill-to-disk fallback.
 //! * [`visibility`] - visibility-map-driven index-only scan helpers.
+//! * [`freeze`] - freeze planning from the snapshot registry and catalog
+//!   updates of `relfrozenxid`/`relminmxid`.
+//! * [`rewrite`] - table rewrite, journaled file swap, online shadow copy and
+//!   index rebuild.
+//! * [`toast_vacuum`] - removal of orphaned TOAST chunks.
 //! * [`bloat`] - pgstattuple-style space accounting and maintenance
 //!   timestamps.
 //! * [`autovacuum`] - thresholds, a queue and a pool of worker threads.
@@ -30,13 +35,17 @@ pub mod bloat;
 pub mod dead_tids;
 pub mod driver;
 pub mod error;
+pub mod freeze;
 pub mod horizon;
 pub mod index_vacuum;
+pub mod rewrite;
 pub mod stats;
+pub mod toast_vacuum;
 pub mod visibility;
 pub mod wraparound;
 
 mod liveness;
+mod scan;
 
 #[cfg(test)]
 mod test_support;
@@ -51,12 +60,20 @@ pub use bloat::{BloatStats, VacuumRecord, estimate_bloat};
 pub use dead_tids::{DeadTidStats, DeadTidStore, DeadTids};
 pub use driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 pub use error::VacuumError;
+pub use freeze::{
+    FreezeCatalog, FreezeUpdate, MemoryFreezeCatalog, TableFreezePlan, plan_freezing,
+};
 pub use horizon::{VacuumHorizon, xid_age};
 pub use index_vacuum::{
     IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, heap_tid, index_tid,
     vacuum_indexes, vacuum_indexes_parallel,
 };
+pub use rewrite::{
+    IndexRebuildSpec, IndexRebuildStats, OnlineRewrite, RewriteOutcome, RewriteRow, SwapRecovery,
+    rebuild_indexes, recover_relation_swap, rewrite_table, swap_relation_files, visible_rows,
+};
 pub use stats::VacuumStats;
+pub use toast_vacuum::{ToastVacuumStats, vacuum_toast};
 pub use visibility::{IndexOnlyScanResult, index_only_scan, visible_fraction};
 pub use wraparound::{
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED, WraparoundConfig, WraparoundError, WraparoundGuard,

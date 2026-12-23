@@ -16,8 +16,8 @@ use crate::copy::{BinaryCopyResult, CopyOptions, decode_binary_copy, encode_bina
 use crate::crypto::md5;
 use crate::crypto::scram::{self, ScramClient, ScramError};
 use crate::protocol::{
-    self, Authentication, BackendMessage, Column, CopyResult, FunctionCall, Notice, Notification,
-    QueryResult, StatementTarget, TransactionStatus,
+    self, Authentication, BackendMessage, Column, CopyFormat, CopyResult, FunctionCall, Notice,
+    Notification, QueryResult, StatementTarget, TransactionStatus,
 };
 use crate::socket::{Connection, Target};
 use crate::value::{FormatCode, Value};
@@ -559,7 +559,87 @@ impl Client {
 
     /// Closes a prepared statement on the server.
     pub fn close_prepared(&mut self, name: &str) -> Result<(), ClientError> {
-        let mut batch = protocol::close(StatementTarget::Statement, name);
+        self.close_named(StatementTarget::Statement, name)
+    }
+
+    /// Binds `statement` to a named portal and completes the batch with `Sync`.
+    ///
+    /// Parameters use text format. Use [`Self::execute_portal`] to run the
+    /// portal; inside an explicit transaction it survives the `Sync`.
+    pub fn bind_portal(
+        &mut self,
+        portal: &str,
+        statement: &str,
+        parameters: &[Option<&str>],
+    ) -> Result<(), ClientError> {
+        let encoded: Vec<Option<&[u8]>> = parameters
+            .iter()
+            .map(|parameter| parameter.map(str::as_bytes))
+            .collect();
+        let mut batch = protocol::bind(portal, statement, &encoded, &[]);
+        batch.extend(encode_sync());
+        self.send_bytes(&batch)?;
+
+        let mut error: Option<ClientError> = None;
+        loop {
+            match self.read_message()? {
+                BackendMessage::BindComplete => {}
+                BackendMessage::ErrorResponse(fields) => {
+                    if error.is_none() {
+                        error = Some(fields.into_client_error());
+                    }
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
+                }
+                BackendMessage::ParameterStatus(name, value) => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    break;
+                }
+                BackendMessage::Unknown { .. } => {}
+                other => {
+                    if error.is_none() {
+                        error = Some(ClientError::Protocol(format!(
+                            "unexpected message while binding a portal: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Executes a named portal and returns its rows.
+    ///
+    /// `max_rows` of `0` means no limit; a positive value can suspend the
+    /// portal after that many rows.
+    pub fn execute_portal(
+        &mut self,
+        portal: &str,
+        max_rows: i32,
+    ) -> Result<QueryResult, ClientError> {
+        let mut batch = protocol::describe(StatementTarget::Portal, portal);
+        batch.extend(protocol::execute(portal, max_rows));
+        batch.extend(encode_sync());
+        self.send_bytes(&batch)?;
+        self.collect_extended_result()
+    }
+
+    /// Closes a named portal.
+    pub fn close_portal(&mut self, portal: &str) -> Result<(), ClientError> {
+        self.close_named(StatementTarget::Portal, portal)
+    }
+
+    fn close_named(&mut self, target: StatementTarget, name: &str) -> Result<(), ClientError> {
+        let mut batch = protocol::close(target, name);
         batch.extend(encode_sync());
         self.send_bytes(&batch)?;
 
@@ -606,13 +686,25 @@ impl Client {
 
         let mut result = None;
         let mut error: Option<ClientError> = None;
+        let mut deadline: Option<Instant> = None;
         loop {
-            match self.read_message()? {
+            let message = match deadline {
+                Some(deadline) => match self.read_message_until(deadline)? {
+                    Some(message) => message,
+                    None => break,
+                },
+                None => self.read_message()?,
+            };
+            match message {
                 BackendMessage::FunctionCallResponse(value) => result = value,
                 BackendMessage::ErrorResponse(fields) => {
                     if error.is_none() {
                         error = Some(fields.into_client_error());
                     }
+                    // PostgreSQL follows an error with ReadyForQuery. Some
+                    // servers leave the extended-protocol error state open
+                    // until Sync, so bound the wait instead of hanging.
+                    deadline = Some(Instant::now() + Duration::from_millis(200));
                 }
                 BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
                 BackendMessage::NotificationResponse(notification) => {
@@ -722,15 +814,36 @@ impl Client {
     /// The data is written in chunks followed by `CopyDone`. The returned
     /// [`CopyResult`] carries the command tag and no data.
     pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> Result<CopyResult, ClientError> {
+        self.copy_in_with_format(sql, data, None)
+    }
+
+    fn copy_in_with_format(
+        &mut self,
+        sql: &str,
+        data: &[u8],
+        expected_format: Option<CopyFormat>,
+    ) -> Result<CopyResult, ClientError> {
         self.send_bytes(&encode_query(sql))?;
 
         let mut started = false;
         let mut error: Option<ClientError> = None;
         loop {
             match self.read_message()? {
-                BackendMessage::CopyInResponse(_) => {
-                    started = true;
-                    break;
+                BackendMessage::CopyInResponse(response) => {
+                    if let Some(expected) = expected_format
+                        && response.format != expected
+                    {
+                        if error.is_none() {
+                            error = Some(ClientError::Unsupported(format!(
+                                "server requested {:?} COPY data, expected {expected:?}",
+                                response.format
+                            )));
+                        }
+                        self.send_bytes(&protocol::copy_fail("COPY format mismatch"))?;
+                    } else {
+                        started = true;
+                        break;
+                    }
                 }
                 BackendMessage::ErrorResponse(fields) => {
                     if error.is_none() {
@@ -812,6 +925,14 @@ impl Client {
 
     /// Runs `sql` and returns the `COPY ... TO STDOUT` data.
     pub fn copy_out(&mut self, sql: &str) -> Result<CopyResult, ClientError> {
+        self.copy_out_with_format(sql, None)
+    }
+
+    fn copy_out_with_format(
+        &mut self,
+        sql: &str,
+        expected_format: Option<CopyFormat>,
+    ) -> Result<CopyResult, ClientError> {
         self.send_bytes(&encode_query(sql))?;
 
         let mut result = CopyResult::default();
@@ -819,7 +940,20 @@ impl Client {
         let mut error: Option<ClientError> = None;
         loop {
             match self.read_message()? {
-                BackendMessage::CopyOutResponse(_) => started = true,
+                BackendMessage::CopyOutResponse(response) => {
+                    if let Some(expected) = expected_format
+                        && response.format != expected
+                    {
+                        if error.is_none() {
+                            error = Some(ClientError::Unsupported(format!(
+                                "server produced {:?} COPY data, expected {expected:?}",
+                                response.format
+                            )));
+                        }
+                    } else {
+                        started = true;
+                    }
+                }
                 BackendMessage::CopyData(data) => result.data.extend_from_slice(&data),
                 BackendMessage::CopyDone => {}
                 BackendMessage::CommandComplete(tag) => result.command_tag = Some(tag),
@@ -896,12 +1030,12 @@ impl Client {
         rows: &[Vec<Option<Vec<u8>>>],
     ) -> Result<CopyResult, ClientError> {
         let data = encode_binary_copy(rows);
-        self.copy_in(sql, &data)
+        self.copy_in_with_format(sql, &data, Some(CopyFormat::Binary))
     }
 
     /// Receives and decodes a binary `COPY ... TO STDOUT` stream.
     pub fn copy_out_binary(&mut self, sql: &str) -> Result<BinaryCopyResult, ClientError> {
-        let result = self.copy_out(sql)?;
+        let result = self.copy_out_with_format(sql, Some(CopyFormat::Binary))?;
         let rows = decode_binary_copy(&result.data)?;
         Ok(BinaryCopyResult {
             command_tag: result.command_tag,

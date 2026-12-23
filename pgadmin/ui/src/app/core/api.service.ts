@@ -3,9 +3,12 @@ import { Injectable, inject, signal } from '@angular/core';
 import { Observable, tap } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
+  AdminUser,
+  AuditPage,
   CancelResponse,
   ConnectionProfile,
   ConnectionTestResult,
+  CreateUserRequest,
   Credentials,
   Health,
   NewProfile,
@@ -14,6 +17,8 @@ import {
   ServersResponse,
   SessionResponse,
   Status,
+  UserRole,
+  UsersResponse,
 } from './models';
 
 /**
@@ -97,6 +102,60 @@ export class ApiService {
       { request_id: requestId },
       this.mutation(),
     );
+  }
+
+  listUsers(): Observable<UsersResponse> {
+    return this.http.get<UsersResponse>(this.url('/api/users'), this.credentials());
+  }
+
+  createUser(request: CreateUserRequest): Observable<AdminUser> {
+    return this.http.post<AdminUser>(this.url('/api/users'), request, this.mutation());
+  }
+
+  updateUser(id: number, name: string): Observable<AdminUser> {
+    return this.http.put<AdminUser>(this.url(`/api/users/${id}`), { name }, this.mutation());
+  }
+
+  deleteUser(id: number): Observable<void> {
+    return this.http.delete<void>(this.url(`/api/users/${id}`), this.mutation());
+  }
+
+  changeUserPassword(id: number, password: string): Observable<void> {
+    return this.http.post<void>(
+      this.url(`/api/users/${id}/password`),
+      { password },
+      this.mutation(),
+    );
+  }
+
+  changeUserRole(id: number, role: UserRole): Observable<AdminUser> {
+    return this.http.post<AdminUser>(
+      this.url(`/api/users/${id}/role`),
+      { role },
+      this.mutation(),
+    );
+  }
+
+  setUserEnabled(id: number, enabled: boolean): Observable<AdminUser> {
+    return this.http.post<AdminUser>(
+      this.url(`/api/users/${id}/enabled`),
+      { enabled },
+      this.mutation(),
+    );
+  }
+
+  audit(offset: number, limit: number): Observable<AuditPage> {
+    return this.http.get<AuditPage>(
+      this.url(`/api/audit?offset=${offset}&limit=${limit}`),
+      this.credentials(),
+    );
+  }
+
+  metrics(): Observable<string> {
+    return this.http.get(this.url('/metrics'), {
+      withCredentials: true,
+      responseType: 'text',
+    });
   }
 
   private url(path: string): string {

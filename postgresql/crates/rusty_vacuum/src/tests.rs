@@ -2,14 +2,14 @@
 //! autovacuum and bloat estimation.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusty_heap::{
     FreeSpaceMap, HeapTable, PageStore, Tid, fork_path, heap::FSM_FORK_SUFFIX, page::redirect_item,
 };
-use rusty_index::{BTreeIndex, GinIndex, HashIndex, IndexError};
+use rusty_index::{BTreeIndex, GinIndex, HashIndex, IndexError, IndexKind};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus};
 use rusty_storage::{PAGE_SIZE, Page, RelationFile};
 use rusty_types::Datum;
@@ -21,6 +21,10 @@ use crate::bloat::estimate_bloat;
 use crate::driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexVacuum, index_tid, vacuum_indexes};
+use crate::rewrite::{
+    IndexRebuildSpec, OnlineRewrite, SHADOW_SUFFIX, SWAP_STEPS, SwapRecovery, rebuild_indexes,
+    recover_relation_swap, rewrite_table, swap_files_with_crash, visible_rows,
+};
 use crate::test_support::TempDir;
 use crate::wraparound::{WraparoundConfig, WraparoundGuard};
 
@@ -946,4 +950,351 @@ fn wraparound_guard_drives_aggressive_freeze() {
         .with_wraparound_guard(&guard);
     let outcome = vacuum(&path, &snap, &clog, 1000, options);
     assert_eq!(outcome.stats.tuples_frozen, 1);
+}
+
+fn int_values(table: &HeapTable, snap: &Snapshot, clog: &Clog) -> Vec<i32> {
+    let mut values: Vec<i32> = table
+        .scan(snap, clog, TransactionId::INVALID)
+        .unwrap()
+        .iter()
+        .map(|row| match &row.values[0] {
+            Datum::Int4(value) => *value,
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn rewrite_preserves_visible_rows_and_reclaims_space() {
+    let dir = TempDir::new("rewrite");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    for index in 0..200u32 {
+        insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[
+                Datum::Int4(index as i32),
+                Datum::Text(format!("payload-{index:04}")),
+            ],
+        );
+    }
+    let snap = visible_snapshot();
+    let tids = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    for tuple in &tids {
+        let value = match &tuple.values[0] {
+            Datum::Int4(value) => *value,
+            other => panic!("unexpected {other:?}"),
+        };
+        if value < 100 {
+            assert!(table.delete(tuple.tid, xid(5000), cid(0)).unwrap());
+        }
+    }
+    clog.set_status(xid(5000), TransactionStatus::Committed)
+        .unwrap();
+    let old_blocks = table.nblocks();
+    table.flush().unwrap();
+    drop(table);
+
+    let outcome = rewrite_table(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(outcome.rows_copied, 100);
+    assert!(outcome.old_bytes > outcome.new_bytes);
+    assert!(outcome.bytes_reclaimed > 0);
+
+    let table = HeapTable::open(&path).unwrap();
+    assert!(table.nblocks() <= old_blocks);
+    assert_eq!(
+        int_values(&table, &snap, &clog),
+        (100..200).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn rewrite_then_rebuild_indexes_points_at_new_tids() {
+    let dir = TempDir::new("rewrite_index");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    for index in 0..50u32 {
+        insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[Datum::Int4(index as i32)],
+        );
+    }
+    table.flush().unwrap();
+    drop(table);
+    let snap = visible_snapshot();
+    rewrite_table(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+
+    let rows = visible_rows(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(rows.len(), 50);
+    let index_path = dir.join("btree");
+    let spec = IndexRebuildSpec {
+        path: index_path.clone(),
+        kind: IndexKind::BTree,
+        columns: vec![0],
+    };
+    let stats = rebuild_indexes(std::slice::from_ref(&spec), &rows).unwrap();
+    assert_eq!(stats[0].kind, IndexKind::BTree);
+    assert_eq!(stats[0].entries, 50);
+    assert_eq!(stats[0].old_bytes, 0);
+    assert!(stats[0].new_bytes > 0);
+
+    let mut index: BTreeIndex = BTreeIndex::open(&index_path).unwrap();
+    let key = rusty_heap::tuple::encode_tuple(
+        &HeapTupleHeader::new(TransactionId::INVALID, CommandId::FIRST),
+        &[Datum::Int4(25)],
+    )
+    .unwrap();
+    let found = index.search(&key).unwrap();
+    assert_eq!(found.len(), 1);
+    let target = found[0];
+    let table = HeapTable::open(&path).unwrap();
+    let rows = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    let row = rows
+        .iter()
+        .find(|row| index_tid(row.tid) == target)
+        .unwrap();
+    assert_eq!(row.values[0], Datum::Int4(25));
+}
+
+#[test]
+fn interrupted_swap_is_recovered_atomically() {
+    let dir = TempDir::new("rewrite_crash");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    table.flush().unwrap();
+    drop(table);
+    let snap = visible_snapshot();
+
+    let shadow = fork_path(&path, SHADOW_SUFFIX);
+    {
+        let target = HeapTable::create(&shadow).unwrap();
+        target
+            .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(7)])
+            .unwrap();
+        target.flush().unwrap();
+    }
+    assert!(swap_files_with_crash(&path, &shadow, 2).is_err());
+    assert_eq!(
+        recover_relation_swap(&path).unwrap(),
+        SwapRecovery::Completed
+    );
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(int_values(&table, &snap, &clog), vec![7]);
+    drop(table);
+
+    let shadow = fork_path(&path, SHADOW_SUFFIX);
+    {
+        let target = HeapTable::create(&shadow).unwrap();
+        target
+            .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(8)])
+            .unwrap();
+        target
+            .insert(HeapTupleHeader::new(xid(11), cid(0)), &[Datum::Int4(9)])
+            .unwrap();
+        target.flush().unwrap();
+    }
+    assert!(swap_files_with_crash(&path, &shadow, SWAP_STEPS).is_err());
+    assert_eq!(
+        recover_relation_swap(&path).unwrap(),
+        SwapRecovery::RolledBack
+    );
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(int_values(&table, &snap, &clog), vec![7]);
+}
+
+#[test]
+fn online_rewrite_catches_up_changes_before_swap() {
+    let dir = TempDir::new("online_rewrite");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let mut tids = Vec::new();
+    for index in 0..5u32 {
+        tids.push(insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[Datum::Int4(index as i32)],
+        ));
+    }
+    table.flush().unwrap();
+    drop(table);
+    let snap = visible_snapshot();
+
+    let online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(online.rows_copied(), 5);
+
+    let mut writer = HeapTable::open(&path).unwrap();
+    insert(&mut writer, &mut clog, 100, &[Datum::Int4(100)]);
+    insert(&mut writer, &mut clog, 101, &[Datum::Int4(101)]);
+    assert!(writer.delete(tids[2], xid(200), cid(0)).unwrap());
+    clog.set_status(xid(200), TransactionStatus::Committed)
+        .unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+
+    let outcome = online.commit(&snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(outcome.rows_copied, 6);
+    assert!(!fork_path(&path, SHADOW_SUFFIX).exists());
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(int_values(&table, &snap, &clog), vec![0, 1, 3, 4, 100, 101]);
+}
+
+#[test]
+fn online_rewrite_abort_keeps_the_original() {
+    let dir = TempDir::new("online_abort");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    for index in 0..3u32 {
+        insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[Datum::Int4(index as i32)],
+        );
+    }
+    table.flush().unwrap();
+    drop(table);
+    let snap = visible_snapshot();
+
+    let online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    assert!(fork_path(&path, SHADOW_SUFFIX).exists());
+    online.abort().unwrap();
+    assert!(!fork_path(&path, SHADOW_SUFFIX).exists());
+    let table = HeapTable::open(&path).unwrap();
+    assert_eq!(int_values(&table, &snap, &clog), vec![0, 1, 2]);
+}
+
+#[test]
+fn toast_orphans_are_removed_by_the_table_vacuum() {
+    let dir = TempDir::new("toast_orphan");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(64);
+    let mut clog = Clog::in_memory();
+    let tid = insert(
+        &mut table,
+        &mut clog,
+        10,
+        &[Datum::Text("toast me ".repeat(1_000))],
+    );
+    assert!(table.toast_blocks().unwrap() > 0);
+    assert!(table.delete(tid, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert!(outcome.toast.values_removed > 0);
+    assert!(outcome.toast.chunks_removed > 0);
+    assert!(outcome.toast.pages_compacted > 0);
+}
+
+#[test]
+fn toast_chunks_of_live_rows_survive_vacuum() {
+    let dir = TempDir::new("toast_live");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(64);
+    let mut clog = Clog::in_memory();
+    let payload = "persisted toast ".repeat(1_000);
+    insert(&mut table, &mut clog, 10, &[Datum::Text(payload.clone())]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let outcome = vacuum(&path, &snap, &clog, 1000, VacuumOptions::default());
+    assert_eq!(outcome.toast.values_removed, 0);
+    assert_eq!(outcome.toast.chunks_removed, 0);
+    let table = HeapTable::open(&path).unwrap();
+    let rows = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(rows.len(), 1);
+    match &rows[0].values[0] {
+        Datum::Text(text) => assert_eq!(text, &payload),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn build_scan_relation(dir: &TempDir, name: &str) -> (PathBuf, Clog, Snapshot) {
+    let path = dir.join(name);
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    let mut tids = Vec::new();
+    for index in 0..400u32 {
+        tids.push(insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[
+                Datum::Int4(index as i32),
+                Datum::Text(format!("row-{index:04}")),
+            ],
+        ));
+    }
+    for (position, tid) in tids.iter().enumerate() {
+        if position % 7 == 0 {
+            assert!(table.delete(*tid, xid(5000), cid(0)).unwrap());
+        }
+    }
+    clog.set_status(xid(5000), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+    (path, clog, visible_snapshot())
+}
+
+#[test]
+fn parallel_heap_scan_matches_the_serial_pass() {
+    let dir = TempDir::new("parallel_scan");
+    let (serial_path, serial_clog, snap) = build_scan_relation(&dir, "serial");
+    let (parallel_path, parallel_clog, _) = build_scan_relation(&dir, "parallel");
+    let options = VacuumOptions::default()
+        .with_truncate(false)
+        .with_toast_vacuum(false);
+    let serial = vacuum(&serial_path, &snap, &serial_clog, 1000, options);
+    let parallel = vacuum(
+        &parallel_path,
+        &snap,
+        &parallel_clog,
+        1000,
+        options.with_scan_workers(4),
+    );
+    assert_eq!(serial.scan_workers, 1);
+    assert_eq!(parallel.scan_workers, 4);
+    assert_eq!(serial.stats, parallel.stats);
+    assert_eq!(serial.dead_tids, parallel.dead_tids);
+    let serial_fsm = FreeSpaceMap::open_or_create(
+        fork_path(&serial_path, FSM_FORK_SUFFIX),
+        serial.relation_blocks,
+    )
+    .unwrap();
+    let parallel_fsm = FreeSpaceMap::open_or_create(
+        fork_path(&parallel_path, FSM_FORK_SUFFIX),
+        parallel.relation_blocks,
+    )
+    .unwrap();
+    for block in 0..serial.relation_blocks {
+        assert_eq!(
+            serial_fsm.get(block),
+            parallel_fsm.get(block),
+            "free space differs on block {block}"
+        );
+    }
 }

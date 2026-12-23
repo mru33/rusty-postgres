@@ -386,10 +386,25 @@ pub struct ValuesPlan {
     pub stats: NodeStats,
 }
 
+/// One window function computed by a [`WindowAggPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFuncPlan {
+    /// Function name.
+    pub name: String,
+    /// Argument expressions.
+    pub args: Vec<Expr>,
+    /// Whether the argument was `*`.
+    pub star: bool,
+    /// The function's frame.
+    pub frame: crate::query::WindowFrame,
+    /// Result type OID.
+    pub result_type: u32,
+}
+
 /// A window aggregation node.
 ///
-/// The planner rejects window function calls at analysis time, so this node is
-/// a structural stub for the eventual `WindowAgg` execution node.
+/// Functions that share partition keys, order keys and frame are computed by
+/// one node; different specifications chain additional `WindowAgg` nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowAggPlan {
     /// Input plan.
@@ -398,7 +413,9 @@ pub struct WindowAggPlan {
     pub partition_by: Vec<Expr>,
     /// `ORDER BY` keys inside the window.
     pub order_by: Vec<SortGroupClause>,
-    /// Output schema.
+    /// Window functions computed here.
+    pub functions: Vec<WindowFuncPlan>,
+    /// Output schema: input columns followed by one column per function.
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.
     pub stats: NodeStats,
@@ -699,6 +716,15 @@ impl Plan {
                 .iter()
                 .map(|expr| PathKey::ascending(expr.clone()))
                 .collect(),
+            Self::WindowAgg(node) => {
+                let mut keys: Vec<PathKey> = node
+                    .partition_by
+                    .iter()
+                    .map(|expr| PathKey::ascending(expr.clone()))
+                    .collect();
+                keys.extend(node.order_by.iter().map(PathKey::from_sort_clause));
+                keys
+            }
             Self::Filter(node) => node.input.pathkeys(),
             Self::Limit(node) => node.input.pathkeys(),
             Self::Project(node)
@@ -775,6 +801,7 @@ mod tests {
             input: Box::new(scan(10.0)),
             partition_by: Vec::new(),
             order_by: Vec::new(),
+            functions: Vec::new(),
             schema: vec![PlanColumn::new("count", 20)],
             stats: NodeStats::new(Cost::new(0.0, 1.0), 10.0, 8),
         });

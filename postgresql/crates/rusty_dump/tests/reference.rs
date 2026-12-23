@@ -108,10 +108,7 @@ fn schema_only_archive(catalog: &Catalog, options: &RenderOptions) -> Archive {
 fn normalize(sql: &str) -> Vec<String> {
     sql.lines()
         .filter(|line| {
-            !line.starts_with("--")
-                && !line.starts_with("SET ")
-                && !line.starts_with("SELECT pg_catalog.set_config")
-                && !line.trim().is_empty()
+            !line.starts_with("--") && !line.starts_with("SET ") && !line.trim().is_empty()
         })
         .map(|line| line.trim_end().to_owned())
         .collect()
