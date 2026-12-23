@@ -8,10 +8,19 @@
 //! Execution is bounded in two ways:
 //!
 //! * an optional timeout, enforced by a waiter thread that polls the child and
-//!   calls [`Child::kill`](std::process::Child::kill) when the deadline passes;
+//!   kills its whole process group when the deadline passes. The child is
+//!   started in a fresh process group (and therefore cannot signal the
+//!   harness's own group), so helpers it spawned are terminated too instead of
+//!   lingering and poisoning later tests;
 //! * an output size cap: everything beyond the cap is drained and discarded so
 //!   the child can never block on a full pipe, but only the first
 //!   `output_limit` bytes are retained.
+//!
+//! Process-group cleanup is local to the machine running the harness. When the
+//! command crosses a container boundary (`docker exec ... psql`), the process
+//! inside the container is not part of the local group; the command template
+//! must then enforce its own in-container timeout (for example
+//! `docker exec ... sh -c 'exec timeout -s KILL 300 psql ...'`).
 
 use std::fmt;
 use std::fs::File;
@@ -21,6 +30,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 /// Default cap on captured output per test: 64 MiB.
 pub const DEFAULT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -140,6 +152,35 @@ impl RunOutcome {
     }
 }
 
+/// Environment changes applied to a command: variables to set and variables
+/// to remove from the inherited environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvOverlay {
+    /// Variables to set (or replace).
+    pub set: Vec<(String, String)>,
+    /// Variables to remove from the inherited environment.
+    pub remove: Vec<String>,
+}
+
+impl EnvOverlay {
+    /// An empty overlay.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `key` to `value`.
+    pub fn with(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.set.push((key.into(), value.into()));
+        self
+    }
+
+    /// Remove `key` from the inherited environment.
+    pub fn without(mut self, key: impl Into<String>) -> Self {
+        self.remove.push(key.into());
+        self
+    }
+}
+
 /// Run `spec` with `stdin_path` connected to stdin.
 pub fn run(spec: &CommandSpec, stdin_path: &Path, config: &RunConfig) -> io::Result<RunOutcome> {
     let stdin = File::open(stdin_path)?;
@@ -168,6 +209,21 @@ pub fn run_with_env(
     envs: &[(String, String)],
     config: &RunConfig,
 ) -> io::Result<RunOutcome> {
+    let env = EnvOverlay {
+        set: envs.to_vec(),
+        remove: Vec::new(),
+    };
+    run_with_env_overlay(spec, stdin, args, &env, config)
+}
+
+/// Like [`run_with_env`], but the overlay can also remove inherited variables.
+pub fn run_with_env_overlay(
+    spec: &CommandSpec,
+    stdin: Stdio,
+    args: &[String],
+    env: &EnvOverlay,
+    config: &RunConfig,
+) -> io::Result<RunOutcome> {
     // Merge stderr into stdout at the shell level so interleaving is
     // preserved. Doing it first (rather than appending `2>&1`) keeps a
     // template's own `>&2` redirections inside the merged stream.
@@ -175,9 +231,16 @@ pub fn run_with_env(
     let mut shell = Command::new("sh");
     shell.arg("-c").arg(&script).arg("rusty_regress");
     shell.args(args);
-    for (key, value) in envs {
+    for key in &env.remove {
+        shell.env_remove(key);
+    }
+    for (key, value) in &env.set {
         shell.env(key, value);
     }
+    // Put the child in its own process group so a timeout can terminate the
+    // whole tree it spawned, not just the direct child.
+    #[cfg(unix)]
+    shell.process_group(0);
     let mut child = shell
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -252,18 +315,38 @@ fn wait_with_timeout(child: &mut Child, timeout: Option<Duration>) -> (RunStatus
             Ok(Some(status)) => return (RunStatus::Exited, status.code()),
             Ok(None) => {}
             Err(_) => {
-                let _ = child.kill();
+                kill_tree(child);
                 let status = child.wait().ok();
                 return (RunStatus::Exited, status.and_then(|s| s.code()));
             }
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            kill_tree(child);
             let status = child.wait().ok();
             return (RunStatus::TimedOut, status.and_then(|s| s.code()));
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Terminate the child's process group, falling back to the child itself.
+///
+/// The child is spawned with `process_group(0)`, so its pid is also the group
+/// id. `kill` is a shell builtin, which keeps this crate free of `unsafe` and
+/// of a libc dependency.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id();
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL -{group}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 #[cfg(test)]
@@ -355,6 +438,54 @@ mod tests {
             "timeout took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        let dir = TempDir::new("timeout_group");
+        let sql = dir.file("t.sql", "");
+        let pidfile = dir.0.join("grandchild.pid");
+        let template = format!("sleep 5 & echo $! > '{}'; wait", pidfile.display());
+        let config = RunConfig::default().with_timeout(Duration::from_millis(300));
+        let outcome = run(&spec(&template), &sql, &config).expect("run");
+        assert_eq!(outcome.status, RunStatus::TimedOut);
+        let pid = fs::read_to_string(&pidfile).expect("pid file");
+        let pid = pid.trim();
+        let mut alive = true;
+        for _ in 0..50 {
+            let status = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -0 {pid}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("kill -0");
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive, "grandchild {pid} survived the timeout");
+    }
+
+    #[test]
+    fn env_overlay_sets_and_removes_variables() {
+        let dir = TempDir::new("env_overlay");
+        let sql = dir.file("t.sql", "");
+        let stdin = Stdio::from(File::open(&sql).expect("open"));
+        let env = EnvOverlay::new()
+            .with("PGTZ", "America/Los_Angeles")
+            .without("PGDATABASE");
+        let outcome = run_with_env_overlay(
+            &spec("printf 'tz=%s db=%s' \"$PGTZ\" \"${PGDATABASE-unset}\""),
+            stdin,
+            &[],
+            &env,
+            &RunConfig::default(),
+        )
+        .expect("run");
+        assert_eq!(outcome.output, "tz=America/Los_Angeles db=unset");
     }
 
     #[test]

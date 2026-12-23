@@ -52,7 +52,7 @@ fn fake_psql(dir: &TempDir) -> String {
            printf 'CALL'\n\
            for arg in \"$@\"; do printf ' <%s>' \"$arg\"; done\n\
            printf '\\n'\n\
-           printf 'ENV PGTZ=%s PGDATESTYLE=%s PGPORT=%s\\n' \"$PGTZ\" \"$PGDATESTYLE\" \"$PGPORT\"\n\
+           printf 'ENV PGTZ=%s PGDATESTYLE=%s PGPORT=%s PG_ABS_BUILDDIR=%s\\n' \"$PGTZ\" \"$PGDATESTYLE\" \"$PGPORT\" \"$PG_ABS_BUILDDIR\"\n\
          }} >> '{}'\n\
          exit 0\n",
         log.display()
@@ -251,10 +251,15 @@ fn fake_psql_receives_flags_and_runs_in_order() {
         }
     }
     for line in log.lines().filter(|line| line.starts_with("ENV")) {
-        assert!(line.contains("PGTZ=UTC"), "{line}");
+        assert!(line.contains("PGTZ=America/Los_Angeles"), "{line}");
         assert!(line.contains("PGDATESTYLE=Postgres,MDY"), "{line}");
         assert!(line.contains("PGPORT=6543"), "{line}");
+        assert!(line.contains("PG_ABS_BUILDDIR="), "{line}");
     }
+    assert!(
+        dir.path().join("regress/results").is_dir(),
+        "results directory was not created"
+    );
 }
 
 #[test]
@@ -289,13 +294,22 @@ fn temporary_database_is_created_and_dropped() {
         .lines()
         .filter(|line| line.starts_with("CALL"))
         .collect();
-    assert_eq!(calls.len(), 3, "{log}");
-    assert!(calls[0].contains("CREATE DATABASE \"mydb_"), "{}", calls[0]);
-    assert!(calls[1].contains("<-d> <mydb_"), "{}", calls[1]);
+    assert_eq!(calls.len(), 4, "{log}");
     assert!(
-        calls[2].contains("DROP DATABASE IF EXISTS \"mydb_"),
+        calls[0].contains("DROP DATABASE IF EXISTS \"mydb\""),
         "{}",
-        calls[2]
+        calls[0]
+    );
+    assert!(
+        calls[1].contains("CREATE DATABASE \"mydb\""),
+        "{}",
+        calls[1]
+    );
+    assert!(calls[2].contains("<-d> <mydb>"), "{}", calls[2]);
+    assert!(
+        calls[3].contains("DROP DATABASE IF EXISTS \"mydb\""),
+        "{}",
+        calls[3]
     );
 }
 
