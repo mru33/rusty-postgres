@@ -59,6 +59,114 @@ impl Default for SyncRepConfig {
     }
 }
 
+/// Parses PostgreSQL's `synchronous_standby_names` setting.
+///
+/// The accepted forms are `FIRST n (name, ...)`, `ANY n (name, ...)`,
+/// `n (name, ...)` (the same as `FIRST n`) and a bare comma-separated list of
+/// standby names (the same as `FIRST 1`). An empty setting means synchronous
+/// replication is disabled and yields a configuration with a zero quorum; the
+/// caller should not create a [`SyncRepCoordinator`] for it.
+///
+/// # Errors
+///
+/// Returns [`ReplicationError::Config`] for a missing or zero count, an
+/// unbalanced parenthesis, an empty name or trailing garbage.
+pub fn parse_synchronous_standby_names(
+    setting: &str,
+) -> Result<SyncRepConfig, ReplicationError> {
+    let setting = setting.trim();
+    if setting.is_empty() {
+        return Ok(SyncRepConfig {
+            quorum: 0,
+            use_priority: false,
+            timeout: DEFAULT_SYNC_TIMEOUT,
+        });
+    }
+    let (rest, use_priority, explicit_count) = if let Some(rest) = strip_keyword(setting, "ANY") {
+        (rest, false, true)
+    } else if let Some(rest) = strip_keyword(setting, "FIRST") {
+        (rest, true, true)
+    } else {
+        (setting, true, false)
+    };
+    let rest = rest.trim_start();
+    let (count, rest) = if explicit_count || rest.starts_with(|c: char| c.is_ascii_digit()) {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return Err(ReplicationError::Config(
+                "synchronous_standby_names needs a standby count".to_owned(),
+            ));
+        }
+        let count = rest[..end].parse::<usize>().map_err(|_| {
+            ReplicationError::Config("invalid standby count in synchronous_standby_names".to_owned())
+        })?;
+        (count, rest[end..].trim_start())
+    } else {
+        (1, rest)
+    };
+    if count == 0 {
+        return Err(ReplicationError::Config(
+            "synchronous_standby_names needs a positive standby count".to_owned(),
+        ));
+    }
+    let names = if rest.is_empty() {
+        Vec::new()
+    } else if let Some(inner) = rest.strip_prefix('(') {
+        let inner = inner.trim_end();
+        let inner = inner.strip_suffix(')').ok_or_else(|| {
+            ReplicationError::Config(
+                "unbalanced parenthesis in synchronous_standby_names".to_owned(),
+            )
+        })?;
+        parse_standby_name_list(inner)?
+    } else {
+        parse_standby_name_list(rest)?
+    };
+    if names.is_empty() {
+        return Err(ReplicationError::Config(
+            "synchronous_standby_names needs at least one standby name".to_owned(),
+        ));
+    }
+    Ok(SyncRepConfig {
+        quorum: count,
+        use_priority,
+        timeout: DEFAULT_SYNC_TIMEOUT,
+    })
+}
+
+fn strip_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = input.get(..keyword.len())?;
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let rest = &input[keyword.len()..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+fn parse_standby_name_list(input: &str) -> Result<Vec<String>, ReplicationError> {
+    let mut names = Vec::new();
+    for name in input.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ReplicationError::Config(
+                "empty standby name in synchronous_standby_names".to_owned(),
+            ));
+        }
+        if name.chars().any(char::is_whitespace) {
+            return Err(ReplicationError::Config(format!(
+                "invalid standby name {name:?} in synchronous_standby_names"
+            )));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
 /// A standby's reported flush position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncStandby {
@@ -378,6 +486,39 @@ mod tests {
         assert!(coordinator.unregister(1));
         assert!(!coordinator.unregister(1));
         assert_eq!(coordinator.satisfied_lsn(), None);
+    }
+
+    #[test]
+    fn synchronous_standby_names_parses_postgresql_syntax() {
+        use super::parse_synchronous_standby_names;
+
+        let config = parse_synchronous_standby_names("FIRST 2 (a, b)").unwrap();
+        assert!(config.use_priority);
+        assert_eq!(config.quorum, 2);
+        let config = parse_synchronous_standby_names("any 3 (n1, n2, n3)").unwrap();
+        assert!(!config.use_priority);
+        assert_eq!(config.quorum, 3);
+        let config = parse_synchronous_standby_names("2 (n1, n2)").unwrap();
+        assert!(config.use_priority);
+        assert_eq!(config.quorum, 2);
+        let config = parse_synchronous_standby_names("standby1").unwrap();
+        assert!(config.use_priority);
+        assert_eq!(config.quorum, 1);
+        let config = parse_synchronous_standby_names("a, b").unwrap();
+        assert_eq!(config.quorum, 1);
+        assert_eq!(parse_synchronous_standby_names("").unwrap().quorum, 0);
+    }
+
+    #[test]
+    fn synchronous_standby_names_rejects_invalid_settings() {
+        use super::parse_synchronous_standby_names;
+
+        for setting in ["FIRST", "FIRST 0 (a)", "ANY 2 (a", "ANY 2 ()", "FIRST 1 (a b)"] {
+            assert!(
+                parse_synchronous_standby_names(setting).is_err(),
+                "{setting:?} should be rejected"
+            );
+        }
     }
 
     #[test]

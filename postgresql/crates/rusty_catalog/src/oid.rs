@@ -187,8 +187,17 @@ pub const PG_ENUM_RELATION: Oid = Oid::new(3501);
 /// OID of the `pg_subscription` relation.
 pub const PG_SUBSCRIPTION_RELATION: Oid = Oid::new(6100);
 
+/// OID of the `pg_subscription_rel` relation.
+pub const PG_SUBSCRIPTION_REL_RELATION: Oid = Oid::new(6102);
+
 /// OID of the `pg_publication` relation.
 pub const PG_PUBLICATION_RELATION: Oid = Oid::new(6104);
+
+/// OID of the `pg_publication_rel` relation.
+pub const PG_PUBLICATION_REL_RELATION: Oid = Oid::new(6106);
+
+/// OID of the `pg_publication_namespace` relation.
+pub const PG_PUBLICATION_NAMESPACE_RELATION: Oid = Oid::new(6237);
 
 /// OID of the built-in `btree` index access method (`pg_am.oid`).
 pub const BTREE_AM: Oid = Oid::new(403);

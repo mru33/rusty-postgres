@@ -710,3 +710,84 @@ fn concurrent_sessions_see_committed_rows_only() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn publications_and_subscriptions_are_catalogued() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE accounts (id int, account_owner text)");
+    run(
+        &mut client,
+        "CREATE PUBLICATION accounts_pub FOR TABLE accounts WITH (publish = 'insert, update')",
+    );
+
+    let results = run(
+        &mut client,
+        "SELECT pubname, puballtables, pubinsert, pubupdate, pubdelete \
+         FROM pg_publication WHERE pubname = 'accounts_pub'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("accounts_pub"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("f"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 3).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 4).as_deref(), Some("f"));
+
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_publication_rel WHERE prpubid = \
+         (SELECT oid FROM pg_publication WHERE pubname = 'accounts_pub')",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    let duplicate = client
+        .simple_query("CREATE PUBLICATION accounts_pub")
+        .expect_err("duplicate publication");
+    assert_eq!(duplicate.sqlstate(), Some("42710"));
+
+    run(
+        &mut client,
+        "ALTER PUBLICATION accounts_pub SET (publish = 'delete')",
+    );
+    let results = run(
+        &mut client,
+        "SELECT pubinsert, pubdelete FROM pg_publication WHERE pubname = 'accounts_pub'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("f"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("t"));
+
+    run(
+        &mut client,
+        "CREATE SUBSCRIPTION accounts_sub CONNECTION 'host=127.0.0.1 dbname=postgres' \
+         PUBLICATION accounts_pub WITH (connect = false, slot_name = 'accounts_slot')",
+    );
+    let results = run(
+        &mut client,
+        "SELECT subname, subenabled, subslotname, subpublications FROM pg_subscription \
+         WHERE subname = 'accounts_sub'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("accounts_sub"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("accounts_slot"));
+    assert_eq!(
+        text(&results[0], 0, 3).as_deref(),
+        Some("{accounts_pub}")
+    );
+
+    run(&mut client, "ALTER SUBSCRIPTION accounts_sub DISABLE");
+    let results = run(
+        &mut client,
+        "SELECT subenabled FROM pg_subscription WHERE subname = 'accounts_sub'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("f"));
+
+    run(&mut client, "DROP SUBSCRIPTION accounts_sub");
+    run(&mut client, "DROP PUBLICATION accounts_pub");
+    let results = run(&mut client, "SELECT count(*) FROM pg_publication");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

@@ -89,7 +89,9 @@ pub use slot::{
 pub use subscription::{
     MAX_CONNINFO_LEN, MAX_SUBSCRIPTION_NAME_LEN, Subscription, SubscriptionCatalog,
 };
-pub use sync::{SyncRepConfig, SyncRepCoordinator, SyncStandby};
+pub use sync::{
+    SyncRepConfig, SyncRepCoordinator, SyncStandby, parse_synchronous_standby_names,
+};
 pub use wal_receiver::{ReceiveOutcome, ReceiverState, WalReceiver, WalReceiverConfig};
 pub use wal_sender::{WalChunk, WalSender, WalSenderConfig, WalWakeup};
 

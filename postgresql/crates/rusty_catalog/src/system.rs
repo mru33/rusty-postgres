@@ -33,9 +33,11 @@ use crate::oid::{
     PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
     PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
     PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION,
-    PG_POLICY_RELATION, PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION,
+    PG_POLICY_RELATION, PG_PROC_RELATION, PG_PUBLICATION_NAMESPACE_RELATION,
+    PG_PUBLICATION_RELATION, PG_PUBLICATION_REL_RELATION, PG_REWRITE_RELATION,
     PG_SHDEPEND_RELATION, PG_SHDESCRIPTION_RELATION, PG_STATISTIC_RELATION,
-    PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
+    PG_SUBSCRIPTION_RELATION, PG_SUBSCRIPTION_REL_RELATION, PG_TABLESPACE_RELATION,
+    PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, Persistence, RelKind, Relation, RelationOptions};
 use crate::role::{AuthMemberEntry, RoleEntry};
@@ -452,6 +454,36 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("pubviaroot", BOOL, true),
         ],
     },
+    SystemRelation {
+        oid: PG_SUBSCRIPTION_REL_RELATION,
+        name: "pg_subscription_rel",
+        columns: &[
+            col("srsubid", OID, true),
+            col("srrelid", OID, true),
+            col("srsubstate", CHAR, true),
+            col("srsublsn", TEXT, false),
+        ],
+    },
+    SystemRelation {
+        oid: PG_PUBLICATION_REL_RELATION,
+        name: "pg_publication_rel",
+        columns: &[
+            col("oid", OID, true),
+            col("prpubid", OID, true),
+            col("prrelid", OID, true),
+            col("prqual", TEXT, false),
+            col("prattrs", TEXT, false),
+        ],
+    },
+    SystemRelation {
+        oid: PG_PUBLICATION_NAMESPACE_RELATION,
+        name: "pg_publication_namespace",
+        columns: &[
+            col("oid", OID, true),
+            col("pnpubid", OID, true),
+            col("pnnspid", OID, true),
+        ],
+    },
 ];
 
 /// A system catalog whose rows are stored generically.
@@ -540,6 +572,21 @@ pub const AUX_CATALOGS: &[AuxCatalog] = &[
     AuxCatalog {
         oid: PG_SUBSCRIPTION_RELATION,
         name: "pg_subscription",
+        key_columns: &[0],
+    },
+    AuxCatalog {
+        oid: PG_SUBSCRIPTION_REL_RELATION,
+        name: "pg_subscription_rel",
+        key_columns: &[0, 1],
+    },
+    AuxCatalog {
+        oid: PG_PUBLICATION_REL_RELATION,
+        name: "pg_publication_rel",
+        key_columns: &[0],
+    },
+    AuxCatalog {
+        oid: PG_PUBLICATION_NAMESPACE_RELATION,
+        name: "pg_publication_namespace",
         key_columns: &[0],
     },
 ];

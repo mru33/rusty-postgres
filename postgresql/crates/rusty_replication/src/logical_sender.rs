@@ -175,7 +175,7 @@ impl LogicalWalSender {
                 "LogicalWalSender needs START_REPLICATION ... LOGICAL".to_owned(),
             ));
         };
-        if !(1..=4).contains(proto_version) {
+        if *proto_version != 1 {
             return Err(ReplicationError::Config(format!(
                 "unsupported logical protocol version {proto_version}"
             )));

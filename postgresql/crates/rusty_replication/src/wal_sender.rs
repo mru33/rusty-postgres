@@ -300,6 +300,42 @@ impl WalSender {
         }))
     }
 
+    /// Reads the history file of `timeline`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplicationError::Protocol`] when the timeline has no history
+    /// file, and [`ReplicationError::Io`] for other read failures.
+    pub fn timeline_history(&self, timeline: TimelineId) -> Result<Vec<u8>, ReplicationError> {
+        let path = self
+            .config
+            .wal_dir
+            .join(format!("{:08X}.history", timeline.as_u32()));
+        match std::fs::read(&path) {
+            Ok(contents) => Ok(contents),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(ReplicationError::protocol(format!(
+                    "requested timeline {} is not a child of this server's history",
+                    timeline.as_u32()
+                )))
+            }
+            Err(err) => Err(ReplicationError::Io(err)),
+        }
+    }
+
+    /// Builds the complete `TIMELINE_HISTORY` response for `timeline`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`WalSender::timeline_history`], plus message-size limits.
+    pub fn timeline_history_message(
+        &self,
+        timeline: TimelineId,
+    ) -> Result<Vec<u8>, ReplicationError> {
+        let content = self.timeline_history(timeline)?;
+        crate::protocol::encode_timeline_history(&content)
+    }
+
     /// Applies a standby message, returning the confirmed flush LSN for a
     /// status update.
     ///
@@ -552,6 +588,32 @@ mod tests {
         }
         assert_eq!(offset, raw.len());
         assert_eq!(lsn, chunk.end_lsn);
+    }
+
+    #[test]
+    fn timeline_history_is_served_as_copy_out() {
+        use rusty_wal::TimelineId;
+
+        let fixture = fixture("sender_timeline");
+        let history = fixture.dir.path().join("00000002.history");
+        std::fs::write(&history, b"1\t0/16B6C50\tpromoted\n").unwrap();
+        let wakeup = Arc::new(WalWakeup::new(fixture.end));
+        let sender = sender(&fixture, Lsn::ZERO, wakeup);
+        assert_eq!(
+            sender.timeline_history(TimelineId::new(2)).unwrap(),
+            b"1\t0/16B6C50\tpromoted\n"
+        );
+        assert!(
+            sender
+                .timeline_history_message(TimelineId::new(3))
+                .is_err()
+        );
+        let message = sender.timeline_history_message(TimelineId::new(2)).unwrap();
+        let mut cursor = std::io::Cursor::new(message);
+        assert_eq!(
+            crate::protocol::read_timeline_history(&mut cursor).unwrap(),
+            b"1\t0/16B6C50\tpromoted\n"
+        );
     }
 
     #[test]
