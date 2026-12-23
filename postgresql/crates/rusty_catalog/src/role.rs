@@ -88,6 +88,28 @@ impl RoleEntry {
     }
 }
 
+/// The options of one role membership.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoleMembershipOptions {
+    /// The member may grant the role to others (`ADMIN OPTION`).
+    pub admin: bool,
+    /// The member inherits the role's privileges (`INHERIT OPTION`).
+    pub inherit: bool,
+    /// The member may `SET ROLE` to the role (`SET OPTION`).
+    pub set: bool,
+}
+
+impl RoleMembershipOptions {
+    /// The default options of a fresh `GRANT role TO member`: inherit and set,
+    /// no admin.
+    pub const fn grant() -> Self {
+        Self {
+            admin: false,
+            inherit: true,
+            set: true,
+        }
+    }
+}
 /// One `pg_auth_members` row: `member` is a member of `role`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthMemberEntry {
@@ -101,10 +123,15 @@ pub struct AuthMemberEntry {
     pub grantor: Oid,
     /// Whether the member may re-grant the role (`admin_option`).
     pub admin_option: bool,
+    /// Whether the member inherits the role's privileges (`inherit_option`).
+    pub inherit_option: bool,
+    /// Whether the member may `SET ROLE` to this role (`set_option`).
+    pub set_option: bool,
 }
 
 impl AuthMemberEntry {
-    /// Creates a membership without admin option.
+    /// Creates a membership without admin option that inherits and may be
+    /// set to.
     pub const fn new(oid: Oid, role: Oid, member: Oid, grantor: Oid) -> Self {
         Self {
             oid,
@@ -112,12 +139,26 @@ impl AuthMemberEntry {
             member,
             grantor,
             admin_option: false,
+            inherit_option: true,
+            set_option: true,
         }
     }
 
     /// Sets the admin option.
     pub const fn with_admin_option(mut self, admin_option: bool) -> Self {
         self.admin_option = admin_option;
+        self
+    }
+
+    /// Sets the inherit option.
+    pub const fn with_inherit_option(mut self, inherit_option: bool) -> Self {
+        self.inherit_option = inherit_option;
+        self
+    }
+
+    /// Sets the set option.
+    pub const fn with_set_option(mut self, set_option: bool) -> Self {
+        self.set_option = set_option;
         self
     }
 }

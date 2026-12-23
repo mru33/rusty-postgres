@@ -271,6 +271,11 @@ pub struct Relation {
     pub persistence: Persistence,
     /// The relation ACL (`pg_class.relacl`); empty means owner-only.
     pub acl: Acl,
+    /// Whether row-level security is enabled (`pg_class.relrowsecurity`).
+    pub row_security: bool,
+    /// Whether row-level security also applies to the owner
+    /// (`pg_class.relforcerowsecurity`).
+    pub force_row_security: bool,
 }
 
 impl Relation {
@@ -298,6 +303,8 @@ impl Relation {
             options: RelationOptions::heap(),
             persistence: Persistence::Permanent,
             acl: Acl::default(),
+            row_security: false,
+            force_row_security: false,
         })
     }
 

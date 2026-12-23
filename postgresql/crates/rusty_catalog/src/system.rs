@@ -167,6 +167,8 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("relpersistence", CHAR, true),
             col("relnatts", INT2, true),
             col("relacl", Oid::new(1034), false),
+            col("relrowsecurity", BOOL, true),
+            col("relforcerowsecurity", BOOL, true),
         ],
     },
     SystemRelation {
@@ -195,6 +197,8 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("member", OID, true),
             col("grantor", OID, true),
             col("admin_option", BOOL, true),
+            col("inherit_option", BOOL, true),
+            col("set_option", BOOL, true),
         ],
     },
     SystemRelation {
@@ -1272,6 +1276,8 @@ impl CatalogRow {
                     char_datum(relation.persistence.code()),
                     Datum::Int2(natts),
                     acl_datum(&relation.acl),
+                    Datum::Bool(relation.row_security),
+                    Datum::Bool(relation.force_row_security),
                 ]
             }
             Self::Attribute {
@@ -1341,6 +1347,8 @@ impl CatalogRow {
                 oid_datum(entry.member),
                 oid_datum(entry.grantor),
                 Datum::Bool(entry.admin_option),
+                Datum::Bool(entry.inherit_option),
+                Datum::Bool(entry.set_option),
             ],
             Self::Index(entry) => vec![
                 oid_datum(entry.oid),
@@ -1481,6 +1489,9 @@ impl CatalogRow {
                 };
                 entry.persistence = persistence;
                 entry.acl = req_acl(values, 9, relation, "relacl")?;
+                entry.row_security = req_bool(values, 10, relation, "relrowsecurity")?;
+                entry.force_row_security =
+                    req_bool(values, 11, relation, "relforcerowsecurity")?;
                 Ok(Self::Relation(entry))
             }
             PG_ATTRIBUTE_RELATION => {
@@ -1586,12 +1597,16 @@ impl CatalogRow {
                 let member = req_oid(values, 2, relation, "member")?;
                 let grantor = req_oid(values, 3, relation, "grantor")?;
                 let admin_option = req_bool(values, 4, relation, "admin_option")?;
+                let inherit_option = req_bool(values, 5, relation, "inherit_option")?;
+                let set_option = req_bool(values, 6, relation, "set_option")?;
                 Ok(Self::AuthMember(AuthMemberEntry {
                     oid,
                     role,
                     member,
                     grantor,
                     admin_option,
+                    inherit_option,
+                    set_option,
                 }))
             }
             PG_DATABASE_RELATION => {

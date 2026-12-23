@@ -129,6 +129,8 @@ pub enum Statement {
     CreateSchema(CreateSchemaStmt),
     /// A `CREATE ROLE`.
     CreateRole(CreateRoleStmt),
+    /// A `GRANT` or `REVOKE`.
+    Grant(GrantStmt),
     /// A `CREATE DOMAIN`.
     CreateDomain(CreateDomainStmt),
     /// A `CREATE TYPE ... AS ENUM`.
@@ -246,6 +248,7 @@ impl Statement {
             Self::CreateView(stmt) => stmt.span,
             Self::CreateSchema(stmt) => stmt.span,
             Self::CreateRole(stmt) => stmt.span,
+            Self::Grant(stmt) => stmt.span,
             Self::CreateDomain(stmt) => stmt.span,
             Self::CreateType(stmt) => stmt.span,
             Self::CreateFunction(stmt) => stmt.span,
@@ -1308,6 +1311,8 @@ pub enum AlterTableAction {
         /// Whether `FINALIZE` was written.
         finalize: bool,
     },
+    /// `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE ROW LEVEL SECURITY`
+    RowSecurity(RowSecurityAction),
 }
 
 /// A `TRUNCATE` statement.
@@ -1936,6 +1941,95 @@ pub enum OperatorPurpose {
     Search,
     /// `FOR ORDER BY family`
     OrderBy(ObjectName),
+}
+
+/// A `GRANT` or `REVOKE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantStmt {
+    /// Whether this is a `REVOKE`.
+    pub revoke: bool,
+    /// What is granted or revoked.
+    pub target: GrantTarget,
+    /// Roles receiving or losing the grant.
+    pub grantees: Vec<RoleSpec>,
+    /// `WITH GRANT OPTION` on a grant, or `GRANT OPTION FOR` on a revoke.
+    pub grant_option: bool,
+    /// `WITH ADMIN OPTION` on a role grant, or `ADMIN OPTION FOR` on a revoke.
+    pub admin_option: bool,
+    /// `WITH INHERIT ...` on a role grant, or `INHERIT OPTION FOR`.
+    pub inherit_option: Option<bool>,
+    /// `WITH SET ...` on a role grant, or `SET OPTION FOR`.
+    pub set_option: Option<bool>,
+    /// Whether a revoke cascades (`CASCADE`) or is strict (`RESTRICT`).
+    pub cascade: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// What a [`GrantStmt`] applies to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantTarget {
+    /// Object privileges.
+    Privileges {
+        /// The privilege list; an empty list means `ALL`.
+        privileges: Vec<GrantPrivilege>,
+        /// The objects.
+        objects: GrantObjects,
+    },
+    /// Role membership.
+    Roles(Vec<RoleSpec>),
+}
+
+/// One privilege in a `GRANT` list, optionally restricted to columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantPrivilege {
+    /// Upper-case privilege name, or `ALL`.
+    pub name: String,
+    /// Column list, empty when the privilege applies to the whole object.
+    pub columns: Vec<Ident>,
+}
+
+/// The objects of a privilege grant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantObjects {
+    /// `ON [TABLE] name, ...`
+    Tables(Vec<ObjectName>),
+    /// `ON SEQUENCE name, ...`
+    Sequences(Vec<ObjectName>),
+    /// `ON SCHEMA name, ...`
+    Schemas(Vec<ObjectName>),
+    /// `ON DATABASE name, ...`
+    Databases(Vec<ObjectName>),
+    /// `ON FUNCTION name, ...`
+    Functions(Vec<ObjectName>),
+    /// `ON TYPE name, ...`
+    Types(Vec<ObjectName>),
+    /// `ON ALL TABLES IN SCHEMA name, ...`
+    AllTablesInSchema(Vec<ObjectName>),
+    /// `ON ALL SEQUENCES IN SCHEMA name, ...`
+    AllSequencesInSchema(Vec<ObjectName>),
+}
+
+/// One role named in a grant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleSpec {
+    /// `PUBLIC`
+    Public,
+    /// `CURRENT_USER` / `CURRENT_ROLE`
+    CurrentUser,
+    /// `SESSION_USER`
+    SessionUser,
+    /// A named role.
+    Name(Ident),
+}
+
+/// An `ALTER TABLE ... ENABLE/FORCE/DISABLE ROW LEVEL SECURITY` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSecurityAction {
+    /// Whether row security is enabled, or `None` to leave it unchanged.
+    pub enable: Option<bool>,
+    /// Whether it also applies to the table owner, or `None` unchanged.
+    pub force: Option<bool>,
 }
 
 /// A `CREATE POLICY` statement.
