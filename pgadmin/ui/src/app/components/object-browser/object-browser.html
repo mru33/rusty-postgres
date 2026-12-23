@@ -1,9 +1,21 @@
 <section class="panel">
   <header class="panel-head">
     <h2>Object browser</h2>
-    @if (store.loading()) {
-      <span class="loading" role="status">loading…</span>
-    }
+    <div class="head-actions">
+      @if (store.loading()) {
+        <span class="loading" role="status">loading…</span>
+      }
+      <button
+        type="button"
+        class="refresh"
+        (click)="store.refresh()"
+        [disabled]="!store.hasProfile() || store.loading()"
+        aria-label="Refresh object browser"
+        title="Refresh after DDL"
+      >
+        ↻
+      </button>
+    </div>
   </header>
 
   @if (!store.hasProfile()) {
@@ -27,7 +39,11 @@
         [attr.aria-expanded]="node.hasChildren ? node.expanded : null"
         [attr.aria-busy]="node.loading"
       >
-        <div class="row" [class.selected]="node.id === store.selectedId()">
+        <div
+          class="row"
+          [class.selected]="node.id === store.selectedId()"
+          (contextmenu)="openContextMenu($event, node)"
+        >
           @if (node.hasChildren) {
             <button
               type="button"
@@ -53,6 +69,19 @@
               <span class="detail">({{ node.detail }})</span>
             }
           </button>
+
+          @if (node.kind === 'table' || node.kind === 'view') {
+            <button
+              type="button"
+              class="menu-trigger"
+              (click)="openMenuAt($event, node)"
+              [attr.aria-expanded]="menuNode()?.id === node.id"
+              aria-haspopup="menu"
+              [attr.aria-label]="'Actions for ' + node.label"
+            >
+              ⋮
+            </button>
+          }
         </div>
       </li>
     } @empty {
@@ -62,3 +91,20 @@
     }
   </ul>
 </section>
+
+@if (menuNode(); as node) {
+  <button type="button" class="menu-backdrop" (click)="closeMenu()" aria-label="Close menu"></button>
+  <div
+    class="context-menu"
+    role="menu"
+    [attr.aria-label]="'Actions for ' + node.label"
+    [style.left.px]="menuPosition().x"
+    [style.top.px]="menuPosition().y"
+    (keydown.escape)="closeMenu()"
+  >
+    <p class="menu-title">{{ node.schema ? node.schema + '.' : '' }}{{ node.label }}</p>
+    <button type="button" role="menuitem" (click)="queryTable.emit(node); closeMenu()">
+      Query this table
+    </button>
+  </div>
+}

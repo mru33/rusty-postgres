@@ -34,3 +34,19 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.error-panel.cancelled {
+  border-color: #fedf89;
+  border-left-color: #dc6803;
+  background: #fffaeb;
+  color: #b54708;
+}
+
+.error-panel.cancelled .sqlstate,
+.error-panel.cancelled .status {
+  border-color: #fedf89;
+}
+
+.error-panel.cancelled .message {
+  color: #93370d;
+}

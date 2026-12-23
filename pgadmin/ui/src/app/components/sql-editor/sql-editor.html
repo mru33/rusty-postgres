@@ -27,7 +27,14 @@
     </span>
     <div class="buttons">
       @if (running()) {
-        <button type="button" class="secondary" (click)="cancel.emit()">Cancel</button>
+        <button
+          type="button"
+          class="secondary"
+          (click)="cancel.emit()"
+          [disabled]="cancelling()"
+        >
+          {{ cancelling() ? 'Cancelling…' : 'Cancel' }}
+        </button>
       }
       <button type="button" (click)="trigger()" [disabled]="!canRun() || running()">
         {{ running() ? 'Running…' : 'Run query' }}

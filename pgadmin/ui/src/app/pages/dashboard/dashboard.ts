@@ -3,6 +3,7 @@ import { forkJoin } from 'rxjs';
 import { ApiService } from '../../core/api.service';
 import { toQueryError } from '../../core/api-error';
 import { Health, QueryError, Status } from '../../core/models';
+import { QueryStore } from '../../core/query.store';
 
 interface Card {
   label: string;
@@ -18,6 +19,7 @@ interface Card {
 })
 export class Dashboard {
   private readonly api = inject(ApiService);
+  private readonly queries = inject(QueryStore);
 
   protected readonly status = signal<Status | null>(null);
   protected readonly health = signal<Health | null>(null);
@@ -33,10 +35,42 @@ export class Dashboard {
       this.error() === null,
   );
 
+  protected readonly lastError = computed(() => {
+    const fromStatus = this.status()?.last_error;
+    const fromRefresh = this.error()?.message;
+    const fromHistory = this.queries.history().find((entry) => !entry.ok)?.error;
+    return fromStatus ?? fromRefresh ?? fromHistory ?? null;
+  });
+
   protected readonly cards = computed<Card[]>(() => {
     const status = this.status();
     const health = this.health();
+    const lastError = this.lastError();
     return [
+      {
+        label: 'Connections',
+        value: String(status?.connections ?? status?.servers ?? 0),
+        hint: 'saved connection profiles',
+        tone: 'muted',
+      },
+      {
+        label: 'Running queries',
+        value: String(status?.running_queries ?? this.queries.runningCount()),
+        hint: 'in this browser session',
+        tone: (status?.running_queries ?? this.queries.runningCount()) > 0 ? 'warn' : 'muted',
+      },
+      {
+        label: 'Sessions',
+        value: String(status?.sessions ?? 1),
+        hint: 'admin sessions (1 = this session)',
+        tone: 'muted',
+      },
+      {
+        label: 'Last error',
+        value: lastError ?? 'none',
+        hint: 'most recent failure',
+        tone: lastError ? 'warn' : 'ok',
+      },
       {
         label: 'Service',
         value: health?.status ?? 'unknown',
@@ -46,14 +80,8 @@ export class Dashboard {
       {
         label: 'Database',
         value: status?.database_connected ? 'connected' : 'offline',
-        hint: status ? `${status.servers} saved profiles` : 'no status response',
+        hint: status ? `${status.servers} profiles on the server` : 'no status response',
         tone: status?.database_connected ? 'ok' : 'warn',
-      },
-      {
-        label: 'Profiles',
-        value: String(status?.servers ?? 0),
-        hint: 'connection profiles on the server',
-        tone: 'muted',
       },
       {
         label: 'Uptime',
@@ -64,13 +92,7 @@ export class Dashboard {
       {
         label: 'API version',
         value: status?.version ?? health?.version ?? '—',
-        hint: 'pgadmin_server',
-        tone: 'muted',
-      },
-      {
-        label: 'Last check',
-        value: this.lastUpdated()?.toLocaleTimeString() ?? 'never',
-        hint: `every ${this.intervalSeconds()}s`,
+        hint: `checked ${this.lastUpdated()?.toLocaleTimeString() ?? 'never'}`,
         tone: 'muted',
       },
     ];

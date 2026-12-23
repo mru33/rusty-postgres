@@ -26,7 +26,7 @@
       }
     </section>
 
-    <app-object-browser />
+    <app-object-browser (queryTable)="queryTable($event)" />
 
     <div class="history-head">
       <button
@@ -87,6 +87,7 @@
       <app-sql-editor
         [sql]="tab.sql"
         [running]="tab.running"
+        [cancelling]="tab.cancelling"
         [canRun]="canRun()"
         [context]="tab.context"
         (sqlChange)="updateSql($event)"

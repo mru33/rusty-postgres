@@ -32,6 +32,13 @@
               <button type="button" (click)="connect.emit(server.id)">Connect</button>
             }
             <button type="button" (click)="edit.emit(server.id)">Edit</button>
+            <button
+              type="button"
+              (click)="test.emit(server.id)"
+              [disabled]="testingId() === server.id"
+            >
+              {{ testingId() === server.id ? 'Testing…' : 'Test' }}
+            </button>
             <button type="button" class="danger" (click)="remove.emit(server.id)">Delete</button>
           </div>
         </li>

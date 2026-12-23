@@ -24,25 +24,32 @@ itself when it serves the built UI.
 
 Endpoints used:
 
-| Method | Path           | Notes                                     |
-| ------ | -------------- | ----------------------------------------- |
-| GET    | `/api/health`  | status, version, uptime                   |
-| GET    | `/api/status`  | adds profile count and database state     |
-| POST   | `/api/session` | login; returns `csrf_token`, sets cookie  |
-| DELETE | `/api/session` | logout; needs `X-CSRF-Token`               |
-| GET    | `/api/servers` | connection profiles                      |
-| POST   | `/api/servers` | create profile; needs `X-CSRF-Token`       |
-| POST   | `/api/query`   | run SQL; needs `X-CSRF-Token`              |
+| Method | Path                    | Notes                                         |
+| ------ | ----------------------- | --------------------------------------------- |
+| GET    | `/api/health`           | status, version, uptime                       |
+| GET    | `/api/status`           | server status (some counters are optional)    |
+| POST   | `/api/session`          | login; returns `csrf_token`, sets cookie      |
+| DELETE | `/api/session`          | logout; needs `X-CSRF-Token`                   |
+| GET    | `/api/servers`          | connection profiles                           |
+| POST   | `/api/servers`          | create profile                                |
+| PUT    | `/api/servers/:id`      | update profile (blank password keeps it)       |
+| DELETE | `/api/servers/:id`      | delete profile                                |
+| POST   | `/api/servers/:id/test` | test connection; returns version/SQLSTATE      |
+| POST   | `/api/query`            | run SQL; accepts `X-Request-Id`                |
+| POST   | `/api/query/cancel`     | `{ request_id }`; cancels a running query      |
 
 All requests use `withCredentials: true`. `ApiService` keeps the CSRF token in
-a signal and attaches it to mutations.
+a signal and attaches it to mutations; query tabs also send an `X-Request-Id`
+header so they can be cancelled individually.
 
 ## Pages
 
 - `/login` - session form
-- `/dashboard` - status/health cards with a configurable poll interval
+- `/dashboard` - connections, running queries, sessions, last error, service,
+  database, uptime and version cards; auto-refresh with a configurable interval
 - `/workbench` - object browser, multi-tab SQL editor, history and results grid
-- `/profiles` - connection profiles, connect/disconnect status
+- `/profiles` - connection profiles: create, edit, delete (confirmation),
+  test connection, connect/disconnect
 - `/**` - 404 page
 
 ## State design
@@ -51,22 +58,28 @@ All state is signals-based:
 
 - `CatalogStore` - flat catalog tree (`database -> schemas -> tables/views/functions`),
   per-node loading/expanded flags, SQLSTATE error state, depth-first visible list.
-  Expansion lazily runs catalog SQL through `POST /api/query`.
-- `QueryStore` - array of query tabs, active tab, per-tab SQL/context/result/error/running,
-  cancellable subscriptions, history mirrored to `localStorage`.
-- `ProfilesStore` - server list, active (connected) profile, loading/saving/error.
-- `ToastService` - notification queue.
+  Expansion lazily runs catalog SQL through `POST /api/query`; `refresh()` reloads
+  the root after DDL.
+- `QueryStore` - array of query tabs, active tab, per-tab SQL/context/result/error,
+  running/cancelling flags and request ids, cancellable subscriptions, history
+  mirrored to `localStorage`, and a `ddlVersion` signal used to refresh the
+  object browser.
+- `ProfilesStore` - server list, active (connected) profile, loading/saving/error,
+  test results and testing id. Mutations are driven by server responses.
+- `ToastService` - notification queue with a signal-held timer registry.
 - Components use `input()`/`output()`/`model()` signals; `ResultGrid` derives
   filtered, sorted and paginated rows with `computed`.
 
-## Known backend gaps
+## Known limitations
 
-- The API exposes no update or delete for `/api/servers`, so profile edits and
-  deletions are applied to the in-memory session only (clearly noted in the UI).
 - PostgreSQL catalogs are per-database, so the object browser browses the
   database of the connected profile only.
-- There is no "cancel query" endpoint; cancelling unsubscribes/aborts the
-  in-flight HTTP request.
+- The current `/api/status` handler does not report connections, running
+  queries, sessions or last error yet; the dashboard uses those fields when
+  present and otherwise falls back to client-side signals (running tabs,
+  current session, last query/refresh error).
+- A cancelled query stays in the "cancelling" state until the server ends it
+  (normally with SQLSTATE 57014).
 
 ## Development
 

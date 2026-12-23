@@ -1,14 +1,27 @@
 @if (error(); as failure) {
-  <div class="error-panel" role="alert">
-    <div class="head">
-      <strong>Query failed</strong>
-      @if (failure.sqlstate) {
-        <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
-      }
-      @if (failure.status) {
-        <span class="status">HTTP {{ failure.status }}</span>
-      }
+  @if (failure.sqlstate === '57014') {
+    <div class="error-panel cancelled" role="status">
+      <div class="head">
+        <strong>Query cancelled</strong>
+        <span class="sqlstate">SQLSTATE 57014</span>
+        @if (failure.status) {
+          <span class="status">HTTP {{ failure.status }}</span>
+        }
+      </div>
+      <p class="message">{{ failure.message }}</p>
     </div>
-    <p class="message">{{ failure.message }}</p>
-  </div>
+  } @else {
+    <div class="error-panel" role="alert">
+      <div class="head">
+        <strong>Query failed</strong>
+        @if (failure.sqlstate) {
+          <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
+        }
+        @if (failure.status) {
+          <span class="status">HTTP {{ failure.status }}</span>
+        }
+      </div>
+      <p class="message">{{ failure.message }}</p>
+    </div>
+  }
 }

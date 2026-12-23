@@ -143,6 +143,7 @@ button:hover:not(:disabled) {
   font-size: 1.35rem;
   font-weight: 650;
   letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
 }
 
 .hint {

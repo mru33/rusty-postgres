@@ -9,6 +9,7 @@ import {
 } from '@angular/router';
 import { filter } from 'rxjs';
 import { SessionService } from './core/session.service';
+import { ToastService } from './core/toast.service';
 import { ToastHost } from './components/toast-host/toast-host';
 
 interface Crumb {
@@ -32,6 +33,7 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
 export class App {
   protected readonly session = inject(SessionService);
   private readonly router = inject(Router);
+  private readonly toast = inject(ToastService);
 
   protected readonly sidebarOpen = signal(false);
   protected readonly url = signal(this.router.url);
@@ -55,6 +57,7 @@ export class App {
 
   protected signOut(): void {
     this.session.logout();
+    this.toast.show('Signed out', 'info');
     void this.router.navigateByUrl('/login');
   }
 }

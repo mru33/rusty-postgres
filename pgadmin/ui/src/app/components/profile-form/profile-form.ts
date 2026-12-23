@@ -18,9 +18,13 @@ export class ProfileForm {
   protected readonly user = signal('postgres');
   protected readonly database = signal('postgres');
   protected readonly password = signal('');
+  protected readonly clearPassword = signal(false);
   protected readonly readOnly = signal(true);
 
   protected readonly isEditing = computed(() => this.editing() !== null);
+  protected readonly hasStoredPassword = computed(
+    () => this.editing()?.has_password === true,
+  );
 
   protected readonly canSave = computed(
     () =>
@@ -37,6 +41,7 @@ export class ProfileForm {
     effect(() => {
       const profile = this.editing();
       this.password.set('');
+      this.clearPassword.set(false);
       if (profile) {
         this.name.set(profile.name);
         this.host.set(profile.host);
@@ -72,7 +77,12 @@ export class ProfileForm {
       port: this.port(),
       user: this.user().trim(),
       database: this.database().trim(),
-      password: this.isEditing() ? undefined : this.password() || undefined,
+      // Omitting the password keeps the stored one; '' clears it.
+      password: this.isEditing()
+        ? this.clearPassword()
+          ? ''
+          : this.password() || undefined
+        : this.password() || undefined,
       read_only: this.readOnly(),
     });
   }

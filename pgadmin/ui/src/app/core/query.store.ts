@@ -1,8 +1,9 @@
 import { Injectable, computed, effect, inject, signal } from '@angular/core';
-import { Subscription } from 'rxjs';
+import { Observable, Subscription, tap } from 'rxjs';
 import { ApiService } from './api.service';
 import { toQueryError } from './api-error';
 import {
+  CancelResponse,
   QueryContext,
   QueryHistoryEntry,
   QueryTab,
@@ -15,26 +16,33 @@ const DEFAULT_SQL = 'SELECT current_database() AS database, now() AS server_time
 /**
  * Signals-based store for multi-tab query editing.
  *
- * Each tab owns its SQL, context, result, error and running flag. History is a
- * signal mirrored to localStorage. In-flight requests are tracked by tab id so
- * a tab can be cancelled independently.
+ * Each tab owns its SQL, context, result, error, running/cancelling flags and
+ * request id. History is a signal mirrored to localStorage. Cancellation is
+ * sent to POST /api/query/cancel; the tab stays running until the server ends
+ * the query (normally with SQLSTATE 57014).
  */
 @Injectable({ providedIn: 'root' })
 export class QueryStore {
   private readonly api = inject(ApiService);
   private readonly subscriptions = new Map<string, Subscription>();
-  private counter = 1;
+  private tabCounter = 1;
+  private requestCounter = 0;
 
   readonly tabs = signal<QueryTab[]>([this.makeTab(DEFAULT_SQL)]);
   readonly activeId = signal(this.tabs()[0].id);
   readonly historyOpen = signal(false);
   readonly history = signal<QueryHistoryEntry[]>(loadHistory());
+  readonly ddlVersion = signal(0);
 
   readonly activeTab = computed(
     () => this.tabs().find((tab) => tab.id === this.activeId()) ?? this.tabs()[0] ?? null,
   );
 
   readonly context = computed(() => this.activeTab()?.context ?? null);
+
+  readonly runningCount = computed(
+    () => this.tabs().filter((tab) => tab.running).length,
+  );
 
   constructor() {
     effect(() => {
@@ -55,14 +63,18 @@ export class QueryStore {
   }
 
   closeTab(id: string): void {
+    const tab = this.tabs().find((candidate) => candidate.id === id);
+    if (tab?.running && tab.requestId) {
+      this.api.cancelQuery(tab.requestId).subscribe({ error: () => undefined });
+    }
     this.subscriptions.get(id)?.unsubscribe();
     this.subscriptions.delete(id);
 
-    const remaining = this.tabs().filter((tab) => tab.id !== id);
+    const remaining = this.tabs().filter((candidate) => candidate.id !== id);
     if (remaining.length === 0) {
-      const tab = this.makeTab();
-      this.tabs.set([tab]);
-      this.activeId.set(tab.id);
+      const replacement = this.makeTab();
+      this.tabs.set([replacement]);
+      this.activeId.set(replacement.id);
       return;
     }
     this.tabs.set(remaining);
@@ -79,6 +91,17 @@ export class QueryStore {
 
   updateSql(id: string, sql: string): void {
     this.updateTab(id, { sql });
+  }
+
+  appendSql(id: string, snippet: string): void {
+    const tab = this.tabs().find((candidate) => candidate.id === id);
+    if (!tab || snippet.trim().length === 0) {
+      return;
+    }
+    const existing = tab.sql.trimEnd();
+    this.updateTab(id, {
+      sql: existing.length > 0 ? `${existing}\n\n${snippet}` : snippet,
+    });
   }
 
   setContext(id: string, context: QueryContext | null): void {
@@ -103,12 +126,28 @@ export class QueryStore {
       return;
     }
 
-    this.updateTab(id, { running: true, error: null });
+    const requestId = this.nextRequestId();
+    this.updateTab(id, {
+      running: true,
+      cancelling: false,
+      error: null,
+      requestId,
+    });
+
     const subscription = this.api
-      .runQuery({ profile_id: profileId, sql: tab.sql })
+      .runQuery({ profile_id: profileId, sql: tab.sql }, requestId)
       .subscribe({
         next: (result) => {
-          this.updateTab(id, { running: false, result, error: null });
+          this.updateTab(id, {
+            running: false,
+            cancelling: false,
+            requestId: null,
+            result,
+            error: null,
+          });
+          if (isDdlCommand(result.command)) {
+            this.ddlVersion.update((version) => version + 1);
+          }
           this.recordHistory({
             id: `${Date.now()}-${id}`,
             sql: tab.sql,
@@ -121,7 +160,12 @@ export class QueryStore {
         },
         error: (error: unknown) => {
           const failure = toQueryError(error);
-          this.updateTab(id, { running: false, error: failure });
+          this.updateTab(id, {
+            running: false,
+            cancelling: false,
+            requestId: null,
+            error: failure,
+          });
           this.recordHistory({
             id: `${Date.now()}-${id}`,
             sql: tab.sql,
@@ -136,17 +180,24 @@ export class QueryStore {
     this.subscriptions.set(id, subscription);
   }
 
-  cancel(id = this.activeId()): void {
-    const subscription = this.subscriptions.get(id);
-    if (!subscription) {
-      return;
+  /**
+   * Asks the server to cancel the running query. Returns the cancel request so
+   * the caller can report its outcome; null when there is nothing to cancel.
+   */
+  cancel(id = this.activeId()): Observable<CancelResponse> | null {
+    const tab = this.tabs().find((candidate) => candidate.id === id);
+    if (!tab?.running || !tab.requestId || tab.cancelling) {
+      return null;
     }
-    subscription.unsubscribe();
-    this.subscriptions.delete(id);
-    this.updateTab(id, {
-      running: false,
-      error: { message: 'Query cancelled.' },
-    });
+
+    const requestId = tab.requestId;
+    this.updateTab(id, { cancelling: true });
+    return this.api.cancelQuery(requestId).pipe(
+      tap({
+        // The query itself still owns the tab; on cancel failure let the user retry.
+        error: () => this.updateTab(id, { cancelling: false }),
+      }),
+    );
   }
 
   toggleHistory(): void {
@@ -162,7 +213,7 @@ export class QueryStore {
   }
 
   private makeTab(sql = '', context: QueryContext | null = null): QueryTab {
-    const number = this.counter++;
+    const number = this.tabCounter++;
     return {
       id: `tab-${number}`,
       title: `Query ${number}`,
@@ -171,7 +222,14 @@ export class QueryStore {
       result: null,
       error: null,
       running: false,
+      requestId: null,
+      cancelling: false,
     };
+  }
+
+  private nextRequestId(): string {
+    this.requestCounter += 1;
+    return `q-${Date.now().toString(36)}-${this.requestCounter}`;
   }
 
   private updateTab(id: string, changes: Partial<QueryTab>): void {
@@ -183,6 +241,10 @@ export class QueryStore {
   private recordHistory(entry: QueryHistoryEntry): void {
     this.history.update((entries) => [entry, ...entries].slice(0, HISTORY_LIMIT));
   }
+}
+
+function isDdlCommand(command: string): boolean {
+  return /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/i.test(command.trim());
 }
 
 function loadHistory(): QueryHistoryEntry[] {

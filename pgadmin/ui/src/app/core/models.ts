@@ -10,6 +10,11 @@ export interface Status {
   uptime_seconds: number;
   servers: number;
   database_connected: boolean;
+  /** Optional fields; the current server may not report all of them. */
+  connections?: number;
+  running_queries?: number;
+  sessions?: number;
+  last_error?: string | null;
 }
 
 export interface Credentials {
@@ -118,6 +123,19 @@ export interface QueryTab {
   result: QueryResult | null;
   error: QueryError | null;
   running: boolean;
+  requestId: string | null;
+  cancelling: boolean;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  server_version?: string;
+  error?: string;
+  sqlstate?: string;
+}
+
+export interface CancelResponse {
+  cancelled: boolean;
 }
 
 export interface QueryHistoryEntry {

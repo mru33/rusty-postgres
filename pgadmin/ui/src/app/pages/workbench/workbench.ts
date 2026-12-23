@@ -1,7 +1,10 @@
-import { Component, computed, effect, inject } from '@angular/core';
+import { Component, computed, effect, inject, untracked } from '@angular/core';
 import { CatalogStore } from '../../core/catalog.store';
 import { ProfilesStore } from '../../core/profiles.store';
 import { QueryStore } from '../../core/query.store';
+import { CatalogNode } from '../../core/models';
+import { ToastService } from '../../core/toast.service';
+import { apiErrorMessage } from '../../core/api-error';
 import { ObjectBrowser } from '../../components/object-browser/object-browser';
 import { SqlEditor } from '../../components/sql-editor/sql-editor';
 import { ResultGrid } from '../../components/result-grid/result-grid';
@@ -19,6 +22,7 @@ export class Workbench {
   protected readonly profiles = inject(ProfilesStore);
   protected readonly catalog = inject(CatalogStore);
   protected readonly queries = inject(QueryStore);
+  private readonly toast = inject(ToastService);
 
   protected readonly activeTab = this.queries.activeTab;
 
@@ -53,6 +57,26 @@ export class Workbench {
         object: node.label,
       });
     });
+
+    // Refresh the object tree after successful DDL. untracked keeps the
+    // catalog's own signals out of this effect's dependencies.
+    effect(() => {
+      if (this.queries.ddlVersion() > 0) {
+        untracked(() => this.catalog.refresh());
+      }
+    });
+  }
+
+  protected queryTable(node: CatalogNode): void {
+    const qualified = [node.schema, node.label]
+      .filter((part): part is string => Boolean(part))
+      .map(quoteIdentifier)
+      .join('.');
+    this.queries.appendSql(
+      this.queries.activeId(),
+      `SELECT *\nFROM ${qualified}\nLIMIT 100;`,
+    );
+    this.toast.show(`Inserted a query template for ${node.label}`, 'info');
   }
 
   protected connect(value: string): void {
@@ -75,11 +99,22 @@ export class Workbench {
   }
 
   protected cancel(): void {
-    this.queries.cancel();
+    const request = this.queries.cancel();
+    if (!request) {
+      return;
+    }
+    request.subscribe({
+      next: () => this.toast.show('Cancel requested; waiting for the server', 'info'),
+      error: (error: unknown) => this.toast.show(apiErrorMessage(error), 'error'),
+    });
   }
 
   protected closeTab(event: Event, id: string): void {
     event.stopPropagation();
     this.queries.closeTab(id);
   }
+}
+
+function quoteIdentifier(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`;
 }

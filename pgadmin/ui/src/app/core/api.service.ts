@@ -3,7 +3,9 @@ import { Injectable, inject, signal } from '@angular/core';
 import { Observable, tap } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
+  CancelResponse,
   ConnectionProfile,
+  ConnectionTestResult,
   Credentials,
   Health,
   NewProfile,
@@ -61,8 +63,40 @@ export class ApiService {
     );
   }
 
-  runQuery(request: QueryRequest): Observable<QueryResult> {
-    return this.http.post<QueryResult>(this.url('/api/query'), request, this.mutation());
+  updateServer(id: number, profile: NewProfile): Observable<ConnectionProfile> {
+    return this.http.put<ConnectionProfile>(
+      this.url(`/api/servers/${id}`),
+      profile,
+      this.mutation(),
+    );
+  }
+
+  deleteServer(id: number): Observable<void> {
+    return this.http.delete<void>(this.url(`/api/servers/${id}`), this.mutation());
+  }
+
+  testServer(id: number): Observable<ConnectionTestResult> {
+    return this.http.post<ConnectionTestResult>(
+      this.url(`/api/servers/${id}/test`),
+      {},
+      this.mutation(),
+    );
+  }
+
+  runQuery(request: QueryRequest, requestId?: string): Observable<QueryResult> {
+    return this.http.post<QueryResult>(
+      this.url('/api/query'),
+      request,
+      this.mutation(requestId),
+    );
+  }
+
+  cancelQuery(requestId: string): Observable<CancelResponse> {
+    return this.http.post<CancelResponse>(
+      this.url('/api/query/cancel'),
+      { request_id: requestId },
+      this.mutation(),
+    );
   }
 
   private url(path: string): string {
@@ -73,11 +107,15 @@ export class ApiService {
     return { withCredentials: true };
   }
 
-  private mutation(): { withCredentials: true; headers: HttpHeaders } {
+  private mutation(requestId?: string): { withCredentials: true; headers: HttpHeaders } {
     const token = this.csrfToken();
-    return {
-      withCredentials: true,
-      headers: token ? new HttpHeaders({ 'X-CSRF-Token': token }) : new HttpHeaders(),
-    };
+    let headers = new HttpHeaders();
+    if (token) {
+      headers = headers.set('X-CSRF-Token', token);
+    }
+    if (requestId) {
+      headers = headers.set('X-Request-Id', requestId);
+    }
+    return { withCredentials: true, headers };
   }
 }

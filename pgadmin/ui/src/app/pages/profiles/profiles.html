@@ -11,21 +11,36 @@
     }
   </header>
 
-  <p class="notice">
-    The Rust API supports listing and creating profiles. Edits and deletions below are
-    applied to this session only until update/delete endpoints exist.
-  </p>
+  @if (store.testResult(); as result) {
+    <div class="test-result" [class.ok]="result.ok" role="status">
+      <strong>
+        {{ testedName() ? testedName() + ': ' : '' }}
+        {{ result.ok ? 'connection OK' : 'connection failed' }}
+      </strong>
+      @if (result.server_version) {
+        <span class="version">{{ result.server_version }}</span>
+      }
+      @if (result.error) {
+        <span class="test-error">{{ result.error }}</span>
+      }
+      @if (result.sqlstate) {
+        <code class="sqlstate">SQLSTATE {{ result.sqlstate }}</code>
+      }
+    </div>
+  }
 
   <div class="layout">
     <app-profile-list
       [servers]="store.servers()"
       [activeId]="store.activeProfileId()"
       [editingId]="editingId()"
+      [testingId]="store.testingId()"
       (selectServer)="edit($event)"
       (connect)="connect($event)"
       (disconnect)="disconnect()"
       (edit)="edit($event)"
-      (remove)="remove($event)"
+      (remove)="requestDelete($event)"
+      (test)="test($event)"
     />
 
     <app-profile-form
@@ -36,3 +51,28 @@
     />
   </div>
 </section>
+
+@if (pendingDelete(); as profile) {
+  <div class="dialog-backdrop" (click)="cancelDelete()">
+    <div
+      class="dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="delete-title"
+      aria-describedby="delete-text"
+      (click)="$event.stopPropagation()"
+      (keydown.escape)="cancelDelete()"
+    >
+      <h2 id="delete-title">Delete connection?</h2>
+      <p id="delete-text">
+        “{{ profile.name }}” ({{ profile.user }}@{{ profile.host }}:{{ profile.port }}/{{
+          profile.database
+        }}) will be removed from the server. This cannot be undone.
+      </p>
+      <div class="dialog-actions">
+        <button type="button" autofocus (click)="cancelDelete()">Cancel</button>
+        <button type="button" class="danger" (click)="confirmDelete()">Delete</button>
+      </div>
+    </div>
+  </div>
+}

@@ -25,14 +25,103 @@ h1 {
   font-size: 0.86rem;
 }
 
-.notice {
-  margin: 0;
-  padding: 0.5rem 0.7rem;
-  border: 1px dashed #d6dde7;
+.test-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #fecdca;
+  border-left: 3px solid var(--danger);
   border-radius: 0.45rem;
+  background: #fef3f2;
+  color: var(--danger);
+  font-size: 0.82rem;
+}
+
+.test-result.ok {
+  border-color: #abefc6;
+  border-left-color: var(--ok);
+  background: #ecfdf3;
+  color: var(--ok);
+}
+
+.version {
+  font-family: var(--mono);
+  font-size: 0.76rem;
+}
+
+.test-error {
+  color: #7a271a;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.sqlstate {
+  padding: 0.05rem 0.35rem;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(15, 23, 42, 0.4);
+}
+
+.dialog {
+  width: min(28rem, 100%);
+  padding: 1.1rem;
+  border-radius: 0.7rem;
+  background: #fff;
+  box-shadow: 0 24px 60px -28px rgba(15, 23, 42, 0.7);
+}
+
+.dialog h2 {
+  font-size: 1.05rem;
+}
+
+.dialog p {
+  margin: 0.5rem 0 0.9rem;
   color: var(--muted);
-  font-size: 0.78rem;
-  background: #fbfcfe;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.dialog-actions button {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: #fff;
+  color: var(--ink);
+  font-size: 0.82rem;
+}
+
+.dialog-actions button:hover {
+  background: #f4f6f9;
+}
+
+.dialog-actions button.danger {
+  border-color: #fda29b;
+  background: var(--danger);
+  color: #fff;
+}
+
+.dialog-actions button.danger:hover {
+  background: #912018;
 }
 
 .disconnect {

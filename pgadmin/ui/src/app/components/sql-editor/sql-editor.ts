@@ -9,6 +9,7 @@ import { QueryContext } from '../../core/models';
 export class SqlEditor {
   readonly sql = input.required<string>();
   readonly running = input(false);
+  readonly cancelling = input(false);
   readonly canRun = input(false);
   readonly context = input<QueryContext | null>(null);
 

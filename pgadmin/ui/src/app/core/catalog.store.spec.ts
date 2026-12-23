@@ -83,6 +83,36 @@ describe('CatalogStore', () => {
     expect(store.visibleNodes().length).toBeGreaterThan(3);
   });
 
+  it('refreshes the tree from the root after DDL', () => {
+    store.setProfile(PROFILE);
+    http.expectOne('/api/query').flush({
+      columns: [],
+      rows: [['appdb']],
+      command: 'SELECT 1',
+      elapsed_ms: 1,
+    });
+    store.toggle(store.nodes()[0].id);
+    http
+      .expectOne('/api/query')
+      .flush({ columns: [], rows: [['public']], command: 'SELECT 2', elapsed_ms: 1 });
+    expect(store.nodes().length).toBe(2);
+
+    store.refresh();
+
+    const refreshed = http.expectOne('/api/query');
+    expect(refreshed.request.body.sql).toContain('current_database');
+    refreshed.flush({
+      columns: [],
+      rows: [['appdb']],
+      command: 'SELECT 1',
+      elapsed_ms: 1,
+    });
+
+    expect(store.nodes().length).toBe(1);
+    expect(store.nodes()[0].kind).toBe('database');
+    expect(store.selectedId()).toBeNull();
+  });
+
   it('keeps SQLSTATE details from catalog failures', () => {
     store.setProfile(PROFILE);
     http.expectOne('/api/query').flush(

@@ -27,4 +27,21 @@ describe('QueryErrorPanel', () => {
     expect(text).toContain('HTTP 400');
     expect(text).toContain('syntax error');
   });
+
+  it('renders SQLSTATE 57014 distinctly as a cancellation', () => {
+    const fixture = TestBed.createComponent(QueryErrorPanel);
+    fixture.componentRef.setInput('error', {
+      message: 'canceling statement due to user request',
+      status: 400,
+      sqlstate: '57014',
+    });
+    fixture.detectChanges();
+
+    const element = fixture.nativeElement as HTMLElement;
+    const panel = element.querySelector('.error-panel');
+    expect(panel?.classList.contains('cancelled')).toBe(true);
+    expect(element.textContent).toContain('Query cancelled');
+    expect(element.textContent).toContain('SQLSTATE 57014');
+    expect(element.textContent).not.toContain('Query failed');
+  });
 });

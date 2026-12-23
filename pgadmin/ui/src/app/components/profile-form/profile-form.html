@@ -46,17 +46,28 @@
         type="password"
         autocomplete="new-password"
         [value]="password()"
-        [disabled]="isEditing()"
+        [disabled]="clearPassword()"
         (input)="password.set(passwordInput.value)"
-        [placeholder]="isEditing() ? 'write-only (unchanged)' : 'optional'"
+        [placeholder]="isEditing() ? 'keep existing password' : 'optional'"
       />
     </label>
   </div>
 
   @if (isEditing()) {
     <p class="note">
-      Password is write-only and cannot be changed without a server update endpoint.
+      Password is write-only. Leave it blank to keep the stored password.
     </p>
+    @if (hasStoredPassword()) {
+      <label class="check">
+        <input
+          #clearInput
+          type="checkbox"
+          [checked]="clearPassword()"
+          (change)="clearPassword.set(clearInput.checked)"
+        />
+        <span>Clear the stored password</span>
+      </label>
+    }
   }
 
   <label class="check">
