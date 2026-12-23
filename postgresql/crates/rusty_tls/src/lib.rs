@@ -87,7 +87,8 @@ pub use handshake::{
     ALPN_POSTGRESQL, CHACHA20_POLY1305_SHA256, CertificateEntry, CertificateMessage,
     CertificateRequest, CertificateVerify, ClientHello, ECDSA_P256_SHA256, ED25519_SIGNATURE,
     EncryptedExtensions, Finished, KeyShareEntry, KeyUpdate, NewSessionTicket, PskIdentity,
-    ServerHello, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS13_VERSION, X25519_GROUP,
+    RSA_PKCS1_SHA256, RSA_PSS_RSAE_SHA256, ServerHello, TLS_AES_128_GCM_SHA256,
+    TLS_AES_256_GCM_SHA384, TLS13_VERSION, X25519_GROUP,
 };
 pub use hash::{HashProvider, SHA256_PROVIDER, SHA384_PROVIDER, Sha256Provider, Sha384Provider};
 pub use identity::{AnonymousIdentity, CertificateKey, ServerIdentity};

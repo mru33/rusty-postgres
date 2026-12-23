@@ -14,6 +14,12 @@ pub struct ChaCha20Poly1305 {
     key: [u8; 32],
 }
 
+impl Drop for ChaCha20Poly1305 {
+    fn drop(&mut self) {
+        zeroize(&mut self.key);
+    }
+}
+
 impl ChaCha20Poly1305 {
     /// Create an AEAD instance from a 32-byte key.
     ///
@@ -140,6 +146,12 @@ fn pad16(buffer: &mut Vec<u8>) {
 #[derive(Clone)]
 pub struct XChaCha20Poly1305 {
     key: [u8; 32],
+}
+
+impl Drop for XChaCha20Poly1305 {
+    fn drop(&mut self) {
+        zeroize(&mut self.key);
+    }
 }
 
 impl XChaCha20Poly1305 {

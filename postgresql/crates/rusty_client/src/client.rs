@@ -10,7 +10,7 @@ use rusty_pgwire::{
     encode_cancel_request, encode_flush, encode_password, encode_query, encode_ssl_request,
     encode_startup, encode_sync, encode_terminate,
 };
-use rusty_tls::{CertificateKey, TlsConnector, TlsStream};
+use rusty_tls::{CertificateKey, ClientConfig, TlsConnector, TlsStream};
 
 use crate::copy::{BinaryCopyResult, CopyOptions, decode_binary_copy, encode_binary_copy};
 use crate::crypto::md5;
@@ -2104,7 +2104,14 @@ fn negotiate_tls(
             // authentication parameter to send it with.
             let _identity = load_client_identity(options)?;
             let server_name = tls_server_name(options);
-            let stream = TlsConnector::connect(connection, &server_name, ca.as_deref())?;
+            // libpq checks the host name only for verify-full (and require
+            // degrades to verify-ca when a root certificate is present).
+            let config = ClientConfig {
+                ca: ca.as_deref(),
+                verify_hostname: options.sslmode == SslMode::VerifyFull,
+                ..ClientConfig::default()
+            };
+            let stream = TlsConnector::connect_with_config(connection, &server_name, &config)?;
             Ok(Transport::Tls(Box::new(stream)))
         }
         other => Err(ClientError::Protocol(format!(

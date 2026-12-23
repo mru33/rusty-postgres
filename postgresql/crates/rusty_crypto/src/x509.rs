@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::der::{DerReader, DerValue};
-use crate::{CryptoError, base64_decode, ecdsa_p256_verify, ed25519_verify};
+use crate::{CryptoError, RsaHash, RsaPublicKey, base64_decode, ecdsa_p256_verify, ed25519_verify};
 
 /// Public key algorithm identified from the SubjectPublicKeyInfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub enum KeyAlgorithm {
     Ed25519,
     /// ECDSA with the NIST P-256 curve (`id-ecPublicKey` + `prime256v1`).
     EcdsaP256,
+    /// RSA (`rsaEncryption`); the key bits are a PKCS#1 `RSAPublicKey`.
+    Rsa,
     /// Any other algorithm, identified by its dotted OID.
     Other(String),
 }
@@ -86,6 +88,23 @@ impl Certificate {
             (KeyAlgorithm::EcdsaP256, "1.2.840.10045.4.3.2") => {
                 let (r, s) = ecdsa_signature_scalars(&self.signature)?;
                 ecdsa_p256_verify(&self.public_key, &self.tbs_certificate, &r, &s)
+            }
+            (KeyAlgorithm::Rsa, oid) => {
+                let hash = match oid {
+                    "1.2.840.113549.1.1.11" => RsaHash::Sha256,
+                    "1.2.840.113549.1.1.12" => RsaHash::Sha384,
+                    "1.2.840.113549.1.1.13" => RsaHash::Sha512,
+                    _ => {
+                        return Err(invalid(
+                            "unsupported certificate key or signature algorithm",
+                        ));
+                    }
+                };
+                RsaPublicKey::from_der(&self.public_key)?.verify_pkcs1(
+                    hash,
+                    &self.tbs_certificate,
+                    &self.signature,
+                )
             }
             _ => Err(invalid(
                 "unsupported certificate key or signature algorithm",
@@ -416,6 +435,8 @@ fn parse_subject_public_key_info(
         KeyAlgorithm::Ed25519
     } else if oid == "1.2.840.10045.2.1" && parameter_oid_is(&parameters, "1.2.840.10045.3.1.7") {
         KeyAlgorithm::EcdsaP256
+    } else if oid == "1.2.840.113549.1.1.1" {
+        KeyAlgorithm::Rsa
     } else {
         KeyAlgorithm::Other(oid)
     };

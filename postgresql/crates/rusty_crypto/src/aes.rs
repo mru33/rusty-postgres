@@ -8,7 +8,7 @@
 //! construction; it has not been validated on silicon against a formal
 //! side-channel model.
 
-use crate::CryptoError;
+use crate::{CryptoError, zeroize};
 
 /// Multiply in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
 ///
@@ -90,6 +90,14 @@ fn inv_sbox(value: u8) -> u8 {
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
     rounds: usize,
+}
+
+impl Drop for Aes {
+    fn drop(&mut self) {
+        for round_key in &mut self.round_keys {
+            zeroize(round_key);
+        }
+    }
 }
 
 impl Aes {

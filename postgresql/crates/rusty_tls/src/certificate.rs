@@ -3,12 +3,14 @@
 use std::net::IpAddr;
 
 use rusty_crypto::{
-    Certificate, DerReader, KeyAlgorithm, Rdn, der_sequence, der_tlv, ecdsa_p256_verify,
-    ed25519_verify, oid_to_string, parse_certificate, parse_certificate_pem,
+    Certificate, DerReader, KeyAlgorithm, Rdn, RsaHash, RsaPublicKey, der_sequence, der_tlv,
+    ecdsa_p256_verify, ed25519_verify, oid_to_string, parse_certificate, parse_certificate_pem,
 };
 
 use crate::error::TlsError;
-use crate::handshake::{ECDSA_P256_SHA256, ED25519_SIGNATURE};
+use crate::handshake::{
+    ECDSA_P256_SHA256, ED25519_SIGNATURE, RSA_PKCS1_SHA256, RSA_PSS_RSAE_SHA256,
+};
 
 /// OIDs of critical extensions this implementation understands well enough
 /// to accept.
@@ -765,6 +767,17 @@ fn verify_signed_data(
             let (r, s) = parse_ecdsa_signature(signature).map_err(|_| bad_certificate())?;
             ecdsa_p256_verify(&issuer.public_key, tbs, &r, &s).map_err(|_| bad_certificate())
         }
+        (KeyAlgorithm::Rsa, oid) => {
+            let hash = match oid {
+                "1.2.840.113549.1.1.11" => RsaHash::Sha256,
+                "1.2.840.113549.1.1.12" => RsaHash::Sha384,
+                "1.2.840.113549.1.1.13" => RsaHash::Sha512,
+                _ => return Err(unsupported_certificate()),
+            };
+            RsaPublicKey::from_der(&issuer.public_key)
+                .and_then(|key| key.verify_pkcs1(hash, tbs, signature))
+                .map_err(|_| bad_certificate())
+        }
         _ => Err(unsupported_certificate()),
     }
 }
@@ -1447,18 +1460,22 @@ pub(crate) fn verify_server_certificate_with_crl(
     now: u64,
     crl: Option<&[u8]>,
 ) -> Result<Certificate, TlsError> {
-    verify_server_certificate_full(chain, ca, server_name, now, crl).map(|validated| validated.leaf)
+    verify_server_certificate_full(chain, ca, Some(server_name), now, crl)
+        .map(|validated| validated.leaf)
 }
 
 /// Verify a server chain and return both the leaf and its valid policy set.
+///
+/// `server_name` is `None` when only the chain should be validated
+/// (`sslmode=verify-ca`).
 pub(crate) fn verify_server_certificate_full(
     chain: &[Vec<u8>],
     ca: &[u8],
-    server_name: &str,
+    server_name: Option<&str>,
     now: u64,
     crl: Option<&[u8]>,
 ) -> Result<PathValidation, TlsError> {
-    verify_certificate_chain(chain, ca, now, Some(server_name), crl)
+    verify_certificate_chain(chain, ca, now, server_name, crl)
 }
 
 /// Verify a server chain and return its valid policy set.
@@ -1559,6 +1576,12 @@ pub(crate) fn verify_certificate_verify(
             ecdsa_p256_verify(&certificate.public_key, content, &r, &s)
                 .map_err(|_| TlsError::Alert(51))
         }
+        (RSA_PSS_RSAE_SHA256, KeyAlgorithm::Rsa) => RsaPublicKey::from_der(&certificate.public_key)
+            .and_then(|key| key.verify_pss(RsaHash::Sha256, content, signature))
+            .map_err(|_| TlsError::Alert(51)),
+        (RSA_PKCS1_SHA256, KeyAlgorithm::Rsa) => RsaPublicKey::from_der(&certificate.public_key)
+            .and_then(|key| key.verify_pkcs1(RsaHash::Sha256, content, signature))
+            .map_err(|_| TlsError::Alert(51)),
         _ => Err(TlsError::Alert(47)),
     }
 }
