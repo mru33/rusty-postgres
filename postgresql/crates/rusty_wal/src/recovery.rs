@@ -96,6 +96,7 @@ pub fn scan_directory_with_codec(
 ) -> Result<WalIndex, WalError> {
     let dir = dir.as_ref();
     fs::create_dir_all(dir)?;
+    crate::format::WalFormat::check(dir)?;
     let (segments, tmp_files) = discover_segments(dir, naming)?;
 
     // Leftover rotation temporaries are never part of the log.
@@ -434,6 +435,19 @@ mod tests {
         assert_eq!(index.len(), 1);
         assert_eq!(index.end_lsn(), end);
         assert!(!naming.path(dir.path(), 1).exists());
+    }
+
+    #[test]
+    fn scan_rejects_an_unsupported_format_version() {
+        use crate::format::{WAL_FORMAT_VERSION, WalFormat};
+
+        let dir = TempDir::new("recovery_format");
+        WalFormat::new(WAL_FORMAT_VERSION + 1)
+            .write(dir.path())
+            .unwrap();
+        let err = scan_directory(dir.path(), &naming(1024)).unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
+        assert!(err.to_string().contains("unsupported WAL format"));
     }
 
     #[test]

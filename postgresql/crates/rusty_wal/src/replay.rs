@@ -149,7 +149,7 @@ fn find_later_valid(bytes: &[u8], start: usize, base: Lsn, codec: &dyn WalCodec)
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{TailState, replay};
+    use super::{TailState, replay, replay_with_codec};
     use crate::lsn::Lsn;
     use crate::record::WalRecord;
 
@@ -251,6 +251,86 @@ mod tests {
                 }
                 for record in records {
                     assert!(record.lsn.as_u64() <= bytes.len() as u64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_survives_structured_mutations_and_keeps_a_valid_prefix() {
+        use crate::compression::RleCodec;
+        use crate::record::WalRecord as Record;
+
+        static RLE: RleCodec = RleCodec;
+
+        fn rng(state: &mut u64) -> u64 {
+            let mut value = *state;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            *state = value;
+            value
+        }
+
+        let mut state = 0xDEAD_BEEF_1234_5678u64;
+        for case in 0..400 {
+            let count = 1 + (rng(&mut state) % 5) as usize;
+            let mut bytes = Vec::new();
+            let mut prev = Lsn::ZERO;
+            for index in 0..count {
+                let length = (rng(&mut state) % 40) as usize;
+                let byte = index as u8;
+                let record = Record::new(prev, index as u32, 2, 0, vec![byte; length]);
+                let encoded = record.encode_with(&RLE).unwrap().bytes;
+                prev = Lsn::new(bytes.len() as u64);
+                bytes.extend(encoded);
+            }
+
+            let mut mutated = bytes;
+            let mutations = 1 + rng(&mut state) % 4;
+            for _ in 0..mutations {
+                if mutated.is_empty() {
+                    break;
+                }
+                match rng(&mut state) % 4 {
+                    0 => {
+                        let position = (rng(&mut state) as usize) % mutated.len();
+                        mutated[position] ^= (rng(&mut state) as u8) | 1;
+                    }
+                    1 => {
+                        let cut = (rng(&mut state) as usize) % (mutated.len() + 1);
+                        mutated.truncate(cut);
+                    }
+                    2 => {
+                        let position = (rng(&mut state) as usize) % mutated.len();
+                        let value = rng(&mut state) as u8;
+                        mutated.insert(position, value);
+                    }
+                    _ => {
+                        let position = (rng(&mut state) as usize) % mutated.len();
+                        mutated.remove(position);
+                    }
+                }
+            }
+
+            let outcome = catch_unwind(AssertUnwindSafe(|| replay_with_codec(&mutated, &RLE)));
+            assert!(outcome.is_ok(), "case {case} panicked");
+            let Ok((records, tail)) = outcome.unwrap() else {
+                continue;
+            };
+            let mut expected = 0usize;
+            for record in &records {
+                assert_eq!(record.lsn, Lsn::new(expected as u64), "case {case}");
+                let decoded =
+                    WalRecord::decode_with(&mutated[expected..], record.lsn, &RLE).unwrap();
+                assert_eq!(&decoded, record, "case {case}");
+                expected += record.total_len();
+                assert!(expected <= mutated.len(), "case {case}");
+            }
+            match tail {
+                TailState::Clean => assert_eq!(expected, mutated.len(), "case {case}"),
+                TailState::Torn { valid_end } => {
+                    assert_eq!(valid_end, expected, "case {case}");
                 }
             }
         }

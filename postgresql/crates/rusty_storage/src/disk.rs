@@ -28,8 +28,10 @@ pub enum DiskOp {
     Read,
     /// A positioned write.
     Write,
-    /// A durability barrier.
+    /// A full durability barrier (data and metadata).
     Sync,
+    /// A data-only durability barrier.
+    DataSync,
     /// A size change.
     Truncate,
     /// A size query.
@@ -44,6 +46,7 @@ impl DiskOp {
             Self::Read => "read",
             Self::Write => "write",
             Self::Sync => "sync",
+            Self::DataSync => "datasync",
             Self::Truncate => "truncate",
             Self::Size => "size",
         }
@@ -95,12 +98,27 @@ pub trait Disk: fmt::Debug + Send {
     /// Returns the underlying I/O error.
     fn write_at(&mut self, buf: &[u8], offset: u64) -> io::Result<usize>;
 
-    /// Makes previous writes durable.
+    /// Makes previous writes durable, including metadata.
     ///
     /// # Errors
     ///
     /// Returns the underlying I/O error.
     fn sync(&mut self) -> io::Result<()>;
+
+    /// Makes previous writes durable without requiring metadata.
+    ///
+    /// The default forwards to [`sync`](Self::sync), which is always correct.
+    /// File-backed disks override it with `fdatasync`; a benchmark of the two
+    /// should use appends and in-place overwrites separately, because growing
+    /// a file updates its size metadata and can make `fdatasync` as expensive
+    /// as `fsync`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error.
+    fn datasync(&mut self) -> io::Result<()> {
+        self.sync()
+    }
 
     /// Resizes the disk to exactly `len` bytes.
     ///
@@ -177,6 +195,10 @@ impl Disk for FileDisk {
 
     fn sync(&mut self) -> io::Result<()> {
         rusty_sys::fsync(self.file.as_raw_fd())
+    }
+
+    fn datasync(&mut self) -> io::Result<()> {
+        rusty_sys::fdatasync(self.file.as_raw_fd())
     }
 
     fn truncate(&mut self, len: u64) -> io::Result<()> {
@@ -407,7 +429,9 @@ impl FaultyDisk {
                 Fault::CrashAfter(after) if operation >= *after => {
                     return Err(io::Error::other("simulated crash"));
                 }
-                Fault::FailSync { after } if op == DiskOp::Sync && operation >= *after => {
+                Fault::FailSync { after }
+                    if matches!(op, DiskOp::Sync | DiskOp::DataSync) && operation >= *after =>
+                {
                     return Err(io::Error::other("simulated fsync failure"));
                 }
                 _ => {}
@@ -486,6 +510,21 @@ impl Disk for FaultyDisk {
             .any(|fault| matches!(fault, Fault::PartialSync { at } if *at == operation));
         let result = if partial { Ok(()) } else { self.disk.sync() };
         self.end(operation, DiskOp::Sync)?;
+        result
+    }
+
+    fn datasync(&mut self) -> io::Result<()> {
+        let operation = self.begin(DiskOp::DataSync)?;
+        let partial = self
+            .faults
+            .iter()
+            .any(|fault| matches!(fault, Fault::PartialSync { at } if *at == operation));
+        let result = if partial {
+            Ok(())
+        } else {
+            self.disk.datasync()
+        };
+        self.end(operation, DiskOp::DataSync)?;
         result
     }
 
@@ -615,6 +654,24 @@ mod tests {
     fn fail_sync_surfaces_an_error() {
         let mut disk = FaultyDisk::new(Box::new(memory()), vec![Fault::FailSync { after: 0 }]);
         assert!(disk.sync().is_err());
+    }
+
+    #[test]
+    fn datasync_is_a_distinct_faultable_operation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let mut disk = FaultyDisk::new(Box::new(memory()), vec![Fault::FailSync { after: 2 }]);
+        disk.set_failpoint(Box::new(move |event: DiskEvent| {
+            log.lock().unwrap().push(event);
+            Ok(())
+        }));
+        disk.write_at(b"x", 0).unwrap();
+        disk.datasync().unwrap();
+        assert!(disk.datasync().is_err());
+        let events = events.lock().unwrap();
+        assert_eq!(events[2].op, DiskOp::DataSync);
+        assert_eq!(events[3].op, DiskOp::DataSync);
+        assert_eq!(events[3].when, DiskWhen::After);
     }
 
     #[test]

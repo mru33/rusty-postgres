@@ -12,11 +12,14 @@
 //! * [`pitr`] - recovery targets, signals and point-in-time recovery records.
 //! * [`record`] - the self-describing record format.
 //! * [`compression`] - pluggable payload codecs and compression statistics.
+//! * [`format`] - the WAL directory format marker and its version.
 //! * [`segment`] - segment sizing, naming, archiving and recycling.
 //! * [`writer`] - the WAL writer, group-commit queue and flush bookkeeping.
 //! * [`reader`] - sequential replay that stops cleanly at a torn tail.
 //! * [`redo`] - the resource-manager redo framework and a page-image manager.
 //! * [`control`] - checkpoint metadata (`pg_control`) and the checkpointer.
+//! * [`checkpoint`] - lineage-identified checkpoint manifests and ordered
+//!   publication.
 //! * [`timeline`] - timeline ids and `.history` files.
 //! * [`replay`] - pure record replay over a byte slice.
 //! * [`recovery`] - on-disk index rebuild, gap detection and tail repair.
@@ -39,10 +42,12 @@
 
 pub mod ab_control;
 pub mod archiver;
+pub mod checkpoint;
 pub mod commit_ts;
 pub mod compression;
 pub mod control;
 pub mod error;
+pub mod format;
 pub mod fpi;
 pub mod group_commit;
 pub mod lsn;
@@ -64,6 +69,11 @@ pub mod writer;
 
 pub use ab_control::{AB_CONTROL_SIZE, AB_SLOT_SIZE, AbControl, AbSlot};
 pub use archiver::{ArchiveConfig, ArchiveReport, Archiver, BackgroundArchiver};
+pub use checkpoint::{
+    CHECKPOINT_MANIFEST_MAGIC, CHECKPOINT_MANIFEST_SIZE, CHECKPOINT_MANIFEST_VERSION, CheckpointId,
+    CheckpointLineage, CheckpointManifest, CheckpointRecovery, PublicationStage,
+    PublishedCheckpoint, publish_checkpoint, recover_checkpoint, retire_segments_before,
+};
 pub use commit_ts::{
     COMMIT_TS_ENTRY_SIZE, CommitTimestampRecord, CommitTimestampStore, DEFAULT_COMMIT_TS_ENTRIES,
     XACT_COMMIT,
@@ -76,6 +86,7 @@ pub use control::{
     Checkpointer, ControlFile, ControlFileState,
 };
 pub use error::WalError;
+pub use format::{LEGACY_WAL_FORMAT_VERSION, WAL_FORMAT_VERSION, WalFormat};
 pub use fpi::{
     FPI_IMAGE, FPI_RMID, FpiResourceManager, FullPageImage, FullPageWrites, MIN_HOLE_LEN,
     PageChange,
@@ -89,7 +100,8 @@ pub use pitr::{
 };
 pub use reader::{Records, WalReader};
 pub use record::{
-    EncodedRecord, MAX_RECORD_SIZE, MAX_UNCOMPRESSED_PAYLOAD, MIN_COMPRESSION_SAVING, WalRecord,
+    EncodedRecord, MAX_RECORD_SIZE, MAX_UNCOMPRESSED_PAYLOAD, MIN_COMPRESSION_SAVING, RecordHeader,
+    WalRecord,
 };
 pub use recovery::{WalIndex, scan_directory, scan_directory_with_codec};
 pub use redo::{
