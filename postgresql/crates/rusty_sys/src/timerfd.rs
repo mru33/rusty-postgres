@@ -210,6 +210,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timespec_and_itimerspec_layout_match_the_c_abi() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<Timespec>(), 16);
+        assert_eq!(offset_of!(Timespec, sec), 0);
+        assert_eq!(offset_of!(Timespec, nsec), 8);
+        assert_eq!(size_of::<Itimerspec>(), 32);
+        assert_eq!(offset_of!(Itimerspec, interval), 0);
+        assert_eq!(offset_of!(Itimerspec, value), 16);
+    }
+
+    #[test]
     fn timerfd_fires_after_timeout() {
         let timer = TimerFd::new(TimerClock::Monotonic).unwrap();
         let previous = timer

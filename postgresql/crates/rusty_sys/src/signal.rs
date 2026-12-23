@@ -494,6 +494,21 @@ mod tests {
     static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn sigset_and_sigaction_layout_match_the_c_abi() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<SigMask>(), 128);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<SigAction>(), 152);
+            assert_eq!(offset_of!(SigAction, handler), 0);
+            assert_eq!(offset_of!(SigAction, mask), 8);
+            assert_eq!(offset_of!(SigAction, flags), 136);
+            assert_eq!(offset_of!(SigAction, restorer), 144);
+        }
+    }
+
+    #[test]
     fn mask_tracks_signals() {
         let mut mask = SigMask::empty();
         assert!(!mask.contains(Signal::Int));

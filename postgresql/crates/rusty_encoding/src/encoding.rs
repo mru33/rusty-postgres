@@ -33,6 +33,12 @@ use crate::single_byte_tables::{
 /// Size of PostgreSQL's `NameData` buffer, including the terminating NUL.
 pub const NAMEDATALEN: usize = 64;
 
+/// Longest character, in bytes, of any supported multibyte encoding.
+///
+/// PostgreSQL uses the same bound when it prints the bytes of an invalid
+/// sequence in an error message.
+const MAX_MULTIBYTE_CHAR_LEN: usize = 4;
+
 /// Maximum number of bytes stored in a PostgreSQL identifier.
 pub const MAX_IDENTIFIER_BYTES: usize = NAMEDATALEN - 1;
 
@@ -267,7 +273,111 @@ impl fmt::Display for EncodingError {
     }
 }
 
+impl EncodingError {
+    /// Renders this error with PostgreSQL's wording.
+    ///
+    /// `source` is the encoding of `input`, and `target` is the encoding a
+    /// conversion was writing to, when there is one. Invalid byte sequences are
+    /// shown byte by byte, clipped to one character, exactly as the server
+    /// reports them:
+    ///
+    /// `invalid byte sequence for encoding "UTF8": 0xe4 0xb8`
+    ///
+    /// and unrepresentable characters include their UTF-8 bytes and both
+    /// encoding names.
+    pub fn postgres_message(
+        &self,
+        source: Encoding,
+        input: &[u8],
+        target: Option<Encoding>,
+    ) -> String {
+        match self {
+            Self::InvalidSequence { offset } => {
+                let rest = input.get(*offset..).unwrap_or(&[]);
+                let len = invalid_sequence_len(source, rest);
+                let shown = rest[..len]
+                    .iter()
+                    .map(|byte| format!("0x{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if shown.is_empty() {
+                    format!("invalid byte sequence for encoding \"{}\"", source.name())
+                } else {
+                    format!(
+                        "invalid byte sequence for encoding \"{}\": {shown}",
+                        source.name()
+                    )
+                }
+            }
+            Self::Unrepresentable { character } => {
+                let shown = character
+                    .to_string()
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("0x{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                match target {
+                    Some(target) => format!(
+                        "character with byte sequence {shown} in encoding \"{}\" \
+                         has no equivalent in encoding \"{}\"",
+                        source.name(),
+                        target.name()
+                    ),
+                    None => format!(
+                        "character with byte sequence {shown} in encoding \"{}\" \
+                         has no equivalent in the destination encoding",
+                        source.name()
+                    ),
+                }
+            }
+            Self::UnknownEncoding(name) => {
+                format!("invalid value for parameter \"client_encoding\": \"{name}\"")
+            }
+            Self::UnknownCollation(name) => format!(
+                "collation \"{name}\" for encoding \"{}\" does not exist",
+                source.name()
+            ),
+            Self::UnsupportedEncoding(name) => format!(
+                "conversion between {} and {} is not supported",
+                source.name(),
+                name
+            ),
+        }
+    }
+}
+
 impl std::error::Error for EncodingError {}
+
+/// Number of bytes PostgreSQL would print for an invalid sequence.
+///
+/// The length is derived from the leading byte of the sequence and stops at
+/// the first byte that cannot be a continuation, so a truncated or malformed
+/// character is shown without pulling in the bytes that follow it.
+fn invalid_sequence_len(source: Encoding, bytes: &[u8]) -> usize {
+    let Some(&first) = bytes.first() else {
+        return 0;
+    };
+    if source != Encoding::Utf8 {
+        return 1;
+    }
+    let expected = match first {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    };
+    let mut len = 1;
+    while len < expected
+        && len < bytes.len()
+        && len < MAX_MULTIBYTE_CHAR_LEN
+        && bytes[len] & 0xc0 == 0x80
+    {
+        len += 1;
+    }
+    len
+}
 
 fn decode_with_table(bytes: &[u8], table: &[u16; 256]) -> String {
     bytes
@@ -392,6 +502,80 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
         Encoding::Iso885916 => encode_with_table(text, &ISO_8859_16_TO_UNICODE),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
+}
+
+/// Converts `bytes` from one encoding to another through UTF-8.
+///
+/// Both encodings must be supported. When they are equal the input is
+/// validated and returned unchanged, so the result is always a valid byte
+/// sequence for the destination. `SQL_ASCII` keeps its byte-oriented
+/// behaviour: as a source it must still be valid UTF-8 because the
+/// intermediate representation is a Rust string.
+pub fn convert(bytes: &[u8], from: Encoding, to: Encoding) -> Result<Vec<u8>, EncodingError> {
+    if !from.is_supported() {
+        return Err(EncodingError::UnsupportedEncoding(from.name().to_string()));
+    }
+    if !to.is_supported() {
+        return Err(EncodingError::UnsupportedEncoding(to.name().to_string()));
+    }
+    if from == to {
+        if is_valid(bytes, from) {
+            return Ok(bytes.to_vec());
+        }
+        let offset = match from {
+            Encoding::Utf8 => std::str::from_utf8(bytes)
+                .err()
+                .map_or(0, |error| error.valid_up_to()),
+            _ => bytes
+                .iter()
+                .position(|byte| !byte.is_ascii())
+                .unwrap_or_default(),
+        };
+        return Err(EncodingError::InvalidSequence { offset });
+    }
+    let text = convert_to_utf8(bytes, from)?;
+    convert_from_utf8(&text, to)
+}
+
+/// Resolves the client encoding for a connection.
+///
+/// `requested` is the client's `client_encoding` setting, or `None` when it
+/// did not ask for one, in which case the server encoding is used. Names are
+/// resolved with PostgreSQL's aliases and are case-insensitive. Encodings that
+/// PostgreSQL knows but this crate cannot convert are rejected here instead of
+/// failing on the first query.
+pub fn negotiate_client_encoding(
+    server: Encoding,
+    requested: Option<&str>,
+) -> Result<Encoding, EncodingError> {
+    let encoding = match requested {
+        None => server,
+        Some(name) => Encoding::from_name(name)?,
+    };
+    if !encoding.is_supported() {
+        return Err(EncodingError::UnsupportedEncoding(
+            encoding.name().to_string(),
+        ));
+    }
+    Ok(encoding)
+}
+
+/// Converts bytes received from a client into the server encoding.
+pub fn client_to_server(
+    bytes: &[u8],
+    client: Encoding,
+    server: Encoding,
+) -> Result<Vec<u8>, EncodingError> {
+    convert(bytes, client, server)
+}
+
+/// Converts bytes sent to a client from the server encoding.
+pub fn server_to_client(
+    bytes: &[u8],
+    server: Encoding,
+    client: Encoding,
+) -> Result<Vec<u8>, EncodingError> {
+    convert(bytes, server, client)
 }
 
 /// Returns whether `bytes` is a valid byte sequence in `encoding`.
@@ -985,6 +1169,122 @@ mod tests {
         assert_eq!(
             convert_to_utf8(&[0x61, 0xC3, 0xA9, 0xFF], Encoding::Utf8).unwrap_err(),
             EncodingError::InvalidSequence { offset: 3 }
+        );
+    }
+
+    #[test]
+    fn convert_between_encodings_roundtrips() {
+        let latin1 = [b'c', b'a', b'f', 0xe9];
+        let utf8 = convert(&latin1, Encoding::Latin1, Encoding::Utf8).unwrap();
+        assert_eq!(utf8, "café".as_bytes());
+        assert_eq!(
+            convert(&utf8, Encoding::Utf8, Encoding::Latin1).unwrap(),
+            latin1
+        );
+        assert_eq!(
+            convert(&utf8, Encoding::Utf8, Encoding::Utf8).unwrap(),
+            utf8
+        );
+        assert_eq!(
+            convert(b"abc", Encoding::SqlAscii, Encoding::Utf8).unwrap(),
+            b"abc"
+        );
+    }
+
+    #[test]
+    fn convert_with_equal_encodings_still_validates() {
+        assert_eq!(
+            convert(&[b'a', 0xff], Encoding::Utf8, Encoding::Utf8).unwrap_err(),
+            EncodingError::InvalidSequence { offset: 1 }
+        );
+        assert_eq!(
+            convert(&[0x80], Encoding::Ascii, Encoding::Ascii).unwrap_err(),
+            EncodingError::InvalidSequence { offset: 0 }
+        );
+        assert_eq!(
+            convert(b"abc", Encoding::Ascii, Encoding::Ascii).unwrap(),
+            b"abc"
+        );
+    }
+
+    #[test]
+    fn convert_rejects_unsupported_encodings() {
+        let unsupported = Encoding::Unsupported("EUC_JP");
+        assert_eq!(
+            convert(b"abc", unsupported, Encoding::Utf8).unwrap_err(),
+            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+        );
+        assert_eq!(
+            convert(b"abc", Encoding::Utf8, unsupported).unwrap_err(),
+            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+        );
+    }
+
+    #[test]
+    fn client_encoding_negotiation_uses_the_server_default() {
+        assert_eq!(
+            negotiate_client_encoding(Encoding::Utf8, None).unwrap(),
+            Encoding::Utf8
+        );
+        assert_eq!(
+            negotiate_client_encoding(Encoding::Latin1, None).unwrap(),
+            Encoding::Latin1
+        );
+        assert_eq!(
+            negotiate_client_encoding(Encoding::Utf8, Some("latin1")).unwrap(),
+            Encoding::Latin1
+        );
+        assert_eq!(
+            negotiate_client_encoding(Encoding::Utf8, Some("SQL_ASCII")).unwrap(),
+            Encoding::SqlAscii
+        );
+        assert_eq!(
+            negotiate_client_encoding(Encoding::Utf8, Some("EUC_JP")).unwrap_err(),
+            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+        );
+        assert!(matches!(
+            negotiate_client_encoding(Encoding::Utf8, Some("NOPE")),
+            Err(EncodingError::UnknownEncoding(_))
+        ));
+    }
+
+    #[test]
+    fn client_and_server_direction_helpers() {
+        let client = Encoding::Win1252;
+        let server = Encoding::Utf8;
+        let wire = convert_from_utf8("€", client).unwrap();
+        assert_eq!(
+            client_to_server(&wire, client, server).unwrap(),
+            "€".as_bytes()
+        );
+        assert_eq!(
+            server_to_client("€".as_bytes(), server, client).unwrap(),
+            wire
+        );
+    }
+
+    #[test]
+    fn postgres_messages_match_the_server_wording() {
+        let input = [b'a', 0xff];
+        let error = convert_to_utf8(&input, Encoding::Utf8).unwrap_err();
+        assert_eq!(
+            error.postgres_message(Encoding::Utf8, &input, None),
+            "invalid byte sequence for encoding \"UTF8\": 0xff"
+        );
+
+        let input = [0xe4, 0xb8];
+        let error = convert_to_utf8(&input, Encoding::Utf8).unwrap_err();
+        assert_eq!(
+            error.postgres_message(Encoding::Utf8, &input, None),
+            "invalid byte sequence for encoding \"UTF8\": 0xe4 0xb8"
+        );
+
+        let input = "€".as_bytes();
+        let error = convert_from_utf8("€", Encoding::Latin1).unwrap_err();
+        assert_eq!(
+            error.postgres_message(Encoding::Utf8, input, Some(Encoding::Latin1)),
+            "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" \
+             has no equivalent in encoding \"LATIN1\""
         );
     }
 

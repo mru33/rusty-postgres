@@ -370,6 +370,17 @@ mod tests {
     use crate::{O_CLOEXEC, O_NONBLOCK};
 
     #[test]
+    fn pollfd_layout_matches_the_c_abi() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<PollFd>(), 8);
+        assert_eq!(size_of::<RawPollFd>(), 8);
+        assert_eq!(offset_of!(RawPollFd, fd), 0);
+        assert_eq!(offset_of!(RawPollFd, events), 4);
+        assert_eq!(offset_of!(RawPollFd, revents), 6);
+    }
+
+    #[test]
     fn poll_reports_readiness() {
         let (reader, writer) = pipe2(O_CLOEXEC | O_NONBLOCK).unwrap();
         crate::write_all(writer.as_raw_fd(), b"x").unwrap();

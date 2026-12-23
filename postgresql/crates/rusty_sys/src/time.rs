@@ -132,6 +132,15 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
+    fn timespec_layout_matches_the_c_abi() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<Timespec>(), 16);
+        assert_eq!(offset_of!(Timespec, tv_sec), 0);
+        assert_eq!(offset_of!(Timespec, tv_nsec), 8);
+    }
+
+    #[test]
     fn monotonic_clock_is_ordered() {
         let first = monotonic_now();
         std::thread::sleep(Duration::from_millis(2));
