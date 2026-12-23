@@ -747,50 +747,74 @@ impl Parser {
     fn parse_bracket_term(&mut self, depth: usize) -> Result<CharClass, RegexError> {
         let mut items = Vec::new();
         loop {
-            match self.peek() {
+            let unit = match self.peek() {
                 None => return Err(self.error("unterminated character class")),
                 Some(']') => break,
                 Some('[') if self.peek_at(1) == Some(':') => {
-                    items.push(self.parse_posix_class()?);
+                    ClassUnit::Expr(self.parse_posix_class()?)
                 }
-                Some('[') => {
-                    items.push(self.parse_bracket(depth + 1)?);
+                Some('[') if self.peek_at(1) == Some('.') => {
+                    ClassUnit::Char(self.parse_delimited_class('.', "collating element")?)
                 }
+                Some('[') if self.peek_at(1) == Some('=') => {
+                    ClassUnit::Char(self.parse_delimited_class('=', "equivalence class")?)
+                }
+                Some('[') => ClassUnit::Expr(self.parse_bracket(depth + 1)?),
                 _ if self.at_set_operator() => break,
-                _ => {
-                    let unit = self.parse_class_unit()?;
-                    match unit {
-                        ClassUnit::Expr(expr) => items.push(expr),
-                        ClassUnit::Char(start) => {
-                            let has_range = self.peek() == Some('-')
-                                && self.peek_at(1).is_some()
-                                && self.peek_at(1) != Some(']')
-                                && self.peek_at(1) != Some('-')
-                                && self.peek_at(1) != Some('[');
-                            if has_range {
-                                self.pos += 1;
-                                match self.parse_class_unit()? {
-                                    ClassUnit::Char(end) => {
-                                        if end < start {
-                                            return Err(self.error("invalid character class range"));
-                                        }
-                                        items.push(CharClass::Range(start, end));
-                                    }
-                                    ClassUnit::Expr(expr) => {
-                                        items.push(CharClass::Range(start, start));
-                                        items.push(CharClass::Range('-', '-'));
-                                        items.push(expr);
-                                    }
+                _ => self.parse_class_unit()?,
+            };
+            match unit {
+                ClassUnit::Expr(expr) => items.push(expr),
+                ClassUnit::Char(start) => {
+                    let has_range = self.peek() == Some('-')
+                        && self.peek_at(1).is_some()
+                        && self.peek_at(1) != Some(']')
+                        && self.peek_at(1) != Some('-')
+                        && self.peek_at(1) != Some('[');
+                    if has_range {
+                        self.pos += 1;
+                        match self.parse_class_unit()? {
+                            ClassUnit::Char(end) => {
+                                if end < start {
+                                    return Err(self.error("invalid character class range"));
                                 }
-                            } else {
+                                items.push(CharClass::Range(start, end));
+                            }
+                            ClassUnit::Expr(expr) => {
                                 items.push(CharClass::Range(start, start));
+                                items.push(CharClass::Range('-', '-'));
+                                items.push(expr);
                             }
                         }
+                    } else {
+                        items.push(CharClass::Range(start, start));
                     }
                 }
             }
         }
         Ok(CharClass::Union(items))
+    }
+
+    /// Parse a `[.name.]` collating element or `[=name=]` equivalence class
+    /// inside a bracket expression. Only single-character elements exist in
+    /// the C locale.
+    fn parse_delimited_class(&mut self, delimiter: char, what: &str) -> Result<char, RegexError> {
+        self.pos += 2;
+        let start = self.pos;
+        loop {
+            match self.peek() {
+                None => return Err(self.error(format!("unterminated {what}"))),
+                Some(c) if c == delimiter && self.peek_at(1) == Some(']') => break,
+                Some(_) => self.pos += 1,
+            }
+        }
+        let element: String = self.chars[start..self.pos].iter().collect();
+        self.pos += 2;
+        let mut chars = element.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => Ok(ch),
+            _ => Err(self.error(format!("invalid {what}"))),
+        }
     }
 
     fn parse_posix_class(&mut self) -> Result<CharClass, RegexError> {

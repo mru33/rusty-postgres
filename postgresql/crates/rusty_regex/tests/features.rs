@@ -319,3 +319,18 @@ fn no_panic_with_extended_syntax() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Collating elements and equivalence classes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn collating_elements_and_equivalence_classes() {
+    assert!(matched("[.a.]", "a"));
+    assert!(!matched("[.a.]", "b"));
+    assert!(matched("[=a=]", "a"));
+    assert!(!matched("[=a=]", "b"));
+    assert!(matched("[a-z&&[.b.]]", "b"));
+    assert!(!matched("[a-z&&[.b.]]", "c"));
+    assert!(re("[.x.]").is_match("x"));
+}

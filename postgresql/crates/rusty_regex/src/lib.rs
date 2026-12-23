@@ -63,7 +63,7 @@
 //! combining marks, emoji modifiers, ZWJ sequences and regional indicator
 //! pairs; `\R` matches CRLF as one unit or any single line-break character.
 //!
-//! Not implemented: collating elements and equivalence classes, BRE mode,
+//! Not implemented: BRE mode, multi-character collating elements,
 //! and the partial newline-sensitive modes.
 //!
 //! # Unicode data
