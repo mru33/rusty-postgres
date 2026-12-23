@@ -152,8 +152,10 @@ invalid next OID. Writes are temp file, fsync, rename, directory fsync
    `{<superuser>=UC/<superuser>,=U/<superuser>}`, `pg_toast` 99, and `public`
    2200 owned by `pg_database_owner` with
    `{pg_database_owner=UC/...,=U/...}`.
-5. **Types**: 33 `CORE_TYPES` with PostgreSQL OIDs, then one `_<name>` array
-   type per valid `array_oid`.
+5. **Types**: 70 `CORE_TYPES` with PostgreSQL OIDs and categories, covering
+   every built-in type `rusty_types` implements (numeric, string, date/time,
+   network, geometric, bit-string, range, multirange, OID alias and JSON
+   types), then one `_<name>` array type per valid `array_oid`.
 6. **Core relations**: each `SYSTEM_RELATIONS` entry becomes a
    `RelKind::Table` in `pg_catalog` on the heap access method, `Permanent`,
    attnums `index + 1`, `not_null` from the schema.

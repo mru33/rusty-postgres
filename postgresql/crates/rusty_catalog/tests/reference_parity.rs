@@ -21,7 +21,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusty_catalog::{
-    ACCESS_METHODS, BOOTSTRAP_SUPERUSER, Catalog, CatalogStore, INFORMATION_SCHEMA_NAMESPACE,
+    ACCESS_METHODS, BOOTSTRAP_SUPERUSER, Catalog, CatalogStore, INFORMATION_SCHEMA_NAMESPACE, Oid,
     PG_CATALOG_NAMESPACE, PG_DATABASE_OWNER_ROLE, PG_LANGUAGE_RELATION, PG_SHDESCRIPTION_RELATION,
     PG_TABLESPACE_RELATION, PG_TOAST_NAMESPACE, PUBLIC, PUBLIC_NAMESPACE, Privilege, datum_oid,
 };
@@ -263,6 +263,99 @@ fn template_database_acls_match_postgresql() {
         assert!(acl.has_privilege(BOOTSTRAP_SUPERUSER, Privilege::Temporary));
     }
     assert!(catalog.database("postgres").unwrap().acl.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Core types
+// ---------------------------------------------------------------------------
+
+/// `(oid, typname, typlen, typbyval, typcategory, typarray)` for every built-in
+/// type `rusty_types` defines, captured from PostgreSQL 18's `pg_type`.
+#[test]
+fn core_types_match_postgresql() {
+    let catalog = Catalog::bootstrap().expect("bootstrap catalog");
+    let expected: &[(u32, &str, i16, bool, char, u32)] = &[
+        (16, "bool", 1, true, 'B', 1000),
+        (17, "bytea", -1, false, 'U', 1001),
+        (18, "char", 1, true, 'Z', 1002),
+        (19, "name", 64, false, 'S', 1003),
+        (20, "int8", 8, true, 'N', 1016),
+        (21, "int2", 2, true, 'N', 1005),
+        (22, "int2vector", -1, false, 'A', 1006),
+        (23, "int4", 4, true, 'N', 1007),
+        (24, "regproc", 4, true, 'N', 1008),
+        (25, "text", -1, false, 'S', 1009),
+        (26, "oid", 4, true, 'N', 1028),
+        (27, "tid", 6, false, 'U', 1010),
+        (28, "xid", 4, true, 'U', 1011),
+        (29, "cid", 4, true, 'U', 1012),
+        (30, "oidvector", -1, false, 'A', 1013),
+        (114, "json", -1, false, 'U', 199),
+        (142, "xml", -1, false, 'U', 143),
+        (600, "point", 16, false, 'G', 1017),
+        (601, "lseg", 32, false, 'G', 1018),
+        (602, "path", -1, false, 'G', 1019),
+        (603, "box", 32, false, 'G', 1020),
+        (604, "polygon", -1, false, 'G', 1027),
+        (628, "line", 24, false, 'G', 629),
+        (650, "cidr", -1, false, 'I', 651),
+        (700, "float4", 4, true, 'N', 1021),
+        (701, "float8", 8, true, 'N', 1022),
+        (718, "circle", 24, false, 'G', 719),
+        (774, "macaddr8", 8, false, 'U', 775),
+        (790, "money", 8, true, 'N', 791),
+        (829, "macaddr", 6, false, 'U', 1040),
+        (869, "inet", -1, false, 'I', 1041),
+        (1042, "bpchar", -1, false, 'S', 1014),
+        (1043, "varchar", -1, false, 'S', 1015),
+        (1082, "date", 4, true, 'D', 1182),
+        (1083, "time", 8, true, 'D', 1183),
+        (1114, "timestamp", 8, true, 'D', 1115),
+        (1184, "timestamptz", 8, true, 'D', 1185),
+        (1186, "interval", 16, false, 'T', 1187),
+        (1560, "bit", -1, false, 'V', 1561),
+        (1562, "varbit", -1, false, 'V', 1563),
+        (1700, "numeric", -1, false, 'N', 1231),
+        (2205, "regclass", 4, true, 'N', 2210),
+        (2206, "regtype", 4, true, 'N', 2211),
+        (2950, "uuid", 16, false, 'U', 2951),
+        (3220, "pg_lsn", 8, true, 'U', 3221),
+        (3614, "tsvector", -1, false, 'U', 3643),
+        (3615, "tsquery", -1, false, 'U', 3645),
+        (3802, "jsonb", -1, false, 'U', 3807),
+        (3904, "int4range", -1, false, 'R', 3905),
+        (3906, "numrange", -1, false, 'R', 3907),
+        (3908, "tsrange", -1, false, 'R', 3909),
+        (3910, "tstzrange", -1, false, 'R', 3911),
+        (3912, "daterange", -1, false, 'R', 3913),
+        (3926, "int8range", -1, false, 'R', 3927),
+        (4072, "jsonpath", -1, false, 'U', 4073),
+        (4089, "regnamespace", 4, true, 'N', 4090),
+        (4096, "regrole", 4, true, 'N', 4097),
+        (4451, "int4multirange", -1, false, 'R', 6150),
+        (4532, "nummultirange", -1, false, 'R', 6151),
+        (4533, "tsmultirange", -1, false, 'R', 6152),
+        (4534, "tstzmultirange", -1, false, 'R', 6153),
+        (4535, "datemultirange", -1, false, 'R', 6155),
+        (4536, "int8multirange", -1, false, 'R', 6157),
+        (5069, "xid8", 8, true, 'U', 271),
+    ];
+    for &(oid, name, typlen, typbyval, category, array_oid) in expected {
+        let entry = catalog
+            .type_by_oid(Oid::new(oid))
+            .unwrap_or_else(|_| panic!("missing type {name} ({oid})"));
+        assert_eq!(entry.name, name, "type {oid}");
+        assert_eq!(entry.typlen, typlen, "type {name}");
+        assert_eq!(entry.typbyval, typbyval, "type {name}");
+        assert_eq!(entry.category.code(), category, "type {name}");
+        assert_eq!(entry.array_oid.value(), array_oid, "type {name}");
+
+        let array = catalog
+            .type_by_oid(Oid::new(array_oid))
+            .unwrap_or_else(|_| panic!("missing array type of {name}"));
+        assert_eq!(array.name, format!("_{name}"));
+        assert_eq!(array.element_oid, Oid::new(oid));
+    }
 }
 
 // ---------------------------------------------------------------------------
