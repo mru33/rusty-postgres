@@ -23,6 +23,7 @@
 #![deny(missing_docs)]
 
 pub mod async_io;
+pub mod bench;
 pub mod buffer;
 pub mod checksum;
 pub mod error;
@@ -34,9 +35,11 @@ pub mod smgr;
 pub mod wal;
 
 pub use async_io::{AsyncIo, AsyncIoMode};
+pub use bench::{BenchConfig, BenchReport, ScalingRow, run_benchmarks};
 pub use buffer::{
     BufferId, BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checkpoint, Checksums,
-    MemoryAdviceOutcome, MemoryAdviceReport, PrefetchPolicy, USAGE_MAX,
+    MemoryAdviceOutcome, MemoryAdviceReport, NumaConfig, NumaOutcome, NumaPolicy, NumaReport,
+    PrefetchPolicy, PrefetchStats, USAGE_MAX, mbind_region,
 };
 pub use checksum::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
 pub use error::StorageError;
@@ -49,8 +52,8 @@ pub use page::{
 };
 pub use smgr::{
     AlignedBuffer, CacheAdvice, DIRECT_IO_LENGTH_ALIGNMENT, DIRECT_IO_MEMORY_ALIGNMENT,
-    DIRECT_IO_OFFSET_ALIGNMENT, MappedRelation, O_DIRECT, RELSEG_SIZE, RELSEG_SIZE_BYTES,
-    RelationFile, direct_read, direct_write, fsync_directory,
+    DIRECT_IO_OFFSET_ALIGNMENT, DataFileMode, MappedRelation, O_DIRECT, RELSEG_SIZE,
+    RELSEG_SIZE_BYTES, RelationFile, direct_read, direct_write, fsync_directory,
 };
 pub use wal::{WalSink, WalWriterHandle, decode_full_page_image, encode_full_page_image};
 

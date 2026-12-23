@@ -128,6 +128,7 @@ fn scan(relation_oid: Oid, rte: usize, schema: &[PlanColumn]) -> Plan {
         relation_name: "r".into(),
         relation_oid,
         filter: None,
+        parallel_aware: false,
         schema: schema.to_vec(),
         stats: stats(),
     })
@@ -355,6 +356,8 @@ fn setop(
     let plan = Plan::SetOp(SetOpPlan {
         op,
         all,
+        strategy: rusty_planner::plan::SetOpStrategy::Hash,
+        pathkeys: Vec::new(),
         left: Box::new(int_values(left, "k")),
         right: Box::new(int_values(right, "k")),
         schema: vec![column("k", OID_INT4)],
@@ -431,6 +434,8 @@ fn set_operation_is_batch_size_invariant() {
     let plan = Plan::SetOp(SetOpPlan {
         op: SetOperationKind::Union,
         all: true,
+        strategy: rusty_planner::plan::SetOpStrategy::Hash,
+        pathkeys: Vec::new(),
         left: Box::new(int_values(&[Some(1), Some(1), Some(2)], "k")),
         right: Box::new(int_values(&[Some(1), Some(3)], "k")),
         schema: vec![column("k", OID_INT4)],
@@ -502,15 +507,16 @@ fn gather_runs_children_sequentially() {
 }
 
 #[test]
-fn lock_rows_reports_feature_not_supported() {
+fn lock_rows_acquires_rows() {
     let executor = executor();
     let mut node = executor
         .lock_rows(&scan(main_oid(), 1, &main_schema()))
         .unwrap();
-    match node.next_batch() {
-        Some(Err(error)) => assert_eq!(error.sqlstate(), "0A000"),
-        other => panic!("expected unsupported, got {other:?}"),
+    let mut rows = 0;
+    while let Some(batch) = node.next_batch() {
+        rows += batch.unwrap().len();
     }
+    assert_eq!(rows, 5);
 }
 
 #[test]

@@ -1,12 +1,28 @@
 //! Miscellaneous functions: `format`, `to_char`, `pg_typeof` and NULL
 //! counting.
 
+use std::f64::consts::PI;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_INT4, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP};
+use rusty_types::oid::{
+    OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP,
+};
 
 use crate::error::FuncError;
+use crate::function::{FunctionKind, Implementation, Volatility};
 use crate::registry::{OID_ANY, Registry, scalar};
 use crate::text::{quote_identifier, quote_literal_text};
+
+/// `void`, the result type of `setseed`.
+const OID_VOID: u32 = 2278;
+
+/// Maximum number of values a stub series will materialize.
+const MAX_SERIES: usize = 1_000_000;
+
+/// State of the deterministic pseudo-random generator.
+static RANDOM_STATE: Mutex<Option<u64>> = Mutex::new(None);
 
 /// Registers the miscellaneous functions.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
@@ -57,6 +73,45 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT4,
         false,
         num_nonnulls,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_INT4, OID_INT4],
+        OID_INT4_ARRAY,
+        true,
+        generate_series,
+    )?;
+    scalar(
+        registry,
+        "generate_series",
+        &[OID_INT4, OID_INT4, OID_INT4],
+        OID_INT4_ARRAY,
+        true,
+        generate_series,
+    )?;
+    for (name, function) in [
+        ("random", random as crate::function::ScalarFn),
+        ("random_normal", random_normal),
+    ] {
+        registry.register_builtin(
+            name,
+            &[],
+            OID_FLOAT8,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
+    registry.register_builtin(
+        "setseed",
+        &[OID_FLOAT8],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(setseed),
     )?;
     Ok(())
 }
@@ -308,4 +363,103 @@ fn num_nonnulls(args: &[Datum]) -> Result<Datum, FuncError> {
     i32::try_from(count)
         .map(Datum::Int4)
         .map_err(|_| FuncError::Overflow)
+}
+
+/// Extracts an `int4` argument.
+fn int4_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// `generate_series(start, stop [, step])`.
+///
+/// The registry has no row protocol, so the whole series is returned as an
+/// `int4[]`.
+fn generate_series(args: &[Datum]) -> Result<Datum, FuncError> {
+    let start = i64::from(int4_arg(args, 0)?);
+    let stop = i64::from(int4_arg(args, 1)?);
+    let step = match args.get(2) {
+        None => 1,
+        Some(Datum::Int4(step)) => i64::from(*step),
+        Some(Datum::Null) => return Ok(Datum::Null),
+        Some(other) => return Err(wrong_type("integer", Some(other))),
+    };
+    if step == 0 {
+        return Err(FuncError::InvalidArgument(
+            "step size cannot equal zero".into(),
+        ));
+    }
+    let mut values = Vec::new();
+    let mut current = start;
+    while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
+        if values.len() >= MAX_SERIES {
+            return Err(FuncError::InvalidArgument(
+                "generate_series result is too large".into(),
+            ));
+        }
+        values.push(Datum::Int4(current as i32));
+        match current.checked_add(step) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(Datum::Array(values))
+}
+
+/// Returns the next uniformly distributed value in `[0, 1)`.
+fn next_random_unit() -> f64 {
+    let mut guard = RANDOM_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = guard.get_or_insert_with(initial_seed);
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let value = *state >> 11;
+    value as f64 / (1_u64 << 53) as f64
+}
+
+/// Seeds the generator from the clock on first use.
+fn initial_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos ^ 0x9E37_79B9_7F4A_7C15) | 1
+}
+
+/// `random()`: a `float8` in `[0, 1)`.
+fn random(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Float8(next_random_unit()))
+}
+
+/// `random_normal()`: a standard normal `float8` using the Box-Muller
+/// transform.
+fn random_normal(_: &[Datum]) -> Result<Datum, FuncError> {
+    let first = next_random_unit().max(f64::MIN_POSITIVE);
+    let second = next_random_unit();
+    let value = (-2.0 * first.ln()).sqrt() * (2.0 * PI * second).cos();
+    Ok(Datum::Float8(value))
+}
+
+/// `setseed(float8)`: seeds the generator, making `random()` reproducible.
+fn setseed(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seed = match args.first() {
+        Some(Datum::Float8(value)) => *value,
+        Some(Datum::Int4(value)) => f64::from(*value),
+        other => return Err(wrong_type("double precision", other)),
+    };
+    if !seed.is_finite() {
+        return Err(FuncError::InvalidArgument(
+            "setseed parameter must be finite".into(),
+        ));
+    }
+    let bits = seed.to_bits() ^ 0x9E37_79B9_7F4A_7C15;
+    let mut guard = RANDOM_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(if bits == 0 { 1 } else { bits });
+    Ok(Datum::Null)
 }

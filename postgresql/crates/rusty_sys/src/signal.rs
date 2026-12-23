@@ -6,7 +6,7 @@
 //! up and reacts to [`signal_pending`] or the pipe.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -30,6 +30,14 @@ pub const SIG_BLOCK: CInt = 0;
 pub const SIG_UNBLOCK: CInt = 1;
 /// `SIG_SETMASK`
 pub const SIG_SETMASK: CInt = 2;
+/// `SFD_CLOEXEC`
+pub const SFD_CLOEXEC: CInt = crate::O_CLOEXEC;
+/// `SFD_NONBLOCK`
+pub const SFD_NONBLOCK: CInt = crate::O_NONBLOCK;
+/// Size of the kernel's `signalfd_siginfo`.
+const SIGNALFD_SIGINFO_SIZE: usize = 128;
+/// Bytes needed to decode the exposed `signalfd_siginfo` fields.
+const SIGNALFD_MIN_SIZE: usize = 20;
 
 /// Signals whose flags this module can track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +69,8 @@ impl Signal {
         }
     }
 
-    fn from_number(number: CInt) -> Option<Self> {
+    /// Maps a C signal number to the enum, when this crate names it.
+    pub fn from_number(number: CInt) -> Option<Self> {
         match number {
             SIGHUP => Some(Self::Hup),
             SIGINT => Some(Self::Int),
@@ -203,6 +212,9 @@ mod ffi {
         pub(super) fn sigaction(sig: CInt, act: *const SigAction, old: *mut SigAction) -> CInt;
         pub(super) fn sigprocmask(how: CInt, set: *const SigMask, old: *mut SigMask) -> CInt;
         pub(super) fn raise(sig: CInt) -> CInt;
+        pub(super) fn kill(pid: CInt, sig: CInt) -> CInt;
+        pub(super) fn signalfd(fd: CInt, mask: *const SigMask, flags: CInt) -> CInt;
+        pub(super) fn read(fd: CInt, buf: *mut core::ffi::c_void, count: usize) -> isize;
         pub(super) fn write(fd: CInt, buf: *const core::ffi::c_void, count: usize) -> isize;
     }
 }
@@ -315,6 +327,119 @@ pub fn raise(signal: Signal) -> io::Result<()> {
     }
 }
 
+/// Sends `signal` to process `pid`.
+pub fn kill(pid: CInt, signal: Signal) -> io::Result<()> {
+    // SAFETY: kill has no memory-safety preconditions.
+    if unsafe { ffi::kill(pid, signal.number()) } < 0 {
+        Err(last_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The conventional name of `signal`, for example `SIGTERM`.
+pub fn signal_name(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Hup => "SIGHUP",
+        Signal::Int => "SIGINT",
+        Signal::Pipe => "SIGPIPE",
+        Signal::Term => "SIGTERM",
+        Signal::Usr1 => "SIGUSR1",
+        Signal::Usr2 => "SIGUSR2",
+    }
+}
+
+/// Information about a signal read from a [`Signalfd`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalfdInfo {
+    /// Signal number.
+    pub signal: u32,
+    /// Signal code (`SI_USER`, `SI_QUEUE`, …).
+    pub code: i32,
+    /// Sending process id, when the kernel reports one.
+    pub pid: u32,
+    /// Sending user id, when the kernel reports one.
+    pub uid: u32,
+}
+
+/// A descriptor that reads pending blocked signals.
+///
+/// Signals must be blocked in the thread for the kernel to queue them for the
+/// descriptor instead of delivering them normally.
+pub struct Signalfd {
+    fd: OwnedFd,
+}
+
+impl Signalfd {
+    /// Creates a close-on-exec descriptor for the signals in `mask`.
+    pub fn new(mask: &SigMask) -> io::Result<Self> {
+        Self::with_flags(mask, SFD_CLOEXEC)
+    }
+
+    /// Creates a non-blocking descriptor for the signals in `mask`.
+    pub fn nonblocking(mask: &SigMask) -> io::Result<Self> {
+        Self::with_flags(mask, SFD_CLOEXEC | SFD_NONBLOCK)
+    }
+
+    fn with_flags(mask: &SigMask, flags: CInt) -> io::Result<Self> {
+        // SAFETY: mask is a live sigset_t, and -1 asks the kernel to create a
+        // new descriptor instead of replacing an existing one.
+        let fd = unsafe { ffi::signalfd(-1, mask, flags) };
+        if fd < 0 {
+            return Err(last_error());
+        }
+        // SAFETY: fd is a fresh descriptor owned by us.
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    /// Reads one pending signal, blocking until one is available.
+    pub fn read(&self) -> io::Result<SignalfdInfo> {
+        let mut buf = [0u8; SIGNALFD_SIGINFO_SIZE];
+        loop {
+            // SAFETY: buf is writable for buf.len() bytes.
+            let n = unsafe { ffi::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = last_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if (n as usize) < SIGNALFD_MIN_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short signalfd read",
+                ));
+            }
+            let word = |offset: usize| -> [u8; 4] {
+                let mut out = [0u8; 4];
+                out.copy_from_slice(&buf[offset..offset + 4]);
+                out
+            };
+            return Ok(SignalfdInfo {
+                signal: u32::from_ne_bytes(word(0)),
+                code: i32::from_ne_bytes(word(8)),
+                pid: u32::from_ne_bytes(word(12)),
+                uid: u32::from_ne_bytes(word(16)),
+            });
+        }
+    }
+}
+
+impl AsRawFd for Signalfd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl AsFd for Signalfd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 /// Installed signal handlers plus the self-pipe they wake.
 pub struct SignalWatch {
     reader: OwnedFd,
@@ -418,5 +543,28 @@ mod tests {
             1
         );
         watch.drain().unwrap();
+    }
+
+    #[test]
+    fn signalfd_receives_a_blocked_signal() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let blocked = block_signals(&[Signal::Usr2]).unwrap();
+        let fd = Signalfd::new(&SigMask::of(&[Signal::Usr2])).unwrap();
+        raise(Signal::Usr2).unwrap();
+        let info = fd.read().unwrap();
+        assert_eq!(info.signal, SIGUSR2 as u32);
+        assert_eq!(info.pid, std::process::id());
+        drop(fd);
+        drop(blocked);
+    }
+
+    #[test]
+    fn signal_names_are_stable() {
+        assert_eq!(signal_name(Signal::Term), "SIGTERM");
+        assert_eq!(signal_name(Signal::Usr1), "SIGUSR1");
+        assert_eq!(Signal::from_number(SIGTERM), Some(Signal::Term));
+        assert_eq!(Signal::from_number(9999), None);
     }
 }

@@ -35,11 +35,15 @@ struct Frag {
 
 struct Compiler {
     insts: Vec<Inst>,
+    next_id: u32,
 }
 
 /// Compile an expression into a program.
 pub(crate) fn compile(ast: &Ast, groups: u32) -> Result<Program, RegexError> {
-    let mut compiler = Compiler { insts: Vec::new() };
+    let mut compiler = Compiler {
+        insts: Vec::new(),
+        next_id: 0,
+    };
     let open = compiler.emit(Inst::Save {
         slot: 0,
         next: usize::MAX,
@@ -65,10 +69,19 @@ pub(crate) fn compile(ast: &Ast, groups: u32) -> Result<Program, RegexError> {
         }],
         matched,
     );
+    let prefix = literal_prefix(&compiler.insts, open);
+    let first = first_set(&compiler.insts, open);
+    let has_backref = compiler
+        .insts
+        .iter()
+        .any(|inst| matches!(inst, Inst::Backref { .. }));
     Ok(Program {
         insts: compiler.insts,
         start: open,
         groups: groups as usize,
+        prefix,
+        first,
+        has_backref,
     })
 }
 
@@ -88,7 +101,10 @@ impl Compiler {
                 (Inst::Char { next, .. }, Slot::Next)
                 | (Inst::Save { next, .. }, Slot::Next)
                 | (Inst::Assert { next, .. }, Slot::Next)
-                | (Inst::Backref { next, .. }, Slot::Next) => *next = target,
+                | (Inst::Backref { next, .. }, Slot::Next)
+                | (Inst::Look { next, .. }, Slot::Next)
+                | (Inst::AtomicEnter { next, .. }, Slot::Next)
+                | (Inst::AtomicExit { next, .. }, Slot::Next) => *next = target,
                 (Inst::Jmp { target: jump }, Slot::Next) => *jump = target,
                 (Inst::Split { first, .. }, Slot::First) => *first = target,
                 (Inst::Split { second, .. }, Slot::Second) => *second = target,
@@ -208,6 +224,70 @@ impl Compiler {
                 max,
                 greedy,
             } => self.repeat(node, *min, *max, *greedy, depth),
+            Ast::Look { positive, node } => {
+                let id = self.next_id;
+                self.next_id += 1;
+                let enter = self.emit(Inst::Look {
+                    positive: *positive,
+                    body: usize::MAX,
+                    end: usize::MAX,
+                    next: usize::MAX,
+                    id,
+                    captures: false,
+                })?;
+                let body = self.node(node, depth + 1)?;
+                let end = self.emit(Inst::LookEnd)?;
+                self.patch(&body.holes, end);
+                let captures = self.insts[body.start..end]
+                    .iter()
+                    .any(|inst| matches!(inst, Inst::Save { .. }));
+                if let Inst::Look {
+                    body: body_start,
+                    end: end_pc,
+                    captures: capture_flag,
+                    ..
+                } = &mut self.insts[enter]
+                {
+                    *body_start = body.start;
+                    *end_pc = end;
+                    *capture_flag = captures;
+                }
+                Ok(Frag {
+                    start: enter,
+                    holes: vec![Hole {
+                        inst: enter,
+                        slot: Slot::Next,
+                    }],
+                })
+            }
+            Ast::Atomic(node) => {
+                let id = self.next_id;
+                self.next_id += 1;
+                let enter = self.emit(Inst::AtomicEnter {
+                    group: id,
+                    next: usize::MAX,
+                })?;
+                let body = self.node(node, depth + 1)?;
+                let exit = self.emit(Inst::AtomicExit {
+                    group: id,
+                    next: usize::MAX,
+                })?;
+                self.patch(&body.holes, exit);
+                self.patch(
+                    &[Hole {
+                        inst: enter,
+                        slot: Slot::Next,
+                    }],
+                    body.start,
+                );
+                Ok(Frag {
+                    start: enter,
+                    holes: vec![Hole {
+                        inst: exit,
+                        slot: Slot::Next,
+                    }],
+                })
+            }
             Ast::Backref(group) => {
                 let inst = self.emit(Inst::Backref {
                     group: *group,
@@ -352,5 +432,75 @@ impl Compiler {
             start: split,
             holes,
         })
+    }
+}
+
+/// Extract a mandatory literal prefix by walking the linear start of the
+/// program. Branches stop the walk, so the result is always required.
+fn literal_prefix(insts: &[Inst], start: usize) -> Option<(Vec<char>, bool)> {
+    let mut chars = Vec::new();
+    let mut case_insensitive = false;
+    let mut seen = vec![false; insts.len()];
+    let mut pc = start;
+    loop {
+        if seen[pc] {
+            break;
+        }
+        seen[pc] = true;
+        match &insts[pc] {
+            Inst::Save { next, .. } | Inst::Assert { next, .. } => pc = *next,
+            Inst::Jmp { target } => pc = *target,
+            Inst::Char {
+                matcher:
+                    Matcher::Literal {
+                        ch,
+                        case_insensitive: flag,
+                    },
+                next,
+            } => {
+                case_insensitive |= *flag;
+                chars.push(*ch);
+                pc = *next;
+            }
+            _ => break,
+        }
+    }
+    if chars.is_empty() {
+        None
+    } else {
+        Some((chars, case_insensitive))
+    }
+}
+
+/// Collect the character tests that can begin a match. Returns None when an
+/// empty match is possible or the first instruction is a backreference, in
+/// which case no filtering is safe.
+fn first_set(insts: &[Inst], start: usize) -> Option<Vec<Matcher>> {
+    let mut result = Vec::new();
+    let mut seen = vec![false; insts.len()];
+    let mut stack = vec![start];
+    while let Some(pc) = stack.pop() {
+        if seen[pc] {
+            continue;
+        }
+        seen[pc] = true;
+        match &insts[pc] {
+            Inst::Char { matcher, .. } => result.push(matcher.clone()),
+            Inst::Split { first, second } => {
+                stack.push(*first);
+                stack.push(*second);
+            }
+            Inst::Jmp { target } => stack.push(*target),
+            Inst::Save { next, .. } | Inst::Assert { next, .. } => stack.push(*next),
+            Inst::Look { next, .. }
+            | Inst::AtomicEnter { next, .. }
+            | Inst::AtomicExit { next, .. } => stack.push(*next),
+            Inst::Match | Inst::Backref { .. } | Inst::LookEnd => return None,
+        }
+    }
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
     }
 }

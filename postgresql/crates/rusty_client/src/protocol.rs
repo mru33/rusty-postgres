@@ -854,7 +854,10 @@ pub(crate) fn sasl_initial_response(mechanism: &str, data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use rusty_pgwire::{FrontendMessage, StatementTarget as PgTarget, read_frontend_message};
+    use rusty_pgwire::{
+        BindMessage, CloseMessage, DescribeMessage, ExecuteMessage, FrontendMessage, ParseMessage,
+        StatementTarget as PgTarget, read_frontend_message,
+    };
 
     use super::*;
 
@@ -863,11 +866,11 @@ mod tests {
         let bytes = parse("stmt", "SELECT $1", &[23]);
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Parse {
+            FrontendMessage::Parse(ParseMessage {
                 name: "stmt".to_owned(),
                 query: "SELECT $1".to_owned(),
                 parameter_types: vec![23],
-            }
+            })
         );
     }
 
@@ -876,28 +879,28 @@ mod tests {
         let bytes = describe(StatementTarget::Portal, "p");
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Describe {
+            FrontendMessage::Describe(DescribeMessage {
                 target: PgTarget::Portal,
                 name: "p".to_owned(),
-            }
+            })
         );
 
         let bytes = execute("p", 0);
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Execute {
+            FrontendMessage::Execute(ExecuteMessage {
                 portal: "p".to_owned(),
                 max_rows: 0,
-            }
+            })
         );
 
         let bytes = close(StatementTarget::Statement, "s");
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Close {
+            FrontendMessage::Close(CloseMessage {
                 target: PgTarget::Statement,
                 name: "s".to_owned(),
-            }
+            })
         );
     }
 
@@ -923,9 +926,13 @@ mod tests {
 
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Bind {
-                payload: expected_payload.to_vec(),
-            }
+            FrontendMessage::Bind(BindMessage {
+                portal: "p".to_owned(),
+                statement: "s".to_owned(),
+                parameter_formats: Vec::new(),
+                parameters: vec![Some(b"42".to_vec()), None, Some(b"hi".to_vec())],
+                result_formats: Vec::new(),
+            })
         );
     }
 

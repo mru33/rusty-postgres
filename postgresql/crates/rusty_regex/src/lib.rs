@@ -14,6 +14,8 @@
 //!
 //! # Supported syntax
 //!
+//! The engine implements an extended regular expression (ARE) subset:
+//!
 //! - Literals; `.`; anchors `^` and `$`.
 //! - Bracket expressions: `[a-z]`, `[^...]`, POSIX classes such as
 //!   `[[:alpha:]]`, nested brackets, and the set operators `&&`
@@ -26,15 +28,33 @@
 //!   `\a`, `\e`, word boundaries `\b`, `\B`, `\y`, `\Y`, word starts and ends
 //!   `\m`, `\M`, and backreferences `\1`..`\9`.
 //! - Alternation `|`, groups `(...)`, non-capturing groups `(?:...)`, named
-//!   groups `(?<name>...)` and `(?P<name>...)`, comments `(?#...)`.
-//! - Quantifiers `* + ? {m} {m,} {m,n}`, greedy and lazy (`*?`, `+?`, `??`,
-//!   `{m,n}?`).
+//!   groups `(?<name>...)` and `(?P<name>...)`, comments `(?#...)`, atomic
+//!   groups `(?>...)`, and lookahead constraints `(?=...)` and `(?!...)`.
+//! - Quantifiers `* + ? {m} {m,} {m,n}`, greedy, lazy (`*?`, `+?`, `??`,
+//!   `{m,n}?`) and possessive (`*+`, `++`, `?+`, `{m,n}+`).
 //! - Embedded options `(?i)`, `(?c)`, `(?n)`, `(?m)`, `(?s)`, `(?x)`, `(?q)`
 //!   and their `(?flag:...)` scoped forms, plus [`Regex::new_with_flags`].
 //!   `n` and `m` enable newline-sensitive matching (`.` and `[^...]` stop at
 //!   newline, and `^`/`$` match at line boundaries); `s` disables it. `x`
 //!   ignores whitespace and `#` comments outside bracket expressions, and
 //!   `q` quotes everything up to `\E`.
+//!
+//! # Matching semantics
+//!
+//! Possessive quantifiers are atomic groups around a greedy quantifier. An
+//! atomic group commits to its preferred match: once a path leaves the
+//! group, lower-priority alternatives still inside it are discarded. A
+//! lookahead runs its body as a nested anchored search at the current
+//! position and does not consume input; results are memoized per position
+//! when the body has no capture groups. Backreferences schedule a thread at
+//! the position where the referenced text ends. Capture selection for them is
+//! exact in the common leftmost-first cases; when several paths reach the
+//! same backreference at the same position with different captures, the
+//! highest-priority path wins, and ambiguous priority orderings may differ
+//! from a backtracking engine.
+//!
+//! Not implemented: lookbehind, collating elements and equivalence classes,
+//! BRE mode, and the partial newline-sensitive modes.
 //!
 //! # Unicode data
 //!

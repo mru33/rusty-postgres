@@ -661,6 +661,7 @@ fn footer_roundtrip_and_checksum() {
                     max: Some(ZoneValue::Int(9)),
                 },
                 bloom: None,
+                token_index: None,
             }],
         }],
         delete_vector,

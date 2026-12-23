@@ -326,6 +326,654 @@ pub fn copy_binary_trailer() -> Vec<u8> {
     (-1i16).to_be_bytes().to_vec()
 }
 
+/// Textual COPY format used by [`CopyRowReader`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyTextFormat {
+    /// PostgreSQL text COPY: backslash escapes, tab delimiter.
+    Text,
+    /// PostgreSQL CSV COPY: quote doubling, comma delimiter.
+    Csv,
+}
+
+/// Configuration for [`CopyRowReader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyTextOptions {
+    /// Field delimiter.
+    pub delimiter: u8,
+    /// Quote character used by CSV.
+    pub quote: u8,
+    /// Escape character used by text COPY.
+    pub escape: u8,
+    /// Byte sequence that represents SQL `NULL` in text COPY.
+    pub null_marker: Vec<u8>,
+    /// Whether the first row is a header to skip.
+    pub header: bool,
+    /// Maximum bytes buffered for one row before failing.
+    pub max_row_len: usize,
+}
+
+impl CopyTextOptions {
+    /// Options for PostgreSQL text COPY.
+    pub fn text() -> Self {
+        Self {
+            delimiter: b'\t',
+            quote: b'"',
+            escape: b'\\',
+            null_marker: b"\\N".to_vec(),
+            header: false,
+            max_row_len: crate::frontend::DEFAULT_MAX_MESSAGE_LEN,
+        }
+    }
+
+    /// Options for PostgreSQL CSV COPY.
+    pub fn csv() -> Self {
+        Self {
+            delimiter: b',',
+            quote: b'"',
+            escape: b'"',
+            null_marker: Vec::new(),
+            header: false,
+            max_row_len: crate::frontend::DEFAULT_MAX_MESSAGE_LEN,
+        }
+    }
+}
+
+/// Reads COPY rows from a stream of `CopyData` messages.
+///
+/// Text and CSV data may be split across chunks at any byte, including inside
+/// a quoted field, so the reader buffers partial rows up to
+/// [`CopyTextOptions::max_row_len`].
+#[derive(Debug)]
+pub struct CopyRowReader<R: Read> {
+    source: CopySource<R>,
+    format: CopyTextFormat,
+    options: CopyTextOptions,
+    header_pending: bool,
+}
+
+impl<R: Read> CopyRowReader<R> {
+    /// Creates a row reader with an explicit format and options.
+    pub fn new(
+        inner: R,
+        max_message_len: usize,
+        format: CopyTextFormat,
+        options: CopyTextOptions,
+    ) -> Self {
+        let header_pending = options.header;
+        Self {
+            source: CopySource::new(inner, max_message_len),
+            format,
+            options,
+            header_pending,
+        }
+    }
+
+    /// Creates a text COPY row reader.
+    pub fn new_text(inner: R, max_message_len: usize, options: CopyTextOptions) -> Self {
+        Self::new(inner, max_message_len, CopyTextFormat::Text, options)
+    }
+
+    /// Creates a CSV COPY row reader.
+    pub fn new_csv(inner: R, max_message_len: usize, options: CopyTextOptions) -> Self {
+        Self::new(inner, max_message_len, CopyTextFormat::Csv, options)
+    }
+
+    /// Reads the next row, or `None` after `CopyDone`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgWireError::TooLarge`] when a row exceeds
+    /// [`CopyTextOptions::max_row_len`], [`PgWireError::Protocol`] for
+    /// malformed COPY data or a client `CopyFail`, and [`PgWireError::Io`]
+    /// for I/O failures.
+    pub fn next_row(&mut self) -> Result<Option<Vec<Option<Vec<u8>>>>, PgWireError> {
+        loop {
+            if self.source.is_eof() && self.source.available().is_empty() {
+                return Ok(None);
+            }
+            let eof = self.source.is_eof();
+            let parsed = match self.format {
+                CopyTextFormat::Text => {
+                    parse_text_row(self.source.available(), eof, &self.options)?
+                }
+                CopyTextFormat::Csv => parse_csv_row(self.source.available(), eof, &self.options)?,
+            };
+            match parsed {
+                RowParse::Row(row, consumed) => {
+                    self.source.consume(consumed);
+                    if self.header_pending {
+                        self.header_pending = false;
+                        continue;
+                    }
+                    return Ok(Some(row));
+                }
+                RowParse::NeedMore => {
+                    let len = self.source.available().len();
+                    if len > self.options.max_row_len {
+                        return Err(PgWireError::TooLarge {
+                            len,
+                            max: self.options.max_row_len,
+                        });
+                    }
+                    self.source.fill()?;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` once the peer sent `CopyDone`.
+    pub fn is_finished(&self) -> bool {
+        self.source.is_eof()
+    }
+}
+
+/// Reads binary COPY rows from a stream of `CopyData` messages.
+#[derive(Debug)]
+pub struct CopyBinaryReader<R: Read> {
+    source: CopySource<R>,
+    max_row_len: usize,
+    header_read: bool,
+    finished: bool,
+    flags: i32,
+}
+
+/// Header flag indicating that each binary COPY row carries an OID.
+const COPY_BINARY_FLAG_OIDS: i32 = 0x0001_0000;
+
+impl<R: Read> CopyBinaryReader<R> {
+    /// Creates a binary COPY reader.
+    ///
+    /// `max_row_len` bounds the bytes buffered for one row.
+    pub fn new(inner: R, max_message_len: usize, max_row_len: usize) -> Self {
+        Self {
+            source: CopySource::new(inner, max_message_len),
+            max_row_len,
+            header_read: false,
+            finished: false,
+            flags: 0,
+        }
+    }
+
+    /// Reads the next row, or `None` after the binary trailer.
+    ///
+    /// The 19-byte signature and flags header is consumed on the first call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgWireError::TooLarge`] when a row exceeds `max_row_len`,
+    /// [`PgWireError::Protocol`] for a bad signature, negative counts or
+    /// truncated data, and [`PgWireError::Io`] for I/O failures.
+    pub fn next_row(&mut self) -> Result<Option<Vec<Option<Vec<u8>>>>, PgWireError> {
+        if self.finished {
+            return Ok(None);
+        }
+        if !self.header_read {
+            self.ensure(19)?;
+            let data = self.source.available();
+            if &data[..COPY_BINARY_SIGNATURE.len()] != COPY_BINARY_SIGNATURE {
+                return Err(PgWireError::Protocol("invalid binary COPY signature"));
+            }
+            let flags = i32::from_be_bytes(
+                data[11..15]
+                    .try_into()
+                    .map_err(|_| PgWireError::Protocol("truncated binary COPY header"))?,
+            );
+            if flags & !COPY_BINARY_FLAG_OIDS != 0 {
+                return Err(PgWireError::Protocol("unsupported binary COPY flags"));
+            }
+            let extension_len = i32::from_be_bytes(
+                data[15..19]
+                    .try_into()
+                    .map_err(|_| PgWireError::Protocol("truncated binary COPY header"))?,
+            );
+            if extension_len < 0 {
+                return Err(PgWireError::Protocol(
+                    "negative binary COPY extension length",
+                ));
+            }
+            let total =
+                19usize
+                    .checked_add(extension_len as usize)
+                    .ok_or(PgWireError::TooLarge {
+                        len: usize::MAX,
+                        max: self.max_row_len,
+                    })?;
+            self.ensure(total)?;
+            self.source.consume(total);
+            self.flags = flags;
+            self.header_read = true;
+        }
+
+        if self.flags & COPY_BINARY_FLAG_OIDS != 0 {
+            self.ensure(4)?;
+            self.source.consume(4);
+        }
+
+        self.ensure(2)?;
+        let count = i16::from_be_bytes(
+            self.source.available()[..2]
+                .try_into()
+                .map_err(|_| PgWireError::Protocol("truncated binary COPY row"))?,
+        );
+        self.source.consume(2);
+        if count == -1 {
+            self.finished = true;
+            return Ok(None);
+        }
+        if count < 0 {
+            return Err(PgWireError::Protocol("negative binary COPY field count"));
+        }
+        if count as usize > self.max_row_len / 4 {
+            return Err(PgWireError::TooLarge {
+                len: count as usize * 4,
+                max: self.max_row_len,
+            });
+        }
+
+        let mut fields = Vec::with_capacity((count as usize).min(64));
+        let mut row_len = 0usize;
+        for _ in 0..count {
+            self.ensure(4)?;
+            let len = i32::from_be_bytes(
+                self.source.available()[..4]
+                    .try_into()
+                    .map_err(|_| PgWireError::Protocol("truncated binary COPY field"))?,
+            );
+            self.source.consume(4);
+            if len == -1 {
+                fields.push(None);
+                continue;
+            }
+            if len < 0 {
+                return Err(PgWireError::Protocol("invalid binary COPY field length"));
+            }
+            let len = len as usize;
+            row_len = row_len.saturating_add(4).saturating_add(len);
+            if row_len > self.max_row_len {
+                return Err(PgWireError::TooLarge {
+                    len: row_len,
+                    max: self.max_row_len,
+                });
+            }
+            self.ensure(len)?;
+            fields.push(Some(self.source.available()[..len].to_vec()));
+            self.source.consume(len);
+        }
+        Ok(Some(fields))
+    }
+
+    /// Returns `true` after the binary trailer was read.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Returns the header flags, or `0` before the header is read.
+    pub fn flags(&self) -> i32 {
+        self.flags
+    }
+
+    fn ensure(&mut self, needed: usize) -> Result<(), PgWireError> {
+        if needed > self.max_row_len {
+            return Err(PgWireError::TooLarge {
+                len: needed,
+                max: self.max_row_len,
+            });
+        }
+        loop {
+            if self.source.available().len() >= needed {
+                return Ok(());
+            }
+            if self.source.available().len() > self.max_row_len {
+                return Err(PgWireError::TooLarge {
+                    len: self.source.available().len(),
+                    max: self.max_row_len,
+                });
+            }
+            if !self.source.fill()? {
+                return Err(PgWireError::Protocol("truncated binary COPY data"));
+            }
+        }
+    }
+}
+
+/// Buffered `CopyData` source shared by the row readers.
+#[derive(Debug)]
+struct CopySource<R: Read> {
+    reader: CopyReader<R>,
+    buffer: Vec<u8>,
+    start: usize,
+    eof: bool,
+}
+
+impl<R: Read> CopySource<R> {
+    fn new(inner: R, max_message_len: usize) -> Self {
+        Self {
+            reader: CopyReader::new(inner, max_message_len),
+            buffer: Vec::new(),
+            start: 0,
+            eof: false,
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.buffer[self.start..]
+    }
+
+    fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    /// Fetches another `CopyData` chunk, returning `false` at end of stream.
+    fn fill(&mut self) -> Result<bool, PgWireError> {
+        if self.eof {
+            return Ok(false);
+        }
+        match self.reader.next_chunk()? {
+            CopyChunk::Data(data) => {
+                self.buffer.extend_from_slice(&data);
+                Ok(true)
+            }
+            CopyChunk::Done => {
+                self.eof = true;
+                Ok(false)
+            }
+            CopyChunk::Fail(_) => {
+                self.eof = true;
+                Err(PgWireError::Protocol("COPY aborted by peer"))
+            }
+        }
+    }
+
+    fn consume(&mut self, len: usize) {
+        self.start = self.start.saturating_add(len).min(self.buffer.len());
+        if self.start > 8192 || self.start == self.buffer.len() {
+            self.buffer.drain(..self.start);
+            self.start = 0;
+        }
+    }
+}
+
+enum RowParse {
+    Row(Vec<Option<Vec<u8>>>, usize),
+    NeedMore,
+}
+
+fn parse_text_row(
+    data: &[u8],
+    eof: bool,
+    options: &CopyTextOptions,
+) -> Result<RowParse, PgWireError> {
+    let mut fields = Vec::new();
+    let mut field = Vec::new();
+    let mut field_started = false;
+    let mut field_is_null = false;
+    let mut index = 0;
+    while index < data.len() {
+        if !field_started && !options.null_marker.is_empty() {
+            let rest = &data[index..];
+            if rest.starts_with(&options.null_marker) {
+                let after = index + options.null_marker.len();
+                if after == data.len() {
+                    if eof {
+                        fields.push(None);
+                        return Ok(RowParse::Row(fields, after));
+                    }
+                    return Ok(RowParse::NeedMore);
+                }
+                let terminator = data[after];
+                if terminator == options.delimiter || terminator == b'\n' || terminator == b'\r' {
+                    if terminator == b'\r' && after + 1 == data.len() && !eof {
+                        return Ok(RowParse::NeedMore);
+                    }
+                    field_is_null = true;
+                    field_started = true;
+                    index = after;
+                    continue;
+                }
+            }
+        }
+        let byte = data[index];
+        match byte {
+            b if b == options.delimiter => {
+                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
+                field_is_null = false;
+                field_started = false;
+                index += 1;
+            }
+            b'\n' => {
+                if field.last() == Some(&b'\r') {
+                    field.pop();
+                }
+                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
+                return Ok(RowParse::Row(fields, index + 1));
+            }
+            b'\r' if index + 1 == data.len() && !eof => {
+                return Ok(RowParse::NeedMore);
+            }
+            b'\r' if data.get(index + 1) == Some(&b'\n') => {
+                fields.push(finish_text_field(std::mem::take(&mut field), field_is_null));
+                return Ok(RowParse::Row(fields, index + 2));
+            }
+            b if b == options.escape => {
+                field_started = true;
+                if index + 1 >= data.len() {
+                    if eof {
+                        return Err(PgWireError::Protocol("truncated COPY escape"));
+                    }
+                    return Ok(RowParse::NeedMore);
+                }
+                let next = data[index + 1];
+                match next {
+                    b'b' => {
+                        field.push(0x08);
+                        index += 2;
+                    }
+                    b'f' => {
+                        field.push(0x0c);
+                        index += 2;
+                    }
+                    b'n' => {
+                        field.push(b'\n');
+                        index += 2;
+                    }
+                    b'r' => {
+                        field.push(b'\r');
+                        index += 2;
+                    }
+                    b't' => {
+                        field.push(b'\t');
+                        index += 2;
+                    }
+                    b'v' => {
+                        field.push(0x0b);
+                        index += 2;
+                    }
+                    b'\\' => {
+                        field.push(b'\\');
+                        index += 2;
+                    }
+                    b'0'..=b'7' => {
+                        let (value, used) = parse_octal(&data[index + 1..]);
+                        field.push(value);
+                        index += 1 + used;
+                    }
+                    b'x' => {
+                        let (value, used) = parse_hex(&data[index + 2..]);
+                        if used == 0 {
+                            field.push(b'x');
+                            index += 2;
+                        } else {
+                            field.push(value);
+                            index += 2 + used;
+                        }
+                    }
+                    other => {
+                        field.push(other);
+                        index += 2;
+                    }
+                }
+            }
+            other => {
+                field_started = true;
+                field.push(other);
+                index += 1;
+            }
+        }
+    }
+    if eof && (field_started || !fields.is_empty() || !field.is_empty()) {
+        fields.push(finish_text_field(field, field_is_null));
+        return Ok(RowParse::Row(fields, data.len()));
+    }
+    Ok(RowParse::NeedMore)
+}
+
+fn finish_text_field(field: Vec<u8>, is_null: bool) -> Option<Vec<u8>> {
+    if is_null { None } else { Some(field) }
+}
+
+fn parse_octal(bytes: &[u8]) -> (u8, usize) {
+    let mut value = 0u16;
+    let mut used = 0;
+    for &byte in bytes.iter().take(3) {
+        if !(b'0'..=b'7').contains(&byte) {
+            break;
+        }
+        value = value * 8 + u16::from(byte - b'0');
+        used += 1;
+    }
+    ((value & 0xff) as u8, used)
+}
+
+fn parse_hex(bytes: &[u8]) -> (u8, usize) {
+    let mut value = 0u8;
+    let mut used = 0;
+    for &byte in bytes.iter().take(2) {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => break,
+        };
+        value = value * 16 + digit;
+        used += 1;
+    }
+    (value, used)
+}
+
+fn parse_csv_row(
+    data: &[u8],
+    eof: bool,
+    options: &CopyTextOptions,
+) -> Result<RowParse, PgWireError> {
+    let mut fields = Vec::new();
+    let mut field = Vec::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut after_quote = false;
+    let mut field_started = false;
+    let mut index = 0;
+    while index < data.len() {
+        let byte = data[index];
+        if in_quotes {
+            if byte == options.quote {
+                if data.get(index + 1) == Some(&options.quote) {
+                    field.push(options.quote);
+                    index += 2;
+                } else if index + 1 == data.len() && !eof {
+                    return Ok(RowParse::NeedMore);
+                } else {
+                    in_quotes = false;
+                    after_quote = true;
+                    index += 1;
+                }
+            } else {
+                field.push(byte);
+                index += 1;
+            }
+            continue;
+        }
+        if after_quote {
+            match byte {
+                b if b == options.delimiter => {
+                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                    quoted = false;
+                    after_quote = false;
+                    field_started = false;
+                    index += 1;
+                }
+                b'\n' => {
+                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                    return Ok(RowParse::Row(fields, index + 1));
+                }
+                b'\r' if index + 1 == data.len() && !eof => {
+                    return Ok(RowParse::NeedMore);
+                }
+                b'\r' if data.get(index + 1) == Some(&b'\n') => {
+                    fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                    return Ok(RowParse::Row(fields, index + 2));
+                }
+                _ => {
+                    return Err(PgWireError::Protocol(
+                        "unexpected byte after CSV closing quote",
+                    ));
+                }
+            }
+            continue;
+        }
+        match byte {
+            b if b == options.delimiter => {
+                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                quoted = false;
+                field_started = false;
+                index += 1;
+            }
+            b'\n' => {
+                if field.last() == Some(&b'\r') {
+                    field.pop();
+                }
+                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                return Ok(RowParse::Row(fields, index + 1));
+            }
+            b'\r' if index + 1 == data.len() && !eof => {
+                return Ok(RowParse::NeedMore);
+            }
+            b'\r' if data.get(index + 1) == Some(&b'\n') => {
+                fields.push(finish_csv_field(std::mem::take(&mut field), quoted));
+                return Ok(RowParse::Row(fields, index + 2));
+            }
+            b'"' if !field_started => {
+                quoted = true;
+                in_quotes = true;
+                field_started = true;
+                index += 1;
+            }
+            other => {
+                field.push(other);
+                field_started = true;
+                index += 1;
+            }
+        }
+    }
+    if eof {
+        if in_quotes {
+            return Err(PgWireError::Protocol("unterminated quoted CSV field"));
+        }
+        if field_started || !fields.is_empty() || !field.is_empty() || quoted || after_quote {
+            fields.push(finish_csv_field(field, quoted));
+            return Ok(RowParse::Row(fields, data.len()));
+        }
+    }
+    Ok(RowParse::NeedMore)
+}
+
+fn finish_csv_field(field: Vec<u8>, quoted: bool) -> Option<Vec<u8>> {
+    if !quoted && field.is_empty() {
+        None
+    } else {
+        Some(field)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +1082,200 @@ mod tests {
         let foreign = frame(b'Q', b"SELECT 1\0");
         let mut reader = CopyReader::new(foreign.as_slice(), 1024);
         assert!(matches!(reader.next_chunk(), Err(PgWireError::Protocol(_))));
+    }
+
+    fn copy_stream<S: AsRef<[u8]>>(chunks: &[S]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend_from_slice(&frame(b'd', chunk.as_ref()));
+        }
+        out.extend_from_slice(&frame(b'c', &[]));
+        out
+    }
+
+    fn text_rows<S: AsRef<[u8]>>(
+        chunks: &[S],
+        options: CopyTextOptions,
+    ) -> Vec<Vec<Option<Vec<u8>>>> {
+        let stream = copy_stream(chunks);
+        let mut reader = CopyRowReader::new_text(stream.as_slice(), 10_000, options);
+        let mut rows = Vec::new();
+        while let Some(row) = reader.next_row().unwrap() {
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn csv_rows<S: AsRef<[u8]>>(
+        chunks: &[S],
+        options: CopyTextOptions,
+    ) -> Vec<Vec<Option<Vec<u8>>>> {
+        let stream = copy_stream(chunks);
+        let mut reader = CopyRowReader::new_csv(stream.as_slice(), 10_000, options);
+        let mut rows = Vec::new();
+        while let Some(row) = reader.next_row().unwrap() {
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn text_copy_rows_across_chunks() {
+        let data: &[u8] = b"1\thello\t\\N\n2\twor\\tld\t\\\\N\n";
+        let chunks: Vec<&[u8]> = data.chunks(3).collect();
+        assert_eq!(
+            text_rows(&chunks, CopyTextOptions::text()),
+            vec![
+                vec![Some(b"1".to_vec()), Some(b"hello".to_vec()), None],
+                vec![
+                    Some(b"2".to_vec()),
+                    Some(b"wor\tld".to_vec()),
+                    Some(b"\\N".to_vec())
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn text_copy_escape_sequences() {
+        let rows = text_rows(
+            &[b"\\101\\x42\\n\\r\\b\\f\\v\\\\\n"],
+            CopyTextOptions::text(),
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Some(vec![b'A', b'B', b'\n', b'\r', 8, 12, 11, b'\\'])]]
+        );
+    }
+
+    #[test]
+    fn text_copy_header_is_skipped() {
+        let mut options = CopyTextOptions::text();
+        options.header = true;
+        let rows = text_rows(&[b"h1\th2\n1\t2\n"], options);
+        assert_eq!(rows, vec![vec![Some(b"1".to_vec()), Some(b"2".to_vec())]]);
+    }
+
+    #[test]
+    fn text_copy_null_at_end_of_stream() {
+        let rows = text_rows(&[b"a\t\\N"], CopyTextOptions::text());
+        assert_eq!(rows, vec![vec![Some(b"a".to_vec()), None]]);
+    }
+
+    #[test]
+    fn csv_copy_rows_with_embedded_newline() {
+        let rows = csv_rows(&[b"a,b\n\"x,y\",\"line\nbreak\"\n"], CopyTextOptions::csv());
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some(b"a".to_vec()), Some(b"b".to_vec())],
+                vec![Some(b"x,y".to_vec()), Some(b"line\nbreak".to_vec())],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_copy_distinguishes_null_and_empty() {
+        let rows = csv_rows(&[b",\"\"\n"], CopyTextOptions::csv());
+        assert_eq!(rows, vec![vec![None, Some(Vec::new())]]);
+    }
+
+    #[test]
+    fn csv_copy_header_is_skipped() {
+        let mut options = CopyTextOptions::csv();
+        options.header = true;
+        let rows = csv_rows(&[b"a,b\n1,2\n"], options);
+        assert_eq!(rows, vec![vec![Some(b"1".to_vec()), Some(b"2".to_vec())]]);
+    }
+
+    #[test]
+    fn csv_doubled_quote_split_across_chunks() {
+        let data: &[u8] = b"\"a\"\"b\"\n";
+        // Split between the two quotes of the doubled pair.
+        let rows = csv_rows(&[&data[..3], &data[3..]], CopyTextOptions::csv());
+        assert_eq!(rows, vec![vec![Some(b"a\"b".to_vec())]]);
+    }
+
+    #[test]
+    fn csv_unterminated_quote_is_an_error() {
+        let stream = copy_stream(&[b"\"abc"]);
+        let mut reader = CopyRowReader::new_csv(stream.as_slice(), 1024, CopyTextOptions::csv());
+        assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
+    }
+
+    fn binary_stream<S: AsRef<[u8]>>(chunks: &[S]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend_from_slice(&frame(b'd', chunk.as_ref()));
+        }
+        out.extend_from_slice(&frame(b'c', &[]));
+        out
+    }
+
+    #[test]
+    fn binary_copy_rows() {
+        let header = copy_binary_header(0, &[]);
+        let row1 = copy_binary_row(&[Some(b"ab"), None]);
+        let row2 = copy_binary_row(&[Some(b"c")]);
+        let trailer = copy_binary_trailer();
+        let stream = binary_stream(&[&header, &row1, &row2, &trailer]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 10_000, 10_000);
+        assert_eq!(
+            reader.next_row().unwrap(),
+            Some(vec![Some(b"ab".to_vec()), None])
+        );
+        assert_eq!(reader.next_row().unwrap(), Some(vec![Some(b"c".to_vec())]));
+        assert_eq!(reader.next_row().unwrap(), None);
+        assert!(reader.is_finished());
+        assert_eq!(reader.flags(), 0);
+    }
+
+    #[test]
+    fn binary_copy_skips_row_oids_when_flagged() {
+        let header = copy_binary_header(0x0001_0000, &[]);
+        let mut row = vec![0, 0, 0, 7];
+        row.extend_from_slice(&copy_binary_row(&[Some(b"x")]));
+        let trailer = copy_binary_trailer();
+        let stream = binary_stream(&[&header, &row, &trailer]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 10_000, 10_000);
+        assert_eq!(reader.next_row().unwrap(), Some(vec![Some(b"x".to_vec())]));
+        assert_eq!(reader.flags(), 0x0001_0000);
+    }
+
+    #[test]
+    fn binary_copy_rejects_bad_signature() {
+        let mut header = copy_binary_header(0, &[]);
+        header[0] = b'X';
+        let trailer = copy_binary_trailer();
+        let stream = binary_stream(&[&header, &trailer]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 10_000, 10_000);
+        assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
+    }
+
+    #[test]
+    fn binary_copy_reports_truncation() {
+        let header = copy_binary_header(0, &[]);
+        let stream = binary_stream(&[&header]);
+        let mut reader = CopyBinaryReader::new(stream.as_slice(), 10_000, 10_000);
+        assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
+    }
+
+    #[test]
+    fn copy_row_reader_bounds_row_length() {
+        let mut options = CopyTextOptions::text();
+        options.max_row_len = 4;
+        let stream = copy_stream(&[b"123456789"]);
+        let mut reader = CopyRowReader::new_text(stream.as_slice(), 1024, options);
+        assert!(matches!(
+            reader.next_row(),
+            Err(PgWireError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn copy_row_reader_reports_client_fail() {
+        let stream = frame(b'f', b"no\0");
+        let mut reader = CopyRowReader::new_text(stream.as_slice(), 1024, CopyTextOptions::text());
+        assert!(matches!(reader.next_row(), Err(PgWireError::Protocol(_))));
     }
 }

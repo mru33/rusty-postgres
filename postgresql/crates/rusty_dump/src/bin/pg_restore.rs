@@ -11,6 +11,7 @@ use rusty_client::{Client, ClientOptions};
 use rusty_dump::DumpError;
 use rusty_dump::archive;
 use rusty_dump::cli::{ConnectionParams, RestoreOptions};
+use rusty_dump::emit;
 use rusty_dump::files;
 use rusty_dump::restore::{self, RestoreSettings};
 
@@ -23,15 +24,21 @@ restores it through a client connection.
 Options:
   -l, --list               list the archive contents, then exit
   -t, --table=NAME         restore only matching tables (repeatable)
+  -n, --schema=NAME        restore only matching schemas (repeatable)
+      --strict-names       fail when a -t/-n pattern matches nothing
       --section=SECTION    restore pre-data, data or post-data (repeatable)
   -j, --jobs=NUM           parallel restore workers (directory format)
-  -1, --single-transaction restore as one transaction
+  -1, --single-transaction restore as one transaction (with -c, drops roll back too)
   -s, --schema-only        restore schema objects only
   -a, --data-only          restore data and sequence values only
   -c, --clean              emit drop statements first
       --if-exists          add IF EXISTS to drop statements
   -O, --no-owner           do not emit owner changes
   -x, --no-acl             do not emit privilege changes
+      --no-comments        do not restore comments
+      --no-publications    do not restore publications
+      --no-subscriptions   do not restore subscriptions
+      --exit-on-error      stop at the first error (default: report all)
   -C, --create             emit CREATE DATABASE and connect
   -f, --file=FILENAME      write SQL to a file (default: standard output)
   -d, --dbname=DBNAME      restore directly into this database
@@ -81,11 +88,16 @@ fn main() -> ExitCode {
 fn run(options: &RestoreOptions) -> Result<(), DumpError> {
     let settings = RestoreSettings {
         tables: options.tables.clone(),
+        schemas: options.schemas.clone(),
         sections: options.sections.clone(),
         schema_only: options.schema_only,
         data_only: options.data_only,
         no_owner: options.no_owner,
         no_acl: options.no_acl,
+        no_comments: options.no_comments,
+        no_publications: options.no_publications,
+        no_subscriptions: options.no_subscriptions,
+        exit_on_error: options.exit_on_error,
         clean: options.clean,
         if_exists: options.if_exists,
         create: options.create,
@@ -100,6 +112,10 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
             restore::write_listing(&mut out, &archive)?;
             out.flush()?;
             return Ok(());
+        }
+        if options.strict_names {
+            let archive = files::read_directory_toc(path)?;
+            emit::check_strict_names_archive(&archive, &options.tables, &options.schemas)?;
         }
         if options.connection.database.is_some() {
             if options.create {
@@ -131,9 +147,10 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
                 "--list requires an archive".to_owned(),
             ));
         }
-        if !options.tables.is_empty() || !options.sections.is_empty() {
+        if !options.tables.is_empty() || !options.schemas.is_empty() || !options.sections.is_empty()
+        {
             return Err(DumpError::InvalidOption(
-                "--table and --section filtering require an archive".to_owned(),
+                "--table, --schema and --section filtering require an archive".to_owned(),
             ));
         }
         if options.connection.database.is_some() {
@@ -163,6 +180,9 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
         restore::write_listing(&mut out, &archive)?;
         out.flush()?;
         return Ok(());
+    }
+    if options.strict_names {
+        emit::check_strict_names_archive(&archive, &options.tables, &options.schemas)?;
     }
 
     if options.connection.database.is_some() {

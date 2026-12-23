@@ -329,6 +329,18 @@ impl WalSummarizer {
         merged
     }
 
+    /// Relations and block ranges changed in `[prev_lsn, target_lsn)`, ready
+    /// for an incremental base backup.
+    pub fn incremental_backup_range(
+        &self,
+        prev_lsn: Lsn,
+        target_lsn: Lsn,
+    ) -> Vec<(u32, Vec<BlockRange>)> {
+        self.merged_for_range(prev_lsn, target_lsn)
+            .into_iter()
+            .collect()
+    }
+
     /// File path for one segment summary.
     pub fn summary_path(&self, segment: u64) -> PathBuf {
         self.dir.join(format!("{segment:08X}.summary"))
@@ -521,6 +533,49 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let mut loaded = WalSummarizer::new(dir.path(), naming());
         assert!(loaded.load_all().unwrap_err().is_corrupt());
+    }
+
+    #[test]
+    fn incremental_backup_range_filters_by_lsn_window() {
+        let dir = TempDir::new("summary_incremental");
+        let mut summarizer = WalSummarizer::new(dir.path(), naming());
+        summarizer.observe_block(Lsn::new(0), 1, 5);
+        summarizer.observe_block(Lsn::new(10), 1, 6);
+        summarizer.observe_block(Lsn::new(70), 2, 9);
+        summarizer.persist().unwrap();
+
+        let mut loaded = WalSummarizer::new(dir.path(), naming());
+        loaded.load_all().unwrap();
+        assert_eq!(
+            loaded.incremental_backup_range(Lsn::ZERO, Lsn::new(64)),
+            vec![(1, vec![BlockRange { start: 5, end: 7 }])]
+        );
+        let all = loaded.incremental_backup_range(Lsn::ZERO, Lsn::new(200));
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], (1, vec![BlockRange { start: 5, end: 7 }]));
+        assert_eq!(all[1], (2, vec![BlockRange::single(9)]));
+        assert!(
+            loaded
+                .incremental_backup_range(Lsn::new(100), Lsn::new(200))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn incremental_range_merges_ranges_across_segments() {
+        let dir = TempDir::new("summary_merge_segments");
+        let mut summarizer = WalSummarizer::new(dir.path(), naming());
+        summarizer.observe_block(Lsn::new(0), 3, 1);
+        summarizer.observe_block(Lsn::new(64), 3, 2);
+        summarizer.observe_block(Lsn::new(70), 3, 5);
+        let all = summarizer.incremental_backup_range(Lsn::ZERO, Lsn::new(200));
+        assert_eq!(
+            all,
+            vec![(
+                3,
+                vec![BlockRange { start: 1, end: 3 }, BlockRange::single(5)]
+            )]
+        );
     }
 
     #[test]

@@ -274,6 +274,15 @@ impl Deparser {
         }
     }
 
+    fn word_object_name(&mut self, name: &ObjectName) {
+        for (index, part) in name.parts.iter().enumerate() {
+            if index > 0 {
+                self.push_char('.');
+            }
+            self.bare_word(part);
+        }
+    }
+
     fn alias(&mut self, alias: &Alias) {
         self.push("AS ");
         self.ident(&alias.name);
@@ -714,6 +723,7 @@ impl Deparser {
                 self.string_literal(&literal.value);
             }
             ExprKind::Default => self.kw("DEFAULT"),
+            ExprKind::Error => self.push("<error>"),
         }
     }
 
@@ -1594,6 +1604,37 @@ impl Deparser {
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
             Statement::Merge(merge) => self.merge_stmt(merge),
+            Statement::CreateSequence(create) => self.create_sequence_stmt(create),
+            Statement::CreateView(create) => self.create_view_stmt(create),
+            Statement::CreateSchema(create) => self.create_schema_stmt(create),
+            Statement::CreateRole(create) => self.create_role_stmt(create),
+            Statement::CreateDomain(create) => self.create_domain_stmt(create),
+            Statement::CreateType(create) => self.create_type_stmt(create),
+            Statement::CreateFunction(create) => self.create_function_stmt(create),
+            Statement::CreateTrigger(create) => self.create_trigger_stmt(create),
+            Statement::AlterSequence(alter) => self.alter_sequence_stmt(alter),
+            Statement::CreatePublication(create) => self.create_publication_stmt(create),
+            Statement::AlterPublication(alter) => self.alter_publication_stmt(alter),
+            Statement::CreateSubscription(create) => self.create_subscription_stmt(create),
+            Statement::AlterSubscription(alter) => self.alter_subscription_stmt(alter),
+            Statement::CreateAggregate(create) => self.create_aggregate_stmt(create),
+            Statement::CreateTextSearch(create) => self.create_text_search_stmt(create),
+            Statement::AlterTextSearch(alter) => self.alter_text_search_stmt(alter),
+            Statement::CreateStatistics(create) => self.create_statistics_stmt(create),
+            Statement::CreateCast(create) => self.create_cast_stmt(create),
+            Statement::CreateOperator(create) => self.create_operator_stmt(create),
+            Statement::CreateOperatorClass(create) => self.create_operator_class_stmt(create),
+            Statement::CreateOperatorFamily(create) => self.create_operator_family_stmt(create),
+            Statement::CreatePolicy(create) => self.create_policy_stmt(create),
+            Statement::AlterPolicy(alter) => self.alter_policy_stmt(alter),
+            Statement::SecurityLabel(label) => self.security_label_stmt(label),
+            Statement::ImportForeignSchema(import) => self.import_foreign_schema_stmt(import),
+            Statement::CreateForeignTable(create) => self.create_foreign_table_stmt(create),
+            Statement::AlterType(alter) => self.alter_type_stmt(alter),
+            Statement::AlterRole(alter) => self.alter_role_stmt(alter),
+            Statement::AlterDatabase(alter) => self.alter_database_stmt(alter),
+            Statement::AlterSchema(alter) => self.alter_schema_stmt(alter),
+            Statement::Error(_) => {}
             Statement::Empty(_) => self.push_char(';'),
         }
     }
@@ -2041,6 +2082,1469 @@ impl Deparser {
         }
     }
 
+    fn create_sequence_stmt(&mut self, create: &CreateSequenceStmt) {
+        self.kw("CREATE");
+        self.space();
+        if create.temporary {
+            self.kw("TEMP");
+            self.space();
+        }
+        self.kw("SEQUENCE");
+        self.space();
+        if create.if_not_exists {
+            self.kw("IF");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("EXISTS");
+            self.space();
+        }
+        self.object_name(&create.name);
+        self.sequence_options(&create.options);
+    }
+
+    fn alter_sequence_stmt(&mut self, alter: &AlterSequenceStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("SEQUENCE");
+        self.space();
+        if alter.if_exists {
+            self.kw("IF");
+            self.space();
+            self.kw("EXISTS");
+            self.space();
+        }
+        self.object_name(&alter.name);
+        self.sequence_options(&alter.options);
+    }
+
+    fn sequence_options(&mut self, options: &[SequenceOption]) {
+        for option in options {
+            self.space();
+            match &option.kind {
+                SequenceOptionKind::DataType(type_name) => {
+                    self.kw("AS");
+                    self.space();
+                    self.type_name(type_name);
+                }
+                SequenceOptionKind::Increment(expr) => {
+                    self.kw("INCREMENT");
+                    self.space();
+                    self.kw("BY");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::MinValue(Some(expr)) => {
+                    self.kw("MINVALUE");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::MinValue(None) => {
+                    self.kw("NO");
+                    self.space();
+                    self.kw("MINVALUE");
+                }
+                SequenceOptionKind::MaxValue(Some(expr)) => {
+                    self.kw("MAXVALUE");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::MaxValue(None) => {
+                    self.kw("NO");
+                    self.space();
+                    self.kw("MAXVALUE");
+                }
+                SequenceOptionKind::Start(expr) => {
+                    self.kw("START");
+                    self.space();
+                    self.kw("WITH");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::Cache(expr) => {
+                    self.kw("CACHE");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::Cycle(true) => self.kw("CYCLE"),
+                SequenceOptionKind::Cycle(false) => {
+                    self.kw("NO");
+                    self.space();
+                    self.kw("CYCLE");
+                }
+                SequenceOptionKind::OwnedBy(Some(name)) => {
+                    self.kw("OWNED");
+                    self.space();
+                    self.kw("BY");
+                    self.space();
+                    self.object_name(name);
+                }
+                SequenceOptionKind::OwnedBy(None) => {
+                    self.kw("OWNED");
+                    self.space();
+                    self.kw("BY");
+                    self.space();
+                    self.kw("NONE");
+                }
+                SequenceOptionKind::Restart(Some(expr)) => {
+                    self.kw("RESTART");
+                    self.space();
+                    self.kw("WITH");
+                    self.space();
+                    self.expr(expr);
+                }
+                SequenceOptionKind::Restart(None) => self.kw("RESTART"),
+            }
+        }
+    }
+
+    fn create_view_stmt(&mut self, create: &CreateViewStmt) {
+        self.kw("CREATE");
+        self.space();
+        if create.or_replace {
+            self.kw("OR");
+            self.space();
+            self.kw("REPLACE");
+            self.space();
+        }
+        if create.temporary {
+            self.kw("TEMP");
+            self.space();
+        }
+        self.kw("VIEW");
+        self.space();
+        self.object_name(&create.name);
+        if !create.columns.is_empty() {
+            self.space();
+            self.push_char('(');
+            self.ident_list(&create.columns);
+            self.push_char(')');
+        }
+        self.space();
+        self.kw("AS");
+        self.space();
+        self.select_stmt(&create.query);
+        if let Some(option) = create.check_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            match option {
+                CheckOption::Cascaded => self.kw("CASCADED"),
+                CheckOption::Local => self.kw("LOCAL"),
+            }
+            self.space();
+            self.kw("CHECK");
+            self.space();
+            self.kw("OPTION");
+        }
+    }
+
+    fn create_schema_stmt(&mut self, create: &CreateSchemaStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("SCHEMA");
+        if create.if_not_exists {
+            self.space();
+            self.kw("IF");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("EXISTS");
+        }
+        if let Some(name) = &create.name {
+            self.space();
+            self.ident(name);
+        }
+        if let Some(authorization) = &create.authorization {
+            self.space();
+            self.kw("AUTHORIZATION");
+            self.space();
+            self.ident(authorization);
+        }
+    }
+
+    fn create_role_stmt(&mut self, create: &CreateRoleStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("ROLE");
+        self.space();
+        self.ident(&create.name);
+        for option in &create.options {
+            self.space();
+            self.push(&option.name);
+            if let Some(value) = &option.value {
+                self.space();
+                self.raw_role_value(value);
+            }
+        }
+    }
+
+    fn raw_role_value(&mut self, value: &str) {
+        let all_digits = !value.is_empty() && value.chars().all(|c| c.is_ascii_digit());
+        let bare_word = !value.is_empty()
+            && !value.starts_with(|c: char| c.is_ascii_digit())
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if all_digits || bare_word {
+            self.push(value);
+        } else {
+            self.string_literal(value);
+        }
+    }
+
+    fn create_domain_stmt(&mut self, create: &CreateDomainStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("DOMAIN");
+        self.space();
+        self.object_name(&create.name);
+        self.space();
+        self.kw("AS");
+        self.space();
+        self.type_name(&create.type_name);
+        if let Some(collate) = &create.collate {
+            self.space();
+            self.kw("COLLATE");
+            self.space();
+            self.object_name(collate);
+        }
+        if let Some(default) = &create.default {
+            self.space();
+            self.kw("DEFAULT");
+            self.space();
+            self.expr(default);
+        }
+        for constraint in &create.constraints {
+            self.space();
+            self.column_constraint(constraint);
+        }
+    }
+
+    fn create_type_stmt(&mut self, create: &CreateTypeStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("TYPE");
+        self.space();
+        self.object_name(&create.name);
+        self.space();
+        self.kw("AS");
+        self.space();
+        self.kw("ENUM");
+        self.space();
+        self.push_char('(');
+        for (index, label) in create.labels.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.string_literal(label);
+        }
+        self.push_char(')');
+    }
+
+    fn create_function_stmt(&mut self, create: &CreateFunctionStmt) {
+        self.kw("CREATE");
+        self.space();
+        if create.or_replace {
+            self.kw("OR");
+            self.space();
+            self.kw("REPLACE");
+            self.space();
+        }
+        self.kw("FUNCTION");
+        self.space();
+        self.word_object_name(&create.name);
+        self.push_char('(');
+        for (index, parameter) in create.args.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.function_parameter(parameter);
+        }
+        self.push_char(')');
+        if let Some(returns) = &create.returns {
+            self.space();
+            self.kw("RETURNS");
+            self.space();
+            self.type_name(returns);
+        }
+        if let Some(language) = &create.language {
+            self.space();
+            self.kw("LANGUAGE");
+            self.space();
+            self.ident(language);
+        }
+        if let Some(body) = &create.body {
+            self.space();
+            self.kw("AS");
+            self.space();
+            self.string_literal(body);
+            if let Some(option) = create.options.iter().find(|option| option.name == "AS") {
+                if let Some(value) = &option.value {
+                    self.push(", ");
+                    self.string_literal(value);
+                }
+            }
+        }
+        for option in &create.options {
+            if option.name == "AS" {
+                continue;
+            }
+            self.space();
+            self.push(&option.name);
+            if let Some(value) = &option.value {
+                self.space();
+                if option.name == "SECURITY" {
+                    self.push(value);
+                } else {
+                    self.raw_role_value(value);
+                }
+            }
+        }
+    }
+
+    fn function_parameter(&mut self, parameter: &FunctionParameter) {
+        match parameter.mode {
+            FunctionParamMode::In => {}
+            FunctionParamMode::Out => {
+                self.kw("OUT");
+                self.space();
+            }
+            FunctionParamMode::InOut => {
+                self.kw("INOUT");
+                self.space();
+            }
+            FunctionParamMode::Variadic => {
+                self.kw("VARIADIC");
+                self.space();
+            }
+        }
+        if let Some(name) = &parameter.name {
+            self.ident(name);
+            self.space();
+        }
+        self.type_name(&parameter.type_name);
+        if let Some(default) = &parameter.default {
+            self.space();
+            self.kw("DEFAULT");
+            self.space();
+            self.expr(default);
+        }
+    }
+
+    fn create_trigger_stmt(&mut self, create: &CreateTriggerStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("TRIGGER");
+        self.space();
+        self.ident(&create.name);
+        self.space();
+        match create.timing {
+            TriggerTiming::Before => self.kw("BEFORE"),
+            TriggerTiming::After => self.kw("AFTER"),
+            TriggerTiming::InsteadOf => {
+                self.kw("INSTEAD");
+                self.space();
+                self.kw("OF");
+            }
+        }
+        self.space();
+        for (index, event) in create.events.iter().enumerate() {
+            if index > 0 {
+                self.space();
+                self.kw("OR");
+                self.space();
+            }
+            match &event.kind {
+                TriggerEventKind::Insert => self.kw("INSERT"),
+                TriggerEventKind::Update(columns) => {
+                    self.kw("UPDATE");
+                    if !columns.is_empty() {
+                        self.space();
+                        self.kw("OF");
+                        self.space();
+                        self.ident_list(columns);
+                    }
+                }
+                TriggerEventKind::Delete => self.kw("DELETE"),
+                TriggerEventKind::Truncate => self.kw("TRUNCATE"),
+            }
+        }
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.object_name(&create.table);
+        if create.for_each_row {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            self.kw("EACH");
+            self.space();
+            self.kw("ROW");
+        }
+        if let Some(when) = &create.when {
+            self.space();
+            self.kw("WHEN");
+            self.space();
+            self.push_char('(');
+            self.expr(when);
+            self.push_char(')');
+        }
+        self.space();
+        self.kw("EXECUTE");
+        self.space();
+        self.kw("FUNCTION");
+        self.space();
+        self.object_name(&create.function);
+        if !create.args.is_empty() {
+            self.push_char('(');
+            for (index, arg) in create.args.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.string_literal(arg);
+            }
+            self.push_char(')');
+        }
+    }
+
+    fn raw_options(&mut self, options: &[RawOption]) {
+        for (index, option) in options.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.push(&option.name);
+            if let Some(value) = &option.value {
+                self.push(" = ");
+                self.push(value);
+            }
+        }
+    }
+
+    fn raw_option_list(&mut self, options: &[RawOption]) {
+        self.push_char('(');
+        self.raw_options(options);
+        self.push_char(')');
+    }
+
+    fn create_publication_stmt(&mut self, create: &CreatePublicationStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("PUBLICATION");
+        self.space();
+        self.ident(&create.name);
+        if let Some(target) = &create.target {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            match target {
+                PublicationTarget::AllTables => {
+                    self.kw("ALL");
+                    self.space();
+                    self.kw("TABLES");
+                }
+                PublicationTarget::Tables(names) => {
+                    self.kw("TABLE");
+                    self.space();
+                    for (index, name) in names.iter().enumerate() {
+                        if index > 0 {
+                            self.push(", ");
+                        }
+                        self.object_name(name);
+                    }
+                }
+                PublicationTarget::TablesInSchema(names) => {
+                    self.kw("TABLES");
+                    self.space();
+                    self.kw("IN");
+                    self.space();
+                    self.kw("SCHEMA");
+                    self.space();
+                    for (index, name) in names.iter().enumerate() {
+                        if index > 0 {
+                            self.push(", ");
+                        }
+                        self.object_name(name);
+                    }
+                }
+            }
+        }
+        if !create.options.is_empty() {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.raw_option_list(&create.options);
+        }
+    }
+
+    fn alter_publication_stmt(&mut self, alter: &AlterPublicationStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("PUBLICATION");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterPublicationAction::AddTables(names) => {
+                self.kw("ADD");
+                self.space();
+                self.kw("TABLE");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::SetTables(names) => {
+                self.kw("SET");
+                self.space();
+                self.kw("TABLE");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::DropTables(names) => {
+                self.kw("DROP");
+                self.space();
+                self.kw("TABLE");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::AddTablesInSchema(names) => {
+                self.kw("ADD");
+                self.space();
+                self.kw("TABLES");
+                self.space();
+                self.kw("IN");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::SetTablesInSchema(names) => {
+                self.kw("SET");
+                self.space();
+                self.kw("TABLES");
+                self.space();
+                self.kw("IN");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::DropTablesInSchema(names) => {
+                self.kw("DROP");
+                self.space();
+                self.kw("TABLES");
+                self.space();
+                self.kw("IN");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.name_list(names);
+            }
+            AlterPublicationAction::SetOptions(options) => {
+                self.kw("SET");
+                self.space();
+                self.raw_option_list(options);
+            }
+            AlterPublicationAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterPublicationAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+        }
+    }
+
+    fn name_list(&mut self, names: &[ObjectName]) {
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.object_name(name);
+        }
+    }
+
+    fn create_subscription_stmt(&mut self, create: &CreateSubscriptionStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("SUBSCRIPTION");
+        self.space();
+        self.ident(&create.name);
+        self.space();
+        self.kw("CONNECTION");
+        self.space();
+        self.string_literal(&create.connection);
+        self.space();
+        self.kw("PUBLICATION");
+        self.space();
+        for (index, publication) in create.publications.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.ident(publication);
+        }
+        if !create.options.is_empty() {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.raw_option_list(&create.options);
+        }
+    }
+
+    fn alter_subscription_stmt(&mut self, alter: &AlterSubscriptionStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("SUBSCRIPTION");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterSubscriptionAction::Connection(connection) => {
+                self.kw("CONNECTION");
+                self.space();
+                self.string_literal(connection);
+            }
+            AlterSubscriptionAction::SetPublication(publications) => {
+                self.kw("SET");
+                self.space();
+                self.kw("PUBLICATION");
+                self.space();
+                self.publication_names(publications);
+            }
+            AlterSubscriptionAction::AddPublication(publications) => {
+                self.kw("ADD");
+                self.space();
+                self.kw("PUBLICATION");
+                self.space();
+                self.publication_names(publications);
+            }
+            AlterSubscriptionAction::DropPublication(publications) => {
+                self.kw("DROP");
+                self.space();
+                self.kw("PUBLICATION");
+                self.space();
+                self.publication_names(publications);
+            }
+            AlterSubscriptionAction::RefreshPublication => {
+                self.kw("REFRESH");
+                self.space();
+                self.kw("PUBLICATION");
+            }
+            AlterSubscriptionAction::Enable => self.kw("ENABLE"),
+            AlterSubscriptionAction::Disable => self.kw("DISABLE"),
+            AlterSubscriptionAction::SetOptions(options) => {
+                self.kw("SET");
+                self.space();
+                self.raw_option_list(options);
+            }
+            AlterSubscriptionAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+        }
+    }
+
+    fn publication_names(&mut self, publications: &[Ident]) {
+        for (index, publication) in publications.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.ident(publication);
+        }
+    }
+
+    fn create_aggregate_stmt(&mut self, create: &CreateAggregateStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("AGGREGATE");
+        self.space();
+        self.object_name(&create.name);
+        self.space();
+        if create.legacy {
+            self.raw_option_list(&create.options);
+        } else {
+            self.push_char('(');
+            for (index, argument) in create.args.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.type_name(argument);
+            }
+            self.push_char(')');
+            self.space();
+            self.raw_option_list(&create.options);
+        }
+    }
+
+    fn create_text_search_stmt(&mut self, create: &CreateTextSearchStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("TEXT");
+        self.space();
+        self.kw("SEARCH");
+        self.space();
+        self.text_search_kind(create.kind);
+        self.space();
+        self.object_name(&create.name);
+        self.space();
+        self.raw_option_list(&create.options);
+    }
+
+    fn text_search_kind(&mut self, kind: TextSearchKind) {
+        match kind {
+            TextSearchKind::Configuration => self.kw("CONFIGURATION"),
+            TextSearchKind::Dictionary => self.kw("DICTIONARY"),
+            TextSearchKind::Parser => self.kw("PARSER"),
+            TextSearchKind::Template => self.kw("TEMPLATE"),
+        }
+    }
+
+    fn alter_text_search_stmt(&mut self, alter: &AlterTextSearchStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("TEXT");
+        self.space();
+        self.kw("SEARCH");
+        self.space();
+        self.text_search_kind(alter.kind);
+        self.space();
+        if alter.if_exists {
+            self.kw("IF");
+            self.space();
+            self.kw("EXISTS");
+            self.space();
+        }
+        self.object_name(&alter.name);
+        self.space();
+        match &alter.action {
+            TextSearchAction::Options(options) => self.raw_option_list(options),
+            TextSearchAction::AddMapping {
+                token_types,
+                dictionaries,
+            } => {
+                self.kw("ADD");
+                self.space();
+                self.kw("MAPPING");
+                self.space();
+                self.kw("FOR");
+                self.space();
+                self.ident_list(token_types);
+                self.space();
+                self.kw("WITH");
+                self.space();
+                self.name_list(dictionaries);
+            }
+            TextSearchAction::AlterMapping {
+                token_types,
+                dictionaries,
+            } => {
+                self.kw("ALTER");
+                self.space();
+                self.kw("MAPPING");
+                self.space();
+                self.kw("FOR");
+                self.space();
+                self.ident_list(token_types);
+                self.space();
+                self.kw("WITH");
+                self.space();
+                self.name_list(dictionaries);
+            }
+            TextSearchAction::DropMapping {
+                if_exists,
+                token_types,
+            } => {
+                self.kw("DROP");
+                self.space();
+                self.kw("MAPPING");
+                if *if_exists {
+                    self.space();
+                    self.kw("IF");
+                    self.space();
+                    self.kw("EXISTS");
+                }
+                self.space();
+                self.kw("FOR");
+                self.space();
+                self.ident_list(token_types);
+            }
+            TextSearchAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            TextSearchAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            TextSearchAction::SetSchema(name) => {
+                self.kw("SET");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.ident(name);
+            }
+        }
+    }
+
+    fn create_statistics_stmt(&mut self, create: &CreateStatisticsStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("STATISTICS");
+        if create.if_not_exists {
+            self.space();
+            self.kw("IF");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("EXISTS");
+        }
+        if let Some(name) = &create.name {
+            self.space();
+            self.object_name(name);
+        }
+        if !create.kinds.is_empty() {
+            self.space();
+            self.push_char('(');
+            self.ident_list(&create.kinds);
+            self.push_char(')');
+        }
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.expr_list(&create.columns);
+        self.space();
+        self.kw("FROM");
+        self.space();
+        self.object_name(&create.table);
+    }
+
+    fn create_cast_stmt(&mut self, create: &CreateCastStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("CAST");
+        self.space();
+        self.push_char('(');
+        self.type_name(&create.source);
+        self.space();
+        self.kw("AS");
+        self.space();
+        self.type_name(&create.target);
+        self.push_char(')');
+        self.space();
+        match &create.method {
+            CastMethod::Function { name, args } => {
+                self.kw("WITH");
+                self.space();
+                self.kw("FUNCTION");
+                self.space();
+                self.object_name(name);
+                if let Some(args) = args {
+                    self.push_char('(');
+                    for (index, argument) in args.iter().enumerate() {
+                        if index > 0 {
+                            self.push(", ");
+                        }
+                        self.type_name(argument);
+                    }
+                    self.push_char(')');
+                }
+            }
+            CastMethod::WithoutFunction => {
+                self.kw("WITHOUT");
+                self.space();
+                self.kw("FUNCTION");
+            }
+            CastMethod::WithInout => {
+                self.kw("WITH");
+                self.space();
+                self.kw("INOUT");
+            }
+        }
+        if let Some(context) = create.context {
+            self.space();
+            self.kw("AS");
+            self.space();
+            match context {
+                CastContext::Assignment => self.kw("ASSIGNMENT"),
+                CastContext::Implicit => self.kw("IMPLICIT"),
+            }
+        }
+    }
+
+    fn create_operator_stmt(&mut self, create: &CreateOperatorStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("OPERATOR");
+        self.space();
+        self.push(&create.name);
+        self.space();
+        self.raw_option_list(&create.options);
+    }
+
+    fn create_operator_family_stmt(&mut self, create: &CreateOperatorFamilyStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("OPERATOR");
+        self.space();
+        self.kw("FAMILY");
+        self.space();
+        self.object_name(&create.name);
+        self.space();
+        self.kw("USING");
+        self.space();
+        self.ident(&create.method);
+    }
+
+    fn create_operator_class_stmt(&mut self, create: &CreateOperatorClassStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("OPERATOR");
+        self.space();
+        self.kw("CLASS");
+        self.space();
+        self.object_name(&create.name);
+        if create.default {
+            self.space();
+            self.kw("DEFAULT");
+        }
+        self.space();
+        self.kw("FOR");
+        self.space();
+        self.kw("TYPE");
+        self.space();
+        self.type_name(&create.type_name);
+        self.space();
+        self.kw("USING");
+        self.space();
+        self.ident(&create.method);
+        if let Some(family) = &create.family {
+            self.space();
+            self.kw("FAMILY");
+            self.space();
+            self.object_name(family);
+        }
+        self.space();
+        self.kw("AS");
+        self.space();
+        for (index, item) in create.items.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            match item {
+                OperatorClassItem::Storage(type_name) => {
+                    self.kw("STORAGE");
+                    self.space();
+                    self.type_name(type_name);
+                }
+                OperatorClassItem::Operator {
+                    number,
+                    name,
+                    left,
+                    right,
+                    purpose,
+                } => {
+                    self.kw("OPERATOR");
+                    self.space();
+                    self.expr(number);
+                    self.space();
+                    self.push(name);
+                    if left.is_some() || right.is_some() {
+                        self.push_char('(');
+                        if let Some(left) = left {
+                            self.type_name(left);
+                        }
+                        self.push(", ");
+                        if let Some(right) = right {
+                            self.type_name(right);
+                        }
+                        self.push_char(')');
+                    }
+                    if let Some(purpose) = purpose {
+                        self.space();
+                        self.kw("FOR");
+                        self.space();
+                        match purpose {
+                            OperatorPurpose::Search => self.kw("SEARCH"),
+                            OperatorPurpose::OrderBy(family) => {
+                                self.kw("ORDER");
+                                self.space();
+                                self.kw("BY");
+                                self.space();
+                                self.object_name(family);
+                            }
+                        }
+                    }
+                }
+                OperatorClassItem::Function { number, args, name } => {
+                    self.kw("FUNCTION");
+                    self.space();
+                    self.expr(number);
+                    if !args.is_empty() {
+                        self.push_char('(');
+                        for (index, argument) in args.iter().enumerate() {
+                            if index > 0 {
+                                self.push(", ");
+                            }
+                            self.type_name(argument);
+                        }
+                        self.push_char(')');
+                    }
+                    self.space();
+                    self.object_name(name);
+                }
+            }
+        }
+    }
+
+    fn create_policy_stmt(&mut self, create: &CreatePolicyStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("POLICY");
+        self.space();
+        self.ident(&create.name);
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.object_name(&create.table);
+        if let Some(permissive) = create.permissive {
+            self.space();
+            self.kw("AS");
+            self.space();
+            if permissive {
+                self.kw("PERMISSIVE");
+            } else {
+                self.kw("RESTRICTIVE");
+            }
+        }
+        if let Some(command) = create.command {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            self.policy_command(command);
+        }
+        if !create.roles.is_empty() {
+            self.space();
+            self.kw("TO");
+            self.space();
+            self.ident_list(&create.roles);
+        }
+        if let Some(using) = &create.using {
+            self.space();
+            self.kw("USING");
+            self.space();
+            self.push_char('(');
+            self.expr(using);
+            self.push_char(')');
+        }
+        if let Some(with_check) = &create.with_check {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("CHECK");
+            self.space();
+            self.push_char('(');
+            self.expr(with_check);
+            self.push_char(')');
+        }
+    }
+
+    fn policy_command(&mut self, command: PolicyCommand) {
+        match command {
+            PolicyCommand::All => self.kw("ALL"),
+            PolicyCommand::Select => self.kw("SELECT"),
+            PolicyCommand::Insert => self.kw("INSERT"),
+            PolicyCommand::Update => self.kw("UPDATE"),
+            PolicyCommand::Delete => self.kw("DELETE"),
+        }
+    }
+
+    fn alter_policy_stmt(&mut self, alter: &AlterPolicyStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("POLICY");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.object_name(&alter.table);
+        if let Some(new_name) = &alter.new_name {
+            self.space();
+            self.kw("RENAME");
+            self.space();
+            self.kw("TO");
+            self.space();
+            self.ident(new_name);
+        }
+        if let Some(roles) = &alter.roles {
+            self.space();
+            self.kw("TO");
+            self.space();
+            self.ident_list(roles);
+        }
+        if let Some(using) = &alter.using {
+            self.space();
+            self.kw("USING");
+            self.space();
+            self.push_char('(');
+            self.expr(using);
+            self.push_char(')');
+        }
+        if let Some(with_check) = &alter.with_check {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("CHECK");
+            self.space();
+            self.push_char('(');
+            self.expr(with_check);
+            self.push_char(')');
+        }
+    }
+
+    fn security_label_stmt(&mut self, label: &SecurityLabelStmt) {
+        self.kw("SECURITY");
+        self.space();
+        self.kw("LABEL");
+        if let Some(provider) = &label.provider {
+            self.space();
+            self.kw("FOR");
+            self.space();
+            self.ident(provider);
+        }
+        self.space();
+        self.kw("ON");
+        self.space();
+        self.push(&label.object_type);
+        self.space();
+        self.dotted_word_name(&label.object);
+        self.space();
+        self.kw("IS");
+        self.space();
+        match &label.label {
+            Some(text) => self.string_literal(text),
+            None => self.kw("NULL"),
+        }
+    }
+
+    fn import_foreign_schema_stmt(&mut self, import: &ImportForeignSchemaStmt) {
+        self.kw("IMPORT");
+        self.space();
+        self.kw("FOREIGN");
+        self.space();
+        self.kw("SCHEMA");
+        self.space();
+        self.bare_word(&import.remote_schema);
+        match &import.list {
+            ImportList::All => {}
+            ImportList::LimitTo(names) => {
+                self.space();
+                self.kw("LIMIT");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.push_char('(');
+                self.ident_list(names);
+                self.push_char(')');
+            }
+            ImportList::Except(names) => {
+                self.space();
+                self.kw("EXCEPT");
+                self.space();
+                self.push_char('(');
+                self.ident_list(names);
+                self.push_char(')');
+            }
+        }
+        self.space();
+        self.kw("FROM");
+        self.space();
+        self.kw("SERVER");
+        self.space();
+        self.bare_word(&import.server);
+        self.space();
+        self.kw("INTO");
+        self.space();
+        self.bare_word(&import.local_schema);
+        if !import.options.is_empty() {
+            self.space();
+            self.kw("OPTIONS");
+            self.space();
+            self.raw_option_list(&import.options);
+        }
+    }
+
+    fn create_foreign_table_stmt(&mut self, create: &CreateForeignTableStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("FOREIGN");
+        self.space();
+        self.kw("TABLE");
+        self.space();
+        if create.if_not_exists {
+            self.kw("IF");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("EXISTS");
+            self.space();
+        }
+        self.object_name(&create.name);
+        self.space();
+        self.push_char('(');
+        let mut first = true;
+        for column in &create.columns {
+            if !first {
+                self.push(", ");
+            }
+            first = false;
+            self.column_def(column);
+        }
+        for constraint in &create.constraints {
+            if !first {
+                self.push(", ");
+            }
+            first = false;
+            self.table_constraint(constraint);
+        }
+        self.push_char(')');
+        self.space();
+        self.kw("SERVER");
+        self.space();
+        self.ident(&create.server);
+        if !create.options.is_empty() {
+            self.space();
+            self.kw("OPTIONS");
+            self.space();
+            self.raw_option_list(&create.options);
+        }
+    }
+
+    fn alter_type_stmt(&mut self, alter: &AlterTypeStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("TYPE");
+        self.space();
+        self.object_name(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterTypeAction::AddValue {
+                if_not_exists,
+                value,
+                position,
+            } => {
+                self.kw("ADD");
+                self.space();
+                self.kw("VALUE");
+                if *if_not_exists {
+                    self.space();
+                    self.kw("IF");
+                    self.space();
+                    self.kw("NOT");
+                    self.space();
+                    self.kw("EXISTS");
+                }
+                self.space();
+                self.string_literal(value);
+                if let Some((before, neighbour)) = position {
+                    self.space();
+                    if *before {
+                        self.kw("BEFORE");
+                    } else {
+                        self.kw("AFTER");
+                    }
+                    self.space();
+                    self.string_literal(neighbour);
+                }
+            }
+            AlterTypeAction::AlterAttribute { name, type_name } => {
+                self.kw("ALTER");
+                self.space();
+                self.kw("ATTRIBUTE");
+                self.space();
+                self.ident(name);
+                self.space();
+                self.kw("TYPE");
+                self.space();
+                self.type_name(type_name);
+            }
+            AlterTypeAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterTypeAction::RenameAttribute { old, new } => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("ATTRIBUTE");
+                self.space();
+                self.ident(old);
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(new);
+            }
+            AlterTypeAction::SetSchema(name) => {
+                self.kw("SET");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.ident(name);
+            }
+            AlterTypeAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+        }
+    }
+
+    fn alter_role_stmt(&mut self, alter: &AlterRoleStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("ROLE");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterRoleAction::Options(options) => {
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        self.space();
+                    }
+                    self.push(&option.name);
+                    if let Some(value) = &option.value {
+                        self.space();
+                        self.raw_role_value(value);
+                    }
+                }
+            }
+            AlterRoleAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterRoleAction::Set { name, value } => {
+                self.kw("SET");
+                self.space();
+                self.spaced_word_name(name);
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.set_value(value);
+            }
+            AlterRoleAction::Reset(name) => {
+                self.kw("RESET");
+                self.space();
+                self.spaced_word_name(name);
+            }
+        }
+    }
+
+    fn alter_database_stmt(&mut self, alter: &AlterDatabaseStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("DATABASE");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterDatabaseAction::Options(options) => {
+                self.kw("WITH");
+                self.space();
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        self.space();
+                    }
+                    self.push(&option.name);
+                    if let Some(value) = &option.value {
+                        self.space();
+                        self.raw_role_value(value);
+                    }
+                }
+            }
+            AlterDatabaseAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterDatabaseAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterDatabaseAction::Set { name, value } => {
+                self.kw("SET");
+                self.space();
+                self.spaced_word_name(name);
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.set_value(value);
+            }
+            AlterDatabaseAction::Reset(name) => {
+                self.kw("RESET");
+                self.space();
+                self.spaced_word_name(name);
+            }
+            AlterDatabaseAction::RefreshCollation => {
+                self.kw("REFRESH");
+                self.space();
+                self.kw("COLLATION");
+                self.space();
+                self.kw("VERSION");
+            }
+        }
+    }
+
+    fn alter_schema_stmt(&mut self, alter: &AlterSchemaStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("SCHEMA");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterSchemaAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterSchemaAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+        }
+    }
+
     fn create_table_stmt(&mut self, create: &CreateTableStmt) {
         self.kw("CREATE");
         self.space();
@@ -2209,6 +3713,25 @@ impl Deparser {
             DropObjectType::Database => self.kw("DATABASE"),
             DropObjectType::Type => self.kw("TYPE"),
             DropObjectType::Function => self.kw("FUNCTION"),
+            DropObjectType::Publication => self.kw("PUBLICATION"),
+            DropObjectType::Subscription => self.kw("SUBSCRIPTION"),
+            DropObjectType::Aggregate => self.kw("AGGREGATE"),
+            DropObjectType::Statistics => self.kw("STATISTICS"),
+            DropObjectType::Policy => self.kw("POLICY"),
+            DropObjectType::Role => self.kw("ROLE"),
+            DropObjectType::Domain => self.kw("DOMAIN"),
+            DropObjectType::Cast => self.kw("CAST"),
+            DropObjectType::Operator => self.kw("OPERATOR"),
+            DropObjectType::OperatorClass => {
+                self.kw("OPERATOR");
+                self.space();
+                self.kw("CLASS");
+            }
+            DropObjectType::OperatorFamily => {
+                self.kw("OPERATOR");
+                self.space();
+                self.kw("FAMILY");
+            }
         }
         self.space();
         if drop.if_exists {
@@ -2428,7 +3951,11 @@ impl Deparser {
         self.space();
         self.kw("TO");
         self.space();
-        match &set.value {
+        self.set_value(&set.value);
+    }
+
+    fn set_value(&mut self, value: &SetValue) {
+        match value {
             SetValue::Default => self.kw("DEFAULT"),
             SetValue::FromCurrent => {
                 self.kw("FROM");
@@ -2678,6 +4205,22 @@ impl Deparser {
         self.push(&comment.object_type);
         self.space();
         self.dotted_word_name(&comment.object);
+        if let Some(arguments) = &comment.arguments {
+            self.push_char('(');
+            for (index, argument) in arguments.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.type_name(argument);
+            }
+            self.push_char(')');
+        }
+        if let Some(on_object) = &comment.on_object {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.object_name(on_object);
+        }
         self.space();
         self.kw("IS");
         self.space();

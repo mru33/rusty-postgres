@@ -48,6 +48,17 @@ struct RegistryState {
     entries: BTreeMap<SnapshotKey, RegistryEntry>,
 }
 
+/// Aggregate counts for the snapshots in one registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SnapshotStats {
+    /// Total registrations.
+    pub total: usize,
+    /// Registrations that reuse an existing snapshot entry.
+    pub shared: usize,
+    /// Distinct snapshot entries.
+    pub unique: usize,
+}
+
 /// Tracks snapshots of running transactions, sharing identical ones.
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotRegistry {
@@ -131,6 +142,19 @@ impl SnapshotRegistry {
     #[must_use]
     pub fn unique_len(&self) -> usize {
         crate::lock(&self.state).entries.len()
+    }
+
+    /// Returns aggregate sharing statistics for this registry.
+    #[must_use]
+    pub fn stats(&self) -> SnapshotStats {
+        let state = crate::lock(&self.state);
+        let unique = state.entries.len();
+        let total: usize = state.entries.values().map(|entry| entry.refs).sum();
+        SnapshotStats {
+            total,
+            shared: total.saturating_sub(unique),
+            unique,
+        }
     }
 
     /// Returns `true` when no snapshot is registered.
@@ -267,6 +291,14 @@ mod tests {
         assert_eq!(registry.reference_count(&snap), 2);
         assert_eq!(registry.len(), 2);
         assert_eq!(registry.unique_len(), 1);
+        assert_eq!(
+            registry.stats(),
+            super::SnapshotStats {
+                total: 2,
+                shared: 1,
+                unique: 1
+            }
+        );
         assert_eq!(registry.oldest_xmin(), Some(TransactionId::from_u32(10)));
         drop(first);
         assert_eq!(registry.reference_count(&snap), 1);
@@ -274,6 +306,7 @@ mod tests {
         drop(second);
         assert!(registry.is_empty());
         assert_eq!(registry.unique_len(), 0);
+        assert_eq!(registry.stats(), super::SnapshotStats::default());
     }
 
     #[test]
@@ -301,6 +334,10 @@ mod tests {
         assert_eq!(registry.len(), threads);
         assert_eq!(registry.unique_len(), 1);
         assert_eq!(registry.reference_count(&snap), threads);
+        let stats = registry.stats();
+        assert_eq!(stats.total, threads);
+        assert_eq!(stats.shared, threads - 1);
+        assert_eq!(stats.unique, 1);
         assert!(guards.iter().all(|guard| guard.is_shared_with(&guards[0])));
         drop(guards);
         assert!(registry.is_empty());

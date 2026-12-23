@@ -7,13 +7,16 @@ use rusty_types::oid::{
 };
 
 use crate::{
-    CopyFormat, CopyReader, ErrorFields, FieldDescription, FormatCode, FunctionCall,
-    FunctionCallResponse, TransactionStatus, authentication_cleartext_password,
-    authentication_md5_password, authentication_ok, authentication_sasl, command_complete,
-    copy_both_response, copy_data, copy_done, copy_in_response, copy_out_response, data_row,
-    decode_array_binary, decode_parameter, encode_startup, error_response, function_call_response,
-    notice_response, parameter_status, read_frontend_message_with_max, read_startup_with_max,
-    ready_for_query, row_description,
+    BindMessage, CloseMessage, CopyBinaryReader, CopyFormat, CopyReader, CopyRowReader,
+    CopyTextOptions, DescribeMessage, ErrorFields, ExecuteMessage, FieldDescription, FormatCode,
+    FrontendMessage, FunctionCall, FunctionCallResponse, ParseMessage, PgError, StatementTarget,
+    TransactionStatus, authentication_cleartext_password, authentication_md5_password,
+    authentication_ok, authentication_sasl, command_complete, copy_binary_header, copy_binary_row,
+    copy_binary_trailer, copy_both_response, copy_data, copy_done, copy_in_response,
+    copy_out_response, data_row, decode_array_binary, decode_parameter, encode_startup,
+    error_response, function_call_response, notice_response, parameter_status,
+    read_frontend_message_with_max, read_startup_with_max, ready_for_query, row_description,
+    sqlstate,
 };
 
 #[test]
@@ -156,6 +159,137 @@ fn function_call_response_frame() {
     );
 }
 
+#[test]
+fn extended_protocol_message_frames() {
+    let parse = ParseMessage {
+        name: "s".to_owned(),
+        query: "SELECT 1".to_owned(),
+        parameter_types: vec![23],
+    };
+    let mut expected_parse: &[u8] = b"P\x00\x00\x00\x15s\x00SELECT 1\x00\x00\x01\x00\x00\x00\x17";
+    assert_eq!(parse.encode(), expected_parse);
+    assert_eq!(
+        read_frontend_message_with_max(&mut expected_parse, 1024).unwrap(),
+        FrontendMessage::Parse(parse)
+    );
+
+    let bind = BindMessage {
+        portal: "p".to_owned(),
+        statement: "s".to_owned(),
+        parameter_formats: vec![0],
+        parameters: vec![Some(b"v".to_vec()), None],
+        result_formats: vec![1],
+    };
+    let mut expected_bind: &[u8] = b"B\x00\x00\x00\x1bp\x00s\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x01v\xff\xff\xff\xff\x00\x01\x00\x01";
+    assert_eq!(bind.encode(), expected_bind);
+    assert_eq!(
+        read_frontend_message_with_max(&mut expected_bind, 1024).unwrap(),
+        FrontendMessage::Bind(bind)
+    );
+
+    let describe = DescribeMessage::new(StatementTarget::Portal, "p");
+    let mut expected_describe: &[u8] = b"D\x00\x00\x00\x07Pp\x00";
+    assert_eq!(describe.encode(), expected_describe);
+    assert_eq!(
+        read_frontend_message_with_max(&mut expected_describe, 1024).unwrap(),
+        FrontendMessage::Describe(describe)
+    );
+
+    let execute = ExecuteMessage::new("p", 0);
+    let mut expected_execute: &[u8] = b"E\x00\x00\x00\x0ap\x00\x00\x00\x00\x00";
+    assert_eq!(execute.encode(), expected_execute);
+    assert_eq!(
+        read_frontend_message_with_max(&mut expected_execute, 1024).unwrap(),
+        FrontendMessage::Execute(execute)
+    );
+
+    let close = CloseMessage::new(StatementTarget::Statement, "s");
+    let mut expected_close: &[u8] = b"C\x00\x00\x00\x07Ss\x00";
+    assert_eq!(close.encode(), expected_close);
+    assert_eq!(
+        read_frontend_message_with_max(&mut expected_close, 1024).unwrap(),
+        FrontendMessage::Close(close)
+    );
+}
+
+#[test]
+fn copy_text_parsing_edges() {
+    let text_stream = [
+        copy_data(b"1\thello\t\\N\n2\twor"),
+        copy_data(b"\\tld\t\\\\N\n"),
+        copy_done(),
+    ]
+    .concat();
+    let mut reader = CopyRowReader::new_text(text_stream.as_slice(), 1024, CopyTextOptions::text());
+    assert_eq!(
+        reader.next_row().unwrap(),
+        Some(vec![Some(b"1".to_vec()), Some(b"hello".to_vec()), None])
+    );
+    assert_eq!(
+        reader.next_row().unwrap(),
+        Some(vec![
+            Some(b"2".to_vec()),
+            Some(b"wor\tld".to_vec()),
+            Some(b"\\N".to_vec())
+        ])
+    );
+    assert_eq!(reader.next_row().unwrap(), None);
+
+    let csv_stream = [
+        copy_data(b"a,b\n\"x,y\",\"line\n"),
+        copy_data(b"break\"\n"),
+        copy_done(),
+    ]
+    .concat();
+    let mut reader = CopyRowReader::new_csv(csv_stream.as_slice(), 1024, CopyTextOptions::csv());
+    assert_eq!(
+        reader.next_row().unwrap(),
+        Some(vec![Some(b"a".to_vec()), Some(b"b".to_vec())])
+    );
+    assert_eq!(
+        reader.next_row().unwrap(),
+        Some(vec![Some(b"x,y".to_vec()), Some(b"line\nbreak".to_vec())])
+    );
+    assert_eq!(reader.next_row().unwrap(), None);
+}
+
+#[test]
+fn binary_copy_parsing() {
+    let stream = [
+        copy_data(&copy_binary_header(0, &[])),
+        copy_data(&copy_binary_row(&[Some(b"ab"), None])),
+        copy_data(&copy_binary_row(&[Some(b"c")])),
+        copy_data(&copy_binary_trailer()),
+        copy_done(),
+    ]
+    .concat();
+    let mut reader = CopyBinaryReader::new(stream.as_slice(), 1024, 1024);
+    assert_eq!(
+        reader.next_row().unwrap(),
+        Some(vec![Some(b"ab".to_vec()), None])
+    );
+    assert_eq!(reader.next_row().unwrap(), Some(vec![Some(b"c".to_vec())]));
+    assert_eq!(reader.next_row().unwrap(), None);
+    assert!(reader.is_finished());
+}
+
+#[test]
+fn pg_error_frame() {
+    let error = PgError::new(sqlstate::UNIQUE_VIOLATION, "dup")
+        .with_detail("d")
+        .with_hint("h")
+        .with_position(3)
+        .with_where("w")
+        .with_schema_name("s")
+        .with_table_name("t")
+        .with_column_name("c")
+        .with_type_name("y")
+        .with_constraint_name("n");
+    let expected: &[u8] =
+        b"E\x00\x00\x00\x33SERROR\x00C23505\x00Mdup\x00Dd\x00Hh\x00P3\x00Ww\x00ss\x00tt\x00cc\x00dy\x00nn\x00\x00";
+    assert_eq!(error.encode(), expected);
+}
+
 /// Deterministic xorshift generator for reproducible fuzzing.
 struct Rng(u64);
 
@@ -211,6 +345,11 @@ fn arbitrary_bytes_never_panic() {
         let _ = read_frontend_message_with_max(&mut input, 256);
         let _ = FunctionCall::parse(&bytes);
         let _ = FunctionCallResponse::parse(&bytes);
+        let _ = BindMessage::parse(&bytes);
+        let _ = ParseMessage::parse(&bytes);
+        let _ = DescribeMessage::parse(&bytes);
+        let _ = ExecuteMessage::parse(&bytes);
+        let _ = CloseMessage::parse(&bytes);
         let _ = decode_array_binary(&bytes);
         for oid in oids {
             for format in [FormatCode::Text, FormatCode::Binary] {
@@ -220,5 +359,11 @@ fn arbitrary_bytes_never_panic() {
         let _ = decode_parameter(OID_INT4_ARRAY, FormatCode::Text, &bytes);
         let mut reader = CopyReader::new(bytes.as_slice(), 256);
         let _ = reader.next_chunk();
+        let mut text = CopyRowReader::new_text(bytes.as_slice(), 256, CopyTextOptions::text());
+        let _ = text.next_row();
+        let mut csv = CopyRowReader::new_csv(bytes.as_slice(), 256, CopyTextOptions::csv());
+        let _ = csv.next_row();
+        let mut binary = CopyBinaryReader::new(bytes.as_slice(), 256, 256);
+        let _ = binary.next_row();
     }
 }

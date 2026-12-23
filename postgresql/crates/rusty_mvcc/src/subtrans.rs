@@ -4,17 +4,16 @@
 //! overflow their subxid list keep only top-level xids, and visibility then
 //! resolves a subxid to its top-level parent transitively through this store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-use rusty_storage::PAGE_SIZE;
+use std::sync::Mutex;
 
 use crate::error::MvccError;
-use crate::slru::Slru;
+use crate::slru::{DEFAULT_SLRU_SLOTS, SLRU_PAYLOAD_SIZE, SlruBuffer, SlruPage, SlruStats};
 use crate::xid::TransactionId;
 
 /// Parent slots per SLRU page.
-pub const SUBTRANS_SLOTS_PER_PAGE: u32 = PAGE_SIZE as u32 / 4;
+pub const SUBTRANS_SLOTS_PER_PAGE: u32 = SLRU_PAYLOAD_SIZE as u32 / 4;
 
 /// Maximum number of parent links a snapshot caches.
 pub const SUBXID_CACHE_CAPACITY: usize = 64;
@@ -111,10 +110,12 @@ impl Default for SubxidCache {
 }
 
 /// Stores child-to-parent transaction mappings.
+///
+/// Pages live in a bounded SLRU buffer pool; recent lookups are served from
+/// the [`SubxidCache`] that snapshots carry.
 #[derive(Debug)]
 pub struct SubtransStore {
-    slru: Slru,
-    parents: BTreeMap<TransactionId, TransactionId>,
+    buffer: Mutex<SlruBuffer<SlruPage>>,
 }
 
 impl SubtransStore {
@@ -122,8 +123,7 @@ impl SubtransStore {
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            slru: Slru::in_memory(),
-            parents: BTreeMap::new(),
+            buffer: Mutex::new(SlruBuffer::in_memory(DEFAULT_SLRU_SLOTS)),
         }
     }
 
@@ -134,45 +134,16 @@ impl SubtransStore {
     /// Returns [`MvccError`] when the directory cannot be read or a segment is
     /// malformed.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
-        let slru = Slru::open(dir)?;
-        let mut store = Self {
-            slru,
-            parents: BTreeMap::new(),
-        };
-        store.reload();
-        Ok(store)
-    }
-
-    fn reload(&mut self) {
-        self.parents.clear();
-        let pages: Vec<(u32, Box<[u8]>)> = self
-            .slru
-            .pages()
-            .iter()
-            .map(|(&page, bytes)| (page, bytes.clone()))
-            .collect();
-        for (page, bytes) in pages {
-            for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-                let parent = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if parent == 0 {
-                    continue;
-                }
-                let child = page
-                    .saturating_mul(SUBTRANS_SLOTS_PER_PAGE)
-                    .saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
-                self.parents.insert(
-                    TransactionId::from_u32(child),
-                    TransactionId::from_u32(parent),
-                );
-            }
-        }
+        Ok(Self {
+            buffer: Mutex::new(SlruBuffer::open(dir, DEFAULT_SLRU_SLOTS)?),
+        })
     }
 
     /// Records that `child` has parent `parent`.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Corrupt`] when the slot is below the truncation
+    /// Returns [`MvccError::InvalidXid`] when the slot is below the truncation
     /// floor.
     pub fn set_parent(
         &mut self,
@@ -181,33 +152,54 @@ impl SubtransStore {
     ) -> Result<(), MvccError> {
         let page = child.as_u32() / SUBTRANS_SLOTS_PER_PAGE;
         let index = (child.as_u32() % SUBTRANS_SLOTS_PER_PAGE) as usize;
-        let bytes = self.slru.page_mut(page)?;
+        let mut buffer = crate::lock(&self.buffer);
+        if page < buffer.floor() {
+            return Err(MvccError::InvalidXid(child));
+        }
+        let mut pin = buffer.pin(page)?;
         let start = index * 4;
-        bytes[start..start + 4].copy_from_slice(&parent.as_u32().to_le_bytes());
-        self.parents.insert(child, parent);
+        pin.as_mut_slice()[start..start + 4].copy_from_slice(&parent.as_u32().to_le_bytes());
         Ok(())
     }
 
     /// Returns the immediate parent of `child`, if one was recorded.
     #[must_use]
     pub fn parent(&self, child: TransactionId) -> Option<TransactionId> {
-        self.parents.get(&child).copied()
+        let page = child.as_u32() / SUBTRANS_SLOTS_PER_PAGE;
+        let index = (child.as_u32() % SUBTRANS_SLOTS_PER_PAGE) as usize;
+        let mut buffer = crate::lock(&self.buffer);
+        if page < buffer.floor() {
+            return None;
+        }
+        let pin = buffer.pin_existing(page).ok().flatten()?;
+        let start = index * 4;
+        let bytes = pin.as_slice();
+        let parent = u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
+        if parent == 0 {
+            None
+        } else {
+            Some(TransactionId::from_u32(parent))
+        }
     }
 
     /// Resolves `xid` to its top-level parent, following parents transitively.
     ///
-    /// A cycle in the stored tree stops the walk and returns the last id, so
-    /// this method never loops forever.
+    /// A cycle stops the walk and returns the last id, so this method never
+    /// loops forever.
     #[must_use]
     pub fn top_parent(&self, xid: TransactionId) -> TransactionId {
         let mut current = xid;
-        let mut steps = 0u32;
-        while let Some(parent) = self.parents.get(&current).copied() {
-            current = parent;
-            steps += 1;
-            if steps > self.parents.len().saturating_add(1) as u32 {
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = self.parent(current) {
+            if !seen.insert(current) {
                 break;
             }
+            current = parent;
         }
         current
     }
@@ -219,8 +211,8 @@ impl SubtransStore {
     /// Returns [`MvccError::Corrupt`] when the parent links form a cycle.
     pub fn try_top_parent(&self, xid: TransactionId) -> Result<TransactionId, MvccError> {
         let mut current = xid;
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(parent) = self.parents.get(&current).copied() {
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = self.parent(current) {
             if !seen.insert(current) {
                 return Err(MvccError::Corrupt(format!(
                     "cycle in subtransaction parents at {current}"
@@ -237,38 +229,59 @@ impl SubtransStore {
     ///
     /// Returns any I/O error from the underlying SLRU.
     pub fn checkpoint(&mut self) -> Result<(), MvccError> {
-        self.slru.checkpoint()
+        crate::lock(&self.buffer).checkpoint()
     }
 
     /// Drops state below `before` and returns the number of pages discarded.
     ///
     /// # Errors
     ///
-    /// Returns any I/O error from the underlying SLRU.
+    /// Returns [`MvccError::Unsupported`] while a page is pinned and any I/O
+    /// error from the underlying SLRU.
     pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = before.as_u32() / SUBTRANS_SLOTS_PER_PAGE;
-        let dropped = self.slru.truncate(keep_page)?;
-        self.parents
-            .retain(|child, _| child.as_u32() / SUBTRANS_SLOTS_PER_PAGE >= keep_page);
-        Ok(dropped)
+        crate::lock(&self.buffer).truncate(keep_page)
     }
 
     /// Returns the first page still tracked.
     #[must_use]
     pub fn oldest_page(&self) -> u32 {
-        self.slru.oldest_page()
+        crate::lock(&self.buffer).floor()
     }
 
     /// Returns the number of recorded parent links.
+    ///
+    /// This streams the stored pages through the buffer; it does not keep an
+    /// in-memory entry per xid.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.parents.len()
+        let mut buffer = crate::lock(&self.buffer);
+        let Ok(pages) = buffer.stored_pages() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for page in pages {
+            if let Ok(Some(pin)) = buffer.pin_existing(page) {
+                for chunk in pin.as_slice().chunks_exact(4) {
+                    if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != 0 {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Returns `true` when no parent links are recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.parents.is_empty()
+        self.len() == 0
+    }
+
+    /// Returns buffer pool statistics.
+    #[must_use]
+    pub fn stats(&self) -> SlruStats {
+        crate::lock(&self.buffer).stats()
     }
 }
 
@@ -342,6 +355,22 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert!(!cache.overflowed());
+    }
+
+    #[test]
+    fn many_links_survive_buffer_eviction() {
+        let mut store = SubtransStore::in_memory();
+        let mut expected = Vec::new();
+        for page in 0..40u32 {
+            let child = xid(page * super::SUBTRANS_SLOTS_PER_PAGE + 1);
+            let parent = xid(page * super::SUBTRANS_SLOTS_PER_PAGE + 2);
+            store.set_parent(child, parent).unwrap();
+            expected.push((child, parent));
+        }
+        for (child, parent) in expected {
+            assert_eq!(store.parent(child), Some(parent));
+        }
+        assert!(store.stats().evictions > 0);
     }
 
     #[test]

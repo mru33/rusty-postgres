@@ -1,4 +1,291 @@
-//! SHA-512 hash function (FIPS 180-4).
+//! SHA-512 and its truncated variants SHA-384, SHA-512/256 and SHA-512/224
+//! (FIPS 180-4).
+//!
+//! All four share the SHA-512 compression function and 128-byte block size;
+//! they differ only in their initial hash values and output length.
+
+/// SHA-512 initial hash value.
+const H0_512: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+
+/// SHA-384 initial hash value.
+const H0_384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
+/// SHA-512/256 initial hash value.
+const H0_512_256: [u64; 8] = [
+    0x22312194fc2bf72c,
+    0x9f555fa3c84c64c2,
+    0x2393b86b6f53b151,
+    0x963877195940eabd,
+    0x96283ee2a88effe3,
+    0xbe5e1e2553863992,
+    0x2b0199fc2c85b8aa,
+    0x0eb72ddc81c52ca2,
+];
+
+/// SHA-512/224 initial hash value.
+const H0_512_224: [u64; 8] = [
+    0x8c3d37c819544da2,
+    0x73e1996689dcd4d6,
+    0x1dfab7ae32ff9c82,
+    0x679dd514582f9fcf,
+    0x0f6d2b697bd44da8,
+    0x77e36f7304c48942,
+    0x3f9d85a86a1d36c8,
+    0x1112e6ad91d692a1,
+];
+
+/// Streaming state shared by all SHA-512 variants.
+#[derive(Clone)]
+struct Core {
+    state: [u64; 8],
+    buffer: [u8; 128],
+    buffered: usize,
+    length: u128,
+}
+
+impl Core {
+    fn new(iv: [u64; 8]) -> Self {
+        Self {
+            state: iv,
+            buffer: [0; 128],
+            buffered: 0,
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u128);
+        let mut rest = data;
+        while !rest.is_empty() {
+            let take = (128 - self.buffered).min(rest.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&rest[..take]);
+            self.buffered += take;
+            rest = &rest[take..];
+            if self.buffered == 128 {
+                compress(&mut self.state, &self.buffer);
+                self.buffered = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u64; 8] {
+        let bit_len = self.length.wrapping_mul(8);
+        self.buffer[self.buffered] = 0x80;
+        self.buffered += 1;
+        if self.buffered > 112 {
+            for b in &mut self.buffer[self.buffered..] {
+                *b = 0;
+            }
+            compress(&mut self.state, &self.buffer);
+            self.buffered = 0;
+        }
+        for b in &mut self.buffer[self.buffered..112] {
+            *b = 0;
+        }
+        self.buffer[112..128].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut self.state, &self.buffer);
+        self.state
+    }
+}
+
+fn truncate<const N: usize>(state: &[u64; 8]) -> [u8; N] {
+    let mut full = [0u8; 64];
+    for (chunk, word) in full.chunks_mut(8).zip(state.iter()) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&full[..N]);
+    out
+}
+
+/// Streaming SHA-512 hasher.
+///
+/// ```
+/// use rusty_crypto::Sha512;
+/// let mut h = Sha512::new();
+/// h.update(b"ab").update(b"c");
+/// assert_eq!(h.finalize(), Sha512::digest(b"abc"));
+/// ```
+#[derive(Clone)]
+pub struct Sha512 {
+    core: Core,
+}
+
+impl Default for Sha512 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512 {
+    /// Create a fresh hasher.
+    pub fn new() -> Self {
+        Self {
+            core: Core::new(H0_512),
+        }
+    }
+
+    /// Absorb `data`. Returns `self` so calls can be chained.
+    ///
+    /// The length is tracked modulo 2^128 bytes, matching the FIPS 180-4
+    /// length field.
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.core.update(data);
+        self
+    }
+
+    /// Finish hashing and return the 64-byte digest.
+    pub fn finalize(self) -> [u8; 64] {
+        truncate::<64>(&self.core.finalize())
+    }
+
+    /// One-shot convenience: hash `data`.
+    pub fn digest(data: &[u8]) -> [u8; 64] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+}
+
+/// Streaming SHA-384 hasher (SHA-512 truncated to 48 bytes).
+///
+/// ```
+/// use rusty_crypto::Sha384;
+/// assert_eq!(Sha384::digest(b"abc").len(), 48);
+/// ```
+#[derive(Clone)]
+pub struct Sha384 {
+    core: Core,
+}
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha384 {
+    /// Create a fresh hasher.
+    pub fn new() -> Self {
+        Self {
+            core: Core::new(H0_384),
+        }
+    }
+
+    /// Absorb `data`. Returns `self` so calls can be chained.
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.core.update(data);
+        self
+    }
+
+    /// Finish hashing and return the 48-byte digest.
+    pub fn finalize(self) -> [u8; 48] {
+        truncate::<48>(&self.core.finalize())
+    }
+
+    /// One-shot convenience: hash `data`.
+    pub fn digest(data: &[u8]) -> [u8; 48] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+}
+
+/// Streaming SHA-512/256 hasher (SHA-512 truncated to 32 bytes).
+#[derive(Clone)]
+pub struct Sha512_256 {
+    core: Core,
+}
+
+impl Default for Sha512_256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512_256 {
+    /// Create a fresh hasher.
+    pub fn new() -> Self {
+        Self {
+            core: Core::new(H0_512_256),
+        }
+    }
+
+    /// Absorb `data`. Returns `self` so calls can be chained.
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.core.update(data);
+        self
+    }
+
+    /// Finish hashing and return the 32-byte digest.
+    pub fn finalize(self) -> [u8; 32] {
+        truncate::<32>(&self.core.finalize())
+    }
+
+    /// One-shot convenience: hash `data`.
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+}
+
+/// Streaming SHA-512/224 hasher (SHA-512 truncated to 28 bytes).
+#[derive(Clone)]
+pub struct Sha512_224 {
+    core: Core,
+}
+
+impl Default for Sha512_224 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha512_224 {
+    /// Create a fresh hasher.
+    pub fn new() -> Self {
+        Self {
+            core: Core::new(H0_512_224),
+        }
+    }
+
+    /// Absorb `data`. Returns `self` so calls can be chained.
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.core.update(data);
+        self
+    }
+
+    /// Finish hashing and return the 28-byte digest.
+    pub fn finalize(self) -> [u8; 28] {
+        truncate::<28>(&self.core.finalize())
+    }
+
+    /// One-shot convenience: hash `data`.
+    pub fn digest(data: &[u8]) -> [u8; 28] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+}
 
 const K: [u64; 80] = [
     0x428a2f98d728ae22,
@@ -82,103 +369,6 @@ const K: [u64; 80] = [
     0x5fcb6fab3ad6faec,
     0x6c44198c4a475817,
 ];
-
-const H0: [u64; 8] = [
-    0x6a09e667f3bcc908,
-    0xbb67ae8584caa73b,
-    0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1,
-    0x510e527fade682d1,
-    0x9b05688c2b3e6c1f,
-    0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179,
-];
-
-/// Streaming SHA-512 hasher.
-///
-/// ```
-/// use rusty_crypto::Sha512;
-/// let mut h = Sha512::new();
-/// h.update(b"ab").update(b"c");
-/// assert_eq!(h.finalize(), Sha512::digest(b"abc"));
-/// ```
-#[derive(Clone)]
-pub struct Sha512 {
-    state: [u64; 8],
-    buffer: [u8; 128],
-    buffered: usize,
-    length: u128,
-}
-
-impl Default for Sha512 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512 {
-    /// Create a fresh hasher.
-    pub fn new() -> Self {
-        Self {
-            state: H0,
-            buffer: [0; 128],
-            buffered: 0,
-            length: 0,
-        }
-    }
-
-    /// Absorb `data`. Returns `self` so calls can be chained.
-    ///
-    /// The length is tracked modulo 2^128 bytes, matching the FIPS 180-4
-    /// length field.
-    pub fn update(&mut self, data: &[u8]) -> &mut Self {
-        self.length = self.length.wrapping_add(data.len() as u128);
-        let mut rest = data;
-        while !rest.is_empty() {
-            let take = (128 - self.buffered).min(rest.len());
-            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&rest[..take]);
-            self.buffered += take;
-            rest = &rest[take..];
-            if self.buffered == 128 {
-                compress(&mut self.state, &self.buffer);
-                self.buffered = 0;
-            }
-        }
-        self
-    }
-
-    /// Finish hashing and return the 64-byte digest.
-    pub fn finalize(mut self) -> [u8; 64] {
-        let bit_len = self.length.wrapping_mul(8);
-        self.buffer[self.buffered] = 0x80;
-        self.buffered += 1;
-        if self.buffered > 112 {
-            for b in &mut self.buffer[self.buffered..] {
-                *b = 0;
-            }
-            compress(&mut self.state, &self.buffer);
-            self.buffered = 0;
-        }
-        for b in &mut self.buffer[self.buffered..112] {
-            *b = 0;
-        }
-        self.buffer[112..128].copy_from_slice(&bit_len.to_be_bytes());
-        compress(&mut self.state, &self.buffer);
-
-        let mut out = [0u8; 64];
-        for (chunk, word) in out.chunks_mut(8).zip(self.state.iter()) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    /// One-shot convenience: hash `data`.
-    pub fn digest(data: &[u8]) -> [u8; 64] {
-        let mut h = Self::new();
-        h.update(data);
-        h.finalize()
-    }
-}
 
 fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut w = [0u64; 80];

@@ -5,6 +5,8 @@
 //!
 //! * [`xid`] - transaction and command identifiers with PostgreSQL's
 //!   wraparound-aware comparison rules.
+//! * [`xid64`] - a 64-bit transaction id prototype with epoch+offset encoding
+//!   and its migration notes.
 //! * [`xidgen`] - atomic batched transaction-id allocation with a persisted
 //!   high-water mark.
 //! * [`snapshot`] - immutable snapshots, subxid compression and the
@@ -26,6 +28,44 @@
 //!   whether a tuple is visible, invisible or still in progress.
 //! * [`vacuum`] - freeze horizons, xid age and vacuum accounting.
 //! * [`error`] - [`MvccError`], the error type shared by all of the above.
+//!
+//! # Design note: heap versioning, undo, and this hybrid
+//!
+//! There are three common ways to let readers see an older row version:
+//!
+//! * **Heap versioning.** An update writes a new tuple into the heap and marks
+//!   the old one with `xmax`. Readers decide visibility from tuple headers, a
+//!   snapshot and the commit log; vacuum reclaims dead versions afterwards.
+//!   Rollback needs no undo because an aborted `xmin`/`xmax` simply does not
+//!   count.
+//! * **Undo-log MVCC.** The heap keeps the latest row in place and old versions
+//!   are appended to an undo log. A reader walks undo records backwards to the
+//!   version its snapshot needs, and a purge process reclaims undo once no
+//!   snapshot can need it.
+//! * **This crate.** Heap-resident versions plus PostgreSQL-style side tables:
+//!   a commit log, immutable snapshots, subtransaction parents, multixacts and
+//!   an all-visible map. There is no undo log, so rollback is a commit-log
+//!   status and visibility is a header/snapshot/commit-log decision.
+//!
+//! The trade-offs the tests actually exercise:
+//!
+//! * Heap versions never block a reader, but they leave work for vacuum: the
+//!   freeze-plan tests show how a long-lived snapshot holds `oldest_xmin` back
+//!   and can force an aggressive cutoff.
+//! * The commit log is compact (four statuses per byte, 32 752 xids per page,
+//!   1 048 064 per segment, as asserted by `page_and_segment_math`), but a
+//!   status lookup is a separate step from reading the tuple, which is why
+//!   hint bits exist.
+//! * Subtransaction ids are the expensive part of a snapshot. The 64-entry
+//!   cache overflows to the subtransaction SLRU in
+//!   `subxid_cache_overflows_to_the_slru`, and identical snapshots collapse to
+//!   one refcounted entry in `identical_snapshots_share_one_entry`.
+//! * Multixacts keep several xids out of the tuple header; member records span
+//!   SLRU page boundaries (`members_span_page_boundaries`) and have their own
+//!   offset SLRU.
+//! * The all-visible map makes the "nothing to check" case a single bit, but a
+//!   corrupted page is detected only because each stored page carries a
+//!   checksum (`corrupt_page_is_reported`).
 //!
 //! # Thread safety
 //!
@@ -53,6 +93,7 @@ pub mod twophase;
 pub mod vacuum;
 pub mod visibility_map;
 pub mod xid;
+pub mod xid64;
 pub mod xidgen;
 
 mod slru;
@@ -67,14 +108,17 @@ pub use error::MvccError;
 pub use manager::{TransactionHandle, TransactionManager};
 pub use multixact::{MultiXactId, MultiXactMember, MultiXactStatus, MultiXactStore};
 pub use snapshot::{MAX_SNAPSHOT_XIP, MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
-pub use snapshot_registry::{SnapshotGuard, SnapshotRegistry};
+pub use snapshot_registry::{SnapshotGuard, SnapshotRegistry, SnapshotStats};
 pub use subtrans::{SUBXID_CACHE_CAPACITY, SubtransStore, SubxidCache};
 pub use tuple::{HeapTupleHeader, InfoMask, Visibility};
 pub use twophase::{PreparedTransaction, TwoPhaseStore};
 pub use vacuum::{FreezeHorizon, FreezePlan, RelationFrozenXid, VacuumStats, can_freeze, xid_age};
 pub use visibility_map::{VM_BITS_PER_PAGE, VisibilityMap};
 pub use xid::{CommandId, TransactionId};
+pub use xid64::{Xid64, Xid64Gen};
 pub use xidgen::{XID_BATCH_SIZE, XidGen};
+
+pub use slru::SlruStats;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

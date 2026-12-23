@@ -13,8 +13,8 @@
 //! a dump never holds every table in memory. The catalog plan itself stays in
 //! memory, and the client buffers one table's COPY payload at a time.
 //!
-//! The two binaries in this crate are `pg_dump` and `pg_restore`. Everything
-//! they do is available from the library:
+//! The binaries in this crate are `pg_dump`, `pg_restore` and `pg_dumpall`.
+//! Everything they do is available from the library:
 //!
 //! ```no_run
 //! use rusty_client::ClientOptions;
@@ -37,11 +37,14 @@
 pub mod archive;
 pub mod catalog;
 pub mod cli;
+pub mod codec;
 pub mod copy;
 mod crc32c;
+pub mod diff;
 pub mod discover;
 pub mod emit;
 pub mod files;
+pub mod globals;
 pub mod quote;
 pub mod restore;
 pub mod stream;
@@ -64,6 +67,15 @@ pub enum DumpError {
     InvalidOption(String),
     /// The server or client does not support a required feature.
     Unsupported(String),
+    /// A locally produced error carrying a SQLSTATE code.
+    SqlState {
+        /// SQLSTATE code such as `42P01`.
+        code: &'static str,
+        /// Human-readable message.
+        message: String,
+    },
+    /// Several errors collected by a restore that did not stop on the first.
+    RestoreErrors(Vec<String>),
 }
 
 impl DumpError {
@@ -71,6 +83,7 @@ impl DumpError {
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
             Self::Client(error) => error.sqlstate(),
+            Self::SqlState { code, .. } => Some(code),
             _ => None,
         }
     }
@@ -85,6 +98,14 @@ impl fmt::Display for DumpError {
             Self::Catalog(message) => write!(f, "catalog error: {message}"),
             Self::InvalidOption(message) => write!(f, "invalid option: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::SqlState { code, message } => write!(f, "ERROR {code}: {message}"),
+            Self::RestoreErrors(errors) => {
+                write!(f, "restore completed with {} error(s):", errors.len())?;
+                for error in errors {
+                    write!(f, "\n  {error}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

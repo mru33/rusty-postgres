@@ -13,7 +13,9 @@ use rusty_types::Datum;
 
 use crate::bitmap::DeleteVector;
 use crate::bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
-use crate::column::{self, ColumnKind, CompressionPolicy, ZoneMap, check_count, put_u32, put_u64};
+use crate::column::{
+    self, ColumnKind, CompressionPolicy, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
+};
 use crate::error::TableError;
 use crate::part::{
     self, ChunkDescriptor, MvccChunks, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
@@ -21,6 +23,7 @@ use crate::part::{
 use crate::predicate::{Key, Predicate};
 use crate::rowmap::{RowIdMap, StableRowId};
 use crate::statistics::TableStatistics;
+use crate::token::{TokenIndex, TokenQuery};
 
 /// A table row: one datum per column.
 pub type Row = Vec<Datum>;
@@ -204,6 +207,97 @@ impl RowId {
     }
 }
 
+/// Direction of one sort key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    /// Ascending order.
+    #[default]
+    Asc,
+    /// Descending order.
+    Desc,
+}
+
+/// Where nulls appear in one sort key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NullsOrder {
+    /// Nulls before every non-null value.
+    First,
+    /// Nulls after every non-null value.
+    #[default]
+    Last,
+}
+
+/// One column of a table's sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortKey {
+    /// Column index.
+    pub column: usize,
+    /// Ascending or descending.
+    pub direction: SortDirection,
+    /// Null placement.
+    pub nulls: NullsOrder,
+}
+
+impl SortKey {
+    /// Ascending, nulls last.
+    #[must_use]
+    pub fn asc(column: usize) -> Self {
+        Self {
+            column,
+            direction: SortDirection::Asc,
+            nulls: NullsOrder::Last,
+        }
+    }
+
+    /// Descending, nulls last.
+    #[must_use]
+    pub fn desc(column: usize) -> Self {
+        Self {
+            column,
+            direction: SortDirection::Desc,
+            nulls: NullsOrder::Last,
+        }
+    }
+
+    /// Replaces the null placement.
+    #[must_use]
+    pub fn with_nulls(mut self, nulls: NullsOrder) -> Self {
+        self.nulls = nulls;
+        self
+    }
+
+    fn tag(self) -> (u8, u8) {
+        (
+            match self.direction {
+                SortDirection::Asc => 0,
+                SortDirection::Desc => 1,
+            },
+            match self.nulls {
+                NullsOrder::First => 0,
+                NullsOrder::Last => 1,
+            },
+        )
+    }
+
+    fn from_tags(column: usize, direction: u8, nulls: u8) -> Result<Self, TableError> {
+        let direction = match direction {
+            0 => SortDirection::Asc,
+            1 => SortDirection::Desc,
+            _ => return Err(TableError::corrupt("invalid sort direction")),
+        };
+        let nulls = match nulls {
+            0 => NullsOrder::First,
+            1 => NullsOrder::Last,
+            _ => return Err(TableError::corrupt("invalid nulls order")),
+        };
+        Ok(Self {
+            column,
+            direction,
+            nulls,
+        })
+    }
+}
+
 /// Configuration of a columnar table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableOptions {
@@ -211,8 +305,8 @@ pub struct TableOptions {
     pub target_rows: usize,
     /// Default batch size for scans.
     pub batch_size: usize,
-    /// Columns rows are sorted by when parts are written.
-    pub sorted_by: Vec<usize>,
+    /// Sort keys applied when parts are written.
+    pub sorted_by: Vec<SortKey>,
     /// Policy for the optional LZ4 block stage.
     pub compression: CompressionPolicy,
     /// Minimum fractional saving required by [`CompressionPolicy::Auto`].
@@ -249,6 +343,8 @@ pub struct ScanRequest {
     pub value_filter: Option<ValueFilter>,
     /// Structured predicates per column, eligible for encoded-domain pushdown.
     pub predicates: Vec<(usize, Predicate)>,
+    /// Token queries per column, eligible for token-index pruning.
+    pub token_queries: Vec<(usize, TokenQuery)>,
 }
 
 impl ScanRequest {
@@ -267,6 +363,7 @@ impl ScanRequest {
             zone_filter: None,
             value_filter: None,
             predicates: Vec::new(),
+            token_queries: Vec::new(),
         }
     }
 
@@ -301,6 +398,16 @@ impl ScanRequest {
         self.predicates.push((column, predicate));
         self
     }
+
+    /// Installs a token query for a text column.
+    ///
+    /// The token index can prune whole chunks; the query is also evaluated per
+    /// row so results are exact.
+    #[must_use]
+    pub fn with_token_query(mut self, column: usize, query: TokenQuery) -> Self {
+        self.token_queries.push((column, query));
+        self
+    }
 }
 
 /// One batch returned by a [`TableScan`].
@@ -329,6 +436,16 @@ pub struct ScanStats {
     pub rows_returned: u64,
     /// Rows dropped by the delete vector or a value filter.
     pub rows_filtered: u64,
+    /// Chunks skipped by zone-map pruning.
+    pub zone_map_pruned_chunks: u64,
+    /// Chunks skipped by Bloom-filter pruning.
+    pub bloom_pruned_chunks: u64,
+    /// Chunks skipped by token-index pruning.
+    pub token_index_pruned_chunks: u64,
+    /// Chunks a scan expects to read after pruning.
+    pub estimated_chunks_read: u64,
+    /// Rows a scan expects to examine after pruning.
+    pub estimated_rows_read: u64,
 }
 
 /// Iterator of row batches.
@@ -813,7 +930,14 @@ impl ColumnarTable {
                     self.options.min_compression_gain,
                 )?;
                 let bloom = build_bloom(encoded.kind, &values);
-                chunks.push(append_encoded(&mut data, column as u32, encoded, bloom));
+                let token_index = build_token_index(encoded.kind, &values);
+                chunks.push(append_encoded(
+                    &mut data,
+                    column as u32,
+                    encoded,
+                    bloom,
+                    token_index,
+                ));
             }
             let xmin: Vec<u32> = chunk_versions
                 .iter()
@@ -930,12 +1054,19 @@ impl ColumnarTable {
         })
     }
 
-    /// Rewrites every part sorted by `columns` and records the new sort key.
+    /// Rewrites every part sorted by `columns` (ascending, nulls last).
     pub fn cluster(&mut self, columns: &[usize]) -> Result<CompactionStats, TableError> {
-        for &column in columns {
-            if column >= self.column_count {
+        let keys: Vec<SortKey> = columns.iter().copied().map(SortKey::asc).collect();
+        self.cluster_by(&keys)
+    }
+
+    /// Rewrites every part with an explicit per-column sort order.
+    pub fn cluster_by(&mut self, keys: &[SortKey]) -> Result<CompactionStats, TableError> {
+        for key in keys {
+            if key.column >= self.column_count {
                 return Err(TableError::invalid_row(format!(
-                    "cluster column {column} is out of range"
+                    "cluster column {} is out of range",
+                    key.column
                 )));
             }
         }
@@ -952,7 +1083,7 @@ impl ColumnarTable {
             std::fs::remove_file(part.path())?;
         }
         self.parts.clear();
-        self.options.sorted_by = columns.to_vec();
+        self.options.sorted_by = keys.to_vec();
         write_meta(&self.path, self.column_count, &self.options)?;
         self.write_entries(kept.clone(), 0)?;
         self.retain_stable(&kept)?;
@@ -1223,6 +1354,13 @@ impl ColumnarTable {
                 )));
             }
         }
+        for (column, _) in &request.token_queries {
+            if *column >= self.column_count {
+                return Err(TableError::invalid_row(format!(
+                    "token column {column} is out of range"
+                )));
+            }
+        }
         let batch_size = request.batch_size.max(1);
         let mut batches: Vec<RowBatch> = Vec::new();
         let mut stats = ScanStats::default();
@@ -1236,6 +1374,8 @@ impl ColumnarTable {
             for group in &footer.row_groups {
                 stats.row_groups_scanned += 1;
                 let mut pruned = false;
+                let mut bloom_pruned = false;
+                let mut token_pruned = false;
                 if let Some(filter) = &request.zone_filter {
                     for &column in &request.columns {
                         let Some(chunk) = group.chunks.get(column) else {
@@ -1247,14 +1387,32 @@ impl ColumnarTable {
                         }
                     }
                 }
+                if !pruned && predicates_prune_zone(group, request) {
+                    pruned = true;
+                }
+                if !pruned && token_prunes(group, request) {
+                    pruned = true;
+                    token_pruned = true;
+                }
                 if !pruned && bloom_prunes(group, request) {
                     pruned = true;
+                    bloom_pruned = true;
                 }
                 if pruned {
                     stats.row_groups_pruned += 1;
+                    let chunks = request.columns.len() as u64;
+                    if bloom_pruned {
+                        stats.bloom_pruned_chunks += chunks;
+                    } else if token_pruned {
+                        stats.token_index_pruned_chunks += chunks;
+                    } else {
+                        stats.zone_map_pruned_chunks += chunks;
+                    }
                     row_base += group.row_count;
                     continue;
                 }
+                stats.estimated_chunks_read += request.columns.len() as u64;
+                stats.estimated_rows_read += group.row_count;
                 let mut decoded: Vec<Vec<Option<Datum>>> =
                     Vec::with_capacity(request.columns.len());
                 for &column in &request.columns {
@@ -1330,6 +1488,10 @@ impl ColumnarTable {
                         stats.rows_filtered += 1;
                         continue;
                     }
+                    if !row_matches_token_queries(request, &request.columns, &values) {
+                        stats.rows_filtered += 1;
+                        continue;
+                    }
                     pending_rows.push(values);
                     pending_ids.push(RowId {
                         part: part.id(),
@@ -1382,6 +1544,10 @@ impl ColumnarTable {
                 values.push(value.clone());
             }
             if !keep {
+                stats.rows_filtered += 1;
+                continue;
+            }
+            if !row_matches_token_queries(request, &request.columns, &values) {
                 stats.rows_filtered += 1;
                 continue;
             }
@@ -1663,6 +1829,13 @@ impl TableAm for ColumnarTable {
                 )));
             }
         }
+        for (column, _) in &request.token_queries {
+            if *column >= self.column_count {
+                return Err(TableError::invalid_row(format!(
+                    "token column {column} is out of range"
+                )));
+            }
+        }
         let batch_size = request.batch_size.max(1);
         let mut batches: Vec<RowBatch> = Vec::new();
         let mut stats = ScanStats::default();
@@ -1676,6 +1849,8 @@ impl TableAm for ColumnarTable {
             for group in &footer.row_groups {
                 stats.row_groups_scanned += 1;
                 let mut pruned = false;
+                let mut bloom_pruned = false;
+                let mut token_pruned = false;
                 if let Some(filter) = &request.zone_filter {
                     for &column in &request.columns {
                         let Some(chunk) = group.chunks.get(column) else {
@@ -1687,14 +1862,32 @@ impl TableAm for ColumnarTable {
                         }
                     }
                 }
+                if !pruned && predicates_prune_zone(group, request) {
+                    pruned = true;
+                }
+                if !pruned && token_prunes(group, request) {
+                    pruned = true;
+                    token_pruned = true;
+                }
                 if !pruned && bloom_prunes(group, request) {
                     pruned = true;
+                    bloom_pruned = true;
                 }
                 if pruned {
                     stats.row_groups_pruned += 1;
+                    let chunks = request.columns.len() as u64;
+                    if bloom_pruned {
+                        stats.bloom_pruned_chunks += chunks;
+                    } else if token_pruned {
+                        stats.token_index_pruned_chunks += chunks;
+                    } else {
+                        stats.zone_map_pruned_chunks += chunks;
+                    }
                     row_base += group.row_count;
                     continue;
                 }
+                stats.estimated_chunks_read += request.columns.len() as u64;
+                stats.estimated_rows_read += group.row_count;
                 let mut decoded: Vec<Vec<Option<Datum>>> =
                     Vec::with_capacity(request.columns.len());
                 for &column in &request.columns {
@@ -1755,6 +1948,10 @@ impl TableAm for ColumnarTable {
                         stats.rows_filtered += 1;
                         continue;
                     }
+                    if !row_matches_token_queries(request, &request.columns, &values) {
+                        stats.rows_filtered += 1;
+                        continue;
+                    }
                     pending_rows.push(values);
                     pending_ids.push(RowId {
                         part: part.id(),
@@ -1803,6 +2000,10 @@ impl TableAm for ColumnarTable {
                 values.push(value.clone());
             }
             if !keep {
+                stats.rows_filtered += 1;
+                continue;
+            }
+            if !row_matches_token_queries(request, &request.columns, &values) {
                 stats.rows_filtered += 1;
                 continue;
             }
@@ -2005,6 +2206,25 @@ fn build_bloom(kind: ColumnKind, values: &[Datum]) -> Option<BloomFilter> {
     inserted.then_some(bloom)
 }
 
+fn build_token_index(kind: ColumnKind, values: &[Datum]) -> Option<TokenIndex> {
+    if !matches!(
+        kind,
+        ColumnKind::Text | ColumnKind::Json | ColumnKind::Jsonb
+    ) {
+        return None;
+    }
+    let entries = values
+        .iter()
+        .enumerate()
+        .filter_map(|(row, value)| match value {
+            Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) => {
+                Some((row as u32, text.clone()))
+            }
+            _ => None,
+        });
+    Some(TokenIndex::build(values.len() as u32, entries))
+}
+
 fn bloom_prunes(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
     for &column in &request.columns {
         let Some(chunk) = group.chunks.get(column) else {
@@ -2033,6 +2253,149 @@ fn bloom_prunes(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
     false
 }
 
+fn zone_key(value: &ZoneValue) -> Option<Key> {
+    match value {
+        ZoneValue::Bool(value) => Some(Key::Bool(*value)),
+        ZoneValue::Int(value) => Some(Key::Int(*value)),
+        ZoneValue::Float(value) => Some(Key::Float(*value)),
+        ZoneValue::Text(value) => Some(Key::Text(value.clone())),
+    }
+}
+
+fn compare_keys(left: &Key, right: &Key) -> Option<Ordering> {
+    left.compare(right).ok().flatten()
+}
+
+fn strictly_below(left: &Key, right: &Key) -> bool {
+    match compare_keys(left, right) {
+        Some(ordering) => ordering == Ordering::Less,
+        None => true,
+    }
+}
+
+fn at_or_below(left: &Key, right: &Key) -> bool {
+    match compare_keys(left, right) {
+        Some(ordering) => ordering != Ordering::Greater,
+        None => true,
+    }
+}
+
+fn strictly_above(left: &Key, right: &Key) -> bool {
+    match compare_keys(left, right) {
+        Some(ordering) => ordering == Ordering::Greater,
+        None => true,
+    }
+}
+
+fn at_or_above(left: &Key, right: &Key) -> bool {
+    match compare_keys(left, right) {
+        Some(ordering) => ordering != Ordering::Less,
+        None => true,
+    }
+}
+
+/// Returns `false` only when the zone map proves that no row can match.
+fn zone_may_match(predicate: &Predicate, zone: &ZoneMap) -> bool {
+    match predicate {
+        Predicate::IsNull => return true,
+        Predicate::IsNotNull => return !zone.is_empty(),
+        _ => {}
+    }
+    if zone.is_empty() {
+        return false;
+    }
+    let (Some(min), Some(max)) = (
+        zone.min.as_ref().and_then(zone_key),
+        zone.max.as_ref().and_then(zone_key),
+    ) else {
+        return true;
+    };
+    match predicate {
+        Predicate::Eq(literal) => match Key::of_datum(literal) {
+            Some(key) => at_or_above(&key, &min) && at_or_below(&key, &max),
+            None => true,
+        },
+        Predicate::Lt(literal) => match Key::of_datum(literal) {
+            Some(key) => strictly_below(&min, &key),
+            None => true,
+        },
+        Predicate::Le(literal) => match Key::of_datum(literal) {
+            Some(key) => at_or_below(&min, &key),
+            None => true,
+        },
+        Predicate::Gt(literal) => match Key::of_datum(literal) {
+            Some(key) => strictly_above(&max, &key),
+            None => true,
+        },
+        Predicate::Ge(literal) => match Key::of_datum(literal) {
+            Some(key) => at_or_above(&max, &key),
+            None => true,
+        },
+        Predicate::Between(low, high) => match (Key::of_datum(low), Key::of_datum(high)) {
+            (Some(low), Some(high)) => at_or_above(&max, &low) && at_or_below(&min, &high),
+            _ => true,
+        },
+        Predicate::LikePrefix(prefix) => match (&min, &max) {
+            (Key::Text(min), Key::Text(max)) => {
+                let prefix = prefix.as_str();
+                !(prefix > max.as_str() || (prefix < min.as_str() && !min.starts_with(prefix)))
+            }
+            _ => true,
+        },
+        Predicate::In(values) => values
+            .iter()
+            .any(|value| zone_may_match(&Predicate::Eq(value.clone()), zone)),
+        Predicate::IsNull | Predicate::IsNotNull => true,
+    }
+}
+
+fn predicates_prune_zone(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
+    for &column in &request.columns {
+        let Some(chunk) = group.chunks.get(column) else {
+            continue;
+        };
+        for (target, predicate) in &request.predicates {
+            if *target == column && !zone_may_match(predicate, &chunk.zone_map) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn token_prunes(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
+    for &column in &request.columns {
+        let Some(chunk) = group.chunks.get(column) else {
+            continue;
+        };
+        let Some(index) = &chunk.token_index else {
+            continue;
+        };
+        for (target, query) in &request.token_queries {
+            if *target == column && !index.may_match(query) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn row_matches_token_queries(request: &ScanRequest, columns: &[usize], values: &[Datum]) -> bool {
+    for (target, query) in &request.token_queries {
+        let Some(position) = columns.iter().position(|column| column == target) else {
+            continue;
+        };
+        let matches = match values.get(position) {
+            Some(Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text)) => query.matches(text),
+            _ => true,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
 fn compare_datum(left: &Datum, right: &Datum) -> Ordering {
     if let (Some(left_key), Some(right_key)) = (Key::of_datum(left), Key::of_datum(right)) {
         if let Ok(Some(ordering)) = left_key.compare(&right_key) {
@@ -2042,10 +2405,31 @@ fn compare_datum(left: &Datum, right: &Datum) -> Ordering {
     left.to_string().cmp(&right.to_string())
 }
 
-fn compare_rows(left: &Row, right: &Row, columns: &[usize]) -> Ordering {
-    for &column in columns {
-        let ordering = match (left.get(column), right.get(column)) {
-            (Some(left), Some(right)) => compare_datum(left, right),
+fn compare_sort_value(left: &Datum, right: &Datum, key: &SortKey) -> Ordering {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => match key.nulls {
+            NullsOrder::First => Ordering::Less,
+            NullsOrder::Last => Ordering::Greater,
+        },
+        (false, true) => match key.nulls {
+            NullsOrder::First => Ordering::Greater,
+            NullsOrder::Last => Ordering::Less,
+        },
+        (false, false) => {
+            let ordering = compare_datum(left, right);
+            match key.direction {
+                SortDirection::Asc => ordering,
+                SortDirection::Desc => ordering.reverse(),
+            }
+        }
+    }
+}
+
+fn compare_rows(left: &Row, right: &Row, keys: &[SortKey]) -> Ordering {
+    for key in keys {
+        let ordering = match (left.get(key.column), right.get(key.column)) {
+            (Some(left), Some(right)) => compare_sort_value(left, right, key),
             (None, None) => Ordering::Equal,
             (None, _) => Ordering::Less,
             (_, None) => Ordering::Greater,
@@ -2057,18 +2441,18 @@ fn compare_rows(left: &Row, right: &Row, columns: &[usize]) -> Ordering {
     Ordering::Equal
 }
 
-fn sort_versions(versions: &mut [RowVersion], columns: &[usize]) {
-    if columns.is_empty() {
+fn sort_versions(versions: &mut [RowVersion], keys: &[SortKey]) {
+    if keys.is_empty() {
         return;
     }
-    versions.sort_by(|left, right| compare_rows(&left.row, &right.row, columns));
+    versions.sort_by(|left, right| compare_rows(&left.row, &right.row, keys));
 }
 
-fn sort_entries(entries: &mut [(StableRowId, RowVersion)], columns: &[usize]) {
-    if columns.is_empty() {
+fn sort_entries(entries: &mut [(StableRowId, RowVersion)], keys: &[SortKey]) {
+    if keys.is_empty() {
         return;
     }
-    entries.sort_by(|left, right| compare_rows(&left.1.row, &right.1.row, columns));
+    entries.sort_by(|left, right| compare_rows(&left.1.row, &right.1.row, keys));
 }
 
 fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], TableError> {
@@ -2208,6 +2592,7 @@ fn append_encoded(
     column: u32,
     encoded: column::EncodedChunk,
     bloom: Option<crate::bloom::BloomFilter>,
+    token_index: Option<crate::token::TokenIndex>,
 ) -> ChunkDescriptor {
     let data_offset = data.len() as u64;
     data.extend_from_slice(&encoded.payload);
@@ -2223,6 +2608,7 @@ fn append_encoded(
         null_count: encoded.null_count,
         zone_map: encoded.zone_map,
         bloom,
+        token_index,
     }
 }
 
@@ -2236,7 +2622,7 @@ fn encode_meta(
         .map(|&value| Datum::Int8(i64::from(value)))
         .collect();
     let encoded = column::encode_chunk(&datums)?;
-    Ok(append_encoded(data, column, encoded, None))
+    Ok(append_encoded(data, column, encoded, None, None))
 }
 
 fn part_id_from_name(name: &str) -> Option<u64> {
@@ -2251,8 +2637,11 @@ fn write_meta(path: &Path, column_count: usize, options: &TableOptions) -> Resul
     put_u64(&mut bytes, options.target_rows as u64);
     put_u64(&mut bytes, options.batch_size as u64);
     put_u64(&mut bytes, options.sorted_by.len() as u64);
-    for &column in &options.sorted_by {
-        put_u32(&mut bytes, column as u32);
+    for key in &options.sorted_by {
+        put_u32(&mut bytes, key.column as u32);
+        let (direction, nulls) = key.tag();
+        bytes.push(direction);
+        bytes.push(nulls);
     }
     bytes.push(options.compression.tag());
     put_u64(&mut bytes, options.min_compression_gain.to_bits());
@@ -2312,7 +2701,15 @@ fn read_meta(path: &Path) -> Result<(usize, TableOptions), TableError> {
         if column >= column_count {
             return Err(TableError::corrupt("sorted column is out of range"));
         }
-        sorted_by.push(column);
+        let direction = *bytes
+            .get(cursor)
+            .ok_or_else(|| TableError::corrupt("table metadata is truncated"))?;
+        cursor += 1;
+        let nulls = *bytes
+            .get(cursor)
+            .ok_or_else(|| TableError::corrupt("table metadata is truncated"))?;
+        cursor += 1;
+        sorted_by.push(SortKey::from_tags(column, direction, nulls)?);
     }
     let compression_byte = *bytes
         .get(cursor)

@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::time::Duration;
 
-use crate::CInt;
+use crate::{CInt, Signal};
 
 /// `RUSAGE_SELF`
 pub const RUSAGE_SELF: CInt = 0;
@@ -42,6 +42,14 @@ pub const PR_GET_NAME: CInt = 16;
 pub const PR_SET_NO_NEW_PRIVS: CInt = 38;
 /// `PR_GET_NO_NEW_PRIVS`
 pub const PR_GET_NO_NEW_PRIVS: CInt = 39;
+/// `PR_SET_PDEATHSIG`
+pub const PR_SET_PDEATHSIG: CInt = 1;
+/// `PR_GET_PDEATHSIG`
+pub const PR_GET_PDEATHSIG: CInt = 2;
+/// `PR_SET_CHILD_SUBREAPER`
+pub const PR_SET_CHILD_SUBREAPER: CInt = 36;
+/// `PR_GET_CHILD_SUBREAPER`
+pub const PR_GET_CHILD_SUBREAPER: CInt = 37;
 
 /// Maximum length of a process name, excluding the terminating NUL.
 pub const PROCESS_NAME_LEN: usize = 15;
@@ -355,6 +363,73 @@ pub fn dumpable() -> io::Result<bool> {
     }
 }
 
+/// Sets the signal delivered to this thread when its parent thread dies.
+///
+/// `None` clears the setting. The signal is reset in children created by
+/// `fork`, so it is normally set inside the child after spawning.
+pub fn set_pdeathsig(signal: Option<Signal>) -> io::Result<()> {
+    let number = signal.map_or(0, Signal::number);
+    // SAFETY: prctl is variadic; PR_SET_PDEATHSIG takes one integer argument.
+    if unsafe { ffi::prctl(PR_SET_PDEATHSIG, number as u64, 0u64, 0u64, 0u64) } < 0 {
+        Err(last_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Returns the parent-death signal, if one is set.
+pub fn pdeathsig() -> io::Result<Option<Signal>> {
+    let mut value: CInt = 0;
+    // SAFETY: prctl is variadic; PR_GET_PDEATHSIG writes one C int through the
+    // pointer we pass, which is live for the duration of the call.
+    if unsafe {
+        ffi::prctl(
+            PR_GET_PDEATHSIG,
+            (&mut value as *mut CInt) as u64,
+            0u64,
+            0u64,
+            0u64,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    Ok(Signal::from_number(value))
+}
+
+/// Makes this process the subreaper for orphaned descendants.
+///
+/// A subreaper receives reparented grandchildren instead of init.
+pub fn set_child_subreaper(enabled: bool) -> io::Result<()> {
+    // SAFETY: prctl is variadic; PR_SET_CHILD_SUBREAPER takes one integer.
+    if unsafe { ffi::prctl(PR_SET_CHILD_SUBREAPER, u64::from(enabled), 0u64, 0u64, 0u64) } < 0 {
+        Err(last_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether this process is a child subreaper.
+pub fn child_subreaper() -> io::Result<bool> {
+    let mut value: CInt = 0;
+    // SAFETY: prctl is variadic; PR_GET_CHILD_SUBREAPER writes one C int
+    // through the pointer we pass, which is live for the call.
+    if unsafe {
+        ffi::prctl(
+            PR_GET_CHILD_SUBREAPER,
+            (&mut value as *mut CInt) as u64,
+            0u64,
+            0u64,
+            0u64,
+        )
+    } < 0
+    {
+        Err(last_error())
+    } else {
+        Ok(value != 0)
+    }
+}
+
 /// Identifies the running kernel.
 pub fn uname() -> io::Result<Uname> {
     let mut raw = UtsName::default();
@@ -450,6 +525,24 @@ mod tests {
         set_dumpable(!original).unwrap();
         assert_eq!(dumpable().unwrap(), !original);
         set_dumpable(original).unwrap();
+    }
+
+    #[test]
+    fn pdeathsig_roundtrips() {
+        let original = pdeathsig().unwrap();
+        set_pdeathsig(Some(Signal::Usr1)).unwrap();
+        assert_eq!(pdeathsig().unwrap(), Some(Signal::Usr1));
+        set_pdeathsig(None).unwrap();
+        assert_eq!(pdeathsig().unwrap(), None);
+        set_pdeathsig(original).unwrap();
+    }
+
+    #[test]
+    fn child_subreaper_roundtrips() {
+        let original = child_subreaper().unwrap();
+        set_child_subreaper(!original).unwrap();
+        assert_eq!(child_subreaper().unwrap(), !original);
+        set_child_subreaper(original).unwrap();
     }
 
     #[test]

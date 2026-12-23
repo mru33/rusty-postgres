@@ -6,10 +6,10 @@
 //! pre-order with planning/execution totals and renders PostgreSQL-style
 //! `(actual time=... rows=... loops=...)` lines plus a summary.
 //!
-//! The rendered format is:
+//! The rendered format matches the planner's tree indentation:
 //!
 //! ```text
-//! <indent><node>  (actual time=<ms> rows=<rows> loops=1) [batches=<n> memory=<bytes>]
+//! <prefix><node>  (cost=<startup>..<total> rows=<est> width=<w>) (actual time=<ms> rows=<rows> loops=1) [batches=<n> memory=<bytes>]
 //! Planning Time: <ms>
 //! Execution Time: <ms>
 //! Rows: <rows>
@@ -32,6 +32,14 @@ pub struct NodeMetrics {
     pub node: String,
     /// Depth in the plan tree (0 is the root).
     pub depth: usize,
+    /// Estimated rows from the planner.
+    pub estimated_rows: f64,
+    /// Estimated row width from the planner.
+    pub estimated_width: u32,
+    /// Planner startup cost.
+    pub startup_cost: f64,
+    /// Planner total cost.
+    pub total_cost: f64,
     /// Rows emitted to the parent.
     pub rows: u64,
     /// Batches emitted to the parent.
@@ -80,12 +88,19 @@ impl AnalyzedPlan {
     pub fn render(&self) -> String {
         let mut out = String::new();
         for node in &self.nodes {
-            let indent = "  ".repeat(node.depth);
+            let prefix = node_prefix(node.depth);
             let millis = node.time.as_secs_f64() * 1_000.0;
             let _ = writeln!(
                 out,
-                "{indent}{}  (actual time={millis:.3} rows={} loops=1) [batches={} memory={} bytes]",
-                node.node, node.rows, node.batches, node.memory_peak
+                "{prefix}{}  (cost={:.2}..{:.2} rows={:.0} width={}) (actual time={millis:.3} rows={} loops=1) [batches={} memory={} bytes]",
+                node.node,
+                node.startup_cost,
+                node.total_cost,
+                node.estimated_rows,
+                node.estimated_width,
+                node.rows,
+                node.batches,
+                node.memory_peak
             );
         }
         let _ = writeln!(
@@ -101,6 +116,15 @@ impl AnalyzedPlan {
         let _ = writeln!(out, "Rows: {}", self.total_rows);
         let _ = write!(out, "Memory: peak {} bytes", self.memory_peak);
         out
+    }
+}
+
+/// Indentation matching the planner's text format.
+fn node_prefix(depth: usize) -> String {
+    if depth == 0 {
+        String::new()
+    } else {
+        format!("{}->  ", " ".repeat(2 + 6 * (depth - 1)))
     }
 }
 
@@ -196,7 +220,9 @@ mod tests {
             Duration::from_millis(2),
         );
         let text = analyzed.render();
-        assert!(text.contains("Seq Scan  (actual time="));
+        assert!(text.contains("Seq Scan"));
+        assert!(text.contains("(cost="));
+        assert!(text.contains("(actual time="));
         assert!(text.contains("loops=1"));
         assert!(text.contains("Planning Time: 1.000 ms"));
         assert!(text.contains("Execution Time: 2.000 ms"));

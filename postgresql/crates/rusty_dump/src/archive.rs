@@ -5,7 +5,8 @@
 //! An archive is a header followed by length-prefixed records:
 //!
 //! ```text
-//! header:  magic "RUSTYDMP" (8 bytes), version u16 LE, reserved u16 LE
+//! header:  magic "RUSTYDMP" (8 bytes), version u16 LE,
+//!          data-block codec u16 LE (0 none, 1 RLE)
 //! record:  tag u8, payload length u32 LE, payload, CRC32C(payload) u32 LE
 //! ```
 //!
@@ -41,6 +42,7 @@
 use std::fmt;
 use std::io::{Read, Write};
 
+use crate::codec::{ArchiveCodec, CodecError, rle_compress, rle_decompress};
 use crate::crc32c::crc32c;
 
 /// Archive magic bytes.
@@ -396,6 +398,8 @@ pub enum ArchiveError {
     },
     /// A tar header is malformed.
     TarHeader(String),
+    /// A data-block codec failed.
+    Codec(CodecError),
     /// A payload length exceeded [`MAX_PAYLOAD`].
     TooLarge(u32),
     /// Records ran out before the end record.
@@ -436,6 +440,7 @@ impl fmt::Display for ArchiveError {
                 write!(f, "tar member {member:?} has a bad header checksum")
             }
             Self::TarHeader(message) => write!(f, "malformed tar header: {message}"),
+            Self::Codec(error) => write!(f, "archive codec error: {error}"),
             Self::TooLarge(length) => write!(f, "archive payload of {length} bytes is too large"),
             Self::MissingEnd => write!(f, "archive has no end record"),
             Self::RecordCountMismatch { expected, actual } => write!(
@@ -461,6 +466,12 @@ impl From<std::io::Error> for ArchiveError {
     }
 }
 
+impl From<CodecError> for ArchiveError {
+    fn from(error: CodecError) -> Self {
+        Self::Codec(error)
+    }
+}
+
 /// Whether `bytes` start with the archive magic.
 pub fn is_archive(bytes: &[u8]) -> bool {
     bytes.starts_with(&MAGIC)
@@ -473,19 +484,38 @@ pub fn is_archive(bytes: &[u8]) -> bool {
 pub struct ArchiveWriter<W: Write> {
     writer: W,
     records: u64,
+    codec: ArchiveCodec,
 }
 
 impl<W: Write> ArchiveWriter<W> {
-    /// Writes the archive header.
+    /// Writes the archive header with no compression.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the writer fails.
-    pub fn new(mut writer: W) -> Result<Self, ArchiveError> {
+    pub fn new(writer: W) -> Result<Self, ArchiveError> {
+        Self::with_codec(writer, ArchiveCodec::None)
+    }
+
+    /// Writes the archive header with a data-block codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails.
+    pub fn with_codec(mut writer: W, codec: ArchiveCodec) -> Result<Self, ArchiveError> {
         writer.write_all(&MAGIC)?;
         writer.write_all(&VERSION.to_le_bytes())?;
-        writer.write_all(&0u16.to_le_bytes())?;
-        Ok(Self { writer, records: 0 })
+        writer.write_all(&u16::from(codec.id()).to_le_bytes())?;
+        Ok(Self {
+            writer,
+            records: 0,
+            codec,
+        })
+    }
+
+    /// The codec used for data blocks.
+    pub fn codec(&self) -> ArchiveCodec {
+        self.codec
     }
 
     /// Writes the metadata record.
@@ -533,9 +563,10 @@ impl<W: Write> ArchiveWriter<W> {
         push_string(&mut payload, &block.table)?;
         push_string(&mut payload, &block.sql)?;
         payload.extend_from_slice(&block.rows.to_le_bytes());
-        let length = checked_length(block.data.len())?;
+        let data = encode_data(&block.data, self.codec)?;
+        let length = checked_length(data.len())?;
         payload.extend_from_slice(&length.to_le_bytes());
-        payload.extend_from_slice(&block.data);
+        payload.extend_from_slice(&data);
         write_record(&mut self.writer, TAG_DATA, &payload)?;
         self.records += 1;
         Ok(())
@@ -580,6 +611,34 @@ fn write_record<W: Write>(writer: &mut W, tag: u8, payload: &[u8]) -> Result<(),
     Ok(())
 }
 
+fn encode_data(data: &[u8], codec: ArchiveCodec) -> Result<Vec<u8>, ArchiveError> {
+    match codec {
+        ArchiveCodec::None => Ok(data.to_vec()),
+        ArchiveCodec::Rle => {
+            let mut out = Vec::with_capacity(data.len());
+            let length = u32::try_from(data.len()).map_err(|_| ArchiveError::TooLarge(u32::MAX))?;
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&rle_compress(data));
+            Ok(out)
+        }
+    }
+}
+
+fn decode_data(data: Vec<u8>, codec: ArchiveCodec) -> Result<Vec<u8>, ArchiveError> {
+    match codec {
+        ArchiveCodec::None => Ok(data),
+        ArchiveCodec::Rle => {
+            let Some((length, compressed)) = data.split_at_checked(4) else {
+                return Err(ArchiveError::Codec(CodecError::Truncated));
+            };
+            let mut expected = [0u8; 4];
+            expected.copy_from_slice(length);
+            let expected = u32::from_le_bytes(expected) as usize;
+            Ok(rle_decompress(compressed, expected)?)
+        }
+    }
+}
+
 fn checked_length(length: usize) -> Result<u32, ArchiveError> {
     let length = u32::try_from(length).map_err(|_| ArchiveError::TooLarge(u32::MAX))?;
     if length > MAX_PAYLOAD {
@@ -612,6 +671,7 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Archive, ArchiveError> {
     if version != VERSION {
         return Err(ArchiveError::UnsupportedVersion(version));
     }
+    let codec = ArchiveCodec::from_id(fixed[2])?;
 
     let mut archive = Archive::default();
     let mut index = 0usize;
@@ -676,7 +736,7 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Archive, ArchiveError> {
                 let table = cursor.string()?;
                 let sql = cursor.string()?;
                 let rows = cursor.u64()?;
-                let data = cursor.bytes()?.to_vec();
+                let data = decode_data(cursor.bytes()?.to_vec(), codec)?;
                 archive.records.push(Record::Data(DataBlock {
                     table,
                     sql,
@@ -709,6 +769,7 @@ pub struct ArchiveReader<R: Read> {
     index: usize,
     records: u64,
     done: bool,
+    codec: ArchiveCodec,
 }
 
 impl<R: Read> ArchiveReader<R> {
@@ -730,11 +791,13 @@ impl<R: Read> ArchiveReader<R> {
         if version != VERSION {
             return Err(ArchiveError::UnsupportedVersion(version));
         }
+        let codec = ArchiveCodec::from_id(fixed[2])?;
         let mut stream = Self {
             reader,
             index: 0,
             records: 0,
             done: false,
+            codec,
         };
         let (tag, payload) = stream.read_record()?;
         if tag != TAG_META {
@@ -794,7 +857,7 @@ impl<R: Read> ArchiveReader<R> {
                 let table = cursor.string()?;
                 let sql = cursor.string()?;
                 let rows = cursor.u64()?;
-                let data = cursor.bytes()?.to_vec();
+                let data = decode_data(cursor.bytes()?.to_vec(), self.codec)?;
                 Ok(Some(Record::Data(DataBlock {
                     table,
                     sql,
@@ -1078,6 +1141,45 @@ mod tests {
         assert!(matches!(
             EntryKind::from_u8(200),
             Err(ArchiveError::BadEntryKind(200))
+        ));
+    }
+
+    #[test]
+    fn compressed_archive_roundtrips() {
+        let archive = Archive {
+            meta: ArchiveMeta::default(),
+            records: vec![Record::Data(DataBlock {
+                table: "\"public\".\"t\"".to_owned(),
+                sql: "COPY \"public\".\"t\" (\"v\") FROM stdin;\n".to_owned(),
+                rows: 1,
+                data: vec![7u8; 4096],
+            })],
+        };
+        let mut plain = Vec::new();
+        write(&mut plain, &archive).unwrap();
+        let mut compressed = Vec::new();
+        {
+            let mut writer = ArchiveWriter::with_codec(&mut compressed, ArchiveCodec::Rle).unwrap();
+            writer.write_meta(&archive.meta).unwrap();
+            for record in &archive.records {
+                match record {
+                    Record::Entry(entry) => writer.write_entry(entry).unwrap(),
+                    Record::Data(block) => writer.write_data(block).unwrap(),
+                }
+            }
+            writer.finish().unwrap();
+        }
+        assert!(compressed.len() < plain.len());
+        assert_eq!(read(&mut compressed.as_slice()).unwrap(), archive);
+    }
+
+    #[test]
+    fn unknown_codec_is_rejected() {
+        let mut bytes = encoded();
+        bytes[10] = 200;
+        assert!(matches!(
+            read(&mut bytes.as_slice()),
+            Err(ArchiveError::Codec(CodecError::UnknownCodec(200)))
         ));
     }
 

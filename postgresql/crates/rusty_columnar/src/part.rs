@@ -51,6 +51,8 @@ pub struct ChunkDescriptor {
     pub zone_map: ZoneMap,
     /// Bloom filter over the non-null values, if one was built.
     pub bloom: Option<BloomFilter>,
+    /// GIN-style token index for text values, if one was built.
+    pub token_index: Option<crate::token::TokenIndex>,
 }
 
 /// Per-row MVCC metadata chunks of one row group.
@@ -146,6 +148,13 @@ fn write_descriptor(out: &mut Vec<u8>, chunk: &ChunkDescriptor) {
         }
         None => out.push(0),
     }
+    match &chunk.token_index {
+        Some(index) => {
+            out.push(1);
+            index.encode(out);
+        }
+        None => out.push(0),
+    }
 }
 
 fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescriptor, TableError> {
@@ -191,6 +200,11 @@ fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescr
         }
         _ => return Err(TableError::corrupt("invalid Bloom filter flag")),
     };
+    let token_index = match reader.u8()? {
+        0 => None,
+        1 => Some(crate::token::TokenIndex::decode(reader)?),
+        _ => return Err(TableError::corrupt("invalid token index flag")),
+    };
     Ok(ChunkDescriptor {
         column,
         kind,
@@ -203,6 +217,7 @@ fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescr
         null_count,
         zone_map,
         bloom,
+        token_index,
     })
 }
 
@@ -491,7 +506,7 @@ impl Part {
                 .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
             let xmin = decode_meta_chunk(&blob, &mvcc.xmin, row_count)?;
             let xmax = decode_meta_chunk(&blob, &mvcc.xmax, row_count)?;
-            let cid = decode_meta_chunk(&blob, &mvcc.cid, row_count)?;
+            let _cid = decode_meta_chunk(&blob, &mvcc.cid, row_count)?;
             for chunk in &group.chunks {
                 verify_zone_map(&chunk.zone_map)?;
                 let decoded = crate::column::decode_chunk(
@@ -517,6 +532,9 @@ impl Part {
                 if let Some(bloom) = &chunk.bloom {
                     verify_bloom(bloom, chunk.kind, &values)?;
                 }
+                if let Some(index) = &chunk.token_index {
+                    verify_token_index(index, &values)?;
+                }
             }
             for row in 0..row_count {
                 if xmin[row] == 0 {
@@ -529,7 +547,6 @@ impl Part {
                         ));
                     }
                 }
-                let _ = cid[row];
             }
         }
         Ok(())
@@ -601,6 +618,27 @@ fn verify_zone_map(zone: &ZoneMap) -> Result<(), TableError> {
         }
         _ => Err(TableError::corrupt("zone map has only one bound")),
     }
+}
+
+fn verify_token_index(
+    index: &crate::token::TokenIndex,
+    values: &[Datum],
+) -> Result<(), TableError> {
+    if index.rows() as usize != values.len() {
+        return Err(TableError::corrupt("token index row count mismatch"));
+    }
+    for (row, value) in values.iter().enumerate() {
+        let text = match value {
+            Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) => text,
+            _ => continue,
+        };
+        for token in crate::token::tokenize(text) {
+            if !index.posting(&token).contains(&(row as u32)) {
+                return Err(TableError::corrupt("token index misses a stored token"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_bloom(bloom: &BloomFilter, kind: ColumnKind, values: &[Datum]) -> Result<(), TableError> {
@@ -1028,6 +1066,7 @@ mod tests {
                         max: Some(ZoneValue::Int(2)),
                     },
                     bloom: None,
+                    token_index: None,
                 }],
             }],
             delete_vector: DeleteVector::new(2),

@@ -26,6 +26,49 @@ pub enum OutputFormat {
     Csv,
 }
 
+/// The embedded query set selected by `queries --set`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuerySetKind {
+    /// The 22 TPC-H templates.
+    Tpch,
+    /// The 43 ClickBench queries.
+    ClickBench,
+}
+
+impl QuerySetKind {
+    /// Parses `tpch` or `clickbench`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "tpch" => Some(Self::Tpch),
+            "clickbench" | "click" | "hits" => Some(Self::ClickBench),
+            _ => None,
+        }
+    }
+
+    /// The canonical name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tpch => "tpch",
+            Self::ClickBench => "clickbench",
+        }
+    }
+}
+
+/// Configuration for the `queries` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueriesConfig {
+    /// Embedded query set.
+    pub set: QuerySetKind,
+    /// Primary server, required unless validating.
+    pub dsn: Option<Dsn>,
+    /// Optional second server for comparison.
+    pub compare: Option<Dsn>,
+    /// Validate the templates instead of running them.
+    pub validate: bool,
+    /// Per-query timeout.
+    pub timeout: Duration,
+}
+
 /// A parsed command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -43,6 +86,8 @@ pub enum Command {
     Compare(CompareConfig),
     /// `selfbench`: start a server and benchmark it.
     Selfbench(SelfbenchConfig),
+    /// `queries`: run or validate an embedded analytical query set.
+    Queries(QueriesConfig),
 }
 
 /// A fully parsed invocation.
@@ -122,14 +167,19 @@ where
         "generate" => Command::Generate(parse_generate(rest)?),
         "compare" => Command::Compare(parse_compare(rest)?),
         "selfbench" => Command::Selfbench(parse_selfbench(rest)?),
+        "queries" => Command::Queries(parse_queries(rest)?),
         other => {
             return Err(BenchError::Config(format!(
-                "unknown command {other:?}; expected run, clickbench, tpch, size, generate, compare or selfbench"
+                "unknown command {other:?}; expected run, clickbench, tpch, size, generate, compare, selfbench or queries"
             )));
         }
     };
 
-    if output == OutputFormat::Csv && !matches!(command, Command::Clickbench(_) | Command::Tpch(_))
+    if output == OutputFormat::Csv
+        && !matches!(
+            command,
+            Command::Clickbench(_) | Command::Tpch(_) | Command::Queries(_)
+        )
     {
         return Err(BenchError::Config(
             "--csv is only supported for clickbench and tpch query results".to_owned(),
@@ -509,6 +559,66 @@ fn parse_selfbench(items: &[String]) -> Result<SelfbenchConfig, BenchError> {
     Ok(config)
 }
 
+fn parse_queries(items: &[String]) -> Result<QueriesConfig, BenchError> {
+    let mut args = Args::new(items);
+    let mut set = None;
+    let mut dsn = None;
+    let mut compare = None;
+    let mut validate = false;
+    let mut timeout = Duration::from_secs(60);
+
+    while let Some((flag, inline)) = args.next_flag() {
+        match flag.as_str() {
+            "--set" => {
+                let value = args.value(inline, "--set")?;
+                set = Some(QuerySetKind::parse(&value).ok_or_else(|| {
+                    BenchError::Config(format!(
+                        "unknown query set {value:?}; expected tpch or clickbench"
+                    ))
+                })?);
+            }
+            "--dsn" => dsn = Some(Dsn::parse(&args.value(inline, "--dsn")?)?),
+            "--compare" => compare = Some(Dsn::parse(&args.value(inline, "--compare")?)?),
+            "--validate" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--validate does not take a value".to_owned(),
+                    ));
+                }
+                validate = true;
+            }
+            "--timeout" => {
+                let seconds: u64 = parse_number(&args.value(inline, "--timeout")?, "--timeout")?;
+                timeout = Duration::from_secs(seconds);
+            }
+            other => {
+                return Err(BenchError::Config(format!(
+                    "unknown option {other} for queries"
+                )));
+            }
+        }
+    }
+
+    if timeout.is_zero() {
+        return Err(BenchError::Config(
+            "--timeout must be greater than zero".to_owned(),
+        ));
+    }
+    let set = set.ok_or_else(|| BenchError::Config("queries requires --set".to_owned()))?;
+    if !validate && dsn.is_none() {
+        return Err(BenchError::Config(
+            "queries requires --dsn unless --validate is used".to_owned(),
+        ));
+    }
+    Ok(QueriesConfig {
+        set,
+        dsn,
+        compare,
+        validate,
+        timeout,
+    })
+}
+
 fn parse_number<T>(value: &str, flag: &str) -> Result<T, BenchError>
 where
     T: FromStr,
@@ -571,6 +681,7 @@ COMMANDS:
     generate    Write benchmark data to local files
     compare     Compare two JSON result files
     selfbench   Start a local server and benchmark it
+    queries     Run or validate the embedded TPC-H / ClickBench queries
 
 RUN:
     --dsn DSN               Connection string (required)
@@ -634,6 +745,13 @@ SELFBENCH:
     --keep                  Keep the temporary data directory
     --no-indexes            Do not attempt CREATE INDEX during setup
     --compare-baseline FILE Compare the new report against this JSON file
+
+QUERIES:
+    --set tpch|clickbench   Embedded query set (required)
+    --dsn DSN               Server to run against (required unless validating)
+    --compare DSN2          Run the same set against a second server
+    --validate              Parse every template with rusty_sql and exit
+    --timeout SECONDS       Per-query timeout (default 60)
 
 OUTPUT:
     --json                  Machine-readable JSON
@@ -1090,6 +1208,56 @@ mod tests {
         assert!(parse_args(args(&["selfbench", "--clients", "0"])).is_err());
         assert!(parse_args(args(&["selfbench", "--access-methods", "btree"])).is_err());
         assert!(parse_args(args(&["selfbench", "--duration", "0"])).is_err());
+    }
+
+    #[test]
+    fn parses_queries_command() {
+        let first = invocation(&[
+            "queries",
+            "--set",
+            "tpch",
+            "--dsn",
+            "postgres://localhost/db",
+            "--compare",
+            "postgres://localhost:5433/db",
+            "--timeout",
+            "5",
+        ]);
+        let Command::Queries(config) = first.command else {
+            panic!("expected queries");
+        };
+        assert_eq!(config.set, QuerySetKind::Tpch);
+        assert_eq!(config.timeout, Duration::from_secs(5));
+        assert!(config.dsn.is_some());
+        assert!(config.compare.is_some());
+        assert!(!config.validate);
+
+        let second = invocation(&["queries", "--set=clickbench", "--validate"]);
+        let Command::Queries(config) = second.command else {
+            panic!("expected queries");
+        };
+        assert_eq!(config.set, QuerySetKind::ClickBench);
+        assert!(config.validate);
+        assert!(config.dsn.is_none());
+    }
+
+    #[test]
+    fn queries_rejects_bad_options() {
+        assert!(parse_args(args(&["queries", "--validate"])).is_err());
+        assert!(parse_args(args(&["queries", "--set", "nope", "--validate"])).is_err());
+        assert!(parse_args(args(&["queries", "--set", "tpch"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "queries",
+                "--set",
+                "tpch",
+                "--dsn",
+                "postgres://localhost/db",
+                "--timeout",
+                "0"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

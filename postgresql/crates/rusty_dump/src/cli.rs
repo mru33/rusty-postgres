@@ -142,6 +142,16 @@ impl fmt::Display for Format {
     }
 }
 
+/// Output style for `--diff`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffMode {
+    /// Emit changed and new object SQL with a summary.
+    #[default]
+    Objects,
+    /// Emit a line-oriented diff of each object.
+    Sql,
+}
+
 /// Parsed `pg_dump` command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DumpOptions {
@@ -157,6 +167,14 @@ pub struct DumpOptions {
     pub data_only: bool,
     /// `-t`/`--table`, repeatable.
     pub tables: Vec<String>,
+    /// `-n`/`--schema`, repeatable.
+    pub schemas: Vec<String>,
+    /// `--strict-names`.
+    pub strict_names: bool,
+    /// `--diff` against a previous plain dump.
+    pub diff: Option<PathBuf>,
+    /// `--diff-mode`.
+    pub diff_mode: DiffMode,
     /// `--inserts`.
     pub inserts: bool,
     /// `--column-inserts`.
@@ -177,6 +195,8 @@ pub struct DumpOptions {
     pub encoding: Option<String>,
     /// `-j`/`--jobs`, the number of parallel data workers.
     pub jobs: usize,
+    /// `-Z`/`--compress`, the compression level.
+    pub compress: u8,
     /// `-v`/`--verbose`.
     pub verbose: bool,
     /// `--help`.
@@ -259,6 +279,17 @@ impl DumpOptions {
                 "option -j/--jobs requires -Fd/--format=directory",
             ));
         }
+        if self.diff.is_some() && self.format != Format::Plain {
+            return Err(CliError::Conflict("option --diff requires plain format"));
+        }
+        if self.diff.is_some() && self.data_only {
+            return Err(CliError::Conflict(
+                "option --diff cannot be combined with --data-only",
+            ));
+        }
+        if self.diff_mode == DiffMode::Sql && self.diff.is_none() {
+            return Err(CliError::Conflict("option --diff-mode requires --diff"));
+        }
         Ok(())
     }
 
@@ -294,10 +325,30 @@ impl DumpOptions {
             "table" => self
                 .tables
                 .push(take_value(inline, arguments, index, &option)?),
+            "schema" => self
+                .schemas
+                .push(take_value(inline, arguments, index, &option)?),
+            "strict-names" => {
+                reject_inline(inline, &option)?;
+                self.strict_names = true;
+            }
+            "diff" => {
+                self.diff = Some(PathBuf::from(take_value(
+                    inline, arguments, index, &option,
+                )?))
+            }
+            "diff-mode" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.diff_mode = parse_diff_mode(&option, &value)?;
+            }
             "encoding" => self.encoding = Some(take_value(inline, arguments, index, &option)?),
             "jobs" => {
                 let value = take_value(inline, arguments, index, &option)?;
                 self.jobs = parse_jobs(&option, &value)?;
+            }
+            "compress" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.compress = parse_compress(&option, &value)?;
             }
             "schema-only" => {
                 reject_inline(inline, &option)?;
@@ -376,7 +427,7 @@ impl DumpOptions {
                 'c' => self.clean = true,
                 'C' => self.create = true,
                 'v' => self.verbose = true,
-                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'E' | 'j' => {
+                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'n' | 'E' | 'j' | 'Z' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -392,8 +443,10 @@ impl DumpOptions {
                         'F' => self.format = parse_format(&option, &value)?,
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
+                        'n' => self.schemas.push(value),
                         'E' => self.encoding = Some(value),
                         'j' => self.jobs = parse_jobs(&option, &value)?,
+                        'Z' => self.compress = parse_compress(&option, &value)?,
                         _ => unreachable!(),
                     }
                 }
@@ -417,6 +470,10 @@ pub struct RestoreOptions {
     pub list: bool,
     /// `-t`/`--table`, repeatable.
     pub tables: Vec<String>,
+    /// `-n`/`--schema`, repeatable.
+    pub schemas: Vec<String>,
+    /// `--strict-names`.
+    pub strict_names: bool,
     /// `--section`, repeatable.
     pub sections: Vec<Section>,
     /// `-s`/`--schema-only`.
@@ -431,6 +488,14 @@ pub struct RestoreOptions {
     pub no_owner: bool,
     /// `-x`/`--no-acl`.
     pub no_acl: bool,
+    /// `--no-comments`.
+    pub no_comments: bool,
+    /// `--no-publications`.
+    pub no_publications: bool,
+    /// `--no-subscriptions`.
+    pub no_subscriptions: bool,
+    /// `--exit-on-error`.
+    pub exit_on_error: bool,
     /// `-C`/`--create`.
     pub create: bool,
     /// `-j`/`--jobs`, the number of parallel restore workers.
@@ -537,6 +602,13 @@ impl RestoreOptions {
             "table" => self
                 .tables
                 .push(take_value(inline, arguments, index, &option)?),
+            "schema" => self
+                .schemas
+                .push(take_value(inline, arguments, index, &option)?),
+            "strict-names" => {
+                reject_inline(inline, &option)?;
+                self.strict_names = true;
+            }
             "section" => {
                 let value = take_value(inline, arguments, index, &option)?;
                 let section = Section::parse(&value).ok_or_else(|| CliError::InvalidValue {
@@ -578,9 +650,25 @@ impl RestoreOptions {
                 reject_inline(inline, &option)?;
                 self.no_owner = true;
             }
-            "no-acl" => {
+            "no-acl" | "no-privileges" => {
                 reject_inline(inline, &option)?;
                 self.no_acl = true;
+            }
+            "no-comments" => {
+                reject_inline(inline, &option)?;
+                self.no_comments = true;
+            }
+            "no-publications" => {
+                reject_inline(inline, &option)?;
+                self.no_publications = true;
+            }
+            "no-subscriptions" => {
+                reject_inline(inline, &option)?;
+                self.no_subscriptions = true;
+            }
+            "exit-on-error" => {
+                reject_inline(inline, &option)?;
+                self.exit_on_error = true;
             }
             "create" => {
                 reject_inline(inline, &option)?;
@@ -620,7 +708,7 @@ impl RestoreOptions {
                 'O' => self.no_owner = true,
                 'x' => self.no_acl = true,
                 'C' => self.create = true,
-                'h' | 'p' | 'U' | 'd' | 'f' | 't' | 'j' => {
+                'h' | 'p' | 'U' | 'd' | 'f' | 't' | 'n' | 'j' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -635,6 +723,7 @@ impl RestoreOptions {
                         'd' => self.connection.database = Some(value),
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
+                        'n' => self.schemas.push(value),
                         'j' => self.jobs = parse_jobs(&option, &value)?,
                         _ => unreachable!(),
                     }
@@ -705,6 +794,34 @@ fn parse_format(option: &str, value: &str) -> Result<Format, CliError> {
             expected: "plain, custom, tar or directory",
         }),
     }
+}
+
+fn parse_diff_mode(option: &str, value: &str) -> Result<DiffMode, CliError> {
+    match value {
+        "objects" => Ok(DiffMode::Objects),
+        "sql" => Ok(DiffMode::Sql),
+        other => Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value: other.to_owned(),
+            expected: "objects or sql",
+        }),
+    }
+}
+
+fn parse_compress(option: &str, value: &str) -> Result<u8, CliError> {
+    let level: u8 = value.parse().map_err(|_| CliError::InvalidValue {
+        option: option.to_owned(),
+        value: value.to_owned(),
+        expected: "a compression level from 0 to 9",
+    })?;
+    if level > 9 {
+        return Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            expected: "a compression level from 0 to 9",
+        });
+    }
+    Ok(level)
 }
 
 fn parse_jobs(option: &str, value: &str) -> Result<usize, CliError> {
@@ -816,6 +933,57 @@ mod tests {
     #[test]
     fn restore_jobs() {
         assert_eq!(restore(&["-j", "3"]).unwrap().jobs, 3);
+    }
+
+    #[test]
+    fn dump_schema_strict_names_and_compression() {
+        let options = dump(&["-n", "app", "--schema=public", "--strict-names", "-Z", "9"]).unwrap();
+        assert_eq!(options.schemas, ["app", "public"]);
+        assert!(options.strict_names);
+        assert_eq!(options.compress, 9);
+        assert!(matches!(
+            dump(&["-Z", "10"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn dump_diff_options() {
+        let options = dump(&["--diff", "old.sql", "--diff-mode=sql"]).unwrap();
+        assert_eq!(options.diff, Some(PathBuf::from("old.sql")));
+        assert_eq!(options.diff_mode, DiffMode::Sql);
+        assert!(matches!(
+            dump(&["--diff", "old.sql", "-Fc"]),
+            Err(CliError::Conflict(_))
+        ));
+        assert!(matches!(
+            dump(&["--diff-mode=sql"]),
+            Err(CliError::Conflict(_))
+        ));
+        assert!(matches!(
+            dump(&["--diff", "old.sql", "-a"]),
+            Err(CliError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn restore_new_filters() {
+        let options = restore(&[
+            "-n",
+            "app",
+            "--strict-names",
+            "--no-comments",
+            "--no-publications",
+            "--no-subscriptions",
+            "--exit-on-error",
+        ])
+        .unwrap();
+        assert_eq!(options.schemas, ["app"]);
+        assert!(options.strict_names);
+        assert!(options.no_comments);
+        assert!(options.no_publications);
+        assert!(options.no_subscriptions);
+        assert!(options.exit_on_error);
     }
 
     #[test]

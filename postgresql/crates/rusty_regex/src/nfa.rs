@@ -94,6 +94,37 @@ pub(crate) enum Inst {
         /// Successor instruction.
         next: usize,
     },
+    /// Evaluate a lookahead constraint.
+    Look {
+        /// Whether the constraint must match (positive) or must not match.
+        positive: bool,
+        /// First instruction of the constraint body.
+        body: usize,
+        /// Marker instruction that ends the constraint body.
+        end: usize,
+        /// Successor in the enclosing expression.
+        next: usize,
+        /// Identifier used to memoize results.
+        id: u32,
+        /// Whether the body contains capture groups.
+        captures: bool,
+    },
+    /// End marker of a lookahead body.
+    LookEnd,
+    /// Enter an atomic group.
+    AtomicEnter {
+        /// Atomic group identifier.
+        group: u32,
+        /// First instruction of the group body.
+        next: usize,
+    },
+    /// Leave an atomic group, committing the preferred result.
+    AtomicExit {
+        /// Atomic group identifier.
+        group: u32,
+        /// Successor in the enclosing expression.
+        next: usize,
+    },
     /// The pattern matched.
     Match,
 }
@@ -107,4 +138,11 @@ pub(crate) struct Program {
     pub(crate) start: usize,
     /// Number of capture groups, excluding group 0.
     pub(crate) groups: usize,
+    /// Mandatory literal prefix, with a case-insensitive flag.
+    pub(crate) prefix: Option<(Vec<char>, bool)>,
+    /// Character tests that can begin a match, when no empty match is
+    /// possible.
+    pub(crate) first: Option<Vec<Matcher>>,
+    /// Whether any instruction is a backreference.
+    pub(crate) has_backref: bool,
 }

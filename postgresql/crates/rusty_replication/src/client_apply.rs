@@ -602,22 +602,28 @@ mod tests {
                 Err(_) => break,
             };
             match message {
-                FrontendMessage::Parse { query, .. } => {
-                    current_sql = query;
+                FrontendMessage::Parse(message) => {
+                    current_sql = message.query;
                     stream.write_all(&parse_complete()).unwrap();
                 }
-                FrontendMessage::Bind { payload } => {
-                    let parameters = parse_bind(&payload);
+                FrontendMessage::Bind(message) => {
+                    let parameters: Vec<Option<String>> = message
+                        .parameters
+                        .into_iter()
+                        .map(|value| {
+                            value.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        })
+                        .collect();
                     executed.lock().unwrap().push(Executed {
                         sql: current_sql.clone(),
                         parameters,
                     });
                     stream.write_all(&bind_complete()).unwrap();
                 }
-                FrontendMessage::Describe { .. } => {
+                FrontendMessage::Describe(_) => {
                     stream.write_all(&no_data()).unwrap();
                 }
-                FrontendMessage::Execute { .. } => {
+                FrontendMessage::Execute(_) => {
                     if current_sql.contains("conflict") {
                         stream
                             .write_all(&error_response(&ErrorFields::new(

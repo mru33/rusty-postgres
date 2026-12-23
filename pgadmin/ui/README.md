@@ -37,6 +37,12 @@ Endpoints used:
 | POST   | `/api/servers/:id/test` | test connection; returns version/SQLSTATE      |
 | POST   | `/api/query`            | run SQL; accepts `X-Request-Id`                |
 | POST   | `/api/query/cancel`     | `{ request_id }`; cancels a running query      |
+| POST   | `/api/servers/:id/backup` | streams an archive download (operator+)      |
+| POST   | `/api/servers/:id/restore` | raw archive upload (admin; `?single_transaction=1`) |
+| POST   | `/api/servers/:id/restore/preview` | raw archive upload, returns format + objects |
+| GET    | `/api/jobs`             | own jobs, or all jobs for admins               |
+| GET    | `/api/jobs/:id`         | job detail                                    |
+| POST   | `/api/jobs/:id/cancel`  | cancel a queued/running job                   |
 
 All requests use `withCredentials: true`. `ApiService` keeps the CSRF token in
 a signal and attaches it to mutations; query tabs also send an `X-Request-Id`
@@ -52,8 +58,12 @@ header so they can be cancelled individually.
   results grid
 - `/erd` - SVG ER diagram: tables from `pg_catalog`, foreign-key lines, draggable
   nodes, zoom/pan and an inspector
-- `/backup` - client-side SQL backup generation plus a restore runner with
-  statement preview, progress and SQLSTATE errors
+- `/backup` - operator+ archive download: profile, format, schema/data-only,
+  optional table list, streamed blob download with byte progress
+- `/restore` - admin-only archive upload: size-cap feedback, object preview with
+  checkboxes, single-transaction option, job progress and cancel
+- `/jobs` - own jobs (all jobs for admins): kind/profile/status/progress,
+  timestamps, error/SQLSTATE, cancel, auto-refresh and a detail drawer
 - `/activity` - `pg_stat_activity` dashboard with states, wait events, refresh
   interval and `pg_terminate_backend` action
 - `/profiles` - connection profiles: create, edit, delete (confirmation),
@@ -85,8 +95,12 @@ All state is signals-based:
   test results and testing id. Mutations are driven by server responses.
 - `ErdStore` - tables, relations, selection, zoom and pan; schema/FK rows are
   derived into a graph and laid out by a deterministic grid + force relaxation.
-- `BackupStore` - backup progress/generated SQL, restore statement list, index,
-  running/done flags and failures; restore is driven statement by statement.
+- `BackupStore` - streamed backup state: running/done flags, bytes and total
+  bytes (progress signal), SQLSTATE error, downloaded blob and filename.
+- `RestoreStore` - selected archive and size-cap state, preview objects and
+  checkbox selection, restore submission, job id/progress and job error signals.
+- `JobsStore` - job list, loading/error/last-updated, detail drawer and cancel;
+  list and detail always come from server responses.
 - `ActivityStore` - parsed sessions, derived running queries, state/wait-event
   counts, refresh metadata and terminate result signals.
 - `SettingsStore` - theme, result page size, editor font size and refresh
@@ -112,12 +126,15 @@ All state is signals-based:
   current session, last query/refresh error).
 - A cancelled query stays in the "cancelling" state until the server ends it
   (normally with SQLSTATE 57014).
-- Backup covers tables and their data (up to 100 tables, 1000 rows per table);
-  it does not dump indexes, sequences, functions or constraints beyond inline
-  NOT NULL/defaults.
-- Restore sends each statement as a separate `/api/query` request, so
-  session-scoped statements such as `BEGIN` or `SET` do not carry over between
-  statements. Failures stop the run and keep the SQLSTATE.
+- Restore preview checkboxes are a review aid: the server applies the whole
+  archive, not a selected subset.
+- The restore job reports the first failing statement as one job-level error
+  with its SQLSTATE; the API does not return a per-statement error list.
+- The 512 MiB upload cap shown in the restore page mirrors the server's default
+  `BackupLimits.max_upload_bytes`; a differently configured server may reject
+  earlier or later.
+- Backup archives are held in memory in the browser tab before download, and
+  jobs show profile ids rather than profile names.
 - ERD queries are capped (1000 columns, 500 foreign keys); very large schemas are
   truncated. Node dragging/panning is pointer-based, with keyboard selection in
   the inspector.
@@ -166,13 +183,13 @@ available.
 ```
 src/app/
   core/          API client, stores (catalog/query/profiles/users/audit/erd/
-                 backup/activity/settings/saved queries/toasts), guards,
-                 interceptor, models, metrics/query utilities
+                 backup/restore/jobs/activity/settings/saved queries/toasts),
+                 guards, interceptor, models, metrics/query utilities
   components/    object browser, SQL editor, result grid, query error/history,
                  saved queries, profile list/form, connection picker, status bar,
                  toast host
-  pages/         login, dashboard, workbench, erd, backup, activity, profiles,
-                 users, audit, settings, not-found
+  pages/         login, dashboard, workbench, erd, backup, restore, jobs,
+                 activity, profiles, users, audit, settings, not-found
   app.ts         shell: role-aware sidebar, breadcrumbs, theme toggle, session
   app.routes.ts  guarded routes and 404
 ```

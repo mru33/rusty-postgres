@@ -379,6 +379,27 @@ impl TransactionManager {
         crate::lock(&self.commit_ts).commit_timestamp(xid)
     }
 
+    /// SQL entry point `pg_xact_commit_timestamp(xid)`.
+    ///
+    /// Returns the commit time in microseconds since the Unix epoch, or
+    /// `None` for aborted, in-progress and unknown transaction ids.
+    #[must_use]
+    pub fn pg_xact_commit_timestamp(&self, xid: TransactionId) -> Option<u64> {
+        match self.commit_timestamp(xid) {
+            CommitTimestamp::Committed(micros) => Some(micros),
+            CommitTimestamp::Aborted | CommitTimestamp::InProgress => None,
+        }
+    }
+
+    /// SQL entry point `pg_last_committed_xact()`.
+    ///
+    /// Returns the most recently committed `(xid, timestamp)` pair, or `None`
+    /// when no commit has been recorded.
+    #[must_use]
+    pub fn pg_last_committed_xact(&self) -> Option<(TransactionId, u64)> {
+        crate::lock(&self.commit_ts).last_committed()
+    }
+
     /// Returns the snapshot registry.
     #[must_use]
     pub fn snapshot_registry(&self) -> &SnapshotRegistry {
@@ -1377,6 +1398,33 @@ mod tests {
         m.commit(top).unwrap();
         assert!(m.commit_timestamp(top_xid).is_committed());
         assert!(m.commit_timestamp(sub_xid).is_committed());
+    }
+
+    #[test]
+    fn sql_commit_timestamp_functions() {
+        let m = manager();
+        let handle = m.begin();
+        let assigned = m.assign_xid(handle).unwrap();
+        assert_eq!(m.pg_xact_commit_timestamp(assigned), None);
+        assert_eq!(m.pg_last_committed_xact(), None);
+        m.commit(handle).unwrap();
+        let timestamp = m.pg_xact_commit_timestamp(assigned).unwrap();
+        assert!(timestamp > 0);
+        assert_eq!(m.pg_last_committed_xact(), Some((assigned, timestamp)));
+    }
+
+    #[test]
+    fn sql_timestamp_functions_for_aborted_and_in_progress() {
+        let m = manager();
+        let aborted = m.begin();
+        let aborted_xid = m.assign_xid(aborted).unwrap();
+        m.abort(aborted).unwrap();
+        assert_eq!(m.pg_xact_commit_timestamp(aborted_xid), None);
+        assert_eq!(m.pg_last_committed_xact(), None);
+
+        let running = m.begin();
+        let running_xid = m.assign_xid(running).unwrap();
+        assert_eq!(m.pg_xact_commit_timestamp(running_xid), None);
     }
 
     #[test]

@@ -64,6 +64,21 @@ pub const CPU_OPERATOR_COST: f64 = 0.0025;
 /// CPU cost of processing one index tuple.
 pub const CPU_INDEX_TUPLE_COST: f64 = 0.005;
 
+/// One-time cost of starting parallel workers.
+pub const PARALLEL_SETUP_COST: f64 = 1000.0;
+
+/// Cost of transferring one tuple from a worker to the leader.
+pub const PARALLEL_TUPLE_COST: f64 = 0.1;
+
+/// Minimum relation size, in pages, for a parallel scan (8 MB at 8 kB pages).
+pub const MIN_PARALLEL_TABLE_SCAN_SIZE: f64 = 1024.0;
+
+/// PostgreSQL's default `max_parallel_workers_per_gather`.
+pub const MAX_PARALLEL_WORKERS_PER_GATHER: usize = 2;
+
+/// Hard upper bound on workers considered by the planner.
+pub const MAX_PARALLEL_WORKERS: usize = 8;
+
 /// Selectivity of an equality clause without statistics.
 pub const DEFAULT_EQ_SEL: f64 = 0.005;
 
@@ -198,6 +213,34 @@ pub const fn type_width(oid: u32) -> u32 {
     }
 }
 
+/// One measured planner cost observation used for calibration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenchmarkPoint {
+    /// Sequential pages read.
+    pub seq_pages: f64,
+    /// Random pages read.
+    pub random_pages: f64,
+    /// Tuples processed.
+    pub tuples: f64,
+    /// Measured cost of the run.
+    pub measured_cost: f64,
+}
+
+/// A set of measured cost observations.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BenchmarkPoints {
+    /// The observations.
+    pub points: Vec<BenchmarkPoint>,
+}
+
+impl BenchmarkPoints {
+    /// Creates a set from observations.
+    #[must_use]
+    pub fn new(points: Vec<BenchmarkPoint>) -> Self {
+        Self { points }
+    }
+}
+
 /// The planner's cost constants.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostModel {
@@ -217,6 +260,20 @@ pub struct CostModel {
     pub enable_indexscan: bool,
     /// Whether bitmap index scans may be chosen.
     pub enable_bitmapscan: bool,
+    /// Whether hash joins may be chosen.
+    pub enable_hashjoin: bool,
+    /// Whether merge joins may be chosen.
+    pub enable_mergejoin: bool,
+    /// Whether nested-loop joins may be chosen.
+    pub enable_nestloop: bool,
+    /// One-time cost of setting up parallel workers.
+    pub parallel_setup_cost: f64,
+    /// Cost per tuple transferred from workers to the leader.
+    pub parallel_tuple_cost: f64,
+    /// Minimum relation size, in pages, before a parallel scan is considered.
+    pub min_parallel_table_scan_size: f64,
+    /// Maximum number of workers below one `Gather`.
+    pub max_parallel_workers_per_gather: usize,
 }
 
 impl CostModel {
@@ -232,6 +289,13 @@ impl CostModel {
             enable_seqscan: true,
             enable_indexscan: true,
             enable_bitmapscan: true,
+            enable_hashjoin: true,
+            enable_mergejoin: true,
+            enable_nestloop: true,
+            parallel_setup_cost: PARALLEL_SETUP_COST,
+            parallel_tuple_cost: PARALLEL_TUPLE_COST,
+            min_parallel_table_scan_size: MIN_PARALLEL_TABLE_SCAN_SIZE,
+            max_parallel_workers_per_gather: MAX_PARALLEL_WORKERS_PER_GATHER,
         }
     }
 
@@ -316,7 +380,7 @@ impl CostModel {
     }
 
     /// Costs an index-only scan: no heap page fetches, only heap visibility
-    /// checks for tuples not marked all-visible (assumed 10%).
+    /// checks for tuples on pages that are not all-visible.
     #[must_use]
     pub fn index_only_scan(
         &self,
@@ -324,6 +388,7 @@ impl CostModel {
         selectivity: f64,
         index_pages: f64,
         index_tuples: f64,
+        all_visible_fraction: f64,
     ) -> Cost {
         let selectivity = clamp_selectivity(selectivity);
         let tuples = stats.tuples * selectivity;
@@ -331,7 +396,8 @@ impl CostModel {
         let index_pages = self.index_pages_fetched(index_pages, selectivity);
         let index_cost =
             index_pages * self.random_page_cost + index_tuples * self.cpu_index_tuple_cost;
-        let visibility = tuples * 0.1 * self.cpu_tuple_cost;
+        let visibility =
+            tuples * (1.0 - all_visible_fraction.clamp(0.0, 1.0)) * self.cpu_tuple_cost;
         let cpu = tuples * (self.cpu_tuple_cost + self.cpu_operator_cost);
         Cost::new(index_cost, index_cost + visibility + cpu)
     }
@@ -473,6 +539,103 @@ impl CostModel {
         Cost::new(input.startup, input.total + cpu)
     }
 
+    /// Estimates the number of parallel workers for a relation of
+    /// `pages` pages.
+    ///
+    /// Returns zero below [`CostModel::min_parallel_table_scan_size`] or when
+    /// [`CostModel::max_parallel_workers_per_gather`] is zero. Otherwise the
+    /// count grows as `1 + floor(log3(pages / min_size))`, capped by the knob
+    /// and [`MAX_PARALLEL_WORKERS`].
+    #[must_use]
+    pub fn parallel_workers(&self, pages: f64) -> usize {
+        if self.max_parallel_workers_per_gather == 0 || pages < self.min_parallel_table_scan_size {
+            return 0;
+        }
+        let ratio = pages / self.min_parallel_table_scan_size.max(1.0);
+        let extra = ratio.log(3.0).floor().max(0.0) as usize;
+        (1 + extra)
+            .min(self.max_parallel_workers_per_gather)
+            .min(MAX_PARALLEL_WORKERS)
+    }
+
+    /// Costs a `Gather` node: worker work is divided by the worker count and
+    /// the leader pays the setup and per-tuple transfer costs.
+    #[must_use]
+    pub fn gather(&self, input: Cost, rows: f64, workers: usize) -> Cost {
+        if workers == 0 {
+            return input;
+        }
+        let workers = workers.max(1) as f64;
+        Cost::new(
+            input.startup / workers + self.parallel_setup_cost,
+            input.total / workers
+                + self.parallel_setup_cost
+                + rows.max(0.0) * self.parallel_tuple_cost,
+        )
+    }
+
+    /// Costs a merge join over two sorted inputs.
+    #[must_use]
+    pub fn merge_join(
+        &self,
+        left: Cost,
+        right: Cost,
+        left_rows: f64,
+        right_rows: f64,
+        selectivity: f64,
+        keys: usize,
+    ) -> Cost {
+        let selectivity = clamp_selectivity(selectivity);
+        let output_rows = left_rows.max(0.0) * right_rows.max(0.0) * selectivity;
+        let cpu = (left_rows.max(0.0) + right_rows.max(0.0))
+            * self.cpu_operator_cost
+            * keys.max(1) as f64
+            + output_rows * self.cpu_tuple_cost;
+        Cost::new(left.startup + right.startup, left.total + right.total + cpu)
+    }
+
+    /// Fits [`CostModel::seq_page_cost`], [`CostModel::random_page_cost`] and
+    /// [`CostModel::cpu_tuple_cost`] to measured observations by ordinary
+    /// least squares.
+    ///
+    /// The fitted model is
+    /// `cost = seq_page_cost * seq_pages + random_page_cost * random_pages +
+    /// cpu_tuple_cost * tuples`, with no intercept. The normal equations are
+    /// solved by Gaussian elimination with partial pivoting.
+    ///
+    /// Returns `false` (leaving the model unchanged) when fewer than three
+    /// points are supplied, the system is singular, or the solution contains a
+    /// negative or non-finite coefficient.
+    pub fn calibrate(&mut self, points: &BenchmarkPoints) -> bool {
+        if points.points.len() < 3 {
+            return false;
+        }
+        let mut matrix = [[0.0f64; 3]; 3];
+        let mut rhs = [0.0f64; 3];
+        for point in &points.points {
+            let x = [point.seq_pages, point.random_pages, point.tuples];
+            for row in 0..3 {
+                for column in 0..3 {
+                    matrix[row][column] += x[row] * x[column];
+                }
+                rhs[row] += x[row] * point.measured_cost;
+            }
+        }
+        let Some(solution) = solve_3x3(matrix, rhs) else {
+            return false;
+        };
+        if solution
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return false;
+        }
+        self.seq_page_cost = solution[0];
+        self.random_page_cost = solution[1];
+        self.cpu_tuple_cost = solution[2];
+        true
+    }
+
     /// Costs writing `rows` tuples into a relation.
     #[must_use]
     pub fn modify_table(&self, input: Cost, rows: f64) -> Cost {
@@ -485,6 +648,45 @@ impl Default for CostModel {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Solves a 3x3 linear system by Gaussian elimination with partial pivoting.
+fn solve_3x3(mut matrix: [[f64; 3]; 3], mut rhs: [f64; 3]) -> Option<[f64; 3]> {
+    const EPSILON: f64 = 1e-12;
+    for column in 0..3 {
+        let mut pivot = column;
+        for row in (column + 1)..3 {
+            if matrix[row][column].abs() > matrix[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        if matrix[pivot][column].abs() < EPSILON {
+            return None;
+        }
+        if pivot != column {
+            matrix.swap(pivot, column);
+            rhs.swap(pivot, column);
+        }
+        let divisor = matrix[column][column];
+        for entry in &mut matrix[column][column..] {
+            *entry /= divisor;
+        }
+        rhs[column] /= divisor;
+        for row in 0..3 {
+            if row == column {
+                continue;
+            }
+            let factor = matrix[row][column];
+            if factor == 0.0 {
+                continue;
+            }
+            for entry in column..3 {
+                matrix[row][entry] -= factor * matrix[column][entry];
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    Some(rhs)
 }
 
 /// Clamps a selectivity into `[MIN_SELECTIVITY, 1.0]`.
@@ -751,5 +953,115 @@ mod tests {
     #[test]
     fn text_width_is_larger_than_integer_width() {
         assert!(super::type_width(OID_TEXT) > super::type_width(OID_INT4));
+    }
+
+    #[test]
+    fn calibration_recovers_known_coefficients() {
+        let mut model = CostModel::new();
+        let points = super::BenchmarkPoints::new(vec![
+            super::BenchmarkPoint {
+                seq_pages: 10.0,
+                random_pages: 1.0,
+                tuples: 100.0,
+                measured_cost: 10.0 + 4.0 + 2.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 1.0,
+                random_pages: 10.0,
+                tuples: 100.0,
+                measured_cost: 1.0 + 40.0 + 2.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 5.0,
+                random_pages: 5.0,
+                tuples: 300.0,
+                measured_cost: 5.0 + 20.0 + 6.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 20.0,
+                random_pages: 2.0,
+                tuples: 50.0,
+                measured_cost: 20.0 + 8.0 + 1.0,
+            },
+        ]);
+        assert!(model.calibrate(&points));
+        assert!((model.seq_page_cost - 1.0).abs() < 1e-9);
+        assert!((model.random_page_cost - 4.0).abs() < 1e-9);
+        assert!((model.cpu_tuple_cost - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calibration_rejects_singular_or_short_input() {
+        let mut model = CostModel::new();
+        assert!(!model.calibrate(&super::BenchmarkPoints::default()));
+        let collinear = super::BenchmarkPoints::new(vec![
+            super::BenchmarkPoint {
+                seq_pages: 1.0,
+                random_pages: 2.0,
+                tuples: 3.0,
+                measured_cost: 1.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 2.0,
+                random_pages: 4.0,
+                tuples: 6.0,
+                measured_cost: 2.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 3.0,
+                random_pages: 6.0,
+                tuples: 9.0,
+                measured_cost: 3.0,
+            },
+        ]);
+        assert!(!model.calibrate(&collinear));
+    }
+
+    #[test]
+    fn index_only_cost_drops_as_pages_become_all_visible() {
+        let model = CostModel::new();
+        let stats = RelationStats::new(10.0, 1000.0, 32);
+        let invisible = model.index_only_scan(stats, 0.01, 1.0, 1000.0, 0.0);
+        let visible = model.index_only_scan(stats, 0.01, 1.0, 1000.0, 1.0);
+        assert!(visible.total < invisible.total);
+    }
+
+    #[test]
+    fn calibration_rejects_a_negative_coefficient() {
+        let mut model = CostModel::new();
+        let points = super::BenchmarkPoints::new(vec![
+            super::BenchmarkPoint {
+                seq_pages: 1.0,
+                random_pages: 0.0,
+                tuples: 0.0,
+                measured_cost: -1.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 0.0,
+                random_pages: 1.0,
+                tuples: 0.0,
+                measured_cost: 1.0,
+            },
+            super::BenchmarkPoint {
+                seq_pages: 0.0,
+                random_pages: 0.0,
+                tuples: 1.0,
+                measured_cost: 1.0,
+            },
+        ]);
+        assert!(!model.calibrate(&points));
+    }
+
+    #[test]
+    fn parallel_worker_estimation_respects_knobs() {
+        let mut model = CostModel::new();
+        assert_eq!(model.parallel_workers(10.0), 0);
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 4;
+        assert_eq!(model.parallel_workers(1.0), 1);
+        assert!(model.parallel_workers(100.0) >= 2);
+        assert!(model.parallel_workers(100.0) <= 4);
+        model.max_parallel_workers_per_gather = 0;
+        assert_eq!(model.parallel_workers(100.0), 0);
     }
 }

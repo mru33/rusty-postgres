@@ -448,9 +448,10 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use rusty_storage::page::PAGE_CHECKSUM_OFFSET;
-    use rusty_storage::{PAGE_SIZE, Page};
+    use rusty_storage::{PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
     use super::{FPI_RMID, FpiResourceManager, FullPageImage, FullPageWrites};
+    use crate::compression::{RleCodec, WalCodec};
     use crate::lsn::Lsn;
     use crate::record::WalRecord;
     use crate::redo::ResourceManager;
@@ -545,5 +546,26 @@ mod tests {
         );
         assert_eq!(healed.lower(), original.lower());
         assert_eq!(healed.upper(), original.upper());
+    }
+
+    #[test]
+    fn fpi_payload_compression_ratio_is_measured() {
+        let mut page = Page::new();
+        page.init();
+        page.as_bytes_mut()[PAGE_HEADER_SIZE..].fill(0xAA);
+        page.set_lsn(1);
+        page.update_checksum();
+        let image = FullPageImage::capture(1, &page);
+        let raw = image.encode();
+        let compressed = RleCodec.compress(&raw).unwrap();
+        let ratio = compressed.len() as f64 / raw.len() as f64;
+        println!(
+            "FPI+RLE: raw={} compressed={} ratio={ratio:.3}",
+            raw.len(),
+            compressed.len()
+        );
+        assert!(compressed.len() < raw.len());
+        assert!(ratio < 0.5, "ratio {ratio}");
+        assert_eq!(RleCodec.decompress(&compressed, raw.len()).unwrap(), raw);
     }
 }

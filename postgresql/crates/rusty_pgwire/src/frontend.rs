@@ -4,6 +4,7 @@ use std::io::Read;
 
 use crate::PgWireError;
 use crate::function::FunctionCall;
+use crate::messages::{BindMessage, CloseMessage, DescribeMessage, ExecuteMessage, ParseMessage};
 use crate::util::{PayloadReader, frame, push_cstr, read_payload};
 
 /// Default upper bound for a frontend message, in bytes: 16 MiB.
@@ -21,49 +22,21 @@ pub enum FrontendMessage {
     /// Terminate (`'X'`).
     Terminate,
     /// Extended-protocol Parse (`'P'`).
-    Parse {
-        /// Prepared statement name; empty for the unnamed statement.
-        name: String,
-        /// SQL text.
-        query: String,
-        /// Type OIDs for the statement parameters, in order.
-        parameter_types: Vec<i32>,
-    },
+    Parse(ParseMessage),
     /// Function call (`'F'`).
     FunctionCall(FunctionCall),
     /// Extended-protocol Bind (`'B'`).
-    ///
-    /// The payload is kept raw because binding involves parameter formats,
-    /// parameter values and result formats that callers can decode as needed.
-    Bind {
-        /// Raw payload after the length header.
-        payload: Vec<u8>,
-    },
+    Bind(BindMessage),
     /// Extended-protocol Describe (`'D'`).
-    Describe {
-        /// Whether the name refers to a statement or a portal.
-        target: StatementTarget,
-        /// Statement or portal name; empty for the unnamed one.
-        name: String,
-    },
+    Describe(DescribeMessage),
     /// Extended-protocol Execute (`'E'`).
-    Execute {
-        /// Portal name; empty for the unnamed portal.
-        portal: String,
-        /// Maximum rows to return, or `0` for no limit.
-        max_rows: i32,
-    },
+    Execute(ExecuteMessage),
     /// Sync (`'S'`): end of an extended-protocol batch.
     Sync,
     /// Flush (`'H'`): force pending output to be sent.
     Flush,
     /// Extended-protocol Close (`'C'`).
-    Close {
-        /// Whether the name refers to a statement or a portal.
-        target: StatementTarget,
-        /// Statement or portal name; empty for the unnamed one.
-        name: String,
-    },
+    Close(CloseMessage),
     /// Copy data (`'d'`), kept raw.
     CopyData(Vec<u8>),
     /// Copy done (`'c'`).
@@ -105,13 +78,21 @@ pub enum StatementTarget {
 }
 
 impl StatementTarget {
-    fn from_byte(byte: u8) -> Result<Self, PgWireError> {
+    pub(crate) fn from_byte(byte: u8) -> Result<Self, PgWireError> {
         match byte {
             b'S' => Ok(Self::Statement),
             b'P' => Ok(Self::Portal),
             _ => Err(PgWireError::Protocol(
                 "invalid statement or portal target in frontend message",
             )),
+        }
+    }
+
+    /// The single-byte wire representation.
+    pub fn as_byte(self) -> u8 {
+        match self {
+            Self::Statement => b'S',
+            Self::Portal => b'P',
         }
     }
 }
@@ -202,42 +183,11 @@ fn decode_frontend(
             reader.expect_empty()?;
             FrontendMessage::Terminate
         }
-        b'P' => {
-            let name = reader.cstring()?.to_owned();
-            let query = reader.cstring()?.to_owned();
-            let count = reader.i16()?;
-            if count < 0 {
-                return Err(PgWireError::Protocol(
-                    "negative parameter count in Parse message",
-                ));
-            }
-            let mut parameter_types = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                parameter_types.push(reader.i32()?);
-            }
-            reader.finish()?;
-            FrontendMessage::Parse {
-                name,
-                query,
-                parameter_types,
-            }
-        }
-        b'B' => FrontendMessage::Bind {
-            payload: reader.rest().to_vec(),
-        },
+        b'P' => FrontendMessage::Parse(ParseMessage::parse(payload)?),
+        b'B' => FrontendMessage::Bind(BindMessage::parse(payload)?),
         b'F' => FrontendMessage::FunctionCall(FunctionCall::parse(payload)?),
-        b'D' => {
-            let target = StatementTarget::from_byte(reader.u8()?)?;
-            let name = reader.cstring()?.to_owned();
-            reader.finish()?;
-            FrontendMessage::Describe { target, name }
-        }
-        b'E' => {
-            let portal = reader.cstring()?.to_owned();
-            let max_rows = reader.i32()?;
-            reader.finish()?;
-            FrontendMessage::Execute { portal, max_rows }
-        }
+        b'D' => FrontendMessage::Describe(DescribeMessage::parse(payload)?),
+        b'E' => FrontendMessage::Execute(ExecuteMessage::parse(payload)?),
         b'S' => {
             reader.expect_empty()?;
             FrontendMessage::Sync
@@ -246,12 +196,7 @@ fn decode_frontend(
             reader.expect_empty()?;
             FrontendMessage::Flush
         }
-        b'C' => {
-            let target = StatementTarget::from_byte(reader.u8()?)?;
-            let name = reader.cstring()?.to_owned();
-            reader.finish()?;
-            FrontendMessage::Close { target, name }
-        }
+        b'C' => FrontendMessage::Close(CloseMessage::parse(payload)?),
         b'd' => FrontendMessage::CopyData(reader.rest().to_vec()),
         b'c' => {
             reader.expect_empty()?;
@@ -376,11 +321,11 @@ mod tests {
         let bytes = frame(b'P', &payload);
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Parse {
+            FrontendMessage::Parse(ParseMessage {
                 name: "stmt".to_owned(),
                 query: "SELECT $1".to_owned(),
                 parameter_types: vec![23],
-            }
+            })
         );
     }
 
@@ -401,10 +346,7 @@ mod tests {
         let bytes = frame(b'D', b"Pportal\0");
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Describe {
-                target: StatementTarget::Portal,
-                name: "portal".to_owned(),
-            }
+            FrontendMessage::Describe(DescribeMessage::new(StatementTarget::Portal, "portal"))
         );
 
         let mut payload = Vec::new();
@@ -413,10 +355,7 @@ mod tests {
         let bytes = frame(b'E', &payload);
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Execute {
-                portal: "portal".to_owned(),
-                max_rows: 100,
-            }
+            FrontendMessage::Execute(ExecuteMessage::new("portal", 100))
         );
 
         let bytes = encode_sync();
@@ -428,10 +367,7 @@ mod tests {
         let bytes = frame(b'C', b"Pportal\0");
         assert_eq!(
             read_frontend_message(&mut bytes.as_slice()).unwrap(),
-            FrontendMessage::Close {
-                target: StatementTarget::Portal,
-                name: "portal".to_owned(),
-            }
+            FrontendMessage::Close(CloseMessage::new(StatementTarget::Portal, "portal"))
         );
     }
 

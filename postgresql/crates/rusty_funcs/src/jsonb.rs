@@ -230,6 +230,176 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         false,
         Implementation::Aggregate(AggregateKind::JsonbAgg),
     )?;
+
+    scalar(
+        registry,
+        "json_build_array",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_build_array,
+    )?;
+    scalar(
+        registry,
+        "jsonb_build_array",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_build_array,
+    )?;
+    scalar(
+        registry,
+        "json_object",
+        &[OID_TEXT_ARRAY],
+        OID_JSON,
+        true,
+        json_object,
+    )?;
+    scalar(
+        registry,
+        "json_object",
+        &[OID_TEXT_ARRAY, OID_TEXT_ARRAY],
+        OID_JSON,
+        true,
+        json_object_two_arrays,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object",
+        &[OID_TEXT_ARRAY],
+        OID_JSONB,
+        true,
+        jsonb_object,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object",
+        &[OID_TEXT_ARRAY, OID_TEXT_ARRAY],
+        OID_JSONB,
+        true,
+        jsonb_object_two_arrays,
+    )?;
+    scalar(
+        registry,
+        "row_to_json",
+        &[OID_ANY],
+        OID_JSON,
+        true,
+        row_to_json,
+    )?;
+    scalar(registry, "to_json", &[OID_ANY], OID_JSON, false, to_json)?;
+    scalar(
+        registry,
+        "json_typeof",
+        &[OID_JSON],
+        OID_TEXT,
+        true,
+        json_typeof,
+    )?;
+    scalar(
+        registry,
+        "json_array_length",
+        &[OID_JSON],
+        OID_INT4,
+        true,
+        json_array_length,
+    )?;
+    scalar(
+        registry,
+        "json_object_keys",
+        &[OID_JSON],
+        OID_TEXT_ARRAY,
+        true,
+        json_object_keys,
+    )?;
+    scalar(
+        registry,
+        "json_extract_path",
+        &[OID_JSON, OID_ANY],
+        OID_JSON,
+        true,
+        json_extract_path,
+    )?;
+    scalar(
+        registry,
+        "jsonb_extract_path",
+        &[OID_JSONB, OID_ANY],
+        OID_JSONB,
+        true,
+        jsonb_extract_path,
+    )?;
+    scalar(
+        registry,
+        "json_extract_path_text",
+        &[OID_JSON, OID_ANY],
+        OID_TEXT,
+        true,
+        json_extract_path_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_extract_path_text",
+        &[OID_JSONB, OID_ANY],
+        OID_TEXT,
+        true,
+        jsonb_extract_path_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_set",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB],
+        OID_JSONB,
+        true,
+        jsonb_set,
+    )?;
+    scalar(
+        registry,
+        "jsonb_set",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB, OID_BOOL],
+        OID_JSONB,
+        true,
+        jsonb_set_with_flag,
+    )?;
+    scalar(
+        registry,
+        "jsonb_insert",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB],
+        OID_JSONB,
+        true,
+        jsonb_insert,
+    )?;
+    scalar(
+        registry,
+        "jsonb_insert",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB, OID_BOOL],
+        OID_JSONB,
+        true,
+        jsonb_insert_with_flag,
+    )?;
+    scalar(
+        registry,
+        "jsonb_delete_path",
+        &[OID_JSONB, OID_TEXT_ARRAY],
+        OID_JSONB,
+        true,
+        delete_path_alias,
+    )?;
+    scalar(
+        registry,
+        "jsonb_concat",
+        &[OID_JSONB, OID_JSONB],
+        OID_JSONB,
+        true,
+        concat,
+    )?;
+    scalar(
+        registry,
+        "json_strip_nulls",
+        &[OID_JSON],
+        OID_JSON,
+        true,
+        json_strip_nulls,
+    )?;
     Ok(())
 }
 
@@ -618,4 +788,470 @@ fn build_object(args: &[Datum], binary: bool) -> Result<Datum, FuncError> {
     } else {
         Ok(Datum::Json(object.to_string()))
     }
+}
+
+/// Parses a `json` argument into a value.
+fn json_arg(args: &[Datum], index: usize) -> Result<JsonValue, FuncError> {
+    match args.get(index) {
+        Some(Datum::Json(text) | Datum::Jsonb(text)) => {
+            JsonValue::parse(text).map_err(|_| invalid_json(text))
+        }
+        other => Err(wrong_type("json", other)),
+    }
+}
+
+/// Renders a JSON value as a `json` datum.
+fn json_datum(value: JsonValue) -> Datum {
+    Datum::Json(value.to_string())
+}
+
+/// `json_build_array(...)`.
+fn json_build_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(json_datum(build_array(args)?))
+}
+
+/// `jsonb_build_array(...)`.
+fn jsonb_build_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = build_array(args)?;
+    let canonical =
+        Jsonb::from_value(value).map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))?;
+    Ok(Datum::Jsonb(canonical.to_string()))
+}
+
+/// Builds a JSON array from arbitrary arguments.
+fn build_array(args: &[Datum]) -> Result<JsonValue, FuncError> {
+    let mut items = Vec::with_capacity(args.len());
+    for arg in args {
+        items.push(
+            datum_to_jsonb(arg)
+                .map_err(|_| invalid_json(&arg.to_string()))?
+                .into_value(),
+        );
+    }
+    Ok(JsonValue::Array(items))
+}
+
+/// `json_object(text[])`.
+fn json_object(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(json_datum(JsonValue::Object(object_pairs(args)?)))
+}
+
+/// `jsonb_object(text[])`.
+fn jsonb_object(args: &[Datum]) -> Result<Datum, FuncError> {
+    let canonical = Jsonb::from_value(JsonValue::Object(object_pairs(args)?))
+        .map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))?;
+    Ok(Datum::Jsonb(canonical.to_string()))
+}
+
+/// `json_object(keys text[], values text[])`.
+fn json_object_two_arrays(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(json_datum(JsonValue::Object(object_pairs_two_arrays(
+        args,
+    )?)))
+}
+
+/// `jsonb_object(keys text[], values text[])`.
+fn jsonb_object_two_arrays(args: &[Datum]) -> Result<Datum, FuncError> {
+    let canonical = Jsonb::from_value(JsonValue::Object(object_pairs_two_arrays(args)?))
+        .map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))?;
+    Ok(Datum::Jsonb(canonical.to_string()))
+}
+
+/// Converts an array element to a JSON value, mapping `NULL` to JSON null.
+fn element_json(item: &Datum) -> Result<JsonValue, FuncError> {
+    match item {
+        Datum::Null => Ok(JsonValue::Null),
+        Datum::Text(text) => Ok(JsonValue::String(text.clone())),
+        other => datum_to_jsonb(other)
+            .map(Jsonb::into_value)
+            .map_err(|_| invalid_json(&other.to_string())),
+    }
+}
+
+/// Builds object entries from one alternating key/value array.
+fn object_pairs(args: &[Datum]) -> Result<Vec<(String, JsonValue)>, FuncError> {
+    let items = match args.first() {
+        Some(Datum::Array(items)) => items,
+        other => return Err(wrong_type("text[]", other)),
+    };
+    if items.len() % 2 != 0 {
+        return Err(FuncError::InvalidArgument(
+            "array must have even number of elements".into(),
+        ));
+    }
+    let mut entries = Vec::with_capacity(items.len() / 2);
+    for pair in items.chunks(2) {
+        let key = match &pair[0] {
+            Datum::Text(key) => key.clone(),
+            Datum::Null => {
+                return Err(FuncError::InvalidArgument(
+                    "null value not allowed for object key".into(),
+                ));
+            }
+            other => other.to_string(),
+        };
+        entries.push((key, element_json(&pair[1])?));
+    }
+    Ok(entries)
+}
+
+/// Builds object entries from parallel key and value arrays.
+fn object_pairs_two_arrays(args: &[Datum]) -> Result<Vec<(String, JsonValue)>, FuncError> {
+    let keys = match args.first() {
+        Some(Datum::Array(items)) => items,
+        other => return Err(wrong_type("text[]", other)),
+    };
+    let values = match args.get(1) {
+        Some(Datum::Array(items)) => items,
+        other => return Err(wrong_type("text[]", other)),
+    };
+    if keys.len() != values.len() {
+        return Err(FuncError::InvalidArgument(
+            "mismatched array dimensions".into(),
+        ));
+    }
+    let mut entries = Vec::with_capacity(keys.len());
+    for (key, value) in keys.iter().zip(values) {
+        let key = match key {
+            Datum::Text(key) => key.clone(),
+            Datum::Null => {
+                return Err(FuncError::InvalidArgument(
+                    "null value not allowed for object key".into(),
+                ));
+            }
+            other => other.to_string(),
+        };
+        entries.push((key, element_json(value)?));
+    }
+    Ok(entries)
+}
+
+/// `row_to_json(record)`.
+///
+/// Without a record type, an array argument becomes a JSON array and any other
+/// value becomes its `to_jsonb` representation.
+fn row_to_json(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().unwrap_or(&Datum::Null);
+    let json = match value {
+        Datum::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(
+                    datum_to_jsonb(item)
+                        .map_err(|_| invalid_json(&item.to_string()))?
+                        .into_value(),
+                );
+            }
+            JsonValue::Array(values)
+        }
+        other => datum_to_jsonb(other)
+            .map_err(|_| invalid_json(&other.to_string()))?
+            .into_value(),
+    };
+    Ok(json_datum(json))
+}
+
+/// `to_json(any)`.
+fn to_json(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().unwrap_or(&Datum::Null);
+    let json = datum_to_jsonb(value).map_err(|_| invalid_json(&value.to_string()))?;
+    Ok(Datum::Json(json.to_string()))
+}
+
+/// `json_typeof(json)`.
+fn json_typeof(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    Ok(Datum::Text(value.type_name().to_owned()))
+}
+
+/// `json_array_length(json)`.
+fn json_array_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    match json_arg(args, 0)? {
+        JsonValue::Array(items) => i32::try_from(items.len())
+            .map(Datum::Int4)
+            .map_err(|_| FuncError::Overflow),
+        _ => Err(FuncError::InvalidArgument(
+            "cannot get array length of a non-array".into(),
+        )),
+    }
+}
+
+/// `json_object_keys(json)`, flattened into a `text[]`.
+fn json_object_keys(args: &[Datum]) -> Result<Datum, FuncError> {
+    match json_arg(args, 0)? {
+        JsonValue::Object(entries) => Ok(Datum::Array(
+            entries
+                .into_iter()
+                .map(|(key, _)| Datum::Text(key))
+                .collect(),
+        )),
+        _ => Err(FuncError::InvalidArgument(
+            "cannot call json_object_keys on a non-object".into(),
+        )),
+    }
+}
+
+/// Returns the path arguments of a variadic extraction call.
+fn path_strings(args: &[Datum], first: usize) -> Result<Vec<String>, FuncError> {
+    let mut path = Vec::with_capacity(args.len().saturating_sub(first));
+    for arg in &args[first..] {
+        match arg {
+            Datum::Text(text) => path.push(text.clone()),
+            Datum::Null => return Err(FuncError::InvalidArgument("path element is null".into())),
+            other => path.push(other.to_string()),
+        }
+    }
+    Ok(path)
+}
+
+/// Walks a JSON value by object keys and array indexes.
+fn json_get_path<'a>(value: &'a JsonValue, path: &[String]) -> Option<&'a JsonValue> {
+    let mut current = value;
+    for segment in path {
+        current = match current {
+            JsonValue::Object(entries) => entries
+                .iter()
+                .find(|(key, _)| key == segment)
+                .map(|(_, value)| value)?,
+            JsonValue::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Renders an extracted JSON value as text, mapping JSON null to SQL `NULL`.
+fn extracted_text(value: &JsonValue) -> Datum {
+    match value {
+        JsonValue::Null => Datum::Null,
+        JsonValue::String(text) => Datum::Text(text.clone()),
+        other => Datum::Text(other.to_string()),
+    }
+}
+
+/// `json_extract_path(json, ...)`.
+fn json_extract_path(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let path = path_strings(args, 1)?;
+    Ok(match json_get_path(&value, &path) {
+        Some(found) => json_datum(found.clone()),
+        None => Datum::Null,
+    })
+}
+
+/// `jsonb_extract_path(jsonb, ...)`.
+fn jsonb_extract_path(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let path = path_strings(args, 1)?;
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    Ok(optional_jsonb(value.get_path(&refs)))
+}
+
+/// `json_extract_path_text(json, ...)`.
+fn json_extract_path_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let path = path_strings(args, 1)?;
+    Ok(match json_get_path(&value, &path) {
+        Some(found) => extracted_text(found),
+        None => Datum::Null,
+    })
+}
+
+/// `jsonb_extract_path_text(jsonb, ...)`.
+fn jsonb_extract_path_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let path = path_strings(args, 1)?;
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    Ok(value.get_path_text(&refs).map_or(Datum::Null, Datum::Text))
+}
+
+/// Resolves a path segment against an array length.
+fn resolve_index(segment: &str, length: usize) -> Option<usize> {
+    let index: i64 = segment.parse().ok()?;
+    if index >= 0 {
+        usize::try_from(index).ok().filter(|index| *index < length)
+    } else {
+        let from_end = usize::try_from(index.unsigned_abs()).ok()?;
+        if from_end == 0 || from_end > length {
+            None
+        } else {
+            Some(length - from_end)
+        }
+    }
+}
+
+/// Returns a mutable reference to the value at `path`.
+fn value_at_path_mut<'a>(value: &'a mut JsonValue, path: &[String]) -> Option<&'a mut JsonValue> {
+    let mut current = value;
+    for segment in path {
+        current = match current {
+            JsonValue::Object(entries) => {
+                &mut entries.iter_mut().find(|(key, _)| key == segment)?.1
+            }
+            JsonValue::Array(items) => {
+                let index = resolve_index(segment, items.len())?;
+                &mut items[index]
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Sets `new_value` at `path`, optionally creating the final element.
+fn set_path(value: &mut JsonValue, path: &[String], new_value: JsonValue, create: bool) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        *value = new_value;
+        return true;
+    };
+    match value {
+        JsonValue::Object(entries) => {
+            if rest.is_empty() {
+                if let Some((_, slot)) = entries.iter_mut().find(|(key, _)| key == first) {
+                    *slot = new_value;
+                    return true;
+                }
+                if create {
+                    entries.push((first.clone(), new_value));
+                    return true;
+                }
+                false
+            } else {
+                match entries.iter_mut().find(|(key, _)| key == first) {
+                    Some((_, slot)) => set_path(slot, rest, new_value, create),
+                    None => false,
+                }
+            }
+        }
+        JsonValue::Array(items) => {
+            let Some(index) = resolve_index(first, items.len()) else {
+                return false;
+            };
+            if rest.is_empty() {
+                items[index] = new_value;
+                true
+            } else {
+                set_path(&mut items[index], rest, new_value, create)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Inserts `new_value` before or after the element named by the last path
+/// segment.
+fn insert_path(value: &mut JsonValue, path: &[String], new_value: JsonValue, after: bool) -> bool {
+    let Some((last, parents)) = path.split_last() else {
+        return false;
+    };
+    let Some(parent) = value_at_path_mut(value, parents) else {
+        return false;
+    };
+    match parent {
+        JsonValue::Array(items) => {
+            let Some(index) = resolve_index(last, items.len()) else {
+                return false;
+            };
+            let position = if after { index + 1 } else { index };
+            items.insert(position, new_value);
+            true
+        }
+        JsonValue::Object(entries) => {
+            if entries.iter().any(|(key, _)| key == last) {
+                false
+            } else {
+                entries.push((last.clone(), new_value));
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Rebuilds a jsonb datum, mapping normalization errors.
+fn rebuild_jsonb(value: JsonValue) -> Result<Datum, FuncError> {
+    Jsonb::from_value(value)
+        .map(|value| Datum::Jsonb(value.to_string()))
+        .map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))
+}
+
+/// `jsonb_set(target, path, new_value)`.
+fn jsonb_set(args: &[Datum]) -> Result<Datum, FuncError> {
+    set_jsonb(args, true)
+}
+
+/// `jsonb_set(target, path, new_value, create_missing)`.
+fn jsonb_set_with_flag(args: &[Datum]) -> Result<Datum, FuncError> {
+    let create = match args.get(3) {
+        Some(Datum::Bool(create)) => *create,
+        None => true,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    set_jsonb(args, create)
+}
+
+/// Shared implementation of `jsonb_set`.
+fn set_jsonb(args: &[Datum], create: bool) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let path = text_array_arg(args, 1)?;
+    let new_value = jsonb_arg(args, 2)?;
+    let mut json = value.into_value();
+    set_path(&mut json, &path, new_value.into_value(), create);
+    rebuild_jsonb(json)
+}
+
+/// `jsonb_insert(target, path, new_value)`.
+fn jsonb_insert(args: &[Datum]) -> Result<Datum, FuncError> {
+    insert_jsonb(args, false)
+}
+
+/// `jsonb_insert(target, path, new_value, insert_after)`.
+fn jsonb_insert_with_flag(args: &[Datum]) -> Result<Datum, FuncError> {
+    let after = match args.get(3) {
+        Some(Datum::Bool(after)) => *after,
+        None => false,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    insert_jsonb(args, after)
+}
+
+/// Shared implementation of `jsonb_insert`.
+fn insert_jsonb(args: &[Datum], after: bool) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let path = text_array_arg(args, 1)?;
+    let new_value = jsonb_arg(args, 2)?;
+    let mut json = value.into_value();
+    insert_path(&mut json, &path, new_value.into_value(), after);
+    rebuild_jsonb(json)
+}
+
+/// `jsonb_delete_path(jsonb, path)`.
+fn delete_path_alias(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let path = text_array_arg(args, 1)?;
+    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+    Ok(jsonb_datum(value.delete_path(&refs)))
+}
+
+/// Recursively removes JSON null object fields, keeping array elements.
+fn strip_nulls_value(value: JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .into_iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key, strip_nulls_value(value)))
+                .collect(),
+        ),
+        JsonValue::Array(items) => {
+            JsonValue::Array(items.into_iter().map(strip_nulls_value).collect())
+        }
+        other => other,
+    }
+}
+
+/// `json_strip_nulls(json)`.
+fn json_strip_nulls(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    Ok(json_datum(strip_nulls_value(value)))
 }

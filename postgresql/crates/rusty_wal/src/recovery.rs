@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use crate::compression::{NO_COMPRESSION, WalCodec};
 use crate::error::WalError;
 use crate::fsutil::fsync_dir;
 use crate::lsn::Lsn;
@@ -84,6 +85,15 @@ impl WalIndex {
 
 /// Scans (and repairs) the WAL directory, returning the rebuilt index.
 pub fn scan_directory(dir: impl AsRef<Path>, naming: &SegmentNaming) -> Result<WalIndex, WalError> {
+    scan_directory_with_codec(dir, naming, &NO_COMPRESSION)
+}
+
+/// Scans (and repairs) the WAL directory using `codec` to decode records.
+pub fn scan_directory_with_codec(
+    dir: impl AsRef<Path>,
+    naming: &SegmentNaming,
+    codec: &dyn WalCodec,
+) -> Result<WalIndex, WalError> {
     let dir = dir.as_ref();
     fs::create_dir_all(dir)?;
     let (segments, tmp_files) = discover_segments(dir, naming)?;
@@ -135,7 +145,7 @@ pub fn scan_directory(dir: impl AsRef<Path>, naming: &SegmentNaming) -> Result<W
         bytes.extend_from_slice(&data);
     }
 
-    let scan = scan_bytes(&bytes, Lsn::ZERO);
+    let scan = scan_bytes(&bytes, Lsn::ZERO, codec);
     if let Some(short) = short_segment {
         return match scan.end {
             ScanEnd::Clean => {
@@ -301,7 +311,8 @@ fn remove_file_if_exists(path: &Path) -> Result<(), WalError> {
 mod tests {
     use std::fs::OpenOptions;
 
-    use super::scan_directory;
+    use super::{scan_directory, scan_directory_with_codec};
+    use crate::compression::RleCodec;
     use crate::lsn::Lsn;
     use crate::record::HEADER_SIZE;
     use crate::replay::TailState;
@@ -476,5 +487,25 @@ mod tests {
         assert_eq!(index.len(), 3);
         assert_eq!(index.records()[2].payload, b"replacement");
         assert_eq!(index.tail(), TailState::Clean);
+    }
+
+    #[test]
+    fn scan_uses_the_configured_codec_and_fails_closed_on_the_wrong_one() {
+        static RLE: RleCodec = RleCodec;
+        let dir = TempDir::new("recovery_codec");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(1024).with_codec(&RLE)).unwrap();
+        let payload = vec![0x33u8; 256];
+        writer.append(1, 1, 0, &payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let index = scan_directory_with_codec(dir.path(), &naming(1024), &RLE).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.records()[0].payload, payload);
+
+        let err = scan_directory(dir.path(), &naming(1024)).unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
+        assert!(naming(1024).path(dir.path(), 0).exists());
     }
 }

@@ -12,6 +12,7 @@ use rusty_client::Client;
 
 use crate::DumpError;
 use crate::archive::{Archive, ArchiveEntry, ArchiveMeta, ArchiveWriter, DataBlock, Record};
+use crate::codec::ArchiveCodec;
 use crate::copy;
 use crate::emit::{DataItem, DataSpec, DumpPlan, RenderOptions};
 use crate::quote::{comment_statement, quote_ident, quote_literal};
@@ -340,10 +341,15 @@ pub struct CustomWriter<W: Write> {
 }
 
 impl<W: Write> CustomWriter<W> {
-    /// Creates a custom archive writer.
+    /// Creates a custom archive writer with no compression.
     pub fn new(writer: W) -> Result<Self, DumpError> {
+        Self::with_codec(writer, ArchiveCodec::None)
+    }
+
+    /// Creates a custom archive writer with a data-block codec.
+    pub fn with_codec(writer: W, codec: ArchiveCodec) -> Result<Self, DumpError> {
         Ok(Self {
-            writer: Some(ArchiveWriter::new(writer)?),
+            writer: Some(ArchiveWriter::with_codec(writer, codec)?),
             table: String::new(),
             sql: String::new(),
             pending: Vec::new(),

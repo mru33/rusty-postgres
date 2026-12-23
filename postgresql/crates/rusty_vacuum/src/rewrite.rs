@@ -23,15 +23,16 @@ use std::path::{Path, PathBuf};
 
 use rusty_heap::{
     FreeSpaceMap, HeapTable, PageStore, ScanTuple, fork_path,
-    heap::FSM_FORK_SUFFIX,
+    heap::{FSM_FORK_SUFFIX, TOAST_FORK_SUFFIX},
     page::{prune_page, resolve_item, set_item_id},
     tuple::encode_tuple,
 };
 use rusty_index::{BTreeIndex, HashIndex, IndexKind};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId};
-use rusty_storage::{ItemId, LP_DEAD};
+use rusty_storage::{ItemId, LP_DEAD, PAGE_SIZE};
 use rusty_types::Datum;
 
+use crate::driver::truncate_relation;
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexTid, heap_tid, index_tid};
 
@@ -110,8 +111,103 @@ pub fn rewrite_table(
     })
 }
 
-/// Swaps the main relation and its FSM/TOAST forks with `shadow`.
+/// Counters from truncating the TOAST relation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToastTruncateStats {
+    /// Toast blocks before truncation.
+    pub old_blocks: u32,
+    /// Toast blocks that remain.
+    pub new_blocks: u32,
+    /// Bytes returned to the filesystem.
+    pub bytes_reclaimed: u64,
+}
+
+/// Everything a `VACUUM FULL` of one relation produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullVacuumOutcome {
+    /// Heap rewrite counters.
+    pub rewrite: RewriteOutcome,
+    /// Toast truncation counters.
+    pub toast: ToastTruncateStats,
+    /// Per-index rebuild counters.
+    pub indexes: Vec<IndexRebuildStats>,
+    /// Total bytes returned to the filesystem across the heap, TOAST and
+    /// indexes.
+    pub bytes_returned: u64,
+}
+
+/// Completes a `VACUUM FULL`: rewrites the heap, truncates the TOAST relation,
+/// rebuilds every index in `specs` and reports the bytes returned.
 ///
+/// # Errors
+///
+/// Returns [`VacuumError`] when the heap or TOAST relation cannot be rewritten
+/// or an index cannot be rebuilt.
+pub fn full_vacuum(
+    path: impl AsRef<Path>,
+    snapshot: &Snapshot,
+    clog: &Clog,
+    current_xid: TransactionId,
+    specs: &[IndexRebuildSpec],
+) -> Result<FullVacuumOutcome, VacuumError> {
+    let path = path.as_ref();
+    let rewrite = rewrite_table(path, snapshot, clog, current_xid)?;
+    let toast = truncate_toast(path)?;
+    let rows = visible_rows(path, snapshot, clog, current_xid)?;
+    let indexes = rebuild_indexes(specs, &rows)?;
+    let index_bytes: u64 = indexes
+        .iter()
+        .map(|index| index.old_bytes.saturating_sub(index.new_bytes))
+        .sum();
+    Ok(FullVacuumOutcome {
+        rewrite,
+        toast,
+        indexes,
+        bytes_returned: rewrite
+            .bytes_reclaimed
+            .saturating_add(toast.bytes_reclaimed)
+            .saturating_add(index_bytes),
+    })
+}
+
+/// Truncates empty pages from the tail of the `*.toast` relation.
+///
+/// The toast index is left untouched: only pages without any live chunk are
+/// removed, so no index entry can point into them.
+///
+/// # Errors
+///
+/// Returns [`VacuumError`] when the toast relation cannot be read, validated
+/// or truncated.
+pub fn truncate_toast(heap_path: &Path) -> Result<ToastTruncateStats, VacuumError> {
+    let toast_path = fork_path(heap_path, TOAST_FORK_SUFFIX);
+    if !toast_path.exists() {
+        return Ok(ToastTruncateStats::default());
+    }
+    let store = PageStore::open(&toast_path)?;
+    let blocks = u32::try_from(store.nblocks()?)
+        .map_err(|_| VacuumError::Config("toast relation has more than u32::MAX blocks".into()))?;
+    let mut last_nonempty = None;
+    for block in 0..blocks {
+        let page = store.read(block)?;
+        page.validate()?;
+        if page.item_count() > 0 {
+            last_nonempty = Some(block);
+        }
+    }
+    drop(store);
+    let keep = last_nonempty.map_or(0, |block| block + 1);
+    if keep < blocks {
+        truncate_relation(&toast_path, keep)?;
+    }
+    Ok(ToastTruncateStats {
+        old_blocks: blocks,
+        new_blocks: keep,
+        bytes_reclaimed: u64::from(blocks - keep) * u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX),
+    })
+}
+
+/// Swaps the main relation and its FSM/TOAST forks with `shadow`.///
 /// The swap writes a journal marker, moves the old files aside, installs the
 /// shadow files with the main relation last, syncs the directory and removes
 /// the backups. An interrupted swap is finished by

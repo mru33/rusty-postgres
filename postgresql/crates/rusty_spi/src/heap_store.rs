@@ -174,12 +174,13 @@ impl TableSink for HeapSink {
         let mut store = self.store.borrow_mut();
         let heap = &mut *store;
         let oid = heap.sink_oid;
-        let header = HeapTupleHeader::new(heap.xid, heap.command_id);
         let mut stored = Vec::with_capacity(rows.len());
         for row in rows {
             let table =
                 HeapStore::relation(&mut heap.relations, &heap.paths, oid).map_err(exec_bridge)?;
-            table.insert(header.clone(), row).map_err(exec_heap)?;
+            table
+                .insert(HeapTupleHeader::new(heap.xid, heap.command_id), row)
+                .map_err(exec_heap)?;
             heap.inserted += 1;
             stored.push(row.clone());
         }

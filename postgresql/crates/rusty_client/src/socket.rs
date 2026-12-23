@@ -111,6 +111,32 @@ impl Connection {
         }
     }
 
+    /// Sets or clears the read timeout.
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        match self {
+            Self::Tcp(stream) => stream
+                .set_read_timeout(timeout)
+                .map_err(ClientError::from_io),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream
+                .set_read_timeout(timeout)
+                .map_err(ClientError::from_io),
+        }
+    }
+
+    /// Sets or clears the write timeout.
+    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        match self {
+            Self::Tcp(stream) => stream
+                .set_write_timeout(timeout)
+                .map_err(ClientError::from_io),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream
+                .set_write_timeout(timeout)
+                .map_err(ClientError::from_io),
+        }
+    }
+
     /// Sets or clears non-blocking mode.
     pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> Result<(), ClientError> {
         match self {

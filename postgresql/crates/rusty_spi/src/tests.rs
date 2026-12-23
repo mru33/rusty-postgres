@@ -1118,3 +1118,292 @@ END";
         vec![vec![Datum::Int4(1), Datum::Text("a".into())]]
     );
 }
+
+// -- Scroll cursors -------------------------------------------------------
+
+fn numbers(session: &mut SpiSession) {
+    create_table(session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+}
+
+#[test]
+fn scroll_fetch_prior() {
+    let (_dir, mut session) = session("scroll_prior");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    session.run("FETCH 3 FROM numbers", &[]).unwrap();
+    let rows = session.run("FETCH PRIOR FROM numbers", &[]).unwrap();
+    assert_eq!(rows.command_tag, "FETCH 1");
+    assert_eq!(rows.rows, vec![vec![Datum::Int4(3)]]);
+}
+
+#[test]
+fn scroll_fetch_first_and_last() {
+    let (_dir, mut session) = session("scroll_first_last");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let first = session.run("FETCH FIRST FROM numbers", &[]).unwrap();
+    assert_eq!(first.rows, vec![vec![Datum::Int4(1)]]);
+    let last = session.run("FETCH LAST FROM numbers", &[]).unwrap();
+    assert_eq!(last.rows, vec![vec![Datum::Int4(3)]]);
+}
+
+#[test]
+fn scroll_fetch_absolute() {
+    let (_dir, mut session) = session("scroll_absolute");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let second = session.run("FETCH ABSOLUTE 2 FROM numbers", &[]).unwrap();
+    assert_eq!(second.rows, vec![vec![Datum::Int4(2)]]);
+    let last = session.run("FETCH ABSOLUTE -1 FROM numbers", &[]).unwrap();
+    assert_eq!(last.rows, vec![vec![Datum::Int4(3)]]);
+    let before = session.run("FETCH ABSOLUTE 0 FROM numbers", &[]).unwrap();
+    assert!(before.rows.is_empty());
+    let out_of_range = session.run("FETCH ABSOLUTE 10 FROM numbers", &[]).unwrap();
+    assert!(out_of_range.rows.is_empty());
+}
+
+#[test]
+fn scroll_fetch_relative() {
+    let (_dir, mut session) = session("scroll_relative");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    session.run("FETCH 2 FROM numbers", &[]).unwrap();
+    let next = session.run("FETCH RELATIVE 1 FROM numbers", &[]).unwrap();
+    assert_eq!(next.rows, vec![vec![Datum::Int4(3)]]);
+    let previous = session.run("FETCH RELATIVE -1 FROM numbers", &[]).unwrap();
+    assert_eq!(previous.rows, vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn scroll_backward_at_start_returns_nothing() {
+    let (_dir, mut session) = session("scroll_start");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let rows = session.run("FETCH BACKWARD 5 FROM numbers", &[]).unwrap();
+    assert!(rows.rows.is_empty());
+    assert_eq!(rows.command_tag, "FETCH 0");
+}
+
+#[test]
+fn scroll_forward_past_end_returns_remaining_rows() {
+    let (_dir, mut session) = session("scroll_end");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    session.run("FETCH 1 FROM numbers", &[]).unwrap();
+    let rows = session.run("FETCH FORWARD 100 FROM numbers", &[]).unwrap();
+    assert_eq!(rows.command_tag, "FETCH 2");
+    let after = session.run("FETCH FORWARD 1 FROM numbers", &[]).unwrap();
+    assert!(after.rows.is_empty());
+}
+
+#[test]
+fn scroll_fetch_zero_returns_current_row() {
+    let (_dir, mut session) = session("scroll_zero");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    session.run("FETCH 2 FROM numbers", &[]).unwrap();
+    let rows = session.run("FETCH 0 FROM numbers", &[]).unwrap();
+    assert_eq!(rows.rows, vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn empty_cursor_fetch_all_returns_nothing() {
+    let (_dir, mut session) = session("scroll_empty");
+    create_table(&mut session);
+    declare_numbers(&mut session);
+    let rows = session.run("FETCH ALL FROM numbers", &[]).unwrap();
+    assert_eq!(rows.command_tag, "FETCH 0");
+    assert!(rows.rows.is_empty());
+    let backward = session.run("FETCH BACKWARD ALL FROM numbers", &[]).unwrap();
+    assert!(backward.rows.is_empty());
+}
+
+#[test]
+fn no_scroll_cursor_rejects_backward_fetch() {
+    let (_dir, mut session) = session("scroll_forbidden");
+    numbers(&mut session);
+    session
+        .run(
+            "DECLARE fixed NO SCROLL CURSOR FOR SELECT id FROM t ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    session.run("FETCH 2 FROM fixed", &[]).unwrap();
+    let error = session.run("FETCH PRIOR FROM fixed", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "55000");
+    let error = session.run("FETCH BACKWARD 1 FROM fixed", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "55000");
+}
+
+#[test]
+fn move_absolute_repositions_the_portal() {
+    let (_dir, mut session) = session("scroll_move_absolute");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let moved = session.run("MOVE ABSOLUTE 2 FROM numbers", &[]).unwrap();
+    assert_eq!(moved.command_tag, "MOVE 1");
+    assert!(moved.rows.is_empty());
+    let fetched = session.run("FETCH NEXT FROM numbers", &[]).unwrap();
+    assert_eq!(fetched.rows, vec![vec![Datum::Int4(3)]]);
+}
+
+// -- WITH HOLD ------------------------------------------------------------
+
+#[test]
+fn hold_materializes_remaining_rows_on_commit() {
+    let (_dir, mut session) = session("hold_materialize");
+    numbers(&mut session);
+    session
+        .run(
+            "DECLARE held CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    session.run("FETCH 1 FROM held", &[]).unwrap();
+    session.commit().unwrap();
+    let portal = session.cursor("held").expect("held portal");
+    assert_eq!(portal.position(), 0);
+    assert_eq!(portal.rows().len(), 2);
+    assert_eq!(
+        session.run("FETCH ALL FROM held", &[]).unwrap().rows,
+        vec![vec![Datum::Int4(2)], vec![Datum::Int4(3)]]
+    );
+}
+
+#[test]
+fn hold_cursor_is_closed_by_close() {
+    let (_dir, mut session) = session("hold_close");
+    numbers(&mut session);
+    session
+        .run(
+            "DECLARE held CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    session.commit().unwrap();
+    assert!(session.portal_memory_used() > 0);
+    session.run("CLOSE held", &[]).unwrap();
+    assert!(session.open_cursors().is_empty());
+    assert_eq!(session.portal_memory_used(), 0);
+}
+
+// -- Portal memory --------------------------------------------------------
+
+#[test]
+fn portal_memory_is_released_on_close() {
+    let (_dir, mut session) = session("portal_memory");
+    numbers(&mut session);
+    assert_eq!(session.portal_memory_used(), 0);
+    declare_numbers(&mut session);
+    assert!(session.portal_memory_used() > 0);
+    session.run("CLOSE numbers", &[]).unwrap();
+    assert_eq!(session.portal_memory_used(), 0);
+}
+
+#[test]
+fn portal_memory_budget_is_enforced() {
+    let (_dir, mut session) = session("portal_budget");
+    numbers(&mut session);
+    session.set_portal_memory_limit(64).unwrap();
+    let error = session
+        .run("DECLARE big CURSOR FOR SELECT id, name FROM t", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "53200");
+    assert!(session.open_cursors().is_empty());
+    session.set_portal_memory_limit(1_000_000).unwrap();
+    declare_numbers(&mut session);
+    assert!(session.portal_memory_used() > 0);
+}
+
+#[test]
+fn lowering_the_budget_below_usage_is_rejected() {
+    let (_dir, mut session) = session("portal_budget_lower");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let used = session.portal_memory_used();
+    let error = session.set_portal_memory_limit(used - 1).unwrap_err();
+    assert_eq!(error.sqlstate(), "53200");
+    assert_eq!(session.portal_memory_limit(), Some(64 * 1024 * 1024));
+}
+
+// -- Dynamic cursor SQL ---------------------------------------------------
+
+#[test]
+fn open_cursor_for_execute_uses_dynamic_sql() {
+    let (_dir, session) = session("dynamic_open");
+    let mut caller = FunctionCaller::new(session);
+    caller
+        .session_mut()
+        .run("CREATE TABLE t (id int, name text)", &[])
+        .unwrap();
+    caller
+        .session_mut()
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    let source = "
+DECLARE
+    c refcursor;
+    picked int;
+BEGIN
+    OPEN c FOR EXECUTE 'SELECT id FROM t ORDER BY id';
+    FETCH c INTO picked;
+    CLOSE c;
+    RETURN picked;
+END";
+    let result = caller.call_source(source, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.value, Datum::Int4(1));
+}
+
+#[test]
+fn return_query_execute_returns_rows() {
+    let (_dir, session) = session("dynamic_return");
+    let mut caller = FunctionCaller::new(session);
+    caller
+        .session_mut()
+        .run("CREATE TABLE t (id int, name text)", &[])
+        .unwrap();
+    caller
+        .session_mut()
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+    let source = "BEGIN RETURN QUERY EXECUTE 'SELECT id FROM t ORDER BY id'; END";
+    let result = caller.call_source(source, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.rows.len(), 3);
+    assert_eq!(result.rows[2], vec![Datum::Int4(3)]);
+}
+
+#[test]
+fn return_query_execute_with_using_binds_parameters() {
+    let (_dir, session) = session("dynamic_return_using");
+    let mut caller = FunctionCaller::new(session);
+    caller
+        .session_mut()
+        .run("CREATE TABLE t (id int, name text)", &[])
+        .unwrap();
+    caller
+        .session_mut()
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+    let source =
+        "BEGIN RETURN QUERY EXECUTE 'SELECT id FROM t WHERE id > $1 ORDER BY id' USING 1; END";
+    let result = caller.call_source(source, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.rows[0], vec![Datum::Int4(2)]);
+}
+
+// -- Cursor-relative updates ---------------------------------------------
+
+#[test]
+fn update_current_of_is_rejected() {
+    let (_dir, mut session) = session("current_of");
+    numbers(&mut session);
+    declare_numbers(&mut session);
+    let error = session
+        .run("UPDATE t SET name = 'z' WHERE CURRENT OF numbers", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "0A000");
+    assert!(error.message().contains("CURRENT OF"));
+}

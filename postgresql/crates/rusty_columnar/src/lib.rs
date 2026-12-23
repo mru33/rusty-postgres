@@ -34,6 +34,7 @@ mod predicate;
 mod rowmap;
 mod statistics;
 mod stats_view;
+mod token;
 
 pub mod bitpack;
 pub mod delta;
@@ -65,10 +66,11 @@ pub use statistics::{
 pub use stats_view::{PartStatsRow, StatsView};
 pub use table::{
     AnalyzeStats, BulkStats, BulkWriter, ClogSnapshot, ColumnAnalysis, ColumnarTable,
-    CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, Row, RowBatch, RowId,
-    RowVersion, ScanRequest, ScanStats, TableAm, TableOptions, TableScan, TransactionStatusSource,
-    VacuumStats,
+    CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, NullsOrder, Row, RowBatch,
+    RowId, RowVersion, ScanRequest, ScanStats, SortDirection, SortKey, TableAm, TableOptions,
+    TableScan, TransactionStatusSource, VacuumStats,
 };
+pub use token::{TokenIndex, TokenQuery, tokenize};
 pub use worker::{CompactionWorker, WorkerStats};
 
 /// Largest number of values a decoder will materialize for one call.

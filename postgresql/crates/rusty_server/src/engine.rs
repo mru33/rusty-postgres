@@ -39,8 +39,8 @@ use std::thread;
 use rusty_catalog::{
     Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry, IndexEntry,
     Namespace, Oid, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION,
-    PG_DATABASE_RELATION, PG_DESCRIPTION_RELATION, PG_INDEX_RELATION, RelKind, Relation,
-    RelationOptions, RoleEntry,
+    PG_DATABASE_RELATION, PG_DESCRIPTION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION,
+    RelKind, Relation, RelationOptions, RoleEntry,
 };
 use rusty_columnar::{
     ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
@@ -207,6 +207,7 @@ struct EngineInner {
     next_xid: TransactionId,
     active: BTreeSet<u32>,
     temporary: BTreeMap<i32, BTreeSet<u32>>,
+    temp_namespaces: BTreeMap<i32, String>,
     next_xid_path: PathBuf,
     relations_path: PathBuf,
     _wal: Option<WalWriter>,
@@ -388,6 +389,7 @@ impl Engine {
             next_xid,
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
+            temp_namespaces: BTreeMap::new(),
             next_xid_path,
             relations_path,
             _wal: wal,
@@ -745,7 +747,7 @@ fn describe_statement(
         | Statement::Insert(_)
         | Statement::Update(_)
         | Statement::Delete(_) => {
-            let plan = inner.plan(statement)?;
+            let plan = inner.plan(statement, 0)?;
             let columns = match &plan {
                 Plan::Insert(node) => &node.returning,
                 Plan::Update(node) => &node.returning,
@@ -1606,11 +1608,11 @@ impl EngineInner {
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
-            Statement::Select(_) => self.select(statement, snapshot, xid, batch_size),
+            Statement::Select(_) => self.select(statement, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                self.modify(statement, snapshot, xid, command_id, batch_size)
+                self.modify(statement, snapshot, xid, command_id, batch_size, session_id)
             }
-            Statement::Explain(explain) => self.explain(&explain.statement),
+            Statement::Explain(explain) => self.explain(&explain.statement, session_id),
             other => Err(DbError::feature_not_supported(statement_name(other))),
         }
     }
@@ -1638,7 +1640,33 @@ impl EngineInner {
         if !create.constraints.is_empty() {
             return Err(DbError::feature_not_supported("table constraints"));
         }
-        let namespace = self.resolve_namespace(&create.name)?;
+        let namespace = if create.temporary {
+            let namespace_name = format!("pg_temp_{session_id}");
+            let oid = match self.catalog.namespace(&namespace_name) {
+                Ok(namespace) => namespace.oid,
+                Err(_) => {
+                    let oid = self
+                        .catalog
+                        .create_namespace(&namespace_name, BOOTSTRAP_SUPERUSER)
+                        .map_err(catalog_error)?;
+                    self.insert_system_row(
+                        PG_NAMESPACE_RELATION,
+                        &[
+                            ("oid", Datum::Oid(oid.value())),
+                            ("nspname", Datum::Text(namespace_name.clone())),
+                            ("nspowner", Datum::Oid(BOOTSTRAP_SUPERUSER.value())),
+                        ],
+                        xid,
+                        command_id,
+                    )?;
+                    oid
+                }
+            };
+            self.temp_namespaces.insert(session_id, namespace_name);
+            oid
+        } else {
+            self.resolve_namespace(&create.name)?
+        };
         let name = create
             .name
             .parts
@@ -1999,12 +2027,27 @@ impl EngineInner {
     }
 
     /// Plans a statement with the session's indexes visible to the planner.
-    fn plan(&self, statement: &Statement) -> Result<Plan, DbError> {
-        let query = analyze(&self.catalog, statement).map_err(planner_error)?;
+    fn plan(&self, statement: &Statement, session_id: i32) -> Result<Plan, DbError> {
         let registry = self.index_registry();
-        Planner::with_indexes(&self.catalog, &registry)
-            .plan(&query)
-            .map_err(planner_error)
+        match self.temp_namespaces.get(&session_id) {
+            Some(namespace) => {
+                let mut catalog = self.catalog.clone();
+                let mut path = vec![namespace.clone()];
+                path.extend(catalog.search_path().to_vec());
+                let path: Vec<&str> = path.iter().map(String::as_str).collect();
+                catalog.set_search_path(&path).map_err(catalog_error)?;
+                let query = analyze(&catalog, statement).map_err(planner_error)?;
+                Planner::with_indexes(&catalog, &registry)
+                    .plan(&query)
+                    .map_err(planner_error)
+            }
+            None => {
+                let query = analyze(&self.catalog, statement).map_err(planner_error)?;
+                Planner::with_indexes(&self.catalog, &registry)
+                    .plan(&query)
+                    .map_err(planner_error)
+            }
+        }
     }
 
     fn index_registry(&self) -> IndexRegistry {
@@ -2328,6 +2371,7 @@ impl EngineInner {
         let Some(oids) = self.temporary.remove(&session_id) else {
             return Ok(());
         };
+        self.temp_namespaces.remove(&session_id);
         let xid = self.assign_xid()?;
         let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
         let mut excluded_indexes = BTreeSet::new();
@@ -2965,6 +3009,7 @@ impl EngineInner {
                     DropObjectType::Database => "DROP DATABASE",
                     DropObjectType::Type => "DROP TYPE",
                     DropObjectType::Function => "DROP FUNCTION",
+                    _ => "DROP OBJECT",
                 };
                 if drop.if_exists {
                     return Ok(QueryResult::command(tag));
@@ -3182,8 +3227,9 @@ impl EngineInner {
         snapshot: &Snapshot,
         xid: TransactionId,
         batch_size: usize,
+        session_id: i32,
     ) -> Result<QueryResult, DbError> {
-        let plan = self.plan(statement)?;
+        let plan = self.plan(statement, session_id)?;
         let (batches, _) =
             self.execute_plan(&plan, snapshot, xid, CommandId::FIRST, batch_size, None)?;
         let fields = plan
@@ -3196,8 +3242,8 @@ impl EngineInner {
         Ok(QueryResult::new(fields, values, tag))
     }
 
-    fn explain(&mut self, statement: &Statement) -> Result<QueryResult, DbError> {
-        let plan = self.plan(statement)?;
+    fn explain(&mut self, statement: &Statement, session_id: i32) -> Result<QueryResult, DbError> {
+        let plan = self.plan(statement, session_id)?;
         let text = explain(&plan);
         Ok(QueryResult::new(
             vec![field_description("QUERY PLAN", oid::OID_TEXT)],
@@ -3217,10 +3263,11 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
         batch_size: usize,
+        session_id: i32,
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
         let statement = self.normalize_insert(statement)?;
-        let plan = self.plan(&statement)?;
+        let plan = self.plan(&statement, session_id)?;
         let (relation_oid, returning) = match &plan {
             Plan::Insert(node) => (node.relation_oid, &node.returning),
             Plan::Update(node) => (node.relation_oid, &node.returning),
@@ -4276,6 +4323,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Comment(_) => "COMMENT",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
+        _ => "statement",
     }
 }
 

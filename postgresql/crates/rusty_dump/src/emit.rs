@@ -37,6 +37,8 @@ pub struct RenderOptions {
     pub create: bool,
     /// Restrict the dump to these tables, views or sequences.
     pub tables: Vec<String>,
+    /// Restrict the dump to these schemas.
+    pub schemas: Vec<String>,
     /// Encoding written into the header; defaults to the database encoding.
     pub encoding: Option<String>,
 }
@@ -81,6 +83,11 @@ pub fn matches_table(filters: &[String], schema: &str, name: &str) -> bool {
     text_matches(filters, &format!("{schema}.{name}"))
 }
 
+/// Whether a relation matches both `--table` and `--schema` filters.
+pub fn matches_selection(tables: &[String], schemas: &[String], schema: &str, name: &str) -> bool {
+    matches_table(tables, schema, name) && schema_matches(schemas, &format!("{schema}.{name}"))
+}
+
 /// Whether a schema-qualified (possibly quoted) name matches the filters.
 ///
 /// This is [`matches_table`] for callers that already hold a qualified name,
@@ -98,6 +105,19 @@ fn text_matches(filters: &[String], text: &str) -> bool {
         let filter = filter.replace('"', "");
         filter == text || text.ends_with(&format!(".{filter}"))
     })
+}
+
+/// Whether a qualified name's schema part matches any of the `--schema`
+/// filters.
+pub fn schema_matches(filters: &[String], qualified: &str) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let text = qualified.replace('"', "");
+    let schema = text.split('.').next().unwrap_or("");
+    filters
+        .iter()
+        .any(|filter| filter.replace('"', "") == schema)
 }
 
 /// Whether an archive entry passes the `--table` filters.
@@ -121,6 +141,112 @@ pub fn entry_selected(entry: &ArchiveEntry, filters: &[String]) -> bool {
         entry.kind,
         EntryKind::Schema | EntryKind::Extension | EntryKind::Type
     )
+}
+
+/// Whether an archive entry passes both `--table` and `--schema` filters.
+pub fn entry_selected_in(entry: &ArchiveEntry, tables: &[String], schemas: &[String]) -> bool {
+    if !entry_selected(entry, tables) {
+        return false;
+    }
+    if schemas.is_empty() {
+        return true;
+    }
+    if entry.kind == EntryKind::Extension {
+        return true;
+    }
+    entry
+        .table
+        .as_deref()
+        .into_iter()
+        .chain(std::iter::once(entry.name.as_str()))
+        .any(|candidate| schema_matches(schemas, candidate))
+}
+
+/// Checks that every `--table` and `--schema` filter matched something.
+///
+/// # Errors
+///
+/// Returns a `42P01`-style [`DumpError::SqlState`] naming each unmatched
+/// pattern.
+pub fn check_strict_names(
+    plan: &DumpPlan,
+    tables: &[String],
+    schemas: &[String],
+) -> Result<(), DumpError> {
+    let mut candidates = Vec::new();
+    for entry in &plan.pre_data {
+        entry_candidates(entry, &mut candidates);
+    }
+    for item in &plan.data {
+        match item {
+            DataItem::Table(spec) => candidates.push(spec.qualified.clone()),
+            DataItem::Sql(entry) => entry_candidates(entry, &mut candidates),
+        }
+    }
+    for entry in &plan.post_data {
+        entry_candidates(entry, &mut candidates);
+    }
+    check_candidates(&candidates, tables, schemas)
+}
+
+/// Checks strict names against an archive's TOC.
+///
+/// # Errors
+///
+/// Returns a `42P01`-style [`DumpError::SqlState`] naming each unmatched
+/// pattern.
+pub fn check_strict_names_archive(
+    archive: &Archive,
+    tables: &[String],
+    schemas: &[String],
+) -> Result<(), DumpError> {
+    let mut candidates = Vec::new();
+    for record in &archive.records {
+        match record {
+            Record::Entry(entry) => entry_candidates(entry, &mut candidates),
+            Record::Data(block) => candidates.push(block.table.clone()),
+        }
+    }
+    check_candidates(&candidates, tables, schemas)
+}
+
+fn entry_candidates(entry: &ArchiveEntry, out: &mut Vec<String>) {
+    if let Some(table) = &entry.table {
+        out.push(table.clone());
+    }
+    out.push(entry.name.clone());
+}
+
+fn check_candidates(
+    candidates: &[String],
+    tables: &[String],
+    schemas: &[String],
+) -> Result<(), DumpError> {
+    let mut missing = Vec::new();
+    for table in tables {
+        if !candidates
+            .iter()
+            .any(|candidate| text_matches(std::slice::from_ref(table), candidate))
+        {
+            missing.push(format!("table pattern {table:?}"));
+        }
+    }
+    for schema in schemas {
+        if !candidates
+            .iter()
+            .any(|candidate| schema_matches(std::slice::from_ref(schema), candidate))
+        {
+            missing.push(format!("schema pattern {schema:?}"));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(DumpError::SqlState {
+            code: "42P01",
+            message: format!("no matching objects were found for {}", missing.join(", ")),
+        })
+    }
 }
 
 /// One table's data extraction plan.
@@ -222,6 +348,7 @@ pub fn plan_dump(catalog: &Catalog, options: &RenderOptions) -> DumpPlan {
     let mut builder = Builder {
         options,
         tables: expand_table_filters(catalog, &options.tables),
+        schemas: options.schemas.clone(),
         section: Section::PreData,
         items: Vec::new(),
     };
@@ -509,6 +636,7 @@ enum PlanItem {
 struct Builder<'a> {
     options: &'a RenderOptions,
     tables: Vec<String>,
+    schemas: Vec<String>,
     section: Section,
     items: Vec<PlanItem>,
 }
@@ -530,7 +658,7 @@ impl Builder<'_> {
             drop: None,
             drop_if_exists: None,
         };
-        if entry_selected(&entry, &self.tables) {
+        if entry_selected_in(&entry, &self.tables, &self.schemas) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -552,7 +680,7 @@ impl Builder<'_> {
             drop: Some(drop.0),
             drop_if_exists: Some(drop.1),
         };
-        if entry_selected(&entry, &self.tables) {
+        if entry_selected_in(&entry, &self.tables, &self.schemas) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -634,7 +762,7 @@ impl Builder<'_> {
             drop: extra.drop.clone(),
             drop_if_exists: extra.drop_if_exists.clone(),
         };
-        if entry_selected(&entry, &self.tables) {
+        if entry_selected_in(&entry, &self.tables, &self.schemas) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -1214,7 +1342,12 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
         if !relation.has_data() {
             continue;
         }
-        if !matches_table(&builder.tables, &relation.schema, &relation.name) {
+        if !matches_selection(
+            &builder.tables,
+            &builder.schemas,
+            &relation.schema,
+            &relation.name,
+        ) {
             continue;
         }
         if let Some(spec) = data_spec(relation, catalog.flavor) {
@@ -1683,6 +1816,34 @@ mod tests {
         let sql = String::from_utf8(out).unwrap();
         assert!(sql.contains("REVOKE ALL (\"id\") ON TABLE \"public\".\"child\" FROM PUBLIC;"));
         assert!(sql.contains("GRANT SELECT (\"id\") ON TABLE \"public\".\"child\" TO \"alice\";"));
+    }
+
+    #[test]
+    fn strict_names_report_unmatched_patterns() {
+        let plan = plan_dump(&fixture(), &RenderOptions::default());
+        assert!(check_strict_names(&plan, &["child".to_owned()], &[]).is_ok());
+        assert!(check_strict_names(&plan, &[], &["public".to_owned()]).is_ok());
+        let error = check_strict_names(&plan, &["missing".to_owned()], &[])
+            .expect_err("missing table must fail");
+        assert!(matches!(error, DumpError::SqlState { code: "42P01", .. }));
+        assert!(error.to_string().contains("missing"));
+        let error = check_strict_names(&plan, &[], &["nope".to_owned()])
+            .expect_err("missing schema must fail");
+        assert!(error.to_string().contains("schema pattern"));
+    }
+
+    #[test]
+    fn schema_filter_keeps_relations_in_that_schema() {
+        let sql = planned(RenderOptions {
+            schemas: vec!["public".to_owned()],
+            ..RenderOptions::default()
+        });
+        assert!(sql.contains("CREATE TABLE \"public\".\"child\""));
+        let sql = planned(RenderOptions {
+            schemas: vec!["other".to_owned()],
+            ..RenderOptions::default()
+        });
+        assert!(!sql.contains("CREATE TABLE \"public\".\"child\""));
     }
 
     #[test]

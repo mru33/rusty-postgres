@@ -59,6 +59,8 @@ mod error;
 mod format;
 mod frontend;
 mod function;
+mod messages;
+mod pg_error;
 mod startup;
 #[cfg(test)]
 mod tests;
@@ -72,5 +74,7 @@ pub use error::PgWireError;
 pub use format::*;
 pub use frontend::*;
 pub use function::*;
+pub use messages::*;
+pub use pg_error::*;
 pub use startup::*;
 pub use value::*;

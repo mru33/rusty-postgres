@@ -202,6 +202,38 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         array_sort_full,
     )?;
+    scalar(
+        registry,
+        "generate_subscripts",
+        &[OID_ANY, OID_INT4],
+        OID_INT4_ARRAY,
+        true,
+        generate_subscripts,
+    )?;
+    scalar(
+        registry,
+        "generate_subscripts",
+        &[OID_ANY, OID_INT4, OID_BOOL],
+        OID_INT4_ARRAY,
+        true,
+        generate_subscripts_reverse,
+    )?;
+    scalar(
+        registry,
+        "string_to_table",
+        &[OID_TEXT, OID_TEXT],
+        OID_TEXT_ARRAY,
+        false,
+        string_to_array,
+    )?;
+    scalar(
+        registry,
+        "string_to_table",
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        OID_TEXT_ARRAY,
+        false,
+        string_to_array_null,
+    )?;
 
     registry.register_builtin(
         "array_agg",
@@ -670,4 +702,35 @@ fn sort_array(args: &[Datum], descending: bool, nulls_first: bool) -> Result<Dat
         Some(error) => Err(error),
         None => Ok(Datum::Array(values)),
     }
+}
+
+/// `generate_subscripts(array, dimension)`.
+///
+/// The registry has no row protocol, so the subscripts are returned as an
+/// `int4[]`.
+fn generate_subscripts(args: &[Datum]) -> Result<Datum, FuncError> {
+    subscripts(args, false)
+}
+
+/// `generate_subscripts(array, dimension, reverse)`.
+fn generate_subscripts_reverse(args: &[Datum]) -> Result<Datum, FuncError> {
+    let reverse = matches!(args.get(2), Some(Datum::Bool(true)));
+    subscripts(args, reverse)
+}
+
+/// Builds the subscript array for one dimension.
+fn subscripts(args: &[Datum], reverse: bool) -> Result<Datum, FuncError> {
+    let items = array_arg(args, 0)?;
+    let dimension = int_arg(args, 1)?;
+    let length = match dimension_length(items, dimension) {
+        Some(length) => length,
+        None => return Ok(Datum::Array(Vec::new())),
+    };
+    let mut values: Vec<Datum> = (1..=length)
+        .map(|index| Datum::Int4(index as i32))
+        .collect();
+    if reverse {
+        values.reverse();
+    }
+    Ok(Datum::Array(values))
 }

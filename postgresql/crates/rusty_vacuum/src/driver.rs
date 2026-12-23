@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusty_heap::{
     FreeSpaceMap, HeapTable, PageStore, TableStats, fork_path, heap::FSM_FORK_SUFFIX,
@@ -29,7 +30,9 @@ use crate::index_vacuum::{
     IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, vacuum_indexes_parallel,
 };
 use crate::liveness::page_all_visible;
+use crate::progress::{VacuumPhase, VacuumProgress};
 use crate::scan;
+use crate::statement::VacuumStatement;
 use crate::stats::VacuumStats;
 use crate::toast_vacuum::{ToastVacuumStats, vacuum_toast};
 use crate::wraparound::WraparoundGuard;
@@ -148,8 +151,8 @@ impl Default for VacuumOptions {
     }
 }
 
-/// The MVCC context of one vacuum run.
-#[derive(Debug, Clone, Copy)]
+/// The MVCC context and statement options of one vacuum run.
+#[derive(Debug, Clone)]
 pub struct VacuumParams<'a> {
     /// Snapshot taken by the vacuuming transaction.
     pub snapshot: &'a Snapshot,
@@ -159,10 +162,12 @@ pub struct VacuumParams<'a> {
     pub current_xid: TransactionId,
     /// Oldest xid any live snapshot can still see (`OldestXmin`).
     pub oldest_xmin: TransactionId,
+    /// Parsed `VACUUM` options and target.
+    pub statement: VacuumStatement,
 }
 
 impl<'a> VacuumParams<'a> {
-    /// Builds the context of a vacuum run.
+    /// Builds the context of a vacuum run with no statement options.
     #[must_use]
     pub fn new(
         snapshot: &'a Snapshot,
@@ -175,7 +180,31 @@ impl<'a> VacuumParams<'a> {
             clog,
             current_xid,
             oldest_xmin,
+            statement: VacuumStatement::default(),
         }
+    }
+
+    /// Attaches parsed statement options.
+    #[must_use]
+    pub fn with_statement(mut self, statement: VacuumStatement) -> Self {
+        self.statement = statement;
+        self
+    }
+
+    /// Parses a `VACUUM` command and attaches its options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError::Config`] when the statement is malformed.
+    pub fn with_vacuum_sql(mut self, sql: &str) -> Result<Self, VacuumError> {
+        self.statement = VacuumStatement::parse(sql)?;
+        Ok(self)
+    }
+
+    /// Applies the statement's dependencies to `base`.
+    #[must_use]
+    pub fn vacuum_options(&self, base: VacuumOptions) -> VacuumOptions {
+        self.statement.apply_to(base)
     }
 }
 
@@ -244,6 +273,7 @@ impl VacuumOutcome {
 pub struct VacuumDriver {
     path: PathBuf,
     options: VacuumOptions,
+    progress: Option<Arc<VacuumProgress>>,
 }
 
 impl VacuumDriver {
@@ -253,7 +283,21 @@ impl VacuumDriver {
         Self {
             path: path.into(),
             options,
+            progress: None,
         }
+    }
+
+    /// Attaches a progress record that the run updates through its phases.
+    #[must_use]
+    pub fn with_progress(mut self, progress: Arc<VacuumProgress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Returns the attached progress record, if any.
+    #[must_use]
+    pub fn progress(&self) -> Option<&Arc<VacuumProgress>> {
+        self.progress.as_ref()
     }
 
     /// Returns the relation path.
@@ -339,6 +383,9 @@ impl VacuumDriver {
         let blocks = u32::try_from(store.nblocks()?)
             .map_err(|_| VacuumError::Config("relation has more than u32::MAX blocks".into()))?;
         let mut fsm = FreeSpaceMap::open_or_create(fork_path(&self.path, FSM_FORK_SUFFIX), blocks)?;
+        if let Some(progress) = &self.progress {
+            progress.begin_heap(blocks);
+        }
 
         // First pass: mark dead tuples, freeze old ones and remember dead TIDs.
         let scan_context = scan::PassContext {
@@ -368,6 +415,10 @@ impl VacuumDriver {
             dead_tids.insert(tid)?;
         }
         let oldest_unfrozen = pass.oldest_unfrozen;
+        if let Some(progress) = &self.progress {
+            progress.finish_heap();
+            progress.begin_indexes(indexes.len());
+        }
 
         // Index step: remove every entry that pointed at a dead heap tuple.
         let dead_tid_stats = dead_tids.stats();
@@ -377,6 +428,12 @@ impl VacuumDriver {
         let index_workers = index_report.workers;
         let indexes_vacuumed = index_report.removed_entries();
         let index_stats = index_report.indexes;
+        if let Some(progress) = &self.progress {
+            for _ in 0..index_stats.len() {
+                progress.index_finished();
+            }
+            progress.set_phase(VacuumPhase::TruncatingHeap);
+        }
 
         // Second pass: prune dead line pointers and redirect stubs, defragment.
         let mut last_nonempty = None;
@@ -446,6 +503,13 @@ impl VacuumDriver {
         } else {
             None
         };
+        if let Some(progress) = &self.progress {
+            progress.record_dead(
+                u64::try_from(collected.len()).unwrap_or(u64::MAX),
+                stats.bytes_reclaimed,
+            );
+            progress.set_phase(VacuumPhase::Done);
+        }
 
         Ok(VacuumOutcome {
             stats,

@@ -2,8 +2,8 @@
 
 use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, IndexEntry, Oid, PUBLIC_NAMESPACE, RelKind};
 use rusty_planner::{
-    CostModel, IndexDescriptor, IndexRegistry, JoinType, Plan, Planner, PlannerError, Query,
-    analyze_statement, explain, plan_query,
+    Cost, CostModel, GroupingPlan, IndexDescriptor, IndexRegistry, JoinType, Plan, Planner,
+    PlannerError, Query, SetOpStrategy, analyze_statement, explain, plan_query,
 };
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
@@ -676,6 +676,38 @@ fn plan_indexed_custom(
     configure(&mut model);
     let query = analyze_statement(&catalog, sql).unwrap();
     Planner::with_indexes_and_cost_model(&catalog, &registry, model)
+        .plan(&query)
+        .unwrap()
+}
+
+fn plan_indexed_visibility(
+    sql: &str,
+    columns: &[i16],
+    correlation: f64,
+    all_visible_fraction: f64,
+) -> Plan {
+    let mut catalog = test_catalog();
+    let relation = catalog.relation("users").unwrap().oid;
+    let index_oid = catalog.allocate_oid().unwrap();
+    let entry = IndexEntry::new(
+        index_oid,
+        "users_idx",
+        PUBLIC_NAMESPACE,
+        relation,
+        Oid::INVALID,
+    )
+    .unwrap()
+    .with_columns(columns.to_vec());
+    catalog.add_index(entry).unwrap();
+    let descriptor =
+        IndexDescriptor::from_entry(&catalog, catalog.index_by_oid(index_oid).unwrap())
+            .unwrap()
+            .with_correlation(correlation)
+            .with_all_visible_fraction(all_visible_fraction);
+    let mut registry = IndexRegistry::new();
+    registry.add(descriptor);
+    let query = analyze_statement(&catalog, sql).unwrap();
+    Planner::with_indexes(&catalog, &registry)
         .plan(&query)
         .unwrap()
 }
@@ -1663,4 +1695,584 @@ Project  (cost=22.50..99.83 rows=1000 width=8)
               ->  Seq Scan on users  (cost=10.00..22.50 rows=1000 width=61)
 ";
     assert_eq!(explain(&plan), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Merge joins, wider search, parallel paths and pathkeys
+// ---------------------------------------------------------------------------
+
+fn plan_with_model(sql: &str, configure: impl Fn(&mut CostModel)) -> Plan {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, sql).unwrap();
+    let mut model = CostModel::new();
+    configure(&mut model);
+    Planner::with_cost_model(&catalog, model)
+        .plan(&query)
+        .unwrap()
+}
+
+fn find_node(plan: &Plan, predicate: impl Fn(&Plan) -> bool + Copy) -> Option<&Plan> {
+    if predicate(plan) {
+        return Some(plan);
+    }
+    plan.children()
+        .iter()
+        .find_map(|child| find_node(child, predicate))
+}
+
+fn collect_seq_scans(plan: &Plan, out: &mut Vec<(Cost, f64)>) {
+    if let Plan::SeqScan(scan) = plan {
+        out.push((scan.stats.cost, scan.stats.rows));
+    }
+    for child in plan.children() {
+        collect_seq_scans(child, out);
+    }
+}
+
+fn first_join(plan: &Plan) -> Option<&Plan> {
+    if matches!(
+        plan,
+        Plan::HashJoin(_) | Plan::MergeJoin(_) | Plan::NestedLoopJoin(_)
+    ) {
+        return Some(plan);
+    }
+    plan.children().iter().find_map(|child| first_join(child))
+}
+
+fn permutations(items: &mut [usize], start: usize, visit: &mut impl FnMut(&[usize])) {
+    if start == items.len() {
+        visit(items);
+        return;
+    }
+    for index in start..items.len() {
+        items.swap(start, index);
+        permutations(items, start + 1, visit);
+        items.swap(start, index);
+    }
+}
+
+/// Best left-deep hash-join cost over every relation order.
+fn brute_force_hash_cost(model: &CostModel, scans: &[(Cost, f64)]) -> f64 {
+    let mut order: Vec<usize> = (0..scans.len()).collect();
+    let mut best = f64::INFINITY;
+    permutations(&mut order, 0, &mut |order| {
+        let mut cost = scans[order[0]].0;
+        let mut rows = scans[order[0]].1;
+        for index in &order[1..] {
+            let (next_cost, next_rows) = scans[*index];
+            let selectivity = 1.0 / rows.max(next_rows);
+            cost = model.hash_join(cost, next_cost, rows, next_rows, selectivity);
+            rows = rows * next_rows * selectivity;
+        }
+        best = best.min(cost.total);
+    });
+    best
+}
+
+#[test]
+fn merge_join_is_selected_when_hash_and_nestloop_are_disabled() {
+    let plan = plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_nestloop = false;
+        },
+    );
+    assert!(has_node(&plan, "Merge Join"));
+}
+
+#[test]
+fn merge_join_sorts_both_unsorted_inputs() {
+    let plan = plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_nestloop = false;
+        },
+    );
+    assert_eq!(count_nodes(&plan, "Sort"), 2);
+}
+
+#[test]
+fn merge_join_reuses_a_sorted_index_input() {
+    let plan = plan_indexed_custom(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id WHERE u.id > 500",
+        |entry| entry.with_columns(vec![1]),
+        1.0,
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_nestloop = false;
+        },
+    );
+    assert!(has_node(&plan, "Merge Join"));
+    assert_eq!(count_nodes(&plan, "Sort"), 1);
+}
+
+#[test]
+fn merge_join_toggle_disables_the_path() {
+    let plan = plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_mergejoin = false;
+        },
+    );
+    assert!(!has_node(&plan, "Merge Join"));
+    assert!(has_node(&plan, "Nested Loop"));
+}
+
+#[test]
+fn merge_semi_join_is_generated() {
+    let plan = plan_with_model(
+        "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders)",
+        |model| model.enable_hashjoin = false,
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::MergeJoin(join) if join.join_type == JoinType::Semi
+    )));
+}
+
+#[test]
+fn merge_anti_join_is_null_aware() {
+    let plan = plan_with_model(
+        "SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders)",
+        |model| model.enable_hashjoin = false,
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::MergeJoin(join) if join.join_type == JoinType::Anti && join.null_aware
+    )));
+}
+
+#[test]
+fn five_relation_dp_is_not_worse_than_brute_force() {
+    let plan = plan(
+        "SELECT * FROM a, b, c, d, e \
+         WHERE a.id = b.id AND b.id = c.id AND c.id = d.id AND d.id = e.id",
+    );
+    let join = first_join(&plan).expect("join");
+    let mut scans = Vec::new();
+    collect_seq_scans(&plan, &mut scans);
+    assert_eq!(scans.len(), 5);
+    let brute = brute_force_hash_cost(&CostModel::new(), &scans);
+    assert!(
+        join.total_cost() <= brute + 1e-6,
+        "planner {} vs brute force {brute}",
+        join.total_cost()
+    );
+}
+
+#[test]
+fn eight_relation_query_stays_in_dp() {
+    let plan = plan(
+        "SELECT * FROM a x1, a x2, a x3, a x4, a x5, a x6, a x7, a x8 \
+         WHERE x1.id = x2.id AND x2.id = x3.id AND x3.id = x4.id \
+           AND x4.id = x5.id AND x5.id = x6.id AND x6.id = x7.id AND x7.id = x8.id",
+    );
+    assert_eq!(count_joins(&plan), 7);
+}
+
+#[test]
+fn nine_relation_query_falls_back_to_greedy() {
+    let plan = plan(
+        "SELECT * FROM a x1, a x2, a x3, a x4, a x5, a x6, a x7, a x8, a x9 \
+         WHERE x1.id = x2.id AND x2.id = x3.id AND x3.id = x4.id \
+           AND x4.id = x5.id AND x5.id = x6.id AND x6.id = x7.id \
+           AND x7.id = x8.id AND x8.id = x9.id",
+    );
+    assert_eq!(count_joins(&plan), 8);
+}
+
+#[test]
+fn parallel_gather_is_chosen_with_knobs_enabled() {
+    let plan = plan_with_model("SELECT * FROM users", |model| {
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 4;
+        model.parallel_setup_cost = 0.0;
+        model.parallel_tuple_cost = 0.0;
+    });
+    let gather = find_node(&plan, |node| matches!(node, Plan::Gather(_))).expect("gather");
+    let Plan::Gather(gather) = gather else {
+        unreachable!()
+    };
+    assert!(gather.workers > 0);
+    assert!(matches!(*gather.input, Plan::SeqScan(ref scan) if scan.parallel_aware));
+}
+
+#[test]
+fn no_gather_when_workers_are_disabled() {
+    let plan = plan_with_model("SELECT * FROM users", |model| {
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 0;
+    });
+    assert!(!has_node(&plan, "Gather"));
+}
+
+#[test]
+fn no_gather_below_the_minimum_size() {
+    let plan = plan_with_model("SELECT * FROM users", |model| {
+        model.max_parallel_workers_per_gather = 4;
+        model.parallel_setup_cost = 0.0;
+    });
+    assert!(!has_node(&plan, "Gather"));
+}
+
+#[test]
+fn parallel_hash_join_is_wrapped_in_gather() {
+    let plan = plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.min_parallel_table_scan_size = 1.0;
+            model.max_parallel_workers_per_gather = 4;
+            model.parallel_setup_cost = 0.0;
+            model.parallel_tuple_cost = 0.0;
+            model.enable_mergejoin = false;
+            model.enable_nestloop = false;
+        },
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::Gather(gather) if matches!(*gather.input, Plan::HashJoin(_))
+    )));
+}
+
+#[test]
+fn gather_workers_are_capped_by_the_knob() {
+    let plan = plan_with_model("SELECT * FROM users", |model| {
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 2;
+        model.parallel_setup_cost = 0.0;
+        model.parallel_tuple_cost = 0.0;
+    });
+    let gather = find_node(&plan, |node| matches!(node, Plan::Gather(_))).expect("gather");
+    let Plan::Gather(gather) = gather else {
+        unreachable!()
+    };
+    assert_eq!(gather.workers, 2);
+}
+
+#[test]
+fn hash_aggregate_exposes_group_pathkeys() {
+    let plan = plan("SELECT active, count(*) FROM users GROUP BY active");
+    let aggregate =
+        find_node(&plan, |node| matches!(node, Plan::HashAggregate(_))).expect("aggregate");
+    assert!(!aggregate.pathkeys().is_empty());
+}
+
+#[test]
+fn window_aggregate_exposes_order_pathkeys() {
+    let plan = plan("SELECT row_number() OVER (PARTITION BY active ORDER BY id) FROM users");
+    let window = find_node(&plan, |node| matches!(node, Plan::WindowAgg(_))).expect("window");
+    assert_eq!(window.pathkeys().len(), 2);
+}
+
+#[test]
+fn merge_join_exposes_merge_pathkeys() {
+    let plan = plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_nestloop = false;
+        },
+    );
+    let merge = find_node(&plan, |node| matches!(node, Plan::MergeJoin(_))).expect("merge");
+    assert!(!merge.pathkeys().is_empty());
+}
+
+#[test]
+fn union_all_inherits_ordered_branch_pathkeys() {
+    let plan = plan(
+        "(SELECT id FROM users ORDER BY id) \
+         UNION ALL (SELECT id FROM orders ORDER BY id)",
+    );
+    let append = find_node(&plan, |node| matches!(node, Plan::Append(_))).expect("append");
+    assert!(!append.pathkeys().is_empty());
+}
+
+#[test]
+fn explain_golden_gather() {
+    let plan = plan_with_model("SELECT * FROM users", |model| {
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 4;
+        model.parallel_setup_cost = 0.0;
+        model.parallel_tuple_cost = 0.0;
+    });
+    let expected = "\
+Project  (cost=3.33..17.50 rows=1000 width=37)
+  Output: users.id, users.name, users.active
+  ->  Gather  (cost=3.33..7.50 rows=1000 width=61)
+        Workers Planned: 3
+        ->  Seq Scan on users  (cost=10.00..22.50 rows=1000 width=61)
+";
+    assert_eq!(explain(&plan), expected);
+}
+
+#[test]
+fn explain_renders_merge_join_and_gather() {
+    let merge = explain(&plan_with_model(
+        "SELECT * FROM users u JOIN orders o ON u.id = o.user_id",
+        |model| {
+            model.enable_hashjoin = false;
+            model.enable_nestloop = false;
+        },
+    ));
+    assert!(merge.contains("Merge Join"), "{merge}");
+    assert!(merge.contains("Merge Cond:"), "{merge}");
+
+    let gather = explain(&plan_with_model("SELECT * FROM users", |model| {
+        model.min_parallel_table_scan_size = 1.0;
+        model.max_parallel_workers_per_gather = 4;
+        model.parallel_setup_cost = 0.0;
+        model.parallel_tuple_cost = 0.0;
+    }));
+    assert!(gather.contains("Gather"), "{gather}");
+    assert!(gather.contains("Workers Planned:"), "{gather}");
+    assert!(
+        gather.contains("Parallel Seq Scan") || gather.contains("Seq Scan"),
+        "{gather}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// GROUPING materialization, set-op strategies, visibility map, outer merge
+// joins, DISTINCT ON paths and calibration
+// ---------------------------------------------------------------------------
+
+fn find_grouping(plan: &Plan) -> Option<&GroupingPlan> {
+    if let Plan::Grouping(grouping) = plan {
+        return Some(grouping);
+    }
+    plan.children().iter().find_map(|child| match child {
+        Plan::Grouping(grouping) => Some(grouping),
+        _ => find_grouping(child),
+    })
+}
+
+#[test]
+fn grouping_masks_for_multiple_sets() {
+    let plan = plan(
+        "SELECT a.id, b.id, count(*) FROM a, b \
+         GROUP BY GROUPING SETS ((a.id, b.id), (a.id), ())",
+    );
+    let grouping = find_grouping(&plan).expect("grouping node");
+    assert_eq!(grouping.set_masks, [0, 1, 3]);
+}
+
+#[test]
+fn rollup_masks_match_its_prefix_sets() {
+    let plan = plan("SELECT a.id, b.id, count(*) FROM a, b GROUP BY ROLLUP (a.id, b.id)");
+    let grouping = find_grouping(&plan).expect("grouping node");
+    assert_eq!(grouping.set_masks, [0, 1, 3]);
+}
+
+#[test]
+fn cube_masks_cover_every_subset() {
+    let plan = plan("SELECT a.id, b.id, count(*) FROM a, b GROUP BY CUBE (a.id, b.id)");
+    let grouping = find_grouping(&plan).expect("grouping node");
+    let mut masks = grouping.set_masks.clone();
+    masks.sort_unstable();
+    assert_eq!(masks, [0, 1, 2, 3]);
+}
+
+#[test]
+fn grouping_expression_renders_its_arguments() {
+    let grouping = rusty_planner::Expr::Grouping {
+        args: vec![rusty_planner::Expr::Var(rusty_planner::Var {
+            varno: 1,
+            varattno: 1,
+            relation: "a".to_owned(),
+            name: "id".to_owned(),
+            var_type: OID_INT4,
+            varlevelsup: 0,
+        })],
+        result_type: OID_INT4,
+    };
+    assert_eq!(
+        rusty_planner::explain::render_expr(&grouping),
+        "GROUPING(a.id)"
+    );
+    let text = explain(&plan(
+        "SELECT a.id, count(*) FROM a GROUP BY GROUPING SETS ((a.id), ())",
+    ));
+    assert!(text.contains("Grouping Masks:"), "{text}");
+}
+
+#[test]
+fn hash_strategy_is_used_when_branches_are_unsorted() {
+    let plan = plan("SELECT id FROM users UNION SELECT id FROM orders");
+    let Plan::SetOp(set_op) = &plan else {
+        panic!("expected SetOp");
+    };
+    assert_eq!(set_op.strategy, SetOpStrategy::Hash);
+    assert!(set_op.pathkeys.is_empty());
+}
+
+#[test]
+fn sorted_strategy_wins_when_branches_are_ordered() {
+    let plan = plan_indexed(
+        "(SELECT id FROM users ORDER BY id) UNION (SELECT id FROM users ORDER BY id)",
+        &[1],
+        1.0,
+        |_| {},
+    );
+    let Plan::SetOp(set_op) = &plan else {
+        panic!("expected SetOp, got {}", plan.node_name());
+    };
+    assert_eq!(set_op.strategy, SetOpStrategy::Sorted);
+    assert!(!set_op.pathkeys.is_empty());
+}
+
+#[test]
+fn intersect_all_and_except_all_keep_duplicate_estimates() {
+    let intersect = plan("SELECT id FROM users INTERSECT ALL SELECT id FROM orders");
+    let Plan::SetOp(intersect) = &intersect else {
+        panic!("expected SetOp");
+    };
+    assert!(intersect.all);
+    assert!(intersect.stats.rows <= 1000.0);
+
+    let except = plan("SELECT id FROM users EXCEPT ALL SELECT id FROM orders");
+    let Plan::SetOp(except) = &except else {
+        panic!("expected SetOp");
+    };
+    assert!(except.all);
+    assert!(except.stats.rows <= 1000.0);
+}
+
+#[test]
+fn visibility_map_fraction_changes_index_only_cost() {
+    let invisible = plan_indexed_visibility("SELECT id FROM users WHERE id = 1", &[1], 1.0, 0.0);
+    let visible = plan_indexed_visibility("SELECT id FROM users WHERE id = 1", &[1], 1.0, 1.0);
+    assert!(has_node(&visible, "Index Only Scan"));
+    assert!(visible.total_cost() < invisible.total_cost());
+    assert!(explain(&visible).contains("Heap Fetches: 0"));
+    assert!(explain(&invisible).contains("Heap Fetches: 5"));
+}
+
+#[test]
+fn merge_join_is_used_for_a_sorted_outer_join_side() {
+    let plan = plan_indexed_custom(
+        "SELECT * FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.id",
+        |entry| entry.with_columns(vec![1]),
+        1.0,
+        |_| {},
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::MergeJoin(join) if join.join_type == JoinType::Left
+    )));
+}
+
+#[test]
+fn distinct_on_uses_the_index_ordering() {
+    let plan = plan_indexed(
+        "SELECT DISTINCT ON (id) id, name FROM users ORDER BY id",
+        &[1],
+        1.0,
+        |_| {},
+    );
+    assert!(has_node(&plan, "Unique"));
+    assert!(!has_node(&plan, "Sort"));
+}
+
+#[test]
+fn distinct_on_without_an_index_still_sorts() {
+    let plan = plan("SELECT DISTINCT ON (id) id, name FROM users ORDER BY id");
+    assert!(has_node(&plan, "Unique"));
+    assert!(has_node(&plan, "Sort"));
+}
+
+#[test]
+fn explain_golden_grouping() {
+    let plan = plan("SELECT a.id, b.id FROM a, b GROUP BY GROUPING SETS ((a.id, b.id), (a.id))");
+    let expected = "\
+Project  (cost=35.00..17525.00 rows=110000 width=8)
+  Output: a.id, b.id
+  ->  Grouping  (cost=35.00..16425.00 rows=110000 width=12)
+        Grouping Key: a.id, b.id
+        Grouping Masks: 0, 1
+        ->  Append  (cost=35.00..16150.00 rows=110000 width=8)
+              ->  HashAggregate  (cost=35.00..12650.00 rows=10000 width=8)
+                    Group Key: a.id, b.id
+                    ->  Hash Join  (cost=35.00..10050.00 rows=1000000 width=8)
+                          ->  Seq Scan on b  (cost=10.00..22.50 rows=1000 width=28)
+                          ->  Hash  (cost=10.00..22.50 rows=1000 width=28)
+                                ->  Seq Scan on a  (cost=10.00..22.50 rows=1000 width=28)
+              ->  HashAggregate  (cost=35.00..13550.00 rows=100000 width=4)
+                    Group Key: a.id
+                    ->  Hash Join  (cost=35.00..10050.00 rows=1000000 width=8)
+                          ->  Seq Scan on b  (cost=10.00..22.50 rows=1000 width=28)
+                          ->  Hash  (cost=10.00..22.50 rows=1000 width=28)
+                                ->  Seq Scan on a  (cost=10.00..22.50 rows=1000 width=28)
+";
+    assert_eq!(explain(&plan), expected);
+}
+
+#[test]
+fn empty_grouping_set_is_a_single_group_aggregate() {
+    let plan = plan("SELECT count(*) FROM users GROUP BY ()");
+    assert_eq!(count_nodes(&plan, "HashAggregate"), 1);
+    let grouping = find_grouping(&plan).expect("grouping node");
+    assert_eq!(grouping.set_masks, [0]);
+}
+
+#[test]
+fn grouping_mask_for_one_column() {
+    let plan = plan("SELECT a.id, count(*) FROM a GROUP BY GROUPING SETS ((a.id), ())");
+    let grouping = find_grouping(&plan).expect("grouping node");
+    assert_eq!(grouping.set_masks, [0, 1]);
+}
+
+#[test]
+fn intersect_all_keeps_at_least_as_many_rows_as_intersect() {
+    let all = plan("SELECT id FROM users INTERSECT ALL SELECT id FROM orders");
+    let plain = plan("SELECT id FROM users INTERSECT SELECT id FROM orders");
+    assert!(all.rows() >= plain.rows());
+}
+
+#[test]
+fn except_all_uses_the_set_difference() {
+    let all = plan("SELECT id FROM users EXCEPT ALL SELECT id FROM orders");
+    let plain = plan("SELECT id FROM users EXCEPT SELECT id FROM orders");
+    assert!(all.rows() <= plain.rows());
+    assert_eq!(all.rows(), 0.0);
+}
+
+#[test]
+fn calibration_improves_cost_prediction() {
+    let mut model = CostModel::new();
+    let points = rusty_planner::BenchmarkPoints::new(vec![
+        rusty_planner::BenchmarkPoint {
+            seq_pages: 100.0,
+            random_pages: 5.0,
+            tuples: 10_000.0,
+            measured_cost: 100.0 + 20.0 + 200.0,
+        },
+        rusty_planner::BenchmarkPoint {
+            seq_pages: 5.0,
+            random_pages: 100.0,
+            tuples: 10_000.0,
+            measured_cost: 5.0 + 400.0 + 200.0,
+        },
+        rusty_planner::BenchmarkPoint {
+            seq_pages: 50.0,
+            random_pages: 50.0,
+            tuples: 5_000.0,
+            measured_cost: 50.0 + 200.0 + 100.0,
+        },
+        rusty_planner::BenchmarkPoint {
+            seq_pages: 200.0,
+            random_pages: 0.0,
+            tuples: 1_000.0,
+            measured_cost: 200.0 + 0.0 + 20.0,
+        },
+    ]);
+    assert!(model.calibrate(&points));
+    assert!((model.seq_page_cost - 1.0).abs() < 1e-9);
+    assert!((model.random_page_cost - 4.0).abs() < 1e-9);
+    assert!((model.cpu_tuple_cost - 0.02).abs() < 1e-9);
+    let small = model.seq_scan(rusty_planner::RelationStats::new(1.0, 100.0, 8), 1.0);
+    let large = model.seq_scan(rusty_planner::RelationStats::new(100.0, 100.0, 8), 1.0);
+    assert!(large.total > small.total);
 }

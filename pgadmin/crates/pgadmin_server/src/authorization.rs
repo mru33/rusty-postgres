@@ -54,8 +54,11 @@ pub fn required_access(method: Method, path: &str) -> Access {
         }
         Some("audit") => Access::Admin,
         Some("query") => Access::Operator,
+        Some("jobs") => Access::Authenticated,
         Some("servers") => {
-            if matches!(method, Method::Get | Method::Head) {
+            if segments.get(3) == Some(&"restore") {
+                Access::Admin
+            } else if matches!(method, Method::Get | Method::Head) {
                 Access::Authenticated
             } else {
                 Access::Operator

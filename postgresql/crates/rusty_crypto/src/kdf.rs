@@ -1,6 +1,6 @@
 //! Password- and key-derivation functions: PBKDF2 (RFC 2898) and HKDF (RFC 5869).
 
-use crate::{CryptoError, hmac_sha256, hmac_sha512};
+use crate::{CryptoError, hmac_sha256, hmac_sha384, hmac_sha512};
 
 /// PBKDF2-HMAC-SHA-256.
 ///
@@ -124,6 +124,40 @@ pub fn hkdf_sha512(
 ) -> Result<Vec<u8>, CryptoError> {
     let prk = hkdf_sha512_extract(salt, ikm);
     hkdf_sha512_expand(&prk, info, len)
+}
+
+/// HKDF-SHA-384 extract step (RFC 5869 §2.2), for the TLS 1.3
+/// AES-256-GCM-SHA384 key schedule.
+///
+/// Returns the 48-byte pseudorandom key. An empty `salt` is treated as 48 zero
+/// bytes.
+pub fn hkdf_sha384_extract(salt: &[u8], ikm: &[u8]) -> [u8; 48] {
+    if salt.is_empty() {
+        hmac_sha384(&[0u8; 48], ikm)
+    } else {
+        hmac_sha384(salt, ikm)
+    }
+}
+
+/// HKDF-SHA-384 expand step (RFC 5869 §2.3).
+///
+/// Returns [`CryptoError::InvalidInput`] when `len` is zero or exceeds
+/// `255 * 48` bytes.
+pub fn hkdf_sha384_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+    hkdf_expand(prk, info, len, 48, |key, data| {
+        hmac_sha384(key, data).to_vec()
+    })
+}
+
+/// One-shot HKDF-SHA-384 (extract then expand).
+pub fn hkdf_sha384(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    len: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    let prk = hkdf_sha384_extract(salt, ikm);
+    hkdf_sha384_expand(&prk, info, len)
 }
 
 fn hkdf_expand(

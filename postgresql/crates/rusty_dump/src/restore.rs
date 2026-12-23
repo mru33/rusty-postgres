@@ -7,7 +7,7 @@ use rusty_client::Client;
 
 use crate::DumpError;
 use crate::archive::{Archive, ArchiveEntry, DataBlock, EntryKind, Record, Section};
-use crate::emit::{self, entry_selected, qualified_matches};
+use crate::emit::{self, entry_selected_in, qualified_matches, schema_matches};
 use crate::quote::{quote_ident, quote_literal};
 
 /// What a restore should include.
@@ -15,6 +15,8 @@ use crate::quote::{quote_ident, quote_literal};
 pub struct RestoreSettings {
     /// Restrict to these tables or objects.
     pub tables: Vec<String>,
+    /// Restrict to these schemas.
+    pub schemas: Vec<String>,
     /// Restrict to these restore sections.
     pub sections: Vec<Section>,
     /// Emit schema objects only.
@@ -25,6 +27,14 @@ pub struct RestoreSettings {
     pub no_owner: bool,
     /// Leave out privilege changes.
     pub no_acl: bool,
+    /// Leave out comments.
+    pub no_comments: bool,
+    /// Leave out publications.
+    pub no_publications: bool,
+    /// Leave out subscriptions.
+    pub no_subscriptions: bool,
+    /// Stop at the first restore error instead of reporting all of them.
+    pub exit_on_error: bool,
     /// Emit drop statements first.
     pub clean: bool,
     /// Add `IF EXISTS` to drop statements.
@@ -162,6 +172,15 @@ fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.no_acl && entry.kind == EntryKind::Acl {
         return false;
     }
+    if settings.no_comments && entry.kind == EntryKind::Comment {
+        return false;
+    }
+    if settings.no_publications && entry.kind == EntryKind::Publication {
+        return false;
+    }
+    if settings.no_subscriptions && entry.kind == EntryKind::Subscription {
+        return false;
+    }
     if !settings.sections.is_empty() && !settings.sections.contains(&entry.section) {
         return false;
     }
@@ -171,7 +190,7 @@ fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.schema_only && entry.section == Section::Data {
         return false;
     }
-    entry_selected(entry, &settings.tables)
+    entry_selected_in(entry, &settings.tables, &settings.schemas)
 }
 
 fn block_wanted(block: &DataBlock, settings: &RestoreSettings) -> bool {
@@ -182,6 +201,7 @@ fn block_wanted(block: &DataBlock, settings: &RestoreSettings) -> bool {
         return false;
     }
     qualified_matches(&settings.tables, &block.table)
+        && schema_matches(&settings.schemas, &block.table)
 }
 
 /// Writes the archive's table of contents.
@@ -260,6 +280,8 @@ fn restore_archive_body(
     archive: &Archive,
     settings: &RestoreSettings,
 ) -> Result<(), DumpError> {
+    let strict = settings.exit_on_error || settings.single_transaction;
+    let mut errors = Vec::new();
     if settings.clean {
         for record in archive.records.iter().rev() {
             let Record::Entry(entry) = record else {
@@ -274,15 +296,25 @@ fn restore_archive_body(
                 entry.drop.as_ref()
             };
             if let Some(drop) = drop {
-                client.simple_query(drop)?;
+                if let Err(error) = client.simple_query(drop) {
+                    if strict {
+                        return Err(error.into());
+                    }
+                    errors.push(error.to_string());
+                }
             }
         }
     }
     for record in &archive.records {
-        match record {
+        let result: Result<(), DumpError> = match record {
             Record::Entry(entry) => {
                 if entry_wanted(entry, settings) {
-                    client.simple_query(&entry.sql)?;
+                    client
+                        .simple_query(&entry.sql)
+                        .map(|_| ())
+                        .map_err(DumpError::from)
+                } else {
+                    Ok(())
                 }
             }
             Record::Data(block) => {
@@ -290,19 +322,35 @@ fn restore_archive_body(
                     continue;
                 }
                 if block.sql.is_empty() {
-                    let sql = std::str::from_utf8(&block.data).map_err(|_| {
-                        DumpError::Unsupported(
+                    match std::str::from_utf8(&block.data) {
+                        Ok(sql) => client
+                            .simple_query(sql)
+                            .map(|_| ())
+                            .map_err(DumpError::from),
+                        Err(_) => Err(DumpError::Unsupported(
                             "INSERT data is not valid UTF-8 for a direct restore".to_owned(),
-                        )
-                    })?;
-                    client.simple_query(sql)?;
+                        )),
+                    }
                 } else {
-                    client.copy_in(&block.sql, &block.data)?;
+                    client
+                        .copy_in(&block.sql, &block.data)
+                        .map(|_| ())
+                        .map_err(DumpError::from)
                 }
             }
+        };
+        if let Err(error) = result {
+            if strict {
+                return Err(error);
+            }
+            errors.push(error.to_string());
         }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DumpError::RestoreErrors(errors))
+    }
 }
 
 fn prepare_client(client: &mut Client) -> Result<(), DumpError> {
@@ -382,6 +430,8 @@ where
     if settings.single_transaction {
         main.simple_query("BEGIN")?;
     }
+    let strict = settings.exit_on_error || settings.single_transaction;
+    let mut errors = Vec::new();
 
     if settings.clean {
         for record in archive.records.iter().rev() {
@@ -397,7 +447,7 @@ where
                 entry.drop.as_ref()
             };
             if let Some(drop) = drop {
-                main.simple_query(drop)?;
+                run_sql(&mut main, drop, strict, &mut errors)?;
             }
         }
     }
@@ -405,7 +455,7 @@ where
     for record in &archive.records {
         if let Record::Entry(entry) = record {
             if entry.section == Section::PreData && entry_wanted(entry, settings) {
-                main.simple_query(&entry.sql)?;
+                run_sql(&mut main, &entry.sql, strict, &mut errors)?;
             }
         }
     }
@@ -427,8 +477,9 @@ where
     let jobs = jobs.max(1);
     if jobs == 1 || data_blocks.len() <= 1 {
         for (ordinal, block) in &data_blocks {
-            let data = load(*ordinal, block)?;
-            restore_data(&mut main, block, &data)?;
+            let result =
+                load(*ordinal, block).and_then(|data| restore_data(&mut main, block, &data));
+            collect_result(result, strict, &mut errors)?;
         }
     } else {
         let chunk = data_blocks.len().div_ceil(jobs).max(1);
@@ -441,21 +492,24 @@ where
             let load = &load;
             let mut handles = Vec::new();
             for chunk in chunks {
-                handles.push(scope.spawn(move || -> Result<(), DumpError> {
+                handles.push(scope.spawn(move || -> Result<Vec<String>, DumpError> {
                     let mut client = connect()?;
                     prepare_client(&mut client)?;
+                    let mut worker_errors = Vec::new();
                     for (ordinal, block) in &chunk {
-                        let data = load(*ordinal, block)?;
-                        restore_data(&mut client, block, &data)?;
+                        let result = load(*ordinal, block)
+                            .and_then(|data| restore_data(&mut client, block, &data));
+                        collect_result(result, strict, &mut worker_errors)?;
                     }
                     client.close()?;
-                    Ok(())
+                    Ok(worker_errors)
                 }));
             }
             for handle in handles {
-                handle.join().map_err(|_| {
+                let worker_errors = handle.join().map_err(|_| {
                     DumpError::Unsupported("a restore worker panicked".to_owned())
                 })??;
+                errors.extend(worker_errors);
             }
             Ok(())
         })?;
@@ -464,14 +518,14 @@ where
     for record in &archive.records {
         if let Record::Entry(entry) = record {
             if entry.section == Section::Data && entry_wanted(entry, settings) {
-                main.simple_query(&entry.sql)?;
+                run_sql(&mut main, &entry.sql, strict, &mut errors)?;
             }
         }
     }
     for record in &archive.records {
         if let Record::Entry(entry) = record {
             if entry.section == Section::PostData && entry_wanted(entry, settings) {
-                main.simple_query(&entry.sql)?;
+                run_sql(&mut main, &entry.sql, strict, &mut errors)?;
             }
         }
     }
@@ -479,7 +533,48 @@ where
         main.simple_query("COMMIT")?;
     }
     main.close()?;
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DumpError::RestoreErrors(errors))
+    }
+}
+
+fn run_sql(
+    client: &mut Client,
+    sql: &str,
+    strict: bool,
+    errors: &mut Vec<String>,
+) -> Result<(), DumpError> {
+    match client.simple_query(sql) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if strict {
+                Err(error.into())
+            } else {
+                errors.push(error.to_string());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn collect_result(
+    result: Result<(), DumpError>,
+    strict: bool,
+    errors: &mut Vec<String>,
+) -> Result<(), DumpError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if strict {
+                Err(error)
+            } else {
+                errors.push(error.to_string());
+                Ok(())
+            }
+        }
+    }
 }
 
 fn restore_data(client: &mut Client, block: &DataBlock, data: &[u8]) -> Result<(), DumpError> {
@@ -621,6 +716,89 @@ mod tests {
         assert!(!sql.contains("CREATE TABLE"));
         assert!(sql.contains("COPY "));
         assert!(sql.contains("REFRESH MATERIALIZED VIEW \"public\".\"stats\";"));
+    }
+
+    #[test]
+    fn collect_result_stops_or_accumulates() {
+        let mut errors = Vec::new();
+        collect_result(
+            Err(DumpError::Unsupported("first".to_owned())),
+            false,
+            &mut errors,
+        )
+        .unwrap();
+        collect_result(
+            Err(DumpError::Unsupported("second".to_owned())),
+            false,
+            &mut errors,
+        )
+        .unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            collect_result(
+                Err(DumpError::Unsupported("third".to_owned())),
+                true,
+                &mut errors
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn comments_publications_and_subscriptions_can_be_filtered() {
+        let mut archive = archive();
+        for (kind, sql) in [
+            (EntryKind::Comment, "COMMENT ON TABLE x IS 'x';\n"),
+            (
+                EntryKind::Publication,
+                "CREATE PUBLICATION p FOR TABLE x;\n",
+            ),
+            (
+                EntryKind::Subscription,
+                "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p;\n",
+            ),
+        ] {
+            archive.records.push(Record::Entry(ArchiveEntry {
+                kind,
+                section: Section::PostData,
+                name: kind.name().to_owned(),
+                sql: sql.to_owned(),
+                ..ArchiveEntry::default()
+            }));
+        }
+        let mut out = Vec::new();
+        restore_archive(
+            &mut out,
+            &archive,
+            &RestoreSettings {
+                no_comments: true,
+                no_publications: true,
+                no_subscriptions: true,
+                ..RestoreSettings::default()
+            },
+        )
+        .unwrap();
+        let sql = String::from_utf8(out).unwrap();
+        assert!(!sql.contains("COMMENT ON"));
+        assert!(!sql.contains("CREATE PUBLICATION"));
+        assert!(!sql.contains("CREATE SUBSCRIPTION"));
+    }
+
+    #[test]
+    fn clean_create_orders_drop_create_connect_restore() {
+        let sql = rendered(&RestoreSettings {
+            create: true,
+            clean: true,
+            if_exists: true,
+            ..RestoreSettings::default()
+        });
+        let drop_database = sql.find("DROP DATABASE IF EXISTS \"app\"").unwrap();
+        let create_database = sql.find("CREATE DATABASE \"app\"").unwrap();
+        let connect = sql.find("\\connect \"app\"").unwrap();
+        let restore_table = sql.find("CREATE TABLE").unwrap();
+        assert!(drop_database < create_database);
+        assert!(create_database < connect);
+        assert!(connect < restore_table);
     }
 
     #[test]

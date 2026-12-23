@@ -113,8 +113,70 @@ pub enum Statement {
     Vacuum(VacuumStmt),
     /// An `ANALYZE`.
     Analyze(AnalyzeStmt),
+    /// A `CREATE SEQUENCE`.
+    CreateSequence(CreateSequenceStmt),
+    /// A `CREATE VIEW`.
+    CreateView(CreateViewStmt),
+    /// A `CREATE SCHEMA`.
+    CreateSchema(CreateSchemaStmt),
+    /// A `CREATE ROLE`.
+    CreateRole(CreateRoleStmt),
+    /// A `CREATE DOMAIN`.
+    CreateDomain(CreateDomainStmt),
+    /// A `CREATE TYPE ... AS ENUM`.
+    CreateType(CreateTypeStmt),
+    /// A `CREATE FUNCTION`.
+    CreateFunction(CreateFunctionStmt),
+    /// A `CREATE TRIGGER`.
+    CreateTrigger(CreateTriggerStmt),
+    /// An `ALTER SEQUENCE`.
+    AlterSequence(AlterSequenceStmt),
+    /// A `CREATE PUBLICATION`.
+    CreatePublication(CreatePublicationStmt),
+    /// An `ALTER PUBLICATION`.
+    AlterPublication(AlterPublicationStmt),
+    /// A `CREATE SUBSCRIPTION`.
+    CreateSubscription(CreateSubscriptionStmt),
+    /// An `ALTER SUBSCRIPTION`.
+    AlterSubscription(AlterSubscriptionStmt),
+    /// A `CREATE AGGREGATE`.
+    CreateAggregate(CreateAggregateStmt),
+    /// A `CREATE TEXT SEARCH ...`.
+    CreateTextSearch(CreateTextSearchStmt),
+    /// An `ALTER TEXT SEARCH ...`.
+    AlterTextSearch(AlterTextSearchStmt),
+    /// A `CREATE STATISTICS`.
+    CreateStatistics(CreateStatisticsStmt),
+    /// A `CREATE CAST`.
+    CreateCast(CreateCastStmt),
+    /// A `CREATE OPERATOR`.
+    CreateOperator(CreateOperatorStmt),
+    /// A `CREATE OPERATOR CLASS`.
+    CreateOperatorClass(CreateOperatorClassStmt),
+    /// A `CREATE OPERATOR FAMILY`.
+    CreateOperatorFamily(CreateOperatorFamilyStmt),
+    /// A `CREATE POLICY`.
+    CreatePolicy(CreatePolicyStmt),
+    /// An `ALTER POLICY`.
+    AlterPolicy(AlterPolicyStmt),
+    /// A `SECURITY LABEL ON`.
+    SecurityLabel(SecurityLabelStmt),
+    /// An `IMPORT FOREIGN SCHEMA`.
+    ImportForeignSchema(ImportForeignSchemaStmt),
+    /// A `CREATE FOREIGN TABLE`.
+    CreateForeignTable(CreateForeignTableStmt),
+    /// An `ALTER TYPE`.
+    AlterType(AlterTypeStmt),
+    /// An `ALTER ROLE`.
+    AlterRole(AlterRoleStmt),
+    /// An `ALTER DATABASE`.
+    AlterDatabase(AlterDatabaseStmt),
+    /// An `ALTER SCHEMA`.
+    AlterSchema(AlterSchemaStmt),
     /// A `COMMENT ON`.
     Comment(CommentStmt),
+    /// An error node produced during recovery, covering the failed statement.
+    Error(Span),
     /// An empty statement, produced by a stray `;`.
     Empty(Span),
 }
@@ -144,7 +206,38 @@ impl Statement {
             Self::Deallocate(stmt) => stmt.span,
             Self::Vacuum(stmt) => stmt.span,
             Self::Analyze(stmt) => stmt.span,
+            Self::CreateSequence(stmt) => stmt.span,
+            Self::CreateView(stmt) => stmt.span,
+            Self::CreateSchema(stmt) => stmt.span,
+            Self::CreateRole(stmt) => stmt.span,
+            Self::CreateDomain(stmt) => stmt.span,
+            Self::CreateType(stmt) => stmt.span,
+            Self::CreateFunction(stmt) => stmt.span,
+            Self::CreateTrigger(stmt) => stmt.span,
+            Self::AlterSequence(stmt) => stmt.span,
+            Self::CreatePublication(stmt) => stmt.span,
+            Self::AlterPublication(stmt) => stmt.span,
+            Self::CreateSubscription(stmt) => stmt.span,
+            Self::AlterSubscription(stmt) => stmt.span,
+            Self::CreateAggregate(stmt) => stmt.span,
+            Self::CreateTextSearch(stmt) => stmt.span,
+            Self::AlterTextSearch(stmt) => stmt.span,
+            Self::CreateStatistics(stmt) => stmt.span,
+            Self::CreateCast(stmt) => stmt.span,
+            Self::CreateOperator(stmt) => stmt.span,
+            Self::CreateOperatorClass(stmt) => stmt.span,
+            Self::CreateOperatorFamily(stmt) => stmt.span,
+            Self::CreatePolicy(stmt) => stmt.span,
+            Self::AlterPolicy(stmt) => stmt.span,
+            Self::SecurityLabel(stmt) => stmt.span,
+            Self::ImportForeignSchema(stmt) => stmt.span,
+            Self::CreateForeignTable(stmt) => stmt.span,
+            Self::AlterType(stmt) => stmt.span,
+            Self::AlterRole(stmt) => stmt.span,
+            Self::AlterDatabase(stmt) => stmt.span,
+            Self::AlterSchema(stmt) => stmt.span,
             Self::Comment(stmt) => stmt.span,
+            Self::Error(span) => *span,
             Self::Empty(span) => *span,
         }
     }
@@ -918,6 +1011,28 @@ pub enum DropObjectType {
     Type,
     /// `FUNCTION`
     Function,
+    /// `PUBLICATION`
+    Publication,
+    /// `SUBSCRIPTION`
+    Subscription,
+    /// `AGGREGATE`
+    Aggregate,
+    /// `STATISTICS`
+    Statistics,
+    /// `POLICY`
+    Policy,
+    /// `ROLE`
+    Role,
+    /// `DOMAIN`
+    Domain,
+    /// `CAST`
+    Cast,
+    /// `OPERATOR`
+    Operator,
+    /// `OPERATOR CLASS`
+    OperatorClass,
+    /// `OPERATOR FAMILY`
+    OperatorFamily,
 }
 
 /// An `ALTER TABLE` statement (a stub covering common actions).
@@ -975,6 +1090,864 @@ pub struct TruncateStmt {
     pub cascade: bool,
     /// Source span.
     pub span: Span,
+}
+
+/// A `CREATE SEQUENCE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSequenceStmt {
+    /// Sequence name.
+    pub name: ObjectName,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Whether the sequence is temporary.
+    pub temporary: bool,
+    /// Sequence options in source order.
+    pub options: Vec<SequenceOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER SEQUENCE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterSequenceStmt {
+    /// Whether `IF EXISTS` was written.
+    pub if_exists: bool,
+    /// Sequence name.
+    pub name: ObjectName,
+    /// Sequence options in source order.
+    pub options: Vec<SequenceOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One option of a sequence statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceOption {
+    /// The option.
+    pub kind: SequenceOptionKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kinds of sequence options.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SequenceOptionKind {
+    /// `AS type`
+    DataType(TypeName),
+    /// `INCREMENT [BY] n`
+    Increment(Expr),
+    /// `MINVALUE n` or `NO MINVALUE`
+    MinValue(Option<Expr>),
+    /// `MAXVALUE n` or `NO MAXVALUE`
+    MaxValue(Option<Expr>),
+    /// `START [WITH] n`
+    Start(Expr),
+    /// `CACHE n`
+    Cache(Expr),
+    /// `CYCLE` or `NO CYCLE`
+    Cycle(bool),
+    /// `OWNED BY table.column` or `OWNED BY NONE`
+    OwnedBy(Option<ObjectName>),
+    /// `RESTART [[WITH] n]`
+    Restart(Option<Expr>),
+}
+
+/// A `CREATE VIEW` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewStmt {
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// Whether the view is temporary.
+    pub temporary: bool,
+    /// View name.
+    pub name: ObjectName,
+    /// Optional column aliases.
+    pub columns: Vec<Ident>,
+    /// The view query.
+    pub query: Box<SelectStmt>,
+    /// Optional check option.
+    pub check_option: Option<CheckOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The `CHECK OPTION` of a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOption {
+    /// `LOCAL CHECK OPTION`
+    Local,
+    /// `CASCADED CHECK OPTION`
+    Cascaded,
+}
+
+/// A `CREATE SCHEMA` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSchemaStmt {
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// The schema name, if written.
+    pub name: Option<Ident>,
+    /// The `AUTHORIZATION` role, if written.
+    pub authorization: Option<Ident>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE ROLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateRoleStmt {
+    /// Role name.
+    pub name: Ident,
+    /// Role options in source order.
+    pub options: Vec<RoleOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One option of a [`CreateRoleStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleOption {
+    /// Option name, upper-cased (for example `LOGIN` or `CONNECTION LIMIT`).
+    pub name: String,
+    /// Optional raw value.
+    pub value: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE DOMAIN` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateDomainStmt {
+    /// Domain name.
+    pub name: ObjectName,
+    /// Underlying type.
+    pub type_name: TypeName,
+    /// Optional `COLLATE`.
+    pub collate: Option<ObjectName>,
+    /// Optional `DEFAULT` expression.
+    pub default: Option<Expr>,
+    /// Domain constraints.
+    pub constraints: Vec<ColumnConstraint>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE TYPE ... AS ENUM` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTypeStmt {
+    /// Type name.
+    pub name: ObjectName,
+    /// The enum labels.
+    pub labels: Vec<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE FUNCTION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFunctionStmt {
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// Function name.
+    pub name: ObjectName,
+    /// The parameters.
+    pub args: Vec<FunctionParameter>,
+    /// Optional `RETURNS type`.
+    pub returns: Option<TypeName>,
+    /// Optional `LANGUAGE name`.
+    pub language: Option<Ident>,
+    /// The function body, from `AS '...'` or `AS $$...$$`.
+    pub body: Option<String>,
+    /// Additional options in source order.
+    pub options: Vec<FunctionOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One parameter of a [`CreateFunctionStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParameter {
+    /// Parameter mode.
+    pub mode: FunctionParamMode,
+    /// Optional parameter name.
+    pub name: Option<Ident>,
+    /// Parameter type.
+    pub type_name: TypeName,
+    /// Optional default expression.
+    pub default: Option<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The mode of a function parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionParamMode {
+    /// `IN` (default)
+    In,
+    /// `OUT`
+    Out,
+    /// `INOUT`
+    InOut,
+    /// `VARIADIC`
+    Variadic,
+}
+
+/// One raw option of a [`CreateFunctionStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionOption {
+    /// Option name, upper-cased.
+    pub name: String,
+    /// Optional raw value.
+    pub value: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE TRIGGER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTriggerStmt {
+    /// Trigger name.
+    pub name: Ident,
+    /// When the trigger fires.
+    pub timing: TriggerTiming,
+    /// The triggering events.
+    pub events: Vec<TriggerEvent>,
+    /// The table the trigger is attached to.
+    pub table: ObjectName,
+    /// Whether `FOR EACH ROW` was written (otherwise statement-level).
+    pub for_each_row: bool,
+    /// Optional `WHEN (...)` condition.
+    pub when: Option<Expr>,
+    /// The trigger function.
+    pub function: ObjectName,
+    /// String arguments passed to the function.
+    pub args: Vec<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// When a trigger fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    /// `BEFORE`
+    Before,
+    /// `AFTER`
+    After,
+    /// `INSTEAD OF`
+    InsteadOf,
+}
+
+/// One event of a [`CreateTriggerStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerEvent {
+    /// The event kind.
+    pub kind: TriggerEventKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kind of a [`TriggerEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerEventKind {
+    /// `INSERT`
+    Insert,
+    /// `UPDATE [OF columns]`
+    Update(Vec<Ident>),
+    /// `DELETE`
+    Delete,
+    /// `TRUNCATE`
+    Truncate,
+}
+
+/// A generic `name [= value]` option used by several utility statements.
+///
+/// The value is the exact source text of the tokens after `=`, so it can carry
+/// operators, type names and lists without being interpreted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawOption {
+    /// Option name, upper-cased.
+    pub name: String,
+    /// Raw option value, if `=` was written.
+    pub value: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE PUBLICATION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePublicationStmt {
+    /// Publication name.
+    pub name: Ident,
+    /// Optional table/schema target.
+    pub target: Option<PublicationTarget>,
+    /// `WITH (...)` options.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// What a publication publishes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublicationTarget {
+    /// `FOR ALL TABLES`
+    AllTables,
+    /// `FOR TABLE ...`
+    Tables(Vec<ObjectName>),
+    /// `FOR TABLES IN SCHEMA ...`
+    TablesInSchema(Vec<ObjectName>),
+}
+
+/// An `ALTER PUBLICATION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterPublicationStmt {
+    /// Publication name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterPublicationAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterPublicationStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterPublicationAction {
+    /// `ADD TABLE ...`
+    AddTables(Vec<ObjectName>),
+    /// `SET TABLE ...`
+    SetTables(Vec<ObjectName>),
+    /// `DROP TABLE ...`
+    DropTables(Vec<ObjectName>),
+    /// `ADD TABLES IN SCHEMA ...`
+    AddTablesInSchema(Vec<ObjectName>),
+    /// `SET TABLES IN SCHEMA ...`
+    SetTablesInSchema(Vec<ObjectName>),
+    /// `DROP TABLES IN SCHEMA ...`
+    DropTablesInSchema(Vec<ObjectName>),
+    /// `SET (options)`
+    SetOptions(Vec<RawOption>),
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+}
+
+/// A `CREATE SUBSCRIPTION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSubscriptionStmt {
+    /// Subscription name.
+    pub name: Ident,
+    /// The connection string.
+    pub connection: String,
+    /// The subscribed publications.
+    pub publications: Vec<Ident>,
+    /// `WITH (...)` options.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER SUBSCRIPTION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterSubscriptionStmt {
+    /// Subscription name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterSubscriptionAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterSubscriptionStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterSubscriptionAction {
+    /// `CONNECTION 'conninfo'`
+    Connection(String),
+    /// `SET PUBLICATION ...`
+    SetPublication(Vec<Ident>),
+    /// `ADD PUBLICATION ...`
+    AddPublication(Vec<Ident>),
+    /// `DROP PUBLICATION ...`
+    DropPublication(Vec<Ident>),
+    /// `REFRESH PUBLICATION`
+    RefreshPublication,
+    /// `ENABLE`
+    Enable,
+    /// `DISABLE`
+    Disable,
+    /// `SET (options)`
+    SetOptions(Vec<RawOption>),
+    /// `RENAME TO name`
+    RenameTo(Ident),
+}
+
+/// A `CREATE AGGREGATE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateAggregateStmt {
+    /// Aggregate name.
+    pub name: ObjectName,
+    /// Argument types (empty in the legacy option form).
+    pub args: Vec<TypeName>,
+    /// Aggregate options.
+    pub options: Vec<RawOption>,
+    /// Whether the legacy form `(BASETYPE = ..., SFUNC = ...)` was used.
+    pub legacy: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kind of a text search object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSearchKind {
+    /// `CONFIGURATION`
+    Configuration,
+    /// `DICTIONARY`
+    Dictionary,
+    /// `PARSER`
+    Parser,
+    /// `TEMPLATE`
+    Template,
+}
+
+/// A `CREATE TEXT SEARCH ...` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTextSearchStmt {
+    /// Which text search object.
+    pub kind: TextSearchKind,
+    /// Object name.
+    pub name: ObjectName,
+    /// Parenthesized options.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER TEXT SEARCH ...` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTextSearchStmt {
+    /// Which text search object.
+    pub kind: TextSearchKind,
+    /// Whether `IF EXISTS` was written.
+    pub if_exists: bool,
+    /// Object name.
+    pub name: ObjectName,
+    /// The requested change.
+    pub action: TextSearchAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterTextSearchStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextSearchAction {
+    /// `(option = value, ...)`
+    Options(Vec<RawOption>),
+    /// `ADD MAPPING FOR ... WITH ...`
+    AddMapping {
+        /// Token types.
+        token_types: Vec<Ident>,
+        /// Dictionaries.
+        dictionaries: Vec<ObjectName>,
+    },
+    /// `ALTER MAPPING FOR ... WITH ...`
+    AlterMapping {
+        /// Token types.
+        token_types: Vec<Ident>,
+        /// Dictionaries.
+        dictionaries: Vec<ObjectName>,
+    },
+    /// `DROP MAPPING [IF EXISTS] FOR ...`
+    DropMapping {
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+        /// Token types.
+        token_types: Vec<Ident>,
+    },
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
+}
+
+/// A `CREATE STATISTICS` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateStatisticsStmt {
+    /// Optional statistics name.
+    pub name: Option<ObjectName>,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional statistics kinds.
+    pub kinds: Vec<Ident>,
+    /// The analyzed expressions.
+    pub columns: Vec<Expr>,
+    /// The source table.
+    pub table: ObjectName,
+    /// Source span.
+    pub span: Span,
+}
+
+/// How a cast is implemented.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CastMethod {
+    /// `WITH FUNCTION name [(types)]`
+    Function {
+        /// Function name.
+        name: ObjectName,
+        /// Optional argument types.
+        args: Option<Vec<TypeName>>,
+    },
+    /// `WITHOUT FUNCTION`
+    WithoutFunction,
+    /// `WITH INOUT`
+    WithInout,
+}
+
+/// When a cast may be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastContext {
+    /// `AS ASSIGNMENT`
+    Assignment,
+    /// `AS IMPLICIT`
+    Implicit,
+}
+
+/// A `CREATE CAST` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateCastStmt {
+    /// Source type.
+    pub source: TypeName,
+    /// Target type.
+    pub target: TypeName,
+    /// Cast implementation.
+    pub method: CastMethod,
+    /// Optional cast context.
+    pub context: Option<CastContext>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE OPERATOR` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOperatorStmt {
+    /// Operator name as source text (for example `===` or `@-`).
+    pub name: String,
+    /// Operator options.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE OPERATOR FAMILY` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOperatorFamilyStmt {
+    /// Family name.
+    pub name: ObjectName,
+    /// Index access method.
+    pub method: Ident,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE OPERATOR CLASS` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOperatorClassStmt {
+    /// Class name.
+    pub name: ObjectName,
+    /// Whether `DEFAULT` was written.
+    pub default: bool,
+    /// The data type the class is for.
+    pub type_name: TypeName,
+    /// Index access method.
+    pub method: Ident,
+    /// Optional `FAMILY` name.
+    pub family: Option<ObjectName>,
+    /// The class items.
+    pub items: Vec<OperatorClassItem>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One item of a [`CreateOperatorClassStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperatorClassItem {
+    /// `OPERATOR strategy name [(types)] [FOR purpose]`
+    Operator {
+        /// Strategy number.
+        number: Expr,
+        /// Operator name.
+        name: String,
+        /// Optional left type.
+        left: Option<TypeName>,
+        /// Optional right type.
+        right: Option<TypeName>,
+        /// Optional purpose.
+        purpose: Option<OperatorPurpose>,
+    },
+    /// `FUNCTION support_number [(types)] name`
+    Function {
+        /// Support number.
+        number: Expr,
+        /// Optional argument types.
+        args: Vec<TypeName>,
+        /// Function name.
+        name: ObjectName,
+    },
+    /// `STORAGE type`
+    Storage(TypeName),
+}
+
+/// The purpose of an operator class operator.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperatorPurpose {
+    /// `FOR SEARCH`
+    Search,
+    /// `FOR ORDER BY family`
+    OrderBy(ObjectName),
+}
+
+/// A `CREATE POLICY` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePolicyStmt {
+    /// Policy name.
+    pub name: Ident,
+    /// Table the policy applies to.
+    pub table: ObjectName,
+    /// `Some(true)` for `PERMISSIVE`, `Some(false)` for `RESTRICTIVE`.
+    pub permissive: Option<bool>,
+    /// Optional command.
+    pub command: Option<PolicyCommand>,
+    /// Roles the policy applies to.
+    pub roles: Vec<Ident>,
+    /// Optional `USING` expression.
+    pub using: Option<Expr>,
+    /// Optional `WITH CHECK` expression.
+    pub with_check: Option<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The command a policy applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCommand {
+    /// `ALL`
+    All,
+    /// `SELECT`
+    Select,
+    /// `INSERT`
+    Insert,
+    /// `UPDATE`
+    Update,
+    /// `DELETE`
+    Delete,
+}
+
+/// An `ALTER POLICY` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterPolicyStmt {
+    /// Policy name.
+    pub name: Ident,
+    /// Table the policy applies to.
+    pub table: ObjectName,
+    /// Optional `RENAME TO`.
+    pub new_name: Option<Ident>,
+    /// Optional new role list.
+    pub roles: Option<Vec<Ident>>,
+    /// Optional new `USING` expression.
+    pub using: Option<Expr>,
+    /// Optional new `WITH CHECK` expression.
+    pub with_check: Option<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `SECURITY LABEL ON ...` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecurityLabelStmt {
+    /// Optional `FOR provider`.
+    pub provider: Option<Ident>,
+    /// Object kind, upper-cased.
+    pub object_type: String,
+    /// Object name.
+    pub object: ObjectName,
+    /// The new label; `None` removes it.
+    pub label: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The table list of an [`ImportForeignSchemaStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportList {
+    /// Import everything.
+    All,
+    /// `LIMIT TO (...)`
+    LimitTo(Vec<Ident>),
+    /// `EXCEPT (...)`
+    Except(Vec<Ident>),
+}
+
+/// An `IMPORT FOREIGN SCHEMA` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportForeignSchemaStmt {
+    /// Remote schema name.
+    pub remote_schema: Ident,
+    /// Foreign server name.
+    pub server: Ident,
+    /// Local schema name.
+    pub local_schema: Ident,
+    /// Optional table filter.
+    pub list: ImportList,
+    /// `OPTIONS (...)`.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE FOREIGN TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateForeignTableStmt {
+    /// Table name.
+    pub name: ObjectName,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Column definitions.
+    pub columns: Vec<ColumnDef>,
+    /// Table constraints.
+    pub constraints: Vec<TableConstraint>,
+    /// Foreign server name.
+    pub server: Ident,
+    /// `OPTIONS (...)`.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER TYPE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTypeStmt {
+    /// Type name.
+    pub name: ObjectName,
+    /// The requested change.
+    pub action: AlterTypeAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterTypeStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTypeAction {
+    /// `ADD VALUE [IF NOT EXISTS] 'label' [BEFORE|AFTER 'label']`
+    AddValue {
+        /// Whether `IF NOT EXISTS` was written.
+        if_not_exists: bool,
+        /// The new label.
+        value: String,
+        /// Optional `(before, neighbour)` placement.
+        position: Option<(bool, String)>,
+    },
+    /// `ALTER ATTRIBUTE name TYPE type`
+    AlterAttribute {
+        /// Attribute name.
+        name: Ident,
+        /// New type.
+        type_name: TypeName,
+    },
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `RENAME ATTRIBUTE old TO new`
+    RenameAttribute {
+        /// Old name.
+        old: Ident,
+        /// New name.
+        new: Ident,
+    },
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+}
+
+/// An `ALTER ROLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterRoleStmt {
+    /// Role name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterRoleAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterRoleStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterRoleAction {
+    /// Role options.
+    Options(Vec<RoleOption>),
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `SET parameter TO value`
+    Set {
+        /// Parameter name.
+        name: ObjectName,
+        /// New value.
+        value: SetValue,
+    },
+    /// `RESET parameter`
+    Reset(ObjectName),
+}
+
+/// An `ALTER DATABASE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterDatabaseStmt {
+    /// Database name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterDatabaseAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterDatabaseStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterDatabaseAction {
+    /// Database options.
+    Options(Vec<RawOption>),
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET parameter TO value`
+    Set {
+        /// Parameter name.
+        name: ObjectName,
+        /// New value.
+        value: SetValue,
+    },
+    /// `RESET parameter`
+    Reset(ObjectName),
+    /// `REFRESH COLLATION VERSION`
+    RefreshCollation,
+}
+
+/// An `ALTER SCHEMA` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterSchemaStmt {
+    /// Schema name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterSchemaAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterSchemaStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterSchemaAction {
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +2239,11 @@ pub struct CommentStmt {
     pub object_type: String,
     /// The object name.
     pub object: ObjectName,
+    /// Function-style argument types, when parentheses were written.
+    pub arguments: Option<Vec<TypeName>>,
+    /// The table named by `ON table` for constraints, triggers, policies and
+    /// rules.
+    pub on_object: Option<ObjectName>,
     /// The new comment; `None` removes it.
     pub comment: Option<String>,
     /// Source span.
@@ -1445,6 +2423,8 @@ pub enum ExprKind {
     JsonTable(Box<JsonTableExpr>),
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
+    /// An error placeholder produced during parser recovery.
+    Error,
 }
 
 /// An `INTERVAL` literal, for example `INTERVAL '1 day'` or

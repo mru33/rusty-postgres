@@ -63,6 +63,8 @@ pub struct SeqScan {
     pub relation_oid: Oid,
     /// Filter pushed into the scan.
     pub filter: Option<Expr>,
+    /// Whether the scan is parallel-aware (executed under a `Gather`).
+    pub parallel_aware: bool,
     /// Output schema (all visible columns).
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.
@@ -191,6 +193,15 @@ pub struct Unique {
     pub stats: NodeStats,
 }
 
+/// The strategy chosen for a set operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpStrategy {
+    /// Hash the inputs and combine with a hash table.
+    Hash,
+    /// Sort both inputs and merge them.
+    Sorted,
+}
+
 /// A set operation node (`UNION`/`INTERSECT`/`EXCEPT`, with or without `ALL`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetOpPlan {
@@ -198,6 +209,10 @@ pub struct SetOpPlan {
     pub op: crate::query::SetOperationKind,
     /// Whether duplicates are kept.
     pub all: bool,
+    /// Which physical strategy was chosen.
+    pub strategy: SetOpStrategy,
+    /// Ordering produced by the node (non-empty for the sorted strategy).
+    pub pathkeys: Vec<PathKey>,
     /// Left input.
     pub left: Box<Plan>,
     /// Right input.
@@ -339,7 +354,61 @@ pub struct HashJoin {
     /// outer rows with a NULL key and return nothing when the inner side has
     /// a NULL key.
     pub null_aware: bool,
+    /// Whether the join is parallel-aware (executed under a `Gather`).
+    pub parallel_aware: bool,
     /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A merge join over two sorted inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeJoin {
+    /// Left (outer) input.
+    pub left: Box<Plan>,
+    /// Right (inner) input.
+    pub right: Box<Plan>,
+    /// The join type.
+    pub join_type: JoinType,
+    /// Merge keys as `(left expression, right expression)` pairs.
+    pub merge_clauses: Vec<(Expr, Expr)>,
+    /// Conditions evaluated after the merge match.
+    pub join_filter: Option<Expr>,
+    /// Whether an anti join implements the null-aware `NOT IN` test.
+    pub null_aware: bool,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A gather node collecting rows from parallel workers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gather {
+    /// The parallel-aware input plan.
+    pub input: Box<Plan>,
+    /// Number of workers planned.
+    pub workers: usize,
+    /// Whether only one worker produces rows (order preserving).
+    pub single_copy: bool,
+    /// Output schema (same as the input).
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A node that materializes `GROUPING()` bitmasks for grouping-set output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupingPlan {
+    /// Input plan (the per-set aggregate or append).
+    pub input: Box<Plan>,
+    /// Grouping expressions, in output order (the mask bit order).
+    pub group_by: Vec<Expr>,
+    /// One mask per input branch: bit `len - 1 - i` is set when
+    /// `group_by[i]` was aggregated away in that grouping set.
+    pub set_masks: Vec<u32>,
+    /// Output schema: input columns plus a `grouping` integer column.
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.
     pub stats: NodeStats,
@@ -522,8 +591,14 @@ pub enum Plan {
     NestedLoopJoin(NestedLoopJoin),
     /// Hash join.
     HashJoin(HashJoin),
+    /// Merge join.
+    MergeJoin(MergeJoin),
+    /// Gather from parallel workers.
+    Gather(Gather),
     /// Hash aggregation.
     HashAggregate(HashAggregate),
+    /// `GROUPING()` bitmask materialization.
+    Grouping(GroupingPlan),
     /// One-row result.
     Result(ResultPlan),
     /// Values scan.
@@ -562,7 +637,10 @@ impl Plan {
             Self::Limit(node) => &node.schema,
             Self::NestedLoopJoin(node) => &node.schema,
             Self::HashJoin(node) => &node.schema,
+            Self::MergeJoin(node) => &node.schema,
+            Self::Gather(node) => &node.schema,
             Self::HashAggregate(node) => &node.schema,
+            Self::Grouping(node) => &node.schema,
             Self::Result(node) => &node.schema,
             Self::Values(node) => &node.schema,
             Self::WindowAgg(node) => &node.schema,
@@ -624,7 +702,10 @@ impl Plan {
             Self::Limit(node) => node.stats,
             Self::NestedLoopJoin(node) => node.stats,
             Self::HashJoin(node) => node.stats,
+            Self::MergeJoin(node) => node.stats,
+            Self::Gather(node) => node.stats,
             Self::HashAggregate(node) => node.stats,
+            Self::Grouping(node) => node.stats,
             Self::Result(node) => node.stats,
             Self::Values(node) => node.stats,
             Self::WindowAgg(node) => node.stats,
@@ -656,7 +737,10 @@ impl Plan {
             Self::Limit(_) => "Limit",
             Self::NestedLoopJoin(_) => "Nested Loop",
             Self::HashJoin(_) => "Hash Join",
+            Self::MergeJoin(_) => "Merge Join",
+            Self::Gather(_) => "Gather",
             Self::HashAggregate(_) => "HashAggregate",
+            Self::Grouping(_) => "Grouping",
             Self::Result(_) => "Result",
             Self::Values(_) => "Values Scan",
             Self::WindowAgg(_) => "WindowAgg",
@@ -693,7 +777,10 @@ impl Plan {
             Self::Limit(node) => vec![&node.input],
             Self::NestedLoopJoin(node) => vec![&node.left, &node.right],
             Self::HashJoin(node) => vec![&node.probe, &node.build],
+            Self::MergeJoin(node) => vec![&node.left, &node.right],
+            Self::Gather(node) => vec![&node.input],
             Self::HashAggregate(node) => vec![&node.input],
+            Self::Grouping(node) => vec![&node.input],
             Self::Update(node) => vec![&node.input],
             Self::Delete(node) => vec![&node.input],
         }
@@ -711,6 +798,14 @@ impl Plan {
                 .map(PathKey::from_sort_clause)
                 .collect(),
             Self::Unique(node) => node.keys.iter().map(PathKey::from_sort_clause).collect(),
+            Self::MergeJoin(node) => node
+                .merge_clauses
+                .iter()
+                .map(|(left, _)| PathKey::ascending(left.clone()))
+                .collect(),
+            Self::Gather(node) if node.single_copy => node.input.pathkeys(),
+            Self::Append(node) => common_pathkeys(&node.inputs),
+            Self::SetOp(node) => node.pathkeys.clone(),
             Self::HashAggregate(node) => node
                 .group_by
                 .iter()
@@ -727,6 +822,7 @@ impl Plan {
             }
             Self::Filter(node) => node.input.pathkeys(),
             Self::Limit(node) => node.input.pathkeys(),
+            Self::Grouping(node) => node.input.pathkeys(),
             Self::Project(node)
                 if node
                     .target_list
@@ -747,6 +843,34 @@ pub fn concat_schema(left: &[PlanColumn], right: &[PlanColumn]) -> Vec<PlanColum
     schema.extend_from_slice(left);
     schema.extend_from_slice(right);
     schema
+}
+
+/// Longest common ordering prefix of several inputs.
+///
+/// Set-operation branches produce the same output columns at the same
+/// positions, so orderings are compared by direction and NULL placement
+/// rather than by the underlying expressions; the returned keys carry the
+/// first input's expressions.
+#[must_use]
+pub fn common_pathkeys(inputs: &[Plan]) -> Vec<PathKey> {
+    let Some(first) = inputs.first() else {
+        return Vec::new();
+    };
+    let first_keys = first.pathkeys();
+    let rest: Vec<Vec<PathKey>> = inputs[1..].iter().map(Plan::pathkeys).collect();
+    let mut common = Vec::new();
+    for (position, key) in first_keys.iter().enumerate() {
+        let matches = rest.iter().all(|keys| {
+            keys.get(position).is_some_and(|other| {
+                other.ascending == key.ascending && other.nulls_first == key.nulls_first
+            })
+        });
+        if !matches {
+            break;
+        }
+        common.push(key.clone());
+    }
+    common
 }
 
 /// Returns the total width of a schema in bytes.
@@ -771,6 +895,7 @@ mod tests {
             relation_name: "t".to_owned(),
             relation_oid: Oid::new(16_384),
             filter: None,
+            parallel_aware: false,
             schema: vec![PlanColumn::new("id", 23)],
             stats: NodeStats::new(Cost::new(0.0, rows), rows, 4),
         })

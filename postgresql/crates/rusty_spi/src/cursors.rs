@@ -22,6 +22,8 @@ pub struct Portal {
     pub(crate) position: usize,
     /// Whether the cursor survives a commit.
     pub(crate) with_hold: bool,
+    /// Whether backward fetches are allowed.
+    pub(crate) scroll: bool,
 }
 
 impl Portal {
@@ -47,6 +49,12 @@ impl Portal {
     #[must_use]
     pub fn with_hold(&self) -> bool {
         self.with_hold
+    }
+
+    /// Returns `true` when backward fetches are allowed.
+    #[must_use]
+    pub fn scroll(&self) -> bool {
+        self.scroll
     }
 }
 
@@ -80,6 +88,8 @@ pub(crate) enum CursorCommand {
         name: String,
         /// Whether `WITH HOLD` was written.
         with_hold: bool,
+        /// Whether backward fetches are allowed (`SCROLL`, the default here).
+        scroll: bool,
         /// Query text after `FOR`.
         query: String,
     },
@@ -156,6 +166,10 @@ fn parse_declare(text: &str) -> Result<CursorCommand, String> {
     let with_hold = after_keyword(rest, "HOLD").is_some() && after_keyword(rest, "WITH").is_some();
     let for_at = after_keyword(rest, "FOR")
         .ok_or_else(|| "DECLARE CURSOR requires a FOR query".to_owned())?;
+    let global_for = after_keyword(text, "FOR").unwrap_or(text.len());
+    let scroll = !text[..global_for]
+        .to_ascii_uppercase()
+        .contains("NO SCROLL");
     let query = rest[for_at..].trim().to_owned();
     if query.is_empty() {
         return Err("DECLARE CURSOR requires a query after FOR".to_owned());
@@ -163,6 +177,7 @@ fn parse_declare(text: &str) -> Result<CursorCommand, String> {
     Ok(CursorCommand::Declare {
         name: normalize_name(name),
         with_hold,
+        scroll,
         query,
     })
 }
@@ -258,50 +273,89 @@ fn normalize_name(name: &str) -> String {
 }
 
 /// Moves a portal and returns the rows the move passed over.
+///
+/// `position` is the index of the next row a forward fetch returns, so it
+/// runs from `0` (before the first row) to `len` (after the last row).
 pub(crate) fn move_portal(
     portal: &mut Portal,
     direction: FetchDirection,
 ) -> Result<Vec<Vec<Datum>>, String> {
     let len = portal.rows.len();
     match direction {
-        FetchDirection::Forward(count) => {
-            let count = count.unwrap_or(len);
-            let end = portal.position.saturating_add(count).min(len);
-            let rows = portal.rows[portal.position..end].to_vec();
-            portal.position = end;
-            Ok(rows)
-        }
-        FetchDirection::Backward(count) => {
-            let count = count.unwrap_or(portal.position);
-            let start = portal.position.saturating_sub(count);
-            let mut rows: Vec<Vec<Datum>> = portal.rows[start..portal.position].to_vec();
-            rows.reverse();
-            portal.position = start;
-            Ok(rows)
-        }
+        FetchDirection::Forward(count) => match count {
+            Some(0) => Ok(current_row(portal)),
+            Some(count) => {
+                let end = portal.position.saturating_add(count).min(len);
+                let rows = portal.rows[portal.position..end].to_vec();
+                portal.position = end;
+                Ok(rows)
+            }
+            None => {
+                let rows = portal.rows[portal.position..].to_vec();
+                portal.position = len;
+                Ok(rows)
+            }
+        },
+        FetchDirection::Backward(count) => match count {
+            Some(0) => Ok(current_row(portal)),
+            Some(count) => {
+                let start = portal.position.saturating_sub(count);
+                let mut rows: Vec<Vec<Datum>> = portal.rows[start..portal.position].to_vec();
+                rows.reverse();
+                portal.position = start;
+                Ok(rows)
+            }
+            None => {
+                let mut rows: Vec<Vec<Datum>> = portal.rows[..portal.position].to_vec();
+                rows.reverse();
+                portal.position = 0;
+                Ok(rows)
+            }
+        },
         FetchDirection::Next => move_portal(portal, FetchDirection::Forward(Some(1))),
         FetchDirection::Prior => move_portal(portal, FetchDirection::Backward(Some(1))),
-        FetchDirection::First => {
-            portal.position = 0;
-            move_portal(portal, FetchDirection::Forward(Some(1)))
-        }
-        FetchDirection::Last => {
-            portal.position = len;
-            move_portal(portal, FetchDirection::Backward(Some(1)))
-        }
+        FetchDirection::First => move_portal(portal, FetchDirection::Absolute(1)),
+        FetchDirection::Last => move_portal(portal, FetchDirection::Absolute(-1)),
         FetchDirection::Absolute(target) => {
-            let position = absolute_position(target, len);
-            portal.position = position;
+            if target == 0 {
+                portal.position = 0;
+                return Ok(Vec::new());
+            }
+            let index = absolute_position(target, len);
+            if index >= len {
+                portal.position = len;
+                return Ok(Vec::new());
+            }
+            portal.position = index;
             move_portal(portal, FetchDirection::Forward(Some(1)))
         }
         FetchDirection::Relative(offset) => {
+            if offset == 0 {
+                return Ok(current_row(portal));
+            }
             let base = i64::try_from(portal.position).unwrap_or(i64::MAX);
             let target = base.saturating_add(offset);
-            let position = absolute_position(target, len);
-            portal.position = position;
+            if target <= 0 {
+                portal.position = 0;
+                return Ok(Vec::new());
+            }
+            let index = usize::try_from(target - 1).unwrap_or(len);
+            if index >= len {
+                portal.position = len;
+                return Ok(Vec::new());
+            }
+            portal.position = index;
             move_portal(portal, FetchDirection::Forward(Some(1)))
         }
     }
+}
+
+/// Returns the row a portal is positioned on, if any.
+fn current_row(portal: &Portal) -> Vec<Vec<Datum>> {
+    if portal.position == 0 || portal.position > portal.rows.len() {
+        return Vec::new();
+    }
+    vec![portal.rows[portal.position - 1].clone()]
 }
 
 /// Converts a 1-based (or negative, from the end) absolute position to an
@@ -317,9 +371,56 @@ fn absolute_position(target: i64, len: usize) -> usize {
     }
 }
 
-/// Removes every non-held portal and returns how many were closed.
+/// Returns `true` when a fetch direction moves toward earlier rows.
+pub(crate) fn is_backward(direction: FetchDirection) -> bool {
+    match direction {
+        FetchDirection::Backward(_) | FetchDirection::Prior | FetchDirection::Last => true,
+        FetchDirection::Absolute(target) => target < 0,
+        FetchDirection::Relative(offset) => offset < 0,
+        FetchDirection::Forward(_) | FetchDirection::Next | FetchDirection::First => false,
+    }
+}
+
+/// Drops non-held portals after a commit and keeps only the remaining rows of
+/// held ones, returning how many portals were closed.
 pub(crate) fn close_after_commit(portals: &mut HashMap<String, Portal>) -> usize {
     let before = portals.len();
-    portals.retain(|_, portal| portal.with_hold);
+    let mut held = HashMap::new();
+    for (name, portal) in portals.drain() {
+        if portal.with_hold {
+            let mut portal = portal;
+            portal.rows = portal
+                .rows
+                .split_off(portal.position.min(portal.rows.len()));
+            portal.position = 0;
+            held.insert(name, portal);
+        }
+    }
+    *portals = held;
     before - portals.len()
+}
+
+/// Returns the approximate heap size of a datum.
+pub(crate) fn datum_size(datum: &Datum) -> usize {
+    const SLOT: usize = std::mem::size_of::<Datum>();
+    SLOT + match datum {
+        Datum::Null => 0,
+        Datum::Text(value) | Datum::Json(value) | Datum::Jsonb(value) => value.len(),
+        Datum::Bytea(value) => value.len(),
+        Datum::Array(items) => items.iter().map(datum_size).sum(),
+        _ => 0,
+    }
+}
+
+/// Returns the approximate heap size of materialized rows.
+pub(crate) fn rows_size(rows: &[Vec<Datum>]) -> usize {
+    rows.iter()
+        .map(|row| {
+            std::mem::size_of::<Vec<Datum>>()
+                + row
+                    .iter()
+                    .map(datum_size)
+                    .fold(0usize, usize::saturating_add)
+        })
+        .fold(0usize, usize::saturating_add)
 }

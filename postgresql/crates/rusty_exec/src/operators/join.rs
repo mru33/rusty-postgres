@@ -11,6 +11,10 @@
 //! join condition on the combined row. It supports every join type.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 
 use rusty_planner::plan::{HashJoin, NestedLoopJoin, PlanColumn};
 use rusty_planner::query::JoinType;
@@ -20,6 +24,7 @@ use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, HashKey};
 use crate::memory::{MemoryAccount, row_width};
+use crate::operators::scan::WorkStealingQueue;
 use crate::vector::Batch;
 
 /// Which syntactic side a join preserves for outer joins.
@@ -288,6 +293,293 @@ impl ExecNode for HashJoinNode {
     }
 }
 
+/// Hashes a join key into a partition.
+fn partition_of_key(key: &[HashKey], partitions: usize) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) % partitions
+}
+
+/// A hash join whose build and probe entries are partitioned across worker
+/// threads. Workers only build hash tables and emit matching index pairs; the
+/// main thread assembles rows, evaluates the join filter and preserves outer
+/// rows, so the result order is deterministic.
+struct ParallelHashJoinNode {
+    schema: Vec<PlanColumn>,
+    types: Vec<u32>,
+    build: Box<dyn ExecNode>,
+    probe: Box<dyn ExecNode>,
+    build_first: bool,
+    join_type: JoinType,
+    hash_pairs: Vec<(CompiledExpr, CompiledExpr)>,
+    join_filter: Option<CompiledExpr>,
+    build_types: Vec<u32>,
+    probe_types: Vec<u32>,
+    workers: usize,
+    batch_size: usize,
+    output: Option<Vec<Vec<Datum>>>,
+    position: usize,
+    memory: MemoryAccount,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ParallelHashJoinNode {
+    /// Drains both inputs, runs the parallel hash step and assembles output.
+    fn fill(&mut self) -> Result<(), ExecError> {
+        let mut build_rows = Vec::new();
+        let mut build_keys = Vec::new();
+        loop {
+            crate::exec::check_cancelled(&self.cancel)?;
+            let batch = match self.build.next_batch() {
+                Some(Ok(batch)) => batch,
+                Some(Err(error)) => return Err(error),
+                None => break,
+            };
+            let rows = batch.rows();
+            let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
+            self.memory.reserve(bytes)?;
+            let key_vectors = self
+                .hash_pairs
+                .iter()
+                .map(|(_, build)| build.eval(&batch))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (index, row) in rows.into_iter().enumerate() {
+                let key = key_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
+                    .collect();
+                build_rows.push(row);
+                build_keys.push(key);
+            }
+        }
+
+        let mut probe_rows = Vec::new();
+        let mut probe_keys = Vec::new();
+        loop {
+            crate::exec::check_cancelled(&self.cancel)?;
+            let batch = match self.probe.next_batch() {
+                Some(Ok(batch)) => batch,
+                Some(Err(error)) => return Err(error),
+                None => break,
+            };
+            let rows = batch.rows();
+            let bytes: usize = rows.iter().map(|row| row_width(row)).sum();
+            self.memory.reserve(bytes)?;
+            let key_vectors = self
+                .hash_pairs
+                .iter()
+                .map(|(probe, _)| probe.eval(&batch))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (index, row) in rows.into_iter().enumerate() {
+                let key = key_vectors
+                    .iter()
+                    .map(|vector| HashKey::from_datum(&vector.get(index).unwrap_or(Datum::Null)))
+                    .collect();
+                probe_rows.push(row);
+                probe_keys.push(key);
+            }
+        }
+
+        let rows = self.join(&build_rows, build_keys, &probe_rows, probe_keys)?;
+        self.output = Some(rows);
+        Ok(())
+    }
+
+    /// Runs the partitioned hash step and assembles the ordered result.
+    fn join(
+        &self,
+        build_rows: &[Vec<Datum>],
+        build_keys: Vec<Vec<HashKey>>,
+        probe_rows: &[Vec<Datum>],
+        probe_keys: Vec<Vec<HashKey>>,
+    ) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let workers = self.workers.max(1);
+        let partitions = (workers * 4).max(4);
+        let mut build_parts: Vec<Vec<usize>> = vec![Vec::new(); partitions];
+        for (index, key) in build_keys.iter().enumerate() {
+            build_parts[partition_of_key(key, partitions)].push(index);
+        }
+        let mut probe_parts: Vec<Vec<usize>> = vec![Vec::new(); partitions];
+        for (index, key) in probe_keys.iter().enumerate() {
+            probe_parts[partition_of_key(key, partitions)].push(index);
+        }
+
+        let build_keys = Arc::new(build_keys);
+        let probe_keys = Arc::new(probe_keys);
+        let build_parts = Arc::new(build_parts);
+        let probe_parts = Arc::new(probe_parts);
+        let queue = Arc::new(WorkStealingQueue::new(workers));
+        for partition in 0..partitions {
+            queue.push(partition);
+        }
+
+        let (sender, receiver) = mpsc::channel::<(usize, usize)>();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let queue = Arc::clone(&queue);
+                let build_keys = Arc::clone(&build_keys);
+                let probe_keys = Arc::clone(&probe_keys);
+                let build_parts = Arc::clone(&build_parts);
+                let probe_parts = Arc::clone(&probe_parts);
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    while let Some(partition) = queue.take(worker) {
+                        let mut table: HashMap<Vec<HashKey>, Vec<usize>> = HashMap::new();
+                        for &index in &build_parts[partition] {
+                            table
+                                .entry(build_keys[index].clone())
+                                .or_default()
+                                .push(index);
+                        }
+                        for &index in &probe_parts[partition] {
+                            let key = &probe_keys[index];
+                            if key.iter().any(|key| matches!(key, HashKey::Null)) {
+                                continue;
+                            }
+                            if let Some(matches) = table.get(key) {
+                                for &build in matches {
+                                    if sender.send((index, build)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            drop(sender);
+        });
+
+        let mut pairs: Vec<(usize, usize)> = receiver.into_iter().collect();
+        pairs.sort_unstable();
+
+        let mut candidates = Vec::with_capacity(pairs.len());
+        let mut owner = Vec::with_capacity(pairs.len());
+        let mut build_index = Vec::with_capacity(pairs.len());
+        for (probe, build) in pairs {
+            let mut combined = if self.build_first {
+                build_rows[build].clone()
+            } else {
+                probe_rows[probe].clone()
+            };
+            if self.build_first {
+                combined.extend(probe_rows[probe].iter().cloned());
+            } else {
+                combined.extend(build_rows[build].iter().cloned());
+            }
+            candidates.push(combined);
+            owner.push(probe);
+            build_index.push(build);
+        }
+
+        let mask = if let Some(filter) = &self.join_filter {
+            if candidates.is_empty() {
+                Vec::new()
+            } else {
+                let batch = Batch::from_rows(&candidates, &self.types)?;
+                let predicate = filter.eval(&batch)?;
+                crate::operators::predicate_mask(&predicate)?
+            }
+        } else {
+            vec![true; candidates.len()]
+        };
+
+        let (probe_is_left, preservation) = (!self.build_first, Preservation::new(self.join_type));
+        let preserve_build = if probe_is_left {
+            preservation.right
+        } else {
+            preservation.left
+        };
+        let mut surviving: Vec<Vec<usize>> = vec![Vec::new(); probe_rows.len()];
+        let mut build_matched = vec![false; build_rows.len()];
+        for (candidate, probe) in owner.iter().enumerate() {
+            if mask[candidate] {
+                surviving[*probe].push(candidate);
+                if preserve_build {
+                    build_matched[build_index[candidate]] = true;
+                }
+            }
+        }
+
+        let mut output = Vec::new();
+        for (probe, matches) in surviving.iter().enumerate() {
+            if matches.is_empty() {
+                let preserve_probe = if probe_is_left {
+                    preservation.left
+                } else {
+                    preservation.right
+                };
+                if preserve_probe {
+                    output.push(self.probe_only(probe_rows[probe].clone()));
+                }
+            } else {
+                for &candidate in matches {
+                    output.push(candidates[candidate].clone());
+                }
+            }
+        }
+        if preserve_build {
+            for (index, row) in build_rows.iter().enumerate() {
+                if !build_matched[index] {
+                    output.push(self.build_only(row.clone()));
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    /// Null-extends a probe row.
+    fn probe_only(&self, probe: Vec<Datum>) -> Vec<Datum> {
+        if self.build_first {
+            let mut row = null_row(self.build_types.len());
+            row.extend(probe);
+            row
+        } else {
+            let mut row = probe;
+            row.extend(null_row(self.build_types.len()));
+            row
+        }
+    }
+
+    /// Null-extends a build row.
+    fn build_only(&self, build: Vec<Datum>) -> Vec<Datum> {
+        if self.build_first {
+            let mut row = build;
+            row.extend(null_row(self.probe_types.len()));
+            row
+        } else {
+            let mut row = null_row(self.probe_types.len());
+            row.extend(build);
+            row
+        }
+    }
+}
+
+impl ExecNode for ParallelHashJoinNode {
+    fn schema(&self) -> &[PlanColumn] {
+        &self.schema
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        if self.output.is_none() {
+            if let Err(error) = self.fill() {
+                return Some(Err(error));
+            }
+        }
+        let rows = self.output.as_ref()?;
+        if self.position >= rows.len() {
+            return None;
+        }
+        let end = self
+            .position
+            .saturating_add(self.batch_size)
+            .min(rows.len());
+        let chunk = &rows[self.position..end];
+        self.position = end;
+        Some(Batch::from_rows(chunk, &self.types))
+    }
+}
+
 /// Compiles a [`HashJoin`].
 pub(crate) fn compile_hash(
     compiler: &Compiler,
@@ -313,6 +605,38 @@ pub(crate) fn compile_hash(
         .as_ref()
         .map(|filter| compiler.expr(&output_layout, filter))
         .transpose()?;
+    if compiler.parallel_workers() > 1 {
+        let build_types = node
+            .build
+            .schema()
+            .iter()
+            .map(|column| column.type_oid)
+            .collect();
+        let probe_types = node
+            .probe
+            .schema()
+            .iter()
+            .map(|column| column.type_oid)
+            .collect();
+        return Ok(Box::new(ParallelHashJoinNode {
+            schema: node.schema.clone(),
+            types: node.schema.iter().map(|column| column.type_oid).collect(),
+            build,
+            probe,
+            build_first,
+            join_type: node.join_type,
+            hash_pairs,
+            join_filter,
+            build_types,
+            probe_types,
+            workers: compiler.parallel_workers(),
+            batch_size: compiler.batch_size(),
+            output: None,
+            position: 0,
+            memory: compiler.memory_account("parallel hash join", compiler.work_mem()),
+            cancel: compiler.cancel_flag(),
+        }));
+    }
     let build_width = node.build.schema().len();
     let probe_width = node.probe.schema().len();
     Ok(Box::new(HashJoinNode {

@@ -16,6 +16,7 @@
 
 pub mod ast;
 pub mod deparse;
+pub mod diagnostic;
 pub mod jsonpath;
 pub mod lexer;
 pub mod parser;
@@ -25,5 +26,6 @@ pub use deparse::{
     DeparseOptions, KeywordCase, QuoteIdentifiers, deparse_statement, deparse_statements,
     roundtrip_ok,
 };
-pub use parser::{ParseError, parse_sql};
+pub use diagnostic::{Diagnostic, DiagnosticLevel, SpanLabel};
+pub use parser::{ERROR_BUDGET, ParseError, ParseResult, parse_sql, parse_sql_recover};
 pub use span::Span;

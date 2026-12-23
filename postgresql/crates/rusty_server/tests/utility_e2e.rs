@@ -265,6 +265,53 @@ fn short_values_insert_uses_defaults() {
 }
 
 #[test]
+fn temporary_table_is_invisible_to_other_sessions() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut first = connect(&handle);
+    let mut second = connect(&handle);
+
+    run(&mut first, "CREATE TEMPORARY TABLE temp_isolated (id int)");
+    run(&mut first, "INSERT INTO temp_isolated VALUES (1)");
+    let results = run(&mut first, "SELECT count(*) FROM temp_isolated");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    let error = second
+        .simple_query("SELECT * FROM temp_isolated")
+        .expect_err("other session cannot see the temporary table");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    first.close().expect("clean termination");
+    second.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn unsupported_create_forms_report_0a000() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    for sql in [
+        "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' LANGUAGE sql",
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE SCHEMA s",
+        "CREATE ROLE r",
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE DOMAIN positive AS int",
+    ] {
+        let error = client
+            .simple_query(sql)
+            .expect_err("unsupported create form");
+        assert_eq!(error.sqlstate(), Some("0A000"), "{sql}");
+    }
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn temporary_table_disappears_with_the_session() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);

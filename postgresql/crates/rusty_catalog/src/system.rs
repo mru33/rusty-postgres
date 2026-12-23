@@ -1637,4 +1637,43 @@ impl CatalogRow {
                 if *table == relation && attribute.attnum == attnum
         )
     }
+
+    /// Returns the natural key of this row as encoded bytes.
+    ///
+    /// The key is what catalog WAL records carry and what redo uses to decide
+    /// whether a row was already applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::InvalidOperation`] when a key value cannot be
+    /// encoded and [`CatalogError::NotFound`] for an auxiliary row of an
+    /// unknown catalog.
+    pub fn natural_key(&self) -> Result<Vec<u8>, CatalogError> {
+        let values: Vec<Datum> = match self {
+            Self::Namespace(entry) => vec![oid_datum(entry.oid)],
+            Self::Relation(entry) => vec![oid_datum(entry.oid)],
+            Self::Attribute {
+                relation,
+                attribute,
+            } => vec![oid_datum(*relation), Datum::Int2(attribute.attnum)],
+            Self::Type(entry) => vec![oid_datum(entry.oid)],
+            Self::Function(entry) => vec![oid_datum(entry.oid)],
+            Self::Database(entry) => vec![oid_datum(entry.oid)],
+            Self::Role(entry) => vec![oid_datum(entry.oid)],
+            Self::AuthMember(entry) => vec![oid_datum(entry.oid)],
+            Self::Index(entry) => vec![oid_datum(entry.oid)],
+            Self::Constraint(entry) => vec![oid_datum(entry.oid)],
+            Self::Dependency(entry) => vec![
+                oid_datum(entry.dependent.class),
+                oid_datum(entry.dependent.object),
+                u32_datum(entry.dependent.sub_id),
+                oid_datum(entry.referenced.class),
+                oid_datum(entry.referenced.object),
+                u32_datum(entry.referenced.sub_id),
+            ],
+            Self::AccessMethod { oid, .. } => vec![oid_datum(*oid)],
+            Self::Aux(row) => return row.key(),
+        };
+        encode_index_key(&values)
+    }
 }

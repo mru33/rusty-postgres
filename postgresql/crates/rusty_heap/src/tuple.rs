@@ -230,18 +230,7 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         }
         Datum::Json(value) => Ok((OID_JSON, value.as_bytes().to_vec())),
         Datum::Jsonb(value) => Ok((OID_JSONB, value.as_bytes().to_vec())),
-        Datum::Array(_)
-        | Datum::Range(_)
-        | Datum::Multirange(_)
-        | Datum::Uuid(_)
-        | Datum::Inet(_)
-        | Datum::Cidr(_)
-        | Datum::MacAddr(_)
-        | Datum::TsVector(_)
-        | Datum::TsQuery(_)
-        | Datum::Money(_)
-        | Datum::JsonPath(_)
-        | Datum::Xml(_) => Err(HeapError::UnsupportedType(datum.type_oid())),
+        other => Err(HeapError::UnsupportedType(other.type_oid())),
     }
 }
 

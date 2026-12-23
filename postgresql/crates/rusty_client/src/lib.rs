@@ -55,11 +55,13 @@ mod copy;
 mod crypto;
 mod error;
 mod options;
+mod pool;
 mod protocol;
 mod replication;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod transaction;
 mod value;
 
 pub use client::{CancelToken, Client, Statement};
@@ -70,6 +72,7 @@ pub use copy::{
 };
 pub use error::ClientError;
 pub use options::{ClientOptions, SslMode};
+pub use pool::{Pool, PoolStats, PooledClient};
 pub use protocol::{
     Column, CopyFormat, CopyResponse, CopyResult, FunctionCall, Notice, Notification, QueryResult,
     TransactionStatus,
@@ -78,4 +81,5 @@ pub use replication::{
     IdentifySystem, Lsn, ReplicationClient, ReplicationMessage, ReplicationSlot,
     StandbyStatusUpdate, StreamControl, TimelineHistory,
 };
+pub use transaction::Transaction;
 pub use value::{BinaryValue, FormatCode, Interval, Value};

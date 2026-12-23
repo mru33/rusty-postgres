@@ -18,9 +18,9 @@ use crate::oid::Oid;
 pub const CATALOG_META_FILE: &str = "catalog.meta";
 
 const MAGIC: [u8; 8] = *b"RYCATLG1";
-const VERSION: u16 = 1;
-const HEADER_SIZE: usize = 32;
-const CRC_OFFSET: usize = 28;
+const VERSION: u16 = 2;
+const HEADER_SIZE: usize = 40;
+const CRC_OFFSET: usize = 36;
 
 /// Durable catalog-wide counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,10 @@ pub struct CatalogMeta {
     pub next_oid: Oid,
     /// Next transaction id.
     pub next_xid: u32,
+    /// LSN of the last catalog WAL record reflected in this header.
+    ///
+    /// A value of zero means no catalog WAL record has been applied.
+    pub applied_lsn: u64,
 }
 
 impl CatalogMeta {
@@ -40,6 +44,7 @@ impl CatalogMeta {
             generation: 0,
             next_oid,
             next_xid,
+            applied_lsn: 0,
         }
     }
 
@@ -51,6 +56,7 @@ impl CatalogMeta {
         bytes[12..20].copy_from_slice(&self.generation.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.next_oid.value().to_le_bytes());
         bytes[24..28].copy_from_slice(&self.next_xid.to_le_bytes());
+        bytes[28..36].copy_from_slice(&self.applied_lsn.to_le_bytes());
         let crc = crc32c(&bytes[..CRC_OFFSET]);
         bytes[CRC_OFFSET..HEADER_SIZE].copy_from_slice(&crc.to_le_bytes());
         bytes
@@ -78,7 +84,7 @@ impl CatalogMeta {
                 "unsupported catalog header version {version}"
             )));
         }
-        let stored_crc = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        let stored_crc = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
         let computed = crc32c(&bytes[..CRC_OFFSET]);
         if stored_crc != computed {
             return Err(CatalogError::Corrupt(format!(
@@ -104,10 +110,16 @@ impl CatalogMeta {
                 .try_into()
                 .map_err(|_| CatalogError::Corrupt("short next-xid field".into()))?,
         );
+        let applied_lsn = u64::from_le_bytes(
+            bytes[28..36]
+                .try_into()
+                .map_err(|_| CatalogError::Corrupt("short applied-lsn field".into()))?,
+        );
         Ok(Self {
             generation,
             next_oid,
             next_xid,
+            applied_lsn,
         })
     }
 }
@@ -159,6 +171,7 @@ mod tests {
             generation: 42,
             next_oid: Oid::new(16_500),
             next_xid: 7,
+            applied_lsn: 987_654,
         };
         assert_eq!(CatalogMeta::decode(&meta.encode()).unwrap(), meta);
     }

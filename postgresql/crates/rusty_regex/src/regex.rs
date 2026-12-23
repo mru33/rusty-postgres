@@ -189,7 +189,7 @@ impl Regex {
         }
         let chars: Vec<char> = haystack.chars().collect();
         let offsets = byte_offsets(&chars);
-        let caps = self.find_chars(&chars, 0)?;
+        let caps = self.capture_chars(&chars, 0)?;
         let slots = (0..=self.groups)
             .map(|group| {
                 let (start, end) = (caps[2 * group], caps[2 * group + 1]);
@@ -246,6 +246,10 @@ impl Regex {
 
     fn find_chars(&self, chars: &[char], start: usize) -> Option<Vec<usize>> {
         pike::find(&self.program, chars, start)
+    }
+
+    fn capture_chars(&self, chars: &[char], start: usize) -> Option<Vec<usize>> {
+        pike::captures(&self.program, chars, start)
     }
 }
 

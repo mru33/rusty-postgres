@@ -1,12 +1,14 @@
 //! Output formatting settings and helpers.
 //!
-//! This module provides date/time output styles, interval styles, UTC-offset
-//! time zone display, float output precision, and bytea rendering. No time
-//! zone database is used: [`TimeZone`] only renders a fixed UTC offset.
-
-use std::fmt;
+//! This module provides date/time output styles, interval styles, time zone
+//! display, float output precision, and bytea rendering.
 
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+
+pub use crate::timezone::TimeZone;
+
+/// Seconds between 1970-01-01 and 2000-01-01.
+const POSTGRES_EPOCH_UNIX_SECONDS: i64 = 946_684_800;
 
 /// Date output style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -46,53 +48,6 @@ pub enum IntervalStyle {
     Iso8601,
     /// SQL standard style.
     SqlStandard,
-}
-
-/// A fixed UTC offset used for display.
-///
-/// The offset is in seconds east of UTC. This is display-only; there is no
-/// time zone database or daylight-saving conversion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TimeZone {
-    offset_seconds: i32,
-}
-
-impl TimeZone {
-    /// UTC (`+00`).
-    pub const UTC: Self = Self { offset_seconds: 0 };
-
-    /// Creates a fixed offset in seconds east of UTC.
-    pub const fn from_offset_seconds(offset_seconds: i32) -> Self {
-        Self { offset_seconds }
-    }
-
-    /// Returns the offset in seconds east of UTC.
-    pub const fn offset_seconds(self) -> i32 {
-        self.offset_seconds
-    }
-
-    /// Returns the PostgreSQL-style offset text.
-    pub fn offset_text(self) -> String {
-        let total = self.offset_seconds;
-        let sign = if total < 0 { '-' } else { '+' };
-        let absolute = total.unsigned_abs();
-        let hours = absolute / 3600;
-        let minutes = absolute % 3600 / 60;
-        let seconds = absolute % 60;
-        if seconds != 0 {
-            format!("{sign}{hours:02}:{minutes:02}:{seconds:02}")
-        } else if minutes != 0 {
-            format!("{sign}{hours:02}:{minutes:02}")
-        } else {
-            format!("{sign}{hours:02}")
-        }
-    }
-}
-
-impl fmt::Display for TimeZone {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.offset_text())
-    }
 }
 
 /// Bytea output format.
@@ -153,17 +108,19 @@ pub fn format_timestamp(value: Timestamp, style: DateStyle, order: DateOrder) ->
     }
 }
 
-/// Formats a timestamp with time zone, appending the fixed UTC offset.
+/// Formats a timestamp with time zone, appending the zone abbreviation or
+/// fixed offset at that instant.
 pub fn format_timestamp_tz(
     value: TimestampTz,
     style: DateStyle,
     order: DateOrder,
     zone: TimeZone,
 ) -> String {
+    let epoch_seconds = value.micros().div_euclid(1_000_000) + POSTGRES_EPOCH_UNIX_SECONDS;
     format!(
         "{} {}",
         format_timestamp(value.as_timestamp(), style, order),
-        zone.offset_text()
+        zone.abbreviation_at(epoch_seconds)
     )
 }
 

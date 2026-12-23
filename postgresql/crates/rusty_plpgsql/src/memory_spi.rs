@@ -829,5 +829,6 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
         Statement::Empty(_) => "empty",
+        _ => "utility",
     }
 }

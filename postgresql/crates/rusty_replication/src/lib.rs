@@ -34,6 +34,7 @@ pub mod error;
 pub mod logical_client;
 pub mod logical_decoder;
 pub mod logical_sender;
+pub mod parallel_apply;
 pub mod pgoutput;
 pub mod protocol;
 pub mod publication;
@@ -59,6 +60,10 @@ pub use logical_decoder::{
 };
 pub use logical_sender::{
     LogicalSenderConfig, LogicalStreamBatch, LogicalWalSender, SlotMaintenance,
+};
+pub use parallel_apply::{
+    ApplyTransaction, DependencyKey, ParallelApply, ParallelApplyConfig, ParallelApplyHandle,
+    ParallelApplySink, ParallelApplyStats,
 };
 pub use pgoutput::{
     OldTuple, PgOutputMessage, RelationColumn, RelationMessage, TupleColumn, TupleData,

@@ -192,14 +192,14 @@ pub fn waldump_to<W: Write>(
 mod tests {
     use rusty_storage::Page;
 
-    use super::{format_record, format_record_decoded, rmid_name, waldump};
-    use crate::commit_ts::CommitTimestampRecord;
+    use super::{format_record, format_record_decoded, rmid_name, waldump, waldump_decoded};
+    use crate::commit_ts::{CommitTimestampRecord, XACT_COMMIT};
     use crate::fpi::{FPI_IMAGE, FPI_RMID, FullPageImage};
     use crate::lsn::Lsn;
     use crate::record::WalRecord;
     use crate::test_support::TempDir;
     use crate::timeline::TimelineId;
-    use crate::two_phase::{TwoPhaseKind, TwoPhaseRecord};
+    use crate::two_phase::{TwoPhaseKind, TwoPhaseRecord, XACT_RMID};
     use crate::wal_records::{HEAP_INSERT, HeapRecord, LogicalRecord};
     use crate::writer::{WalConfig, WalWriter};
 
@@ -333,5 +333,28 @@ mod tests {
             line.contains(&format!("encoded_len={}", image.encoded_len())),
             "{line}"
         );
+    }
+
+    #[test]
+    fn decoded_waldump_reads_commit_timestamp_from_wal() {
+        let dir = TempDir::new("waldump_decoded");
+        let mut writer = WalWriter::create(dir.path(), WalConfig::new(1024)).unwrap();
+        let timestamp = CommitTimestampRecord::new(1234);
+        writer
+            .append(8, XACT_RMID, XACT_COMMIT, &timestamp.encode())
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let text = waldump_decoded(
+            dir.path(),
+            TimelineId::FIRST,
+            1024,
+            Lsn::ZERO,
+            Lsn::new(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("rm=XACT"), "{text}");
+        assert!(text.contains("xact=commit timestamp=1234"), "{text}");
     }
 }

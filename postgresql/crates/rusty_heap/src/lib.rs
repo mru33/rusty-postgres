@@ -42,12 +42,15 @@ mod test_support;
 pub use error::HeapError;
 pub use fsm::FreeSpaceMap;
 pub use heap::{
-    ColumnStats, HeapTable, IndexMaintenance, NoIndexMaintenance, ScanOptions, ScanTuple,
-    TableStats, Tid,
+    ColumnStats, HeapStats, HeapTable, IndexMaintenance, IndexStats, IndexStatsSource,
+    NoIndexMaintenance, PAGE_FLAG_ALL_VISIBLE, PageCompressionRatio, PageStats, RelationSizes,
+    ScanOptions, ScanTuple, TableStats, Tid, render_space_report,
 };
 pub use rusty_mvcc::VacuumStats;
-pub use store::{PageStore, fork_path};
-pub use toast::{Compression, ToastRelation, ToastVacuumStats};
+pub use store::{
+    COMPRESSED_PAGE_HEADER_SIZE, COMPRESSED_PAGE_MAGIC, PageCompression, PageStore, fork_path,
+};
+pub use toast::{Compression, ToastRelation, ToastStats, ToastVacuumStats};
 pub use tuple::{
     COMPRESSED_LENGTH_FLAG, EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, INVALID_CTID_BLOCK,
     LENGTH_MASK, MAX_ATTRIBUTES, MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, TUPLE_VERSION,

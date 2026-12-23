@@ -8,3 +8,7 @@ description = "Benchmark and storage-size harness for Rusty PostgreSQL."
 
 [dependencies]
 rusty_client = { path = "../rusty_client" }
+rusty_sql = { path = "../rusty_sql" }
+
+[dev-dependencies]
+rusty_sql = { path = "../rusty_sql" }

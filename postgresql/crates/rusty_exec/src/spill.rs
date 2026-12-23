@@ -245,6 +245,13 @@ fn encode_datum(value: &Datum, out: &mut Vec<u8>) {
             encode_text(&value.to_string(), out);
         }
         Datum::Range(_) | Datum::Multirange(_) => out.push(22),
+        other => {
+            out.push(255);
+            out.extend_from_slice(&other.type_oid().to_le_bytes());
+            let bytes = rusty_types::typeio::TypeIo::to_binary(other)
+                .unwrap_or_else(|_| other.to_string().into_bytes());
+            encode_bytes(&bytes, out);
+        }
     }
 }
 
@@ -297,6 +304,12 @@ fn decode_datum(cursor: &mut Cursor<&[u8]>) -> io::Result<Datum> {
         25 => Datum::TsQuery(read_text(cursor)?.parse().map_err(invalid)?),
         26 => Datum::Money(Money::from_cents(i64::from_le_bytes(read_array(cursor)?))),
         27 => Datum::Xml(Xml::parse(&read_text(cursor)?).map_err(invalid)?),
+        255 => {
+            let oid = u32::from_le_bytes(read_array(cursor)?);
+            let bytes = read_bytes(cursor)?;
+            rusty_types::typeio::TypeIo::from_binary(oid, &bytes)
+                .unwrap_or_else(|_| Datum::Text(String::from_utf8_lossy(&bytes).into_owned()))
+        }
         28 => Datum::JsonPath(read_text(cursor)?.parse().map_err(invalid)?),
         22 => {
             return Err(io::Error::new(

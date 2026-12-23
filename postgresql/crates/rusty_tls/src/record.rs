@@ -457,9 +457,11 @@ mod tests {
 
     #[test]
     fn key_update_makes_old_records_unreadable() {
-        let traffic =
-            TrafficSecret::from_secret(crate::crypto_provider::default_provider(), [5u8; 32])
-                .expect("traffic");
+        let traffic = TrafficSecret::from_secret(
+            crate::crypto_provider::default_provider(),
+            [5u8; 32].to_vec(),
+        )
+        .expect("traffic");
         let mut sender = RecordKeys::from_traffic(&traffic).expect("keys");
         let record = sender
             .encrypt(ContentType::ApplicationData, b"before update")

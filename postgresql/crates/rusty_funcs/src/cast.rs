@@ -1,6 +1,7 @@
 //! Explicit casts between the core [`Datum`] types.
 
 use rusty_types::TypeError;
+use rusty_types::catalog::{PgLsn, Xid8};
 use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::money::Money;
@@ -8,8 +9,9 @@ use rusty_types::network::{Cidr, Inet, MacAddr};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
-    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XML,
+    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_PG_LSN,
+    OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -65,6 +67,8 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_JSON | OID_JSONB => to_json(value, target_oid),
         OID_BYTEA => to_bytea(value),
         OID_TEXT_ARRAY => to_text_array(value),
+        OID_PG_LSN => to_pg_lsn(value),
+        OID_XID8 => to_xid8(value),
         OID_UUID => to_uuid(value),
         OID_INET => to_inet(value),
         OID_CIDR => to_cidr(value),
@@ -470,6 +474,29 @@ fn to_macaddr(value: &Datum) -> Result<Datum, FuncError> {
             .map(Datum::MacAddr)
             .map_err(|_| invalid_text("macaddr", text)),
         other => Err(undefined_cast(other, OID_MACADDR)),
+    }
+}
+
+/// Converts a value to `pg_lsn`.
+fn to_pg_lsn(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::PgLsn(lsn) => Ok(Datum::PgLsn(*lsn)),
+        Datum::Text(text) => PgLsn::parse(text)
+            .map(Datum::PgLsn)
+            .map_err(|_| invalid_text("pg_lsn", text)),
+        other => Err(undefined_cast(other, OID_PG_LSN)),
+    }
+}
+
+/// Converts a value to `xid8`.
+fn to_xid8(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Xid8(xid) => Ok(Datum::Xid8(*xid)),
+        Datum::Text(text) => text
+            .parse::<Xid8>()
+            .map(Datum::Xid8)
+            .map_err(|_| invalid_text("xid8", text)),
+        other => Err(undefined_cast(other, OID_XID8)),
     }
 }
 

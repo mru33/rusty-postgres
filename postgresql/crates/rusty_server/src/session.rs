@@ -208,6 +208,14 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     loop {
         let message = match read_frontend_message(&mut transport) {
             Ok(message) => message,
+            Err(PgWireError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                let protocol = DbError::protocol_violation(error.to_string());
+                let _ = transport.write_all(&error_response(&protocol.to_fields()));
+                skip_to_sync(&mut transport);
+                let _ = transport.write_all(&ready_for_query(session.state.tx_status));
+                let _ = transport.flush();
+                continue;
+            }
             Err(PgWireError::Io(error)) => {
                 if error.kind() != std::io::ErrorKind::UnexpectedEof {
                     eprintln!("[rusty_server] connection read error: {error}");
@@ -226,8 +234,10 @@ pub fn run<Stream: Read + Write + Send + 'static>(
             Err(PgWireError::Protocol(reason)) => {
                 let error = DbError::protocol_violation(reason);
                 let _ = transport.write_all(&error_response(&error.to_fields()));
+                skip_to_sync(&mut transport);
+                let _ = transport.write_all(&ready_for_query(session.state.tx_status));
                 let _ = transport.flush();
-                break;
+                continue;
             }
             Err(PgWireError::InvalidUtf8) => {
                 let error = DbError::new("22021", "invalid UTF-8 in protocol message");
@@ -378,6 +388,20 @@ struct Portal {
 }
 
 /// Decoded `Bind` payload.
+/// Discards frontend messages up to and including the next `Sync`.
+///
+/// Used after an extended-protocol error so the connection stays in a known
+/// state, matching PostgreSQL.
+fn skip_to_sync(transport: &mut impl std::io::Read) {
+    for _ in 0..256 {
+        match read_frontend_message(&mut *transport) {
+            Ok(FrontendMessage::Sync) | Ok(FrontendMessage::Terminate) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[allow(dead_code)]
 struct BindData {
     portal: String,
     statement: String,
@@ -425,23 +449,23 @@ impl Session {
         match message {
             FrontendMessage::Terminate => return true,
             FrontendMessage::Query(sql) => self.handle_query(&sql, out),
-            FrontendMessage::Parse {
-                name,
-                query,
-                parameter_types,
-            } => self.handle_parse(&name, &query, &parameter_types, out),
-            FrontendMessage::Bind { payload } => self.handle_bind(&payload, out),
-            FrontendMessage::Describe { target, name } => self.handle_describe(target, &name, out),
-            FrontendMessage::Execute { portal, max_rows } => {
-                self.handle_execute(&portal, max_rows, out);
+            FrontendMessage::Parse(message) => {
+                self.handle_parse(&message.name, &message.query, &message.parameter_types, out);
             }
-            FrontendMessage::Close { target, name } => {
-                match target {
+            FrontendMessage::Bind(message) => self.handle_bind(message, out),
+            FrontendMessage::Describe(message) => {
+                self.handle_describe(message.target, &message.name, out);
+            }
+            FrontendMessage::Execute(message) => {
+                self.handle_execute(&message.portal, message.max_rows, out);
+            }
+            FrontendMessage::Close(message) => {
+                match message.target {
                     StatementTarget::Statement => {
-                        self.prepared.remove(&name);
+                        self.prepared.remove(&message.name);
                     }
                     StatementTarget::Portal => {
-                        self.portals.remove(&name);
+                        self.portals.remove(&message.name);
                     }
                 }
                 out.extend(close_complete());
@@ -718,15 +742,14 @@ impl Session {
         Ok(())
     }
 
-    fn handle_bind(&mut self, payload: &[u8], out: &mut Vec<u8>) {
-        match self.do_bind(payload) {
+    fn handle_bind(&mut self, bind: rusty_pgwire::BindMessage, out: &mut Vec<u8>) {
+        match self.do_bind(bind) {
             Ok(()) => out.extend(bind_complete()),
             Err(error) => self.extended_failure(out, &error),
         }
     }
 
-    fn do_bind(&mut self, payload: &[u8]) -> Result<(), DbError> {
-        let bind = decode_bind(payload)?;
+    fn do_bind(&mut self, bind: rusty_pgwire::BindMessage) -> Result<(), DbError> {
         let prepared = self.prepared.get(&bind.statement).ok_or_else(|| {
             DbError::new(
                 sqlstate::INVALID_SQL_STATEMENT_NAME,
@@ -1186,6 +1209,7 @@ fn parse_error(sql: &str, error: &ParseError) -> DbError {
 }
 
 /// Decodes a `Bind` message payload.
+#[allow(dead_code)]
 fn decode_bind(payload: &[u8]) -> Result<BindData, DbError> {
     let mut reader = PayloadReader::new(payload);
     let portal = reader.cstring()?;
@@ -1241,10 +1265,12 @@ fn decode_bind(payload: &[u8]) -> Result<BindData, DbError> {
 }
 
 /// A bounds-checked cursor over a frontend message payload.
+#[allow(dead_code)]
 struct PayloadReader<'a> {
     data: &'a [u8],
 }
 
+#[allow(dead_code)]
 impl<'a> PayloadReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data }

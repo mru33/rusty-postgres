@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 
 use rusty_funcs::Registry;
 use rusty_planner::plan::{
-    AppendPlan, CreateTablePlan, Plan, PlanColumn, SetOpPlan, SubqueryScan, Unique, WindowAggPlan,
+    AppendPlan, CreateTablePlan, PlanColumn, SetOpPlan, SubqueryScan, Unique, WindowAggPlan,
 };
 use rusty_planner::query::SetOperationKind;
 use rusty_types::datum::Datum;
@@ -868,36 +868,6 @@ pub(crate) fn gather(schema: Vec<PlanColumn>, inputs: Vec<Box<dyn ExecNode>>) ->
         inputs,
         position: 0,
     })
-}
-
-// ---------------------------------------------------------------------------
-// LockRows
-// ---------------------------------------------------------------------------
-
-/// Row-locking stub.
-///
-/// `SELECT ... FOR UPDATE` needs to lock heap tuples through the storage layer,
-/// which the executor does not do. The node fails with SQLSTATE `0A000`
-/// (`feature_not_supported`) instead of silently returning unlocked rows.
-pub(crate) struct LockRowsNode;
-
-impl ExecNode for LockRowsNode {
-    fn schema(&self) -> &[PlanColumn] {
-        &[]
-    }
-
-    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
-        Some(Err(ExecError::Unsupported(
-            "row locking (FOR UPDATE) requires heap integration".into(),
-        )))
-    }
-}
-
-/// Returns the row-locking stub after validating the input plan.
-pub(crate) fn lock_rows(compiler: &Compiler, input: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
-    let compiled = compiler.compile_plan(input)?;
-    drop(compiled);
-    Ok(Box::new(LockRowsNode))
 }
 
 // ---------------------------------------------------------------------------

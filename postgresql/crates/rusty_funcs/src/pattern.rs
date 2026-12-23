@@ -134,6 +134,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "regexp_split_to_table",
+        match_args,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_split_to_table,
+    )?;
+    scalar(
+        registry,
+        "regexp_split_to_table",
+        match_flags,
+        OID_TEXT_ARRAY,
+        true,
+        regexp_split_to_table_flags,
+    )?;
+    scalar(
+        registry,
         "substring",
         text_text,
         OID_TEXT,
@@ -581,6 +597,20 @@ fn regexp_split_to_array(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `regexp_split_to_array(text, pattern, flags)`.
 fn regexp_split_to_array_flags(args: &[Datum]) -> Result<Datum, FuncError> {
+    let flags = parse_flags(text_arg(args, 2)?)?;
+    split_impl(args, flags)
+}
+
+/// `regexp_split_to_table(text, pattern)`.
+///
+/// The registry has no row protocol, so the split parts are returned as a
+/// `text[]`.
+fn regexp_split_to_table(args: &[Datum]) -> Result<Datum, FuncError> {
+    split_impl(args, RegexFlags::default())
+}
+
+/// `regexp_split_to_table(text, pattern, flags)`.
+fn regexp_split_to_table_flags(args: &[Datum]) -> Result<Datum, FuncError> {
     let flags = parse_flags(text_arg(args, 2)?)?;
     split_impl(args, flags)
 }

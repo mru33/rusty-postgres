@@ -7,6 +7,8 @@ use rusty_bench::analytical::{self, AnalyticalReport};
 use rusty_bench::cli::{self, Command, Invocation, OutputFormat, Parsed};
 use rusty_bench::compare;
 use rusty_bench::generate;
+use rusty_bench::queries::{TpchParams, validate_with_rusty_sql};
+use rusty_bench::query_runner::{self, QueryRunConfig};
 use rusty_bench::runner;
 use rusty_bench::selfbench;
 use rusty_bench::storage;
@@ -98,6 +100,44 @@ fn execute(invocation: Invocation) -> Result<(), BenchError> {
                     return Err(BenchError::Config(
                         "--csv is only supported for clickbench and tpch query results".to_owned(),
                     ));
+                }
+            }
+        }
+        Command::Queries(config) => {
+            if config.validate {
+                let report = validate_with_rusty_sql();
+                if !report.is_valid() {
+                    return Err(BenchError::Config(report.errors.join("; ")));
+                }
+                println!(
+                    "validated {} TPC-H templates and {} ClickBench queries",
+                    report.tpch, report.clickbench
+                );
+            } else {
+                let dsn = config
+                    .dsn
+                    .ok_or_else(|| BenchError::Config("queries requires --dsn".to_owned()))?;
+                let (set, queries) = match config.set {
+                    cli::QuerySetKind::Tpch => (
+                        "tpch",
+                        query_runner::tpch_named_queries(&TpchParams::default())?,
+                    ),
+                    cli::QuerySetKind::ClickBench => {
+                        ("clickbench", query_runner::clickbench_named_queries())
+                    }
+                };
+                let run_config = QueryRunConfig {
+                    set: set.to_owned(),
+                    dsn,
+                    compare: config.compare,
+                    queries,
+                    timeout: config.timeout,
+                };
+                let report = query_runner::run_query_set(&run_config)?;
+                match output {
+                    OutputFormat::Json => println!("{}", report.render_json()),
+                    OutputFormat::Table => print!("{}", report.render_table()),
+                    OutputFormat::Csv => print!("{}", report.render_csv()),
                 }
             }
         }

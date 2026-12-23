@@ -83,6 +83,7 @@ mod error;
 mod exec;
 mod expr;
 mod index;
+mod lock;
 mod memory;
 mod metrics;
 mod operators;
@@ -95,6 +96,7 @@ mod vector;
 pub use error::ExecError;
 pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
 pub use index::{InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap};
+pub use lock::{InMemoryLockManager, LockManager, LockMode, LockOutcome, LockWaitPolicy};
 pub use metrics::{AnalyzedPlan, NodeMetrics};
 pub use operators::window::{
     FrameBound, FrameExclusion, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,

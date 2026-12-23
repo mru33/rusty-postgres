@@ -11,7 +11,7 @@ use rusty_storage::page::{PAGE_SIZE, Page};
 use rusty_types::oid::{OID_BYTEA, OID_INVALID};
 
 use crate::am::IndexKind;
-use crate::amcheck::CheckReport;
+use crate::amcheck::{CheckError, CheckReport};
 use crate::error::IndexError;
 use crate::key::{KeyComparator, OrdComparator};
 use crate::layout::{
@@ -30,6 +30,9 @@ use crate::tid::Tid;
 /// always holds enough entries for a balanced tree. This constant applies the
 /// same idea to our leaf payload (`key + tid`) and internal downlinks.
 pub const MAX_KEY_SIZE: usize = 2700;
+
+/// Maximum number of independent errors one amcheck pass records.
+const AMCHECK_BUDGET: usize = 64;
 
 /// One entry produced by an index-only scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1063,127 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(outcome.deleted)
     }
 
+    /// Removes every entry whose tuple identifier is in `dead_tids`.
+    ///
+    /// Dead entries are deleted from leaf posting lists, empty postings and
+    /// line pointers disappear, fully empty pages are returned to the free
+    /// list, empty parents are pruned and the root collapses when it has one
+    /// child. Returns the number of removed entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] on page or I/O
+    /// errors.
+    pub fn vacuum(&mut self, dead_tids: &BTreeSet<u64>) -> Result<u64, IndexError> {
+        if dead_tids.is_empty() {
+            return Ok(0);
+        }
+        let end = vec![0xFFu8; MAX_KEY_SIZE];
+        let entries: Vec<(Vec<u8>, Tid)> = self.range(&[], &end)?.collect::<Result<Vec<_>, _>>()?;
+        let mut removed = 0u64;
+        for (key, tid) in entries {
+            if dead_tids.contains(&tid.raw()) && self.delete(&key, tid)? {
+                removed += 1;
+            }
+        }
+        let empty = self.prune_empty_at(self.meta.root, self.meta.level as u16)?;
+        if empty {
+            let root = self.meta.root;
+            let mut page = Page::new();
+            layout::init_empty(&mut page, &PageHeader::new(PageKind::Leaf, 0))?;
+            self.store.write(root, &mut page)?;
+            self.meta.level = 0;
+        } else {
+            self.collapse_root_links()?;
+        }
+        write_meta(&mut self.store, &self.meta)?;
+        Ok(removed)
+    }
+
+    fn prune_empty_at(&mut self, block: u32, level: u16) -> Result<bool, IndexError> {
+        let mut page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        match header.kind {
+            PageKind::Leaf => {
+                if layout::read_leaf_postings(&page)?.is_empty() {
+                    self.unlink_page(block, &header)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            PageKind::Internal => {
+                let mut entries = layout::read_internal_entries(&page)?;
+                let child_level = level.checked_sub(1).ok_or_else(|| {
+                    IndexError::Corrupt(format!("internal page {block} is at level 0"))
+                })?;
+                let mut position = 0usize;
+                while position < entries.len() {
+                    let child = entries[position].child;
+                    if self.prune_empty_at(child, child_level)? {
+                        self.free_block(child)?;
+                        entries.remove(position);
+                    } else {
+                        position += 1;
+                    }
+                }
+                if entries.is_empty() {
+                    self.unlink_page(block, &header)?;
+                    return Ok(true);
+                }
+                let items: Vec<Vec<u8>> = entries
+                    .iter()
+                    .map(|entry| layout::encode_internal(entry.child, &entry.high))
+                    .collect();
+                layout::rebuild(&mut page, &header, &items)?;
+                self.store.write(block, &mut page)?;
+                Ok(false)
+            }
+            PageKind::Free => Err(IndexError::Corrupt(format!(
+                "prune reached free page {block}"
+            ))),
+        }
+    }
+
+    fn unlink_page(&mut self, block: u32, header: &PageHeader) -> Result<(), IndexError> {
+        if header.left != INVALID_BLOCK {
+            let mut page = self.store.read(header.left)?;
+            let mut left = layout::read_header(&page)?;
+            left.right = header.right;
+            layout::write_header(&mut page, &left)?;
+            self.store.write(header.left, &mut page)?;
+        }
+        if header.right != INVALID_BLOCK {
+            let mut page = self.store.read(header.right)?;
+            let mut right = layout::read_header(&page)?;
+            right.left = header.left;
+            layout::write_header(&mut page, &right)?;
+            self.store.write(header.right, &mut page)?;
+        }
+        let _ = block;
+        Ok(())
+    }
+
+    fn collapse_root_links(&mut self) -> Result<(), IndexError> {
+        while self.meta.level > 0 {
+            let page = self.store.read(self.meta.root)?;
+            let header = layout::read_header(&page)?;
+            if header.kind != PageKind::Internal {
+                break;
+            }
+            let entries = layout::read_internal_entries(&page)?;
+            if entries.len() != 1 {
+                break;
+            }
+            let child = entries[0].child;
+            let root = self.meta.root;
+            self.free_block(root)?;
+            self.meta.root = child;
+            self.meta.level -= 1;
+        }
+        Ok(())
+    }
+
     fn delete_at(&mut self, block: u32, key: &[u8], tid: Tid) -> Result<DeleteOutcome, IndexError> {
         let page = self.store.read(block)?;
         let header = layout::read_header(&page)?;
@@ -1714,24 +1838,511 @@ impl<C: KeyComparator> BTreeIndex<C> {
         self.bt_check(true)
     }
 
-    fn bt_check(&mut self, _parent: bool) -> CheckReport {
+    fn bt_check(&mut self, parent: bool) -> CheckReport {
         let pages = u64::from(self.store.nblocks());
         let entries = self.len().unwrap_or(0);
         let mut report = CheckReport::new(pages, entries);
         if self.meta.build_state != BuildState::Valid {
-            report.push(crate::amcheck::CheckError::new(
+            Self::amcheck_push(
+                &mut report,
                 None,
                 None,
                 format!(
                     "index build state is {} instead of valid",
                     self.meta.build_state.as_str()
                 ),
-            ));
+            );
         }
-        if let Err(error) = self.check() {
-            report.push_error(error);
+        match read_meta(&mut self.store) {
+            Ok(on_disk) => {
+                if on_disk.root != self.meta.root {
+                    Self::amcheck_push(
+                        &mut report,
+                        Some(self.meta.root),
+                        None,
+                        "metapage root differs from in-memory metadata",
+                    );
+                }
+                if on_disk.level != self.meta.level {
+                    Self::amcheck_push(
+                        &mut report,
+                        Some(self.meta.root),
+                        None,
+                        "metapage level differs from in-memory metadata",
+                    );
+                }
+                if on_disk.flags != self.meta.flags {
+                    Self::amcheck_push(
+                        &mut report,
+                        None,
+                        None,
+                        "metapage flags differ from in-memory metadata",
+                    );
+                }
+                if on_disk.free_head != self.meta.free_head {
+                    Self::amcheck_push(
+                        &mut report,
+                        Some(on_disk.free_head),
+                        None,
+                        "metapage free-list head differs from in-memory metadata",
+                    );
+                }
+                if on_disk.build_state != self.meta.build_state {
+                    Self::amcheck_push(
+                        &mut report,
+                        None,
+                        None,
+                        format!(
+                            "metapage build state is {} but memory has {}",
+                            on_disk.build_state.as_str(),
+                            self.meta.build_state.as_str()
+                        ),
+                    );
+                }
+            }
+            Err(error) => Self::amcheck_push(&mut report, None, None, format!("{error}")),
+        }
+
+        let root = self.meta.root;
+        if root == INVALID_BLOCK || root >= self.store.nblocks() {
+            Self::amcheck_push(
+                &mut report,
+                Some(root),
+                None,
+                format!(
+                    "root {root} is outside the {}-block relation",
+                    self.store.nblocks()
+                ),
+            );
+            return report;
+        }
+        let mut visited = BTreeSet::new();
+        let mut leaves = Vec::new();
+        self.bt_check_node(
+            root,
+            self.meta.level as u16,
+            parent,
+            &mut visited,
+            &mut leaves,
+            &mut report,
+        );
+        self.bt_check_leaf_chain(&leaves, &mut report);
+        let free = self.bt_check_free_list(&mut report);
+        for block in 1..self.store.nblocks() {
+            if visited.contains(&block) || free.contains(&block) {
+                continue;
+            }
+            let message = match self.store.read(block) {
+                Ok(page) => match layout::read_header(&page) {
+                    Ok(header) if header.kind == PageKind::Free => {
+                        "free block is not on the free list".to_string()
+                    }
+                    Ok(_) => "block is not reachable from the root".to_string(),
+                    Err(error) => format!("{error}"),
+                },
+                Err(error) => format!("{error}"),
+            };
+            Self::amcheck_push(&mut report, Some(block), None, message);
+            if report.errors.len() >= AMCHECK_BUDGET {
+                break;
+            }
         }
         report
+    }
+
+    fn amcheck_push(
+        report: &mut CheckReport,
+        block: Option<u32>,
+        item: Option<u32>,
+        message: impl Into<String>,
+    ) {
+        if report.errors.len() < AMCHECK_BUDGET {
+            report.push(CheckError::new(block, item, message));
+        }
+    }
+
+    fn bt_check_node(
+        &mut self,
+        block: u32,
+        expected_level: u16,
+        parent: bool,
+        visited: &mut BTreeSet<u32>,
+        leaves: &mut Vec<u32>,
+        report: &mut CheckReport,
+    ) -> Option<Separator> {
+        if report.errors.len() >= AMCHECK_BUDGET {
+            return None;
+        }
+        if block >= self.store.nblocks() {
+            Self::amcheck_push(
+                report,
+                Some(block),
+                None,
+                "child block is outside the relation",
+            );
+            return None;
+        }
+        if !visited.insert(block) {
+            Self::amcheck_push(
+                report,
+                Some(block),
+                None,
+                "block is reachable more than once (cycle or shared child)",
+            );
+            return None;
+        }
+        let page = match self.store.read(block) {
+            Ok(page) => page,
+            Err(error) => {
+                Self::amcheck_push(report, Some(block), None, format!("{error}"));
+                return None;
+            }
+        };
+        let header = match layout::read_header(&page) {
+            Ok(header) => header,
+            Err(error) => {
+                Self::amcheck_push(report, Some(block), None, format!("{error}"));
+                return None;
+            }
+        };
+        if header.level != expected_level {
+            Self::amcheck_push(
+                report,
+                Some(block),
+                None,
+                format!(
+                    "block has level {} but {expected_level} was expected",
+                    header.level
+                ),
+            );
+        }
+        if page.item_count() as u32 != header.nentries {
+            Self::amcheck_push(
+                report,
+                Some(block),
+                None,
+                format!(
+                    "block has {} items but its header claims {}",
+                    page.item_count(),
+                    header.nentries
+                ),
+            );
+        }
+        match header.kind {
+            PageKind::Leaf => {
+                leaves.push(block);
+                let postings = match layout::read_leaf_postings(&page) {
+                    Ok(postings) => postings,
+                    Err(IndexError::Corrupt(message)) => {
+                        Self::amcheck_push(report, Some(block), None, message);
+                        return None;
+                    }
+                    Err(other) => {
+                        Self::amcheck_push(report, Some(block), None, format!("{other}"));
+                        return None;
+                    }
+                };
+                let mut previous: Option<Vec<u8>> = None;
+                for posting in &postings {
+                    if posting.key.len() > MAX_KEY_SIZE {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            format!("holds a {}-byte key", posting.key.len()),
+                        );
+                    }
+                    if posting.tids.is_empty() {
+                        Self::amcheck_push(report, Some(block), None, "has an empty posting list");
+                    }
+                    if posting.tids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            "posting tuple identifiers are not strictly increasing",
+                        );
+                    }
+                    if self.meta.unique() && posting.tids.len() > 1 {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            "unique index has several tuple identifiers for one key",
+                        );
+                    }
+                    if posting.payloads.len() != posting.tids.len() {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            "posting payload count does not match its tuple identifiers",
+                        );
+                    }
+                    for payload in posting.payloads.iter().flatten() {
+                        if payload.len() > MAX_KEY_SIZE {
+                            Self::amcheck_push(
+                                report,
+                                Some(block),
+                                None,
+                                format!("holds a {}-byte payload", payload.len()),
+                            );
+                        }
+                    }
+                    if let Some(previous_key) = &previous {
+                        match C::compare(previous_key, &posting.key) {
+                            std::cmp::Ordering::Greater => {
+                                Self::amcheck_push(
+                                    report,
+                                    Some(block),
+                                    None,
+                                    "keys are out of order",
+                                );
+                            }
+                            std::cmp::Ordering::Equal => {
+                                Self::amcheck_push(
+                                    report,
+                                    Some(block),
+                                    None,
+                                    "stores one key more than once",
+                                );
+                            }
+                            std::cmp::Ordering::Less => {}
+                        }
+                    }
+                    previous = Some(posting.key.clone());
+                }
+                Some(last_posting_separator(&postings))
+            }
+            PageKind::Internal => {
+                let entries = match layout::read_internal_entries(&page) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        Self::amcheck_push(report, Some(block), None, format!("{error}"));
+                        return None;
+                    }
+                };
+                if entries.is_empty() {
+                    Self::amcheck_push(report, Some(block), None, "internal page has no downlinks");
+                    return None;
+                }
+                let child_level = match expected_level.checked_sub(1) {
+                    Some(level) => level,
+                    None => {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            "internal page is at level 0",
+                        );
+                        return None;
+                    }
+                };
+                let mut previous: Option<Separator> = None;
+                for entry in &entries {
+                    if entry.high.key.len() > MAX_KEY_SIZE {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            format!("holds a {}-byte downlink key", entry.high.key.len()),
+                        );
+                    }
+                    if let Some(previous_key) = &previous
+                        && compare_separators::<C>(previous_key, &entry.high)
+                            != std::cmp::Ordering::Less
+                    {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            "downlink keys are not strictly increasing",
+                        );
+                    }
+                    previous = Some(entry.high.clone());
+                    let child_high = self.bt_check_node(
+                        entry.child,
+                        child_level,
+                        parent,
+                        visited,
+                        leaves,
+                        report,
+                    );
+                    if parent
+                        && let Some(child_high) = child_high
+                        && compare_separators::<C>(&child_high, &entry.high)
+                            == std::cmp::Ordering::Greater
+                    {
+                        Self::amcheck_push(
+                            report,
+                            Some(block),
+                            None,
+                            format!(
+                                "downlink for child {} is below the child high key",
+                                entry.child
+                            ),
+                        );
+                    }
+                }
+                Some(last_internal_separator(&entries))
+            }
+            PageKind::Free => {
+                Self::amcheck_push(
+                    report,
+                    Some(block),
+                    None,
+                    "block is marked free but reachable from the root",
+                );
+                None
+            }
+        }
+    }
+
+    fn bt_check_leaf_chain(&mut self, leaves: &[u32], report: &mut CheckReport) {
+        if leaves.is_empty() {
+            Self::amcheck_push(report, None, None, "tree has no leaves");
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut previous = INVALID_BLOCK;
+        let mut current = leaves[0];
+        let mut previous_max: Option<Separator> = None;
+        let mut steps = 0u32;
+        while current != INVALID_BLOCK {
+            if steps > self.store.nblocks() {
+                Self::amcheck_push(
+                    report,
+                    Some(current),
+                    None,
+                    "leaf sibling chain contains a cycle",
+                );
+                break;
+            }
+            let page = match self.store.read(current) {
+                Ok(page) => page,
+                Err(error) => {
+                    Self::amcheck_push(report, Some(current), None, format!("{error}"));
+                    break;
+                }
+            };
+            let header = match layout::read_header(&page) {
+                Ok(header) => header,
+                Err(error) => {
+                    Self::amcheck_push(report, Some(current), None, format!("{error}"));
+                    break;
+                }
+            };
+            if header.kind != PageKind::Leaf {
+                Self::amcheck_push(
+                    report,
+                    Some(current),
+                    None,
+                    "block on the leaf chain is not a leaf",
+                );
+                break;
+            }
+            if header.left != previous {
+                Self::amcheck_push(
+                    report,
+                    Some(current),
+                    None,
+                    format!(
+                        "block {current} has left link {} but its predecessor is {previous}",
+                        header.left
+                    ),
+                );
+            }
+            match layout::read_leaf_postings(&page) {
+                Ok(postings) => {
+                    if let Some(first) = postings.first() {
+                        let first = Separator {
+                            key: first.key.clone(),
+                            tid: first.tids[0],
+                        };
+                        if let Some(previous_max) = &previous_max
+                            && compare_separators::<C>(previous_max, &first)
+                                != std::cmp::Ordering::Less
+                        {
+                            Self::amcheck_push(
+                                report,
+                                Some(current),
+                                None,
+                                "leaf starts before the previous leaf ends",
+                            );
+                        }
+                    }
+                    if !postings.is_empty() {
+                        previous_max = Some(last_posting_separator(&postings));
+                    }
+                }
+                Err(error) => {
+                    Self::amcheck_push(report, Some(current), None, format!("{error}"));
+                }
+            }
+            chain.push(current);
+            previous = current;
+            current = header.right;
+            steps += 1;
+        }
+        if chain != leaves {
+            Self::amcheck_push(
+                report,
+                None,
+                None,
+                "leaf sibling chain does not match the tree traversal",
+            );
+        }
+    }
+
+    fn bt_check_free_list(&mut self, report: &mut CheckReport) -> BTreeSet<u32> {
+        let mut free = BTreeSet::new();
+        let mut block = self.meta.free_head;
+        let mut steps = 0u32;
+        while block != INVALID_BLOCK {
+            if !free.insert(block) {
+                Self::amcheck_push(report, Some(block), None, "free list contains a cycle");
+                break;
+            }
+            if block >= self.store.nblocks() {
+                Self::amcheck_push(
+                    report,
+                    Some(block),
+                    None,
+                    "free-list block is outside the relation",
+                );
+                break;
+            }
+            match self.store.read(block) {
+                Ok(page) => match layout::read_header(&page) {
+                    Ok(header) => {
+                        if header.kind != PageKind::Free {
+                            Self::amcheck_push(
+                                report,
+                                Some(block),
+                                None,
+                                "free-list block is not marked free",
+                            );
+                            break;
+                        }
+                        block = header.right;
+                    }
+                    Err(error) => {
+                        Self::amcheck_push(report, Some(block), None, format!("{error}"));
+                        break;
+                    }
+                },
+                Err(error) => {
+                    Self::amcheck_push(report, Some(block), None, format!("{error}"));
+                    break;
+                }
+            }
+            steps += 1;
+            if steps > self.store.nblocks() {
+                Self::amcheck_push(report, Some(block), None, "free list contains a cycle");
+                break;
+            }
+        }
+        free
     }
 }
 

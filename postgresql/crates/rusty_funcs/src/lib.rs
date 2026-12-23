@@ -31,7 +31,11 @@
 //! money arithmetic and XML validation are built on `rusty_types`' value
 //! types. Statistical, ordered-set, bitwise and JSON aggregates are provided
 //! by [`AggregateState`], alongside mathematical helpers such as `gcd`,
-//! `factorial`, `width_bucket`, `degrees` and `radians`.
+//! `factorial`, `width_bucket`, `degrees` and `radians`. JSONPath evaluation,
+//! type-input validation, type-name introspection, series generation and a
+//! seeded pseudo-random generator complete the built-in set, together with
+//! JSON constructors, human-readable size formatting and `pg_lsn`/`xid8`
+//! support.
 //!
 //! ## Example
 //!
@@ -71,7 +75,20 @@
 //! digits, and the percentile aggregates take `(value, fraction)` as two
 //! ordinary arguments rather than PostgreSQL's `WITHIN GROUP` syntax. Numeric
 //! division still works on the `i128` fast path, so operands outside its range
-//! report overflow.
+//! report overflow. The JSONPath `@@` operator returns the first path result
+//! only when it is boolean, so top-level path predicates are not evaluated. The
+//! type-info functions cover the type OIDs this crate names, `format_type`
+//! reports an error for an unregistered OID, and `pg_input_error_info` has no
+//! detail text to return. Series generation materializes its result and is
+//! capped, and the pseudo-random generator is a seeded xorshift intended for
+//! reproducible tests rather than cryptographic use. `pg_relation_size` and
+//! `pg_tablespace_size` return `NULL` because storage is owned by the server,
+//! `pg_column_size` estimates varlena widths, and `pg_size_pretty(numeric)`
+//! rounds to a bigint first. `row_to_json` renders arrays as JSON arrays
+//! because no record type carries field names, and the `json_object` forms
+//! accept text arrays. `pg_lsn` arithmetic is limited to the unsigned 64-bit
+//! log sequence range, and `pg_current_xact_id` returns `NULL` because
+//! transaction IDs are server-owned.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -81,6 +98,7 @@ mod arithmetic;
 mod array;
 mod builtins;
 mod cast;
+mod catalog;
 mod codec;
 mod compare;
 mod datetime;
@@ -88,6 +106,7 @@ mod encoding;
 mod error;
 mod function;
 mod jsonb;
+mod jsonpath;
 mod math;
 mod misc;
 mod money;
@@ -97,8 +116,10 @@ mod oid_names;
 mod pattern;
 mod range;
 mod registry;
+mod size;
 mod text;
 mod textsearch;
+mod typeinfo;
 mod uuid;
 mod xml;
 

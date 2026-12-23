@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use rusty_client::ClientOptions;
 use rusty_psql::cli::Cli;
 use rusty_psql::format::PrintSettings;
-use rusty_psql::history::default_history_path;
+use rusty_psql::history::{DEFAULT_HISTORY_MAX, default_history_path};
 use rusty_psql::session::{Session, SessionConfig, connect_client};
+use rusty_psql::terminal::{SttyTerminal, editing_enabled};
 
 const HELP: &str = "\
 Usage: psql [OPTION]...
@@ -30,6 +31,7 @@ Options:
   -A, --no-align           unaligned table output mode
   -t, --tuples-only        print rows only
   -q, --quiet              quiet mode (no messages)
+  -e, --no-readline        disable interactive line editing
       --csv                CSV (Comma Separated Values) output mode
   -P, --pset=VAR[=ARG]      set a printing option (for example pager=off)
       --help               show this help, then exit
@@ -94,19 +96,33 @@ fn main() -> ExitCode {
 
     let variables: BTreeMap<String, String> = cli.variables.iter().cloned().collect();
     let stdin_is_terminal = io::stdin().is_terminal();
+    let stdout_is_terminal = io::stdout().is_terminal();
     let interactive = cli.actions.is_empty() && stdin_is_terminal;
     let script_stdin = cli.actions.is_empty() && !stdin_is_terminal;
+    let term = std::env::var("TERM").ok();
+    let use_readline = interactive
+        && editing_enabled(
+            stdin_is_terminal,
+            stdout_is_terminal,
+            term.as_deref(),
+            cli.no_readline,
+        );
     let history_path = if interactive {
         default_history_path(|name| std::env::var(name).ok())
     } else {
         None
     };
+    let history_max = std::env::var("HISTSIZE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_HISTORY_MAX);
     let config = SessionConfig {
         settings,
         variables,
         history_path,
         watch_limit: None,
-        stdout_is_terminal: io::stdout().is_terminal(),
+        stdout_is_terminal,
+        history_max,
     };
     let mut session = Session::new(client, options, config);
 
@@ -118,14 +134,21 @@ fn main() -> ExitCode {
     }
 
     let failed = if interactive {
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        match session.run_interactive(&mut input, &mut out, &mut err) {
-            Ok(()) => false,
-            Err(error) => {
-                let _ = writeln!(err, "psql: error: {error}");
-                true
+        if use_readline {
+            match SttyTerminal::open() {
+                Ok(Some(mut terminal)) => {
+                    match session.run_interactive_editor(&mut terminal, &mut out, &mut err) {
+                        Ok(()) => false,
+                        Err(error) => {
+                            let _ = writeln!(err, "psql: error: {error}");
+                            true
+                        }
+                    }
+                }
+                _ => run_simple_interactive(&mut session, &mut out, &mut err),
             }
+        } else {
+            run_simple_interactive(&mut session, &mut out, &mut err)
         }
     } else if script_stdin {
         let stdin = io::stdin();
@@ -145,6 +168,22 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_simple_interactive(
+    session: &mut Session,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> bool {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    match session.run_interactive(&mut input, out, err) {
+        Ok(()) => false,
+        Err(error) => {
+            let _ = writeln!(err, "psql: error: {error}");
+            true
+        }
     }
 }
 

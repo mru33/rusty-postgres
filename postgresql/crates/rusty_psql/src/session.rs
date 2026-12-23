@@ -16,19 +16,22 @@ use std::time::{Duration, Instant};
 use rusty_client::{Client, ClientError, ClientOptions, Column, QueryResult};
 
 use crate::catalog::{CatalogQuery, catalog_query, quote_literal};
+use crate::completion;
 use crate::conditional::{ConditionalStack, evaluate_condition};
 use crate::copy::{CopyDirection, parse_copy, read_copy_data};
 use crate::edit;
 use crate::error::{render_client_error, render_connection_error, render_notice};
 use crate::format::{OutputFormat, PrintSettings, format_timing, render};
-use crate::history::append_history;
+use crate::history::{DEFAULT_HISTORY_MAX, History};
 use crate::interrupt;
+use crate::lineedit::{Action as EditorAction, LineEditor};
 use crate::meta::{MetaCommand, parse_meta_command};
 use crate::pager::{pager_command, run_filter, run_pager, should_page};
 use crate::password::{PasswordAction, SttyEcho, next_password_action, prompt_password};
 use crate::pattern::matches as pattern_matches;
 use crate::prompt::{continuation_prompt, primary_prompt};
 use crate::split::StatementSplitter;
+use crate::terminal::{Terminal, TerminalInput};
 use crate::variables::substitute;
 
 /// Maximum nesting depth for `\i` and `\ir`.
@@ -110,6 +113,8 @@ pub struct SessionConfig {
     pub watch_limit: Option<u64>,
     /// Whether standard output is a terminal, which enables the pager.
     pub stdout_is_terminal: bool,
+    /// Maximum number of history entries; `0` uses the default.
+    pub history_max: usize,
 }
 
 /// What happened while executing one statement.
@@ -158,6 +163,7 @@ pub struct Session {
     conditions: ConditionalStack,
     stdout_is_terminal: bool,
     statement_counter: u64,
+    history: History,
 }
 
 /// Connects, prompting for a password when `force_prompt` is set or when the
@@ -222,6 +228,17 @@ impl Session {
             .parameter("client_encoding")
             .unwrap_or("UTF8")
             .to_owned();
+        let history_max = if config.history_max == 0 {
+            DEFAULT_HISTORY_MAX
+        } else {
+            config.history_max
+        };
+        let history = match &config.history_path {
+            Some(path) => {
+                History::load(path, history_max).unwrap_or_else(|_| History::new(history_max))
+            }
+            None => History::new(history_max),
+        };
         Self {
             client,
             options,
@@ -242,6 +259,7 @@ impl Session {
             conditions: ConditionalStack::new(),
             stdout_is_terminal: config.stdout_is_terminal,
             statement_counter: 0,
+            history,
         }
     }
 
@@ -292,9 +310,7 @@ impl Session {
             if input.read_line(&mut line)? == 0 {
                 break;
             }
-            if let Some(path) = &self.history_path {
-                let _ = append_history(path, &line);
-            }
+            self.history.push(&line);
             match self.step(&line, &mut splitter, input, out, err)? {
                 StepOutcome::Quit => return Ok(()),
                 StepOutcome::Error | StepOutcome::Continue => {}
@@ -309,6 +325,141 @@ impl Session {
         }
         self.report_unbalanced(initial_depth, err)?;
         Ok(())
+    }
+
+    /// Runs an interactive session with full line editing on `terminal`.
+    ///
+    /// Multi-line statements are accumulated by the editor until the SQL is
+    /// complete. History entries are shared with the session and persisted
+    /// when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error from the terminal or from writing output.
+    pub fn run_interactive_editor(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<()> {
+        let initial_depth = self.conditions.depth();
+        let mut splitter = StatementSplitter::new();
+        let mut cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut editor = LineEditor::new(self.history.entries().to_vec());
+        self.update_editor_prompt(&mut editor);
+        loop {
+            terminal.write(&editor.ansi_redraw())?;
+            terminal.flush()?;
+            let Some(key) = terminal.read_key()? else {
+                break;
+            };
+            let result = editor.feed(key);
+            if let Some(request) = editor.completion_request().cloned() {
+                let candidates = self.completion_candidates(&request, &mut cache);
+                editor.apply_completions(&candidates);
+            }
+            match result.action {
+                EditorAction::Continue | EditorAction::Redraw => {}
+                EditorAction::Interrupt => {
+                    terminal.write("^C\n")?;
+                    splitter = StatementSplitter::new();
+                    editor.clear();
+                    self.update_editor_prompt(&mut editor);
+                }
+                EditorAction::Eof => break,
+                EditorAction::Submit(text) => {
+                    cache.clear();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let mut quit = false;
+                    for line in text.split_inclusive('\n') {
+                        let mut terminal_input = io::BufReader::new(TerminalInput::new(terminal));
+                        if self.step(line, &mut splitter, &mut terminal_input, out, err)?
+                            == StepOutcome::Quit
+                        {
+                            quit = true;
+                            break;
+                        }
+                        if self.lost {
+                            quit = true;
+                            break;
+                        }
+                    }
+                    self.history.set_entries(editor.history().to_vec());
+                    if quit {
+                        break;
+                    }
+                    if !splitter.is_empty() {
+                        editor.set_buffer(splitter.pending().to_owned());
+                    }
+                    self.update_editor_prompt(&mut editor);
+                }
+            }
+        }
+        let _ = splitter.finish();
+        self.report_unbalanced(initial_depth, err)?;
+        Ok(())
+    }
+
+    fn update_editor_prompt(&self, editor: &mut LineEditor) {
+        editor.set_prompt(primary_prompt(&self.database, self.superuser));
+        editor.set_continuation_prompt(continuation_prompt(&self.database, self.superuser));
+    }
+
+    /// Completion candidates for a Tab press, using the catalog when the
+    /// connection allows it. The cache lives for one statement.
+    fn completion_candidates(
+        &mut self,
+        request: &crate::lineedit::CompletionRequest,
+        cache: &mut BTreeMap<String, Vec<String>>,
+    ) -> Vec<String> {
+        let mut lists = vec![completion::static_candidates(&request.prefix)];
+        if request.prefix.starts_with('\\') {
+            return completion::merge(&lists);
+        }
+        let relations = self.catalog_names(
+            cache,
+            "relations",
+            "SELECT relname FROM pg_catalog.pg_class \
+             WHERE relkind::text IN ('r', 'p', 'v', 'm', 'S', 'f') ORDER BY 1;",
+        );
+        lists.push(completion::matching_names(&relations, &request.prefix));
+        if let Some(table) = relation_after_keyword(&request.line) {
+            let sql = format!(
+                "SELECT a.attname FROM pg_catalog.pg_attribute a \
+                 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                 WHERE c.relname::text = {} AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum;",
+                quote_literal(&table)
+            );
+            let columns = self.catalog_names(cache, &format!("columns:{table}"), &sql);
+            lists.push(completion::matching_names(&columns, &request.prefix));
+        }
+        completion::merge(&lists)
+    }
+
+    fn catalog_names(
+        &mut self,
+        cache: &mut BTreeMap<String, Vec<String>>,
+        key: &str,
+        sql: &str,
+    ) -> Vec<String> {
+        if let Some(names) = cache.get(key) {
+            return names.clone();
+        }
+        let names = match self.client.simple_query(sql) {
+            Ok(results) => results
+                .iter()
+                .flat_map(|result| result.rows.iter())
+                .filter_map(|row| row.first())
+                .filter_map(|value| value.as_ref())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        cache.insert(key.to_owned(), names.clone());
+        names
     }
 
     /// Runs a script, processing meta-commands as well as SQL.
@@ -1552,6 +1703,36 @@ impl Session {
         }
         path
     }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(path) = &self.history_path {
+            let _ = self.history.save(path);
+        }
+    }
+}
+
+/// The last relation name mentioned after a table-introducing keyword.
+fn relation_after_keyword(line: &str) -> Option<String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut found = None;
+    for (index, token) in tokens.iter().enumerate() {
+        let keyword = token.trim_matches(|ch: char| !ch.is_alphabetic());
+        if matches!(
+            keyword.to_ascii_uppercase().as_str(),
+            "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE"
+        ) && let Some(next) = tokens.get(index + 1)
+        {
+            let name =
+                next.trim_matches(|ch: char| matches!(ch, '(' | ')' | ',' | ';' | '"' | '\''));
+            let name = name.rsplit('.').next().unwrap_or(name);
+            if !name.is_empty() {
+                found = Some(name.to_ascii_lowercase());
+            }
+        }
+    }
+    found
 }
 
 /// How `\g`-family commands treat the query buffer.

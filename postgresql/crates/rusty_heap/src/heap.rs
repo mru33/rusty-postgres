@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusty_mvcc::{
@@ -28,8 +28,8 @@ use rusty_mvcc::{
     VacuumStats, Visibility,
 };
 use rusty_storage::{
-    ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, PAGE_HEADER_SIZE, Page,
-    StorageError,
+    ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, MAXALIGN, PAGE_HEADER_SIZE,
+    PAGE_SIZE, Page, RelationFile, StorageError,
 };
 use rusty_types::Datum;
 use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
@@ -40,8 +40,8 @@ use crate::page::{
     compact_page_preserving_indexes, init_page, prune_page, redirect_chain, resolve_item,
     set_item_id, set_redirect, with_item_mut,
 };
-use crate::store::{PageStore, fork_path};
-use crate::toast::ToastRelation;
+use crate::store::{PageCompression, PageStore, fork_path};
+use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
     INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_external, external_ids,
     overwrite_ctid, overwrite_header, tuple_ctid,
@@ -64,6 +64,8 @@ pub const MCV_LIMIT: usize = 5;
 const MCV_CANDIDATES: usize = 256;
 /// Retry bound for an insert that raced another session for page space.
 const INSERT_ATTEMPTS: usize = 1024;
+/// Page flag marking every tuple on the page as all-visible.
+pub const PAGE_FLAG_ALL_VISIBLE: u16 = 0x0001;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -164,6 +166,105 @@ pub struct TableStats {
     pub columns: Vec<ColumnStats>,
 }
 
+/// Raw versus stored size of a heap relation's pages.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageCompressionRatio {
+    /// Number of heap blocks.
+    pub blocks: u32,
+    /// Bytes the blocks would occupy uncompressed.
+    pub raw_bytes: u64,
+    /// Bytes the blocks actually occupy in the relation file.
+    pub stored_bytes: u64,
+    /// `stored_bytes / raw_bytes`, or `1.0` for an empty relation.
+    pub ratio: f64,
+}
+
+/// `pgstattuple`-style statistics for a heap relation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeapStats {
+    /// Size of the heap relation in bytes.
+    pub table_len: u64,
+    /// Number of live tuples.
+    pub tuple_count: u64,
+    /// Payload bytes of live tuples.
+    pub tuple_len: u64,
+    /// `tuple_len` as a percentage of `table_len`.
+    pub tuple_percent: f64,
+    /// Number of dead tuples.
+    pub dead_tuple_count: u64,
+    /// Payload bytes of dead tuples.
+    pub dead_tuple_len: u64,
+    /// `dead_tuple_len` as a percentage of `table_len`.
+    pub dead_tuple_percent: f64,
+    /// Free bytes available for new tuples.
+    pub free_space: u64,
+    /// `free_space` as a percentage of `table_len`.
+    pub free_percent: f64,
+}
+
+/// Statistics for one heap page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageStats {
+    /// Bytes used by the page header.
+    pub header_bytes: u64,
+    /// Bytes used by line pointers.
+    pub item_id_bytes: u64,
+    /// Aligned payload bytes of live line pointers.
+    pub tuple_bytes: u64,
+    /// Aligned payload bytes of dead line pointers.
+    pub dead_bytes: u64,
+    /// Bytes still free between the line pointers and the payloads.
+    pub free_bytes: u64,
+    /// Number of redirect line pointers.
+    pub redirect_count: u64,
+    /// Total number of line pointers.
+    pub item_count: u64,
+}
+
+/// Byte sizes of a heap relation and its forks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelationSizes {
+    /// Main heap fork.
+    pub main: u64,
+    /// Free space map fork.
+    pub fsm: u64,
+    /// Visibility map fork.
+    pub vm: u64,
+    /// TOAST relation.
+    pub toast: u64,
+    /// TOAST index relation.
+    pub toast_index: u64,
+    /// Sum of every component.
+    pub total: u64,
+}
+
+/// `pgstatindex`-style statistics for one index.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IndexStats {
+    /// B-tree depth, with the root at level 0.
+    pub level: u32,
+    /// Total pages.
+    pub pages: u64,
+    /// Leaf pages.
+    pub leaf_pages: u64,
+    /// Index entries.
+    pub entries: u64,
+    /// Mean item size in bytes.
+    pub average_item_size: f64,
+    /// Mean page fill factor as a percentage.
+    pub fill_factor: f64,
+}
+
+/// A source of [`IndexStats`].
+///
+/// The heap does not own an index; callers implement this trait over their
+/// B-tree and pass it to [`HeapTable::index_stats`] or
+/// [`HeapTable::space_report`].
+pub trait IndexStatsSource {
+    /// Returns the current statistics of the index.
+    fn index_stats(&self) -> IndexStats;
+}
+
 /// Callbacks the heap invokes so a server can keep indexes in sync.
 ///
 /// The heap calls them after a page change has been written and its latches
@@ -203,6 +304,7 @@ pub struct HeapTable {
     wal: Mutex<Option<WalWriter>>,
     index: Mutex<Option<Box<dyn IndexMaintenance>>>,
     checksums: AtomicBool,
+    fillfactor: AtomicU8,
 }
 
 impl fmt::Debug for HeapTable {
@@ -240,6 +342,7 @@ impl HeapTable {
             wal: Mutex::new(None),
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
+            fillfactor: AtomicU8::new(100),
         })
     }
 
@@ -271,6 +374,7 @@ impl HeapTable {
             wal: Mutex::new(None),
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
+            fillfactor: AtomicU8::new(100),
         })
     }
 
@@ -339,6 +443,347 @@ impl HeapTable {
     /// writes.
     pub fn set_checksums(&self, enabled: bool) {
         self.checksums.store(enabled, AtomicOrdering::SeqCst);
+    }
+
+    /// Returns the fillfactor percentage (10 to 100).
+    #[must_use]
+    pub fn fillfactor(&self) -> u8 {
+        self.fillfactor.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Sets the fillfactor percentage.
+    ///
+    /// Inserts and updates leave `(100 - fillfactor)%` of each page free when
+    /// the tuple fits; a tuple that cannot fit anywhere is still placed on an
+    /// empty page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Corrupt`] when `fillfactor` is outside 10..=100.
+    pub fn set_fillfactor(&self, fillfactor: u8) -> Result<(), HeapError> {
+        if !(10..=100).contains(&fillfactor) {
+            return Err(HeapError::Corrupt(format!(
+                "fillfactor {fillfactor} is outside 10..=100"
+            )));
+        }
+        self.fillfactor.store(fillfactor, AtomicOrdering::SeqCst);
+        Ok(())
+    }
+
+    /// Returns the page compression used for subsequent heap writes.
+    #[must_use]
+    pub fn page_compression(&self) -> PageCompression {
+        self.main.compression()
+    }
+
+    /// Changes page compression for subsequent heap writes.
+    pub fn set_page_compression(&self, compression: PageCompression) {
+        self.main.set_compression(compression);
+    }
+
+    /// Returns whether the `PD_ALL_VISIBLE` flag is set on `block`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the page cannot be read.
+    pub fn page_is_all_visible(&self, block: u32) -> Result<bool, HeapError> {
+        Ok(self.read_main(block)?.flags() & PAGE_FLAG_ALL_VISIBLE != 0)
+    }
+
+    /// Returns raw and stored bytes for the heap relation's pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a block cannot be read.
+    pub fn heap_page_compression_ratio(&self) -> Result<PageCompressionRatio, HeapError> {
+        let blocks = self.nblocks();
+        let mut stored_bytes = 0u64;
+        for block in 0..blocks {
+            stored_bytes += u64::try_from(self.main.stored_size(block)?).unwrap_or(u64::MAX);
+        }
+        let raw_bytes = u64::from(blocks) * PAGE_SIZE as u64;
+        let ratio = if raw_bytes == 0 {
+            1.0
+        } else {
+            stored_bytes as f64 / raw_bytes as f64
+        };
+        Ok(PageCompressionRatio {
+            blocks,
+            raw_bytes,
+            stored_bytes,
+            ratio,
+        })
+    }
+
+    /// Collects `pgstattuple`-style statistics with a full visibility check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page cannot be read or decoded.
+    pub fn table_stats(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Result<HeapStats, HeapError> {
+        self.table_stats_with(snapshot, clog, current_xid, false)
+    }
+
+    /// Collects heap statistics, trusting the visibility map and FSM for
+    /// all-visible pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page cannot be read or decoded.
+    pub fn table_stats_fast(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Result<HeapStats, HeapError> {
+        self.table_stats_with(snapshot, clog, current_xid, true)
+    }
+
+    /// Collects heap statistics, optionally using the fast path.
+    ///
+    /// Every line pointer is examined. Live tuples are those visible to the
+    /// snapshot; dead tuples are line pointers marked dead or tuples that are
+    /// not visible. In fast mode an all-visible page (both the page flag and
+    /// the visibility map bit) skips the per-tuple visibility check, and the
+    /// FSM supplies the page free space when it has an entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page cannot be read or decoded.
+    pub fn table_stats_with(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        fast: bool,
+    ) -> Result<HeapStats, HeapError> {
+        let table_len = u64::from(self.nblocks()) * PAGE_SIZE as u64;
+        let mut tuple_count = 0u64;
+        let mut tuple_len = 0u64;
+        let mut dead_tuple_count = 0u64;
+        let mut dead_tuple_len = 0u64;
+        let mut free_space = 0u64;
+        for block in 0..self.nblocks() {
+            let page = self.read_main(block)?;
+            page.validate()?;
+            let fsm_free = u64::from(self.free_space(block));
+            free_space += if fast && fsm_free != 0 {
+                fsm_free
+            } else {
+                u64::try_from(page.free_space()).unwrap_or(u64::MAX)
+            };
+            let trusted =
+                fast && self.is_all_visible(block) && page.flags() & PAGE_FLAG_ALL_VISIBLE != 0;
+            for index in 0..page.item_count() {
+                let id = page.item_id(index)?;
+                if id.is_unused() || id.flags() == LP_REDIRECT {
+                    continue;
+                }
+                let bytes = page.get_item(index)?;
+                let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if id.flags() == LP_DEAD {
+                    dead_tuple_count += 1;
+                    dead_tuple_len += length;
+                    continue;
+                }
+                if trusted {
+                    tuple_count += 1;
+                    tuple_len += length;
+                    continue;
+                }
+                let header = decode_header(bytes)?;
+                if header.visibility(snapshot, clog, current_xid) == Visibility::Visible {
+                    tuple_count += 1;
+                    tuple_len += length;
+                } else {
+                    dead_tuple_count += 1;
+                    dead_tuple_len += length;
+                }
+            }
+        }
+        Ok(HeapStats {
+            table_len,
+            tuple_count,
+            tuple_len,
+            tuple_percent: percentage(tuple_len, table_len),
+            dead_tuple_count,
+            dead_tuple_len,
+            dead_tuple_percent: percentage(dead_tuple_len, table_len),
+            free_space,
+            free_percent: percentage(free_space, table_len),
+        })
+    }
+
+    /// Returns space statistics for one page.
+    ///
+    /// Payload sizes are aligned to [`MAXALIGN`], so for a valid page
+    /// `header_bytes + item_id_bytes + tuple_bytes + dead_bytes + free_bytes`
+    /// equals [`PAGE_SIZE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the page cannot be read.
+    pub fn page_stats(&self, block: u32) -> Result<PageStats, HeapError> {
+        let page = self.read_main(block)?;
+        page.validate()?;
+        let mut tuple_bytes = 0u64;
+        let mut dead_bytes = 0u64;
+        let mut redirect_count = 0u64;
+        for index in 0..page.item_count() {
+            let id = page.item_id(index)?;
+            let aligned =
+                u64::try_from(aligned_length(usize::from(id.length()))).unwrap_or(u64::MAX);
+            match id.flags() {
+                LP_NORMAL => tuple_bytes += aligned,
+                LP_DEAD => dead_bytes += aligned,
+                LP_REDIRECT => redirect_count += 1,
+                _ => {}
+            }
+        }
+        let item_count = u64::try_from(page.item_count()).unwrap_or(u64::MAX);
+        Ok(PageStats {
+            header_bytes: PAGE_HEADER_SIZE as u64,
+            item_id_bytes: item_count * ItemId::SIZE as u64,
+            tuple_bytes,
+            dead_bytes,
+            free_bytes: u64::try_from(page.free_space()).unwrap_or(u64::MAX),
+            redirect_count,
+            item_count,
+        })
+    }
+
+    /// Returns the size of every relation and fork that belongs to this heap.
+    ///
+    /// Sizes come from the relation files themselves, not from estimates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a relation cannot be inspected.
+    pub fn relation_sizes(&self) -> Result<RelationSizes, HeapError> {
+        let main = u64::from(self.nblocks()) * PAGE_SIZE as u64;
+        let fsm = fork_size(&fork_path(&self.path, FSM_FORK_SUFFIX))?;
+        let vm = fork_size(&fork_path(&self.path, VM_FORK_SUFFIX))?;
+        let (toast, toast_index) = {
+            let toast = lock(&self.toast);
+            (
+                toast.nblocks()? * PAGE_SIZE as u64,
+                fork_size(&toast.index_path())?,
+            )
+        };
+        let total = main
+            .checked_add(fsm)
+            .and_then(|sum| sum.checked_add(vm))
+            .and_then(|sum| sum.checked_add(toast))
+            .and_then(|sum| sum.checked_add(toast_index))
+            .ok_or(HeapError::TooLarge)?;
+        Ok(RelationSizes {
+            main,
+            fsm,
+            vm,
+            toast,
+            toast_index,
+            total,
+        })
+    }
+
+    /// Returns the total size of the heap and all its forks in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a relation cannot be inspected.
+    pub fn total_relation_size(&self) -> Result<u64, HeapError> {
+        Ok(self.relation_sizes()?.total)
+    }
+
+    /// Alias for [`relation_sizes`](Self::relation_sizes), mirroring
+    /// `pg_relation_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a relation cannot be inspected.
+    pub fn pg_relation_size(&self) -> Result<RelationSizes, HeapError> {
+        self.relation_sizes()
+    }
+
+    /// Alias for [`total_relation_size`](Self::total_relation_size),
+    /// mirroring `pg_total_relation_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a relation cannot be inspected.
+    pub fn pg_total_relation_size(&self) -> Result<u64, HeapError> {
+        self.total_relation_size()
+    }
+
+    /// Returns payload and chunk statistics for the toast relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a toast chunk cannot be read.
+    pub fn toast_stats(&self) -> Result<ToastStats, HeapError> {
+        lock(&self.toast).stats()
+    }
+
+    /// Returns statistics from an index callback.
+    #[must_use]
+    pub fn index_stats(&self, source: &dyn IndexStatsSource) -> IndexStats {
+        source.index_stats()
+    }
+
+    /// Renders a PostgreSQL-like text report of heap, fork, toast and index
+    /// space usage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when statistics cannot be collected.
+    pub fn space_report(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        index: Option<&dyn IndexStatsSource>,
+    ) -> Result<String, HeapError> {
+        self.space_report_with(snapshot, clog, current_xid, index, false)
+    }
+
+    /// Renders [`space_report`](Self::space_report) using the fast heap
+    /// statistics path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when statistics cannot be collected.
+    pub fn space_report_fast(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        index: Option<&dyn IndexStatsSource>,
+    ) -> Result<String, HeapError> {
+        self.space_report_with(snapshot, clog, current_xid, index, true)
+    }
+
+    fn space_report_with(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        index: Option<&dyn IndexStatsSource>,
+        fast: bool,
+    ) -> Result<String, HeapError> {
+        let heap = self.table_stats_with(snapshot, clog, current_xid, fast)?;
+        let sizes = self.relation_sizes()?;
+        let toast = self.toast_stats()?;
+        let index = index.map(IndexStatsSource::index_stats);
+        Ok(render_space_report(&heap, &sizes, &toast, index.as_ref()))
+    }
+
+    fn fillfactor_reserve(&self) -> usize {
+        PAGE_SIZE * usize::from(100 - self.fillfactor()) / 100
     }
 
     /// Returns the recorded free space of `block`.
@@ -436,12 +881,17 @@ impl HeapTable {
         if encoded.len() > MAX_ITEM_SIZE {
             return Err(HeapError::TooLarge);
         }
-        let needed = encoded.len() + ItemId::SIZE;
+        let needed = encoded.len() + ItemId::SIZE + self.fillfactor_reserve();
         for _ in 0..INSERT_ATTEMPTS {
             let block = self.find_or_extend(needed)?;
             let outcome = self.modify_main(block, |page| {
                 let index = page.insert_item(encoded)?;
                 let index = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                let flags = page.flags();
+                let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+                if was_visible {
+                    page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                }
                 let record =
                     HeapRecord::insert(block, index, header.xmin().as_u32(), encoded.to_vec());
                 let lsn = self.log_heap_record(&record)?;
@@ -449,11 +899,14 @@ impl HeapTable {
                     page.set_lsn(lsn.as_u64());
                 }
                 self.log_page_image(block, page, header.xmin())?;
-                Ok((index, page.free_space()))
+                Ok((index, page.free_space(), was_visible))
             });
             match outcome {
-                Ok((index, free)) => {
+                Ok((index, free, was_visible)) => {
                     lock(&self.fsm).set(block, to_u16(free));
+                    if was_visible {
+                        lock(&self.vm).clear(block);
+                    }
                     return Ok(Tid::new(block, index));
                 }
                 Err(HeapError::Storage(StorageError::NoSpace)) => {
@@ -506,7 +959,7 @@ impl HeapTable {
             }
             let old_bytes = page.get_item(old_index)?.to_vec();
             let needed_history = old_bytes.len() + ItemId::SIZE;
-            if page.free_space() < needed_new + needed_history {
+            if page.free_space() < needed_new + needed_history + self.fillfactor_reserve() {
                 return Ok(None);
             }
             let history_index = page.insert_item(&old_bytes)?;
@@ -563,12 +1016,20 @@ impl HeapTable {
                 page.set_lsn(lsn.as_u64());
             }
             self.log_page_image(tid.block, page, xmax)?;
-            Ok(Some((new_index, page.free_space())))
+            let flags = page.flags();
+            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+            if was_visible {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
+            Ok(Some((new_index, page.free_space(), was_visible)))
         })?;
 
         let columns: Vec<usize> = (0..values.len()).collect();
-        if let Some((index, free)) = hot {
+        if let Some((index, free, was_visible)) = hot {
             lock(&self.fsm).set(tid.block, to_u16(free));
+            if was_visible {
+                lock(&self.vm).clear(tid.block);
+            }
             let new = Tid::new(
                 tid.block,
                 u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
@@ -577,7 +1038,7 @@ impl HeapTable {
             return Ok(new);
         }
 
-        self.modify_main(tid.block, |page| {
+        let was_visible = self.modify_main(tid.block, |page| {
             let old_index = resolve_item(page, usize::from(tid.offset))?;
             with_item_mut(page, old_index, |bytes| {
                 let mut header = decode_header(bytes)?;
@@ -596,8 +1057,16 @@ impl HeapTable {
                 page.set_lsn(lsn.as_u64());
             }
             self.log_page_image(tid.block, page, xmax)?;
-            Ok(())
+            let flags = page.flags();
+            let was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+            if was_visible {
+                page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+            }
+            Ok(was_visible)
         })?;
+        if was_visible {
+            lock(&self.vm).clear(tid.block);
+        }
         let new = self.insert_encoded(&new_header, &encoded)?;
         self.notify_index(|maintenance| maintenance.on_update(tid, new, &columns, false));
         Ok(new)
@@ -617,9 +1086,10 @@ impl HeapTable {
             let index = resolve_item(page, usize::from(tid.offset))?;
             let id = page.item_id(index)?;
             if id.is_unused() {
-                return Ok(false);
+                return Ok((false, false));
             }
             let mut changed = false;
+            let mut was_visible = false;
             with_item_mut(page, index, |bytes| {
                 let mut header = decode_header(bytes)?;
                 if header.has_xmax() {
@@ -631,6 +1101,11 @@ impl HeapTable {
                 Ok(())
             })?;
             if changed {
+                let flags = page.flags();
+                was_visible = flags & PAGE_FLAG_ALL_VISIBLE != 0;
+                if was_visible {
+                    page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                }
                 let record = HeapRecord::mark_deleted(
                     tid.block,
                     u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
@@ -644,8 +1119,12 @@ impl HeapTable {
                 }
                 self.log_page_image(tid.block, page, xmax)?;
             }
-            Ok(changed)
+            Ok((changed, was_visible))
         })?;
+        let (changed, was_visible) = changed;
+        if was_visible {
+            lock(&self.vm).clear(tid.block);
+        }
         if changed {
             self.notify_index(|maintenance| maintenance.on_delete(tid));
         }
@@ -809,7 +1288,7 @@ impl HeapTable {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<Option<ScanTuple>, HeapError> {
-        if !self.is_all_visible(tid.block) {
+        if !self.is_all_visible(tid.block) || !self.page_is_all_visible(tid.block)? {
             return self.fetch_visible(tid, snapshot, clog, current_xid);
         }
         let page = self.read_main(tid.block)?;
@@ -967,9 +1446,15 @@ impl HeapTable {
                     });
                 }
                 let free = page.free_space();
-                self.log_page_image(block, page, current_xid)?;
                 let all_visible =
                     removed == 0 && pruned.dead_items_removed == 0 && pruned.redirects_removed == 0;
+                let flags = page.flags();
+                if all_visible && !redirects_left {
+                    page.set_flags(flags | PAGE_FLAG_ALL_VISIBLE);
+                } else {
+                    page.set_flags(flags & !PAGE_FLAG_ALL_VISIBLE);
+                }
+                self.log_page_image(block, page, current_xid)?;
                 Ok((free, redirects_left, all_visible))
             })?;
             lock(&self.fsm).set(block, to_u16(free));
@@ -1282,6 +1767,93 @@ impl RedirectMeta {
     }
 }
 
+fn percentage(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / total as f64
+    }
+}
+
+fn aligned_length(length: usize) -> usize {
+    (length + MAXALIGN - 1) & !(MAXALIGN - 1)
+}
+
+fn fork_size(path: &Path) -> Result<u64, HeapError> {
+    match RelationFile::open(path) {
+        Ok(file) => Ok(file.nblocks()? * PAGE_SIZE as u64),
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Renders a PostgreSQL-like space report from already collected statistics.
+#[must_use]
+pub fn render_space_report(
+    heap: &HeapStats,
+    sizes: &RelationSizes,
+    toast: &ToastStats,
+    index: Option<&IndexStats>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let separator = "-----------------------------------------\n";
+    let mut out = String::new();
+    out.push_str("Heap space report\n");
+    out.push_str(separator);
+    let _ = writeln!(out, "{:<24} {} bytes", "table length", heap.table_len);
+    let _ = writeln!(
+        out,
+        "{:<24} {} ({} bytes, {:.2}%)",
+        "live tuples", heap.tuple_count, heap.tuple_len, heap.tuple_percent
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} ({} bytes, {:.2}%)",
+        "dead tuples", heap.dead_tuple_count, heap.dead_tuple_len, heap.dead_tuple_percent
+    );
+    let _ = writeln!(
+        out,
+        "{:<24} {} bytes ({:.2}%)",
+        "free space", heap.free_space, heap.free_percent
+    );
+    out.push_str(separator);
+    let _ = writeln!(out, "{:<24} {} bytes", "main fork", sizes.main);
+    let _ = writeln!(out, "{:<24} {} bytes", "free space map", sizes.fsm);
+    let _ = writeln!(out, "{:<24} {} bytes", "visibility map", sizes.vm);
+    let _ = writeln!(out, "{:<24} {} bytes", "toast", sizes.toast);
+    let _ = writeln!(out, "{:<24} {} bytes", "toast index", sizes.toast_index);
+    let _ = writeln!(out, "{:<24} {} bytes", "total relation size", sizes.total);
+    out.push_str(separator);
+    let _ = writeln!(out, "{:<24} {}", "toast values", toast.values);
+    let _ = writeln!(out, "{:<24} {}", "toast chunks", toast.chunks);
+    let _ = writeln!(out, "{:<24} {} bytes", "toast bytes", toast.bytes);
+    let _ = writeln!(
+        out,
+        "{:<24} {:.2}",
+        "average chunk size", toast.average_chunk_size
+    );
+    out.push_str(separator);
+    match index {
+        Some(index) => {
+            let _ = writeln!(out, "{:<24} {}", "btree level", index.level);
+            let _ = writeln!(out, "{:<24} {}", "btree pages", index.pages);
+            let _ = writeln!(out, "{:<24} {}", "btree leaf pages", index.leaf_pages);
+            let _ = writeln!(out, "{:<24} {}", "btree entries", index.entries);
+            let _ = writeln!(
+                out,
+                "{:<24} {:.2}",
+                "average item size", index.average_item_size
+            );
+            let _ = writeln!(out, "{:<24} {:.2}", "btree fill factor", index.fill_factor);
+        }
+        None => {
+            let _ = writeln!(out, "{:<24} (none)", "btree");
+        }
+    }
+    out
+}
+
 fn project(values: &[Datum], projection: &[usize]) -> Result<Vec<Datum>, HeapError> {
     projection
         .iter()
@@ -1369,14 +1941,20 @@ impl ColumnAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeapTable, MCV_LIMIT, ScanOptions, Tid, compare_datums};
+    use super::{
+        HeapStats, HeapTable, IndexStats, IndexStatsSource, MCV_LIMIT, RelationSizes, ScanOptions,
+        Tid, compare_datums, render_space_report,
+    };
     use crate::error::HeapError;
     use crate::page::redirect_chain;
     use crate::test_support::TempDir;
+    use crate::toast::ToastStats;
     use rusty_mvcc::{
         Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
     };
-    use rusty_storage::{ItemId, LP_NORMAL, LP_REDIRECT, MAX_ITEM_SIZE, Page, RelationFile};
+    use rusty_storage::{
+        ItemId, LP_NORMAL, LP_REDIRECT, MAX_ITEM_SIZE, PAGE_SIZE, Page, RelationFile,
+    };
     use rusty_types::Datum;
     use rusty_types::datetime::{Date, Interval, Time, Timestamp};
     use rusty_types::numeric::Numeric;
@@ -3108,5 +3686,619 @@ mod tests {
         let toast = toast_lock(&table);
         assert!(!toast.contains(old_id));
         assert!(toast.contains(new_id));
+    }
+
+    #[test]
+    fn fillfactor_range_is_validated() {
+        let dir = TempDir::new("heap_fillfactor_validate");
+        let table = table(&dir);
+        assert_eq!(table.fillfactor(), 100);
+        assert!(table.set_fillfactor(9).is_err());
+        assert!(table.set_fillfactor(101).is_err());
+        table.set_fillfactor(10).unwrap();
+        assert_eq!(table.fillfactor(), 10);
+        table.set_fillfactor(100).unwrap();
+        assert_eq!(table.fillfactor(), 100);
+    }
+
+    #[test]
+    fn fillfactor_leaves_free_space_on_insert() {
+        let dense_dir = TempDir::new("heap_fillfactor_dense");
+        let sparse_dir = TempDir::new("heap_fillfactor_sparse");
+        let mut dense = table(&dense_dir);
+        let mut sparse = table(&sparse_dir);
+        sparse.set_fillfactor(50).unwrap();
+        let mut clog = Clog::in_memory();
+        for index in 0..200u32 {
+            insert(
+                &mut dense,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32)],
+            );
+        }
+        let mut clog = Clog::in_memory();
+        for index in 0..200u32 {
+            insert(
+                &mut sparse,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32)],
+            );
+        }
+        let dense_page = dense.main.read(0).unwrap();
+        let sparse_page = sparse.main.read(0).unwrap();
+        assert!(
+            sparse_page.free_space() >= PAGE_SIZE / 2,
+            "fillfactor 50 must keep half of page 0 free, got {}",
+            sparse_page.free_space()
+        );
+        assert!(dense_page.free_space() < sparse_page.free_space());
+        assert!(sparse.nblocks() > dense.nblocks());
+    }
+
+    #[test]
+    fn all_visible_flag_and_vm_are_maintained() {
+        let dir = TempDir::new("heap_all_visible");
+        let mut table = table(&dir);
+        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(5)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert!(table.page_is_all_visible(0).unwrap());
+        assert!(table.is_all_visible(0));
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        assert!(!table.page_is_all_visible(0).unwrap());
+        assert!(!table.is_all_visible(0));
+    }
+
+    #[test]
+    fn all_visible_page_flag_survives_reopen() {
+        let dir = TempDir::new("heap_all_visible_reopen");
+        let path = dir.join("heap");
+        {
+            let mut table = HeapTable::create(&path).unwrap();
+            let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+            insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+            table
+                .vacuum(
+                    &FreezeHorizon::new(xid(100), xid(5)),
+                    &clog,
+                    TransactionId::INVALID,
+                )
+                .unwrap();
+        }
+        let table = HeapTable::open(&path).unwrap();
+        assert!(table.page_is_all_visible(0).unwrap());
+        assert!(table.is_all_visible(0));
+    }
+
+    #[test]
+    fn all_visible_is_cleared_by_delete() {
+        let dir = TempDir::new("heap_all_visible_delete");
+        let mut table = table(&dir);
+        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(5)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert!(table.is_all_visible(0));
+        table.delete(tid, xid(20), cid(1)).unwrap();
+        assert!(!table.page_is_all_visible(0).unwrap());
+        assert!(!table.is_all_visible(0));
+    }
+
+    #[test]
+    fn page_compression_covers_insert_update_scan_and_vacuum() {
+        use crate::store::PageCompression;
+        let dir = TempDir::new("heap_page_compression");
+        let mut table = table(&dir);
+        table.set_page_compression(PageCompression::Lz4);
+        assert_eq!(table.page_compression(), PageCompression::Lz4);
+        let mut clog = Clog::in_memory();
+        let mut tids = Vec::new();
+        for index in 0..120u32 {
+            tids.push(insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Text(format!(
+                    "compressible value {index} {}",
+                    "abc".repeat(30)
+                ))],
+            ));
+        }
+        assert_eq!(
+            table
+                .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+                .unwrap()
+                .len(),
+            120
+        );
+        table
+            .update(
+                tids[10],
+                xid(500),
+                cid(1),
+                &[Datum::Text("updated ".repeat(50))],
+            )
+            .unwrap();
+        clog.set_status(xid(500), TransactionStatus::Committed)
+            .unwrap();
+        table.delete(tids[20], xid(501), cid(2)).unwrap();
+        clog.set_status(xid(501), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(600), xid(550)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        assert_eq!(
+            table
+                .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+                .unwrap()
+                .len(),
+            119
+        );
+        let ratio = table.heap_page_compression_ratio().unwrap();
+        assert!(ratio.raw_bytes > ratio.stored_bytes, "ratio: {ratio:?}");
+        assert!(ratio.ratio < 1.0, "ratio was {}", ratio.ratio);
+    }
+
+    #[test]
+    fn compression_ratio_is_one_without_compression() {
+        let dir = TempDir::new("heap_ratio_raw");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let ratio = table.heap_page_compression_ratio().unwrap();
+        assert_eq!(ratio.blocks, 1);
+        assert_eq!(ratio.raw_bytes, PAGE_SIZE as u64);
+        assert_eq!(ratio.stored_bytes, PAGE_SIZE as u64);
+        assert_eq!(ratio.ratio, 1.0);
+    }
+
+    #[test]
+    fn compression_ratio_of_an_empty_relation_is_one() {
+        let dir = TempDir::new("heap_ratio_empty");
+        let table = table(&dir);
+        let ratio = table.heap_page_compression_ratio().unwrap();
+        assert_eq!(ratio.blocks, 0);
+        assert_eq!(ratio.raw_bytes, 0);
+        assert_eq!(ratio.stored_bytes, 0);
+        assert_eq!(ratio.ratio, 1.0);
+    }
+
+    #[test]
+    fn compressed_wal_replay_reproduces_heap_bytes() {
+        use crate::store::PageCompression;
+        let dir = TempDir::new("heap_compressed_wal");
+        let wal_dir = dir.join("wal");
+        let mut table = HeapTable::create(dir.join("heap")).unwrap();
+        table.set_page_compression(PageCompression::Lz4);
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        let first = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("wal ".repeat(300))],
+        );
+        let second = table
+            .update(
+                first,
+                xid(20),
+                cid(1),
+                &[Datum::Text("wal updated ".repeat(300))],
+            )
+            .unwrap();
+        table.delete(second, xid(30), cid(2)).unwrap();
+        let original = all_pages(&table);
+        drop(table);
+
+        let replay = std::sync::Arc::new(HeapTable::create(dir.join("replay")).unwrap());
+        replay.set_page_compression(PageCompression::Lz4);
+        replay_heap_wal(&wal_dir, &replay);
+        assert_eq!(all_pages(&replay), original);
+    }
+
+    #[test]
+    fn empty_table_stats_are_zero() {
+        let dir = TempDir::new("heap_stats_empty");
+        let table = table(&dir);
+        let clog = Clog::in_memory();
+        let stats = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(
+            stats,
+            HeapStats {
+                table_len: 0,
+                tuple_count: 0,
+                tuple_len: 0,
+                tuple_percent: 0.0,
+                dead_tuple_count: 0,
+                dead_tuple_len: 0,
+                dead_tuple_percent: 0.0,
+                free_space: 0,
+                free_percent: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn heap_stats_after_insert() {
+        let dir = TempDir::new("heap_stats_insert");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        for index in 0..3u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32)],
+            );
+        }
+        let stats = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(
+            stats.table_len,
+            u64::from(table.nblocks()) * PAGE_SIZE as u64
+        );
+        assert_eq!(stats.tuple_count, 3);
+        assert!(stats.tuple_len > 0);
+        assert_eq!(stats.dead_tuple_count, 0);
+        assert_eq!(stats.dead_tuple_len, 0);
+        assert!(stats.free_space > 0);
+        assert!(stats.tuple_percent > 0.0);
+        assert!(stats.free_percent > 0.0);
+    }
+
+    #[test]
+    fn heap_stats_dead_grows_on_delete_and_shrinks_on_vacuum() {
+        let dir = TempDir::new("heap_stats_delete");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let first = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        insert(&mut table, &mut clog, 12, &[Datum::Int4(3)]);
+        table.delete(first, xid(20), cid(1)).unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let before = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(before.tuple_count, 2);
+        assert_eq!(before.dead_tuple_count, 1);
+        assert!(before.dead_tuple_len > 0);
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let after = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(after.tuple_count, 2);
+        assert_eq!(after.dead_tuple_count, 0);
+        assert_eq!(after.dead_tuple_len, 0);
+        assert!(after.free_space > before.free_space);
+    }
+
+    #[test]
+    fn heap_stats_count_an_old_version_as_dead_after_update() {
+        let dir = TempDir::new("heap_stats_update");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let stats = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(stats.tuple_count, 1);
+        assert_eq!(stats.dead_tuple_count, 1);
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let stats = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(stats.dead_tuple_count, 0);
+    }
+
+    #[test]
+    fn fast_and_full_stats_match_when_vm_is_accurate() {
+        let dir = TempDir::new("heap_stats_fast");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        for index in 0..20u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32)],
+            );
+        }
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let full = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        let fast = table
+            .table_stats_fast(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(fast, full);
+        assert!(table.is_all_visible(0));
+    }
+
+    #[test]
+    fn page_stats_sum_to_the_page_size() {
+        let dir = TempDir::new("heap_page_stats");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        for index in 0..30u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Text("x".repeat(200))],
+            );
+        }
+        let heap = table
+            .table_stats(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        let mut free = 0u64;
+        for block in 0..table.nblocks() {
+            let page = table.page_stats(block).unwrap();
+            assert_eq!(
+                page.header_bytes
+                    + page.item_id_bytes
+                    + page.tuple_bytes
+                    + page.dead_bytes
+                    + page.free_bytes,
+                PAGE_SIZE as u64
+            );
+            free += page.free_bytes;
+        }
+        assert_eq!(free, heap.free_space);
+        assert_eq!(
+            heap.table_len,
+            u64::from(table.nblocks()) * PAGE_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn page_stats_count_redirects() {
+        let dir = TempDir::new("heap_page_stats_redirect");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let stats = table.page_stats(0).unwrap();
+        assert_eq!(stats.redirect_count, 1);
+        assert!(stats.item_count >= 3);
+    }
+
+    struct FixedIndex(IndexStats);
+
+    impl IndexStatsSource for FixedIndex {
+        fn index_stats(&self) -> IndexStats {
+            self.0
+        }
+    }
+
+    fn fixed_index() -> IndexStats {
+        IndexStats {
+            level: 1,
+            pages: 3,
+            leaf_pages: 2,
+            entries: 100,
+            average_item_size: 32.0,
+            fill_factor: 70.0,
+        }
+    }
+
+    #[test]
+    fn index_stats_callback_returns_the_source_stats() {
+        let dir = TempDir::new("heap_index_stats");
+        let table = table(&dir);
+        let expected = fixed_index();
+        assert_eq!(table.index_stats(&FixedIndex(expected)), expected);
+    }
+
+    #[test]
+    fn relation_sizes_report_every_fork() {
+        let dir = TempDir::new("heap_relation_sizes");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table.flush().unwrap();
+        let sizes = table.relation_sizes().unwrap();
+        assert_eq!(sizes.main, u64::from(table.nblocks()) * PAGE_SIZE as u64);
+        assert_eq!(sizes.fsm, PAGE_SIZE as u64);
+        assert_eq!(sizes.vm, 0);
+        assert_eq!(sizes.toast, 0);
+        assert_eq!(sizes.toast_index, 0);
+        assert_eq!(
+            sizes.total,
+            sizes.main + sizes.fsm + sizes.vm + sizes.toast + sizes.toast_index
+        );
+
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let sizes = table.relation_sizes().unwrap();
+        assert_eq!(sizes.vm, PAGE_SIZE as u64);
+
+        table.set_toast_threshold(32);
+        insert(
+            &mut table,
+            &mut clog,
+            11,
+            &[Datum::Text("toast ".repeat(500))],
+        );
+        let sizes = table.relation_sizes().unwrap();
+        assert!(sizes.toast > 0);
+        assert!(sizes.toast_index > 0);
+    }
+
+    #[test]
+    fn total_relation_size_is_the_component_sum() {
+        let dir = TempDir::new("heap_total_size");
+        let table = table(&dir);
+        let sizes = table.relation_sizes().unwrap();
+        assert_eq!(table.total_relation_size().unwrap(), sizes.total);
+    }
+
+    #[test]
+    fn toast_stats_report_values_and_chunks() {
+        let dir = TempDir::new("heap_toast_stats");
+        let mut table = table(&dir);
+        table.set_toast_threshold(32);
+        let mut clog = Clog::in_memory();
+        insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("stats ".repeat(500))],
+        );
+        let stats = table.toast_stats().unwrap();
+        assert_eq!(stats.values, 1);
+        assert!(stats.chunks >= 1);
+        assert_eq!(stats.bytes, 3000);
+        assert!((stats.average_chunk_size - stats.bytes as f64 / stats.chunks as f64).abs() < 1e-9);
+    }
+
+    #[test]
+    fn space_report_contains_every_section() {
+        let dir = TempDir::new("heap_space_report");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let report = table
+            .space_report(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                Some(&FixedIndex(fixed_index())),
+            )
+            .unwrap();
+        assert!(report.starts_with("Heap space report\n"));
+        for section in [
+            "table length",
+            "live tuples",
+            "dead tuples",
+            "free space",
+            "main fork",
+            "free space map",
+            "visibility map",
+            "toast",
+            "toast index",
+            "total relation size",
+            "toast values",
+            "toast chunks",
+            "toast bytes",
+            "average chunk size",
+            "btree level",
+            "btree pages",
+            "btree leaf pages",
+            "btree entries",
+            "average item size",
+            "btree fill factor",
+        ] {
+            assert!(report.contains(section), "missing {section} in\n{report}");
+        }
+    }
+
+    #[test]
+    fn space_report_renders_a_golden_table() {
+        let heap = HeapStats {
+            table_len: 1000,
+            tuple_count: 10,
+            tuple_len: 500,
+            tuple_percent: 50.0,
+            dead_tuple_count: 2,
+            dead_tuple_len: 100,
+            dead_tuple_percent: 10.0,
+            free_space: 300,
+            free_percent: 30.0,
+        };
+        let sizes = RelationSizes {
+            main: 8192,
+            fsm: 4096,
+            vm: 2048,
+            toast: 16384,
+            toast_index: 8192,
+            total: 38912,
+        };
+        let toast = ToastStats {
+            values: 4,
+            chunks: 10,
+            bytes: 40000,
+            average_chunk_size: 4000.0,
+        };
+        let index = fixed_index();
+        let report = render_space_report(&heap, &sizes, &toast, Some(&index));
+        let expected = "\
+Heap space report
+-----------------------------------------
+table length             1000 bytes
+live tuples              10 (500 bytes, 50.00%)
+dead tuples              2 (100 bytes, 10.00%)
+free space               300 bytes (30.00%)
+-----------------------------------------
+main fork                8192 bytes
+free space map           4096 bytes
+visibility map           2048 bytes
+toast                    16384 bytes
+toast index              8192 bytes
+total relation size      38912 bytes
+-----------------------------------------
+toast values             4
+toast chunks             10
+toast bytes              40000 bytes
+average chunk size       4000.00
+-----------------------------------------
+btree level              1
+btree pages              3
+btree leaf pages         2
+btree entries            100
+average item size        32.00
+btree fill factor        70.00
+";
+        assert_eq!(report, expected);
     }
 }

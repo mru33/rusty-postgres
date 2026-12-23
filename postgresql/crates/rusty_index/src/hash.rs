@@ -405,6 +405,29 @@ pub struct HashIndex {
     pub(crate) meta: HashMeta,
 }
 
+/// An iterator over every `(key, tid)` pair in a [`HashIndex`].
+pub struct HashIter {
+    entries: std::vec::IntoIter<(Vec<u8>, Tid)>,
+}
+
+impl Iterator for HashIter {
+    type Item = (Vec<u8>, Tid);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl ExactSizeIterator for HashIter {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl HashIndex {
     /// Creates a new, empty hash index at `path`.
     ///
@@ -500,6 +523,47 @@ impl HashIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.meta.ntuples == 0
+    }
+
+    /// Iterates over every stored `(key, tid)` pair in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when a bucket
+    /// chain cannot be read.
+    pub fn iter(&mut self) -> Result<HashIter, IndexError> {
+        let mut entries = Vec::new();
+        for bucket in 0..=self.meta.max_bucket {
+            let (mut found, _) = self.chain_contents(bucket)?;
+            entries.append(&mut found);
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        Ok(HashIter {
+            entries: entries.into_iter(),
+        })
+    }
+
+    /// Removes every entry whose tuple identifier is in `dead`.
+    ///
+    /// The public iterator supplies the keys, so no separate key hints are
+    /// needed. Returns the number of removed entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] on page or I/O
+    /// errors.
+    pub fn vacuum(&mut self, dead: &BTreeSet<u64>) -> Result<u64, IndexError> {
+        if dead.is_empty() {
+            return Ok(0);
+        }
+        let entries: Vec<(Vec<u8>, Tid)> = self.iter()?.collect();
+        let mut removed = 0u64;
+        for (key, tid) in entries {
+            if dead.contains(&tid.raw()) && self.delete(&key, tid)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Returns the number of live buckets.
@@ -756,6 +820,10 @@ impl HashIndex {
         if self.meta.ntuples <= limit {
             return Ok(());
         }
+        self.split()
+    }
+
+    pub(crate) fn split_once(&mut self) -> Result<(), IndexError> {
         self.split()
     }
 

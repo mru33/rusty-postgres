@@ -237,7 +237,10 @@ pub enum ZoneValue {
     Int(i64),
     /// A floating-point bound.
     Float(f64),
-    /// A text bound (lexicographic).
+    /// A text bound.
+    ///
+    /// Text is ordered by its UTF-8 bytes (binary collation), which coincides
+    /// with Unicode code-point order and is independent of locale.
     Text(String),
 }
 

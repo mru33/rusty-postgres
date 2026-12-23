@@ -44,6 +44,8 @@ pub struct Cli {
     pub tuples_only: bool,
     /// `-q`: quiet.
     pub quiet: bool,
+    /// `-e`/`--no-readline`: disable interactive line editing.
+    pub no_readline: bool,
     /// Raw `-P key=value` settings.
     pub print_options: Vec<(String, String)>,
     /// `--version`.
@@ -185,6 +187,10 @@ impl Cli {
                 reject_inline(inline, &option)?;
                 self.no_psqlrc = true;
             }
+            "no-readline" => {
+                reject_inline(inline, &option)?;
+                self.no_readline = true;
+            }
             "csv" => {
                 reject_inline(inline, &option)?;
                 self.format = Some(OutputFormat::Csv);
@@ -232,6 +238,7 @@ impl Cli {
                 'A' => self.format = Some(OutputFormat::Unaligned),
                 't' => self.tuples_only = true,
                 'q' => self.quiet = true,
+                'e' => self.no_readline = true,
                 'h' | 'p' | 'U' | 'd' | 'c' | 'f' | 'v' | 'P' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
@@ -432,12 +439,14 @@ mod tests {
 
     #[test]
     fn flags() {
-        let cli = parse(&["-W", "-X", "-A", "-t", "-q", "--csv"]).unwrap();
+        let cli = parse(&["-W", "-X", "-A", "-t", "-q", "-e", "--csv"]).unwrap();
         assert!(cli.prompt_password);
         assert!(cli.no_psqlrc);
         assert_eq!(cli.format, Some(OutputFormat::Csv));
         assert!(cli.tuples_only);
         assert!(cli.quiet);
+        assert!(cli.no_readline);
+        assert!(parse(&["--no-readline"]).unwrap().no_readline);
     }
 
     #[test]

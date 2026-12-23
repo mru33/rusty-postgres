@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "pg_dump/pg_restore-compatible logical dump tool for Rusty PostgreSQL."
+description = "pg_dump/pg_restore/pg_dumpall-compatible logical dump tools for Rusty PostgreSQL."
 
 [dependencies]
 rusty_client = { path = "../rusty_client" }

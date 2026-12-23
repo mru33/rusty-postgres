@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "rusty_client",
  "rusty_crypto",
+ "rusty_dump",
  "rusty_pgwire",
  "rusty_tls",
 ]
@@ -17,6 +18,7 @@ name = "rusty_bench"
 version = "0.1.0"
 dependencies = [
  "rusty_client",
+ "rusty_sql",
 ]
 
 [[package]]
@@ -28,6 +30,7 @@ dependencies = [
  "rusty_mvcc",
  "rusty_storage",
  "rusty_types",
+ "rusty_wal",
 ]
 
 [[package]]
@@ -67,6 +70,9 @@ dependencies = [
 [[package]]
 name = "rusty_encoding"
 version = "0.1.0"
+dependencies = [
+ "rusty_sys",
+]
 
 [[package]]
 name = "rusty_exec"
@@ -106,6 +112,7 @@ version = "0.1.0"
 dependencies = [
  "rusty_storage",
  "rusty_types",
+ "rusty_wal",
 ]
 
 [[package]]
@@ -213,6 +220,7 @@ dependencies = [
  "rusty_exec",
  "rusty_funcs",
  "rusty_heap",
+ "rusty_mem",
  "rusty_mvcc",
  "rusty_planner",
  "rusty_plpgsql",

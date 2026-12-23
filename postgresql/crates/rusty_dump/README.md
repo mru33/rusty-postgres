@@ -13,24 +13,39 @@ writes plain SQL, the Rusty custom archive, tar, or a directory archive. It is
 ```text
 pg_dump [OPTION]... [DBNAME]
 pg_restore [OPTION]... [FILENAME]
+pg_dumpall [OPTION]...
 ```
 
 `pg_dump` supports `--format=plain|custom|tar|directory`, `--jobs`,
-`--schema-only`, `--data-only`, `--table` (repeatable), `--inserts`,
-`--column-inserts`, `--on-conflict-do-nothing`, `--no-owner`, `--no-acl`,
-`--clean`, `--if-exists`, `--create`, `--encoding` and `--file`. Directory
-format requires `--file`, and `--jobs` requires directory format. Connection
-options are `-h`, `-p`, `-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`,
-`PGDATABASE` and `PGPASSWORD` fill in defaults.
+`--schema-only`, `--data-only`, `--table` and `--schema` (repeatable),
+`--strict-names`, `--inserts`, `--column-inserts`,
+`--on-conflict-do-nothing`, `--no-owner`, `--no-acl`, `--clean`, `--if-exists`,
+`--create`, `--encoding`, `--compress` and `--file`. Directory format requires
+`--file`, and `--jobs` requires directory format. Connection options are `-h`,
+`-p`, `-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and `PGPASSWORD`
+fill in defaults.
 
 `pg_restore` reads custom, tar and directory archives (and copies plain SQL
-through). It supports `--list`, `--table`, `--section` (repeatable),
-`--schema-only`, `--data-only`, `--clean`, `--if-exists`, `--no-owner`,
-`--no-acl`, `--create`, `--single-transaction`, `--jobs`, `--file` and
-`--dbname`. With `--dbname` the archive is restored through client connections
-and errors report the server's SQLSTATE; directory and custom data blocks use
-`--jobs` worker connections. `--single-transaction` wraps a client restore in
-one transaction and cannot be combined with `--jobs`.
+through). It supports `--list`, `--table` and `--schema` (repeatable),
+`--strict-names`, `--section` (repeatable), `--schema-only`, `--data-only`,
+`--clean`, `--if-exists`, `--no-owner`, `--no-acl`/`--no-privileges`,
+`--no-comments`, `--no-publications`, `--no-subscriptions`, `--create`,
+`--single-transaction`, `--exit-on-error`, `--jobs`, `--file` and `--dbname`.
+With `--dbname` the archive is restored through client connections and errors
+report the server's SQLSTATE; directory and custom data blocks use `--jobs`
+worker connections. `--single-transaction` wraps a client restore in one
+transaction and cannot be combined with `--jobs`; with `--clean` the drops are
+part of that transaction and roll back with it.
+
+`pg_dumpall` dumps a whole cluster. `--globals-only` emits roles, memberships,
+tablespaces and database-level ownership, ACLs and settings; `--roles-only` and
+`--tablespaces-only` narrow that. It also supports `--clean`, `--if-exists`,
+`--no-role-passwords`, `--no-owner`, `--no-acl`, `--no-comments`,
+`--no-publications`, `--no-subscriptions`, `--file` and the usual connection
+options. Every non-template database is dumped in turn after a
+`CREATE DATABASE` and `\connect` line. Role passwords are only emitted when the
+catalog stores a SCRAM verifier; plaintext or other hashes are dropped, and
+`--no-role-passwords` drops all of them.
 
 ```sh
 pg_dump -d app -Fc -f app.dump
@@ -56,7 +71,7 @@ per table.
 The custom archive is a header plus length-prefixed records:
 
 ```text
-header:  "RUSTYDMP" (8 bytes), version u16 LE, reserved u16 LE
+header:  "RUSTYDMP" (8 bytes), version u16 LE, codec u16 LE
 record:  tag u8, payload length u32 LE, payload, CRC32C(payload) u32 LE
 ```
 
@@ -73,6 +88,23 @@ block in a numbered file (`1.dat`, `2.dat`, ...). Tar members are POSIX ustar
 regular files and the header checksum is validated on read; a truncated or
 corrupted member is an error. Directory archives are just `toc.dat` plus the
 numbered files.
+
+## Compression
+
+`--compress 0` stores data blocks verbatim. Levels `1` through `9` all select
+the only compressing codec, a run-length encoder, so the levels collapse; the
+codec id is stored in the archive header's reserved field. Compression applies
+to custom-archive data blocks. Tar and directory data files are written
+uncompressed.
+
+## Diff mode
+
+`pg_dump --diff FILE` compares the current schema with a previous plain dump.
+The previous file is parsed into schema objects (data statements and COPY
+payloads are skipped), then added, removed and changed objects are reported.
+`--diff-mode=objects` writes the full SQL of added and changed objects plus a
+summary; `--diff-mode=sql` writes a line-oriented diff. Diff mode implies
+schema-only output and requires plain format.
 
 ## Library
 
@@ -103,8 +135,13 @@ snapshot.finish()?;
   connection and in the header; catalog strings are decoded as UTF-8.
 - `--create` with a direct `pg_restore --dbname` connection is rejected; emit
   SQL and run it with `psql` instead.
-- `--jobs` parallelizes directory dumps and restores. Custom and tar restores
-  are sequential.
+- `--jobs` parallelizes directory dumps, directory restores and custom data
+  blocks. Tar restores are sequential.
+- Compression applies to custom archives only; tar and directory data files
+  are uncompressed.
+- `pg_dumpall` skips predefined `pg_` roles and tablespaces with no filesystem
+  location, and its per-database `--clean` recreates databases rather than
+  dropping individual objects except in the maintenance database.
 - Extension members are not recreated separately: the extension is created and
   only extension configuration tables have their data dumped.
 - Foreign servers and user mappings are dumped, but FDW-specific options are

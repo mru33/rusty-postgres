@@ -102,6 +102,15 @@ impl From<rusty_index::IndexError> for CatalogError {
     }
 }
 
+impl From<rusty_wal::WalError> for CatalogError {
+    fn from(err: rusty_wal::WalError) -> Self {
+        match err {
+            rusty_wal::WalError::Corrupt(message) => Self::Corrupt(message),
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CatalogError;

@@ -11,6 +11,8 @@ use rusty_client::{Client, ClientOptions};
 use rusty_dump::DumpError;
 use rusty_dump::archive;
 use rusty_dump::cli::{ConnectionParams, DumpOptions, Format};
+use rusty_dump::codec::ArchiveCodec;
+use rusty_dump::diff;
 use rusty_dump::discover::Snapshot;
 use rusty_dump::emit::{self, RenderOptions};
 use rusty_dump::files::{self, DirectoryDataWriter, TarDataWriter};
@@ -39,6 +41,11 @@ Output options:
   -s, --schema-only       dump schema definitions only
   -a, --data-only         dump data only
   -t, --table=NAME        dump only matching tables (repeatable)
+  -n, --schema=NAME       dump only matching schemas (repeatable)
+      --strict-names      fail when a -t/-n pattern matches nothing
+  -Z, --compress=0-9      compression level (custom format)
+      --diff=FILE         compare with a previous plain dump
+      --diff-mode=MODE    diff output: objects or sql
       --inserts           use INSERT instead of COPY
       --column-inserts    use INSERT with column names
       --on-conflict-do-nothing
@@ -103,7 +110,7 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let render = RenderOptions {
-        schema_only: options.schema_only,
+        schema_only: options.schema_only || options.diff.is_some(),
         data_only: options.data_only,
         inserts: options.inserts,
         column_inserts: options.column_inserts,
@@ -114,10 +121,40 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         if_exists: options.if_exists,
         create: options.create,
         tables: options.tables.clone(),
+        schemas: options.schemas.clone(),
         encoding: options.encoding.clone(),
     };
     let plan = emit::plan_dump(&catalog, &render);
+    if options.strict_names {
+        emit::check_strict_names(&plan, &options.tables, &options.schemas)?;
+    }
     let mode = DataMode::from(&render);
+
+    if let Some(diff_path) = &options.diff {
+        let previous_sql = std::fs::read_to_string(diff_path)?;
+        let mut current_sql = Vec::new();
+        {
+            let mut diff_render = render.clone();
+            diff_render.create = false;
+            diff_render.clean = false;
+            let mut writer = PlainWriter::new(&mut current_sql, diff_render, Vec::new());
+            stream::stream_dump(&plan, &mut snapshot, &mut writer, &mode)?;
+        }
+        let previous = diff::parse_plain_dump(&previous_sql);
+        let current = diff::parse_plain_dump(&String::from_utf8_lossy(&current_sql));
+        let object_diff = diff::diff_objects(&previous, &current);
+        let mut out = open_output(options)?;
+        diff::render_diff(
+            &mut out,
+            &previous,
+            &current,
+            &object_diff,
+            options.diff_mode,
+        )?;
+        out.flush()?;
+        snapshot.finish()?;
+        return Ok(());
+    }
 
     match options.format {
         Format::Plain => {
@@ -126,7 +163,10 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
             stream::stream_dump(&plan, &mut snapshot, &mut writer, &mode)?;
         }
         Format::Custom => {
-            let mut writer = CustomWriter::new(open_output(options)?)?;
+            let mut writer = CustomWriter::with_codec(
+                open_output(options)?,
+                ArchiveCodec::from_level(options.compress),
+            )?;
             stream::stream_dump(&plan, &mut snapshot, &mut writer, &mode)?;
         }
         Format::Tar => {

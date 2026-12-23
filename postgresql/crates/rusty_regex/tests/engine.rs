@@ -680,13 +680,15 @@ fn error_display_mentions_problem() {
 }
 
 #[test]
-fn error_unsupported_lookahead() {
+fn error_unsupported_lookbehind() {
+    assert!(Regex::new("a(?=b)").is_ok());
+    assert!(Regex::new("a(?!b)").is_ok());
     assert!(matches!(
-        Regex::new("a(?=b)"),
+        Regex::new("a(?<=b)"),
         Err(RegexError::Unsupported(_))
     ));
     assert!(matches!(
-        Regex::new("a(?!b)"),
+        Regex::new("a(?<!b)"),
         Err(RegexError::Unsupported(_))
     ));
 }

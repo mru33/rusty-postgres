@@ -61,12 +61,14 @@ pub mod atomic_file;
 pub mod audit;
 pub mod auth;
 pub mod authorization;
+pub mod backup;
 pub mod cancel;
 pub mod cipher;
 pub mod connector;
 pub mod error;
 pub mod hex;
 pub mod http;
+pub mod jobs;
 pub mod json;
 pub mod logging;
 pub mod metrics;
@@ -87,11 +89,16 @@ pub mod users;
 pub use app::{App, AppServices};
 pub use audit::{AuditEntry, AuditLog};
 pub use auth::{PasswordVerifier, Pbkdf2Verifier, constant_time_eq};
+pub use backup::{
+    ArchiveFormat, BackupEngine, BackupLimits, BackupService, DumpRequest, RestoreSettings,
+    RustyDumpEngine,
+};
 pub use cancel::{CancelFlag, QueryRegistry};
 pub use cipher::AeadCipher;
 pub use connector::{ConnectorConfig, DatabaseConnector, PgConnector, QueryColumn, QueryResult};
 pub use error::{Error, Result};
 pub use http::{Method, Request, Response};
+pub use jobs::{Job, JobKind, JobManager, JobStatus};
 pub use logging::RequestLog;
 pub use metrics::Metrics;
 pub use profile_file::FileProfileStore;

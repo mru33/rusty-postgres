@@ -193,6 +193,8 @@ fn statement_type_name(statement: &Statement) -> &'static str {
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
         Statement::Empty(_) => "empty",
+        #[allow(unreachable_patterns)]
+        _ => "unsupported statement",
     }
 }
 
@@ -1133,6 +1135,7 @@ fn analyze_expr(
             feature: "JSON_TABLE".to_owned(),
             position: position(expr.span),
         }),
+        ExprKind::Error => Err(PlannerError::syntax("invalid expression")),
     }
 }
 
@@ -2233,11 +2236,9 @@ fn expand_grouping_item(
 ) -> Result<Vec<Vec<Expr>>, PlannerError> {
     match &item.kind {
         sql::GroupByItemKind::Expr(expr) => {
-            let analyzed = analyze_group_expression(expr, ctx, target_list)?;
-            if !all_exprs.contains(&analyzed) {
-                all_exprs.push(analyzed.clone());
-            }
-            Ok(vec![vec![analyzed]])
+            let mut set = Vec::new();
+            expand_grouping_expression(expr, ctx, target_list, all_exprs, &mut set)?;
+            Ok(vec![set])
         }
         sql::GroupByItemKind::Empty => Ok(vec![Vec::new()]),
         sql::GroupByItemKind::GroupingSets(items) => {
@@ -2285,11 +2286,7 @@ fn analyze_group_item_list(
     for item in items {
         match &item.kind {
             sql::GroupByItemKind::Expr(expr) => {
-                let analyzed = analyze_group_expression(expr, ctx, target_list)?;
-                if !all_exprs.contains(&analyzed) {
-                    all_exprs.push(analyzed.clone());
-                }
-                exprs.push(analyzed);
+                expand_grouping_expression(expr, ctx, target_list, all_exprs, &mut exprs)?;
             }
             sql::GroupByItemKind::Empty => {}
             _ => {
@@ -2301,6 +2298,33 @@ fn analyze_group_item_list(
         }
     }
     Ok(exprs)
+}
+
+/// Appends the expressions of one grouping element to `set`.
+///
+/// A row constructor `(a, b)` is a composite grouping element and contributes
+/// both expressions, matching PostgreSQL's `ROLLUP ((a, b))` semantics.
+fn expand_grouping_expression(
+    expr: &SqlExpr,
+    ctx: &Ctx<'_>,
+    target_list: &[TargetEntry],
+    all_exprs: &mut Vec<Expr>,
+    set: &mut Vec<Expr>,
+) -> Result<(), PlannerError> {
+    if let ExprKind::Row(items) = &expr.kind {
+        for item in items {
+            expand_grouping_expression(item, ctx, target_list, all_exprs, set)?;
+        }
+        return Ok(());
+    }
+    let analyzed = analyze_group_expression(expr, ctx, target_list)?;
+    if !all_exprs.contains(&analyzed) {
+        all_exprs.push(analyzed.clone());
+    }
+    if !set.contains(&analyzed) {
+        set.push(analyzed);
+    }
+    Ok(())
 }
 
 fn analyze_group_expression(

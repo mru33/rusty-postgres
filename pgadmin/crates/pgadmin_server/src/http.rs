@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::json::Value;
@@ -23,6 +24,8 @@ pub const MAX_HEADERS: usize = 64;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum request body size, in bytes.
 pub const MAX_BODY: usize = 1024 * 1024;
+/// Hard connection-level cap for uploads; handlers enforce tighter limits.
+pub const MAX_UPLOAD_BODY: usize = 512 * 1024 * 1024;
 
 /// An HTTP method understood by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,6 +272,18 @@ impl Request {
 /// Returns an [`Error`] whose status is one of `400`, `405`, `413`, `431`,
 /// `501` or `505` for malformed or oversized input.
 pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<Request>> {
+    read_request_with_limit(reader, MAX_BODY)
+}
+
+/// Reads one request with an explicit body limit.
+///
+/// The request-line and header limits are unchanged. Returns an [`Error`]
+/// whose status is one of `400`, `405`, `413`, `431`, `501` or `505` for
+/// malformed or oversized input.
+pub fn read_request_with_limit<R: BufRead>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<Option<Request>> {
     let mut line = Vec::new();
     let read = read_limited_line(reader, &mut line, MAX_REQUEST_LINE)?;
     if read == 0 {
@@ -373,7 +388,7 @@ pub fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<Request>> {
         return Err(Error::new(501, "Transfer-Encoding is not supported"));
     }
     let body_length = content_length.unwrap_or(0);
-    if body_length > MAX_BODY {
+    if body_length > max_body {
         return Err(Error::new(413, "request body too large"));
     }
     let mut body = vec![0u8; body_length];
@@ -542,6 +557,15 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// Response body bytes.
     pub body: Vec<u8>,
+    /// File streamed with chunked transfer encoding, when set.
+    pub stream: Option<StreamBody>,
+}
+
+/// A file-backed response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamBody {
+    /// File to stream. It is removed after the response is written.
+    pub path: PathBuf,
 }
 
 impl Response {
@@ -551,6 +575,17 @@ impl Response {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            stream: None,
+        }
+    }
+
+    /// Creates a chunked response streaming `path` with `content_type`.
+    pub fn stream(status: u16, content_type: &str, path: impl Into<PathBuf>) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
+            body: Vec::new(),
+            stream: Some(StreamBody { path: path.into() }),
         }
     }
 
@@ -634,7 +669,11 @@ impl Response {
         if !self.body.is_empty() && !self.has_header("content-type") {
             buffer.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
         }
-        write!(&mut buffer, "Content-Length: {}\r\n", self.body.len())?;
+        if self.stream.is_some() {
+            buffer.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        } else {
+            write!(&mut buffer, "Content-Length: {}\r\n", self.body.len())?;
+        }
         buffer.extend_from_slice(if keep_alive {
             b"Connection: keep-alive\r\n"
         } else {
@@ -645,7 +684,34 @@ impl Response {
             buffer.extend_from_slice(&self.body);
         }
         writer.write_all(&buffer)?;
+        if let Some(stream) = &self.stream {
+            let guard = TempFileGuard(&stream.path);
+            if !head {
+                let mut file = std::fs::File::open(&stream.path)?;
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let read = file.read(&mut chunk)?;
+                    if read == 0 {
+                        break;
+                    }
+                    write!(writer, "{read:x}\r\n")?;
+                    writer.write_all(&chunk[..read])?;
+                    writer.write_all(b"\r\n")?;
+                }
+                writer.write_all(b"0\r\n\r\n")?;
+            }
+            drop(guard);
+        }
         writer.flush()
+    }
+}
+
+/// Removes a streamed response file when it goes out of scope.
+struct TempFileGuard<'a>(&'a Path);
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
     }
 }
 

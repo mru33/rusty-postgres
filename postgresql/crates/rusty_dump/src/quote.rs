@@ -103,11 +103,43 @@ pub fn comment_statement(target: &str, value: &str) -> String {
 
 /// Splits an `aclitem[]` rendered as space-separated text into its items.
 ///
-/// The catalog queries aggregate `relacl` with `array_to_string(..., ' ')`, so
-/// one entry per item comes back. An empty string means a null ACL, which is
-/// the default privilege set.
+/// An empty string means a null ACL, which is the default privilege set.
 pub fn acl_items(acl: &str) -> impl Iterator<Item = &str> {
     acl.split_whitespace().filter(|item| !item.is_empty())
+}
+
+/// Parses an ACL value in either array text (`{a,b}`) or space-separated form.
+pub fn parse_acl(acl: &str) -> Vec<String> {
+    let acl = acl.trim();
+    let Some(inner) = acl
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return acl_items(acl).map(str::to_owned).collect();
+    };
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => {
+                if quoted && chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            ',' if !quoted => items.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    items.push(current);
+    items
 }
 
 /// Quotes a role name for `GRANT`/`REVOKE`, mapping the empty grantee to

@@ -148,6 +148,7 @@ fn seq_scan() -> Plan {
         relation_name: "t".into(),
         relation_oid: table_oid(),
         filter: None,
+        parallel_aware: false,
         schema: schema(),
         stats: stats(),
     })

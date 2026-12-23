@@ -71,6 +71,16 @@ pub(crate) enum Ast {
         /// Whether the greedy alternative is preferred.
         greedy: bool,
     },
+    /// A zero-width lookahead constraint.
+    Look {
+        /// Whether the constraint must match (positive) or must not match.
+        positive: bool,
+        /// The constraint expression.
+        node: Box<Ast>,
+    },
+    /// An atomic group: match the inner expression and never backtrack into
+    /// it.
+    Atomic(Box<Ast>),
     /// A backreference to a capture group.
     Backref(u32),
 }

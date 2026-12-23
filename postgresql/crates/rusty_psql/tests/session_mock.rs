@@ -25,6 +25,7 @@ use rusty_pgwire::{
 };
 use rusty_psql::format::PrintSettings;
 use rusty_psql::session::{Session, SessionConfig, connect_client};
+use rusty_psql::terminal::TestTerminal;
 
 #[derive(Default)]
 struct MockState {
@@ -103,13 +104,14 @@ fn serve(listener: TcpListener, state: Arc<Mutex<MockState>>) {
                     return;
                 }
             }
-            Ok(FrontendMessage::Parse { query, .. }) => {
-                state.lock().unwrap().parsed = Some(query);
+            Ok(FrontendMessage::Parse(message)) => {
+                state.lock().unwrap().parsed = Some(message.query);
                 if stream.write_all(&parse_complete()).is_err() {
                     return;
                 }
             }
-            Ok(FrontendMessage::Describe { target, .. }) => {
+            Ok(FrontendMessage::Describe(message)) => {
+                let target = message.target;
                 let mut out = parameter_description(&[]);
                 if target == StatementTarget::Statement {
                     let parsed = state.lock().unwrap().parsed.clone().unwrap_or_default();
@@ -125,7 +127,7 @@ fn serve(listener: TcpListener, state: Arc<Mutex<MockState>>) {
                     return;
                 }
             }
-            Ok(FrontendMessage::Close { .. }) => {
+            Ok(FrontendMessage::Close(_)) => {
                 if stream.write_all(&close_complete()).is_err() {
                     return;
                 }
@@ -199,6 +201,16 @@ fn respond(stream: &mut std::net::TcpStream, sql: &str, state: &Arc<Mutex<MockSt
         out.extend(row_description(&[field("n", 23)]));
         out.extend(data_row(&[Some(b"1")]));
         out.extend(data_row(&[Some(b"2")]));
+        out.extend(command_complete("SELECT 2"));
+    } else if sql.contains("SELECT relname FROM pg_catalog.pg_class") {
+        out.extend(row_description(&[field("relname", 19)]));
+        out.extend(data_row(&[Some(b"people")]));
+        out.extend(data_row(&[Some(b"orders")]));
+        out.extend(command_complete("SELECT 2"));
+    } else if sql.contains("SELECT a.attname FROM pg_catalog.pg_attribute") {
+        out.extend(row_description(&[field("attname", 19)]));
+        out.extend(data_row(&[Some(b"id")]));
+        out.extend(data_row(&[Some(b"name")]));
         out.extend(command_complete("SELECT 2"));
     } else if sql.contains("AS cmd") {
         out.extend(row_description(&[field("cmd", 25)]));
@@ -728,4 +740,125 @@ fn catalog_pattern_filter_supports_wildcards() {
     assert!(!run.had_error, "{}", run.err);
     assert!(run.out.contains("bar"), "{}", run.out);
     assert!(!run.out.contains("foo"), "{}", run.out);
+}
+
+#[test]
+fn editor_mode_executes_multiline_input() {
+    let server = MockServer::start();
+    let options = server.options();
+    let (client, options) = connect_client(options, false).expect("connect");
+    let mut session = Session::new(client, options, SessionConfig::default());
+    let mut terminal = TestTerminal::new(b"SELECT 1,\r2;\r\\q\r");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    session
+        .run_interactive_editor(&mut terminal, &mut out, &mut err)
+        .expect("editor session");
+    drop(session);
+    let state = Arc::clone(&server.state);
+    server.join();
+    let out = String::from_utf8(out).expect("utf-8");
+    assert!(out.contains("(1 row)"), "{out}");
+    let queries = state.lock().unwrap().queries.clone();
+    assert!(
+        queries.iter().any(|query| query.contains("SELECT 1,\n2;")),
+        "{queries:?}"
+    );
+}
+
+#[test]
+fn editor_ctrl_c_discards_the_pending_statement() {
+    let server = MockServer::start();
+    let options = server.options();
+    let (client, options) = connect_client(options, false).expect("connect");
+    let mut session = Session::new(client, options, SessionConfig::default());
+    let mut terminal = TestTerminal::new(b"SELECT 1\r\x03SELECT 2;\r\\q\r");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    session
+        .run_interactive_editor(&mut terminal, &mut out, &mut err)
+        .expect("editor session");
+    drop(session);
+    let state = Arc::clone(&server.state);
+    server.join();
+    let queries = state.lock().unwrap().queries.clone();
+    assert!(
+        !queries.iter().any(|query| query.contains("SELECT 1")),
+        "{queries:?}"
+    );
+    assert!(
+        queries.iter().any(|query| query.contains("SELECT 2")),
+        "{queries:?}"
+    );
+}
+
+fn run_editor(terminal_bytes: &[u8]) -> (String, String, Vec<String>) {
+    let server = MockServer::start();
+    let options = server.options();
+    let (client, options) = connect_client(options, false).expect("connect");
+    let mut session = Session::new(client, options, SessionConfig::default());
+    let mut terminal = TestTerminal::new(terminal_bytes);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    session
+        .run_interactive_editor(&mut terminal, &mut out, &mut err)
+        .expect("editor session");
+    drop(session);
+    let state = Arc::clone(&server.state);
+    server.join();
+    let queries = state.lock().unwrap().queries.clone();
+    (
+        String::from_utf8(out).expect("utf-8"),
+        String::from_utf8(err).expect("utf-8"),
+        queries,
+    )
+}
+
+#[test]
+fn tab_completes_relation_names_from_the_catalog() {
+    let (_, err, queries) = run_editor(b"SELECT * FROM pe\t;\r\\q\r");
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        queries.iter().any(|query| query.contains("FROM people;")),
+        "{queries:?}"
+    );
+}
+
+#[test]
+fn tab_completes_column_names_for_a_relation_in_the_statement() {
+    let (_, err, queries) = run_editor(b"SELECT * FROM people WHERE na\t;\r\\q\r");
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        queries.iter().any(|query| query.contains("WHERE name;")),
+        "{queries:?}"
+    );
+}
+
+#[test]
+fn editor_history_is_loaded_and_saved_with_a_maximum() {
+    let directory = temp_dir("editor_history");
+    let path = directory.join("history");
+    fs::write(&path, "old line\n").expect("seed history");
+    let server = MockServer::start();
+    let options = server.options();
+    let (client, options) = connect_client(options, false).expect("connect");
+    let config = SessionConfig {
+        history_path: Some(path.clone()),
+        history_max: 2,
+        ..SessionConfig::default()
+    };
+    let mut session = Session::new(client, options, config);
+    let mut terminal = TestTerminal::new(b"SELECT 1;\r\x04");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    session
+        .run_interactive_editor(&mut terminal, &mut out, &mut err)
+        .expect("editor session");
+    drop(session);
+    server.join();
+    assert_eq!(
+        fs::read_to_string(&path).expect("saved history"),
+        "old line\nSELECT 1;\n"
+    );
+    let _ = fs::remove_dir_all(directory);
 }

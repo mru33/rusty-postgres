@@ -64,6 +64,10 @@ pub struct IndexDescriptor {
     pub pages: Option<f64>,
     /// Index tuple count when known (`pg_class.reltuples` of the index).
     pub tuples: Option<f64>,
+    /// Fraction of heap pages marked all-visible in the visibility map, in
+    /// `[0, 1]`. Index-only scans still fetch heap tuples from the remaining
+    /// pages to check visibility.
+    pub all_visible_fraction: f64,
 }
 
 impl IndexDescriptor {
@@ -114,6 +118,9 @@ impl IndexDescriptor {
             correlation: 0.0,
             pages: None,
             tuples: None,
+            // Without a visibility map the planner assumes most pages are
+            // visible, matching PostgreSQL's fresh-table assumption.
+            all_visible_fraction: 0.9,
         })
     }
 
@@ -121,6 +128,13 @@ impl IndexDescriptor {
     #[must_use]
     pub fn with_correlation(mut self, correlation: f64) -> Self {
         self.correlation = correlation.clamp(-1.0, 1.0);
+        self
+    }
+
+    /// Sets the fraction of heap pages that are all-visible.
+    #[must_use]
+    pub fn with_all_visible_fraction(mut self, fraction: f64) -> Self {
+        self.all_visible_fraction = fraction.clamp(0.0, 1.0);
         self
     }
 
@@ -265,6 +279,17 @@ pub fn pathkeys_satisfy(available: &[PathKey], required: &[SortGroupClause]) -> 
             .all(|(required, available)| available.satisfies(required))
 }
 
+/// Returns `true` when `available` starts with every key in `required`.
+#[must_use]
+pub fn pathkeys_match(available: &[PathKey], required: &[PathKey]) -> bool {
+    required.len() <= available.len()
+        && required.iter().zip(available).all(|(required, available)| {
+            available.expr == required.expr
+                && available.ascending == required.ascending
+                && available.nulls_first == required.nulls_first
+        })
+}
+
 /// Builds ascending pathkeys for the columns of an index starting at
 /// `start`, as produced by an index scan on one range-table entry.
 ///
@@ -331,6 +356,7 @@ mod tests {
             correlation: 0.0,
             pages: None,
             tuples: None,
+            all_visible_fraction: 0.9,
         }
     }
 

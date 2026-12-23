@@ -6,6 +6,7 @@
 //! valid record; otherwise the corruption is in the middle of the log and is
 //! reported as [`WalError::Corrupt`].
 
+use crate::compression::{NO_COMPRESSION, WalCodec};
 use crate::error::WalError;
 use crate::lsn::Lsn;
 use crate::record::WalRecord;
@@ -24,7 +25,15 @@ pub enum TailState {
 
 /// Pure replay result.
 pub fn replay(bytes: &[u8]) -> Result<(Vec<WalRecord>, TailState), WalError> {
-    let scan = scan_bytes(bytes, Lsn::ZERO);
+    replay_with_codec(bytes, &NO_COMPRESSION)
+}
+
+/// Pure replay result using `codec` to decode compressed records.
+pub fn replay_with_codec(
+    bytes: &[u8],
+    codec: &dyn WalCodec,
+) -> Result<(Vec<WalRecord>, TailState), WalError> {
+    let scan = scan_bytes(bytes, Lsn::ZERO, codec);
     match scan.end {
         ScanEnd::Clean => Ok((scan.records, TailState::Clean)),
         ScanEnd::Torn => Ok((
@@ -59,7 +68,7 @@ pub(crate) struct Scan {
 }
 
 /// Scans `bytes`, tagging records with LSNs starting at `base`.
-pub(crate) fn scan_bytes(bytes: &[u8], base: Lsn) -> Scan {
+pub(crate) fn scan_bytes(bytes: &[u8], base: Lsn, codec: &dyn WalCodec) -> Scan {
     let mut records = Vec::new();
     let mut position = 0usize;
     loop {
@@ -70,7 +79,7 @@ pub(crate) fn scan_bytes(bytes: &[u8], base: Lsn) -> Scan {
                 end: ScanEnd::Clean,
             };
         }
-        match parse_record_at(bytes, position, base) {
+        match parse_record_at(bytes, position, base, codec) {
             Ok(Some((record, total))) => {
                 records.push(record);
                 position += total;
@@ -83,7 +92,13 @@ pub(crate) fn scan_bytes(bytes: &[u8], base: Lsn) -> Scan {
                 };
             }
             Err(_) => {
-                if find_later_valid(bytes, position + 1, base) {
+                let rest = &bytes[position..];
+                let complete_compressed = rest.len() >= 4
+                    && WalRecord::is_compressed(rest)
+                    && WalRecord::peek_len(rest)
+                        .map(|total| position + total <= bytes.len())
+                        .unwrap_or(false);
+                if complete_compressed || find_later_valid(bytes, position + 1, base, codec) {
                     return Scan {
                         records,
                         valid_end: position,
@@ -104,6 +119,7 @@ fn parse_record_at(
     bytes: &[u8],
     position: usize,
     base: Lsn,
+    codec: &dyn WalCodec,
 ) -> Result<Option<(WalRecord, usize)>, WalError> {
     let rest = &bytes[position..];
     if rest.len() < 4 {
@@ -114,14 +130,14 @@ fn parse_record_at(
         return Ok(None);
     }
     let lsn = base + position as u64;
-    let record = WalRecord::decode(rest, lsn)?;
+    let record = WalRecord::decode_with(rest, lsn, codec)?;
     Ok(Some((record, total)))
 }
 
-fn find_later_valid(bytes: &[u8], start: usize, base: Lsn) -> bool {
+fn find_later_valid(bytes: &[u8], start: usize, base: Lsn, codec: &dyn WalCodec) -> bool {
     let mut position = start;
     while position < bytes.len() {
-        if matches!(parse_record_at(bytes, position, base), Ok(Some(_))) {
+        if matches!(parse_record_at(bytes, position, base, codec), Ok(Some(_))) {
             return true;
         }
         position += 1;

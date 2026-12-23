@@ -19,13 +19,16 @@ use rusty_types::oid::OID_INVALID;
 use crate::catalog_util::{
     catalog_without, index_by_name, next_attribute_number, resolve_type_name,
 };
-use crate::cursors::{CursorCommand, Portal, close_after_commit, move_portal, parse_cursor};
+use crate::cursors::{
+    CursorCommand, Portal, close_after_commit, is_backward, move_portal, parse_cursor, rows_size,
+};
 use crate::error::SpiBridgeError;
 use crate::heap_store::{
     HeapProvider, HeapSink, HeapStore, backup_relation, relation_path, remove_relation_files,
     restore_relation,
 };
 use crate::infer::infer_param_types;
+use crate::memory::{DEFAULT_PORTAL_LIMIT, PortalMemory};
 use crate::state::{SavepointState, StatementState, TransactionState};
 
 /// Key used to cache a prepared statement.
@@ -80,6 +83,13 @@ struct CallFrame {
 /// `COMMENT` run through the session as well. Savepoints copy the heap files
 /// and the in-memory catalog, so both data and catalog changes made after a
 /// savepoint are rolled back together.
+///
+/// Cursors declared with `DECLARE ... CURSOR` are materialized into portals.
+/// `WITH HOLD` portals keep their remaining rows after `COMMIT`, while other
+/// portals close. `UPDATE`/`DELETE ... WHERE CURRENT OF` is rejected with
+/// SQLSTATE `0A000` because the planner has no cursor-relative row identity.
+/// Portal rows are accounted against a configurable memory budget
+/// ([`SpiSession::set_portal_memory_limit`]).
 pub struct SpiSession {
     data_dir: PathBuf,
     catalog: Catalog,
@@ -90,6 +100,7 @@ pub struct SpiSession {
     next_savepoint: u64,
     plans: HashMap<PlanKey, Vec<Prepared>>,
     portals: HashMap<String, Portal>,
+    portal_memory: PortalMemory,
     functions: HashMap<String, PlpgsqlFunction>,
     call_frames: Vec<CallFrame>,
     comments: HashMap<String, String>,
@@ -122,6 +133,7 @@ impl SpiSession {
             next_savepoint: 0,
             plans: HashMap::new(),
             portals: HashMap::new(),
+            portal_memory: PortalMemory::new(Some(DEFAULT_PORTAL_LIMIT)),
             functions: HashMap::new(),
             call_frames: Vec::new(),
             comments: HashMap::new(),
@@ -214,6 +226,35 @@ impl SpiSession {
     #[must_use]
     pub fn cursor(&self, name: &str) -> Option<&Portal> {
         self.portals.get(name)
+    }
+
+    /// Returns the bytes currently accounted for materialized portals.
+    #[must_use]
+    pub fn portal_memory_used(&self) -> usize {
+        self.portal_memory.used()
+    }
+
+    /// Returns the portal memory budget, if any.
+    #[must_use]
+    pub fn portal_memory_limit(&self) -> Option<usize> {
+        self.portal_memory.limit()
+    }
+
+    /// Replaces the portal memory budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpiBridgeError::OutOfMemory`] when the open portals do not
+    /// fit in `bytes`; the previous budget stays in effect.
+    pub fn set_portal_memory_limit(&mut self, bytes: usize) -> Result<(), SpiBridgeError> {
+        let mut memory = PortalMemory::new(Some(bytes));
+        memory.rebuild(
+            self.portals
+                .iter()
+                .map(|(name, portal)| (name.clone(), rows_size(&portal.rows))),
+        )?;
+        self.portal_memory = memory;
+        Ok(())
     }
 
     /// Registers a compiled PL/pgSQL function that SQL can invoke as a scalar
@@ -324,6 +365,11 @@ impl SpiSession {
     pub fn commit(&mut self) -> Result<(), SpiBridgeError> {
         self.clear_savepoints()?;
         close_after_commit(&mut self.portals);
+        self.portal_memory.rebuild(
+            self.portals
+                .iter()
+                .map(|(name, portal)| (name.clone(), rows_size(&portal.rows))),
+        )?;
         self.txn.commit()?;
         Ok(())
     }
@@ -340,6 +386,7 @@ impl SpiSession {
     pub fn rollback(&mut self) -> Result<(), SpiBridgeError> {
         self.clear_savepoints()?;
         self.portals.clear();
+        self.portal_memory.clear();
         self.txn.abort()?;
         Ok(())
     }
@@ -384,6 +431,11 @@ impl SpiSession {
     }
 
     fn compile_sql(&self, sql: &str, param_types: &[u32]) -> Result<Vec<Prepared>, SpiBridgeError> {
+        if mentions_current_of(sql) {
+            return Err(SpiBridgeError::Unsupported(
+                "UPDATE/DELETE ... WHERE CURRENT OF is not supported by the planner".to_owned(),
+            ));
+        }
         if let Some((name, arguments)) = registered_call(sql, &self.functions) {
             return Ok(vec![Prepared::Call { name, arguments }]);
         }
@@ -1036,6 +1088,7 @@ impl SpiSession {
             CursorCommand::Declare {
                 name,
                 with_hold,
+                scroll,
                 query,
             } => {
                 if self.portals.contains_key(&name) {
@@ -1045,6 +1098,7 @@ impl SpiSession {
                     });
                 }
                 let (plan, result) = self.run_cursor_query(&query, params)?;
+                self.portal_memory.reserve(&name, rows_size(&result.rows))?;
                 self.portals.insert(
                     name.clone(),
                     Portal {
@@ -1053,6 +1107,7 @@ impl SpiSession {
                         rows: result.rows,
                         position: 0,
                         with_hold,
+                        scroll,
                     },
                 );
                 Ok(SpiResult::new(Vec::new(), "DECLARE CURSOR"))
@@ -1069,6 +1124,12 @@ impl SpiSession {
                         sqlstate: "34000".to_owned(),
                         message: format!("cursor \"{name}\" does not exist"),
                     })?;
+                if !portal.scroll && is_backward(direction) {
+                    return Err(SpiBridgeError::Sql {
+                        sqlstate: "55000".to_owned(),
+                        message: format!("cursor \"{name}\" can only scan forward"),
+                    });
+                }
                 let rows =
                     move_portal(portal, direction).map_err(|message| SpiBridgeError::Sql {
                         sqlstate: "42601".to_owned(),
@@ -1089,10 +1150,12 @@ impl SpiSession {
                             message: format!("cursor \"{name}\" does not exist"),
                         });
                     }
+                    self.portal_memory.release(&name);
                     Ok(SpiResult::new(Vec::new(), "CLOSE CURSOR"))
                 }
                 None => {
                     self.portals.clear();
+                    self.portal_memory.clear();
                     Ok(SpiResult::new(Vec::new(), "CLOSE CURSOR"))
                 }
             },
@@ -1245,6 +1308,11 @@ impl SpiSession {
         self.catalog = target.catalog;
         self.paths = target.paths;
         self.portals = target.portals;
+        self.portal_memory.rebuild(
+            self.portals
+                .iter()
+                .map(|(name, portal)| (name.clone(), rows_size(&portal.rows))),
+        )?;
         for (oid, path) in &self.paths {
             restore_relation(path, Oid::new(*oid), &target.backup)?;
         }
@@ -1488,6 +1556,7 @@ fn drop_object_name(object: DropObjectType) -> &'static str {
         DropObjectType::Database => "DATABASE",
         DropObjectType::Type => "TYPE",
         DropObjectType::Function => "FUNCTION",
+        _ => "OBJECT",
     }
 }
 
@@ -1537,6 +1606,72 @@ fn type_name(oid: u32) -> String {
     name.to_owned()
 }
 
+/// Returns `true` when `sql` contains the keywords `CURRENT OF` outside
+/// strings, identifiers and comments.
+fn mentions_current_of(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\'' {
+                        if bytes.get(index + 1) == Some(&b'\'') {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'"' {
+                        if bytes.get(index + 1) == Some(&b'"') {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            byte if byte.is_ascii_alphanumeric() || byte == b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                words.push(sql[start..index].to_ascii_uppercase());
+            }
+            _ => index += 1,
+        }
+    }
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "CURRENT" && pair[1] == "OF")
+}
+
 /// A human-readable name for a parsed statement.
 fn statement_name(statement: &Statement) -> &'static str {
     match statement {
@@ -1562,5 +1697,6 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
         Statement::Empty(_) => "empty",
+        _ => "utility",
     }
 }

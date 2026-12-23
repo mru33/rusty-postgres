@@ -1646,36 +1646,7 @@ fn schema_name(oid: u32, discovered: &str) -> String {
 }
 
 fn split_acl(acl: &str) -> Vec<String> {
-    let acl = acl.trim();
-    let Some(inner) = acl
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-    else {
-        return acl.split_whitespace().map(str::to_owned).collect();
-    };
-    if inner.is_empty() {
-        return Vec::new();
-    }
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut chars = inner.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '"' => {
-                if quoted && chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    quoted = !quoted;
-                }
-            }
-            ',' if !quoted => items.push(std::mem::take(&mut current)),
-            other => current.push(other),
-        }
-    }
-    items.push(current);
-    items
+    crate::quote::parse_acl(acl)
 }
 
 fn none_if_empty(value: &str) -> Option<String> {

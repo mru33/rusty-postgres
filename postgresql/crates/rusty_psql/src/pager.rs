@@ -59,14 +59,15 @@ pub fn should_page(mode: PagerMode, stdout_is_terminal: bool, redirected: bool) 
     }
 }
 
-/// The pager command: `$PAGER` when set and non-empty, otherwise `more`.
+/// The pager command: `$PSQL_PAGER`, then `$PAGER`, then `more`.
 #[must_use]
 pub fn pager_command<F>(env: F) -> String
 where
     F: Fn(&str) -> Option<String>,
 {
-    env("PAGER")
-        .filter(|command| !command.trim().is_empty())
+    ["PSQL_PAGER", "PAGER"]
+        .iter()
+        .find_map(|name| env(name).filter(|command| !command.trim().is_empty()))
         .unwrap_or_else(|| "more".to_owned())
 }
 
@@ -144,5 +145,15 @@ mod tests {
         assert_eq!(pager_command(|_| None), "more");
         let empty = |name: &str| (name == "PAGER").then(String::new);
         assert_eq!(pager_command(empty), "more");
+    }
+
+    #[test]
+    fn psql_pager_wins_over_pager() {
+        let env = |name: &str| match name {
+            "PSQL_PAGER" => Some("psql-pager".to_owned()),
+            "PAGER" => Some("generic-pager".to_owned()),
+            _ => None,
+        };
+        assert_eq!(pager_command(env), "psql-pager");
     }
 }

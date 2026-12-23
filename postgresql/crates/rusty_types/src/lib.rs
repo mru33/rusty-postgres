@@ -20,8 +20,10 @@
 #![deny(missing_docs)]
 
 pub mod array;
+pub mod catalog;
 pub mod datetime;
 pub mod datum;
+pub mod embedded_tz;
 pub mod error;
 pub mod json;
 pub mod jsonb;
@@ -32,6 +34,7 @@ pub mod numeric;
 pub mod oid;
 pub mod output;
 pub mod range;
+pub mod timezone;
 pub mod tsquery;
 pub mod tsvector;
 pub mod typeio;
@@ -39,6 +42,10 @@ pub mod uuid;
 pub mod xml;
 
 pub use array::{ArrayDimension, ParsedArray};
+pub use catalog::{
+    Cid, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind, RegNamespace, RegProc,
+    RegRole, RegType, Tid, Xid, Xid8,
+};
 pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 pub use datum::Datum;
 pub use error::TypeError;
@@ -48,11 +55,14 @@ pub use jsonpath::{JsonPath, JsonPathError};
 pub use money::Money;
 pub use network::{Cidr, Inet, MacAddr};
 pub use numeric::Numeric;
-pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZone};
+pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle};
 pub use range::{
     Bound, DateMultirange, DateRange, Int4Multirange, Int4Range, Int8Multirange, Int8Range,
     Multirange, MultirangeDatum, NumericMultirange, NumericRange, Range, RangeDatum,
     TimestampMultirange, TimestampRange,
+};
+pub use timezone::{
+    LocalTimeError, LocalTimeType, TimeZone, TimeZoneDatabase, TimeZoneError, TzifZone,
 };
 pub use tsquery::{TsQuery, TsQueryLexeme};
 pub use tsvector::{TsLexeme, TsVector, Weight};

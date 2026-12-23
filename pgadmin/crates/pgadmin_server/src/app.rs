@@ -9,11 +9,18 @@ use rusty_tls::TlsAcceptor;
 
 use crate::audit::AuditLog;
 use crate::authorization::Authorization;
+use crate::backup::{
+    ArchiveFormat, BackupLimits, BackupService, DumpRequest, RestoreSettings, RustyDumpEngine,
+    create_temp_file, detect_format,
+};
 use crate::cancel::QueryRegistry;
 use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::error::{Error, Result};
-use crate::http::{Method, Request, Response, read_request};
+use crate::http::{
+    MAX_UPLOAD_BODY, Method, Request, Response, read_request, read_request_with_limit,
+};
+use crate::jobs::{JobKind, JobManager};
 use crate::json::Value;
 use crate::logging::RequestLog;
 use crate::metrics::Metrics;
@@ -47,6 +54,10 @@ pub struct AppServices {
     pub ui: Arc<UiAssets>,
     /// Running queries that can be cancelled.
     pub queries: Arc<QueryRegistry>,
+    /// Background backup and restore jobs.
+    pub jobs: Arc<JobManager>,
+    /// Backup and restore engine.
+    pub backup: Arc<BackupService>,
     /// Login attempt limiter.
     pub login_limiter: Arc<LoginRateLimiter>,
     /// Failed-login audit records.
@@ -106,6 +117,15 @@ impl AppServices {
         users: Arc<UserStore>,
     ) -> Self {
         let metrics = crate::metrics::global_arc();
+        let limits = BackupLimits::default();
+        let backup = Arc::new(BackupService::new(
+            Arc::new(RustyDumpEngine::new(
+                Arc::clone(&cipher),
+                Duration::from_secs(5),
+            )),
+            limits,
+        ));
+        let jobs = Arc::new(JobManager::new(limits.jobs_per_user));
         Self {
             sessions: Arc::new(SessionStore::with_default_ttl()),
             profiles,
@@ -118,6 +138,8 @@ impl AppServices {
             audit: Arc::new(AuditLog::default()),
             ui: Arc::new(UiAssets::from_env()),
             queries: Arc::new(QueryRegistry::new()),
+            jobs,
+            backup,
             login_limiter: Arc::new(LoginRateLimiter::default()),
             login_audit: Arc::new(LoginAuditLog::default()),
             metrics,
@@ -215,6 +237,16 @@ impl App {
         router.add(Method::Post, "/api/query/cancel", |request, services| {
             cancel_query(request, services)
         });
+        router.add(Method::Post, "/api/servers/:id/backup", backup_server);
+        router.add(Method::Post, "/api/servers/:id/restore", restore_server);
+        router.add(
+            Method::Post,
+            "/api/servers/:id/restore/preview",
+            preview_restore,
+        );
+        router.add(Method::Get, "/api/jobs", list_jobs);
+        router.add(Method::Get, "/api/jobs/:id", get_job);
+        router.add(Method::Post, "/api/jobs/:id/cancel", cancel_job);
         router.add(Method::Get, "/api/users", |_request, services| {
             list_users(services)
         });
@@ -413,7 +445,7 @@ impl App {
     ) -> io::Result<()> {
         let mut reader = std::io::BufReader::new(stream);
         loop {
-            match read_request(&mut reader) {
+            match read_request_with_limit(&mut reader, MAX_UPLOAD_BODY) {
                 Ok(None) => break,
                 Ok(Some(mut request)) => {
                     request.peer_addr = peer_addr;
@@ -790,6 +822,198 @@ fn cancel_query(request: &Request, services: &AppServices) -> Result<Response> {
     }
 }
 
+fn backup_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let session = require_session(request)?;
+    let id = param_id(request)?;
+    let profile = accessible_profile(request, services, id)?;
+    let body = parse_json_body(request)?;
+    let dump = DumpRequest::from_json(&body)?;
+
+    let job = services.jobs.create(JobKind::Backup, session.user_id, id)?;
+    job.start();
+    let (path, mut file) = create_temp_file("backup")?;
+    let progress = |bytes| job.set_progress(bytes, None);
+    let outcome = services
+        .backup
+        .dump(&profile, &dump, &mut file, &progress, job.cancel_flag());
+    drop(file);
+    match outcome {
+        Ok(summary) => {
+            job.set_progress(summary.bytes, Some(summary.bytes));
+            job.succeed();
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            if job.is_cancelled() {
+                job.finish_cancelled();
+            } else {
+                job.fail(error.message(), error.code());
+            }
+            return Err(error);
+        }
+    }
+
+    let filename = backup_filename(&profile, &job, dump.format);
+    Ok(
+        Response::stream(200, dump.format.content_type(), &path).header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{filename}\""),
+        ),
+    )
+}
+
+fn backup_filename(
+    profile: &ConnectionProfile,
+    job: &crate::jobs::Job,
+    format: ArchiveFormat,
+) -> String {
+    let name: String = profile
+        .name()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .take(48)
+        .collect();
+    format!("backup-{name}-{}.{}", job.id(), format.extension())
+}
+
+fn preview_restore(request: &Request, services: &AppServices) -> Result<Response> {
+    let id = param_id(request)?;
+    let profile = accessible_profile(request, services, id)?;
+    let limit = services.backup.limits().max_upload_bytes;
+    if request.body.len() > limit {
+        return Err(Error::new(413, "archive is larger than the upload limit"));
+    }
+    let format = detect_format(&request.body)
+        .ok_or_else(|| Error::bad_request("unrecognized archive format"))?;
+    let (path, mut file) = create_temp_file("restore-preview")?;
+    if file.write_all(&request.body).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return Err(Error::internal("could not store the uploaded archive"));
+    }
+    drop(file);
+    let listing = services.backup.preview(&profile, &path, format);
+    let _ = std::fs::remove_file(&path);
+    let objects = listing?;
+    let objects = Value::array(objects.iter().map(|line| Value::from(line.as_str())));
+    Ok(Response::json(
+        200,
+        &Value::object([
+            ("format", Value::from(format.as_str())),
+            ("objects", objects),
+        ]),
+    ))
+}
+
+fn restore_server(request: &Request, services: &AppServices) -> Result<Response> {
+    let session = require_session(request)?;
+    let id = param_id(request)?;
+    let profile = accessible_profile(request, services, id)?;
+    let limit = services.backup.limits().max_upload_bytes;
+    if request.body.is_empty() {
+        return Err(Error::bad_request("archive body is required"));
+    }
+    if request.body.len() > limit {
+        return Err(Error::new(413, "archive is larger than the upload limit"));
+    }
+    let format = detect_format(&request.body)
+        .ok_or_else(|| Error::bad_request("unrecognized archive format"))?;
+    let settings = RestoreSettings {
+        single_transaction: query_flag(request, "single_transaction"),
+    };
+
+    let (path, mut file) = create_temp_file("restore")?;
+    if file.write_all(&request.body).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return Err(Error::internal("could not store the uploaded archive"));
+    }
+    drop(file);
+
+    let job = services
+        .jobs
+        .create(JobKind::Restore, session.user_id, id)?;
+    let backup = Arc::clone(&services.backup);
+    let worker_job = Arc::clone(&job);
+    let worker_profile = profile.clone();
+    let worker_path = path.clone();
+    std::thread::spawn(move || {
+        worker_job.start();
+        let progress = |done, total| worker_job.set_progress(done, Some(total));
+        let outcome = backup.restore(
+            &worker_profile,
+            &worker_path,
+            format,
+            &settings,
+            &progress,
+            worker_job.cancel_flag(),
+        );
+        match outcome {
+            Ok(_) => worker_job.succeed(),
+            Err(error) => {
+                if worker_job.is_cancelled() {
+                    worker_job.finish_cancelled();
+                } else {
+                    worker_job.fail(error.message(), error.code());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&worker_path);
+    });
+    Ok(Response::json(
+        202,
+        &Value::object([("job", job.to_json())]),
+    ))
+}
+
+fn list_jobs(request: &Request, services: &AppServices) -> Result<Response> {
+    let session = require_session(request)?;
+    let jobs = services
+        .jobs
+        .list(session.user_id, session.role == Role::Admin);
+    let jobs = Value::array(jobs.iter().map(|job| job.to_json()));
+    Ok(Response::json(200, &Value::object([("jobs", jobs)])))
+}
+
+fn get_job(request: &Request, services: &AppServices) -> Result<Response> {
+    let session = require_session(request)?;
+    let id = request
+        .params
+        .get("id")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let job = services
+        .jobs
+        .get(id, session.user_id, session.role == Role::Admin)
+        .ok_or_else(|| Error::not_found("job not found"))?;
+    Ok(Response::json(200, &job.to_json()))
+}
+
+fn cancel_job(request: &Request, services: &AppServices) -> Result<Response> {
+    let session = require_session(request)?;
+    let id = request
+        .params
+        .get("id")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let job = services
+        .jobs
+        .cancel(id, session.user_id, session.role == Role::Admin)
+        .ok_or_else(|| Error::not_found("job not found"))?;
+    Ok(Response::json(200, &job.to_json()))
+}
+
+fn query_flag(request: &Request, name: &str) -> bool {
+    request
+        .query
+        .get(name)
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn profile_from_body(body: &Value, owner_id: u64) -> Result<NewProfile> {
     let port = match body.get("port").and_then(Value::as_u64) {
         Some(port) if (1..=65535).contains(&port) => port as u16,
@@ -1053,6 +1277,9 @@ fn serve_ui(request: &Request, services: &AppServices) -> Result<Response> {
 }
 
 fn parse_json_body(request: &Request) -> Result<Value> {
+    if request.body.len() > crate::http::MAX_BODY {
+        return Err(Error::new(413, "request body too large"));
+    }
     match request.content_type() {
         Some(content_type)
             if content_type

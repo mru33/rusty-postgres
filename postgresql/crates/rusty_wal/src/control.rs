@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusty_storage::crc32c;
 
@@ -200,6 +201,235 @@ impl ControlFile {
     }
 }
 
+/// Policy for deciding when to run a checkpoint and how fast to finish it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckpointConfig {
+    /// Maximum time between checkpoints.
+    pub timeout: Duration,
+    /// WAL volume that forces a checkpoint.
+    pub max_wal_size: u64,
+    /// Fraction of `timeout` the checkpoint should take to complete.
+    ///
+    /// `0.5` spreads the work over half the timeout, leaving the rest as
+    /// headroom; `1.0` uses the whole interval.
+    pub completion_target: f64,
+}
+
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(300),
+            max_wal_size: 1024 * 1024 * 1024,
+            completion_target: 0.5,
+        }
+    }
+}
+
+impl CheckpointConfig {
+    /// Creates a validated configuration.
+    pub fn new(
+        timeout: Duration,
+        max_wal_size: u64,
+        completion_target: f64,
+    ) -> Result<Self, WalError> {
+        if max_wal_size == 0 {
+            return Err(WalError::InvalidConfig(
+                "checkpoint max_wal_size must be non-zero".to_string(),
+            ));
+        }
+        if !completion_target.is_finite() || completion_target <= 0.0 || completion_target > 1.0 {
+            return Err(WalError::InvalidConfig(format!(
+                "checkpoint completion_target {completion_target} must be in (0, 1]"
+            )));
+        }
+        Ok(Self {
+            timeout,
+            max_wal_size,
+            completion_target,
+        })
+    }
+
+    /// Duration the checkpoint should be spread over.
+    pub fn target_duration(&self) -> Duration {
+        self.timeout.mul_f64(self.completion_target)
+    }
+}
+
+/// Why a checkpoint was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointTrigger {
+    /// The checkpoint timeout elapsed.
+    Time,
+    /// `max_wal_size` worth of WAL accumulated.
+    WalSize,
+}
+
+/// One slice of a checkpoint's write work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointBatch {
+    /// First LSN in the slice.
+    pub start_lsn: Lsn,
+    /// One past the last LSN in the slice.
+    pub end_lsn: Lsn,
+}
+
+impl CheckpointBatch {
+    /// Bytes covered by the slice.
+    pub fn bytes(&self) -> u64 {
+        self.end_lsn
+            .as_u64()
+            .saturating_sub(self.start_lsn.as_u64())
+    }
+}
+
+/// A checkpoint that a [`Checkpointer`] decided to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointPlan {
+    /// LSN of the checkpoint's start.
+    pub checkpoint_lsn: Lsn,
+    /// LSN from which recovery must replay.
+    pub redo_lsn: Lsn,
+    /// LSN reached when the decision was made.
+    pub end_lsn: Lsn,
+    /// What triggered the checkpoint.
+    pub trigger: CheckpointTrigger,
+    /// Duration over which writes should be spread.
+    pub target_duration: Duration,
+    /// Write slices, in order.
+    pub batches: Vec<CheckpointBatch>,
+}
+
+impl CheckpointPlan {
+    /// Total WAL bytes covered by the plan.
+    pub fn total_bytes(&self) -> u64 {
+        self.batches.iter().map(CheckpointBatch::bytes).sum()
+    }
+
+    /// Number of write slices.
+    pub fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    /// How long to wait before starting batch `completed` when `elapsed` has
+    /// already passed since the checkpoint started.
+    ///
+    /// This is the pacing function behind `completion_target`: the ideal
+    /// progress is linear, and a batch that is ahead of it waits.
+    pub fn pacing_delay(&self, completed: usize, elapsed: Duration) -> Duration {
+        if self.batches.is_empty() {
+            return Duration::ZERO;
+        }
+        let fraction = completed.min(self.batches.len()) as f64 / self.batches.len() as f64;
+        self.target_duration
+            .mul_f64(fraction)
+            .saturating_sub(elapsed)
+    }
+}
+
+/// Stateful checkpoint trigger that remembers the last completed checkpoint.
+#[derive(Clone, Debug)]
+pub struct CheckpointPolicy {
+    config: CheckpointConfig,
+    last_checkpoint_time: Option<Instant>,
+    last_checkpoint_lsn: Lsn,
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            config: CheckpointConfig::default(),
+            last_checkpoint_time: None,
+            last_checkpoint_lsn: Lsn::ZERO,
+        }
+    }
+}
+
+impl CheckpointPolicy {
+    /// Creates a policy with a validated configuration.
+    pub fn new(config: CheckpointConfig) -> Result<Self, WalError> {
+        let config = CheckpointConfig::new(
+            config.timeout,
+            config.max_wal_size,
+            config.completion_target,
+        )?;
+        Ok(Self {
+            config,
+            last_checkpoint_time: None,
+            last_checkpoint_lsn: Lsn::ZERO,
+        })
+    }
+
+    /// The current configuration.
+    pub fn config(&self) -> CheckpointConfig {
+        self.config
+    }
+
+    /// Replaces the configuration.
+    pub fn set_config(&mut self, config: CheckpointConfig) -> Result<(), WalError> {
+        self.config = CheckpointConfig::new(
+            config.timeout,
+            config.max_wal_size,
+            config.completion_target,
+        )?;
+        Ok(())
+    }
+
+    /// LSN of the last completed checkpoint.
+    pub fn last_checkpoint_lsn(&self) -> Lsn {
+        self.last_checkpoint_lsn
+    }
+
+    /// Time of the last completed checkpoint, if any.
+    pub fn last_checkpoint_time(&self) -> Option<Instant> {
+        self.last_checkpoint_time
+    }
+
+    /// Decides whether a checkpoint is due at `now` with WAL at `current_lsn`.
+    ///
+    /// The first call only establishes a baseline and returns `None`.
+    pub fn plan(&mut self, now: Instant, current_lsn: Lsn) -> Option<CheckpointPlan> {
+        let Some(last_time) = self.last_checkpoint_time else {
+            self.last_checkpoint_time = Some(now);
+            self.last_checkpoint_lsn = current_lsn;
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(last_time);
+        let wal_bytes = current_lsn
+            .as_u64()
+            .saturating_sub(self.last_checkpoint_lsn.as_u64());
+        let trigger = if wal_bytes >= self.config.max_wal_size {
+            CheckpointTrigger::WalSize
+        } else if elapsed >= self.config.timeout {
+            CheckpointTrigger::Time
+        } else {
+            return None;
+        };
+        let start = self.last_checkpoint_lsn;
+        let total = wal_bytes;
+        let batch_count = 8u64;
+        let batches = (0..batch_count)
+            .map(|index| CheckpointBatch {
+                start_lsn: start + total * index / batch_count,
+                end_lsn: start + total * (index + 1) / batch_count,
+            })
+            .collect();
+        Some(CheckpointPlan {
+            checkpoint_lsn: current_lsn,
+            redo_lsn: self.last_checkpoint_lsn,
+            end_lsn: current_lsn,
+            trigger,
+            target_duration: self.config.target_duration(),
+            batches,
+        })
+    }
+
+    /// Records that a checkpoint finished at `lsn`.
+    pub fn mark_completed(&mut self, now: Instant, lsn: Lsn) {
+        self.last_checkpoint_time = Some(now);
+        self.last_checkpoint_lsn = lsn;
+    }
+}
+
 /// Writes checkpoint metadata into a control file.
 #[derive(Clone, Debug)]
 pub struct Checkpointer {
@@ -207,6 +437,7 @@ pub struct Checkpointer {
     system_identifier: u64,
     wal_segment_size: u64,
     timeline: TimelineId,
+    policy: CheckpointPolicy,
 }
 
 impl Checkpointer {
@@ -222,12 +453,41 @@ impl Checkpointer {
             system_identifier,
             wal_segment_size,
             timeline,
+            policy: CheckpointPolicy::default(),
         }
     }
 
     /// The control file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The current checkpoint policy state.
+    pub fn policy(&self) -> &CheckpointPolicy {
+        &self.policy
+    }
+
+    /// Replaces the checkpoint configuration.
+    pub fn set_checkpoint_config(&mut self, config: CheckpointConfig) -> Result<(), WalError> {
+        self.policy.set_config(config)
+    }
+
+    /// Decides whether a checkpoint is due and, if so, returns its plan.
+    pub fn decide_checkpoint(&mut self, now: Instant, current_lsn: Lsn) -> Option<CheckpointPlan> {
+        self.policy.plan(now, current_lsn)
+    }
+
+    /// Completes a planned checkpoint, recording `redo_lsn` and `end_lsn` in
+    /// the control file atomically.
+    pub fn complete_checkpoint(
+        &mut self,
+        now: Instant,
+        plan: &CheckpointPlan,
+        end_lsn: Lsn,
+    ) -> Result<ControlFile, WalError> {
+        let control = self.write_checkpoint(end_lsn, plan.redo_lsn, ControlFileState::Running)?;
+        self.policy.mark_completed(now, end_lsn);
+        Ok(control)
     }
 
     /// Writes a checkpoint with the given LSNs and state, returning the
@@ -249,7 +509,12 @@ impl Checkpointer {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONTROL_FILE_SIZE, Checkpointer, ControlFile, ControlFileState};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CONTROL_FILE_SIZE, CheckpointConfig, CheckpointPolicy, CheckpointTrigger, Checkpointer,
+        ControlFile, ControlFileState,
+    };
     use crate::error::WalError;
     use crate::lsn::Lsn;
     use crate::test_support::TempDir;
@@ -337,5 +602,133 @@ mod tests {
             assert_eq!(ControlFileState::from_u8(state.as_u8()), Some(state));
         }
         assert_eq!(ControlFileState::from_u8(255), None);
+    }
+
+    #[test]
+    fn timeout_triggers_a_checkpoint() {
+        let config = CheckpointConfig::new(Duration::from_secs(10), 1_000_000, 0.5).unwrap();
+        let mut policy = CheckpointPolicy::new(config).unwrap();
+        let start = Instant::now();
+        assert!(policy.plan(start, Lsn::new(100)).is_none());
+        assert!(
+            policy
+                .plan(start + Duration::from_secs(9), Lsn::new(200))
+                .is_none()
+        );
+        let plan = policy
+            .plan(start + Duration::from_secs(10), Lsn::new(300))
+            .unwrap();
+        assert_eq!(plan.trigger, CheckpointTrigger::Time);
+        assert_eq!(plan.redo_lsn, Lsn::new(100));
+        assert_eq!(plan.end_lsn, Lsn::new(300));
+        assert_eq!(plan.checkpoint_lsn, Lsn::new(300));
+    }
+
+    #[test]
+    fn wal_volume_triggers_a_checkpoint() {
+        let config = CheckpointConfig::new(Duration::from_secs(3600), 100, 0.5).unwrap();
+        let mut policy = CheckpointPolicy::new(config).unwrap();
+        let start = Instant::now();
+        assert!(policy.plan(start, Lsn::ZERO).is_none());
+        assert!(policy.plan(start, Lsn::new(99)).is_none());
+        let plan = policy.plan(start, Lsn::new(100)).unwrap();
+        assert_eq!(plan.trigger, CheckpointTrigger::WalSize);
+    }
+
+    #[test]
+    fn completion_target_paces_checkpoint_writes() {
+        let config = CheckpointConfig::new(Duration::from_secs(8), 1_000_000, 0.5).unwrap();
+        assert_eq!(config.target_duration(), Duration::from_secs(4));
+        let mut policy = CheckpointPolicy::new(config).unwrap();
+        let start = Instant::now();
+        policy.plan(start, Lsn::ZERO);
+        let plan = policy
+            .plan(start + Duration::from_secs(8), Lsn::new(800))
+            .unwrap();
+        assert_eq!(plan.total_bytes(), 800);
+        assert_eq!(plan.batch_count(), 8);
+        assert_eq!(plan.batches[0].start_lsn, Lsn::ZERO);
+        assert_eq!(plan.batches[7].end_lsn, Lsn::new(800));
+        assert_eq!(plan.pacing_delay(2, Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(
+            plan.pacing_delay(4, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(plan.pacing_delay(4, Duration::from_secs(5)), Duration::ZERO);
+    }
+
+    #[test]
+    fn checkpointer_completes_and_records_both_lsns() {
+        let dir = TempDir::new("control_policy");
+        let path = dir.path().join("pg_control");
+        let mut checkpointer = Checkpointer::new(&path, 1, 1024, TimelineId::FIRST);
+        checkpointer
+            .set_checkpoint_config(
+                CheckpointConfig::new(Duration::from_secs(1), 10_000, 1.0).unwrap(),
+            )
+            .unwrap();
+        let start = Instant::now();
+        assert!(
+            checkpointer
+                .decide_checkpoint(start, Lsn::new(50))
+                .is_none()
+        );
+        let plan = checkpointer
+            .decide_checkpoint(start + Duration::from_secs(1), Lsn::new(150))
+            .unwrap();
+        let written = checkpointer
+            .complete_checkpoint(start + Duration::from_secs(1), &plan, Lsn::new(160))
+            .unwrap();
+        let read = ControlFile::read(&path).unwrap();
+        assert_eq!(read, written);
+        assert_eq!(read.checkpoint_lsn, Lsn::new(160));
+        assert_eq!(read.redo_lsn, Lsn::new(50));
+        assert_eq!(read.state, ControlFileState::Running);
+        assert_eq!(checkpointer.policy().last_checkpoint_lsn(), Lsn::new(160));
+        assert!(!dir.path().join("pg_control.tmp").exists());
+    }
+
+    #[test]
+    fn checkpoint_config_is_validated() {
+        assert!(CheckpointConfig::new(Duration::from_secs(1), 0, 0.5).is_err());
+        assert!(CheckpointConfig::new(Duration::from_secs(1), 10, 0.0).is_err());
+        assert!(CheckpointConfig::new(Duration::from_secs(1), 10, 1.5).is_err());
+        assert!(CheckpointConfig::new(Duration::from_secs(1), 10, f64::NAN).is_err());
+        assert!(CheckpointConfig::new(Duration::from_secs(1), 10, 1.0).is_ok());
+    }
+
+    #[test]
+    fn marking_a_checkpoint_resets_the_trigger_window() {
+        let config = CheckpointConfig::new(Duration::from_secs(10), 1_000, 0.5).unwrap();
+        let mut policy = CheckpointPolicy::new(config).unwrap();
+        let start = Instant::now();
+        assert!(policy.plan(start, Lsn::ZERO).is_none());
+        let plan = policy
+            .plan(start + Duration::from_secs(10), Lsn::new(100))
+            .unwrap();
+        assert_eq!(plan.trigger, CheckpointTrigger::Time);
+        policy.mark_completed(start + Duration::from_secs(10), Lsn::new(100));
+        assert!(
+            policy
+                .plan(start + Duration::from_secs(11), Lsn::new(150))
+                .is_none()
+        );
+        assert!(
+            policy
+                .plan(start + Duration::from_secs(20), Lsn::new(200))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn wal_size_wins_when_both_triggers_are_ready() {
+        let config = CheckpointConfig::new(Duration::from_secs(1), 100, 0.5).unwrap();
+        let mut policy = CheckpointPolicy::new(config).unwrap();
+        let start = Instant::now();
+        assert!(policy.plan(start, Lsn::ZERO).is_none());
+        let plan = policy
+            .plan(start + Duration::from_secs(2), Lsn::new(100))
+            .unwrap();
+        assert_eq!(plan.trigger, CheckpointTrigger::WalSize);
     }
 }

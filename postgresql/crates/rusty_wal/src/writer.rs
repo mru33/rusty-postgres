@@ -11,11 +11,13 @@
 //! may be renamed to `<name>.ready` for archival; see [`crate::segment`].
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crate::compression::{NO_COMPRESSION, WalCodec, WalStats};
 use crate::error::WalError;
 use crate::fsutil::fsync_dir;
 use crate::lsn::Lsn;
@@ -25,7 +27,7 @@ use crate::segment::{DEFAULT_SEGMENT_SIZE, SegmentNaming};
 use crate::timeline::TimelineId;
 
 /// Configuration for a [`WalWriter`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct WalConfig {
     /// Bytes per WAL segment.
     pub segment_size: u64,
@@ -38,6 +40,19 @@ pub struct WalConfig {
     /// most the current segment dirty.  It is required for the single
     /// `fdatasync` barrier used by group commit.
     pub seal_segments: bool,
+    /// Codec used for record-payload compression.
+    pub codec: &'static dyn WalCodec,
+}
+
+impl fmt::Debug for WalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalConfig")
+            .field("segment_size", &self.segment_size)
+            .field("timeline", &self.timeline)
+            .field("seal_segments", &self.seal_segments)
+            .field("codec", &"<wal codec>")
+            .finish()
+    }
 }
 
 impl Default for WalConfig {
@@ -46,6 +61,7 @@ impl Default for WalConfig {
             segment_size: DEFAULT_SEGMENT_SIZE,
             timeline: TimelineId::FIRST,
             seal_segments: false,
+            codec: &NO_COMPRESSION,
         }
     }
 }
@@ -68,6 +84,12 @@ impl WalConfig {
     /// Returns a copy with segment sealing enabled or disabled.
     pub fn with_sealing(mut self, seal_segments: bool) -> Self {
         self.seal_segments = seal_segments;
+        self
+    }
+
+    /// Returns a copy using `codec` for record payloads.
+    pub fn with_codec(mut self, codec: &'static dyn WalCodec) -> Self {
+        self.codec = codec;
         self
     }
 }
@@ -141,6 +163,8 @@ pub struct WalWriter {
     dirty_segments: BTreeSet<u64>,
     commits: GroupCommitQueue,
     records_written: u64,
+    codec: &'static dyn WalCodec,
+    stats: WalStats,
 }
 
 impl WalWriter {
@@ -168,6 +192,8 @@ impl WalWriter {
             dirty_segments: BTreeSet::new(),
             commits: GroupCommitQueue::new(),
             records_written: 0,
+            codec: config.codec,
+            stats: WalStats::default(),
         })
     }
 
@@ -182,7 +208,7 @@ impl WalWriter {
     ) -> Result<(Self, crate::recovery::WalIndex), WalError> {
         let dir = dir.as_ref().to_path_buf();
         let naming = SegmentNaming::new(config.timeline, config.segment_size)?;
-        let index = crate::recovery::scan_directory(&dir, &naming)?;
+        let index = crate::recovery::scan_directory_with_codec(&dir, &naming, config.codec)?;
         let end_lsn = index.end_lsn();
         let current_segment = naming.segment_number(end_lsn);
         let file_offset = end_lsn.offset_in_segment(config.segment_size);
@@ -213,6 +239,8 @@ impl WalWriter {
             dirty_segments: BTreeSet::new(),
             commits: GroupCommitQueue::new(),
             records_written: index.len() as u64,
+            codec: config.codec,
+            stats: WalStats::default(),
         };
         Ok((writer, index))
     }
@@ -279,11 +307,26 @@ impl WalWriter {
         let mut record = record.clone();
         record.prev = self.prev_lsn;
         record.lsn = start;
-        let bytes = record.encode()?;
-        self.write_bytes(&bytes)?;
+        let encoded = record.encode_with(self.codec)?;
+        self.write_bytes(&encoded.bytes)?;
+        self.stats.observe(
+            encoded.raw_payload_len,
+            encoded.stored_payload_len,
+            encoded.compressed,
+        );
         self.prev_lsn = start;
         self.records_written += 1;
         Ok(start)
+    }
+
+    /// Compression and record statistics.
+    pub fn stats(&self) -> WalStats {
+        self.stats
+    }
+
+    /// The configured record codec.
+    pub fn codec(&self) -> &'static dyn WalCodec {
+        self.codec
     }
 
     fn write_bytes(&mut self, mut bytes: &[u8]) -> Result<(), WalError> {
@@ -409,6 +452,22 @@ impl WalWriter {
         self.recycle_segment(segment)?;
         Ok(true)
     }
+
+    /// Recycles a segment only if both `wal_keep_size` and replication slots
+    /// allow it.
+    ///
+    /// Returns whether the segment was recycled.
+    pub fn recycle_segment_with_retention(
+        &self,
+        segment: u64,
+        retention: &crate::replication::RetentionPolicy,
+    ) -> Result<bool, WalError> {
+        if !retention.can_recycle(&self.naming, segment, self.write_lsn) {
+            return Ok(false);
+        }
+        self.recycle_segment(segment)?;
+        Ok(true)
+    }
 }
 
 fn open_segment(naming: &SegmentNaming, dir: &Path, segment: u64) -> Result<File, WalError> {
@@ -457,6 +516,25 @@ mod tests {
             [0, 1, 2]
         );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn compression_statistics_are_tracked() {
+        static RLE: crate::compression::RleCodec = crate::compression::RleCodec;
+        let dir = TempDir::new("writer_stats");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(4096).with_codec(&RLE)).unwrap();
+        writer.append(1, 1, 0, &[0xAAu8; 400]).unwrap();
+        let incompressible: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+        writer.append(1, 1, 0, &incompressible).unwrap();
+        let stats = writer.stats();
+        assert_eq!(stats.records_written, 2);
+        assert_eq!(stats.compressed_records, 1);
+        assert!(stats.bytes_saved > 0);
+        assert_eq!(stats.raw_payload_bytes, 400 + 512);
+        assert!(stats.stored_payload_bytes < stats.raw_payload_bytes);
+        assert!(stats.ratio() < 1.0);
+        assert!(stats.saving_ratio() > 0.0);
     }
 
     #[test]
@@ -565,5 +643,47 @@ mod tests {
         slots.remove("standby");
         assert!(writer.recycle_segment_if_unretained(5, &slots).unwrap());
         assert!(!naming.path(dir.path(), 5).exists());
+    }
+
+    #[test]
+    fn recycling_respects_keep_size_and_slots() {
+        let dir = TempDir::new("writer_retention");
+        let mut writer = writer(&dir, 64);
+        writer.append(1, 1, 0, &[0u8; 400]).unwrap();
+        let current = writer.write_lsn();
+        let naming =
+            crate::segment::SegmentNaming::new(crate::timeline::TimelineId::FIRST, 64).unwrap();
+        let mut slots = crate::replication::ReplicationSlots::new();
+        slots.upsert("standby", naming.segment_start(2));
+        let mut retention = crate::replication::RetentionPolicy::new(128).with_slots(slots);
+
+        assert!(
+            !writer
+                .recycle_segment_with_retention(5, &retention)
+                .unwrap()
+        );
+        assert!(
+            !writer
+                .recycle_segment_with_retention(3, &retention)
+                .unwrap()
+        );
+        assert!(
+            writer
+                .recycle_segment_with_retention(1, &retention)
+                .unwrap()
+        );
+        assert!(current > naming.segment_start(4));
+
+        retention.slots_mut().remove("standby");
+        assert!(
+            writer
+                .recycle_segment_with_retention(3, &retention)
+                .unwrap()
+        );
+        assert!(
+            !writer
+                .recycle_segment_with_retention(5, &retention)
+                .unwrap()
+        );
     }
 }

@@ -60,6 +60,13 @@ pub enum SpiBridgeError {
         /// Primary message text.
         message: String,
     },
+    /// A memory budget was exhausted.
+    OutOfMemory {
+        /// Bytes requested by the failed allocation.
+        requested: usize,
+        /// Configured budget, when one was set.
+        limit: Option<usize>,
+    },
     /// Internal state was inconsistent.
     Internal(String),
     /// PL/pgSQL compilation or execution failed.
@@ -91,6 +98,7 @@ impl SpiBridgeError {
             Self::Arity { .. } => "42P02",
             Self::Unsupported(_) => "0A000",
             Self::Sql { sqlstate, .. } => sqlstate,
+            Self::OutOfMemory { .. } => "53200",
             Self::Internal(_) => "XX000",
             Self::Plpgsql(error) => &error.sqlstate,
         }
@@ -115,6 +123,12 @@ impl SpiBridgeError {
             ),
             Self::Unsupported(message) | Self::Internal(message) => message.clone(),
             Self::Sql { message, .. } => message.clone(),
+            Self::OutOfMemory { requested, limit } => match limit {
+                Some(limit) => format!(
+                    "out of memory: requested {requested} bytes for portal rows, limit {limit}"
+                ),
+                None => format!("out of memory: requested {requested} bytes for portal rows"),
+            },
             Self::Plpgsql(error) => error.message.clone(),
         }
     }

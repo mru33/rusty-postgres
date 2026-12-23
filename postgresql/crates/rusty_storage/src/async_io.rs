@@ -160,6 +160,31 @@ impl AsyncIo {
         Ok(read)
     }
 
+    /// Flushes `file` through the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when both the ring and the fallback fail.
+    pub fn fsync(&mut self, file: &File) -> Result<(), StorageError> {
+        if self.ring.is_some() {
+            let result = {
+                let ring = self.ring.as_mut().expect("the ring was just checked");
+                ring.submit_fsync(file.as_raw_fd())
+                    .and_then(|completion| completion.into_result())
+            };
+            match result {
+                Ok(_) => {
+                    self.submissions += 1;
+                    return Ok(());
+                }
+                Err(err) => self.disable(err.to_string()),
+            }
+        }
+        file.sync_all()?;
+        self.fallbacks += 1;
+        Ok(())
+    }
+
     /// Writes every `(offset, bytes)` pair through one engine.
     ///
     /// # Errors
@@ -174,6 +199,21 @@ impl AsyncIo {
             self.write(file, bytes, *offset)?;
         }
         Ok(writes.len())
+    }
+
+    /// Writes a batch and then flushes the file through the same engine.
+    ///
+    /// # Errors
+    ///
+    /// Stops at the first failing write or at a failing flush.
+    pub fn write_batch_and_fsync(
+        &mut self,
+        file: &File,
+        writes: &[(u64, &[u8])],
+    ) -> Result<usize, StorageError> {
+        let written = self.write_batch(file, writes)?;
+        self.fsync(file)?;
+        Ok(written)
     }
 
     /// Reads into every `(offset, buffer)` pair through one engine.
@@ -311,5 +351,31 @@ mod tests {
         let invalid = AsyncIo::new(0);
         assert_eq!(invalid.mode(), AsyncIoMode::SynchronousFallback);
         assert!(invalid.fallback_reason().is_some());
+    }
+
+    #[test]
+    fn batched_write_and_fsync_is_readable() {
+        let dir = TempDir::new("async_fsync");
+        let path = dir.join("rel");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let payloads = payloads();
+        let writes: Vec<(u64, &[u8])> = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| (index as u64 * 512, *bytes))
+            .collect();
+        let mut io = AsyncIo::new(8);
+        assert_eq!(io.write_batch_and_fsync(&file, &writes).unwrap(), 3);
+        assert!(io.submissions() + io.fallbacks() >= 4);
+
+        let mut buffer = [0u8; 11];
+        file.read_exact_at(&mut buffer, 512).unwrap();
+        assert_eq!(&buffer, payloads[1]);
     }
 }

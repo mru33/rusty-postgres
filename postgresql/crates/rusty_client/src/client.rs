@@ -52,6 +52,20 @@ impl Transport {
         }
     }
 
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        match self {
+            Self::Plain(connection) => connection.set_read_timeout(timeout),
+            Self::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        match self {
+            Self::Plain(connection) => connection.set_write_timeout(timeout),
+            Self::Tls(stream) => stream.get_ref().set_write_timeout(timeout),
+        }
+    }
+
     fn shutdown(&mut self) {
         match self {
             Self::Plain(connection) => connection.shutdown(),
@@ -817,12 +831,83 @@ impl Client {
         self.copy_in_with_format(sql, data, None)
     }
 
+    /// Streams `COPY ... FROM STDIN` data produced by `produce`.
+    ///
+    /// Each returned chunk is written immediately (split into bounded
+    /// `CopyData` messages), so socket backpressure bounds memory use. The
+    /// callback returns `None` to finish. If it returns an error, the client
+    /// sends `CopyFail`, drains the server response, and returns the callback
+    /// error.
+    pub fn copy_in_stream<F>(&mut self, sql: &str, produce: F) -> Result<CopyResult, ClientError>
+    where
+        F: FnMut() -> Result<Option<Vec<u8>>, ClientError>,
+    {
+        self.copy_in_stream_with_format(sql, None, produce)
+    }
+
     fn copy_in_with_format(
         &mut self,
         sql: &str,
         data: &[u8],
         expected_format: Option<CopyFormat>,
     ) -> Result<CopyResult, ClientError> {
+        let mut offset = 0;
+        self.copy_in_stream_with_format(sql, expected_format, || {
+            if offset >= data.len() {
+                return Ok(None);
+            }
+            let end = (offset + COPY_CHUNK).min(data.len());
+            let chunk = data[offset..end].to_vec();
+            offset = end;
+            Ok(Some(chunk))
+        })
+    }
+
+    fn copy_in_stream_with_format<F>(
+        &mut self,
+        sql: &str,
+        expected_format: Option<CopyFormat>,
+        mut produce: F,
+    ) -> Result<CopyResult, ClientError>
+    where
+        F: FnMut() -> Result<Option<Vec<u8>>, ClientError>,
+    {
+        self.begin_copy_in(sql, expected_format)?;
+
+        let mut callback_error: Option<ClientError> = None;
+        loop {
+            match produce() {
+                Ok(Some(chunk)) => {
+                    for part in chunk.chunks(COPY_CHUNK) {
+                        self.send_bytes(&protocol::copy_data(part))?;
+                    }
+                }
+                Ok(None) => {
+                    self.send_bytes(&protocol::copy_done())?;
+                    break;
+                }
+                Err(error) => {
+                    self.send_bytes(&protocol::copy_fail(
+                        "COPY FROM STDIN aborted by client callback",
+                    ))?;
+                    callback_error = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let server_result = self.finish_copy_in();
+        match callback_error {
+            Some(error) => Err(error),
+            None => server_result,
+        }
+    }
+
+    fn begin_copy_in(
+        &mut self,
+        sql: &str,
+        expected_format: Option<CopyFormat>,
+    ) -> Result<(), ClientError> {
         self.send_bytes(&encode_query(sql))?;
 
         let mut started = false;
@@ -874,17 +959,16 @@ impl Client {
         if let Some(error) = error {
             return Err(error);
         }
-        if !started {
-            return Err(ClientError::Protocol(
+        if started {
+            Ok(())
+        } else {
+            Err(ClientError::Protocol(
                 "statement did not enter COPY FROM STDIN mode".to_owned(),
-            ));
+            ))
         }
+    }
 
-        for chunk in data.chunks(COPY_CHUNK) {
-            self.send_bytes(&protocol::copy_data(chunk))?;
-        }
-        self.send_bytes(&protocol::copy_done())?;
-
+    fn finish_copy_in(&mut self) -> Result<CopyResult, ClientError> {
         let mut result = CopyResult::default();
         let mut error: Option<ClientError> = None;
         loop {
@@ -928,16 +1012,48 @@ impl Client {
         self.copy_out_with_format(sql, None)
     }
 
+    /// Streams `COPY ... TO STDOUT` data into `consume`.
+    ///
+    /// Each chunk is handed to the callback as it arrives and is not retained,
+    /// so memory use is bounded by one protocol message. If the callback
+    /// returns an error, the remaining COPY data is drained and the callback
+    /// error is returned.
+    pub fn copy_out_stream<F>(&mut self, sql: &str, consume: F) -> Result<CopyResult, ClientError>
+    where
+        F: FnMut(&[u8]) -> Result<(), ClientError>,
+    {
+        self.copy_out_stream_with_format(sql, None, consume)
+    }
+
     fn copy_out_with_format(
         &mut self,
         sql: &str,
         expected_format: Option<CopyFormat>,
     ) -> Result<CopyResult, ClientError> {
+        let mut data = Vec::new();
+        let mut result = self.copy_out_stream_with_format(sql, expected_format, |chunk| {
+            data.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        result.data = data;
+        Ok(result)
+    }
+
+    fn copy_out_stream_with_format<F>(
+        &mut self,
+        sql: &str,
+        expected_format: Option<CopyFormat>,
+        mut consume: F,
+    ) -> Result<CopyResult, ClientError>
+    where
+        F: FnMut(&[u8]) -> Result<(), ClientError>,
+    {
         self.send_bytes(&encode_query(sql))?;
 
         let mut result = CopyResult::default();
         let mut started = false;
         let mut error: Option<ClientError> = None;
+        let mut callback_error: Option<ClientError> = None;
         loop {
             match self.read_message()? {
                 BackendMessage::CopyOutResponse(response) => {
@@ -954,7 +1070,13 @@ impl Client {
                         started = true;
                     }
                 }
-                BackendMessage::CopyData(data) => result.data.extend_from_slice(&data),
+                BackendMessage::CopyData(data) => {
+                    if callback_error.is_none()
+                        && let Err(failure) = consume(&data)
+                    {
+                        callback_error = Some(failure);
+                    }
+                }
                 BackendMessage::CopyDone => {}
                 BackendMessage::CommandComplete(tag) => result.command_tag = Some(tag),
                 BackendMessage::ErrorResponse(fields) => {
@@ -985,6 +1107,9 @@ impl Client {
             }
         }
 
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
         if let Some(error) = error {
             return Err(error);
         }
@@ -1201,6 +1326,22 @@ impl Client {
     /// Queues a `Flush` message, forcing the server to send pending output.
     pub fn flush(&mut self) -> Result<(), ClientError> {
         self.send_bytes(&encode_flush())
+    }
+
+    /// Sets or clears the socket read timeout.
+    ///
+    /// Returns [`ClientError::Unsupported`] when the platform does not
+    /// support socket timeouts.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        map_timeout_support(self.stream.set_read_timeout(timeout))
+    }
+
+    /// Sets or clears the socket write timeout.
+    ///
+    /// Returns [`ClientError::Unsupported`] when the platform does not
+    /// support socket timeouts.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> Result<(), ClientError> {
+        map_timeout_support(self.stream.set_write_timeout(timeout))
     }
 
     /// The `BackendKeyData` needed to cancel this connection's queries.
@@ -1525,6 +1666,17 @@ pub(crate) fn load_client_identity(
         _ => Err(ClientError::Tls(
             "sslcert and sslkey must be set together".to_owned(),
         )),
+    }
+}
+
+fn map_timeout_support(result: Result<(), ClientError>) -> Result<(), ClientError> {
+    match result {
+        Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::Unsupported => {
+            Err(ClientError::Unsupported(
+                "socket timeouts are not supported on this platform".to_owned(),
+            ))
+        }
+        other => other,
     }
 }
 

@@ -12,8 +12,8 @@ use std::sync::Mutex;
 pub struct Session {
     /// The opaque ticket sent to the client.
     pub ticket: Vec<u8>,
-    /// The pre-shared key for this ticket.
-    pub psk: [u8; 32],
+    /// The pre-shared key for this ticket, sized to the suite's hash.
+    pub psk: Vec<u8>,
     /// The cipher suite of the original connection.
     pub cipher_suite: u16,
     /// The ALPN protocol of the original connection.
@@ -87,7 +87,7 @@ mod tests {
     fn session(ticket: u8) -> Session {
         Session {
             ticket: vec![ticket; 32],
-            psk: [ticket; 32],
+            psk: vec![ticket; 32],
             cipher_suite: crate::handshake::CHACHA20_POLY1305_SHA256,
             alpn_protocol: Some("postgresql".into()),
             ticket_lifetime: 86_400,

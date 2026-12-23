@@ -21,6 +21,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::TypeError;
+use crate::timezone::{LocalTimeError, TimeZone};
 
 /// Microseconds in one second.
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -391,6 +392,16 @@ impl Timestamp {
     pub fn time(&self) -> Time {
         Time(self.0.rem_euclid(MICROS_PER_DAY))
     }
+
+    /// Interprets this wall-clock value in `zone` and returns the UTC instant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalTimeError::Ambiguous`] for a repeated local time and
+    /// [`LocalTimeError::Gap`] for a skipped local time.
+    pub fn at_time_zone(&self, zone: &TimeZone) -> Result<TimestampTz, LocalTimeError> {
+        crate::timezone::timestamp_to_tz(*self, zone)
+    }
 }
 
 impl fmt::Display for Timestamp {
@@ -453,6 +464,11 @@ impl TimestampTz {
     /// Returns the timezone-free timestamp for the same instant.
     pub const fn as_timestamp(&self) -> Timestamp {
         Timestamp(self.0)
+    }
+
+    /// Renders this instant as wall-clock time in `zone`.
+    pub fn at_time_zone(&self, zone: &TimeZone) -> Timestamp {
+        crate::timezone::tz_to_timestamp(*self, zone)
     }
 }
 

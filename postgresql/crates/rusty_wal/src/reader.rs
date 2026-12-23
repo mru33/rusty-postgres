@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::compression::{NO_COMPRESSION, WalCodec};
 use crate::error::WalError;
 use crate::lsn::Lsn;
 use crate::record::{HEADER_SIZE, WalRecord};
@@ -25,17 +26,33 @@ pub struct WalReader {
     file: Option<File>,
     offset: u64,
     position: Lsn,
+    codec: &'static dyn WalCodec,
 }
 
 impl WalReader {
     /// Opens the WAL in `dir` and positions the reader at `start`.
     ///
-    /// The segment containing `start` must exist.
+    /// The segment containing `start` must exist.  Records are decoded with
+    /// [`crate::compression::NoCompression`]; use
+    /// [`WalReader::open_with_codec`] for compressed WAL.
     pub fn open(
         dir: impl AsRef<Path>,
         timeline: TimelineId,
         segment_size: u64,
         start: Lsn,
+    ) -> Result<Self, WalError> {
+        Self::open_with_codec(dir, timeline, segment_size, start, &NO_COMPRESSION)
+    }
+
+    /// Opens the WAL with an explicit record codec.
+    ///
+    /// The segment containing `start` must exist.
+    pub fn open_with_codec(
+        dir: impl AsRef<Path>,
+        timeline: TimelineId,
+        segment_size: u64,
+        start: Lsn,
+        codec: &'static dyn WalCodec,
     ) -> Result<Self, WalError> {
         let dir = dir.as_ref().to_path_buf();
         let naming = SegmentNaming::new(timeline, segment_size)?;
@@ -60,7 +77,13 @@ impl WalReader {
             file,
             offset,
             position: start,
+            codec,
         })
+    }
+
+    /// The configured record codec.
+    pub fn codec(&self) -> &'static dyn WalCodec {
+        self.codec
     }
 
     /// The LSN of the next record to be read.
@@ -91,7 +114,7 @@ impl WalReader {
         if read < total - HEADER_SIZE {
             return Ok(None);
         }
-        let record = WalRecord::decode(&buf, start)?;
+        let record = WalRecord::decode_with(&buf, start, self.codec)?;
         self.position = start + total as u64;
         Ok(Some(record))
     }
@@ -347,5 +370,44 @@ mod tests {
         let mut reader = open_reader(&dir, 1024, Lsn::ZERO);
         let err = reader.next_record().unwrap_err();
         assert!(matches!(err, WalError::Corrupt(_)), "{err}");
+    }
+
+    #[test]
+    fn reader_decompresses_records_transparently() {
+        use crate::compression::RleCodec;
+
+        static RLE: RleCodec = RleCodec;
+        let dir = TempDir::new("reader_compressed");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(1024).with_codec(&RLE)).unwrap();
+        let payload = vec![0x5Au8; 300];
+        writer.append(1, 1, 0, &payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut reader =
+            WalReader::open_with_codec(dir.path(), TimelineId::FIRST, 1024, Lsn::ZERO, &RLE)
+                .unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(record.payload, payload);
+        assert_eq!(reader.next_record().unwrap(), None);
+    }
+
+    #[test]
+    fn reader_with_the_wrong_codec_fails_closed() {
+        use crate::compression::RleCodec;
+
+        static RLE: RleCodec = RleCodec;
+        let dir = TempDir::new("reader_wrong_codec");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(1024).with_codec(&RLE)).unwrap();
+        writer.append(1, 1, 0, &[7u8; 200]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut reader = open_reader(&dir, 1024, Lsn::ZERO);
+        let err = reader.next_record().unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
+        assert!(err.to_string().contains("NoCompression"), "{err}");
     }
 }

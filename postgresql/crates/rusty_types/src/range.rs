@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use crate::datetime::{Date, Timestamp};
@@ -69,12 +70,38 @@ impl<T> Bound<T> {
 }
 
 /// A contiguous range of values.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Equality treats every empty range as equal, since the endpoints of an
+/// empty range carry no values.
+#[derive(Clone, Debug)]
 pub struct Range<T> {
     /// Lower endpoint.
     pub lower: Bound<T>,
     /// Upper endpoint.
     pub upper: Bound<T>,
+}
+
+impl<T: PartialEq + Ord> PartialEq for Range<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_empty() && other.is_empty() {
+            return true;
+        }
+        self.lower == other.lower && self.upper == other.upper
+    }
+}
+
+impl<T: Eq + Ord> Eq for Range<T> {}
+
+impl<T: Hash + Ord> Hash for Range<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.is_empty() {
+            0u8.hash(state);
+        } else {
+            1u8.hash(state);
+            self.lower.hash(state);
+            self.upper.hash(state);
+        }
+    }
 }
 
 impl<T> Range<T> {
@@ -380,10 +407,18 @@ impl<T: fmt::Display + Ord> fmt::Display for Range<T> {
 }
 
 /// A multirange: a normalized sorted union of disjoint ranges.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Multirange<T> {
     ranges: Vec<Range<T>>,
 }
+
+impl<T: Ord + Clone> PartialEq for Multirange<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+    }
+}
+
+impl<T: Eq + Ord + Clone> Eq for Multirange<T> {}
 
 impl<T: Ord + Clone> Multirange<T> {
     /// Creates an empty multirange.

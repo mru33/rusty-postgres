@@ -157,6 +157,23 @@ pub trait ApplySink {
         Ok(())
     }
 
+    /// A transaction committed, with the end LSN of its commit record.
+    ///
+    /// The default forwards to [`ApplySink::commit`].  Sinks that need the end
+    /// LSN (for a contiguous apply horizon) override this.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ApplySink::commit`].
+    fn commit_at(
+        &mut self,
+        xid: u32,
+        commit_lsn: Lsn,
+        _end_lsn: Lsn,
+    ) -> Result<(), ReplicationError> {
+        self.commit(xid, commit_lsn)
+    }
+
     /// A relation definition arrived; sinks may cache it for later changes.
     ///
     /// # Errors
@@ -623,7 +640,7 @@ impl<S: ApplySink> LogicalReplicationClient<S> {
                 let xid = self.current_xid.take().ok_or_else(|| {
                     ReplicationError::protocol("Commit message without a preceding Begin")
                 })?;
-                self.sink.commit(xid, *commit_lsn)?;
+                self.sink.commit_at(xid, *commit_lsn, *end_lsn)?;
                 self.applied_lsn = self.applied_lsn.max(*end_lsn);
                 self.committed_origins.push(self.origin.take());
                 HandleOutcome::Committed {

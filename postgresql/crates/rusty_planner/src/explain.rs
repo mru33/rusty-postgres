@@ -150,7 +150,14 @@ fn node_label(plan: &Plan) -> String {
             JoinType::Anti => "Hash Anti Join".to_owned(),
             _ => "Hash Join".to_owned(),
         },
+        Plan::MergeJoin(node) => match node.join_type {
+            JoinType::Semi => "Merge Semi Join".to_owned(),
+            JoinType::Anti => "Merge Anti Join".to_owned(),
+            _ => "Merge Join".to_owned(),
+        },
+        Plan::Gather(_) => "Gather".to_owned(),
         Plan::HashAggregate(_) => "HashAggregate".to_owned(),
+        Plan::Grouping(_) => "Grouping".to_owned(),
         Plan::Result(_) => "Result".to_owned(),
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
         Plan::WindowAgg(_) => "WindowAgg".to_owned(),
@@ -286,6 +293,28 @@ fn node_details(plan: &Plan) -> Vec<String> {
             }
             details
         }
+        Plan::MergeJoin(node) => {
+            let mut details = Vec::new();
+            if !node.merge_clauses.is_empty() {
+                details.push(format!(
+                    "Merge Cond: {}",
+                    node.merge_clauses
+                        .iter()
+                        .map(|(left, right)| format!(
+                            "({} = {})",
+                            render_expr(left),
+                            render_expr(right)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" AND ")
+                ));
+            }
+            if let Some(filter) = &node.join_filter {
+                details.push(format!("Join Filter: {}", render_expr(filter)));
+            }
+            details
+        }
+        Plan::Gather(node) => vec![format!("Workers Planned: {}", node.workers)],
         Plan::HashAggregate(node) => {
             if node.group_by.is_empty() {
                 Vec::new()
@@ -300,6 +329,24 @@ fn node_details(plan: &Plan) -> Vec<String> {
                 )]
             }
         }
+        Plan::Grouping(node) => vec![
+            format!(
+                "Grouping Key: {}",
+                node.group_by
+                    .iter()
+                    .map(render_expr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            format!(
+                "Grouping Masks: {}",
+                node.set_masks
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ],
         Plan::Result(node) => node
             .filter
             .as_ref()

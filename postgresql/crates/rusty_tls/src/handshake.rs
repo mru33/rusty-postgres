@@ -846,16 +846,23 @@ impl CertificateVerify {
     }
 }
 
-/// A Finished message carrying 32 bytes of verify data.
+/// A Finished message carrying verify data of the negotiated hash length.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     /// The HMAC over the transcript hash.
-    pub verify_data: [u8; 32],
+    pub verify_data: Vec<u8>,
 }
 
 impl Finished {
-    /// Build a Finished message for the given verify data.
+    /// Build a Finished message for SHA-256 verify data.
     pub fn new(verify_data: [u8; 32]) -> Self {
+        Self {
+            verify_data: verify_data.to_vec(),
+        }
+    }
+
+    /// Build a Finished message from verify data of any supported length.
+    pub fn from_bytes(verify_data: Vec<u8>) -> Self {
         Self { verify_data }
     }
 
@@ -868,12 +875,12 @@ impl Finished {
 
     /// Parse a Finished body.
     pub fn parse(body: &[u8]) -> Result<Self, TlsError> {
-        if body.len() != 32 {
-            return Err(decode_error("Finished verify data must be 32 bytes"));
+        if body.len() != 32 && body.len() != 48 {
+            return Err(decode_error("Finished verify data must be 32 or 48 bytes"));
         }
-        let mut verify_data = [0u8; 32];
-        verify_data.copy_from_slice(body);
-        Ok(Self { verify_data })
+        Ok(Self {
+            verify_data: body.to_vec(),
+        })
     }
 }
 

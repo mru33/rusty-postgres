@@ -58,7 +58,7 @@ fn is_hangul_jamo(character: char) -> bool {
         || (T_BASE..T_BASE + T_COUNT).contains(&code)
 }
 
-fn combining_class(character: char) -> u8 {
+pub(crate) fn combining_class(character: char) -> u8 {
     COMBINING_CLASSES
         .binary_search_by_key(&character, |&(key, _)| key)
         .map(|index| COMBINING_CLASSES[index].1)

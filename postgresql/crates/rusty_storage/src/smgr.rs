@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +84,20 @@ impl fmt::Display for CacheAdvice {
     }
 }
 
+/// Whether relation data files use `O_DIRECT`.
+///
+/// The default is [`DataFileMode::Buffered`]. In [`DataFileMode::Direct`] mode,
+/// opens are retried without `O_DIRECT` when the filesystem rejects it, and a
+/// rejected direct read or write switches the relation to buffered I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataFileMode {
+    /// Use the page cache.
+    #[default]
+    Buffered,
+    /// Use `O_DIRECT` with page-aligned buffers where the filesystem allows it.
+    Direct,
+}
+
 /// Returns the segment number that stores `block`.
 #[must_use]
 pub fn segment_number(block: u32) -> u32 {
@@ -114,6 +128,29 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+fn open_relation_segment(
+    path: &Path,
+    flags: i32,
+    mode: DataFileMode,
+    fallback: &mut bool,
+) -> io::Result<OwnedFd> {
+    if mode == DataFileMode::Direct && !*fallback {
+        match open_path(path, flags | O_DIRECT, 0o600) {
+            Ok(fd) => return Ok(fd),
+            Err(_) => *fallback = true,
+        }
+    }
+    open_path(path, flags, 0o600)
+}
+
+fn is_direct_io_unsupported(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(22 | 95))
+        || matches!(
+            err.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        )
+}
+
 /// A relation stored as one or more segment files.
 ///
 /// Segments are opened lazily and cached; dropping the relation closes every
@@ -126,6 +163,8 @@ pub struct RelationFile {
     advice_calls: u64,
     advice_failures: u64,
     directory_syncs: u64,
+    mode: DataFileMode,
+    direct_fallback: bool,
 }
 
 impl RelationFile {
@@ -138,8 +177,30 @@ impl RelationFile {
     ///
     /// Returns [`StorageError::Io`] when the file cannot be opened.
     pub fn create(base: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::create_with_mode(base, DataFileMode::Buffered)
+    }
+
+    /// Creates (or truncates) a relation with an explicit data-file mode.
+    ///
+    /// When `mode` is [`DataFileMode::Direct`] and `O_DIRECT` is rejected, the
+    /// file is reopened buffered and [`direct_fallback`](Self::direct_fallback)
+    /// reports `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the file cannot be opened.
+    pub fn create_with_mode(
+        base: impl AsRef<Path>,
+        mode: DataFileMode,
+    ) -> Result<Self, StorageError> {
         let base = base.as_ref().to_path_buf();
-        let fd = open_path(&base, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)?;
+        let mut fallback = false;
+        let fd = open_relation_segment(
+            &base,
+            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+            mode,
+            &mut fallback,
+        )?;
         fsync_directory(parent_dir(&base))?;
         let mut segments = BTreeMap::new();
         segments.insert(0, File::from(fd));
@@ -150,6 +211,8 @@ impl RelationFile {
             advice_calls: 0,
             advice_failures: 0,
             directory_syncs: 1,
+            mode,
+            direct_fallback: fallback,
         })
     }
 
@@ -163,12 +226,26 @@ impl RelationFile {
     /// Returns [`StorageError::Io`] when no segment exists or a segment cannot
     /// be opened.
     pub fn open(base: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_mode(base, DataFileMode::Buffered)
+    }
+
+    /// Opens an existing relation with an explicit data-file mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when no segment exists or a segment cannot
+    /// be opened.
+    pub fn open_with_mode(
+        base: impl AsRef<Path>,
+        mode: DataFileMode,
+    ) -> Result<Self, StorageError> {
         let base = base.as_ref().to_path_buf();
         let mut segments = BTreeMap::new();
         let mut segment = 0u32;
+        let mut fallback = false;
         loop {
             let path = segment_path(&base, segment);
-            match open_path(&path, O_RDWR | O_CLOEXEC, 0) {
+            match open_relation_segment(&path, O_RDWR | O_CLOEXEC, mode, &mut fallback) {
                 Ok(fd) => {
                     segments.insert(segment, File::from(fd));
                 }
@@ -190,7 +267,25 @@ impl RelationFile {
             advice_calls: 0,
             advice_failures: 0,
             directory_syncs: 0,
+            mode,
+            direct_fallback: fallback,
         })
+    }
+
+    /// Returns the data-file mode.
+    #[must_use]
+    pub fn data_file_mode(&self) -> DataFileMode {
+        self.mode
+    }
+
+    /// Returns `true` when direct mode was requested but buffered I/O is used.
+    #[must_use]
+    pub fn direct_fallback(&self) -> bool {
+        self.direct_fallback
+    }
+
+    fn direct_active(&self) -> bool {
+        self.mode == DataFileMode::Direct && !self.direct_fallback
     }
 
     /// Returns the relation's base path.
@@ -244,15 +339,34 @@ impl RelationFile {
     fn ensure_segment(&mut self, segment: u32) -> Result<&File, StorageError> {
         use std::collections::btree_map::Entry;
         let path = segment_path(&self.base, segment);
+        let mode = self.mode;
+        let previous_fallback = self.direct_fallback;
         match self.segments.entry(segment) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let fd = open_path(&path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)?;
+                let mut fallback = previous_fallback;
+                let fd = open_relation_segment(
+                    &path,
+                    O_RDWR | O_CREAT | O_CLOEXEC,
+                    mode,
+                    &mut fallback,
+                )?;
+                if fallback != previous_fallback {
+                    self.direct_fallback = fallback;
+                }
                 fsync_directory(parent_dir(&path))?;
                 self.directory_syncs += 1;
                 Ok(entry.insert(File::from(fd)))
             }
         }
+    }
+
+    fn reopen_segment_buffered(&mut self, segment: u32) -> Result<(), StorageError> {
+        let path = segment_path(&self.base, segment);
+        let fd = open_path(&path, O_RDWR | O_CLOEXEC, 0o600)?;
+        self.segments.insert(segment, File::from(fd));
+        self.direct_fallback = true;
+        Ok(())
     }
 
     /// Reads `block` into `page`.
@@ -262,11 +376,15 @@ impl RelationFile {
     /// Returns [`StorageError::Io`] when the block is past the end of the file
     /// or the read fails.
     pub fn read_block(&mut self, block: u32, page: &mut Page) -> Result<(), StorageError> {
+        let segment = segment_number(block);
+        let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
         let advice = self.advice;
+        let direct = self.direct_active();
         let mut advice_failed = false;
+        let mut fallback = false;
+        let mut short = false;
         {
-            let file = self.ensure_segment(segment_number(block))?;
-            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            let file = self.ensure_segment(segment)?;
             if advice != CacheAdvice::Normal {
                 advice_failed = fadvise(
                     file.as_raw_fd(),
@@ -276,13 +394,36 @@ impl RelationFile {
                 )
                 .is_err();
             }
-            file.read_exact_at(page.as_bytes_mut(), offset)?;
+            if direct {
+                let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
+                match direct_read(file, offset, buffer.as_mut_slice()) {
+                    Ok(read) if read == PAGE_SIZE => {
+                        page.as_bytes_mut().copy_from_slice(buffer.as_slice());
+                    }
+                    Ok(_) => short = true,
+                    Err(err) if is_direct_io_unsupported(&err) => fallback = true,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                file.read_exact_at(page.as_bytes_mut(), offset)?;
+            }
+        }
+        if fallback {
+            self.reopen_segment_buffered(segment)?;
+            self.ensure_segment(segment)?
+                .read_exact_at(page.as_bytes_mut(), offset)?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
             if advice_failed {
                 self.advice_failures += 1;
             }
+        }
+        if short {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short direct read at block {block}"),
+            )));
         }
         Ok(())
     }
@@ -296,11 +437,14 @@ impl RelationFile {
     ///
     /// Returns [`StorageError::Io`] when the write fails.
     pub fn write_block(&mut self, block: u32, page: &Page) -> Result<(), StorageError> {
+        let segment = segment_number(block);
+        let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
         let advice = self.advice;
+        let direct = self.direct_active();
         let mut advice_failed = false;
+        let mut fallback = false;
         {
-            let file = self.ensure_segment(segment_number(block))?;
-            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            let file = self.ensure_segment(segment)?;
             let needed = offset + PAGE_SIZE as u64;
             if file.metadata()?.len() < needed {
                 ftruncate(file.as_raw_fd(), needed as i64)?;
@@ -314,7 +458,22 @@ impl RelationFile {
                 )
                 .is_err();
             }
-            file.write_all_at(page.as_bytes(), offset)?;
+            if direct {
+                let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
+                buffer.as_mut_slice().copy_from_slice(page.as_bytes());
+                match direct_write(file, offset, buffer.as_slice()) {
+                    Ok(()) => {}
+                    Err(err) if is_direct_io_unsupported(&err) => fallback = true,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                file.write_all_at(page.as_bytes(), offset)?;
+            }
+        }
+        if fallback {
+            self.reopen_segment_buffered(segment)?;
+            self.ensure_segment(segment)?
+                .write_all_at(page.as_bytes(), offset)?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -341,8 +500,10 @@ impl RelationFile {
         io: &mut AsyncIo,
     ) -> Result<(), StorageError> {
         let advice = self.advice;
+        let direct = self.direct_active();
         let mut advice_failed = false;
-        let read;
+        let mut fallback = false;
+        let mut read = 0;
         {
             let file = self.ensure_segment(segment_number(block))?;
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
@@ -355,7 +516,31 @@ impl RelationFile {
                 )
                 .is_err();
             }
-            read = io.read(file, page.as_bytes_mut(), offset)?;
+            if direct {
+                let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
+                match io.read(file, buffer.as_mut_slice(), offset) {
+                    Ok(count) => {
+                        read = count;
+                        if count == PAGE_SIZE {
+                            page.as_bytes_mut().copy_from_slice(buffer.as_slice());
+                        }
+                    }
+                    Err(StorageError::Io(err)) if is_direct_io_unsupported(&err) => {
+                        fallback = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                read = io.read(file, page.as_bytes_mut(), offset)?;
+            }
+        }
+        if fallback {
+            let segment = segment_number(block);
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            self.reopen_segment_buffered(segment)?;
+            self.ensure_segment(segment)?
+                .read_exact_at(page.as_bytes_mut(), offset)?;
+            read = PAGE_SIZE;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -387,7 +572,9 @@ impl RelationFile {
         io: &mut AsyncIo,
     ) -> Result<(), StorageError> {
         let advice = self.advice;
+        let direct = self.direct_active();
         let mut advice_failed = false;
+        let mut fallback = false;
         {
             let file = self.ensure_segment(segment_number(block))?;
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
@@ -404,7 +591,26 @@ impl RelationFile {
                 )
                 .is_err();
             }
-            io.write(file, page.as_bytes(), offset)?;
+            if direct {
+                let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
+                buffer.as_mut_slice().copy_from_slice(page.as_bytes());
+                match io.write(file, buffer.as_slice(), offset) {
+                    Ok(()) => {}
+                    Err(StorageError::Io(err)) if is_direct_io_unsupported(&err) => {
+                        fallback = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                io.write(file, page.as_bytes(), offset)?;
+            }
+        }
+        if fallback {
+            let segment = segment_number(block);
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            self.reopen_segment_buffered(segment)?;
+            self.ensure_segment(segment)?
+                .write_all_at(page.as_bytes(), offset)?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -799,9 +1005,9 @@ impl MappedRelation {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlignedBuffer, CacheAdvice, DIRECT_IO_MEMORY_ALIGNMENT, MappedRelation, O_DIRECT,
-        RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile, block_in_segment, direct_read, direct_write,
-        fsync_directory, segment_number, segment_path, validate_direct_io,
+        AlignedBuffer, CacheAdvice, DIRECT_IO_MEMORY_ALIGNMENT, DataFileMode, MappedRelation,
+        O_DIRECT, RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile, block_in_segment, direct_read,
+        direct_write, fsync_directory, segment_number, segment_path, validate_direct_io,
     };
     use crate::error::StorageError;
     use crate::page::Page;
@@ -1266,5 +1472,70 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             5 * crate::page::PAGE_SIZE as u64
         );
+    }
+
+    #[test]
+    fn direct_mode_defaults_to_buffered() {
+        let dir = TempDir::new("direct_default");
+        let rel = RelationFile::create(dir.join("rel")).unwrap();
+        assert_eq!(rel.data_file_mode(), DataFileMode::Buffered);
+        assert!(!rel.direct_fallback());
+    }
+
+    #[test]
+    fn direct_mode_roundtrip_or_fallback() {
+        let dir = TempDir::new("direct_mode");
+        let path = dir.join("rel");
+        let mut rel = RelationFile::create_with_mode(&path, DataFileMode::Direct).unwrap();
+        assert_eq!(rel.data_file_mode(), DataFileMode::Direct);
+        rel.extend_to(1).unwrap();
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(55);
+        rel.write_block(0, &page).unwrap();
+        rel.fsync().unwrap();
+
+        let mut read = Page::new();
+        rel.read_block(0, &mut read).unwrap();
+        assert_eq!(read.prune_xid(), 55);
+        // Either true O_DIRECT worked or the documented buffered fallback ran.
+        let _ = rel.direct_fallback();
+    }
+
+    #[test]
+    fn direct_mode_open_preserves_data() {
+        let dir = TempDir::new("direct_open");
+        let path = dir.join("rel");
+        {
+            let mut rel = RelationFile::create_with_mode(&path, DataFileMode::Direct).unwrap();
+            rel.extend_to(1).unwrap();
+            let mut page = Page::new();
+            page.init();
+            page.set_prune_xid(66);
+            rel.write_block(0, &page).unwrap();
+            rel.fsync().unwrap();
+        }
+        let mut rel = RelationFile::open_with_mode(&path, DataFileMode::Direct).unwrap();
+        assert_eq!(rel.nblocks().unwrap(), 1);
+        let mut page = Page::new();
+        rel.read_block(0, &mut page).unwrap();
+        assert_eq!(page.prune_xid(), 66);
+    }
+
+    #[test]
+    fn async_relation_io_roundtrip() {
+        let dir = TempDir::new("async_relation");
+        let path = dir.join("rel");
+        let mut rel = RelationFile::create(&path).unwrap();
+        rel.extend_to(1).unwrap();
+        let mut io = crate::async_io::AsyncIo::new(8);
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(77);
+        rel.write_block_async(0, &page, &mut io).unwrap();
+        rel.fsync().unwrap();
+        let mut read = Page::new();
+        rel.read_block_async(0, &mut read, &mut io).unwrap();
+        assert_eq!(read.prune_xid(), 77);
     }
 }

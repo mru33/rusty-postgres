@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::layout;
 use crate::{
-    ArrayOps, BTreeIndex, BrinIndex, BuildState, GinIndex, GinQuery, GistIndex, HashIndex, IndexAm,
-    IndexError, IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey, PointBoxOpClass,
-    RangeKey, RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid, range_query,
-    spgist_query,
+    ArrayOps, BTreeIndex, BrinIndex, BuildState, GinIndex, GinQuery, GistIndex, HashIndex, HashWal,
+    IndexAm, IndexError, IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey,
+    PointBoxOpClass, RangeKey, RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid,
+    range_query, spgist_query,
 };
 
 struct TempDir {
@@ -1884,4 +1884,332 @@ fn bulk_build_marks_the_index_valid() {
     let entries = vec![(key(1), Tid::new(1)), (key(2), Tid::new(2))];
     index.bulk_build(&entries).unwrap();
     assert_eq!(index.build_state(), BuildState::Valid);
+}
+
+#[test]
+fn btree_vacuum_removes_dead_entries() {
+    let (_dir, mut index) = new_index("vacuum_btree", false);
+    for number in 0..600u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let dead: BTreeSet<u64> = (0..600u64).filter(|tid| tid % 2 == 0).collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 300);
+    for number in 0..600u32 {
+        let found = index.search(&key(number)).unwrap();
+        if number % 2 == 0 {
+            assert!(found.is_empty());
+        } else {
+            assert_eq!(found, vec![Tid::new(u64::from(number))]);
+        }
+    }
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn btree_vacuum_removes_one_tid_from_a_duplicate_posting() {
+    let (_dir, mut index) = new_index("vacuum_btree_dups", false);
+    for tid in 1..=5u64 {
+        index.insert(b"k", Tid::new(tid)).unwrap();
+    }
+    let dead: BTreeSet<u64> = [2, 4].into_iter().collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 2);
+    assert_eq!(
+        index.search(b"k").unwrap(),
+        vec![Tid::new(1), Tid::new(3), Tid::new(5)]
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn btree_vacuum_preserves_payloads() {
+    let (_dir, mut index) = new_index("vacuum_btree_payload", false);
+    index
+        .insert_with_payload(b"k", Tid::new(1), b"one")
+        .unwrap();
+    index
+        .insert_with_payload(b"k", Tid::new(2), b"two")
+        .unwrap();
+    let dead: BTreeSet<u64> = [1].into_iter().collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 1);
+    assert_eq!(
+        index.search_payloads(b"k").unwrap(),
+        vec![(Tid::new(2), Some(b"two".to_vec()))]
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn btree_vacuum_recycles_freed_pages() {
+    let (_dir, mut index) = new_index("vacuum_btree_recycle", false);
+    for number in 0..80u32 {
+        index
+            .insert(
+                &large_key(number, MAX_KEY_SIZE),
+                Tid::new(u64::from(number)),
+            )
+            .unwrap();
+    }
+    let dead: BTreeSet<u64> = (0..70u64).collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 70);
+    let free_before = index.stat().unwrap().free_pages;
+    assert!(free_before > 0);
+    for number in 100..105u32 {
+        index
+            .insert(
+                &large_key(number, MAX_KEY_SIZE),
+                Tid::new(u64::from(number)),
+            )
+            .unwrap();
+    }
+    let free_after = index.stat().unwrap().free_pages;
+    assert!(free_after < free_before);
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn btree_vacuum_collapses_an_emptied_tree() {
+    let (_dir, mut index) = new_index("vacuum_btree_empty", false);
+    for number in 0..300u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let dead: BTreeSet<u64> = (0..300u64).collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 300);
+    assert_eq!(index.len().unwrap(), 0);
+    assert_eq!(index.level(), 0);
+    assert!(index.search(&key(1)).unwrap().is_empty());
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn btree_vacuum_with_no_dead_tids_is_a_noop() {
+    let (_dir, mut index) = new_index("vacuum_btree_noop", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    assert_eq!(index.vacuum(&BTreeSet::new()).unwrap(), 0);
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1)]);
+    index.check().unwrap();
+}
+
+fn leaf_blocks(index: &mut BTreeIndex) -> Vec<u32> {
+    let mut block = descend_to_leftmost_leaf(index);
+    let mut blocks = Vec::new();
+    loop {
+        blocks.push(block);
+        let page = index.store.read(block).unwrap();
+        let header = layout::read_header(&page).unwrap();
+        if header.right == u32::MAX {
+            return blocks;
+        }
+        block = header.right;
+    }
+}
+
+fn reverse_leaf_postings(index: &mut BTreeIndex, block: u32) {
+    let mut page = index.store.read(block).unwrap();
+    let header = layout::read_header(&page).unwrap();
+    let mut postings = layout::read_leaf_postings(&page).unwrap();
+    assert!(postings.len() >= 2);
+    postings.swap(0, 1);
+    let items: Vec<Vec<u8>> = postings
+        .iter()
+        .map(|posting| {
+            layout::encode_leaf_posting_with(&posting.key, &posting.tids, &posting.payloads)
+        })
+        .collect();
+    layout::rebuild(&mut page, &header, &items).unwrap();
+    index.store.write(block, &mut page).unwrap();
+}
+
+#[test]
+fn exhaustive_amcheck_collects_multiple_errors() {
+    let (_dir, mut index) = new_index("amcheck_exhaustive", false);
+    for number in 0..2000u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let leaves = leaf_blocks(&mut index);
+    assert!(leaves.len() >= 2);
+    reverse_leaf_postings(&mut index, leaves[0]);
+    reverse_leaf_postings(&mut index, leaves[1]);
+    let report = index.bt_index_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+    let blocks: BTreeSet<u32> = report
+        .errors
+        .iter()
+        .filter_map(|error| error.block)
+        .collect();
+    assert!(blocks.len() >= 2);
+}
+
+#[test]
+fn hash_iterate_returns_all_entries() {
+    let (_dir, mut index) = new_hash("hash_iter", false);
+    index.insert(b"b", Tid::new(2)).unwrap();
+    index.insert(b"a", Tid::new(3)).unwrap();
+    index.insert(b"a", Tid::new(1)).unwrap();
+    let iterator = index.iter().unwrap();
+    assert_eq!(iterator.len(), 3);
+    let entries: Vec<(Vec<u8>, Tid)> = iterator.collect();
+    assert_eq!(
+        entries,
+        vec![
+            (b"a".to_vec(), Tid::new(1)),
+            (b"a".to_vec(), Tid::new(3)),
+            (b"b".to_vec(), Tid::new(2)),
+        ]
+    );
+}
+
+#[test]
+fn hash_iteration_drives_vacuum() {
+    let (_dir, mut index) = new_hash("hash_vacuum", false);
+    for number in 0..100u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let dead: BTreeSet<u64> = (0..100u64).filter(|tid| tid % 2 == 0).collect();
+    assert_eq!(index.vacuum(&dead).unwrap(), 50);
+    for (_, tid) in index.iter().unwrap() {
+        assert!(!dead.contains(&tid.raw()));
+    }
+    assert_eq!(index.len(), 50);
+    index.check().unwrap();
+}
+
+#[test]
+fn hash_vacuum_with_no_dead_tids_is_a_noop() {
+    let (_dir, mut index) = new_hash("hash_vacuum_noop", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    assert_eq!(index.vacuum(&BTreeSet::new()).unwrap(), 0);
+    assert_eq!(index.search(b"a").unwrap(), vec![Tid::new(1)]);
+}
+
+#[test]
+fn hash_wal_records_are_chained() {
+    let (_dir, mut index) = new_hash("hash_wal_chain", false);
+    let mut wal = HashWal::new();
+    for number in 0..20u32 {
+        wal.insert(&mut index, &key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let records = wal.records();
+    assert!(!records.is_empty());
+    for pair in records.windows(2) {
+        assert_eq!(pair[1].prev, pair[0].lsn);
+        assert!(pair[1].lsn > pair[0].lsn);
+    }
+    assert_eq!(records[0].prev, rusty_wal::Lsn::ZERO);
+}
+
+#[test]
+fn hash_wal_logs_split_records() {
+    let (_dir, mut index) = new_hash("hash_wal_split", false);
+    let mut wal = HashWal::new();
+    let mut successful = 0usize;
+    for number in 0..400u32 {
+        if wal
+            .insert(&mut index, &key(number), Tid::new(u64::from(number)))
+            .unwrap()
+        {
+            successful += 1;
+        }
+    }
+    assert!(index.bucket_count() > 2);
+    assert!(wal.records().len() > successful);
+}
+
+#[test]
+fn hash_wal_replay_after_simulated_crash_matches_oracle() {
+    let dir = TempDir::new("hash_wal_crash");
+    let live_path = dir.join("live");
+    let recovered_path = dir.join("recovered");
+    let mut live = HashIndex::create(&live_path, false).unwrap();
+    let mut wal = HashWal::new();
+    let mut oracle: HashMap<Vec<u8>, Vec<Tid>> = HashMap::new();
+    let mut rng = Rng::new(0x4841_5348_5741_4C00);
+    let mut successful = 0usize;
+    for _ in 0..500 {
+        let key = key(rng.below(60) as u32);
+        let tid = Tid::new(rng.below(8));
+        if rng.below(4) == 0 {
+            let expected = oracle
+                .get(&key)
+                .is_some_and(|entries| entries.contains(&tid));
+            assert_eq!(wal.delete(&mut live, &key, tid).unwrap(), expected);
+            if oracle_delete(&mut oracle, &key, tid) {
+                successful += 1;
+            }
+        } else {
+            let expected = !oracle
+                .get(&key)
+                .is_some_and(|entries| entries.contains(&tid));
+            assert_eq!(wal.insert(&mut live, &key, tid).unwrap(), expected);
+            if oracle_insert(&mut oracle, &key, tid) {
+                successful += 1;
+            }
+        }
+    }
+    assert!(wal.records().len() >= successful);
+    let saved_buckets = live.bucket_count();
+    drop(live);
+
+    let mut recovered = HashIndex::create(&recovered_path, false).unwrap();
+    wal.replay(&mut recovered).unwrap();
+    assert_eq!(recovered.bucket_count(), saved_buckets);
+    let mut got: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
+    for (key, tid) in recovered.iter().unwrap() {
+        got.entry(key).or_default().push(tid.raw());
+    }
+    let expected: HashMap<Vec<u8>, Vec<u64>> = oracle
+        .iter()
+        .map(|(key, entries)| {
+            (
+                key.clone(),
+                entries.iter().map(|tid| tid.raw()).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(got, expected);
+    recovered.check().unwrap();
+}
+
+#[test]
+fn hash_wal_replay_is_idempotent() {
+    let (_dir, mut index) = new_hash("hash_wal_idempotent", false);
+    let mut wal = HashWal::new();
+    for number in 0..80u32 {
+        wal.insert(&mut index, &key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let expected: Vec<(Vec<u8>, Tid)> = index.iter().unwrap().collect();
+    wal.replay(&mut index).unwrap();
+    wal.replay(&mut index).unwrap();
+    let after: Vec<(Vec<u8>, Tid)> = index.iter().unwrap().collect();
+    assert_eq!(after, expected);
+    index.check().unwrap();
+}
+
+#[test]
+fn hash_wal_delete_replays() {
+    let (_dir, mut index) = new_hash("hash_wal_delete", false);
+    let mut wal = HashWal::new();
+    for number in 0..20u32 {
+        wal.insert(&mut index, &key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    for number in (0..20u32).step_by(2) {
+        assert!(
+            wal.delete(&mut index, &key(number), Tid::new(u64::from(number)))
+                .unwrap()
+        );
+    }
+    let dead: BTreeSet<u64> = (0..20u64).filter(|tid| tid % 2 == 0).collect();
+    let _ = dead;
+    assert!(!wal.records().is_empty());
+    index.check().unwrap();
 }

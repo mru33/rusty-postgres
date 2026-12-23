@@ -13,30 +13,43 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::array;
+use crate::catalog::{
+    Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
+    Xid8,
+};
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use crate::datum::Datum;
 use crate::error::TypeError;
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
+use crate::jsonpath::JsonPath;
+use crate::money::Money;
 use crate::network::{Cidr, Inet, MacAddr};
 use crate::numeric::{Numeric, NumericSign};
 use crate::oid::{
     OID_BOOL, OID_BOOL_ARRAY, OID_BPCHAR, OID_BYTEA, OID_BYTEA_ARRAY, OID_CHAR, OID_CHAR_ARRAY,
-    OID_CIDR, OID_CIDR_ARRAY, OID_DATE, OID_DATE_ARRAY, OID_DATERANGE, OID_DATERANGE_ARRAY,
-    OID_FLOAT4, OID_FLOAT4_ARRAY, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INET, OID_INET_ARRAY, OID_INT2,
-    OID_INT2_ARRAY, OID_INT4, OID_INT4_ARRAY, OID_INT4MULTIRANGE, OID_INT4RANGE,
-    OID_INT4RANGE_ARRAY, OID_INT8, OID_INT8_ARRAY, OID_INT8RANGE, OID_INT8RANGE_ARRAY,
-    OID_INTERVAL, OID_INTERVAL_ARRAY, OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_JSONB_ARRAY,
-    OID_MACADDR, OID_MACADDR_ARRAY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
-    OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_TEXT, OID_TEXT_ARRAY, OID_TIME,
-    OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY,
-    OID_TSRANGE, OID_TSRANGE_ARRAY, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR,
+    OID_CID, OID_CIDR, OID_CIDR_ARRAY, OID_DATE, OID_DATE_ARRAY, OID_DATEMULTIRANGE, OID_DATERANGE,
+    OID_DATERANGE_ARRAY, OID_FLOAT4, OID_FLOAT4_ARRAY, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INET,
+    OID_INET_ARRAY, OID_INT2, OID_INT2_ARRAY, OID_INT2VECTOR, OID_INT4, OID_INT4_ARRAY,
+    OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT4RANGE_ARRAY, OID_INT8, OID_INT8_ARRAY,
+    OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INT8RANGE_ARRAY, OID_INTERVAL, OID_INTERVAL_ARRAY,
+    OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_JSONB_ARRAY, OID_JSONPATH, OID_MACADDR,
+    OID_MACADDR_ARRAY, OID_MONEY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
+    OID_NUMMULTIRANGE, OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_OIDVECTOR,
+    OID_PG_LSN, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT,
+    OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY,
+    OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE,
+    OID_TSRANGE_ARRAY, OID_TSVECTOR, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR, OID_XID, OID_XID8,
+    OID_XML,
 };
 use crate::range::{
-    DateRange, Int4Range, Int8Range, MultirangeDatum, NumericRange, Range, RangeDatum,
+    DateRange, Int4Range, Int8Range, Multirange, MultirangeDatum, NumericRange, Range, RangeDatum,
     TimestampRange,
 };
+use crate::tsquery::{TsQuery, TsQueryLexeme};
+use crate::tsvector::{TsVector, Weight};
 use crate::uuid::Uuid;
+use crate::xml::Xml;
 
 /// Maximum number of array dimensions accepted on the wire.
 const MAX_ARRAY_DIMENSIONS: i32 = 6;
@@ -173,6 +186,42 @@ impl TypeIo {
                 .parse::<u32>()
                 .map(Datum::Oid)
                 .map_err(|_| invalid_for(oid, text)),
+            OID_TID => Tid::from_str(text)
+                .map(Datum::Tid)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_XID => Xid::from_str(text)
+                .map(Datum::Xid)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_XID8 => Xid8::from_str(text)
+                .map(Datum::Xid8)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_CID => Cid::from_str(text)
+                .map(Datum::Cid)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_OIDVECTOR => OidVector::from_str(text)
+                .map(Datum::OidVector)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INT2VECTOR => Int2Vector::from_str(text)
+                .map(Datum::Int2Vector)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_PG_LSN => PgLsn::from_str(text)
+                .map(Datum::PgLsn)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_REGCLASS => RegClass::from_str(text)
+                .map(Datum::RegClass)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_REGTYPE => RegType::from_str(text)
+                .map(Datum::RegType)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_REGPROC => RegProc::from_str(text)
+                .map(Datum::RegProc)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_REGNAMESPACE => RegNamespace::from_str(text)
+                .map(Datum::RegNamespace)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_REGROLE => RegRole::from_str(text)
+                .map(Datum::RegRole)
+                .map_err(|error| convert_type_error(oid, error)),
             OID_FLOAT4 => parse_float4(text),
             OID_FLOAT8 => parse_float8(text),
             OID_NUMERIC => Numeric::parse(text)
@@ -217,6 +266,21 @@ impl TypeIo {
             OID_JSONB => Jsonb::parse(text)
                 .map(|value| Datum::Jsonb(value.to_string()))
                 .map_err(convert_json_error),
+            OID_TSVECTOR => TsVector::parse(text)
+                .map(Datum::TsVector)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TSQUERY => TsQuery::parse(text)
+                .map(Datum::TsQuery)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_MONEY => Money::parse(text)
+                .map(Datum::Money)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_XML => Xml::parse(text)
+                .map(Datum::Xml)
+                .map_err(|error| TypeIoError::invalid_input(error.to_string())),
+            OID_JSONPATH => JsonPath::parse(text)
+                .map(Datum::JsonPath)
+                .map_err(|error| TypeIoError::invalid_input(error.to_string())),
             OID_INT4RANGE => Int4Range::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Int4(value))))
                 .map_err(|error| convert_type_error(oid, error)),
@@ -235,6 +299,22 @@ impl TypeIo {
             OID_INT4MULTIRANGE => text
                 .parse::<crate::range::Int4Multirange>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int4(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INT8MULTIRANGE => text
+                .parse::<Multirange<i64>>()
+                .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int8(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_NUMMULTIRANGE => text
+                .parse::<Multirange<Numeric>>()
+                .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Numeric(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_DATEMULTIRANGE => text
+                .parse::<Multirange<Date>>()
+                .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Date(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TSMULTIRANGE => text
+                .parse::<Multirange<Timestamp>>()
+                .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Timestamp(value))))
                 .map_err(|error| convert_type_error(oid, error)),
             _ => Err(unknown_oid(oid)),
         }
@@ -276,6 +356,18 @@ impl TypeIo {
             OID_INT4 => Datum::Int4(reader.read_i32()?),
             OID_INT8 => Datum::Int8(reader.read_i64()?),
             OID_OID => Datum::Oid(reader.read_u32()?),
+            OID_TID => Datum::Tid(Tid::new(reader.read_u32()?, reader.read_u16()?)),
+            OID_XID => Datum::Xid(Xid(reader.read_u32()?)),
+            OID_XID8 => Datum::Xid8(Xid8(reader.read_u64()?)),
+            OID_CID => Datum::Cid(Cid(reader.read_u32()?)),
+            OID_OIDVECTOR => Datum::OidVector(decode_oid_vector(&mut reader)?),
+            OID_INT2VECTOR => Datum::Int2Vector(decode_int2_vector(&mut reader)?),
+            OID_PG_LSN => Datum::PgLsn(PgLsn(reader.read_u64()?)),
+            OID_REGCLASS => Datum::RegClass(RegClass(reader.read_u32()?)),
+            OID_REGTYPE => Datum::RegType(RegType(reader.read_u32()?)),
+            OID_REGPROC => Datum::RegProc(RegProc(reader.read_u32()?)),
+            OID_REGNAMESPACE => Datum::RegNamespace(RegNamespace(reader.read_u32()?)),
+            OID_REGROLE => Datum::RegRole(RegRole(reader.read_u32()?)),
             OID_FLOAT4 => Datum::Float4(f32::from_bits(reader.read_u32()?)),
             OID_FLOAT8 => Datum::Float8(f64::from_bits(reader.read_u64()?)),
             OID_NUMERIC => Datum::Numeric(decode_numeric(&mut reader)?),
@@ -327,6 +419,29 @@ impl TypeIo {
             OID_TSRANGE => Datum::Range(Box::new(RangeDatum::Timestamp(decode_timestamp_range(
                 &mut reader,
             )?))),
+            OID_TSVECTOR => Datum::TsVector(decode_tsvector(&mut reader)?),
+            OID_TSQUERY => Datum::TsQuery(decode_tsquery(&mut reader)?),
+            OID_MONEY => Datum::Money(Money::from_cents(reader.read_i64()?)),
+            OID_XML => {
+                let text = reader.read_text()?;
+                Datum::Xml(
+                    Xml::parse(&text)
+                        .map_err(|error| TypeIoError::invalid_input(error.to_string()))?,
+                )
+            }
+            OID_JSONPATH => {
+                let version = reader.read_u8()?;
+                if version != 1 {
+                    return Err(TypeIoError::invalid_input("invalid jsonpath version"));
+                }
+                let text = reader.read_text()?;
+                Datum::JsonPath(
+                    JsonPath::parse(&text)
+                        .map_err(|error| TypeIoError::invalid_input(error.to_string()))?,
+                )
+            }
+            OID_INT4MULTIRANGE | OID_INT8MULTIRANGE | OID_NUMMULTIRANGE | OID_DATEMULTIRANGE
+            | OID_TSMULTIRANGE => decode_multirange(oid, &mut reader)?,
             _ => return Err(unknown_oid(oid)),
         };
         if !reader.is_empty() {
@@ -354,10 +469,7 @@ impl TypeIo {
             )),
             Datum::Array(_) => encode_array(datum, None),
             Datum::Range(value) => encode_range_datum(value),
-            Datum::Multirange(_) => Err(TypeIoError::new(
-                "0A000",
-                "multirange binary encoding is not supported",
-            )),
+            Datum::Multirange(value) => encode_multirange(value),
             other => Self::to_binary_oid(other.type_oid(), other),
         }
     }
@@ -382,6 +494,22 @@ impl TypeIo {
             (OID_INT4, Datum::Int4(value)) => Ok(value.to_be_bytes().to_vec()),
             (OID_INT8, Datum::Int8(value)) => Ok(value.to_be_bytes().to_vec()),
             (OID_OID, Datum::Oid(value)) => Ok(value.to_be_bytes().to_vec()),
+            (OID_TID, Datum::Tid(value)) => {
+                let mut bytes = value.block.to_be_bytes().to_vec();
+                bytes.extend_from_slice(&value.offset.to_be_bytes());
+                Ok(bytes)
+            }
+            (OID_XID, Datum::Xid(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_XID8, Datum::Xid8(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_CID, Datum::Cid(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_OIDVECTOR, Datum::OidVector(value)) => encode_oid_vector(value),
+            (OID_INT2VECTOR, Datum::Int2Vector(value)) => encode_int2_vector(value),
+            (OID_PG_LSN, Datum::PgLsn(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGCLASS, Datum::RegClass(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGTYPE, Datum::RegType(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGPROC, Datum::RegProc(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGNAMESPACE, Datum::RegNamespace(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGROLE, Datum::RegRole(value)) => Ok(value.0.to_be_bytes().to_vec()),
             (OID_FLOAT4, Datum::Float4(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
             (OID_FLOAT8, Datum::Float8(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
             (OID_NUMERIC, Datum::Numeric(value)) => encode_numeric(value),
@@ -436,8 +564,50 @@ impl TypeIo {
                 RangeDatum::Timestamp(range) => encode_timestamp_range(range),
                 _ => Err(datum_mismatch(oid, datum)),
             },
+            (OID_TSVECTOR, Datum::TsVector(value)) => encode_tsvector(value),
+            (OID_TSQUERY, Datum::TsQuery(value)) => encode_tsquery(value),
+            (OID_MONEY, Datum::Money(value)) => Ok(value.cents().to_be_bytes().to_vec()),
+            (OID_XML, Datum::Xml(value)) => Ok(value.as_str().as_bytes().to_vec()),
+            (OID_JSONPATH, Datum::JsonPath(value)) => {
+                let mut bytes = vec![1u8];
+                bytes.extend_from_slice(value.to_string().as_bytes());
+                Ok(bytes)
+            }
+            (
+                OID_INT4MULTIRANGE | OID_INT8MULTIRANGE | OID_NUMMULTIRANGE | OID_DATEMULTIRANGE
+                | OID_TSMULTIRANGE,
+                Datum::Multirange(value),
+            ) => {
+                if value.type_oid() != oid {
+                    return Err(datum_mismatch(oid, datum));
+                }
+                encode_multirange(value)
+            }
             _ => Err(unknown_oid(oid)),
         }
+    }
+
+    /// Encodes an array with an explicit element OID hint.
+    ///
+    /// Heap and executor code that already knows the array's element type
+    /// should use this (or [`TypeIo::to_binary_oid`] with the array type OID)
+    /// instead of inferring the element OID from the first non-null value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] when `datum` is not an array or an element does
+    /// not match `element_oid`.
+    pub fn array_to_binary(element_oid: u32, datum: &Datum) -> Result<Vec<u8>, TypeIoError> {
+        encode_array(datum, Some(element_oid))
+    }
+
+    /// Decodes an array using an explicit element OID hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] for malformed data or an element OID mismatch.
+    pub fn array_from_binary(element_oid: u32, bytes: &[u8]) -> Result<Datum, TypeIoError> {
+        decode_array(bytes, Some(element_oid))
     }
 
     /// Parses text and applies an optional typmod.
@@ -1079,6 +1249,11 @@ impl<'a> Reader<'a> {
         self.position == self.bytes.len()
     }
 
+    /// Returns the number of unread bytes.
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.position
+    }
+
     /// Reads exactly `length` bytes.
     fn read_exact(&mut self, length: usize) -> Result<&'a [u8], TypeIoError> {
         let end = self
@@ -1151,6 +1326,459 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec())
             .map_err(|_| TypeIoError::invalid_input("invalid UTF-8 in binary text value"))
     }
+
+    /// Reads a NUL-terminated UTF-8 string.
+    fn read_cstring(&mut self) -> Result<String, TypeIoError> {
+        let rest = &self.bytes[self.position..];
+        let end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(|| TypeIoError::invalid_input("unterminated binary string"))?;
+        let text = String::from_utf8(rest[..end].to_vec())
+            .map_err(|_| TypeIoError::invalid_input("invalid UTF-8 in binary string"))?;
+        self.position += end + 1;
+        Ok(text)
+    }
+}
+
+/// Encodes an oidvector as a count followed by OIDs.
+fn encode_oid_vector(value: &OidVector) -> Result<Vec<u8>, TypeIoError> {
+    let count = i32::try_from(value.0.len())
+        .map_err(|_| TypeIoError::out_of_range("oidvector is too long"))?;
+    let mut bytes = count.to_be_bytes().to_vec();
+    for oid in &value.0 {
+        bytes.extend_from_slice(&oid.to_be_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Decodes an oidvector.
+fn decode_oid_vector(reader: &mut Reader<'_>) -> Result<OidVector, TypeIoError> {
+    let count = reader.read_i32()?;
+    if count < 0 {
+        return Err(TypeIoError::invalid_input("negative oidvector length"));
+    }
+    let count = count as usize;
+    if count > reader.remaining() / 4 {
+        return Err(TypeIoError::invalid_input("truncated oidvector"));
+    }
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(reader.read_u32()?);
+    }
+    Ok(OidVector(values))
+}
+
+/// Encodes an int2vector as a count followed by values.
+fn encode_int2_vector(value: &Int2Vector) -> Result<Vec<u8>, TypeIoError> {
+    let count = i32::try_from(value.0.len())
+        .map_err(|_| TypeIoError::out_of_range("int2vector is too long"))?;
+    let mut bytes = count.to_be_bytes().to_vec();
+    for item in &value.0 {
+        bytes.extend_from_slice(&item.to_be_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Decodes an int2vector.
+fn decode_int2_vector(reader: &mut Reader<'_>) -> Result<Int2Vector, TypeIoError> {
+    let count = reader.read_i32()?;
+    if count < 0 {
+        return Err(TypeIoError::invalid_input("negative int2vector length"));
+    }
+    let count = count as usize;
+    if count > reader.remaining() / 2 {
+        return Err(TypeIoError::invalid_input("truncated int2vector"));
+    }
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(reader.read_i16()?);
+    }
+    Ok(Int2Vector(values))
+}
+
+/// Encodes a tsvector in PostgreSQL's binary format.
+fn encode_tsvector(value: &TsVector) -> Result<Vec<u8>, TypeIoError> {
+    let count = i32::try_from(value.lexemes().len())
+        .map_err(|_| TypeIoError::out_of_range("tsvector is too large"))?;
+    let mut bytes = count.to_be_bytes().to_vec();
+    for lexeme in value.lexemes() {
+        bytes.extend_from_slice(lexeme.word.as_bytes());
+        bytes.push(0);
+        let npos = u16::try_from(lexeme.positions.len())
+            .map_err(|_| TypeIoError::out_of_range("tsvector has too many positions"))?;
+        bytes.extend_from_slice(&npos.to_be_bytes());
+        for (position, weight) in &lexeme.positions {
+            let packed = (u16::from(weight_code(*weight)) << 14) | (*position & 0x3fff);
+            bytes.extend_from_slice(&packed.to_be_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// Decodes a binary tsvector.
+fn decode_tsvector(reader: &mut Reader<'_>) -> Result<TsVector, TypeIoError> {
+    let count = reader.read_i32()?;
+    if count < 0 || count as usize > reader.remaining() {
+        return Err(TypeIoError::invalid_input("invalid tsvector size"));
+    }
+    let mut lexemes = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let word = reader.read_cstring()?;
+        if word.is_empty() {
+            return Err(TypeIoError::invalid_input("empty tsvector lexeme"));
+        }
+        let npos = reader.read_u16()? as usize;
+        if npos > crate::tsvector::MAX_POSITIONS {
+            return Err(TypeIoError::invalid_input(
+                "tsvector has too many positions",
+            ));
+        }
+        let mut positions = Vec::with_capacity(npos);
+        for _ in 0..npos {
+            let packed = reader.read_u16()?;
+            let position = packed & 0x3fff;
+            if position == 0 {
+                return Err(TypeIoError::invalid_input("invalid tsvector position"));
+            }
+            let weight = weight_from_code((packed >> 14) as u8)
+                .ok_or_else(|| TypeIoError::invalid_input("invalid tsvector weight"))?;
+            positions.push((position, weight));
+        }
+        lexemes.push(crate::tsvector::TsLexeme { word, positions });
+    }
+    Ok(TsVector::from_lexemes(lexemes))
+}
+
+/// Returns the binary weight code for a tsvector weight.
+fn weight_code(weight: Weight) -> u8 {
+    match weight {
+        Weight::A => 3,
+        Weight::B => 2,
+        Weight::C => 1,
+        Weight::D => 0,
+    }
+}
+
+/// Decodes a binary tsvector weight code.
+fn weight_from_code(code: u8) -> Option<Weight> {
+    match code {
+        3 => Some(Weight::A),
+        2 => Some(Weight::B),
+        1 => Some(Weight::C),
+        0 => Some(Weight::D),
+        _ => None,
+    }
+}
+
+/// tsquery item type: operand.
+const QI_VAL: u8 = 1;
+/// tsquery item type: operator.
+const QI_OPR: u8 = 2;
+/// tsquery operator: NOT.
+const OP_NOT: u8 = 1;
+/// tsquery operator: AND.
+const OP_AND: u8 = 2;
+/// tsquery operator: OR.
+const OP_OR: u8 = 3;
+/// tsquery operator: phrase.
+const OP_PHRASE: u8 = 4;
+
+/// Encodes a tsquery in PostgreSQL's postfix binary format.
+fn encode_tsquery(value: &TsQuery) -> Result<Vec<u8>, TypeIoError> {
+    if matches!(value, TsQuery::Empty) {
+        return Ok(0i32.to_be_bytes().to_vec());
+    }
+    let mut body = Vec::new();
+    let mut count = 0i32;
+    encode_tsquery_item(value, &mut body, &mut count)?;
+    let mut bytes = count.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
+/// Encodes one tsquery item in postfix order.
+fn encode_tsquery_item(
+    value: &TsQuery,
+    body: &mut Vec<u8>,
+    count: &mut i32,
+) -> Result<(), TypeIoError> {
+    match value {
+        TsQuery::Empty => Err(TypeIoError::invalid_input("empty tsquery cannot be nested")),
+        TsQuery::Lexeme(lexeme) => {
+            *count += 1;
+            body.push(QI_VAL);
+            body.push(weight_mask(&lexeme.weights));
+            body.push(u8::from(lexeme.prefix));
+            body.extend_from_slice(lexeme.word.as_bytes());
+            body.push(0);
+            Ok(())
+        }
+        TsQuery::And(left, right) => {
+            encode_tsquery_item(left, body, count)?;
+            encode_tsquery_item(right, body, count)?;
+            *count += 1;
+            body.push(QI_OPR);
+            body.push(OP_AND);
+            Ok(())
+        }
+        TsQuery::Or(left, right) => {
+            encode_tsquery_item(left, body, count)?;
+            encode_tsquery_item(right, body, count)?;
+            *count += 1;
+            body.push(QI_OPR);
+            body.push(OP_OR);
+            Ok(())
+        }
+        TsQuery::Not(operand) => {
+            encode_tsquery_item(operand, body, count)?;
+            *count += 1;
+            body.push(QI_OPR);
+            body.push(OP_NOT);
+            Ok(())
+        }
+        TsQuery::Phrase {
+            distance,
+            left,
+            right,
+        } => {
+            encode_tsquery_item(left, body, count)?;
+            encode_tsquery_item(right, body, count)?;
+            *count += 1;
+            body.push(QI_OPR);
+            body.push(OP_PHRASE);
+            body.extend_from_slice(&distance.to_be_bytes());
+            Ok(())
+        }
+    }
+}
+
+/// Encodes a lexeme weight list as PostgreSQL's bit mask.
+fn weight_mask(weights: &[Weight]) -> u8 {
+    weights.iter().fold(0u8, |mask, weight| {
+        mask | match weight {
+            Weight::A => 1 << 3,
+            Weight::B => 1 << 2,
+            Weight::C => 1 << 1,
+            Weight::D => 1,
+        }
+    })
+}
+
+/// Decodes PostgreSQL's lexeme weight mask.
+fn weights_from_mask(mask: u8) -> Vec<Weight> {
+    let mut weights = Vec::new();
+    if mask & (1 << 3) != 0 {
+        weights.push(Weight::A);
+    }
+    if mask & (1 << 2) != 0 {
+        weights.push(Weight::B);
+    }
+    if mask & (1 << 1) != 0 {
+        weights.push(Weight::C);
+    }
+    if mask & 1 != 0 {
+        weights.push(Weight::D);
+    }
+    weights
+}
+
+/// Decodes a tsquery from PostgreSQL's postfix binary format.
+fn decode_tsquery(reader: &mut Reader<'_>) -> Result<TsQuery, TypeIoError> {
+    let count = reader.read_i32()?;
+    if count < 0 || count as usize > reader.remaining() {
+        return Err(TypeIoError::invalid_input("invalid tsquery size"));
+    }
+    if count == 0 {
+        return Ok(TsQuery::Empty);
+    }
+    let mut stack = Vec::new();
+    for _ in 0..count {
+        match reader.read_u8()? {
+            QI_VAL => {
+                let mask = reader.read_u8()?;
+                if mask & !0x0f != 0 {
+                    return Err(TypeIoError::invalid_input("invalid tsquery weight mask"));
+                }
+                let prefix = reader.read_u8()?;
+                if prefix > 1 {
+                    return Err(TypeIoError::invalid_input("invalid tsquery prefix flag"));
+                }
+                let word = reader.read_cstring()?;
+                if word.is_empty() {
+                    return Err(TypeIoError::invalid_input("empty tsquery operand"));
+                }
+                stack.push(TsQuery::Lexeme(TsQueryLexeme {
+                    word,
+                    weights: weights_from_mask(mask),
+                    prefix: prefix == 1,
+                }));
+            }
+            QI_OPR => match reader.read_u8()? {
+                OP_NOT => {
+                    let operand = stack
+                        .pop()
+                        .ok_or_else(|| TypeIoError::invalid_input("missing tsquery NOT operand"))?;
+                    stack.push(TsQuery::Not(Box::new(operand)));
+                }
+                OP_AND | OP_OR => {
+                    let operator = reader.bytes[reader.position - 1];
+                    let right = stack.pop().ok_or_else(|| {
+                        TypeIoError::invalid_input("missing tsquery right operand")
+                    })?;
+                    let left = stack.pop().ok_or_else(|| {
+                        TypeIoError::invalid_input("missing tsquery left operand")
+                    })?;
+                    stack.push(if operator == OP_AND {
+                        TsQuery::And(Box::new(left), Box::new(right))
+                    } else {
+                        TsQuery::Or(Box::new(left), Box::new(right))
+                    });
+                }
+                OP_PHRASE => {
+                    let distance = reader.read_i16()?;
+                    if distance <= 0 {
+                        return Err(TypeIoError::invalid_input(
+                            "invalid tsquery phrase distance",
+                        ));
+                    }
+                    let right = stack.pop().ok_or_else(|| {
+                        TypeIoError::invalid_input("missing tsquery right operand")
+                    })?;
+                    let left = stack.pop().ok_or_else(|| {
+                        TypeIoError::invalid_input("missing tsquery left operand")
+                    })?;
+                    stack.push(TsQuery::Phrase {
+                        distance: distance as u16,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    });
+                }
+                _ => return Err(TypeIoError::invalid_input("invalid tsquery operator")),
+            },
+            _ => return Err(TypeIoError::invalid_input("invalid tsquery item type")),
+        }
+    }
+    if stack.len() != 1 {
+        return Err(TypeIoError::invalid_input(
+            "tsquery does not reduce to one expression",
+        ));
+    }
+    Ok(stack.pop().unwrap_or(TsQuery::Empty))
+}
+
+/// Encodes a multirange datum.
+fn encode_multirange(value: &MultirangeDatum) -> Result<Vec<u8>, TypeIoError> {
+    match value {
+        MultirangeDatum::Int4(multirange) => encode_multirange_parts(multirange, encode_int4_range),
+        MultirangeDatum::Int8(multirange) => encode_multirange_parts(multirange, encode_int8_range),
+        MultirangeDatum::Numeric(multirange) => {
+            encode_multirange_parts(multirange, encode_numeric_range)
+        }
+        MultirangeDatum::Date(multirange) => encode_multirange_parts(multirange, encode_date_range),
+        MultirangeDatum::Timestamp(multirange) => {
+            encode_multirange_parts(multirange, encode_timestamp_range)
+        }
+    }
+}
+
+/// Encodes a multirange as a count followed by length-prefixed range values.
+fn encode_multirange_parts<T, F>(
+    multirange: &Multirange<T>,
+    encode_range: F,
+) -> Result<Vec<u8>, TypeIoError>
+where
+    T: Ord + Clone,
+    F: Fn(&Range<T>) -> Result<Vec<u8>, TypeIoError>,
+{
+    let count = i32::try_from(multirange.len())
+        .map_err(|_| TypeIoError::out_of_range("multirange is too large"))?;
+    let mut bytes = count.to_be_bytes().to_vec();
+    for range in multirange.ranges() {
+        let range_bytes = encode_range(range)?;
+        let length = i32::try_from(range_bytes.len())
+            .map_err(|_| TypeIoError::out_of_range("multirange element is too large"))?;
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(&range_bytes);
+    }
+    Ok(bytes)
+}
+
+/// Decodes a multirange datum.
+fn decode_multirange(oid: u32, reader: &mut Reader<'_>) -> Result<Datum, TypeIoError> {
+    let count = reader.read_i32()?;
+    if count < 0 || count as usize > reader.remaining() / 4 {
+        return Err(TypeIoError::invalid_input("invalid multirange size"));
+    }
+    let count = count as usize;
+    let datum = match oid {
+        OID_INT4MULTIRANGE => Datum::Multirange(Box::new(MultirangeDatum::Int4(
+            decode_multirange_typed(count, reader, OID_INT4RANGE, |range| match range {
+                RangeDatum::Int4(range) => Ok(range),
+                _ => Err(invalid_multirange()),
+            })?,
+        ))),
+        OID_INT8MULTIRANGE => Datum::Multirange(Box::new(MultirangeDatum::Int8(
+            decode_multirange_typed(count, reader, OID_INT8RANGE, |range| match range {
+                RangeDatum::Int8(range) => Ok(range),
+                _ => Err(invalid_multirange()),
+            })?,
+        ))),
+        OID_NUMMULTIRANGE => Datum::Multirange(Box::new(MultirangeDatum::Numeric(
+            decode_multirange_typed(count, reader, OID_NUMRANGE, |range| match range {
+                RangeDatum::Numeric(range) => Ok(range),
+                _ => Err(invalid_multirange()),
+            })?,
+        ))),
+        OID_DATEMULTIRANGE => Datum::Multirange(Box::new(MultirangeDatum::Date(
+            decode_multirange_typed(count, reader, OID_DATERANGE, |range| match range {
+                RangeDatum::Date(range) => Ok(range),
+                _ => Err(invalid_multirange()),
+            })?,
+        ))),
+        OID_TSMULTIRANGE => Datum::Multirange(Box::new(MultirangeDatum::Timestamp(
+            decode_multirange_typed(count, reader, OID_TSRANGE, |range| match range {
+                RangeDatum::Timestamp(range) => Ok(range),
+                _ => Err(invalid_multirange()),
+            })?,
+        ))),
+        _ => return Err(unknown_oid(oid)),
+    };
+    Ok(datum)
+}
+
+/// Decodes length-prefixed range payloads into a multirange.
+fn decode_multirange_typed<T, F>(
+    count: usize,
+    reader: &mut Reader<'_>,
+    range_oid: u32,
+    extract: F,
+) -> Result<Multirange<T>, TypeIoError>
+where
+    T: Ord + Clone,
+    F: Fn(RangeDatum) -> Result<Range<T>, TypeIoError>,
+{
+    let mut multirange = Multirange::new();
+    for _ in 0..count {
+        let length = reader.read_i32()?;
+        if length < 0 {
+            return Err(TypeIoError::invalid_input(
+                "negative multirange element length",
+            ));
+        }
+        let data = reader.read_exact(length as usize)?;
+        let datum = TypeIo::from_binary(range_oid, data)?;
+        let Datum::Range(range) = datum else {
+            return Err(invalid_multirange());
+        };
+        multirange.add(extract(*range)?);
+    }
+    Ok(multirange)
+}
+
+/// Builds an invalid multirange error.
+fn invalid_multirange() -> TypeIoError {
+    TypeIoError::invalid_input("invalid multirange element type")
 }
 
 /// Encodes a numeric in PostgreSQL's base-10000 binary format.

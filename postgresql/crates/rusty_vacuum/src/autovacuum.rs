@@ -103,6 +103,8 @@ pub struct AutoVacuumTask {
     pub actions: Vec<AutoVacuumAction>,
     /// The activity snapshot that triggered the task.
     pub activity: TableActivity,
+    /// Cost-based delay applied by the worker before it records the task.
+    pub cost_delay: Duration,
 }
 
 impl AutoVacuumTask {
@@ -133,6 +135,105 @@ pub trait VacuumScheduler: Send + Sync {
     fn cancel(&self, table_id: u32);
 }
 
+/// Per-table storage and maintenance overrides, as `pg_class.reloptions`
+/// would carry them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableRelOptions {
+    /// Overrides `autovacuum_vacuum_threshold`.
+    pub vacuum_threshold: Option<u64>,
+    /// Overrides `autovacuum_vacuum_scale_factor`.
+    pub vacuum_scale_factor: Option<f64>,
+    /// Overrides `autovacuum_vacuum_insert_threshold`.
+    pub insert_threshold: Option<u64>,
+    /// Overrides `autovacuum_vacuum_insert_scale_factor`.
+    pub insert_scale_factor: Option<f64>,
+    /// Overrides `autovacuum_analyze_threshold`.
+    pub analyze_threshold: Option<u64>,
+    /// Overrides `autovacuum_analyze_scale_factor`.
+    pub analyze_scale_factor: Option<f64>,
+    /// Overrides `autovacuum_freeze_max_age`.
+    pub freeze_max_age: Option<u32>,
+    /// Overrides the per-table cost delay.
+    pub cost_delay: Option<Duration>,
+}
+
+/// One relation as the catalog reports it: activity plus reloptions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableEntry {
+    /// Counters of the relation.
+    pub activity: TableActivity,
+    /// Overrides stored for the relation.
+    pub reloptions: TableRelOptions,
+}
+
+impl TableEntry {
+    /// Creates an entry with default reloptions.
+    #[must_use]
+    pub fn new(activity: TableActivity) -> Self {
+        Self {
+            activity,
+            reloptions: TableRelOptions::default(),
+        }
+    }
+
+    /// Attaches reloptions.
+    #[must_use]
+    pub fn with_reloptions(mut self, reloptions: TableRelOptions) -> Self {
+        self.reloptions = reloptions;
+        self
+    }
+}
+
+/// The decision and counters written back to the catalog for one relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoVacuumTableStats {
+    /// Relation identifier.
+    pub table_id: u32,
+    /// Live tuples at decision time.
+    pub live_tuples: u64,
+    /// Dead tuples at decision time.
+    pub dead_tuples: u64,
+    /// Actions selected by the launcher.
+    pub actions: Vec<AutoVacuumAction>,
+    /// Whether a worker task was queued.
+    pub queued: bool,
+}
+
+/// Summary of one [`AutoVacuum::run_once`] scheduling cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoVacuumRun {
+    /// Relations the catalog listed.
+    pub tables_seen: usize,
+    /// Worker tasks queued.
+    pub tasks_queued: usize,
+    /// Selected actions per relation.
+    pub actions: Vec<(u32, Vec<AutoVacuumAction>)>,
+}
+
+/// What the launcher needs from the server's catalog.
+///
+/// The server implements this over its relation catalog: it lists tables with
+/// their activity counters and reloptions, provides the current transaction id
+/// for wraparound decisions, and stores the launcher's decision back.
+pub trait CatalogProvider {
+    /// Returns every relation the launcher may consider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the catalog cannot be read.
+    fn list_tables(&self) -> Result<Vec<TableEntry>, VacuumError>;
+
+    /// Returns the current transaction id used for freeze-age decisions.
+    fn current_xid(&self) -> TransactionId;
+
+    /// Stores the launcher's decision for one relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the catalog cannot be written.
+    fn update_stats(&mut self, stats: &AutoVacuumTableStats) -> Result<(), VacuumError>;
+}
+
 /// Autovacuum thresholds and worker-pool settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoVacuumConfig {
@@ -155,6 +256,8 @@ pub struct AutoVacuumConfig {
     pub freeze_max_age: u32,
     /// Upper bound on worker threads.
     pub max_workers: usize,
+    /// Default cost-based delay a worker applies per task.
+    pub cost_delay: Duration,
 }
 
 impl Default for AutoVacuumConfig {
@@ -169,6 +272,7 @@ impl Default for AutoVacuumConfig {
             insert_scale_factor: 0.1,
             freeze_max_age: 200_000_000,
             max_workers: 3,
+            cost_delay: Duration::ZERO,
         }
     }
 }
@@ -213,6 +317,37 @@ impl AutoVacuumConfig {
             }
         }
         Ok(())
+    }
+
+    /// Returns a copy of this configuration with `reloptions` applied.
+    #[must_use]
+    pub fn for_table(&self, reloptions: &TableRelOptions) -> Self {
+        let mut config = self.clone();
+        if let Some(value) = reloptions.vacuum_threshold {
+            config.vacuum_threshold = value;
+        }
+        if let Some(value) = reloptions.vacuum_scale_factor {
+            config.vacuum_scale_factor = value;
+        }
+        if let Some(value) = reloptions.insert_threshold {
+            config.insert_threshold = value;
+        }
+        if let Some(value) = reloptions.insert_scale_factor {
+            config.insert_scale_factor = value;
+        }
+        if let Some(value) = reloptions.analyze_threshold {
+            config.analyze_threshold = value;
+        }
+        if let Some(value) = reloptions.analyze_scale_factor {
+            config.analyze_scale_factor = value;
+        }
+        if let Some(value) = reloptions.freeze_max_age {
+            config.freeze_max_age = value;
+        }
+        if let Some(value) = reloptions.cost_delay {
+            config.cost_delay = value;
+        }
+        config
     }
 
     /// The dead-tuple count that triggers a vacuum for a table with
@@ -415,6 +550,7 @@ impl AutoVacuum {
             table_id: activity.table_id,
             actions,
             activity: activity.clone(),
+            cost_delay: self.config.cost_delay,
         };
         if let Some(scheduler) = &self.scheduler
             && !scheduler.request_worker(&task)
@@ -443,6 +579,72 @@ impl AutoVacuum {
         queue.push(task);
         drop(queue);
         self.shared.wakeup.notify_one();
+    }
+
+    /// Runs one autovacuum scheduling cycle against `catalog`.
+    ///
+    /// Every listed relation is evaluated with its own reloptions merged over
+    /// the launcher configuration. Relations that cross a threshold get a
+    /// worker task queued (subject to [`VacuumScheduler`] approval) and the
+    /// decision is written back through [`CatalogProvider::update_stats`].
+    /// Workers are started when at least one task was queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the catalog cannot be read or written.
+    pub fn run_once(
+        &mut self,
+        catalog: &mut dyn CatalogProvider,
+    ) -> Result<AutoVacuumRun, VacuumError> {
+        let mut run = AutoVacuumRun::default();
+        if self.is_shutdown() {
+            return Ok(run);
+        }
+        let now = catalog.current_xid();
+        let tables = catalog.list_tables()?;
+        run.tables_seen = tables.len();
+        for entry in tables {
+            let effective = self.config.for_table(&entry.reloptions);
+            let actions = effective.actions_for(&entry.activity, now);
+            let mut queued = false;
+            if !actions.is_empty() {
+                if let Some(scheduler) = &self.scheduler {
+                    scheduler.report_activity(&entry.activity);
+                }
+                let task = AutoVacuumTask {
+                    table_id: entry.activity.table_id,
+                    actions: actions.clone(),
+                    activity: entry.activity.clone(),
+                    cost_delay: entry
+                        .reloptions
+                        .cost_delay
+                        .unwrap_or(self.config.cost_delay),
+                };
+                let allowed = self
+                    .scheduler
+                    .as_ref()
+                    .is_none_or(|scheduler| scheduler.request_worker(&task));
+                if allowed {
+                    self.enqueue(task);
+                    queued = true;
+                    run.tasks_queued += 1;
+                }
+            }
+            catalog.update_stats(&AutoVacuumTableStats {
+                table_id: entry.activity.table_id,
+                live_tuples: entry.activity.live_tuples,
+                dead_tuples: entry.activity.dead_tuples,
+                actions: actions.clone(),
+                queued,
+            })?;
+            if !actions.is_empty() {
+                run.actions.push((entry.activity.table_id, actions));
+            }
+        }
+        if run.tasks_queued > 0 {
+            self.start_workers();
+        }
+        Ok(run)
     }
 
     /// Spawns [`AutoVacuumConfig::max_workers`] worker threads.
@@ -527,7 +729,12 @@ fn worker_loop(
             queue.pop()
         };
         match task {
-            Some(task) => lock(completed).push(task),
+            Some(task) => {
+                if !task.cost_delay.is_zero() && !shared.shutdown.load(Ordering::Acquire) {
+                    thread::sleep(task.cost_delay);
+                }
+                lock(completed).push(task);
+            }
             None if shared.shutdown.load(Ordering::Acquire) => break,
             None => {}
         }
@@ -540,10 +747,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutoVacuum, AutoVacuumConfig, AutoVacuumTask, TableActivity, VacuumScheduler};
+    use super::{
+        AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumRun, AutoVacuumTableStats,
+        AutoVacuumTask, CatalogProvider, TableActivity, TableEntry, TableRelOptions,
+        VacuumScheduler,
+    };
+    use crate::error::VacuumError;
     use rusty_mvcc::TransactionId;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     fn xid(raw: u32) -> TransactionId {
@@ -656,5 +869,145 @@ mod tests {
         let start = Instant::now();
         autovacuum.shutdown();
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    struct MockCatalog {
+        tables: Vec<TableEntry>,
+        now: TransactionId,
+        updated: Vec<AutoVacuumTableStats>,
+    }
+
+    impl MockCatalog {
+        fn new(tables: Vec<TableEntry>, now: TransactionId) -> Self {
+            Self {
+                tables,
+                now,
+                updated: Vec::new(),
+            }
+        }
+    }
+
+    impl CatalogProvider for MockCatalog {
+        fn list_tables(&self) -> Result<Vec<TableEntry>, VacuumError> {
+            Ok(self.tables.clone())
+        }
+
+        fn current_xid(&self) -> TransactionId {
+            self.now
+        }
+
+        fn update_stats(&mut self, stats: &AutoVacuumTableStats) -> Result<(), VacuumError> {
+            self.updated.push(stats.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn run_once_selects_tables_with_global_and_per_table_thresholds() {
+        let config = AutoVacuumConfig {
+            vacuum_threshold: 200,
+            vacuum_scale_factor: 0.0,
+            max_workers: 2,
+            naptime: Duration::from_millis(5),
+            ..AutoVacuumConfig::default()
+        };
+        let mut autovacuum = AutoVacuum::new(config).unwrap();
+        let overrides = TableRelOptions {
+            vacuum_threshold: Some(10),
+            ..TableRelOptions::default()
+        };
+        let mut catalog = MockCatalog::new(
+            vec![
+                TableEntry::new(busy(1)).with_reloptions(overrides),
+                TableEntry::new(busy(2)),
+                TableEntry::new(
+                    TableActivity::new(3, xid(900))
+                        .with_live_tuples(10)
+                        .with_dead_tuples(500),
+                ),
+            ],
+            xid(1000),
+        );
+        let run = autovacuum.run_once(&mut catalog).unwrap();
+        assert_eq!(run.tables_seen, 3);
+        assert_eq!(run.tasks_queued, 2);
+        assert_eq!(catalog.updated.len(), 3);
+        assert!(catalog.updated[0].queued, "per-table threshold triggers");
+        assert!(
+            !catalog.updated[1].queued,
+            "global threshold is not crossed"
+        );
+        assert!(catalog.updated[2].queued);
+        assert_eq!(autovacuum.worker_count(), 2);
+        autovacuum.shutdown();
+    }
+
+    #[test]
+    fn reloptions_override_the_launcher_config() {
+        let config = AutoVacuumConfig::default();
+        let overrides = TableRelOptions {
+            vacuum_threshold: Some(7),
+            vacuum_scale_factor: Some(0.5),
+            cost_delay: Some(Duration::from_millis(3)),
+            ..TableRelOptions::default()
+        };
+        let merged = config.for_table(&overrides);
+        assert_eq!(merged.vacuum_threshold, 7);
+        assert_eq!(merged.vacuum_scale_factor, 0.5);
+        assert_eq!(merged.cost_delay, Duration::from_millis(3));
+        assert_eq!(merged.analyze_threshold, config.analyze_threshold);
+    }
+
+    #[test]
+    fn worker_pool_never_exceeds_max_workers() {
+        let config = AutoVacuumConfig {
+            vacuum_threshold: 0,
+            vacuum_scale_factor: 0.0,
+            max_workers: 2,
+            naptime: Duration::from_millis(5),
+            ..AutoVacuumConfig::default()
+        };
+        let mut autovacuum = AutoVacuum::new(config).unwrap();
+        let tables = (0..5).map(|id| TableEntry::new(busy(id))).collect();
+        let mut catalog = MockCatalog::new(tables, xid(1000));
+        let run = autovacuum.run_once(&mut catalog).unwrap();
+        assert_eq!(run.tasks_queued, 5);
+        assert_eq!(autovacuum.worker_count(), 2);
+        autovacuum.shutdown();
+    }
+
+    #[test]
+    fn run_once_after_shutdown_is_a_noop() {
+        let mut autovacuum = AutoVacuum::new(AutoVacuumConfig::default()).unwrap();
+        autovacuum.shutdown();
+        let mut catalog = MockCatalog::new(vec![TableEntry::new(busy(1))], xid(1000));
+        let run = autovacuum.run_once(&mut catalog).unwrap();
+        assert_eq!(run, AutoVacuumRun::default());
+        assert!(catalog.updated.is_empty());
+    }
+
+    #[test]
+    fn worker_applies_the_task_cost_delay() {
+        let config = AutoVacuumConfig {
+            naptime: Duration::from_millis(5),
+            max_workers: 1,
+            ..AutoVacuumConfig::default()
+        };
+        let mut autovacuum = AutoVacuum::new(config).unwrap();
+        autovacuum.start_workers();
+        autovacuum.enqueue(AutoVacuumTask {
+            table_id: 1,
+            actions: vec![AutoVacuumAction::Vacuum],
+            activity: TableActivity::new(1, xid(10)),
+            cost_delay: Duration::from_millis(20),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while autovacuum.completed().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let completed = autovacuum.completed();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].cost_delay, Duration::from_millis(20));
+        autovacuum.shutdown();
     }
 }

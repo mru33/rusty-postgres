@@ -26,14 +26,14 @@ type Morsel = (usize, Batch);
 
 /// A work-stealing deque set: every worker owns a local deque and steals from
 /// the back of another worker's deque when its own is empty.
-struct WorkStealingQueue {
-    locals: Vec<Mutex<VecDeque<Morsel>>>,
+pub(crate) struct WorkStealingQueue<T> {
+    locals: Vec<Mutex<VecDeque<T>>>,
     next: AtomicUsize,
 }
 
-impl WorkStealingQueue {
+impl<T> WorkStealingQueue<T> {
     /// Creates one deque per worker.
-    fn new(workers: usize) -> Self {
+    pub fn new(workers: usize) -> Self {
         Self {
             locals: (0..workers.max(1))
                 .map(|_| Mutex::new(VecDeque::new()))
@@ -42,26 +42,26 @@ impl WorkStealingQueue {
         }
     }
 
-    /// Pushes a morsel round-robin onto a local deque.
-    fn push(&self, morsel: Morsel) {
+    /// Pushes an item round-robin onto a local deque.
+    pub fn push(&self, item: T) {
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.locals.len();
         if let Ok(mut deque) = self.locals[index].lock() {
-            deque.push_back(morsel);
+            deque.push_back(item);
         }
     }
 
     /// Takes work from the worker's own deque, then steals from other deques.
-    fn take(&self, worker: usize) -> Option<Morsel> {
+    pub fn take(&self, worker: usize) -> Option<T> {
         if let Ok(mut deque) = self.locals[worker].lock() {
-            if let Some(morsel) = deque.pop_front() {
-                return Some(morsel);
+            if let Some(item) = deque.pop_front() {
+                return Some(item);
             }
         }
         for offset in 1..=self.locals.len() {
             let victim = (worker + offset) % self.locals.len();
             if let Ok(mut deque) = self.locals[victim].lock() {
-                if let Some(morsel) = deque.pop_back() {
-                    return Some(morsel);
+                if let Some(item) = deque.pop_back() {
+                    return Some(item);
                 }
             }
         }

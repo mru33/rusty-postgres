@@ -29,12 +29,20 @@
 //!
 //! ## Durability
 //!
-//! A cluster directory contains `base/1/<relation OID>` heap files, the
-//! `pg_xact` commit log, per-relation WAL under `pg_wal/<relation OID>` and the
-//! `catalog.meta` header. Heap rows carry MVCC headers, so a row written by an
-//! aborted or crashed transaction is never loaded: [`CatalogStore::open`]
-//! scans with a snapshot and consults the durable commit log. The header is
-//! checksummed and written atomically.
+//! A cluster directory contains `base/1/<relation OID>` heap files, B-tree
+//! index files under `base/1/index/`, the `pg_xact` commit log, per-relation
+//! heap WAL under `pg_wal/<relation OID>`, the catalog WAL under
+//! `pg_wal/catalog`, the `catalog.meta` header and the `pg_control` checkpoint
+//! file.
+//!
+//! Every logical catalog change (row insert, row delete, index entry and
+//! metadata update) is written to the catalog WAL before the page it
+//! describes. [`CatalogStore::open`] replays that WAL from the checkpoint
+//! recorded in `pg_control`, marks transactions left in progress as aborted,
+//! repairs a stale header from the newest metadata record, rebuilds indexes
+//! that disagree with their heaps, and then loads the catalog through an MVCC
+//! snapshot. [`CatalogStore::checkpoint`] flushes the heaps and advances the
+//! redo LSN. The header is checksummed and written atomically.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -53,6 +61,7 @@ pub mod meta;
 pub mod name;
 pub mod namespace;
 pub mod oid;
+pub mod redo;
 pub mod relation;
 pub mod role;
 pub mod store;
@@ -84,9 +93,16 @@ pub use oid::{
     PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TOAST_NAMESPACE, PG_TRIGGER_RELATION,
     PG_TYPE_RELATION, POSTGRES_DATABASE, PUBLIC_NAMESPACE, TEMPLATE0_DATABASE, TEMPLATE1_DATABASE,
 };
+pub use redo::{
+    CATALOG_INDEX_DELETE, CATALOG_INDEX_INSERT, CATALOG_META, CATALOG_RMID, CATALOG_ROW_DELETE,
+    CATALOG_ROW_INSERT, CATALOG_ROW_UPDATE, CatalogRecord, CatalogRedo, CatalogRedoOutcome,
+    abort_in_progress_xids,
+};
 pub use relation::{Attribute, Persistence, RelKind, Relation, RelationOptions};
-pub use role::RoleEntry;
-pub use store::{CatalogSnapshotHandle, CatalogStore, CatalogTransaction, DdlKind, DdlPayload};
+pub use role::{AuthMemberEntry, RoleEntry};
+pub use store::{
+    CatalogCheckpoint, CatalogSnapshotHandle, CatalogStore, CatalogTransaction, DdlKind, DdlPayload,
+};
 pub use system::{
     ACCESS_METHODS, AUX_CATALOGS, AuxCatalog, AuxRow, CatalogRow, SYSTEM_INDEXES, SYSTEM_RELATIONS,
     SystemColumn, SystemIndex, SystemRelation, access_method_name, access_method_oid, aux_catalog,

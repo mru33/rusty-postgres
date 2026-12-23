@@ -15,19 +15,19 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-
-use rusty_storage::PAGE_SIZE;
+use std::sync::Mutex;
 
 use crate::error::MvccError;
-use crate::slru::Slru;
+use crate::slru::{DEFAULT_SLRU_SLOTS, SLRU_PAYLOAD_SIZE, SlruBuffer, SlruPage, SlruStats};
 use crate::xid::TransactionId;
 
 /// Bytes per member, header or offset slot.
 pub const MULTIXACT_SLOT_SIZE: usize = 8;
 /// Member slots per SLRU page.
-pub const MULTIXACT_SLOTS_PER_PAGE: u32 = PAGE_SIZE as u32 / MULTIXACT_SLOT_SIZE as u32;
+pub const MULTIXACT_SLOTS_PER_PAGE: u32 = SLRU_PAYLOAD_SIZE as u32 / MULTIXACT_SLOT_SIZE as u32;
 /// Offset entries per SLRU page.
-pub const MULTIXACT_OFFSET_SLOTS_PER_PAGE: u32 = PAGE_SIZE as u32 / MULTIXACT_SLOT_SIZE as u32;
+pub const MULTIXACT_OFFSET_SLOTS_PER_PAGE: u32 =
+    SLRU_PAYLOAD_SIZE as u32 / MULTIXACT_SLOT_SIZE as u32;
 /// Header value marking a removed multixact.
 const TOMBSTONE: u32 = u32::MAX - 1;
 
@@ -149,59 +149,127 @@ impl fmt::Display for MultiXactId {
     }
 }
 
-/// Multixact members and offsets with SLRU-backed persistence.
-#[derive(Debug)]
-pub struct MultiXactStore {
-    members: Slru,
-    offsets: Slru,
-    records: BTreeMap<MultiXactId, Vec<MultiXactMember>>,
-    member_offsets: BTreeMap<MultiXactId, u32>,
+struct MultiXactInner {
+    members: SlruBuffer<SlruPage>,
+    offsets: SlruBuffer<SlruPage>,
     next_offset: u32,
     next_mxid: u32,
 }
 
-impl MultiXactStore {
-    /// Creates an empty in-memory store.
-    #[must_use]
-    pub fn in_memory() -> Self {
-        Self {
-            members: Slru::in_memory(),
-            offsets: Slru::in_memory(),
-            records: BTreeMap::new(),
-            member_offsets: BTreeMap::new(),
-            next_offset: 0,
-            next_mxid: 1,
+impl MultiXactInner {
+    fn read_member_header(&mut self, slot: u32) -> Option<(u32, u32)> {
+        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
+        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
+        let pin = self.members.pin_existing(page).ok().flatten()?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        let bytes = pin.as_slice();
+        let mxid = u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
+        let count = u32::from_le_bytes([
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ]);
+        Some((mxid, count))
+    }
+
+    fn read_member(&mut self, slot: u32) -> Result<MultiXactMember, MvccError> {
+        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
+        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
+        let pin = self.members.pin_existing(page)?.ok_or_else(|| {
+            MvccError::Corrupt(format!("multixact member slot {slot} is missing"))
+        })?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        let bytes = pin.as_slice();
+        let xid = u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
+        let status = MultiXactStatus::from_u8(bytes[start + 4]).ok_or_else(|| {
+            MvccError::Corrupt(format!(
+                "invalid multixact member status {} at slot {slot}",
+                bytes[start + 4]
+            ))
+        })?;
+        Ok(MultiXactMember::new(TransactionId::from_u32(xid), status))
+    }
+
+    fn write_member_header(&mut self, slot: u32, mxid: u32, count: u32) -> Result<(), MvccError> {
+        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
+        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
+        let mut pin = self.members.pin(page)?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        pin.as_mut_slice()[start..start + 4].copy_from_slice(&mxid.to_le_bytes());
+        pin.as_mut_slice()[start + 4..start + 8].copy_from_slice(&count.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_member(&mut self, slot: u32, member: MultiXactMember) -> Result<(), MvccError> {
+        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
+        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
+        let mut pin = self.members.pin(page)?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        pin.as_mut_slice()[start..start + 4].copy_from_slice(&member.xid.as_u32().to_le_bytes());
+        pin.as_mut_slice()[start + 4] = member.status.bits();
+        pin.as_mut_slice()[start + 5..start + 8].fill(0);
+        Ok(())
+    }
+
+    fn read_offset_entry(&mut self, id: MultiXactId) -> Option<(u32, u32)> {
+        let raw = id.as_u32();
+        let page = raw / MULTIXACT_OFFSET_SLOTS_PER_PAGE;
+        let index = (raw % MULTIXACT_OFFSET_SLOTS_PER_PAGE) as usize;
+        let pin = self.offsets.pin_existing(page).ok().flatten()?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        let bytes = pin.as_slice();
+        let offset = u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
+        let count = u32::from_le_bytes([
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ]);
+        if count == 0 {
+            None
+        } else {
+            Some((offset, count))
         }
     }
 
-    /// Opens (or creates) a file-backed store in `dir`.
-    ///
-    /// Member slots live in `dir/members` and offset entries in `dir/offsets`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MvccError`] when a directory cannot be read or the two SLRUs
-    /// disagree.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
-        let dir = dir.as_ref();
-        let members = Slru::open(dir.join("members"))?;
-        let offsets = Slru::open(dir.join("offsets"))?;
-        let mut store = Self {
-            members,
-            offsets,
-            records: BTreeMap::new(),
-            member_offsets: BTreeMap::new(),
-            next_offset: 0,
-            next_mxid: 1,
-        };
-        store.rebuild()?;
-        Ok(store)
+    fn write_offset_entry(
+        &mut self,
+        id: MultiXactId,
+        offset: u32,
+        count: u32,
+    ) -> Result<(), MvccError> {
+        let raw = id.as_u32();
+        let page = raw / MULTIXACT_OFFSET_SLOTS_PER_PAGE;
+        let index = (raw % MULTIXACT_OFFSET_SLOTS_PER_PAGE) as usize;
+        let mut pin = self.offsets.pin(page)?;
+        let start = index * MULTIXACT_SLOT_SIZE;
+        pin.as_mut_slice()[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+        pin.as_mut_slice()[start + 4..start + 8].copy_from_slice(&count.to_le_bytes());
+        Ok(())
     }
 
     fn rebuild(&mut self) -> Result<(), MvccError> {
-        // First walk the member stream: validates headers and finds its end.
         let mut member_index: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
-        let mut slot = 0u32;
+        let mut slot = self
+            .members
+            .floor()
+            .saturating_mul(MULTIXACT_SLOTS_PER_PAGE);
         while let Some((mxid, count)) = self.read_member_header(slot) {
             if mxid == 0 {
                 break;
@@ -216,16 +284,6 @@ impl MultiXactStore {
                     "reserved multixact id {mxid} at slot {slot}"
                 )));
             }
-            let last_slot = slot.checked_add(span - 1).ok_or(MvccError::Wrap)?;
-            if self
-                .members
-                .page(last_slot / MULTIXACT_SLOTS_PER_PAGE)
-                .is_none()
-            {
-                return Err(MvccError::Corrupt(format!(
-                    "multixact {mxid} at slot {slot} claims {count} members past the stored data"
-                )));
-            }
             if member_index.insert(mxid, (slot, count)).is_some() {
                 return Err(MvccError::Corrupt(format!("duplicate multixact {mxid}")));
             }
@@ -233,16 +291,14 @@ impl MultiXactStore {
         }
         self.next_offset = slot;
 
-        // Then walk the offset SLRU and cross-check it against the members.
         let mut offset_index: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
-        let pages: Vec<u32> = self.offsets.pages().keys().copied().collect();
-        for page in pages {
-            let bytes = self
-                .offsets
-                .page(page)
-                .ok_or_else(|| MvccError::Corrupt(format!("offset page {page} disappeared")))?;
+        for page in self.offsets.stored_pages()? {
+            let Ok(Some(pin)) = self.offsets.pin_existing(page) else {
+                continue;
+            };
             for index in 0..MULTIXACT_OFFSET_SLOTS_PER_PAGE as usize {
                 let start = index * MULTIXACT_SLOT_SIZE;
+                let bytes = pin.as_slice();
                 let offset = u32::from_le_bytes([
                     bytes[start],
                     bytes[start + 1],
@@ -288,96 +344,61 @@ impl MultiXactStore {
             }
         }
 
-        for (mxid, (offset, count)) in offset_index {
-            let id = MultiXactId(mxid);
-            let mut members = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                members.push(self.read_member(offset + 1 + index)?);
-            }
-            self.records.insert(id, members);
-            self.member_offsets.insert(id, offset);
-            self.next_mxid = self.next_mxid.max(mxid.saturating_add(1));
+        self.next_mxid = offset_index
+            .keys()
+            .next_back()
+            .map_or(1, |mxid| mxid.saturating_add(1));
+        Ok(())
+    }
+}
+
+/// Multixact members and offsets with SLRU-backed persistence.
+pub struct MultiXactStore {
+    inner: Mutex<MultiXactInner>,
+}
+
+impl fmt::Debug for MultiXactStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiXactStore").finish_non_exhaustive()
+    }
+}
+
+impl MultiXactStore {
+    /// Creates an empty in-memory store.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            inner: Mutex::new(MultiXactInner {
+                members: SlruBuffer::in_memory(DEFAULT_SLRU_SLOTS),
+                offsets: SlruBuffer::in_memory(DEFAULT_SLRU_SLOTS),
+                next_offset: 0,
+                next_mxid: 1,
+            }),
         }
-        Ok(())
     }
 
-    fn read_member_header(&self, slot: u32) -> Option<(u32, u32)> {
-        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
-        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
-        let bytes = self.members.page(page)?;
-        let start = index * MULTIXACT_SLOT_SIZE;
-        let mxid = u32::from_le_bytes([
-            bytes[start],
-            bytes[start + 1],
-            bytes[start + 2],
-            bytes[start + 3],
-        ]);
-        let count = u32::from_le_bytes([
-            bytes[start + 4],
-            bytes[start + 5],
-            bytes[start + 6],
-            bytes[start + 7],
-        ]);
-        Some((mxid, count))
-    }
-
-    fn read_member(&self, slot: u32) -> Result<MultiXactMember, MvccError> {
-        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
-        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
-        let bytes = self.members.page(page).ok_or_else(|| {
-            MvccError::Corrupt(format!("multixact member slot {slot} is missing"))
-        })?;
-        let start = index * MULTIXACT_SLOT_SIZE;
-        let xid = u32::from_le_bytes([
-            bytes[start],
-            bytes[start + 1],
-            bytes[start + 2],
-            bytes[start + 3],
-        ]);
-        let status = MultiXactStatus::from_u8(bytes[start + 4]).ok_or_else(|| {
-            MvccError::Corrupt(format!(
-                "invalid multixact member status {} at slot {slot}",
-                bytes[start + 4]
-            ))
-        })?;
-        Ok(MultiXactMember::new(TransactionId::from_u32(xid), status))
-    }
-
-    fn write_member_header(&mut self, slot: u32, mxid: u32, count: u32) -> Result<(), MvccError> {
-        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
-        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
-        let bytes = self.members.page_mut(page)?;
-        let start = index * MULTIXACT_SLOT_SIZE;
-        bytes[start..start + 4].copy_from_slice(&mxid.to_le_bytes());
-        bytes[start + 4..start + 8].copy_from_slice(&count.to_le_bytes());
-        Ok(())
-    }
-
-    fn write_member(&mut self, slot: u32, member: MultiXactMember) -> Result<(), MvccError> {
-        let page = slot / MULTIXACT_SLOTS_PER_PAGE;
-        let index = (slot % MULTIXACT_SLOTS_PER_PAGE) as usize;
-        let bytes = self.members.page_mut(page)?;
-        let start = index * MULTIXACT_SLOT_SIZE;
-        bytes[start..start + 4].copy_from_slice(&member.xid.as_u32().to_le_bytes());
-        bytes[start + 4] = member.status.bits();
-        bytes[start + 5..start + 8].fill(0);
-        Ok(())
-    }
-
-    fn write_offset_entry(
-        &mut self,
-        id: MultiXactId,
-        offset: u32,
-        count: u32,
-    ) -> Result<(), MvccError> {
-        let raw = id.as_u32();
-        let page = raw / MULTIXACT_OFFSET_SLOTS_PER_PAGE;
-        let index = (raw % MULTIXACT_OFFSET_SLOTS_PER_PAGE) as usize;
-        let bytes = self.offsets.page_mut(page)?;
-        let start = index * MULTIXACT_SLOT_SIZE;
-        bytes[start..start + 4].copy_from_slice(&offset.to_le_bytes());
-        bytes[start + 4..start + 8].copy_from_slice(&count.to_le_bytes());
-        Ok(())
+    /// Opens (or creates) a file-backed store in `dir`.
+    ///
+    /// Member slots live in `dir/members` and offset entries in `dir/offsets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError`] when a directory cannot be read or the two SLRUs
+    /// disagree.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
+        let dir = dir.as_ref();
+        let members = SlruBuffer::open(dir.join("members"), DEFAULT_SLRU_SLOTS)?;
+        let offsets = SlruBuffer::open(dir.join("offsets"), DEFAULT_SLRU_SLOTS)?;
+        let store = Self {
+            inner: Mutex::new(MultiXactInner {
+                members,
+                offsets,
+                next_offset: 0,
+                next_mxid: 1,
+            }),
+        };
+        crate::lock(&store.inner).rebuild()?;
+        Ok(store)
     }
 
     /// Allocates a multixact for `members` and returns its id.
@@ -392,74 +413,141 @@ impl MultiXactStore {
                 "multixact requires at least one member".into(),
             ));
         }
-        if self.next_mxid == u32::MAX {
+        let mut inner = crate::lock(&self.inner);
+        if inner.next_mxid == u32::MAX {
             return Err(MvccError::Wrap);
         }
         let count = u32::try_from(members.len()).map_err(|_| MvccError::Wrap)?;
         let span = count.checked_add(1).ok_or(MvccError::Wrap)?;
-        let end = self.next_offset.checked_add(span).ok_or(MvccError::Wrap)?;
+        let end = inner.next_offset.checked_add(span).ok_or(MvccError::Wrap)?;
 
-        let id = MultiXactId(self.next_mxid);
-        let offset = self.next_offset;
-        self.write_member_header(offset, id.as_u32(), count)?;
+        let id = MultiXactId(inner.next_mxid);
+        let offset = inner.next_offset;
+        inner.write_member_header(offset, id.as_u32(), count)?;
         for (index, member) in members.iter().enumerate() {
             let index = u32::try_from(index).map_err(|_| MvccError::Wrap)?;
-            self.write_member(offset + 1 + index, *member)?;
+            inner.write_member(offset + 1 + index, *member)?;
         }
-        self.write_offset_entry(id, offset, count)?;
+        inner.write_offset_entry(id, offset, count)?;
 
-        self.next_mxid += 1;
-        self.next_offset = end;
-        self.member_offsets.insert(id, offset);
-        self.records.insert(id, members.to_vec());
+        inner.next_mxid += 1;
+        inner.next_offset = end;
         Ok(id)
     }
 
     /// Returns the members of `id`, if it is still tracked.
     #[must_use]
-    pub fn members(&self, id: MultiXactId) -> Option<&[MultiXactMember]> {
-        self.records.get(&id).map(Vec::as_slice)
+    pub fn members(&self, id: MultiXactId) -> Option<Vec<MultiXactMember>> {
+        let mut inner = crate::lock(&self.inner);
+        let (offset, count) = inner.read_offset_entry(id)?;
+        let mut members = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            members.push(inner.read_member(offset + 1 + index).ok()?);
+        }
+        Some(members)
     }
 
     /// Returns `true` when `id` is tracked.
     #[must_use]
     pub fn contains(&self, id: MultiXactId) -> bool {
-        self.records.contains_key(&id)
+        crate::lock(&self.inner).read_offset_entry(id).is_some()
     }
 
     /// Returns the member-slot offset of `id`.
     #[must_use]
     pub fn offset(&self, id: MultiXactId) -> Option<u32> {
-        self.member_offsets.get(&id).copied()
+        crate::lock(&self.inner)
+            .read_offset_entry(id)
+            .map(|(offset, _)| offset)
     }
 
     /// Returns the next member-slot offset that will be allocated.
     #[must_use]
     pub fn next_offset(&self) -> u32 {
-        self.next_offset
+        crate::lock(&self.inner).next_offset
     }
 
     /// Returns the first multixact id that is still tracked, or the next id to
     /// be assigned when the store is empty.
     #[must_use]
     pub fn oldest_multixact(&self) -> MultiXactId {
-        self.records
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(MultiXactId(self.next_mxid))
+        let mut inner = crate::lock(&self.inner);
+        let Ok(pages) = inner.offsets.stored_pages() else {
+            return MultiXactId(inner.next_mxid);
+        };
+        let mut oldest = inner.next_mxid;
+        for page in pages {
+            let Ok(Some(pin)) = inner.offsets.pin_existing(page) else {
+                continue;
+            };
+            for index in 0..MULTIXACT_OFFSET_SLOTS_PER_PAGE as usize {
+                let start = index * MULTIXACT_SLOT_SIZE;
+                let bytes = pin.as_slice();
+                let count = u32::from_le_bytes([
+                    bytes[start + 4],
+                    bytes[start + 5],
+                    bytes[start + 6],
+                    bytes[start + 7],
+                ]);
+                if count != 0 {
+                    let mxid = page
+                        .saturating_mul(MULTIXACT_OFFSET_SLOTS_PER_PAGE)
+                        .saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                    oldest = oldest.min(mxid);
+                }
+            }
+        }
+        MultiXactId(oldest)
     }
 
     /// Returns the number of tracked multixacts.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.records.len()
+        let mut inner = crate::lock(&self.inner);
+        let Ok(pages) = inner.offsets.stored_pages() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for page in pages {
+            let Ok(Some(pin)) = inner.offsets.pin_existing(page) else {
+                continue;
+            };
+            for index in 0..MULTIXACT_OFFSET_SLOTS_PER_PAGE as usize {
+                let start = index * MULTIXACT_SLOT_SIZE;
+                let bytes = pin.as_slice();
+                if u32::from_le_bytes([
+                    bytes[start + 4],
+                    bytes[start + 5],
+                    bytes[start + 6],
+                    bytes[start + 7],
+                ]) != 0
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Returns `true` when no multixact is tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.len() == 0
+    }
+
+    /// Returns combined buffer pool statistics for both SLRUs.
+    #[must_use]
+    pub fn stats(&self) -> SlruStats {
+        let inner = crate::lock(&self.inner);
+        let mut stats = inner.members.stats();
+        let offsets = inner.offsets.stats();
+        stats.hits += offsets.hits;
+        stats.misses += offsets.misses;
+        stats.evictions += offsets.evictions;
+        stats.writes += offsets.writes;
+        stats.syncs += offsets.syncs;
+        stats.resident += offsets.resident;
+        stats
     }
 
     /// Persists dirty pages in both SLRUs.
@@ -468,8 +556,9 @@ impl MultiXactStore {
     ///
     /// Returns any I/O error from the underlying SLRUs.
     pub fn checkpoint(&mut self) -> Result<(), MvccError> {
-        self.members.checkpoint()?;
-        self.offsets.checkpoint()
+        let mut inner = crate::lock(&self.inner);
+        inner.members.checkpoint()?;
+        inner.offsets.checkpoint()
     }
 
     /// Removes every multixact older than `before`, returning how many were
@@ -477,35 +566,57 @@ impl MultiXactStore {
     ///
     /// Both SLRUs are updated for the same ids: the member header becomes a
     /// tombstone (keeping the stream scannable) and the offset entry is
-    /// cleared.
+    /// cleared. Offset pages wholly below the floor are removed.
     ///
     /// # Errors
     ///
     /// Returns [`MvccError`] when an SLRU write fails.
     pub fn truncate(&mut self, before: MultiXactId) -> Result<u64, MvccError> {
-        let doomed: Vec<(MultiXactId, u32, u32)> = self
-            .member_offsets
-            .range(..before)
-            .map(|(&id, &offset)| {
-                let count =
-                    u32::try_from(self.records.get(&id).map_or(0, Vec::len)).unwrap_or(u32::MAX);
-                (id, offset, count)
-            })
-            .collect();
-        let removed = u64::try_from(doomed.len()).unwrap_or(u64::MAX);
-        for (id, offset, count) in doomed {
-            self.write_member_header(offset, TOMBSTONE, count)?;
-            self.write_offset_entry(id, 0, 0)?;
-            self.records.remove(&id);
-            self.member_offsets.remove(&id);
+        let mut inner = crate::lock(&self.inner);
+        let mut doomed = Vec::new();
+        for page in inner.offsets.stored_pages()? {
+            let Ok(Some(pin)) = inner.offsets.pin_existing(page) else {
+                continue;
+            };
+            for index in 0..MULTIXACT_OFFSET_SLOTS_PER_PAGE as usize {
+                let start = index * MULTIXACT_SLOT_SIZE;
+                let bytes = pin.as_slice();
+                let offset = u32::from_le_bytes([
+                    bytes[start],
+                    bytes[start + 1],
+                    bytes[start + 2],
+                    bytes[start + 3],
+                ]);
+                let count = u32::from_le_bytes([
+                    bytes[start + 4],
+                    bytes[start + 5],
+                    bytes[start + 6],
+                    bytes[start + 7],
+                ]);
+                let mxid = page
+                    .saturating_mul(MULTIXACT_OFFSET_SLOTS_PER_PAGE)
+                    .saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                if count != 0 && mxid < before.as_u32() {
+                    doomed.push((mxid, offset, count));
+                }
+            }
         }
+        let removed = u64::try_from(doomed.len()).unwrap_or(u64::MAX);
+        for (mxid, offset, count) in doomed {
+            inner.write_member_header(offset, TOMBSTONE, count)?;
+            inner.write_offset_entry(MultiXactId(mxid), 0, 0)?;
+        }
+        inner
+            .offsets
+            .truncate(before.as_u32() / MULTIXACT_OFFSET_SLOTS_PER_PAGE)?;
         Ok(removed)
     }
 
-    /// Returns the number of pages written to the member SLRU.
+    /// Returns the number of pages written by both SLRUs.
     #[must_use]
     pub fn writes(&self) -> u64 {
-        self.members.writes() + self.offsets.writes()
+        let inner = crate::lock(&self.inner);
+        inner.members.stats().writes + inner.offsets.stats().writes
     }
 }
 
@@ -586,7 +697,7 @@ mod tests {
         ];
         let id = store.create(&members).unwrap();
         assert!(id.is_valid());
-        assert_eq!(store.members(id), Some(members.as_slice()));
+        assert_eq!(store.members(id), Some(members.to_vec()));
         assert!(store.contains(id));
         assert_eq!(store.offset(id), Some(0));
         assert_eq!(store.len(), 1);
@@ -652,7 +763,7 @@ mod tests {
                     member(10, MultiXactStatus::Share),
                     member(11, MultiXactStatus::Update)
                 ]
-                .as_slice()
+                .to_vec()
             )
         );
         assert_eq!(store.offset(first), Some(0));
@@ -682,7 +793,7 @@ mod tests {
         assert_eq!(store.offset(first), None);
         assert_eq!(
             store.members(second),
-            Some([member(11, MultiXactStatus::Update)].as_slice())
+            Some(vec![member(11, MultiXactStatus::Update)])
         );
         assert_eq!(store.offset(second), Some(2));
         assert_eq!(store.oldest_multixact(), second);
@@ -700,7 +811,8 @@ mod tests {
         let offset_file = dir.path().join("offsets").join("0000");
         assert!(offset_file.exists());
         let bytes = std::fs::read(&offset_file).unwrap();
-        let index = id.as_u32() as usize * super::MULTIXACT_SLOT_SIZE;
+        let index =
+            crate::slru::SLRU_CHECKSUM_SIZE + id.as_u32() as usize * super::MULTIXACT_SLOT_SIZE;
         assert_eq!(
             u32::from_le_bytes([
                 bytes[index],
@@ -740,7 +852,7 @@ mod tests {
         }
         let path = dir.path().join("members").join("0000");
         let mut bytes = std::fs::read(&path).unwrap();
-        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
         let err = MultiXactStore::open(dir.path()).unwrap_err();
         assert!(matches!(err, MvccError::Wrap | MvccError::Corrupt(_)));
@@ -757,7 +869,7 @@ mod tests {
         let path = dir.path().join("offsets").join("0000");
         let mut bytes = std::fs::read(&path).unwrap();
         // Offset entry for mxid 1 lives at slot 1; change its count.
-        let start = super::MULTIXACT_SLOT_SIZE;
+        let start = crate::slru::SLRU_CHECKSUM_SIZE + super::MULTIXACT_SLOT_SIZE;
         bytes[start + 4..start + 8].copy_from_slice(&9u32.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(

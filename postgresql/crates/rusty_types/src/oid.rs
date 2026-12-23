@@ -40,6 +40,42 @@ pub const OID_VARCHAR: u32 = 1043;
 /// `oid`.
 pub const OID_OID: u32 = 26;
 
+/// `tid`.
+pub const OID_TID: u32 = 27;
+
+/// `xid`.
+pub const OID_XID: u32 = 28;
+
+/// `cid`.
+pub const OID_CID: u32 = 29;
+
+/// `oidvector`.
+pub const OID_OIDVECTOR: u32 = 30;
+
+/// `int2vector`.
+pub const OID_INT2VECTOR: u32 = 22;
+
+/// `regproc`.
+pub const OID_REGPROC: u32 = 24;
+
+/// `regclass`.
+pub const OID_REGCLASS: u32 = 2205;
+
+/// `regtype`.
+pub const OID_REGTYPE: u32 = 2206;
+
+/// `pg_lsn`.
+pub const OID_PG_LSN: u32 = 3220;
+
+/// `regnamespace`.
+pub const OID_REGNAMESPACE: u32 = 4089;
+
+/// `regrole`.
+pub const OID_REGROLE: u32 = 4096;
+
+/// `xid8`.
+pub const OID_XID8: u32 = 5069;
+
 /// `json`.
 pub const OID_JSON: u32 = 114;
 

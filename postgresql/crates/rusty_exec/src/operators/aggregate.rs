@@ -25,6 +25,7 @@
 //! order across partitions is unspecified. Scalar aggregates keep a single
 //! group and never spill.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,16 +34,21 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 
-use rusty_funcs::{AggregateState, cast};
+use rusty_funcs::{AggregateKind, AggregateState, FuncError, Registry, cast};
 use rusty_planner::plan::{HashAggregate, PlanColumn};
 use rusty_types::datum::Datum;
-use rusty_types::oid::OID_INVALID;
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{
+    OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INVALID, OID_NUMERIC,
+};
 
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledAggregate, CompiledExpr, HashKey};
 use crate::memory::{MemoryAccount, datum_width, row_width};
+use crate::operators::scan::WorkStealingQueue;
 use crate::spill::{SpillDir, read_record, write_record};
 use crate::vector::{Batch, Vector};
 
@@ -469,6 +475,592 @@ fn partition_of(key: &[HashKey], partitions: usize, salt: u32) -> usize {
     (hasher.finish() as usize) % partitions
 }
 
+/// The parts of an aggregate a parallel worker needs.
+#[derive(Clone, Copy)]
+struct AggregateDescriptor {
+    kind: AggregateKind,
+    argument_type: Option<u32>,
+    result_type: u32,
+}
+
+impl AggregateDescriptor {
+    /// Returns whether the aggregate can be accumulated without its compiled
+    /// expressions (no `DISTINCT`, at most one argument).
+    fn supports(aggregate: &CompiledAggregate) -> bool {
+        !aggregate.distinct
+            && aggregate.args.len() <= 1
+            && matches!(
+                aggregate.kind,
+                AggregateKind::CountStar
+                    | AggregateKind::Count
+                    | AggregateKind::Sum
+                    | AggregateKind::Min
+                    | AggregateKind::Max
+            )
+    }
+
+    /// Extracts the descriptor of a compiled aggregate.
+    fn from_compiled(aggregate: &CompiledAggregate) -> Self {
+        Self {
+            kind: aggregate.kind,
+            argument_type: aggregate.args.first().map(CompiledExpr::type_oid),
+            result_type: aggregate.result_type,
+        }
+    }
+}
+
+/// A worker-local accumulator for one aggregate.
+#[derive(Clone)]
+enum LocalAccumulator {
+    Count(i64),
+    SumInteger { sum: i128, count: i64 },
+    SumNumeric { sum: Numeric, count: i64 },
+    SumFloat { sum: f64, single: bool, count: i64 },
+    AvgInteger { sum: i128, count: i64 },
+    AvgNumeric { sum: Numeric, count: i64 },
+    AvgFloat { sum: f64, count: i64 },
+    Min(Option<Datum>),
+    Max(Option<Datum>),
+}
+
+impl LocalAccumulator {
+    /// Creates the accumulator for a descriptor.
+    fn new(descriptor: &AggregateDescriptor) -> Option<Self> {
+        Some(match descriptor.kind {
+            AggregateKind::CountStar | AggregateKind::Count => Self::Count(0),
+            AggregateKind::Sum => match descriptor.argument_type {
+                Some(OID_INT2 | OID_INT4) => Self::SumInteger { sum: 0, count: 0 },
+                Some(OID_INT8 | OID_NUMERIC) => Self::SumNumeric {
+                    sum: Numeric::zero(),
+                    count: 0,
+                },
+                Some(OID_FLOAT4) => Self::SumFloat {
+                    sum: 0.0,
+                    single: true,
+                    count: 0,
+                },
+                Some(OID_FLOAT8) => Self::SumFloat {
+                    sum: 0.0,
+                    single: false,
+                    count: 0,
+                },
+                _ => return None,
+            },
+            AggregateKind::Avg => match descriptor.argument_type {
+                Some(OID_INT2 | OID_INT4 | OID_INT8) => Self::AvgInteger { sum: 0, count: 0 },
+                Some(OID_NUMERIC) => Self::AvgNumeric {
+                    sum: Numeric::zero(),
+                    count: 0,
+                },
+                Some(OID_FLOAT4 | OID_FLOAT8) => Self::AvgFloat { sum: 0.0, count: 0 },
+                _ => return None,
+            },
+            AggregateKind::Min => Self::Min(None),
+            AggregateKind::Max => Self::Max(None),
+            _ => return None,
+        })
+    }
+
+    /// Folds one value in.
+    fn add(
+        &mut self,
+        descriptor: &AggregateDescriptor,
+        value: Option<&Datum>,
+        registry: &Registry,
+    ) -> Result<(), ExecError> {
+        if descriptor.kind == AggregateKind::CountStar {
+            if let Self::Count(count) = self {
+                *count = count.saturating_add(1);
+            }
+            return Ok(());
+        }
+        let Some(value) = value else {
+            return Ok(());
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        match self {
+            Self::Count(count) => *count = count.saturating_add(1),
+            Self::SumInteger { sum, count } => {
+                if let Some(value) = integer_of(value) {
+                    *sum = sum.saturating_add(value);
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::SumNumeric { sum, count } => {
+                if let Some(value) = numeric_of(value) {
+                    *sum = sum
+                        .checked_add(&value)
+                        .map_err(|_| ExecError::Function(FuncError::Overflow))?;
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::SumFloat { sum, count, .. } => {
+                if let Some(value) = float_of(value) {
+                    *sum += value;
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::AvgInteger { sum, count } => {
+                if let Some(value) = integer_of(value) {
+                    *sum = sum.saturating_add(value);
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::AvgNumeric { sum, count } => {
+                if let Some(value) = numeric_of(value) {
+                    *sum = sum
+                        .checked_add(&value)
+                        .map_err(|_| ExecError::Function(FuncError::Overflow))?;
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::AvgFloat { sum, count } => {
+                if let Some(value) = float_of(value) {
+                    *sum += value;
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::Min(current) => {
+                let replace = match current {
+                    None => true,
+                    Some(existing) => compare_datums(registry, value, existing)? == Ordering::Less,
+                };
+                if replace {
+                    *current = Some(value.clone());
+                }
+            }
+            Self::Max(current) => {
+                let replace = match current {
+                    None => true,
+                    Some(existing) => {
+                        compare_datums(registry, value, existing)? == Ordering::Greater
+                    }
+                };
+                if replace {
+                    *current = Some(value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces the aggregate result.
+    fn finalize(
+        self,
+        descriptor: &AggregateDescriptor,
+        registry: &Registry,
+    ) -> Result<Datum, ExecError> {
+        let value = match self {
+            Self::Count(count) => Datum::Int8(count),
+            Self::SumInteger { sum, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Int8(
+                        i64::try_from(sum).map_err(|_| ExecError::Function(FuncError::Overflow))?,
+                    )
+                }
+            }
+            Self::SumNumeric { sum, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Numeric(sum)
+                }
+            }
+            Self::SumFloat { sum, single, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else if single {
+                    Datum::Float4(sum as f32)
+                } else {
+                    Datum::Float8(sum)
+                }
+            }
+            Self::AvgInteger { sum, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else {
+                    let sum = Numeric::parse(&sum.to_string())
+                        .map_err(|_| ExecError::Function(FuncError::Overflow))?;
+                    registry
+                        .call("numeric_div", &[Datum::Numeric(sum), Datum::Int8(count)])
+                        .map_err(ExecError::Function)?
+                }
+            }
+            Self::AvgNumeric { sum, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else {
+                    registry
+                        .call("numeric_div", &[Datum::Numeric(sum), Datum::Int8(count)])
+                        .map_err(ExecError::Function)?
+                }
+            }
+            Self::AvgFloat { sum, count } => {
+                if count == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Float8(sum / count as f64)
+                }
+            }
+            Self::Min(value) | Self::Max(value) => value.unwrap_or(Datum::Null),
+        };
+        let mut value = value;
+        if !value.is_null()
+            && descriptor.result_type != OID_INVALID
+            && value.type_oid() != descriptor.result_type
+        {
+            value = cast(&value, descriptor.result_type).map_err(ExecError::Function)?;
+        }
+        Ok(value)
+    }
+}
+
+/// Compares two datums through the registry.
+fn compare_datums(registry: &Registry, left: &Datum, right: &Datum) -> Result<Ordering, ExecError> {
+    let less = registry
+        .call("lt", &[left.clone(), right.clone()])
+        .map_err(ExecError::Function)?;
+    if matches!(less, Datum::Bool(true)) {
+        return Ok(Ordering::Less);
+    }
+    let greater = registry
+        .call("gt", &[left.clone(), right.clone()])
+        .map_err(ExecError::Function)?;
+    if matches!(greater, Datum::Bool(true)) {
+        return Ok(Ordering::Greater);
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Extracts an integer from a datum.
+fn integer_of(value: &Datum) -> Option<i128> {
+    match value {
+        Datum::Int2(value) => Some(i128::from(*value)),
+        Datum::Int4(value) => Some(i128::from(*value)),
+        Datum::Int8(value) => Some(i128::from(*value)),
+        _ => None,
+    }
+}
+
+/// Extracts a numeric from a numeric-family datum.
+fn numeric_of(value: &Datum) -> Option<Numeric> {
+    match value {
+        Datum::Int2(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int4(value) => Some(Numeric::from_i64(i64::from(*value))),
+        Datum::Int8(value) => Some(Numeric::from_i64(*value)),
+        Datum::Numeric(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Extracts a float from a numeric-family datum.
+fn float_of(value: &Datum) -> Option<f64> {
+    match value {
+        Datum::Int2(value) => Some(f64::from(*value)),
+        Datum::Int4(value) => Some(f64::from(*value)),
+        Datum::Int8(value) => Some(*value as f64),
+        Datum::Float4(value) => Some(f64::from(*value)),
+        Datum::Float8(value) => Some(*value),
+        Datum::Numeric(value) => value.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A worker's finalized group, or an error raised while aggregating.
+type WorkerMessage = Result<(usize, Vec<Datum>), ExecError>;
+
+/// One row pre-evaluated for parallel aggregation.
+struct PreparedRow {
+    group: Vec<HashKey>,
+    group_values: Vec<Datum>,
+    args: Vec<Vec<Datum>>,
+    passes: Vec<bool>,
+    index: usize,
+}
+
+/// One group inside a worker.
+struct LocalGroup {
+    values: Vec<Datum>,
+    accumulators: Vec<LocalAccumulator>,
+    sequence: usize,
+}
+
+/// Parallel grouped aggregation: workers own disjoint hash partitions and the
+/// combine step orders groups by their first input row.
+struct ParallelAggregateNode {
+    schema: Vec<PlanColumn>,
+    types: Vec<u32>,
+    input: Box<dyn ExecNode>,
+    group_expressions: Vec<CompiledExpr>,
+    aggregates: Vec<CompiledAggregate>,
+    input_types: Vec<u32>,
+    workers: usize,
+    batch_size: usize,
+    output: Option<Vec<Vec<Datum>>>,
+    position: usize,
+    memory: MemoryAccount,
+    cancel: Option<Arc<AtomicBool>>,
+    work_mem: Option<usize>,
+    registry: Registry,
+}
+
+impl ParallelAggregateNode {
+    /// Drains the input and runs either the parallel or the serial fallback.
+    fn fill(&mut self) -> Result<(), ExecError> {
+        let mut rows = Vec::new();
+        let mut fallback = false;
+        loop {
+            crate::exec::check_cancelled(&self.cancel)?;
+            let batch = match self.input.next_batch() {
+                Some(Ok(batch)) => batch,
+                Some(Err(error)) => return Err(error),
+                None => break,
+            };
+            let batch_rows = batch.rows();
+            if !fallback {
+                let bytes: usize = batch_rows.iter().map(|row| row_width(row)).sum();
+                match self.memory.reserve(bytes) {
+                    Ok(()) => {}
+                    Err(ExecError::OutOfMemory { .. }) => fallback = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            rows.extend(batch_rows);
+        }
+        if fallback {
+            return self.finish_serial(rows);
+        }
+        let prepared = self.prepare(&rows)?;
+        self.memory.reset();
+        self.output = Some(self.finish_parallel(prepared)?);
+        Ok(())
+    }
+
+    /// Evaluates grouping keys, arguments and filters for every row.
+    fn prepare(&self, rows: &[Vec<Datum>]) -> Result<Vec<PreparedRow>, ExecError> {
+        let batch = Batch::from_rows(rows, &self.input_types)?;
+        let group_vectors = self
+            .group_expressions
+            .iter()
+            .map(|expression| expression.eval(&batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        let argument_vectors = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .args
+                    .iter()
+                    .map(|arg| arg.eval(&batch))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let filter_vectors = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .filter
+                    .as_ref()
+                    .map(|filter| filter.eval(&batch))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut prepared = Vec::with_capacity(rows.len());
+        for row in 0..rows.len() {
+            let group: Vec<HashKey> = group_vectors
+                .iter()
+                .map(|vector| HashKey::from_datum(&vector.get(row).unwrap_or(Datum::Null)))
+                .collect();
+            let group_values: Vec<Datum> = group_vectors
+                .iter()
+                .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                .collect();
+            let args: Vec<Vec<Datum>> = argument_vectors
+                .iter()
+                .map(|vectors| {
+                    vectors
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect()
+                })
+                .collect();
+            let passes: Vec<bool> = filter_vectors
+                .iter()
+                .map(|filter| match filter {
+                    None => true,
+                    Some(vector) => matches!(vector.get(row), Some(Datum::Bool(true))),
+                })
+                .collect();
+            prepared.push(PreparedRow {
+                group,
+                group_values,
+                args,
+                passes,
+                index: row,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Runs workers over hash partitions and combines their disjoint groups.
+    fn finish_parallel(&self, prepared: Vec<PreparedRow>) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let workers = self.workers.max(1);
+        let partition_count = (workers * 4).max(4);
+        let mut partitions: Vec<Vec<usize>> = vec![Vec::new(); partition_count];
+        for (index, row) in prepared.iter().enumerate() {
+            partitions[partition_of(&row.group, partition_count, 0)].push(index);
+        }
+        let prepared = Arc::new(prepared);
+        let partitions = Arc::new(partitions);
+        let queue = Arc::new(WorkStealingQueue::new(workers));
+        for partition in 0..partition_count {
+            queue.push(partition);
+        }
+        let descriptors = Arc::new(
+            self.aggregates
+                .iter()
+                .map(AggregateDescriptor::from_compiled)
+                .collect::<Vec<_>>(),
+        );
+        let registry = self.registry.clone();
+        let (sender, receiver) = mpsc::channel::<WorkerMessage>();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let queue = Arc::clone(&queue);
+                let prepared = Arc::clone(&prepared);
+                let partitions = Arc::clone(&partitions);
+                let descriptors = Arc::clone(&descriptors);
+                let registry = registry.clone();
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    let mut groups: HashMap<Vec<HashKey>, LocalGroup> = HashMap::new();
+                    while let Some(partition) = queue.take(worker) {
+                        for &index in &partitions[partition] {
+                            let row = &prepared[index];
+                            let group =
+                                groups
+                                    .entry(row.group.clone())
+                                    .or_insert_with(|| LocalGroup {
+                                        values: row.group_values.clone(),
+                                        accumulators: descriptors
+                                            .iter()
+                                            .map(LocalAccumulator::new)
+                                            .collect::<Option<Vec<_>>>()
+                                            .expect("supported aggregate"),
+                                        sequence: row.index,
+                                    });
+                            group.sequence = group.sequence.min(row.index);
+                            for (aggregate_index, descriptor) in descriptors.iter().enumerate() {
+                                if !row.passes.get(aggregate_index).copied().unwrap_or(true) {
+                                    continue;
+                                }
+                                let value =
+                                    row.args.get(aggregate_index).and_then(|args| args.first());
+                                if let Err(error) = group.accumulators[aggregate_index]
+                                    .add(descriptor, value, &registry)
+                                {
+                                    let _ = sender.send(Err(error));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    for (_, group) in groups {
+                        let mut row = group.values;
+                        for (accumulator, descriptor) in
+                            group.accumulators.into_iter().zip(descriptors.iter())
+                        {
+                            match accumulator.finalize(descriptor, &registry) {
+                                Ok(value) => row.push(value),
+                                Err(error) => {
+                                    let _ = sender.send(Err(error));
+                                    return;
+                                }
+                            }
+                        }
+                        if sender.send(Ok((group.sequence, row))).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+        });
+        let mut rows = Vec::new();
+        for result in receiver {
+            let (sequence, row) = result?;
+            rows.push((sequence, row));
+        }
+        rows.sort_by_key(|(sequence, _)| *sequence);
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// Runs the serial spilling aggregator when the input exceeds `work_mem` or
+    /// an aggregate is not parallelizable.
+    fn finish_serial(&mut self, rows: Vec<Vec<Datum>>) -> Result<(), ExecError> {
+        let mut aggregator = Aggregator::new(
+            self.group_expressions.clone(),
+            self.aggregates.clone(),
+            AggregatorConfig {
+                no_group: false,
+                input_types: self.input_types.clone(),
+                work_mem: self.work_mem,
+                batch_size: self.batch_size,
+                memory: MemoryAccount::new("parallel aggregate fallback", self.work_mem),
+                cancel: self.cancel.clone(),
+            },
+        );
+        for chunk in rows.chunks(self.batch_size.max(1)) {
+            let batch = Batch::from_rows(chunk, &self.input_types)?;
+            aggregator.push_batch(&batch)?;
+        }
+        self.output = Some(aggregator.finish()?);
+        Ok(())
+    }
+}
+
+impl ExecNode for ParallelAggregateNode {
+    fn schema(&self) -> &[PlanColumn] {
+        &self.schema
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        if self.output.is_none() {
+            if let Err(error) = self.fill() {
+                return Some(Err(error));
+            }
+        }
+        let rows = self.output.as_ref()?;
+        if self.position >= rows.len() {
+            return None;
+        }
+        let end = self
+            .position
+            .saturating_add(self.batch_size)
+            .min(rows.len());
+        let chunk = &rows[self.position..end];
+        self.position = end;
+        let columns = self
+            .types
+            .iter()
+            .enumerate()
+            .map(|(column, type_oid)| {
+                let values: Vec<Datum> = chunk.iter().map(|row| row[column].clone()).collect();
+                Vector::try_from_datums(&values, *type_oid)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match columns.and_then(|columns| Batch::try_new_with_len(columns, chunk.len())) {
+            Ok(batch) => Some(Ok(batch)),
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
 /// Consumes its input into groups, then emits one row per group.
 struct AggregateNode {
     schema: Vec<PlanColumn>,
@@ -534,7 +1126,31 @@ pub(crate) fn compile(
     compiler: &Compiler,
     node: &HashAggregate,
 ) -> Result<Box<dyn ExecNode>, ExecError> {
-    let input = compiler.compile_plan(&node.input)?;
+    // Under a memory budget, keep the scan under this aggregate serial: a
+    // parallel scan materializes its batches and would exhaust the same budget
+    // before the aggregate can spill.
+    let input = match compiler.work_mem() {
+        Some(_) => {
+            let config = crate::exec::ExecConfig {
+                parallel_workers: 0,
+                ..compiler.config.clone()
+            };
+            let child = Compiler {
+                providers: compiler.providers,
+                sinks: compiler.sinks,
+                indexes: compiler.indexes,
+                registry: Rc::clone(&compiler.registry),
+                config: &config,
+                params: compiler.params,
+                subqueries: None,
+                outer_bindings: compiler.outer_bindings,
+                cancel: compiler.cancel.clone(),
+                metrics: compiler.metrics.clone(),
+            };
+            child.compile_plan(&node.input)?
+        }
+        None => compiler.compile_plan(&node.input)?,
+    };
     let layout = compiler.layout_of(&node.input)?;
     let group_expressions = node
         .group_by
@@ -549,6 +1165,27 @@ pub(crate) fn compile(
         .map(|column| column.type_oid)
         .collect();
     let work_mem = compiler.work_mem();
+    if compiler.parallel_workers() > 1
+        && !node.group_by.is_empty()
+        && aggregates.iter().all(AggregateDescriptor::supports)
+    {
+        return Ok(Box::new(ParallelAggregateNode {
+            schema: node.schema.clone(),
+            types: node.schema.iter().map(|column| column.type_oid).collect(),
+            input,
+            group_expressions,
+            aggregates,
+            input_types,
+            workers: compiler.parallel_workers(),
+            batch_size: compiler.batch_size(),
+            output: None,
+            position: 0,
+            memory: compiler.memory_account("parallel aggregate", work_mem),
+            cancel: compiler.cancel_flag(),
+            work_mem,
+            registry: (*compiler.registry()).clone(),
+        }));
+    }
     Ok(Box::new(AggregateNode {
         schema: node.schema.clone(),
         types: node.schema.iter().map(|column| column.type_oid).collect(),

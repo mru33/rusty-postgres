@@ -10,6 +10,7 @@
 //!
 //! * [`lsn`] - log sequence numbers and PostgreSQL-style formatting.
 //! * [`record`] - the self-describing record format.
+//! * [`compression`] - pluggable payload codecs and compression statistics.
 //! * [`segment`] - segment sizing, naming, archiving and recycling.
 //! * [`writer`] - the WAL writer, group-commit queue and flush bookkeeping.
 //! * [`reader`] - sequential replay that stops cleanly at a torn tail.
@@ -38,6 +39,7 @@
 pub mod ab_control;
 pub mod archiver;
 pub mod commit_ts;
+pub mod compression;
 pub mod control;
 pub mod error;
 pub mod fpi;
@@ -64,7 +66,11 @@ pub use commit_ts::{
     COMMIT_TS_ENTRY_SIZE, CommitTimestampRecord, CommitTimestampStore, DEFAULT_COMMIT_TS_ENTRIES,
     XACT_COMMIT,
 };
-pub use control::{Checkpointer, ControlFile, ControlFileState};
+pub use compression::{NO_COMPRESSION, NoCompression, RLE, RleCodec, WalCodec, WalStats};
+pub use control::{
+    CheckpointBatch, CheckpointConfig, CheckpointPlan, CheckpointPolicy, CheckpointTrigger,
+    Checkpointer, ControlFile, ControlFileState,
+};
 pub use error::WalError;
 pub use fpi::{
     FPI_IMAGE, FPI_RMID, FpiResourceManager, FullPageImage, FullPageWrites, MIN_HOLE_LEN,
@@ -73,21 +79,23 @@ pub use fpi::{
 pub use group_commit::{Completion, GroupCommitConfig, GroupCommitStats, GroupCommitWriter};
 pub use lsn::Lsn;
 pub use reader::{Records, WalReader};
-pub use record::{MAX_RECORD_SIZE, WalRecord};
-pub use recovery::{WalIndex, scan_directory};
+pub use record::{
+    EncodedRecord, MAX_RECORD_SIZE, MAX_UNCOMPRESSED_PAYLOAD, MIN_COMPRESSION_SAVING, WalRecord,
+};
+pub use recovery::{WalIndex, scan_directory, scan_directory_with_codec};
 pub use redo::{
     PAGE_IMAGE_RMID, PageImage, PageImageCallback, PageImageResourceManager, RecoveryManager,
     ResourceManager,
 };
-pub use replay::{TailState, replay};
-pub use replication::{ReplicationSlot, ReplicationSlots};
+pub use replay::{TailState, replay, replay_with_codec};
+pub use replication::{ReplicationSlot, ReplicationSlots, RetentionPolicy};
 pub use rotation::{RotationStep, rotate_segment};
 pub use segment::{DEFAULT_SEGMENT_SIZE, MAX_SEGMENT_SIZE, SegmentNaming};
 pub use timeline::{HistoryEntry, TimelineHistory, TimelineId};
 pub use two_phase::{
-    PreparedResolution, PreparedTransaction, PreparedXactDir, PreparedXacts, TwoPhaseKind,
-    TwoPhaseManager, TwoPhaseRecord, XACT_ABORT_PREPARED, XACT_COMMIT_PREPARED, XACT_PREPARE,
-    XACT_RMID,
+    PreparedResolution, PreparedTransaction, PreparedXactDir, PreparedXacts, TwoPhaseCoordinator,
+    TwoPhaseKind, TwoPhaseManager, TwoPhaseRecord, XACT_ABORT_PREPARED, XACT_COMMIT_PREPARED,
+    XACT_PREPARE, XACT_RMID,
 };
 pub use wal_records::{
     HEAP_DELETE, HEAP_INSERT, HEAP_RMID, HEAP_UPDATE, HeapRecord, LOGICAL_MESSAGE, LOGICAL_RMID,

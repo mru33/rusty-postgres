@@ -19,6 +19,9 @@
 //! * [`rewrite`] - table rewrite, journaled file swap, online shadow copy and
 //!   index rebuild.
 //! * [`toast_vacuum`] - removal of orphaned TOAST chunks.
+//! * [`statement`] - parsing of `VACUUM` options and targets.
+//! * [`progress`] - atomic progress counters readable from another thread.
+//! * [`verbose`] - PostgreSQL-style `VERBOSE` reporting.
 //! * [`bloat`] - pgstattuple-style space accounting and maintenance
 //!   timestamps.
 //! * [`autovacuum`] - thresholds, a queue and a pool of worker threads.
@@ -38,9 +41,12 @@ pub mod error;
 pub mod freeze;
 pub mod horizon;
 pub mod index_vacuum;
+pub mod progress;
 pub mod rewrite;
+pub mod statement;
 pub mod stats;
 pub mod toast_vacuum;
+pub mod verbose;
 pub mod visibility;
 pub mod wraparound;
 
@@ -53,8 +59,9 @@ mod test_support;
 mod tests;
 
 pub use autovacuum::{
-    AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumTask, TableActivity,
-    VacuumScheduler,
+    AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumRun,
+    AutoVacuumTableStats, AutoVacuumTask, CatalogProvider, TableActivity, TableEntry,
+    TableRelOptions, VacuumScheduler,
 };
 pub use bloat::{BloatStats, VacuumRecord, estimate_bloat};
 pub use dead_tids::{DeadTidStats, DeadTidStore, DeadTids};
@@ -68,12 +75,16 @@ pub use index_vacuum::{
     IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, heap_tid, index_tid,
     vacuum_indexes, vacuum_indexes_parallel,
 };
+pub use progress::{VacuumPhase, VacuumProgress, VacuumProgressSnapshot};
 pub use rewrite::{
-    IndexRebuildSpec, IndexRebuildStats, OnlineRewrite, RewriteOutcome, RewriteRow, SwapRecovery,
-    rebuild_indexes, recover_relation_swap, rewrite_table, swap_relation_files, visible_rows,
+    FullVacuumOutcome, IndexRebuildSpec, IndexRebuildStats, OnlineRewrite, RewriteOutcome,
+    RewriteRow, SwapRecovery, ToastTruncateStats, full_vacuum, rebuild_indexes,
+    recover_relation_swap, rewrite_table, swap_relation_files, truncate_toast, visible_rows,
 };
+pub use statement::VacuumStatement;
 pub use stats::VacuumStats;
 pub use toast_vacuum::{ToastVacuumStats, vacuum_toast};
+pub use verbose::VerboseReport;
 pub use visibility::{IndexOnlyScanResult, index_only_scan, visible_fraction};
 pub use wraparound::{
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED, WraparoundConfig, WraparoundError, WraparoundGuard,

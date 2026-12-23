@@ -50,7 +50,10 @@ fn validate_backrefs(ast: &Ast, groups: u32) -> Result<(), RegexError> {
                 return Err(RegexError::InvalidBackreference(*group));
             }
         }
-        Ast::Group { node, .. } | Ast::Repeat { node, .. } => {
+        Ast::Group { node, .. }
+        | Ast::Repeat { node, .. }
+        | Ast::Look { node, .. }
+        | Ast::Atomic(node) => {
             validate_backrefs(node, groups)?;
         }
         Ast::Concat(items) | Ast::Alt(items) => {
@@ -229,6 +232,15 @@ impl Parser {
             return Ok(atom);
         };
         let greedy = !self.eat('?');
+        let mut node = Ast::Repeat {
+            node: Box::new(atom),
+            min,
+            max,
+            greedy,
+        };
+        if greedy && self.eat('+') {
+            node = Ast::Atomic(Box::new(node));
+        }
         if let Some(c) = self.peek() {
             let another = match c {
                 '*' | '+' | '?' => true,
@@ -241,12 +253,7 @@ impl Parser {
                 return Err(self.error("multiple repeat operators"));
             }
         }
-        Ok(Ast::Repeat {
-            node: Box::new(atom),
-            min,
-            max,
-            greedy,
-        })
+        Ok(node)
     }
 
     fn try_parse_bound(&mut self) -> Result<Option<(u32, Option<u32>)>, RegexError> {
@@ -398,7 +405,22 @@ impl Parser {
                     capture_index = Some(self.new_group(Some(name))?);
                 }
                 Some('=') | Some('!') => {
-                    return Err(RegexError::Unsupported("lookahead assertions".to_string()));
+                    let positive = self.peek() == Some('=');
+                    self.pos += 1;
+                    let inner = self.parse_alt(depth + 1)?;
+                    self.expect_close()?;
+                    self.flags = saved;
+                    return Ok(Ast::Look {
+                        positive,
+                        node: Box::new(inner),
+                    });
+                }
+                Some('>') => {
+                    self.pos += 1;
+                    let inner = self.parse_alt(depth + 1)?;
+                    self.expect_close()?;
+                    self.flags = saved;
+                    return Ok(Ast::Atomic(Box::new(inner)));
                 }
                 Some('i' | 'c' | 'n' | 'm' | 's' | 'x' | 'q' | '-') => {
                     return self.parse_flag_group(depth, saved);

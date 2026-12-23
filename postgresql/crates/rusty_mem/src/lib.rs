@@ -37,6 +37,17 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
+
+mod budget;
+mod fragmentation;
+mod registry;
+
+pub use budget::{CallbackId, MemoryBudget, MemoryPressure, Reservation};
+pub use fragmentation::FragmentationStats;
+pub use registry::{ContextStats, MemoryRegistry};
+
+use registry::ContextShared;
 
 /// Maximum size, in bytes, of a single allocation.
 ///
@@ -233,6 +244,7 @@ impl std::error::Error for MemoryError {}
 struct TreeAccount {
     used: usize,
     limit: Option<usize>,
+    budget: Option<Arc<MemoryBudget>>,
 }
 
 /// Where one live allocation lives.
@@ -505,6 +517,7 @@ pub struct MemoryContext {
     #[cfg(test)]
     drop_probe: Option<Rc<std::cell::Cell<usize>>>,
     account: Rc<RefCell<TreeAccount>>,
+    shared: Arc<ContextShared>,
 }
 
 impl MemoryContext {
@@ -515,8 +528,10 @@ impl MemoryContext {
 
     /// Creates an unlimited context of the given kind and name.
     pub fn with_kind(name: impl Into<String>, kind: ContextKind) -> Self {
+        let name = name.into();
+        let shared = Arc::new(ContextShared::new(name.clone(), kind));
         Self {
-            name: name.into(),
+            name,
             limit: None,
             kind,
             chunks: Vec::new(),
@@ -537,7 +552,9 @@ impl MemoryContext {
             account: Rc::new(RefCell::new(TreeAccount {
                 used: 0,
                 limit: None,
+                budget: None,
             })),
+            shared,
         }
     }
 
@@ -547,6 +564,7 @@ impl MemoryContext {
         let mut context = Self::new(name);
         context.limit = Some(limit_bytes);
         context.account.borrow_mut().limit = Some(limit_bytes);
+        context.shared.set_limit(Some(limit_bytes));
         context
     }
 
@@ -559,6 +577,26 @@ impl MemoryContext {
         let mut context = Self::with_kind(name, kind);
         context.limit = Some(limit_bytes);
         context.account.borrow_mut().limit = Some(limit_bytes);
+        context.shared.set_limit(Some(limit_bytes));
+        context
+    }
+
+    /// Creates a scoped context whose tree usage counts against `budget`.
+    pub fn with_budget(name: impl Into<String>, budget: Arc<MemoryBudget>) -> Self {
+        let context = Self::new(name);
+        context.account.borrow_mut().budget = Some(budget);
+        context
+    }
+
+    /// Creates a context of the given kind whose tree usage counts against
+    /// `budget`.
+    pub fn with_kind_and_budget(
+        name: impl Into<String>,
+        kind: ContextKind,
+        budget: Arc<MemoryBudget>,
+    ) -> Self {
+        let context = Self::with_kind(name, kind);
+        context.account.borrow_mut().budget = Some(budget);
         context
     }
 
@@ -584,6 +622,48 @@ impl MemoryContext {
     #[must_use]
     pub fn limit(&self) -> Option<usize> {
         self.limit
+    }
+
+    /// Returns the shared memory budget this context tree charges against.
+    #[must_use]
+    pub fn budget(&self) -> Option<Arc<MemoryBudget>> {
+        self.account.borrow().budget.clone()
+    }
+
+    /// Attaches or detaches the shared memory budget for this context tree.
+    ///
+    /// Existing tree usage is reserved from the new budget before the old one
+    /// is released. On failure the context is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemoryError::LimitExceeded`] when the new budget cannot cover
+    /// the tree's current usage.
+    pub fn set_budget(&mut self, budget: Option<Arc<MemoryBudget>>) -> Result<(), MemoryError> {
+        let (used, current) = {
+            let account = self.account.borrow();
+            (account.used, account.budget.clone())
+        };
+        let same = match (&current, &budget) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        let reservation = match &budget {
+            Some(new) if used > 0 => Some(new.reserve(used)?),
+            _ => None,
+        };
+        if let Some(reservation) = reservation {
+            reservation.commit();
+        }
+        if let Some(old) = current {
+            old.release(used);
+        }
+        self.account.borrow_mut().budget = budget;
+        Ok(())
     }
 
     /// Returns the number of bytes currently live in this context alone.
@@ -639,6 +719,7 @@ impl MemoryContext {
         let mut child = Self::with_kind(name, kind);
         child.account = Rc::clone(&self.account);
         child.sensitive = self.sensitive;
+        self.shared.add_child(&child.shared);
         self.children.push(child);
         self.children.len() - 1
     }
@@ -740,6 +821,7 @@ impl MemoryContext {
         self.slots
             .try_reserve(1)
             .map_err(|_| MemoryError::OutOfMemory { requested: len })?;
+        let reservation = self.reserve_budget(len)?;
 
         let kind = if len == 0 {
             SlotKind::ZeroLen
@@ -759,16 +841,44 @@ impl MemoryContext {
             }
         };
 
+        if let Some(reservation) = reservation {
+            reservation.commit();
+        }
         let index = self.push_slot(Slot { kind, len });
         self.account.borrow_mut().used += len;
         self.total_bytes += len;
         self.peak_bytes = self.peak_bytes.max(self.total_bytes);
         self.allocation_count += 1;
+        self.publish_stats();
         Ok(AllocId {
             index,
             generation: self.generation,
             len,
         })
+    }
+
+    fn reserve_budget(&self, len: usize) -> Result<Option<Reservation>, MemoryError> {
+        let budget = self.account.borrow().budget.clone();
+        match budget {
+            Some(budget) => budget.reserve(len).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn release_budget(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let budget = self.account.borrow().budget.clone();
+        if let Some(budget) = budget {
+            budget.release(bytes);
+        }
+    }
+
+    fn publish_stats(&self) {
+        let blocks = self.fragmentation().block_count;
+        self.shared
+            .update(self.total_bytes, self.peak_bytes, blocks);
     }
 
     fn push_slot(&mut self, slot: Slot) -> usize {
@@ -985,8 +1095,10 @@ impl MemoryContext {
             let mut account = self.account.borrow_mut();
             account.used = account.used.saturating_sub(slot.len);
         }
+        self.release_budget(slot.len);
         self.total_bytes -= slot.len;
         self.allocation_count -= 1;
+        self.publish_stats();
         Ok(())
     }
 
@@ -1013,6 +1125,8 @@ impl MemoryContext {
         self.generation = self.generation.wrapping_add(1);
         self.total_bytes = 0;
         self.allocation_count = 0;
+        self.release_budget(used);
+        self.publish_stats();
     }
 
     /// Overwrites every live allocation with zeros, then frees it.
@@ -1066,6 +1180,7 @@ impl Drop for MemoryContext {
             let mut account = self.account.borrow_mut();
             account.used = account.used.saturating_sub(used);
         }
+        self.release_budget(used);
     }
 }
 
@@ -1299,8 +1414,9 @@ impl<const N: usize> Default for ScratchArena<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALIGN, ContextKind, InlineVec, ScratchArena, SlotKind};
+    use super::{ALIGN, ContextKind, InlineVec, MemoryBudget, ScratchArena, SlotKind};
     use super::{AllocId, MemoryContext, MemoryError, zeroize_bytes};
+    use std::sync::Arc;
 
     #[test]
     fn alloc_read_write_roundtrip() {
@@ -1994,5 +2110,84 @@ mod tests {
         let ctx = MemoryContext::with_kind("catalog", ContextKind::CatalogCache);
         assert_eq!(ctx.kind(), ContextKind::CatalogCache);
         assert!(!ctx.is_scoped());
+    }
+
+    #[test]
+    fn context_usage_rolls_into_budget() {
+        let budget = Arc::new(MemoryBudget::new(100));
+        let mut ctx = MemoryContext::with_budget("budgeted", Arc::clone(&budget));
+        assert_eq!(ctx.budget().unwrap().limit(), 100);
+
+        ctx.alloc(40).unwrap();
+        assert_eq!(budget.used(), 40);
+        assert_eq!(budget.peak(), 40);
+
+        ctx.reset();
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.peak(), 40);
+    }
+
+    #[test]
+    fn child_usage_rolls_into_shared_budget() {
+        let budget = Arc::new(MemoryBudget::new(100));
+        let mut root =
+            MemoryContext::with_kind_and_budget("root", ContextKind::Session, Arc::clone(&budget));
+        let child = root.create_child("child", ContextKind::Query);
+        root.child_mut(child).unwrap().alloc(30).unwrap();
+        assert_eq!(budget.used(), 30);
+
+        root.reset_scoped_children();
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn budget_rejects_context_allocation() {
+        let budget = Arc::new(MemoryBudget::new(10));
+        let mut ctx = MemoryContext::with_budget("budget-limited", Arc::clone(&budget));
+        ctx.alloc(8).unwrap();
+        assert!(matches!(
+            ctx.alloc(3),
+            Err(MemoryError::LimitExceeded {
+                requested: 3,
+                used: 8,
+                limit: 10
+            })
+        ));
+        assert_eq!(ctx.total_bytes(), 8);
+        assert_eq!(budget.used(), 8);
+    }
+
+    #[test]
+    fn set_budget_accounts_for_existing_usage() {
+        let budget = Arc::new(MemoryBudget::new(100));
+        let mut ctx = MemoryContext::new("attach");
+        ctx.alloc(20).unwrap();
+
+        ctx.set_budget(Some(Arc::clone(&budget))).unwrap();
+        assert_eq!(budget.used(), 20);
+
+        ctx.set_budget(None).unwrap();
+        assert_eq!(budget.used(), 0);
+        assert!(ctx.budget().is_none());
+    }
+
+    #[test]
+    fn set_budget_failure_leaves_context_unchanged() {
+        let small = Arc::new(MemoryBudget::new(5));
+        let mut ctx = MemoryContext::new("attach-fail");
+        ctx.alloc(6).unwrap();
+        assert!(ctx.set_budget(Some(small)).is_err());
+        assert!(ctx.budget().is_none());
+    }
+
+    #[test]
+    fn context_drop_releases_budget() {
+        let budget = Arc::new(MemoryBudget::new(100));
+        {
+            let mut ctx = MemoryContext::with_budget("dropped", Arc::clone(&budget));
+            ctx.alloc(25).unwrap();
+            assert_eq!(budget.used(), 25);
+        }
+        assert_eq!(budget.used(), 0);
     }
 }

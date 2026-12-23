@@ -22,8 +22,9 @@ use crate::driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexVacuum, index_tid, vacuum_indexes};
 use crate::rewrite::{
-    IndexRebuildSpec, OnlineRewrite, SHADOW_SUFFIX, SWAP_STEPS, SwapRecovery, rebuild_indexes,
-    recover_relation_swap, rewrite_table, swap_files_with_crash, visible_rows,
+    IndexRebuildSpec, OnlineRewrite, SHADOW_SUFFIX, SWAP_STEPS, SwapRecovery, full_vacuum,
+    rebuild_indexes, recover_relation_swap, rewrite_table, swap_files_with_crash, truncate_toast,
+    visible_rows,
 };
 use crate::test_support::TempDir;
 use crate::wraparound::{WraparoundConfig, WraparoundGuard};
@@ -80,6 +81,7 @@ fn task(table_id: u32) -> AutoVacuumTask {
         table_id,
         actions: vec![AutoVacuumAction::Vacuum],
         activity: TableActivity::new(table_id, xid(10)),
+        cost_delay: Duration::ZERO,
     }
 }
 
@@ -1297,4 +1299,103 @@ fn parallel_heap_scan_matches_the_serial_pass() {
             "free space differs on block {block}"
         );
     }
+}
+
+#[test]
+fn full_vacuum_rewrites_toast_and_rebuilds_indexes() {
+    let dir = TempDir::new("full_vacuum");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(64);
+    let mut clog = Clog::in_memory();
+    insert(
+        &mut table,
+        &mut clog,
+        10,
+        &[Datum::Int4(1), Datum::Text("live ".repeat(500))],
+    );
+    let dead = insert(
+        &mut table,
+        &mut clog,
+        11,
+        &[Datum::Int4(2), Datum::Text("dead ".repeat(500))],
+    );
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    for index in 0..50u32 {
+        let garbage = insert(
+            &mut table,
+            &mut clog,
+            100 + index,
+            &[
+                Datum::Int4(100 + index as i32),
+                Datum::Text("garbage ".repeat(40)),
+            ],
+        );
+        assert!(table.delete(garbage, xid(20), cid(0)).unwrap());
+    }
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    assert!(table.toast_blocks().unwrap() > 0);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let index_path = dir.join("btree");
+    let spec = IndexRebuildSpec {
+        path: index_path.clone(),
+        kind: IndexKind::BTree,
+        columns: vec![0],
+    };
+    let outcome = full_vacuum(&path, &snap, &clog, TransactionId::INVALID, &[spec]).unwrap();
+    assert!(outcome.bytes_returned > 0);
+    assert_eq!(outcome.indexes.len(), 1);
+    assert_eq!(outcome.indexes[0].entries, 1);
+    assert!(outcome.toast.new_blocks <= outcome.toast.old_blocks);
+
+    let table = HeapTable::open(&path).unwrap();
+    let rows = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[0], Datum::Int4(1));
+
+    let mut index: BTreeIndex = BTreeIndex::open(&index_path).unwrap();
+    let key = rusty_heap::tuple::encode_tuple(
+        &HeapTupleHeader::new(TransactionId::INVALID, CommandId::FIRST),
+        &[Datum::Int4(1)],
+    )
+    .unwrap();
+    assert_eq!(index.search(&key).unwrap().len(), 1);
+}
+
+#[test]
+fn truncate_toast_returns_empty_tail_pages() {
+    let dir = TempDir::new("toast_truncate");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(64);
+    let mut clog = Clog::in_memory();
+    insert(
+        &mut table,
+        &mut clog,
+        10,
+        &[Datum::Text("truncate me ".repeat(500))],
+    );
+    table.flush().unwrap();
+    let blocks = table.toast_blocks().unwrap();
+    assert!(blocks > 0);
+    drop(table);
+
+    let toast_path = fork_path(&path, rusty_heap::heap::TOAST_FORK_SUFFIX);
+    let store = PageStore::open(&toast_path).unwrap();
+    let mut empty = rusty_storage::Page::new();
+    empty.init();
+    assert_eq!(
+        store.append(&empty).unwrap(),
+        u32::try_from(blocks).unwrap()
+    );
+    drop(store);
+
+    let stats = truncate_toast(&path).unwrap();
+    assert_eq!(u64::from(stats.old_blocks), blocks + 1);
+    assert_eq!(u64::from(stats.new_blocks), blocks);
+    assert_eq!(stats.bytes_reclaimed, PAGE_SIZE as u64);
 }

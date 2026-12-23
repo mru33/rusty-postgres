@@ -3,6 +3,10 @@
 use std::fmt;
 
 use crate::array;
+use crate::catalog::{
+    Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
+    Xid8,
+};
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
@@ -11,10 +15,12 @@ use crate::money::Money;
 use crate::network::{Cidr, Inet, MacAddr};
 use crate::numeric::Numeric;
 use crate::oid::{
-    OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
-    OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MONEY,
-    OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY,
-    OID_TSVECTOR, OID_UUID, OID_XML,
+    OID_BOOL, OID_BYTEA, OID_CID, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
+    OID_INT2VECTOR, OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB,
+    OID_JSONPATH, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PG_LSN,
+    OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TID,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XID,
+    OID_XID8, OID_XML,
 };
 use crate::range::{MultirangeDatum, RangeDatum};
 use crate::tsquery::TsQuery;
@@ -97,6 +103,30 @@ pub enum Datum {
     Money(Money),
     /// `xml`.
     Xml(Xml),
+    /// `tid`.
+    Tid(Tid),
+    /// `xid`.
+    Xid(Xid),
+    /// `xid8`.
+    Xid8(Xid8),
+    /// `cid`.
+    Cid(Cid),
+    /// `oidvector`.
+    OidVector(OidVector),
+    /// `int2vector`.
+    Int2Vector(Int2Vector),
+    /// `pg_lsn`.
+    PgLsn(PgLsn),
+    /// `regclass`.
+    RegClass(RegClass),
+    /// `regtype`.
+    RegType(RegType),
+    /// `regproc`.
+    RegProc(RegProc),
+    /// `regnamespace`.
+    RegNamespace(RegNamespace),
+    /// `regrole`.
+    RegRole(RegRole),
 }
 
 impl Datum {
@@ -141,6 +171,18 @@ impl Datum {
             Self::TsQuery(_) => OID_TSQUERY,
             Self::Money(_) => OID_MONEY,
             Self::Xml(_) => OID_XML,
+            Self::Tid(_) => OID_TID,
+            Self::Xid(_) => OID_XID,
+            Self::Xid8(_) => OID_XID8,
+            Self::Cid(_) => OID_CID,
+            Self::OidVector(_) => OID_OIDVECTOR,
+            Self::Int2Vector(_) => OID_INT2VECTOR,
+            Self::PgLsn(_) => OID_PG_LSN,
+            Self::RegClass(_) => OID_REGCLASS,
+            Self::RegType(_) => OID_REGTYPE,
+            Self::RegProc(_) => OID_REGPROC,
+            Self::RegNamespace(_) => OID_REGNAMESPACE,
+            Self::RegRole(_) => OID_REGROLE,
         }
     }
 
@@ -177,6 +219,18 @@ impl Datum {
             Self::TsQuery(_) => "tsquery",
             Self::Money(_) => "money",
             Self::Xml(_) => "xml",
+            Self::Tid(_) => "tid",
+            Self::Xid(_) => "xid",
+            Self::Xid8(_) => "xid8",
+            Self::Cid(_) => "cid",
+            Self::OidVector(_) => "oidvector",
+            Self::Int2Vector(_) => "int2vector",
+            Self::PgLsn(_) => "pg_lsn",
+            Self::RegClass(_) => "regclass",
+            Self::RegType(_) => "regtype",
+            Self::RegProc(_) => "regproc",
+            Self::RegNamespace(_) => "regnamespace",
+            Self::RegRole(_) => "regrole",
         }
     }
 
@@ -275,6 +329,18 @@ impl fmt::Display for Datum {
             Self::TsQuery(value) => write!(f, "{value}"),
             Self::Money(value) => write!(f, "{value}"),
             Self::Xml(value) => write!(f, "{value}"),
+            Self::Tid(value) => write!(f, "{value}"),
+            Self::Xid(value) => write!(f, "{value}"),
+            Self::Xid8(value) => write!(f, "{value}"),
+            Self::Cid(value) => write!(f, "{value}"),
+            Self::OidVector(value) => write!(f, "{value}"),
+            Self::Int2Vector(value) => write!(f, "{value}"),
+            Self::PgLsn(value) => write!(f, "{value}"),
+            Self::RegClass(value) => write!(f, "{value}"),
+            Self::RegType(value) => write!(f, "{value}"),
+            Self::RegProc(value) => write!(f, "{value}"),
+            Self::RegNamespace(value) => write!(f, "{value}"),
+            Self::RegRole(value) => write!(f, "{value}"),
         }
     }
 }

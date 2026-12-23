@@ -90,7 +90,13 @@ impl<'a> LazyDfa<'a> {
                 }
                 Inst::Save { next, .. } => stack.push(*next),
                 Inst::Match => matched = true,
-                Inst::Char { .. } | Inst::Assert { .. } | Inst::Backref { .. } => {}
+                Inst::Char { .. }
+                | Inst::Assert { .. }
+                | Inst::Backref { .. }
+                | Inst::Look { .. }
+                | Inst::LookEnd
+                | Inst::AtomicEnter { .. }
+                | Inst::AtomicExit { .. } => {}
             }
         }
         (set.into_iter().collect(), matched)
@@ -171,7 +177,11 @@ impl<'a> LazyDfa<'a> {
                     }
                 }
                 Inst::Match => matched = true,
-                Inst::Backref { .. } => {}
+                Inst::Backref { .. }
+                | Inst::Look { .. }
+                | Inst::LookEnd
+                | Inst::AtomicEnter { .. }
+                | Inst::AtomicExit { .. } => {}
             }
         }
         (seeds, matched)
@@ -231,14 +241,20 @@ impl<'a> LazyDfa<'a> {
     }
 }
 
-/// Run the lazy DFA. Returns `None` when the program uses backreferences or
-/// the state cache fills up, in which case the caller must use the Pike VM.
+/// Run the lazy DFA. Returns `None` when the program uses backreferences,
+/// lookahead or atomic groups, or when the state cache fills up; the caller
+/// must then use the Pike VM.
 pub(crate) fn is_match(program: &Program, haystack: &[char], max_states: usize) -> Option<bool> {
-    if program
-        .insts
-        .iter()
-        .any(|inst| matches!(inst, Inst::Backref { .. }))
-    {
+    if program.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Backref { .. }
+                | Inst::Look { .. }
+                | Inst::LookEnd
+                | Inst::AtomicEnter { .. }
+                | Inst::AtomicExit { .. }
+        )
+    }) {
         return None;
     }
     let mut dfa = LazyDfa::new(program, max_states);

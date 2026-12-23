@@ -13,18 +13,16 @@
 //! [`CommitTimestamp::Aborted`] for rolled-back ones and
 //! [`CommitTimestamp::Committed`] with the recorded time for committed ones.
 
-use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusty_storage::PAGE_SIZE;
-
 use crate::error::MvccError;
-use crate::slru::Slru;
+use crate::slru::{DEFAULT_SLRU_SLOTS, SLRU_PAYLOAD_SIZE, SlruBuffer, SlruPage, SlruStats};
 use crate::xid::TransactionId;
 
 /// Timestamp slots per SLRU page.
-pub const COMMIT_TS_SLOTS_PER_PAGE: u32 = PAGE_SIZE as u32 / 8;
+pub const COMMIT_TS_SLOTS_PER_PAGE: u32 = SLRU_PAYLOAD_SIZE as u32 / 8;
 
 const ABORTED: u64 = 1;
 const COMMITTED_BIAS: u64 = 2;
@@ -92,11 +90,99 @@ fn decode(raw: u64) -> CommitTimestamp {
     }
 }
 
+struct CommitTsInner {
+    buffer: SlruBuffer<SlruPage>,
+    last: Option<(TransactionId, u64)>,
+    last_loaded: bool,
+}
+
+impl CommitTsInner {
+    fn write(&mut self, xid: TransactionId, raw: u64) -> Result<(), MvccError> {
+        let page = xid.as_u32() / COMMIT_TS_SLOTS_PER_PAGE;
+        let index = (xid.as_u32() % COMMIT_TS_SLOTS_PER_PAGE) as usize;
+        if page < self.buffer.floor() {
+            return Err(MvccError::InvalidXid(xid));
+        }
+        let mut pin = self.buffer.pin(page)?;
+        let start = index * 8;
+        pin.as_mut_slice()[start..start + 8].copy_from_slice(&raw.to_le_bytes());
+        Ok(())
+    }
+
+    fn read(&mut self, xid: TransactionId) -> CommitTimestamp {
+        let page = xid.as_u32() / COMMIT_TS_SLOTS_PER_PAGE;
+        let index = (xid.as_u32() % COMMIT_TS_SLOTS_PER_PAGE) as usize;
+        if page < self.buffer.floor() {
+            return CommitTimestamp::InProgress;
+        }
+        let Ok(Some(pin)) = self.buffer.pin_existing(page) else {
+            return CommitTimestamp::InProgress;
+        };
+        let start = index * 8;
+        let bytes = pin.as_slice();
+        let raw = u64::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ]);
+        decode(raw)
+    }
+
+    fn scan(&mut self) -> usize {
+        let mut count = 0usize;
+        let mut last: Option<(TransactionId, u64)> = None;
+        let pages = self.buffer.stored_pages().unwrap_or_default();
+        for page in pages {
+            let Ok(Some(pin)) = self.buffer.pin_existing(page) else {
+                continue;
+            };
+            for (index, chunk) in pin.as_slice().chunks_exact(8).enumerate() {
+                let raw = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                if raw == 0 {
+                    continue;
+                }
+                count += 1;
+                if let CommitTimestamp::Committed(micros) = decode(raw) {
+                    let xid = TransactionId::from_u32(
+                        page.saturating_mul(COMMIT_TS_SLOTS_PER_PAGE)
+                            .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+                    );
+                    let newer = match last {
+                        None => true,
+                        Some((last_xid, last_micros)) => {
+                            micros > last_micros
+                                || (micros == last_micros && xid.as_u32() > last_xid.as_u32())
+                        }
+                    };
+                    if newer {
+                        last = Some((xid, micros));
+                    }
+                }
+            }
+        }
+        self.last = last;
+        self.last_loaded = true;
+        count
+    }
+}
+
 /// Commit and abort timestamps stored per transaction id.
-#[derive(Debug)]
 pub struct CommitTimestampStore {
-    slru: Slru,
-    entries: BTreeMap<TransactionId, u64>,
+    inner: Mutex<CommitTsInner>,
+}
+
+impl std::fmt::Debug for CommitTimestampStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitTimestampStore")
+            .finish_non_exhaustive()
+    }
 }
 
 impl CommitTimestampStore {
@@ -104,58 +190,29 @@ impl CommitTimestampStore {
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            slru: Slru::in_memory(),
-            entries: BTreeMap::new(),
+            inner: Mutex::new(CommitTsInner {
+                buffer: SlruBuffer::in_memory(DEFAULT_SLRU_SLOTS),
+                last: None,
+                last_loaded: true,
+            }),
         }
     }
 
     /// Opens (or creates) a file-backed store in `dir`.
     ///
+    /// Pages are loaded on demand through the SLRU buffer pool.
+    ///
     /// # Errors
     ///
     /// Returns [`MvccError`] when the directory cannot be read.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
-        let slru = Slru::open(dir)?;
-        let mut store = Self {
-            slru,
-            entries: BTreeMap::new(),
-        };
-        store.reload();
-        Ok(store)
-    }
-
-    fn reload(&mut self) {
-        self.entries.clear();
-        let pages: Vec<(u32, Box<[u8]>)> = self
-            .slru
-            .pages()
-            .iter()
-            .map(|(&page, bytes)| (page, bytes.clone()))
-            .collect();
-        for (page, bytes) in pages {
-            for (index, chunk) in bytes.chunks_exact(8).enumerate() {
-                let raw = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                if raw == 0 {
-                    continue;
-                }
-                let xid = page
-                    .saturating_mul(COMMIT_TS_SLOTS_PER_PAGE)
-                    .saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
-                self.entries.insert(TransactionId::from_u32(xid), raw);
-            }
-        }
-    }
-
-    fn write(&mut self, xid: TransactionId, raw: u64) -> Result<(), MvccError> {
-        let page = xid.as_u32() / COMMIT_TS_SLOTS_PER_PAGE;
-        let index = (xid.as_u32() % COMMIT_TS_SLOTS_PER_PAGE) as usize;
-        let bytes = self.slru.page_mut(page)?;
-        let start = index * 8;
-        bytes[start..start + 8].copy_from_slice(&raw.to_le_bytes());
-        self.entries.insert(xid, raw);
-        Ok(())
+        Ok(Self {
+            inner: Mutex::new(CommitTsInner {
+                buffer: SlruBuffer::open(dir, DEFAULT_SLRU_SLOTS)?,
+                last: None,
+                last_loaded: false,
+            }),
+        })
     }
 
     /// Records that `xid` committed at `micros` microseconds since the Unix
@@ -164,10 +221,22 @@ impl CommitTimestampStore {
     /// # Errors
     ///
     /// Returns [`MvccError::Wrap`] for an unrepresentable timestamp and
-    /// [`MvccError::Corrupt`] below the truncation floor.
+    /// [`MvccError::InvalidXid`] below the truncation floor.
     pub fn record_commit(&mut self, xid: TransactionId, micros: u64) -> Result<(), MvccError> {
         let raw = encode_commit(micros)?;
-        self.write(xid, raw)
+        let mut inner = crate::lock(&self.inner);
+        inner.write(xid, raw)?;
+        let newer = match inner.last {
+            None => true,
+            Some((last_xid, last_micros)) => {
+                micros > last_micros || (micros == last_micros && xid.as_u32() > last_xid.as_u32())
+            }
+        };
+        if newer {
+            inner.last = Some((xid, micros));
+        }
+        inner.last_loaded = true;
+        Ok(())
     }
 
     /// Records a commit at the current time.
@@ -183,30 +252,46 @@ impl CommitTimestampStore {
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Corrupt`] below the truncation floor.
+    /// Returns [`MvccError::InvalidXid`] below the truncation floor.
     pub fn record_abort(&mut self, xid: TransactionId) -> Result<(), MvccError> {
-        self.write(xid, ABORTED)
+        crate::lock(&self.inner).write(xid, ABORTED)
     }
 
     /// Returns the recorded outcome for `xid`.
     #[must_use]
     pub fn commit_timestamp(&self, xid: TransactionId) -> CommitTimestamp {
-        self.entries
-            .get(&xid)
-            .copied()
-            .map_or(CommitTimestamp::InProgress, decode)
+        crate::lock(&self.inner).read(xid)
+    }
+
+    /// Returns the most recently committed transaction and its timestamp.
+    ///
+    /// Ties on the timestamp are broken by the larger xid. After a reopen the
+    /// stored pages are scanned once to rebuild the marker.
+    #[must_use]
+    pub fn last_committed(&self) -> Option<(TransactionId, u64)> {
+        let mut inner = crate::lock(&self.inner);
+        if !inner.last_loaded {
+            inner.scan();
+        }
+        inner.last
     }
 
     /// Returns the number of recorded outcomes.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        crate::lock(&self.inner).scan()
     }
 
     /// Returns `true` when nothing is recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
+    }
+
+    /// Returns buffer pool statistics.
+    #[must_use]
+    pub fn stats(&self) -> SlruStats {
+        crate::lock(&self.inner).buffer.stats()
     }
 
     /// Persists dirty pages.
@@ -215,19 +300,21 @@ impl CommitTimestampStore {
     ///
     /// Returns any I/O error from the underlying SLRU.
     pub fn checkpoint(&mut self) -> Result<(), MvccError> {
-        self.slru.checkpoint()
+        crate::lock(&self.inner).buffer.checkpoint()
     }
 
     /// Drops state below `before` and returns the number of pages discarded.
     ///
     /// # Errors
     ///
-    /// Returns any I/O error from the underlying SLRU.
+    /// Returns [`MvccError::Unsupported`] while a page is pinned and any I/O
+    /// error from the underlying SLRU.
     pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = before.as_u32() / COMMIT_TS_SLOTS_PER_PAGE;
-        let dropped = self.slru.truncate(keep_page)?;
-        self.entries
-            .retain(|xid, _| xid.as_u32() / COMMIT_TS_SLOTS_PER_PAGE >= keep_page);
+        let mut inner = crate::lock(&self.inner);
+        let dropped = inner.buffer.truncate(keep_page)?;
+        inner.last = None;
+        inner.last_loaded = false;
         Ok(dropped)
     }
 }
@@ -338,6 +425,76 @@ mod tests {
             store.commit_timestamp(xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10)),
             CommitTimestamp::Committed(6)
         );
+    }
+
+    #[test]
+    fn last_committed_tracks_the_newest_timestamp() {
+        let mut store = CommitTimestampStore::in_memory();
+        assert_eq!(store.last_committed(), None);
+        store.record_commit(xid(10), 100).unwrap();
+        assert_eq!(store.last_committed(), Some((xid(10), 100)));
+        store.record_commit(xid(11), 200).unwrap();
+        assert_eq!(store.last_committed(), Some((xid(11), 200)));
+        // Older timestamps and aborts do not move the marker backwards.
+        store.record_commit(xid(12), 150).unwrap();
+        store.record_abort(xid(13)).unwrap();
+        assert_eq!(store.last_committed(), Some((xid(11), 200)));
+    }
+
+    #[test]
+    fn last_committed_survives_reopen() {
+        let dir = TempDir::new("commit_ts_last");
+        {
+            let mut store = CommitTimestampStore::open(dir.path()).unwrap();
+            store.record_commit(xid(10), 100).unwrap();
+            store.record_commit(xid(11), 300).unwrap();
+            store.checkpoint().unwrap();
+        }
+        let store = CommitTimestampStore::open(dir.path()).unwrap();
+        assert_eq!(store.last_committed(), Some((xid(11), 300)));
+    }
+
+    #[test]
+    fn truncate_recomputes_last_committed() {
+        let mut store = CommitTimestampStore::in_memory();
+        store.record_commit(xid(10), 100).unwrap();
+        store
+            .record_commit(xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10), 200)
+            .unwrap();
+        assert_eq!(
+            store.last_committed(),
+            Some((xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10), 200))
+        );
+        store
+            .truncate(xid(super::COMMIT_TS_SLOTS_PER_PAGE))
+            .unwrap();
+        assert_eq!(
+            store.last_committed(),
+            Some((xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10), 200))
+        );
+        store
+            .truncate(xid(super::COMMIT_TS_SLOTS_PER_PAGE * 2))
+            .unwrap();
+        assert_eq!(store.last_committed(), None);
+    }
+
+    #[test]
+    fn many_timestamps_survive_buffer_eviction() {
+        let mut store = CommitTimestampStore::in_memory();
+        let mut expected = Vec::new();
+        for page in 0..40u32 {
+            let xid = xid(page * super::COMMIT_TS_SLOTS_PER_PAGE + 3);
+            let micros = u64::from(page) + 1;
+            store.record_commit(xid, micros).unwrap();
+            expected.push((xid, micros));
+        }
+        for (xid, micros) in expected {
+            assert_eq!(
+                store.commit_timestamp(xid),
+                CommitTimestamp::Committed(micros)
+            );
+        }
+        assert!(store.stats().evictions > 0);
     }
 
     #[test]

@@ -122,6 +122,19 @@ pub struct ToastVacuumStats {
     pub pages_compacted: u64,
 }
 
+/// Size statistics of a toast relation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ToastStats {
+    /// Number of toasted values.
+    pub values: u64,
+    /// Number of stored chunks.
+    pub chunks: u64,
+    /// Total payload bytes across chunks.
+    pub bytes: u64,
+    /// Mean payload bytes per chunk.
+    pub average_chunk_size: f64,
+}
+
 /// The `(value id, sequence)` to chunk-location index.
 #[derive(Debug)]
 struct ToastIndex {
@@ -206,6 +219,9 @@ impl ToastIndex {
     }
 
     fn flush(&mut self) -> Result<(), HeapError> {
+        if self.entries.is_empty() && self.fork.nblocks()? == 0 {
+            return Ok(());
+        }
         let entries: Vec<((u64, u32), (u32, u16))> = self
             .entries
             .iter()
@@ -374,6 +390,53 @@ impl ToastRelation {
     /// Returns [`HeapError::Storage`] when the relation cannot be inspected.
     pub fn nblocks(&self) -> Result<u64, HeapError> {
         self.store.nblocks()
+    }
+
+    /// Returns the toast relation's base path.
+    #[must_use]
+    pub fn path(&self) -> std::path::PathBuf {
+        self.store.path()
+    }
+
+    /// Returns the toast index path.
+    #[must_use]
+    pub fn index_path(&self) -> std::path::PathBuf {
+        fork_path(&self.store.path(), TOAST_INDEX_SUFFIX)
+    }
+
+    /// Returns payload and chunk statistics for the toast relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a chunk page cannot be read or a chunk
+    /// disagrees with its index entry.
+    pub fn stats(&self) -> Result<ToastStats, HeapError> {
+        let mut bytes = 0u64;
+        for (&(value_id, sequence), &(block, offset)) in &self.index.entries {
+            let page = self.store.read(block)?;
+            let record = page.get_item(usize::from(offset))?;
+            let (chunk_id, chunk_sequence, _, _, data) = decode_chunk(record)?;
+            if chunk_id != value_id || chunk_sequence != sequence {
+                return Err(HeapError::Corrupt(format!(
+                    "toast chunk at {block}/{offset} does not match index entry {value_id}/{sequence}"
+                )));
+            }
+            bytes = bytes
+                .checked_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
+                .ok_or(HeapError::TooLarge)?;
+        }
+        let chunks = u64::try_from(self.index.len()).unwrap_or(u64::MAX);
+        let values = u64::try_from(self.index.value_ids().len()).unwrap_or(u64::MAX);
+        Ok(ToastStats {
+            values,
+            chunks,
+            bytes,
+            average_chunk_size: if chunks == 0 {
+                0.0
+            } else {
+                bytes as f64 / chunks as f64
+            },
+        })
     }
 
     /// Returns the number of index entries.

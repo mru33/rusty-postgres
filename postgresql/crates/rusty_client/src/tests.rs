@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use crate::protocol::{
     self, copy_data, copy_done, describe, execute, parse, sasl_initial_response,
 };
 use crate::{
-    BinaryValue, Client, ClientError, ClientOptions, FormatCode, FunctionCall, Lsn,
+    BinaryValue, Client, ClientError, ClientOptions, FormatCode, FunctionCall, Lsn, Pool,
     ReplicationClient, ReplicationMessage, SslMode, StandbyStatusUpdate, StreamControl,
     TransactionStatus, Value, decode_binary_copy, encode_binary_copy,
 };
@@ -42,6 +42,103 @@ where
         script(stream);
     });
     (port, handle)
+}
+
+struct MockPoolServer {
+    port: u16,
+    connections: Arc<AtomicUsize>,
+    queries: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockPoolServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let thread_connections = Arc::clone(&connections);
+        let thread_queries = Arc::clone(&queries);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread_connections.fetch_add(1, Ordering::Relaxed);
+                        let queries = Arc::clone(&thread_queries);
+                        thread::spawn(move || serve_pool_connection(stream, queries));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            connections,
+            queries,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
+    fn queries(&self) -> usize {
+        self.queries.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for MockPoolServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_pool_connection(mut stream: TcpStream, queries: Arc<AtomicUsize>) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    if pgwire::read_startup(&mut stream).is_err() {
+        return;
+    }
+    finish_startup(&mut stream);
+    loop {
+        match pgwire::read_frontend_message(&mut stream) {
+            Ok(pgwire::FrontendMessage::Query(sql)) => {
+                if sql.trim().eq_ignore_ascii_case("SELECT 1") {
+                    queries.fetch_add(1, Ordering::Relaxed);
+                    select_one_response(&mut stream);
+                } else {
+                    let tag = sql.split_whitespace().next().unwrap_or("OK");
+                    command_response(&mut stream, tag, pgwire::TransactionStatus::Idle);
+                }
+            }
+            Ok(pgwire::FrontendMessage::Terminate) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn command_response(stream: &mut impl Write, tag: &str, status: pgwire::TransactionStatus) {
+    write_message(stream, &pgwire::command_complete(tag));
+    write_message(stream, &pgwire::ready_for_query(status));
 }
 
 fn write_message(stream: &mut impl Write, bytes: &[u8]) {
@@ -531,18 +628,18 @@ fn prepared_statements_with_text_parameters() {
 
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Parse {
+            pgwire::FrontendMessage::Parse(pgwire::ParseMessage {
                 name: "stmt".to_owned(),
                 query: "SELECT $1::int4".to_owned(),
                 parameter_types: vec![23],
-            }
+            })
         );
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Describe {
+            pgwire::FrontendMessage::Describe(pgwire::DescribeMessage {
                 target: pgwire::StatementTarget::Statement,
                 name: "stmt".to_owned(),
-            }
+            })
         );
         assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
         write_message(&mut stream, &pgwire::parse_complete());
@@ -556,8 +653,11 @@ fn prepared_statements_with_text_parameters() {
         );
 
         match read_frontend(&mut stream) {
-            pgwire::FrontendMessage::Bind { payload } => {
-                let (portal, statement, parameters, formats) = parse_bind(&payload);
+            pgwire::FrontendMessage::Bind(message) => {
+                let portal = message.portal;
+                let statement = message.statement;
+                let parameters = message.parameters;
+                let formats = message.parameter_formats;
                 assert_eq!(portal, "");
                 assert_eq!(statement, "stmt");
                 assert_eq!(parameters, vec![Some(b"7".to_vec())]);
@@ -567,17 +667,17 @@ fn prepared_statements_with_text_parameters() {
         }
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Describe {
+            pgwire::FrontendMessage::Describe(pgwire::DescribeMessage {
                 target: pgwire::StatementTarget::Portal,
                 name: String::new(),
-            }
+            })
         );
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Execute {
+            pgwire::FrontendMessage::Execute(pgwire::ExecuteMessage {
                 portal: String::new(),
                 max_rows: 0,
-            }
+            })
         );
         assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
         write_message(&mut stream, &pgwire::bind_complete());
@@ -593,10 +693,10 @@ fn prepared_statements_with_text_parameters() {
 
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Close {
+            pgwire::FrontendMessage::Close(pgwire::CloseMessage {
                 target: pgwire::StatementTarget::Statement,
                 name: "stmt".to_owned(),
-            }
+            })
         );
         assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
         write_message(&mut stream, &pgwire::close_complete());
@@ -625,6 +725,7 @@ fn prepared_statements_with_text_parameters() {
     server.join().unwrap();
 }
 
+#[allow(dead_code)]
 struct ParsedBind {
     portal: String,
     statement: String,
@@ -633,6 +734,7 @@ struct ParsedBind {
     result_formats: Vec<i16>,
 }
 
+#[allow(dead_code)]
 fn parse_bind(payload: &[u8]) -> (String, String, Vec<Option<Vec<u8>>>, Vec<i16>) {
     let parsed = parse_bind_full(payload);
     (
@@ -643,6 +745,7 @@ fn parse_bind(payload: &[u8]) -> (String, String, Vec<Option<Vec<u8>>>, Vec<i16>
     )
 }
 
+#[allow(dead_code)]
 fn parse_bind_full(payload: &[u8]) -> ParsedBind {
     let mut cursor = payload;
     let portal = take_cstr(&mut cursor);
@@ -679,6 +782,7 @@ fn parse_bind_full(payload: &[u8]) -> ParsedBind {
     }
 }
 
+#[allow(dead_code)]
 fn take_cstr(cursor: &mut &[u8]) -> String {
     let end = cursor.iter().position(|&byte| byte == 0).unwrap();
     let value = String::from_utf8(cursor[..end].to_vec()).unwrap();
@@ -1227,34 +1331,33 @@ fn binary_parameter_and_result_formats() {
 
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Parse {
+            pgwire::FrontendMessage::Parse(pgwire::ParseMessage {
                 name: String::new(),
                 query: "SELECT $1::int4".to_owned(),
                 parameter_types: Vec::new(),
-            }
+            })
         );
         match read_frontend(&mut stream) {
-            pgwire::FrontendMessage::Bind { payload } => {
-                let parsed = parse_bind_full(&payload);
-                assert_eq!(parsed.parameter_formats, vec![1]);
-                assert_eq!(parsed.parameters, vec![Some(42i32.to_be_bytes().to_vec())]);
-                assert_eq!(parsed.result_formats, vec![1]);
+            pgwire::FrontendMessage::Bind(message) => {
+                assert_eq!(message.parameter_formats, vec![1]);
+                assert_eq!(message.parameters, vec![Some(42i32.to_be_bytes().to_vec())]);
+                assert_eq!(message.result_formats, vec![1]);
             }
             other => panic!("expected Bind, got {other:?}"),
         }
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Describe {
+            pgwire::FrontendMessage::Describe(pgwire::DescribeMessage {
                 target: pgwire::StatementTarget::Portal,
                 name: String::new(),
-            }
+            })
         );
         assert_eq!(
             read_frontend(&mut stream),
-            pgwire::FrontendMessage::Execute {
+            pgwire::FrontendMessage::Execute(pgwire::ExecuteMessage {
                 portal: String::new(),
                 max_rows: 0,
-            }
+            })
         );
         assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
 
@@ -1378,34 +1481,33 @@ fn pipeline_executes_multiple_batches() {
         for _ in 0..2 {
             assert_eq!(
                 read_frontend(&mut stream),
-                pgwire::FrontendMessage::Parse {
+                pgwire::FrontendMessage::Parse(pgwire::ParseMessage {
                     name: String::new(),
                     query: "SELECT 1".to_owned(),
                     parameter_types: Vec::new(),
-                }
+                })
             );
             match read_frontend(&mut stream) {
-                pgwire::FrontendMessage::Bind { payload } => {
-                    let parsed = parse_bind_full(&payload);
-                    assert!(parsed.parameter_formats.is_empty());
-                    assert!(parsed.parameters.is_empty());
-                    assert!(parsed.result_formats.is_empty());
+                pgwire::FrontendMessage::Bind(message) => {
+                    assert!(message.parameter_formats.is_empty());
+                    assert!(message.parameters.is_empty());
+                    assert!(message.result_formats.is_empty());
                 }
                 other => panic!("expected Bind, got {other:?}"),
             }
             assert_eq!(
                 read_frontend(&mut stream),
-                pgwire::FrontendMessage::Describe {
+                pgwire::FrontendMessage::Describe(pgwire::DescribeMessage {
                     target: pgwire::StatementTarget::Portal,
                     name: String::new(),
-                }
+                })
             );
             assert_eq!(
                 read_frontend(&mut stream),
-                pgwire::FrontendMessage::Execute {
+                pgwire::FrontendMessage::Execute(pgwire::ExecuteMessage {
                     portal: String::new(),
                     max_rows: 0,
-                }
+                })
             );
         }
         assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
@@ -1874,6 +1976,591 @@ fn binary_copy_out_rejects_text_response() {
         matches!(error, ClientError::Unsupported(ref message) if message.contains("expected")),
         "unexpected error: {error:?}"
     );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+fn connect_plain(port: u16) -> Client {
+    Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap()
+}
+
+fn select_one_with_status(stream: &mut impl Write, status: pgwire::TransactionStatus) {
+    let mut field = pgwire::FieldDescription::new("?column?");
+    field.type_oid = 23;
+    field.type_size = 4;
+    write_message(stream, &pgwire::row_description(&[field]));
+    write_message(stream, &pgwire::data_row(&[Some(b"1")]));
+    write_message(stream, &pgwire::command_complete("SELECT 1"));
+    write_message(stream, &pgwire::ready_for_query(status));
+}
+
+#[test]
+fn pool_reuses_connections_and_reports_stats() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        2,
+    );
+
+    assert_eq!(pool.stats(), crate::PoolStats::default());
+    let first = pool.get().unwrap();
+    assert_eq!(server.connections(), 1);
+    assert_eq!(
+        pool.stats(),
+        crate::PoolStats {
+            open: 1,
+            idle: 0,
+            in_use: 1,
+            waiting: 0,
+        }
+    );
+    drop(first);
+    assert_eq!(
+        pool.stats(),
+        crate::PoolStats {
+            open: 1,
+            idle: 1,
+            in_use: 0,
+            waiting: 0,
+        }
+    );
+
+    let second = pool.get().unwrap();
+    assert_eq!(server.connections(), 1, "idle connection is reused");
+    drop(second);
+    pool.close();
+    assert_eq!(pool.stats().open, 0);
+}
+
+#[test]
+fn pool_enforces_max_size_and_wait_timeout() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        1,
+    );
+
+    let held = pool.get().unwrap();
+    let start = Instant::now();
+    let error = pool
+        .get_timeout(Duration::from_millis(100))
+        .err()
+        .expect("second checkout times out");
+    assert!(matches!(error, ClientError::Timeout));
+    assert!(start.elapsed() >= Duration::from_millis(90));
+    drop(held);
+
+    let next = pool.get_timeout(Duration::from_secs(1)).unwrap();
+    drop(next);
+    pool.close();
+}
+
+#[test]
+fn pool_waiters_are_counted_and_served() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        1,
+    );
+
+    let held = pool.get().unwrap();
+    let waiter_pool = pool.clone();
+    let waiter = thread::spawn(move || {
+        let client = waiter_pool.get_timeout(Duration::from_secs(2)).unwrap();
+        drop(client);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pool.stats().waiting == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pool.stats().waiting, 1);
+
+    drop(held);
+    waiter.join().unwrap();
+    assert_eq!(pool.stats().waiting, 0);
+    assert_eq!(pool.stats().idle, 1);
+    pool.close();
+}
+
+#[test]
+fn pool_idle_timeout_discards_connection() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        1,
+    );
+    pool.set_idle_timeout(Some(Duration::from_millis(50)));
+
+    let client = pool.get().unwrap();
+    drop(client);
+    thread::sleep(Duration::from_millis(100));
+    let client = pool.get().unwrap();
+    assert_eq!(server.connections(), 2, "expired connection is replaced");
+    drop(client);
+    pool.close();
+}
+
+#[test]
+fn pool_health_check_runs_select_1() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        1,
+    );
+    pool.set_health_check_after(Duration::ZERO);
+
+    let client = pool.get().unwrap();
+    assert_eq!(server.queries(), 0);
+    drop(client);
+    let client = pool.get().unwrap();
+    assert_eq!(server.queries(), 1, "stale checkout runs SELECT 1");
+    drop(client);
+    pool.close();
+}
+
+#[test]
+fn pool_marked_broken_is_discarded() {
+    let server = MockPoolServer::start();
+    let pool = Pool::new(
+        ClientOptions::new("alice")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("db")
+            .with_sslmode(SslMode::Disable),
+        1,
+    );
+
+    let mut client = pool.get().unwrap();
+    client.mark_broken();
+    drop(client);
+    assert_eq!(pool.stats().open, 0);
+
+    let client = pool.get().unwrap();
+    assert_eq!(server.connections(), 2);
+    drop(client);
+    pool.close();
+}
+
+#[test]
+fn transaction_commits() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("BEGIN".to_owned())
+        );
+        command_response(
+            &mut stream,
+            "BEGIN",
+            pgwire::TransactionStatus::InTransaction,
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_with_status(&mut stream, pgwire::TransactionStatus::InTransaction);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COMMIT".to_owned())
+        );
+        command_response(&mut stream, "COMMIT", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    {
+        let mut transaction = client.transaction().unwrap();
+        transaction.simple_query("SELECT 1").unwrap();
+        transaction.commit().unwrap();
+    }
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn transaction_rolls_back_on_drop() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("BEGIN".to_owned())
+        );
+        command_response(
+            &mut stream,
+            "BEGIN",
+            pgwire::TransactionStatus::InTransaction,
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_with_status(&mut stream, pgwire::TransactionStatus::InTransaction);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("ROLLBACK".to_owned())
+        );
+        command_response(&mut stream, "ROLLBACK", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    {
+        let mut transaction = client.transaction().unwrap();
+        transaction.simple_query("SELECT 1").unwrap();
+    }
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn transaction_savepoints() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("BEGIN".to_owned())
+        );
+        command_response(
+            &mut stream,
+            "BEGIN",
+            pgwire::TransactionStatus::InTransaction,
+        );
+        for (sql, tag) in [
+            ("SAVEPOINT \"sp\"", "SAVEPOINT"),
+            ("ROLLBACK TO SAVEPOINT \"sp\"", "ROLLBACK"),
+            ("RELEASE SAVEPOINT \"sp\"", "RELEASE"),
+        ] {
+            assert_eq!(
+                read_frontend(&mut stream),
+                pgwire::FrontendMessage::Query(sql.to_owned())
+            );
+            command_response(&mut stream, tag, pgwire::TransactionStatus::InTransaction);
+        }
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("ROLLBACK".to_owned())
+        );
+        command_response(&mut stream, "ROLLBACK", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    {
+        let mut transaction = client.transaction().unwrap();
+        transaction.savepoint("sp").unwrap();
+        transaction.rollback_to("sp").unwrap();
+        transaction.release("sp").unwrap();
+    }
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn with_transaction_commits_on_success() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("BEGIN".to_owned())
+        );
+        command_response(
+            &mut stream,
+            "BEGIN",
+            pgwire::TransactionStatus::InTransaction,
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_with_status(&mut stream, pgwire::TransactionStatus::InTransaction);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COMMIT".to_owned())
+        );
+        command_response(&mut stream, "COMMIT", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let value = client
+        .with_transaction(|transaction| {
+            transaction.simple_query("SELECT 1")?;
+            Ok(7)
+        })
+        .unwrap();
+    assert_eq!(value, 7);
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn with_transaction_rolls_back_on_error() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("BEGIN".to_owned())
+        );
+        command_response(
+            &mut stream,
+            "BEGIN",
+            pgwire::TransactionStatus::InTransaction,
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_with_status(&mut stream, pgwire::TransactionStatus::InTransaction);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("ROLLBACK".to_owned())
+        );
+        command_response(&mut stream, "ROLLBACK", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let error = client
+        .with_transaction(|transaction| {
+            transaction.simple_query("SELECT 1")?;
+            Err::<(), _>(ClientError::Protocol("body failed".to_owned()))
+        })
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Protocol(ref message) if message == "body failed"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_in_stream_sends_bounded_chunks() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t FROM STDIN".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_in_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        let mut sizes = Vec::new();
+        let mut total = 0usize;
+        loop {
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::CopyData(data) => {
+                    sizes.push(data.len());
+                    total += data.len();
+                }
+                pgwire::FrontendMessage::CopyDone => break,
+                other => panic!("unexpected copy message {other:?}"),
+            }
+        }
+        assert_eq!(total, 200_000);
+        assert!(sizes.len() > 1, "large producer chunk is split");
+        assert!(sizes.iter().all(|size| *size <= 64 * 1024));
+        command_response(&mut stream, "COPY 1", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let mut produced = false;
+    let result = client
+        .copy_in_stream("COPY t FROM STDIN", || {
+            if produced {
+                Ok(None)
+            } else {
+                produced = true;
+                Ok(Some(vec![b'x'; 200_000]))
+            }
+        })
+        .unwrap();
+    assert_eq!(result.command_tag.as_deref(), Some("COPY 1"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_in_stream_callback_error_sends_copy_fail() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t FROM STDIN".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_in_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::CopyFail(reason) => {
+                assert!(reason.contains("callback"), "{reason}");
+            }
+            other => panic!("expected CopyFail, got {other:?}"),
+        }
+        let fields = pgwire::ErrorFields::new("ERROR", "57014", "COPY from stdin failed");
+        write_message(&mut stream, &pgwire::error_response(&fields));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let error = client
+        .copy_in_stream("COPY t FROM STDIN", || {
+            Err(ClientError::Protocol("producer failed".to_owned()))
+        })
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Protocol(ref message) if message == "producer failed"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_out_stream_consumes_chunks() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t TO STDOUT".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        write_message(&mut stream, &copy_data(b"abc"));
+        write_message(&mut stream, &copy_data(b"def"));
+        write_message(&mut stream, &copy_done());
+        command_response(&mut stream, "COPY 2", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let mut collected = Vec::new();
+    let result = client
+        .copy_out_stream("COPY t TO STDOUT", |chunk| {
+            collected.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(collected, b"abcdef");
+    assert!(result.data.is_empty());
+    assert_eq!(result.command_tag.as_deref(), Some("COPY 2"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_out_stream_callback_error_drains() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t TO STDOUT".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        write_message(&mut stream, &copy_data(b"abc"));
+        write_message(&mut stream, &copy_data(b"def"));
+        write_message(&mut stream, &copy_done());
+        command_response(&mut stream, "COPY 2", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let error = client
+        .copy_out_stream("COPY t TO STDOUT", |_| {
+            Err(ClientError::Protocol("consumer failed".to_owned()))
+        })
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Protocol(ref message) if message == "consumer failed"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn read_timeout_is_reported_as_timeout() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let mut client = connect_plain(port);
+    client
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let error = client.simple_query("SELECT 1").unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "got {error:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn socket_timeouts_can_be_set_and_cleared() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    client.set_read_timeout(None).unwrap();
+    client.set_write_timeout(None).unwrap();
+    let results = client.simple_query("SELECT 1").unwrap();
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
     client.close().unwrap();
     server.join().unwrap();
 }

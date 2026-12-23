@@ -69,6 +69,7 @@ fn scan() -> Plan {
         relation_name: "t".into(),
         relation_oid: relation_oid(),
         filter: None,
+        parallel_aware: false,
         schema: schema(),
         stats: stats(),
     })

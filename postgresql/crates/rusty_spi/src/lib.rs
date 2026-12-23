@@ -42,6 +42,7 @@ mod error;
 mod function;
 mod heap_store;
 mod infer;
+mod memory;
 mod session;
 mod state;
 

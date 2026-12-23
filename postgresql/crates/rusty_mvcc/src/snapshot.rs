@@ -156,6 +156,18 @@ impl Snapshot {
         &self.subxid_cache
     }
 
+    /// Returns `true` when both snapshots have identical contents and refer to
+    /// the same subtransaction store, so the registry can share one entry.
+    #[must_use]
+    pub fn is_shared_with(&self, other: &Self) -> bool {
+        self == other
+            && match (&self.subtrans, &other.subtrans) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+
     /// Replaces the current command id.
     pub fn set_curcid(&mut self, curcid: CommandId) {
         self.curcid = curcid;
@@ -491,6 +503,17 @@ mod tests {
         assert!(!snap.takes_effect_after(CommandId::from_u32(2)));
         assert!(snap.takes_effect_after(CommandId::from_u32(3)));
         assert!(snap.takes_effect_after(CommandId::from_u32(4)));
+    }
+
+    #[test]
+    fn identical_snapshots_are_shareable() {
+        let a = snapshot(10, 20, &[12], 1);
+        let b = snapshot(10, 20, &[12], 1);
+        let c = snapshot(10, 20, &[13], 1);
+        let d = snapshot(10, 21, &[12], 1);
+        assert!(a.is_shared_with(&b));
+        assert!(!a.is_shared_with(&c));
+        assert!(!a.is_shared_with(&d));
     }
 
     #[test]

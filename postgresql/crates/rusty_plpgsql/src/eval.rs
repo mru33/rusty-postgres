@@ -350,6 +350,7 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
         | ExprKind::FieldAccess { .. }
         | ExprKind::Default
         | ExprKind::JsonFunction(_)
+        | ExprKind::Error
         | ExprKind::JsonTable(_) => Err(unsupported()),
     }
 }

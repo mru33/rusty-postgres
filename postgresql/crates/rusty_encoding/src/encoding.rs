@@ -21,7 +21,10 @@
 
 use std::fmt;
 
-use crate::single_byte_tables::{ISO_8859_15_TO_UNICODE, KOI8R_TO_UNICODE, WIN1251_TO_UNICODE};
+use crate::single_byte_tables::{
+    ISO_8859_2_TO_UNICODE, ISO_8859_15_TO_UNICODE, KOI8R_TO_UNICODE, WIN1250_TO_UNICODE,
+    WIN1251_TO_UNICODE,
+};
 
 /// Size of PostgreSQL's `NameData` buffer, including the terminating NUL.
 pub const NAMEDATALEN: usize = 64;
@@ -40,8 +43,12 @@ pub enum Encoding {
     Win1252,
     /// Windows code page 1251 (Cyrillic).
     Win1251,
+    /// Windows code page 1250 (Central European).
+    Win1250,
     /// ISO 8859-15 (Latin-9), known to PostgreSQL as `LATIN9`.
     Iso885915,
+    /// ISO 8859-2 (Latin-2).
+    Latin2,
     /// KOI8-R (Cyrillic).
     Koi8R,
     /// The "no encoding" byte pass-through encoding.
@@ -65,7 +72,9 @@ impl Encoding {
             Self::Latin1 => "LATIN1",
             Self::Win1252 => "WIN1252",
             Self::Win1251 => "WIN1251",
+            Self::Win1250 => "WIN1250",
             Self::Iso885915 => "LATIN9",
+            Self::Latin2 => "LATIN2",
             Self::Koi8R => "KOI8R",
             Self::SqlAscii => "SQL_ASCII",
             Self::Ascii => "ASCII",
@@ -86,7 +95,9 @@ impl Encoding {
             "LATIN1" | "ISO88591" | "L1" | "CP819" => Ok(Self::Latin1),
             "WIN1252" | "CP1252" | "WINDOWS1252" => Ok(Self::Win1252),
             "WIN1251" | "CP1251" | "WINDOWS1251" => Ok(Self::Win1251),
+            "WIN1250" | "CP1250" | "WINDOWS1250" => Ok(Self::Win1250),
             "LATIN9" | "ISO885915" | "L9" => Ok(Self::Iso885915),
+            "LATIN2" | "ISO88592" | "L2" => Ok(Self::Latin2),
             "KOI8R" => Ok(Self::Koi8R),
             "SQLASCII" => Ok(Self::SqlAscii),
             "ASCII" | "USASCII" => Ok(Self::Ascii),
@@ -108,7 +119,9 @@ impl Encoding {
                 | Self::Latin1
                 | Self::Win1252
                 | Self::Win1251
+                | Self::Win1250
                 | Self::Iso885915
+                | Self::Latin2
                 | Self::Koi8R
                 | Self::SqlAscii
         )
@@ -249,7 +262,9 @@ pub fn convert_to_utf8(bytes: &[u8], from: Encoding) -> Result<String, EncodingE
         Encoding::Latin1 => Ok(bytes.iter().map(|&byte| char::from(byte)).collect()),
         Encoding::Win1252 => Ok(decode_with_table(bytes, &WIN1252_TO_UNICODE)),
         Encoding::Win1251 => Ok(decode_with_table(bytes, &WIN1251_TO_UNICODE)),
+        Encoding::Win1250 => Ok(decode_with_table(bytes, &WIN1250_TO_UNICODE)),
         Encoding::Iso885915 => Ok(decode_with_table(bytes, &ISO_8859_15_TO_UNICODE)),
+        Encoding::Latin2 => Ok(decode_with_table(bytes, &ISO_8859_2_TO_UNICODE)),
         Encoding::Koi8R => Ok(decode_with_table(bytes, &KOI8R_TO_UNICODE)),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
@@ -285,7 +300,9 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
         }
         Encoding::Win1252 => encode_with_table(text, &WIN1252_TO_UNICODE),
         Encoding::Win1251 => encode_with_table(text, &WIN1251_TO_UNICODE),
+        Encoding::Win1250 => encode_with_table(text, &WIN1250_TO_UNICODE),
         Encoding::Iso885915 => encode_with_table(text, &ISO_8859_15_TO_UNICODE),
+        Encoding::Latin2 => encode_with_table(text, &ISO_8859_2_TO_UNICODE),
         Encoding::Koi8R => encode_with_table(text, &KOI8R_TO_UNICODE),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
@@ -301,7 +318,9 @@ pub fn is_valid(bytes: &[u8], encoding: Encoding) -> bool {
         | Encoding::Latin1
         | Encoding::Win1252
         | Encoding::Win1251
+        | Encoding::Win1250
         | Encoding::Iso885915
+        | Encoding::Latin2
         | Encoding::Koi8R => true,
         Encoding::Ascii => bytes.iter().all(u8::is_ascii),
         Encoding::Unsupported(_) => false,
@@ -364,13 +383,15 @@ pub fn truncate_identifier(identifier: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn all_encodings() -> [Encoding; 9] {
+    fn all_encodings() -> [Encoding; 11] {
         [
             Encoding::Utf8,
             Encoding::Latin1,
             Encoding::Win1252,
             Encoding::Win1251,
+            Encoding::Win1250,
             Encoding::Iso885915,
+            Encoding::Latin2,
             Encoding::Koi8R,
             Encoding::SqlAscii,
             Encoding::Ascii,
@@ -501,6 +522,45 @@ mod tests {
                 "byte {byte:#04x}"
             );
         }
+    }
+
+    #[test]
+    fn latin2_and_win1250_roundtrip_every_byte() {
+        for encoding in [Encoding::Latin2, Encoding::Win1250] {
+            for byte in 0..=u8::MAX {
+                let text = convert_to_utf8(&[byte], encoding).unwrap();
+                assert_eq!(
+                    convert_from_utf8(&text, encoding).unwrap(),
+                    vec![byte],
+                    "{encoding} byte {byte:#04x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn central_european_aliases_resolve() {
+        for (name, expected) in [
+            ("LATIN2", Encoding::Latin2),
+            ("iso-8859-2", Encoding::Latin2),
+            ("l2", Encoding::Latin2),
+            ("WIN1250", Encoding::Win1250),
+            ("cp1250", Encoding::Win1250),
+            ("windows-1250", Encoding::Win1250),
+        ] {
+            assert_eq!(Encoding::from_name(name).unwrap(), expected, "{name}");
+        }
+        assert_eq!(Encoding::Latin2.name(), "LATIN2");
+        assert_eq!(Encoding::Win1250.name(), "WIN1250");
+    }
+
+    #[test]
+    fn central_european_characters_decode() {
+        assert_eq!(convert_to_utf8(&[0xB3], Encoding::Latin2).unwrap(), "ł");
+        assert_eq!(convert_to_utf8(&[0x8E], Encoding::Win1250).unwrap(), "Ž");
+        assert_eq!(convert_to_utf8(&[0x8A], Encoding::Win1250).unwrap(), "Š");
+        let bytes = convert_from_utf8("Łódź", Encoding::Latin2).unwrap();
+        assert_eq!(convert_to_utf8(&bytes, Encoding::Latin2).unwrap(), "Łódź");
     }
 
     #[test]

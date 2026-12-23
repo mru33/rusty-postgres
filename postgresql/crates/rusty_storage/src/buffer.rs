@@ -162,6 +162,94 @@ impl PrefetchPolicy {
     }
 }
 
+/// Counters for read-ahead requests served by the buffer pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrefetchStats {
+    /// Requests whose page was already resident.
+    pub hits: u64,
+    /// Requests that had to load a page.
+    pub misses: u64,
+    /// Pages actually loaded by read-ahead.
+    pub loaded: u64,
+}
+
+/// NUMA memory placement requested for shard allocations.
+///
+/// The default is [`NumaPolicy::Local`], meaning each allocation is served from
+/// the node running the allocating thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumaPolicy {
+    /// Allocate on the node running the thread.
+    #[default]
+    Local,
+    /// Round-robin across allowed nodes.
+    Interleave,
+    /// Prefer one node, falling back when it is full.
+    Preferred(u32),
+    /// Restrict allocations to one node.
+    Bind(u32),
+}
+
+impl NumaPolicy {
+    fn to_sys(self) -> rusty_sys::Mempolicy {
+        match self {
+            Self::Local => rusty_sys::Mempolicy::Local,
+            Self::Interleave => rusty_sys::Mempolicy::Interleave,
+            Self::Preferred(node) => rusty_sys::Mempolicy::Preferred(node),
+            Self::Bind(node) => rusty_sys::Mempolicy::Bind(node),
+        }
+    }
+}
+
+/// Optional NUMA placement for the shards of a [`BufferPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NumaConfig {
+    /// Whether to change the allocating thread's memory policy.
+    pub enabled: bool,
+    /// Policy applied while each shard is allocated.
+    pub policy: NumaPolicy,
+    /// Whether to pin the allocating thread to one CPU first.
+    pub pin_cpu: bool,
+}
+
+/// Outcome of the NUMA request for one shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumaOutcome {
+    /// Default local allocation; no policy was requested.
+    Local,
+    /// The requested policy and affinity were applied.
+    Applied,
+    /// NUMA placement was unavailable; the shard was allocated normally.
+    Unavailable,
+}
+
+/// Per-shard NUMA outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NumaReport {
+    /// One outcome per shard, in shard order.
+    pub per_shard: Vec<NumaOutcome>,
+}
+
+impl NumaReport {
+    /// Returns how many shards used the requested policy.
+    #[must_use]
+    pub fn applied(&self) -> usize {
+        self.per_shard
+            .iter()
+            .filter(|outcome| **outcome == NumaOutcome::Applied)
+            .count()
+    }
+
+    /// Returns how many shards fell back because NUMA was unavailable.
+    #[must_use]
+    pub fn unavailable(&self) -> usize {
+        self.per_shard
+            .iter()
+            .filter(|outcome| **outcome == NumaOutcome::Unavailable)
+            .count()
+    }
+}
+
 /// Result of one memory-advice request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryAdviceOutcome {
@@ -183,6 +271,19 @@ pub struct MemoryAdviceReport {
     pub huge_pages: MemoryAdviceOutcome,
     /// Prefault request outcome.
     pub prefault: MemoryAdviceOutcome,
+}
+
+/// Applies a NUMA memory policy to an existing byte region with `mbind`.
+///
+/// The kernel only places pages fully covered by `region`; callers that need a
+/// strict failure use [`rusty_sys::MPOL_MF_STRICT`], which this helper passes.
+///
+/// # Errors
+///
+/// Returns the kernel's error, for example when NUMA is unavailable or the
+/// calling process lacks permission.
+pub fn mbind_region(region: &mut [u8], policy: NumaPolicy) -> std::io::Result<()> {
+    rusty_sys::mbind(region, policy.to_sys(), rusty_sys::MPOL_MF_STRICT)
 }
 
 fn apply_memory_advice(
@@ -314,6 +415,61 @@ struct Shard {
     inner: Latch<ShardInner>,
 }
 
+fn allocate_shard(slots: usize, numa: NumaConfig) -> (Shard, NumaOutcome) {
+    if !numa.enabled {
+        return (
+            Shard {
+                inner: Latch::new(ShardInner::new(slots)),
+            },
+            NumaOutcome::Local,
+        );
+    }
+
+    let original_policy = rusty_sys::get_mempolicy().ok();
+    let original_affinity = rusty_sys::get_affinity().ok();
+    let mut applied = true;
+
+    if numa.pin_cpu {
+        match original_affinity.as_ref().and_then(|set| set.iter().next()) {
+            Some(cpu) => {
+                let mut single = rusty_sys::CpuSet::empty();
+                single.insert(cpu);
+                if rusty_sys::set_affinity(&single).is_err() {
+                    applied = false;
+                }
+            }
+            None => applied = false,
+        }
+    }
+
+    match original_policy {
+        Some(_) => {
+            if applied && rusty_sys::set_mempolicy(numa.policy.to_sys()).is_err() {
+                applied = false;
+            }
+        }
+        None => applied = false,
+    }
+
+    let shard = Shard {
+        inner: Latch::new(ShardInner::new(slots)),
+    };
+
+    if let Some(policy) = original_policy {
+        let _ = rusty_sys::set_mempolicy(policy);
+    }
+    if let Some(affinity) = original_affinity {
+        let _ = rusty_sys::set_affinity(&affinity);
+    }
+
+    let outcome = if applied {
+        NumaOutcome::Applied
+    } else {
+        NumaOutcome::Unavailable
+    };
+    (shard, outcome)
+}
+
 /// Result of a [`BufferPool::checkpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -333,13 +489,16 @@ pub struct BufferPool {
     capacity: usize,
     config: BufferPoolConfig,
     memory_advice: MemoryAdviceReport,
+    numa_report: NumaReport,
     wal: Option<WalWriterHandle>,
     failpoint: Latch<Option<Arc<dyn Failpoint>>>,
     last_checkpoint: Latch<Option<Checkpoint>>,
     checksums: Latch<Checksums>,
     codec: Latch<Option<PageCodec>>,
     prefetch_policy: Latch<PrefetchPolicy>,
+    prefetch_depth: Latch<usize>,
     prefetch_requests: Latch<VecDeque<BufferTag>>,
+    prefetch_stats: Latch<PrefetchStats>,
 }
 
 impl BufferPool {
@@ -360,6 +519,17 @@ impl BufferPool {
     /// divide their capacity, and every shard receives at least one slot.
     #[must_use]
     pub fn with_config(capacity: usize, config: BufferPoolConfig) -> Self {
+        Self::with_numa_config(capacity, config, NumaConfig::default())
+    }
+
+    /// Creates a pool with explicit memory options and per-shard NUMA placement.
+    ///
+    /// The default [`NumaConfig`] leaves allocation local to the creating
+    /// thread. When NUMA placement is enabled but the kernel rejects it, the
+    /// shard is allocated normally and the outcome is reported in
+    /// [`numa_report`](Self::numa_report).
+    #[must_use]
+    pub fn with_numa_config(capacity: usize, config: BufferPoolConfig, numa: NumaConfig) -> Self {
         let shard_count = capacity.next_power_of_two();
         let mut slot_counts = vec![0usize; shard_count];
         if capacity > 0 {
@@ -377,12 +547,13 @@ impl BufferPool {
                 extra -= 1;
             }
         }
-        let shards = slot_counts
-            .into_iter()
-            .map(|slots| Shard {
-                inner: Latch::new(ShardInner::new(slots)),
-            })
-            .collect();
+        let mut shards = Vec::with_capacity(shard_count);
+        let mut outcomes = Vec::with_capacity(shard_count);
+        for slots in slot_counts {
+            let (shard, outcome) = allocate_shard(slots, numa);
+            shards.push(shard);
+            outcomes.push(outcome);
+        }
         let memory_advice = apply_memory_advice(config, None);
         Self {
             shards,
@@ -390,13 +561,18 @@ impl BufferPool {
             capacity,
             config,
             memory_advice,
+            numa_report: NumaReport {
+                per_shard: outcomes,
+            },
             wal: None,
             failpoint: Latch::new(None),
             last_checkpoint: Latch::new(None),
             checksums: Latch::new(Checksums::Off),
             codec: Latch::new(None),
             prefetch_policy: Latch::new(PrefetchPolicy::Off),
+            prefetch_depth: Latch::new(0),
             prefetch_requests: Latch::new(VecDeque::new()),
+            prefetch_stats: Latch::new(PrefetchStats::default()),
         }
     }
 
@@ -445,6 +621,41 @@ impl BufferPool {
         *self.prefetch_policy.read()
     }
 
+    /// Overrides the read-ahead window in blocks.
+    ///
+    /// A depth of zero uses the current policy's natural lookahead.
+    pub fn set_prefetch_depth(&self, depth: usize) {
+        *self.prefetch_depth.write() = depth;
+    }
+
+    /// Returns the configured read-ahead window override.
+    #[must_use]
+    pub fn prefetch_depth(&self) -> usize {
+        *self.prefetch_depth.read()
+    }
+
+    /// Returns the effective read-ahead window.
+    #[must_use]
+    pub fn effective_prefetch_depth(&self) -> usize {
+        let configured = self.prefetch_depth();
+        if configured == 0 {
+            self.prefetch_policy().lookahead()
+        } else {
+            configured
+        }
+    }
+
+    /// Returns the read-ahead hit/miss counters.
+    #[must_use]
+    pub fn prefetch_stats(&self) -> PrefetchStats {
+        *self.prefetch_stats.read()
+    }
+
+    /// Resets the read-ahead hit/miss counters.
+    pub fn reset_prefetch_stats(&self) {
+        *self.prefetch_stats.write() = PrefetchStats::default();
+    }
+
     /// Returns the recorded read-ahead requests, oldest first.
     #[must_use]
     pub fn prefetch_requests(&self) -> Vec<BufferTag> {
@@ -472,6 +683,12 @@ impl BufferPool {
     #[must_use]
     pub fn memory_advice(&self) -> MemoryAdviceReport {
         self.memory_advice
+    }
+
+    /// Returns the per-shard NUMA outcomes recorded at construction.
+    #[must_use]
+    pub fn numa_report(&self) -> &NumaReport {
+        &self.numa_report
     }
 
     /// Returns the durable WAL LSN, or zero without a WAL.
@@ -685,7 +902,7 @@ impl BufferPool {
     }
 
     fn note_prefetch(&self, tag: BufferTag) {
-        let lookahead = self.prefetch_policy().lookahead();
+        let lookahead = self.effective_prefetch_depth();
         if lookahead == 0 {
             return;
         }
@@ -717,10 +934,16 @@ impl BufferPool {
         let mut loaded = 0;
         for tag in requests {
             if self.contains(tag) {
+                self.prefetch_stats.write().hits += 1;
                 continue;
             }
             let id = self.read_inner(tag, &mut loader, false)?;
             self.unpin(id)?;
+            {
+                let mut stats = self.prefetch_stats.write();
+                stats.misses += 1;
+                stats.loaded += 1;
+            }
             loaded += 1;
         }
         Ok(loaded)
@@ -744,6 +967,7 @@ impl BufferPool {
         let mut loaded = 0;
         for tag in requests {
             if self.contains(tag) {
+                self.prefetch_stats.write().hits += 1;
                 continue;
             }
             let id = self.read_inner(
@@ -756,6 +980,11 @@ impl BufferPool {
                 false,
             )?;
             self.unpin(id)?;
+            {
+                let mut stats = self.prefetch_stats.write();
+                stats.misses += 1;
+                stats.loaded += 1;
+            }
             loaded += 1;
         }
         Ok(loaded)
@@ -1314,16 +1543,19 @@ fn prepare_wal(
 mod tests {
     use super::{
         BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checksums, MemoryAdviceOutcome,
-        PrefetchPolicy, Shard, USAGE_MAX, apply_memory_advice,
+        NumaConfig, NumaOutcome, NumaPolicy, PrefetchPolicy, PrefetchStats, Shard, USAGE_MAX,
+        apply_memory_advice,
     };
     use crate::async_io::AsyncIo;
     use crate::error::StorageError;
+    use crate::failpoint::{Failpoint, FailpointKind};
     use crate::page::{Page, PageCodec};
     use crate::smgr::{CacheAdvice, RelationFile};
     use crate::test_support::TempDir;
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn tag(block: u32) -> BufferTag {
         BufferTag::new(1, block)
@@ -2067,5 +2299,119 @@ mod tests {
             }
         });
         assert!(pool.stats().writes >= (THREADS as u64) * u64::from(ITERATIONS));
+    }
+
+    #[test]
+    fn numa_default_is_local_allocation() {
+        let pool = BufferPool::new(4);
+        let report = pool.numa_report();
+        assert_eq!(report.per_shard.len(), pool.shard_count());
+        assert!(
+            report
+                .per_shard
+                .iter()
+                .all(|outcome| *outcome == NumaOutcome::Local)
+        );
+        assert_eq!(report.applied(), 0);
+        assert_eq!(report.unavailable(), 0);
+    }
+
+    #[test]
+    fn numa_unavailable_policy_falls_back() {
+        let numa = NumaConfig {
+            enabled: true,
+            policy: NumaPolicy::Bind(9999),
+            pin_cpu: false,
+        };
+        let pool = BufferPool::with_numa_config(4, BufferPoolConfig::default(), numa);
+        assert_eq!(pool.numa_report().unavailable(), pool.shard_count());
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.resident_count(), 1);
+    }
+
+    #[test]
+    fn prefetch_depth_overrides_the_policy_window() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        assert_eq!(pool.effective_prefetch_depth(), 1);
+        pool.set_prefetch_depth(3);
+        assert_eq!(pool.prefetch_depth(), 3);
+        assert_eq!(pool.effective_prefetch_depth(), 3);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.prefetch_requests(), vec![tag(1), tag(2), tag(3)]);
+    }
+
+    #[test]
+    fn prefetch_stats_account_for_hits_and_misses() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        let id = pool.read(tag(1), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.prefetch_requests(), vec![tag(1), tag(2)]);
+
+        assert_eq!(pool.read_ahead(load).unwrap(), 1);
+        assert_eq!(
+            pool.prefetch_stats(),
+            PrefetchStats {
+                hits: 1,
+                misses: 1,
+                loaded: 1,
+            }
+        );
+        pool.reset_prefetch_stats();
+        assert_eq!(pool.prefetch_stats(), PrefetchStats::default());
+    }
+
+    #[derive(Debug)]
+    struct PinCheck {
+        pool: Arc<BufferPool>,
+        id: super::BufferId,
+        seen: Arc<AtomicBool>,
+    }
+
+    impl Failpoint for PinCheck {
+        fn hit(&self, kind: FailpointKind) -> Result<(), StorageError> {
+            if kind == FailpointKind::DuringDataWrite {
+                assert!(self.pool.pin_count(self.id).unwrap() >= 1);
+                self.seen.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn async_flush_keeps_the_page_pinned_during_io() {
+        let pool = Arc::new(BufferPool::new(4));
+        let id = pool.write(tag(0), dirty_page(1)).unwrap();
+        pool.unpin(id).unwrap();
+        let seen = Arc::new(AtomicBool::new(false));
+        pool.set_failpoint(Some(Arc::new(PinCheck {
+            pool: Arc::clone(&pool),
+            id,
+            seen: Arc::clone(&seen),
+        })));
+
+        let dir = TempDir::new("async_pin");
+        let mut relation = RelationFile::create(dir.join("rel")).unwrap();
+        let mut io = AsyncIo::new(8);
+        assert_eq!(pool.flush_async(&mut relation, &mut io).unwrap(), 1);
+        assert!(seen.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn prefetch_request_queue_is_bounded() {
+        let pool = BufferPool::new(8);
+        pool.set_prefetch_policy(PrefetchPolicy::WillNeed);
+        for block in 0..5_000u32 {
+            let id = pool.read(tag(block), load).unwrap();
+            pool.unpin(id).unwrap();
+        }
+        let requests = pool.prefetch_requests();
+        assert_eq!(requests.len(), 4096);
+        assert_eq!(requests.last(), Some(&tag(5_000)));
     }
 }

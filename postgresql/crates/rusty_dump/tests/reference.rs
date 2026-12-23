@@ -123,6 +123,39 @@ fn schema_lines(catalog: &Catalog, options: &RenderOptions) -> Vec<String> {
 
 #[test]
 #[ignore = "requires RUSTY_REF_DSN pointing at the PostgreSQL reference"]
+fn dumpall_globals_from_reference() {
+    let Ok(dsn) = std::env::var("RUSTY_REF_DSN") else {
+        eprintln!("RUSTY_REF_DSN is not set; skipping");
+        return;
+    };
+    let options = parse_dsn(&dsn);
+    let port = options.port.to_string();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pg_dumpall"));
+    command.args([
+        "-h",
+        &options.host,
+        "-p",
+        &port,
+        "-U",
+        &options.user,
+        "--globals-only",
+    ]);
+    if let Some(password) = &options.password {
+        command.env("PGPASSWORD", password);
+    }
+    let output = command.output().expect("run pg_dumpall");
+    assert!(
+        output.status.success(),
+        "pg_dumpall failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("CREATE ROLE"));
+    assert!(text.contains("ALTER DATABASE"));
+}
+
+#[test]
+#[ignore = "requires RUSTY_REF_DSN pointing at the PostgreSQL reference"]
 fn dump_restore_dump_matches() {
     let Ok(dsn) = std::env::var("RUSTY_REF_DSN") else {
         eprintln!("RUSTY_REF_DSN is not set; skipping");

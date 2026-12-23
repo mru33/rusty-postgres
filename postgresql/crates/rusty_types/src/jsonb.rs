@@ -419,6 +419,30 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
         Datum::TsQuery(value) => JsonValue::String(value.to_string()),
         Datum::Money(value) => JsonValue::Number(value.to_numeric().to_string()),
         Datum::Xml(value) => JsonValue::String(value.to_string()),
+        Datum::Tid(value) => JsonValue::String(value.to_string()),
+        Datum::Xid(value) => JsonValue::Number(value.0.to_string()),
+        Datum::Xid8(value) => JsonValue::Number(value.0.to_string()),
+        Datum::Cid(value) => JsonValue::Number(value.0.to_string()),
+        Datum::OidVector(value) => JsonValue::Array(
+            value
+                .0
+                .iter()
+                .map(|oid| JsonValue::Number(oid.to_string()))
+                .collect(),
+        ),
+        Datum::Int2Vector(value) => JsonValue::Array(
+            value
+                .0
+                .iter()
+                .map(|item| JsonValue::Number(item.to_string()))
+                .collect(),
+        ),
+        Datum::PgLsn(value) => JsonValue::String(value.to_string()),
+        Datum::RegClass(value) => JsonValue::Number(value.0.to_string()),
+        Datum::RegType(value) => JsonValue::Number(value.0.to_string()),
+        Datum::RegProc(value) => JsonValue::Number(value.0.to_string()),
+        Datum::RegNamespace(value) => JsonValue::Number(value.0.to_string()),
+        Datum::RegRole(value) => JsonValue::Number(value.0.to_string()),
     };
     Jsonb::from_value(value)
 }

@@ -19,8 +19,14 @@
 //!   locale-specific variants and full Unicode case folding.
 //!
 //! Comparisons use Unicode code points or case-folded forms. No Unicode
-//! normalization (NFC/NFD) is performed, so canonically equivalent strings
-//! that differ in composition are not treated as equal.
+//! normalization (NFC/NFD) is performed implicitly, so canonically equivalent
+//! strings that differ in composition are not treated as equal unless an
+//! opt-in normalization wrapper such as [`Normalized`] is used.
+//!
+//! PostgreSQL's default collation is the database locale. Locale-backed
+//! comparisons are available through [`LibcCollation`] (backed by
+//! `rusty_sys`), while [`C`] remains the deterministic default here: it gives
+//! the same ordering on every system and does not depend on installed locales.
 //!
 //! ```
 //! use rusty_encoding::{Encoding, convert_from_utf8, convert_to_utf8};
@@ -41,6 +47,7 @@ mod like;
 mod normalization;
 mod normalization_tables;
 mod single_byte_tables;
+mod text;
 
 pub use case::{
     CaseLocale, case_fold, case_fold_eq, case_fold_normalized, initcap, lower, lower_in, upper,
@@ -57,3 +64,7 @@ pub use encoding::{
 };
 pub use like::{like, like_escape};
 pub use normalization::{NormalizationForm, Normalizer, is_normalized, normalize, normalize_eq};
+pub use text::{
+    damerau_levenshtein, difference, levenshtein, levenshtein_ins_del, levenshtein_with_costs,
+    show_trgm, similarity, soundex, to_ascii, unaccent, word_similarity,
+};

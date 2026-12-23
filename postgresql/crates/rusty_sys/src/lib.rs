@@ -30,7 +30,11 @@ mod dir;
 #[cfg(target_os = "linux")]
 mod io_uring;
 #[cfg(target_os = "linux")]
+mod locale;
+#[cfg(target_os = "linux")]
 mod proc;
+#[cfg(target_os = "linux")]
+mod process;
 #[cfg(target_os = "linux")]
 mod transfer;
 
@@ -56,7 +60,11 @@ pub use dir::*;
 #[cfg(target_os = "linux")]
 pub use io_uring::*;
 #[cfg(target_os = "linux")]
+pub use locale::*;
+#[cfg(target_os = "linux")]
 pub use proc::*;
+#[cfg(target_os = "linux")]
+pub use process::*;
 #[cfg(target_os = "linux")]
 pub use transfer::*;
 

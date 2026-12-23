@@ -67,6 +67,7 @@ mod gin;
 mod gin_opclass;
 mod gist;
 mod hash;
+mod hash_wal;
 mod index;
 mod key;
 mod layout;
@@ -89,7 +90,8 @@ pub use error::IndexError;
 pub use gin::{GinBitmap, GinIndex, GinQuery};
 pub use gin_opclass::{ArrayOps, GinOpClass, JsonbOps, TextOps};
 pub use gist::{GistIndex, GistMatch, OpClass, RangeKey, RangeOp, RangeOpClass, range_query};
-pub use hash::HashIndex;
+pub use hash::{HashIndex, HashIter};
+pub use hash_wal::{HASH_RMID, HashRedo, HashWal};
 pub use index::{BTreeIndex, BuildState, IndexOnlyEntry, MAX_KEY_SIZE, PayloadEntry, RangeIter};
 pub use key::{KeyComparator, OrdComparator};
 pub use pageinspect::{

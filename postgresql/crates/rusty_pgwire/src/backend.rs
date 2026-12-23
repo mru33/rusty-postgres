@@ -138,6 +138,8 @@ pub struct ErrorFields {
     pub column_name: Option<String>,
     /// Data type name (`'d'`).
     pub type_name: Option<String>,
+    /// Constraint name (`'n'`).
+    pub constraint_name: Option<String>,
 }
 
 impl ErrorFields {
@@ -220,6 +222,12 @@ impl ErrorFields {
         self.type_name = Some(type_name.into());
         self
     }
+
+    /// Sets the constraint name.
+    pub fn with_constraint_name(mut self, constraint: impl Into<String>) -> Self {
+        self.constraint_name = Some(constraint.into());
+        self
+    }
 }
 
 fn encode_error_fields(fields: &ErrorFields) -> Vec<u8> {
@@ -266,6 +274,10 @@ fn encode_error_fields(fields: &ErrorFields) -> Vec<u8> {
     }
     if let Some(value) = &fields.type_name {
         payload.push(b'd');
+        push_cstr(&mut payload, value);
+    }
+    if let Some(value) = &fields.constraint_name {
+        payload.push(b'n');
         push_cstr(&mut payload, value);
     }
     payload.push(0);

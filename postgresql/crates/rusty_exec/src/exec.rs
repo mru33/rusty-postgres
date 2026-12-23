@@ -11,12 +11,14 @@ use rusty_catalog::Oid;
 use rusty_funcs::Registry;
 use rusty_mvcc::{CommandId, Snapshot, TransactionId};
 use rusty_planner::plan::{HashJoin, Plan, PlanColumn};
-use rusty_planner::query::{Expr, Var};
+use rusty_planner::query::{Expr, SortGroupClause, Var};
 use rusty_types::datum::Datum;
+use rusty_types::oid::OID_BOOL;
 
 use crate::error::ExecError;
 use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
 use crate::index::IndexProvider;
+use crate::lock::{InMemoryLockManager, LockManager, LockMode, LockWaitPolicy};
 use crate::metrics::{AnalyzedPlan, NodeMetrics};
 use crate::operators;
 use crate::operators::aggregate::{Aggregator, AggregatorConfig};
@@ -202,6 +204,7 @@ pub struct Executor {
     registry: Rc<Registry>,
     config: ExecConfig,
     params: Vec<Datum>,
+    lock_manager: Rc<RefCell<dyn LockManager>>,
 }
 
 impl Executor {
@@ -222,6 +225,7 @@ impl Executor {
             registry: Rc::new(Registry::bootstrap()),
             config,
             params: Vec::new(),
+            lock_manager: Rc::new(RefCell::new(InMemoryLockManager::new())),
         }
     }
 
@@ -480,6 +484,43 @@ impl Executor {
         Ok(batches)
     }
 
+    /// Builds `LIMIT n WITH TIES` over a sorted input.
+    ///
+    /// The first `n` rows are kept plus every row whose sort key peers with
+    /// the last kept row. The input must already be ordered by `keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when `input` or a key expression cannot be
+    /// compiled.
+    pub fn limit_with_ties(
+        &self,
+        input: &Plan,
+        limit: usize,
+        keys: &[SortGroupClause],
+    ) -> Result<Box<dyn ExecNode>, ExecError> {
+        self.compiler().compile_limit_with_ties(input, limit, keys)
+    }
+
+    /// Runs [`Executor::limit_with_ties`] and collects its batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised.
+    pub fn execute_limit_with_ties(
+        &self,
+        input: &Plan,
+        limit: usize,
+        keys: &[SortGroupClause],
+    ) -> Result<Vec<Batch>, ExecError> {
+        let mut node = self.limit_with_ties(input, limit, keys)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
     /// Builds a gather node that runs `inputs` sequentially over their batches.
     ///
     /// The output schema is the first input's schema.
@@ -513,17 +554,68 @@ impl Executor {
         Ok(batches)
     }
 
-    /// Builds the row-locking stub for `FOR UPDATE`.
-    ///
-    /// The returned node reports [`ExecError::Unsupported`] (SQLSTATE
-    /// `0A000`) because row locking needs heap integration.
+    /// Registers the lock manager used by [`Executor::lock_rows_with`].
+    pub fn register_lock_manager(&mut self, manager: impl LockManager + 'static) {
+        self.lock_manager = Rc::new(RefCell::new(manager));
+    }
+
+    /// Builds a `FOR UPDATE NOWAIT` lock-rows operator.
     ///
     /// # Errors
     ///
     /// Returns [`ExecError`] when `input` cannot be compiled.
     pub fn lock_rows(&self, input: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
-        let compiler = self.compiler();
-        operators::misc::lock_rows(&compiler, input)
+        self.lock_rows_with(input, LockMode::Update, LockWaitPolicy::NoWait, 1)
+    }
+
+    /// Builds a lock-rows operator with an explicit mode, wait policy and
+    /// transaction id.
+    ///
+    /// Rows are locked in input order, each identified by its ordinal tuple
+    /// id. `SKIP LOCKED` drops rows whose lock is held; `NOWAIT` reports
+    /// [`ExecError::LockNotAvailable`]; `Block` waits until the holder
+    /// releases the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when `input` cannot be compiled.
+    pub fn lock_rows_with(
+        &self,
+        input: &Plan,
+        mode: LockMode,
+        wait: LockWaitPolicy,
+        xid: u32,
+    ) -> Result<Box<dyn ExecNode>, ExecError> {
+        let schema = input.schema().to_vec();
+        let compiled = self.compiler().compile_plan(input)?;
+        Ok(Box::new(operators::lock::LockRowsNode::new(
+            schema,
+            compiled,
+            Rc::clone(&self.lock_manager),
+            mode,
+            wait,
+            xid,
+        )))
+    }
+
+    /// Runs [`Executor::lock_rows_with`] and collects its batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised.
+    pub fn execute_lock_rows_with(
+        &self,
+        input: &Plan,
+        mode: LockMode,
+        wait: LockWaitPolicy,
+        xid: u32,
+    ) -> Result<Vec<Batch>, ExecError> {
+        let mut node = self.lock_rows_with(input, mode, wait, xid)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        Ok(batches)
     }
 }
 
@@ -560,10 +652,20 @@ impl Compiler<'_> {
     /// metrics collection is enabled, in an instrumentation node.
     pub fn compile_plan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
         self.check_cancel()?;
-        let metric = self
-            .metrics
-            .as_ref()
-            .map(|collector| collector.begin(plan.node_name()));
+        let metric = match &self.metrics {
+            Some(collector) => {
+                let metric = collector.begin(plan.node_name());
+                {
+                    let mut entry = metric.borrow_mut();
+                    entry.estimated_rows = plan.rows();
+                    entry.estimated_width = plan.width();
+                    entry.startup_cost = plan.startup_cost();
+                    entry.total_cost = plan.total_cost();
+                }
+                Some(metric)
+            }
+            None => None,
+        };
         let result = self.compile_plan_inner(plan);
         if let Some(collector) = &self.metrics {
             collector.end();
@@ -593,6 +695,57 @@ impl Compiler<'_> {
             Plan::IndexOnlyScan(node) => operators::index::compile_index_only_scan(self, node),
             Plan::BitmapIndexScan(node) => operators::index::compile_bitmap_index_scan(self, node),
             Plan::BitmapHeapScan(node) => operators::index::compile_bitmap_heap_scan(self, node),
+            Plan::MergeJoin(node) => {
+                let mut arguments: Vec<Expr> = node
+                    .merge_clauses
+                    .iter()
+                    .map(|(left, right)| Expr::Op {
+                        op: rusty_planner::query::OpKind::Eq,
+                        left: Box::new(left.clone()),
+                        right: Box::new(right.clone()),
+                        result_type: OID_BOOL,
+                    })
+                    .collect();
+                if let Some(filter) = &node.join_filter {
+                    arguments.push(filter.clone());
+                }
+                let condition = match arguments.len() {
+                    0 => None,
+                    1 => arguments.pop(),
+                    _ => Some(Expr::Bool {
+                        op: rusty_planner::query::BoolOp::And,
+                        args: arguments,
+                    }),
+                };
+                let nested = rusty_planner::plan::NestedLoopJoin {
+                    left: node.left.clone(),
+                    right: node.right.clone(),
+                    join_type: node.join_type,
+                    condition,
+                    schema: node.schema.clone(),
+                    stats: node.stats,
+                };
+                operators::join::compile_nested_loop(self, &nested)
+            }
+            Plan::Gather(node) => {
+                let config = ExecConfig {
+                    parallel_workers: node.workers.max(self.config.parallel_workers),
+                    ..self.config.clone()
+                };
+                let child = Compiler {
+                    providers: self.providers,
+                    sinks: self.sinks,
+                    indexes: self.indexes,
+                    registry: Rc::clone(&self.registry),
+                    config: &config,
+                    params: self.params,
+                    subqueries: None,
+                    outer_bindings: self.outer_bindings,
+                    cancel: self.cancel.clone(),
+                    metrics: self.metrics.clone(),
+                };
+                child.compile_plan(&node.input)
+            }
             Plan::SubqueryScan(node) => operators::misc::compile_subquery_scan(self, node),
             Plan::Unique(node) => operators::misc::compile_unique(self, node),
             Plan::SetOp(node) => operators::misc::compile_setop(self, node),
@@ -743,6 +896,16 @@ impl Compiler<'_> {
         operators::window::compile(self, input, windows)
     }
 
+    /// Compiles `LIMIT n WITH TIES` over a sorted input.
+    pub fn compile_limit_with_ties(
+        &self,
+        input: &Plan,
+        limit: usize,
+        keys: &[SortGroupClause],
+    ) -> Result<Box<dyn ExecNode>, ExecError> {
+        operators::limit::compile_with_ties(self, input, limit, keys)
+    }
+
     /// Returns the configured batch size, at least 1.
     pub fn batch_size(&self) -> usize {
         self.config.batch_size.max(1)
@@ -799,6 +962,8 @@ impl Compiler<'_> {
             Plan::IndexOnlyScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
             Plan::BitmapIndexScan(_) => Ok(Layout::empty()),
             Plan::BitmapHeapScan(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::MergeJoin(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::Gather(node) => self.layout_of(&node.input),
             Plan::SubqueryScan(node) => {
                 let hints: Vec<&Expr> = node.filter.iter().collect();
                 Ok(Layout::from_scan(rte_hint(&hints), &node.schema))

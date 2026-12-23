@@ -5,12 +5,12 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusty_crypto::{Certificate, Sha256, ct_eq, hmac_sha256, parse_certificate, random_array};
+use rusty_crypto::{Certificate, Sha256, Sha384, ct_eq, parse_certificate, random_array};
 
 use crate::certificate::{
     certificate_verify_content, distinguished_name_common_names, encode_distinguished_name,
-    parse_ca_bundle, verify_certificate_verify, verify_client_certificate,
-    verify_server_certificate,
+    parse_ca_bundle, verify_certificate_verify, verify_client_certificate_with_crl,
+    verify_server_certificate_with_crl,
 };
 use crate::crypto_provider::{CryptoProvider, default_provider, select_cipher_suite};
 use crate::error::TlsError;
@@ -22,9 +22,11 @@ use crate::handshake::{
     MESSAGE_FINISHED, MESSAGE_KEY_UPDATE, MESSAGE_NEW_SESSION_TICKET, MESSAGE_SERVER_HELLO,
     NewSessionTicket, PskIdentity, ServerHello, TLS13_VERSION, X25519_GROUP,
 };
+use crate::hash::HashProvider;
 use crate::identity::{CertificateKey, ServerIdentity};
 use crate::keyschedule::{
-    KeySchedule, TrafficSecret, finished_verify_data, hkdf_expand_label, verify_finished,
+    KeySchedule, TrafficSecret, finished_verify_data_with, hkdf_expand_label_with,
+    verify_finished_with,
 };
 use crate::private_key::PrivateKey;
 use crate::record::{
@@ -50,21 +52,61 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 /// HelloRetryRequest.
 const MESSAGE_HASH: u8 = 254;
 
-/// Running SHA-256 transcript of the handshake messages.
+/// Streaming transcript hash for either supported digest.
 #[derive(Clone)]
-struct Transcript(Sha256);
+enum TranscriptState {
+    Sha256(Sha256),
+    Sha384(Sha384),
+}
 
-impl Transcript {
-    fn new() -> Self {
-        Self(Sha256::new())
+impl TranscriptState {
+    fn new(hash: &dyn HashProvider) -> Self {
+        match hash.hash_len() {
+            48 => Self::Sha384(Sha384::new()),
+            _ => Self::Sha256(Sha256::new()),
+        }
     }
 
     fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
+        match self {
+            Self::Sha256(hasher) => {
+                hasher.update(data);
+            }
+            Self::Sha384(hasher) => {
+                hasher.update(data);
+            }
+        }
     }
 
-    fn hash(&self) -> [u8; 32] {
-        self.0.clone().finalize()
+    fn finalize(self) -> Vec<u8> {
+        match self {
+            Self::Sha256(hasher) => hasher.finalize().to_vec(),
+            Self::Sha384(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+/// Running transcript of the handshake messages.
+#[derive(Clone)]
+struct Transcript {
+    hash: &'static dyn HashProvider,
+    state: TranscriptState,
+}
+
+impl Transcript {
+    fn new(hash: &'static dyn HashProvider) -> Self {
+        Self {
+            hash,
+            state: TranscriptState::new(hash),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.state.update(data);
+    }
+
+    fn hash(&self) -> Vec<u8> {
+        self.state.clone().finalize()
     }
 
     /// Replace the transcript with the HelloRetryRequest message-hash form:
@@ -72,8 +114,8 @@ impl Transcript {
     /// synthetic handshake message carrying the hash of ClientHello1.
     fn rollover(&mut self, hello_retry_request: &[u8]) {
         let client_hello_hash = self.hash();
-        self.0 = Sha256::new();
-        self.update(&[MESSAGE_HASH, 0, 0, 32]);
+        self.state = TranscriptState::new(self.hash);
+        self.update(&[MESSAGE_HASH, 0, 0, self.hash.hash_len() as u8]);
         self.update(&client_hello_hash);
         self.update(hello_retry_request);
     }
@@ -140,6 +182,8 @@ pub struct ClientConfig<'a> {
     pub client_identity: Option<&'a CertificateKey>,
     /// Cache for resumption sessions, shared with the server when testing.
     pub session_cache: Option<Arc<dyn SessionCache>>,
+    /// DER certificate revocation list checked against the server chain.
+    pub crl: Option<&'a [u8]>,
     /// Whether to offer `psk_dhe_ke` or `psk_ke` when resuming.
     pub psk_mode: PskMode,
     /// Whether the first ClientHello carries an X25519 key share. Sending no
@@ -155,6 +199,7 @@ impl Default for ClientConfig<'_> {
             ca: None,
             client_identity: None,
             session_cache: None,
+            crl: None,
             psk_mode: PskMode::PskDheKe,
             send_initial_key_share: true,
             provider: default_provider(),
@@ -173,6 +218,8 @@ pub struct ServerConfig<'a> {
     pub require_client_certificate: bool,
     /// Cache for resumption tickets.
     pub session_cache: Option<Arc<dyn SessionCache>>,
+    /// DER certificate revocation list checked against the client chain.
+    pub crl: Option<&'a [u8]>,
     /// Cipher-suite implementation.
     pub provider: &'static dyn CryptoProvider,
 }
@@ -186,6 +233,7 @@ impl<'a> ServerConfig<'a> {
             client_ca: None,
             require_client_certificate: false,
             session_cache: None,
+            crl: None,
             provider: default_provider(),
         }
     }
@@ -267,7 +315,7 @@ pub struct TlsStream<S> {
     cipher_suite: u16,
     server_name: Option<String>,
     session_cache: Option<Arc<dyn SessionCache>>,
-    resumption_master_secret: Option<[u8; 32]>,
+    resumption_master_secret: Option<Vec<u8>>,
     resumed: bool,
     peer_authenticated: bool,
     read_closed: bool,
@@ -457,13 +505,18 @@ impl<S: Read + Write> TlsStream<S> {
         let (Some(cache), Some(server_name), Some(resumption)) = (
             &self.session_cache,
             &self.server_name,
-            self.resumption_master_secret,
+            self.resumption_master_secret.as_ref(),
         ) else {
             return Ok(());
         };
-        let expanded = hkdf_expand_label(&resumption, b"resumption", &ticket.ticket_nonce, 32)?;
-        let mut psk = [0u8; 32];
-        psk.copy_from_slice(&expanded);
+        let hash = self.provider.hash();
+        let psk = hkdf_expand_label_with(
+            hash,
+            resumption,
+            b"resumption",
+            &ticket.ticket_nonce,
+            hash.hash_len(),
+        )?;
         let session = Session {
             ticket: ticket.ticket.clone(),
             psk,
@@ -570,12 +623,10 @@ impl<S: Read + Write> TlsStream<S> {
             None => None,
         };
 
-        let mut transcript = Transcript::new();
         let (message_type, body, mut raw) = self.read_handshake_message()?;
         if message_type != MESSAGE_CLIENT_HELLO {
             return Err(TlsError::Alert(10));
         }
-        transcript.update(&raw);
         let (mut hello, mut binder_offset) = ClientHello::parse_with_binder_offset(&body)?;
         if !hello.supported_versions.contains(&TLS13_VERSION) {
             return Err(TlsError::Alert(70));
@@ -583,6 +634,8 @@ impl<S: Read + Write> TlsStream<S> {
         let provider = select_cipher_suite(&hello.cipher_suites)?;
         self.provider = provider;
         self.cipher_suite = provider.cipher_suite();
+        let mut transcript = Transcript::new(provider.hash());
+        transcript.update(&raw);
 
         let mut retried = false;
         if !hello
@@ -658,10 +711,14 @@ impl<S: Read + Write> TlsStream<S> {
                         };
                         if let Some(mode) = mode {
                             let offset = binder_offset.ok_or(TlsError::Alert(47))?;
-                            let schedule = KeySchedule::with_psk(Some(&session.psk), &[0u8; 32])?;
+                            let schedule = KeySchedule::with_psk_and_hash(
+                                provider.hash(),
+                                Some(&session.psk),
+                                &[],
+                            )?;
                             let finished_key = schedule.binder_finished_key()?;
-                            let truncated = Sha256::digest(&raw[..4 + offset]);
-                            let expected = hmac_sha256(&finished_key, &truncated);
+                            let truncated = provider.hash().digest(&raw[..4 + offset]);
+                            let expected = provider.hash().hmac(&finished_key, &truncated);
                             let binder = hello.psk_binders.first().ok_or(TlsError::Alert(47))?;
                             if !ct_eq(&expected, binder) {
                                 return Err(TlsError::Alert(51));
@@ -675,7 +732,7 @@ impl<S: Read + Write> TlsStream<S> {
         }
 
         let need_dhe = selected_session.is_none() || selected_mode == PskMode::PskDheKe;
-        let mut shared = [0u8; 32];
+        let mut shared: Vec<u8> = vec![0u8; provider.hash().hash_len()];
         let mut public_key = Vec::new();
         if need_dhe {
             let share = shares.first().ok_or(TlsError::Alert(40))?;
@@ -683,15 +740,15 @@ impl<S: Read + Write> TlsStream<S> {
             peer_public.copy_from_slice(&share.key_exchange);
             let private: [u8; 32] = random_array()?;
             public_key = x25519_base(&private).to_vec();
-            shared = x25519(&private, &peer_public);
-            if is_all_zero(&shared) {
+            let agreement = x25519(&private, &peer_public);
+            if is_all_zero(&agreement) {
                 return Err(TlsError::Alert(47));
             }
+            shared = agreement.to_vec();
         }
 
-        let psk: Option<[u8; 32]> = selected_session.as_ref().map(|session| session.psk);
-        let psk_slice = psk.as_ref().map(|value| value.as_slice());
-        let schedule = KeySchedule::with_psk(psk_slice, &shared)?;
+        let psk: Option<Vec<u8>> = selected_session.as_ref().map(|session| session.psk.clone());
+        let schedule = KeySchedule::with_psk_and_hash(provider.hash(), psk.as_deref(), &shared)?;
 
         let mut random: [u8; 32] = random_array()?;
         if random[24..].as_ref() == DOWNGRADE_SENTINEL.as_slice() {
@@ -779,9 +836,12 @@ impl<S: Read + Write> TlsStream<S> {
             }
         }
 
-        let verify_data =
-            finished_verify_data(handshake.server().finished_key(), &transcript.hash());
-        let raw = Finished::new(verify_data).encode();
+        let verify_data = finished_verify_data_with(
+            provider.hash(),
+            handshake.server().finished_key(),
+            &transcript.hash(),
+        );
+        let raw = Finished::from_bytes(verify_data).encode();
         self.write_handshake(&raw)?;
         transcript.update(&raw);
 
@@ -805,7 +865,12 @@ impl<S: Read + Write> TlsStream<S> {
                     .map(|entry| entry.certificate)
                     .collect();
                 let ca = config.client_ca.ok_or(TlsError::Alert(42))?;
-                let leaf = verify_client_certificate(&chain, ca, unix_seconds(SystemTime::now()))?;
+                let leaf = verify_client_certificate_with_crl(
+                    &chain,
+                    ca,
+                    unix_seconds(SystemTime::now()),
+                    config.crl,
+                )?;
                 let (message_type, body, raw) = self.read_handshake_message()?;
                 if message_type != MESSAGE_CERTIFICATE_VERIFY {
                     return Err(TlsError::Alert(10));
@@ -823,7 +888,8 @@ impl<S: Read + Write> TlsStream<S> {
             return Err(TlsError::Alert(10));
         }
         let finished = Finished::parse(&body)?;
-        if !verify_finished(
+        if !verify_finished_with(
+            provider.hash(),
             handshake.client().finished_key(),
             &transcript.hash(),
             &finished.verify_data,
@@ -833,7 +899,7 @@ impl<S: Read + Write> TlsStream<S> {
         transcript.update(&raw);
 
         let resumption = schedule.resumption_master_secret(&transcript.hash())?;
-        self.resumption_master_secret = Some(resumption);
+        self.resumption_master_secret = Some(resumption.clone());
 
         self.install_read(application.client(), provider)?;
         self.install_write(application.server(), provider)?;
@@ -844,12 +910,11 @@ impl<S: Read + Write> TlsStream<S> {
         Ok(())
     }
 
-    fn send_session_ticket(&mut self, resumption: &[u8; 32]) -> Result<(), TlsError> {
+    fn send_session_ticket(&mut self, resumption: &[u8]) -> Result<(), TlsError> {
         let ticket: [u8; 32] = random_array()?;
         let nonce: [u8; 8] = random_array()?;
-        let expanded = hkdf_expand_label(resumption, b"resumption", &nonce, 32)?;
-        let mut psk = [0u8; 32];
-        psk.copy_from_slice(&expanded);
+        let hash = self.provider.hash();
+        let psk = hkdf_expand_label_with(hash, resumption, b"resumption", &nonce, hash.hash_len())?;
         let session = Session {
             ticket: ticket.to_vec(),
             psk,
@@ -917,7 +982,7 @@ impl<S: Read + Write> TlsStream<S> {
                 })
                 .unwrap_or_default(),
             psk_binders: if session.is_some() {
-                vec![vec![0u8; 32]]
+                vec![vec![0u8; self.provider.hash().hash_len()]]
             } else {
                 Vec::new()
             },
@@ -925,14 +990,16 @@ impl<S: Read + Write> TlsStream<S> {
         };
 
         if let Some(session) = session {
-            let schedule = KeySchedule::with_psk(Some(&session.psk), &[0u8; 32])?;
+            let schedule =
+                KeySchedule::with_psk_and_hash(self.provider.hash(), Some(&session.psk), &[])?;
             let finished_key = schedule.binder_finished_key()?;
             let partial = hello.encode();
             let (_, offset) = ClientHello::parse_with_binder_offset(&partial[4..])?;
             let offset = offset.ok_or(TlsError::Alert(47))?;
-            let truncated = Sha256::digest(&partial[..4 + offset]);
-            let binder = hmac_sha256(&finished_key, &truncated);
-            hello.psk_binders = vec![binder.to_vec()];
+            let hash = self.provider.hash();
+            let truncated = hash.digest(&partial[..4 + offset]);
+            let binder = hash.hmac(&finished_key, &truncated);
+            hello.psk_binders = vec![binder];
         }
         Ok(hello)
     }
@@ -1031,13 +1098,13 @@ impl<S: Read + Write> TlsStream<S> {
             parse_ca_bundle(ca)?;
         }
 
-        let mut transcript = Transcript::new();
+        let mut transcript = Transcript::new(config.provider.hash());
         let mut session = config
             .session_cache
             .as_ref()
             .and_then(|cache| cache.get(server_name.as_bytes()))
             .filter(|session| session.cipher_suite == config.provider.cipher_suite());
-        let mut psk: Option<[u8; 32]> = session.as_ref().map(|session| session.psk);
+        let mut psk: Option<Vec<u8>> = session.as_ref().map(|session| session.psk.clone());
 
         let mut private: [u8; 32] = random_array()?;
         let mut public = x25519_base(&private);
@@ -1137,21 +1204,24 @@ impl<S: Read + Write> TlsStream<S> {
                 }
                 let mut peer_public = [0u8; 32];
                 peer_public.copy_from_slice(&share.key_exchange);
-                let shared = x25519(&private, &peer_public);
-                if is_all_zero(&shared) {
+                let agreement = x25519(&private, &peer_public);
+                if is_all_zero(&agreement) {
                     return Err(TlsError::Alert(47));
                 }
-                shared
+                agreement.to_vec()
             }
             None => {
                 if !resumed {
                     return Err(TlsError::Alert(47));
                 }
-                [0u8; 32]
+                vec![0u8; config.provider.hash().hash_len()]
             }
         };
-        let psk_slice = psk.as_ref().map(|value| value.as_slice());
-        let schedule = KeySchedule::with_psk(if resumed { psk_slice } else { None }, &shared)?;
+        let schedule = KeySchedule::with_psk_and_hash(
+            config.provider.hash(),
+            if resumed { psk.as_deref() } else { None },
+            &shared,
+        )?;
         let handshake = schedule.handshake_secrets_with(config.provider, &transcript.hash())?;
         self.install_read(handshake.server(), config.provider)?;
         self.install_write(handshake.client(), config.provider)?;
@@ -1199,7 +1269,13 @@ impl<S: Read + Write> TlsStream<S> {
             let ca = config.ca.ok_or_else(|| {
                 TlsError::Unsupported("server certificate received without a CA bundle".into())
             })?;
-            leaf_certificate = Some(verify_server_certificate(&chain, ca, server_name, now)?);
+            leaf_certificate = Some(verify_server_certificate_with_crl(
+                &chain,
+                ca,
+                server_name,
+                now,
+                config.crl,
+            )?);
 
             let (verify_type, verify_body, verify_raw) = self.read_handshake_message()?;
             if verify_type != MESSAGE_CERTIFICATE_VERIFY {
@@ -1225,7 +1301,8 @@ impl<S: Read + Write> TlsStream<S> {
             return Err(TlsError::Alert(42));
         }
         let finished = Finished::parse(&body)?;
-        if !verify_finished(
+        if !verify_finished_with(
+            config.provider.hash(),
             handshake.server().finished_key(),
             &transcript.hash(),
             &finished.verify_data,
@@ -1240,9 +1317,12 @@ impl<S: Read + Write> TlsStream<S> {
             self.respond_to_certificate_request(config.client_identity, request, &mut transcript)?;
         }
 
-        let verify_data =
-            finished_verify_data(handshake.client().finished_key(), &transcript.hash());
-        let raw = Finished::new(verify_data).encode();
+        let verify_data = finished_verify_data_with(
+            config.provider.hash(),
+            handshake.client().finished_key(),
+            &transcript.hash(),
+        );
+        let raw = Finished::from_bytes(verify_data).encode();
         self.write_handshake(&raw)?;
         transcript.update(&raw);
 

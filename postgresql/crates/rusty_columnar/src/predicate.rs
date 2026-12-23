@@ -92,6 +92,10 @@ pub enum Predicate {
     IsNotNull,
     /// `column BETWEEN low AND high` (inclusive).
     Between(Datum, Datum),
+    /// `column LIKE 'prefix%'` (case-sensitive prefix).
+    LikePrefix(String),
+    /// `column IN (values...)`.
+    In(Vec<Datum>),
 }
 
 impl Predicate {
@@ -157,6 +161,25 @@ impl Predicate {
                 Ok(matches!(lower, Some(Ordering::Greater | Ordering::Equal))
                     && matches!(upper, Some(Ordering::Less | Ordering::Equal)))
             }
+            Self::LikePrefix(prefix) => match key {
+                Key::Text(text) => Ok(text.starts_with(prefix)),
+                _ => Err(()),
+            },
+            Self::In(values) => {
+                let mut unknown = false;
+                for value in values {
+                    let Some(literal) = Key::of_datum(value) else {
+                        unknown = true;
+                        continue;
+                    };
+                    match key.compare(&literal) {
+                        Ok(Some(Ordering::Equal)) => return Ok(true),
+                        Ok(_) => {}
+                        Err(()) => unknown = true,
+                    }
+                }
+                if unknown { Err(()) } else { Ok(false) }
+            }
         }
     }
 }
@@ -194,6 +217,16 @@ mod tests {
         assert!(Predicate::Lt(Datum::Float8(2.0)).matches(&Datum::Float8(1.0)));
         assert!(!Predicate::Eq(Datum::Float8(f64::NAN)).matches(&Datum::Float8(f64::NAN)));
         assert!(!Predicate::Lt(Datum::Float8(2.0)).matches(&Datum::Float8(f64::NAN)));
+    }
+
+    #[test]
+    fn like_prefix_and_in() {
+        let text = Datum::Text("alphabet".into());
+        assert!(Predicate::LikePrefix("alpha".into()).matches(&text));
+        assert!(!Predicate::LikePrefix("beta".into()).matches(&text));
+        assert!(Predicate::In(vec![int(1), Datum::Text("alphabet".into())]).matches(&text));
+        assert!(!Predicate::In(vec![int(1)]).matches(&text));
+        assert!(!Predicate::LikePrefix("a".into()).matches(&Datum::Null));
     }
 
     #[test]

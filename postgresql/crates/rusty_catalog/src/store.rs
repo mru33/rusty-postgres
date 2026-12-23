@@ -29,6 +29,10 @@ use rusty_mvcc::{
     CommandId, HeapTupleHeader, Snapshot, TransactionHandle, TransactionId, TransactionManager,
 };
 use rusty_types::Datum;
+use rusty_wal::{
+    ControlFile, ControlFileState, DEFAULT_SEGMENT_SIZE, Lsn, SegmentNaming, TimelineId, WalConfig,
+    WalReader, WalWriter,
+};
 
 use crate::acl::Privileges;
 use crate::cache::{
@@ -50,6 +54,10 @@ use crate::oid::{
     PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_SHDEPEND_RELATION,
     PG_STATISTIC_RELATION, PG_SUBSCRIPTION_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
+use crate::redo::{
+    CATALOG_RMID, CatalogRecord, CatalogRedo, abort_in_progress_xids, decode_heap_tid,
+    encode_heap_tid,
+};
 use crate::relation::{Attribute, RelKind, Relation};
 use crate::role::RoleEntry;
 use crate::system::{
@@ -63,6 +71,11 @@ const DATABASE_DIR: &str = "1";
 const INDEX_DIR: &str = "index";
 const PG_XACT_DIR: &str = "pg_xact";
 const PG_WAL_DIR: &str = "pg_wal";
+const CATALOG_WAL_DIR: &str = "catalog";
+const CONTROL_FILE: &str = "pg_control";
+
+/// Identifier written into the control file of a catalog cluster.
+const SYSTEM_IDENTIFIER: u64 = 0x5259_5354_454D_0001;
 
 /// Order in which system relations are read at open.
 ///
@@ -120,6 +133,7 @@ pub struct CatalogStore {
     manager: TransactionManager,
     meta: CatalogMeta,
     cache: CatalogCache,
+    wal: WalWriter,
 }
 
 impl std::fmt::Debug for CatalogStore {
@@ -133,6 +147,7 @@ impl std::fmt::Debug for CatalogStore {
             .field("manager", &self.manager)
             .field("meta", &self.meta)
             .field("cache", &self.cache)
+            .field("wal_lsn", &self.wal.write_lsn())
             .finish()
     }
 }
@@ -152,6 +167,10 @@ impl CatalogStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(BASE_DIR).join(DATABASE_DIR))?;
         fs::create_dir_all(root.join(PG_WAL_DIR))?;
+        let wal = WalWriter::create(Self::catalog_wal_dir_in(&root), WalConfig::default())?;
+        ControlFile::new(SYSTEM_IDENTIFIER, DEFAULT_SEGMENT_SIZE, TimelineId::FIRST)
+            .with_state(ControlFileState::Running)
+            .write_atomic(root.join(CONTROL_FILE))?;
 
         let catalog = Catalog::bootstrap()?;
         let clog = rusty_mvcc::Clog::open(root.join(PG_XACT_DIR))?;
@@ -173,6 +192,7 @@ impl CatalogStore {
             manager,
             meta,
             cache: CatalogCache::new(meta.generation),
+            wal,
         };
         store.create_heaps()?;
         store.create_indexes()?;
@@ -180,35 +200,100 @@ impl CatalogStore {
         Ok(store)
     }
 
-    /// Opens an existing catalog cluster under `root`.
+    /// Opens an existing catalog cluster under `root` and runs boot recovery.
     ///
-    /// Every system relation is scanned through an MVCC snapshot; only rows
-    /// written by committed transactions are loaded. The OID allocator is
-    /// advanced past both the loaded OIDs and the OID recorded in the header.
+    /// Recovery reads the catalog WAL from the last checkpoint, aborts
+    /// transactions that never committed, applies catalog redo, rebuilds
+    /// indexes that disagree with their heaps and then reloads the in-memory
+    /// catalog from the recovered heaps.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogError::Storage`] when a relation or the commit log
-    /// cannot be opened, and [`CatalogError::Corrupt`] when the header or a
-    /// stored row fails validation.
+    /// Returns [`CatalogError::Storage`] when a relation, index or the commit
+    /// log cannot be opened, and [`CatalogError::Corrupt`] when the header,
+    /// the WAL or a stored row fails validation.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, CatalogError> {
         let root = root.as_ref().to_path_buf();
-        let meta = read_meta(&root)?;
-        let clog = rusty_mvcc::Clog::open(root.join(PG_XACT_DIR))?;
-        let manager = TransactionManager::with_clog(TransactionId::from_u32(meta.next_xid), clog);
+        let mut meta = read_meta(&root)?;
+        let control = read_control(&root)?;
+        let wal_dir = Self::catalog_wal_dir_in(&root);
+        let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE)?;
+        let wal_index = rusty_wal::scan_directory(&wal_dir, &naming)?;
+        if meta.applied_lsn > wal_index.last_record_lsn().as_u64() {
+            return Err(CatalogError::Corrupt(format!(
+                "catalog header is ahead of the WAL: header applied LSN {}, last WAL record LSN {}",
+                meta.applied_lsn,
+                wal_index.last_record_lsn().as_u64()
+            )));
+        }
+
+        let mut clog = rusty_mvcc::Clog::open(root.join(PG_XACT_DIR))?;
+        let recovered = abort_in_progress_xids(&wal_dir, control.redo_lsn, &mut clog)?;
+        if recovered.next_xid.as_u32() > meta.next_xid {
+            meta.next_xid = recovered.next_xid.as_u32();
+        }
+
+        let mut heaps = BTreeMap::new();
+        for definition in SYSTEM_RELATIONS {
+            let path = Self::relation_path_in(&root, definition.oid);
+            let heap = HeapTable::open(&path).map_err(|err| {
+                CatalogError::Storage(format!(
+                    "opening system relation {}: {err}",
+                    definition.name
+                ))
+            })?;
+            heap.enable_wal(
+                root.join(PG_WAL_DIR)
+                    .join(definition.oid.value().to_string()),
+            )?;
+            heaps.insert(definition.oid, heap);
+        }
+        let mut indexes = BTreeMap::new();
+        for definition in SYSTEM_INDEXES {
+            let path = crate::redo::system_index_path(&root, definition.oid);
+            let index = BTreeIndex::open(&path).map_err(|err| {
+                CatalogError::Storage(format!("opening system index {}: {err}", definition.name))
+            })?;
+            indexes.insert(definition.oid, index);
+        }
+
+        let next_xid = TransactionId::from_u32(meta.next_xid);
+        let mut redo = CatalogRedo::new(root.clone(), heaps, indexes, meta, clog, next_xid);
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            DEFAULT_SEGMENT_SIZE,
+            control.redo_lsn,
+        )?;
+        while let Some(record) = reader.next_record()? {
+            redo.apply(&record)?;
+        }
+        redo.rebuild_inconsistent_indexes()?;
+        let outcome = redo.finish();
+        write_meta(&root, &outcome.meta)?;
+
+        let (wal, _) = WalWriter::open(&wal_dir, WalConfig::default())?;
+        let manager = TransactionManager::with_clog(
+            TransactionId::from_u32(outcome.meta.next_xid),
+            outcome.clog,
+        );
         let mut store = Self {
             root,
             catalog: Catalog::new(),
-            heaps: BTreeMap::new(),
-            indexes: BTreeMap::new(),
+            heaps: outcome.heaps,
+            indexes: outcome.indexes,
             access_methods: BTreeMap::new(),
             manager,
-            meta,
-            cache: CatalogCache::new(meta.generation),
+            meta: outcome.meta,
+            cache: CatalogCache::new(outcome.meta.generation),
+            wal,
         };
-        store.open_heaps()?;
-        store.open_indexes()?;
         store.load()?;
+        let next = store.catalog.oid_allocator().next_oid();
+        if next != store.meta.next_oid {
+            store.meta.next_oid = next;
+            write_meta(&store.root, &store.meta)?;
+        }
         Ok(store)
     }
 
@@ -232,16 +317,32 @@ impl CatalogStore {
         self.root.join(PG_WAL_DIR).join(oid.value().to_string())
     }
 
+    fn catalog_wal_dir_in(root: &Path) -> PathBuf {
+        root.join(PG_WAL_DIR).join(CATALOG_WAL_DIR)
+    }
+
+    /// Returns the catalog WAL directory.
+    pub fn catalog_wal_dir(&self) -> PathBuf {
+        Self::catalog_wal_dir_in(&self.root)
+    }
+
+    /// Returns the WAL write position.
+    pub fn wal_lsn(&self) -> Lsn {
+        self.wal.write_lsn()
+    }
+
+    /// Returns the control file path.
+    pub fn control_path(&self) -> PathBuf {
+        self.root.join(CONTROL_FILE)
+    }
+
     /// Returns the path of a system index's B-tree file.
     pub fn index_path(&self, oid: Oid) -> PathBuf {
         Self::index_path_in(&self.root, oid)
     }
 
     fn index_path_in(root: &Path, oid: Oid) -> PathBuf {
-        root.join(BASE_DIR)
-            .join(DATABASE_DIR)
-            .join(INDEX_DIR)
-            .join(oid.value().to_string())
+        crate::redo::system_index_path(root, oid)
     }
 
     /// Creates the B-tree files of every system index.
@@ -254,17 +355,6 @@ impl CatalogStore {
         for definition in SYSTEM_INDEXES {
             let path = Self::index_path_in(&self.root, definition.oid);
             let index = BTreeIndex::create(&path, false)?;
-            self.indexes.insert(definition.oid, index);
-        }
-        Ok(())
-    }
-
-    fn open_indexes(&mut self) -> Result<(), CatalogError> {
-        for definition in SYSTEM_INDEXES {
-            let path = Self::index_path_in(&self.root, definition.oid);
-            let index = BTreeIndex::open(&path).map_err(|err| {
-                CatalogError::Storage(format!("opening system index {}: {err}", definition.name))
-            })?;
             self.indexes.insert(definition.oid, index);
         }
         Ok(())
@@ -555,25 +645,34 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// Runs a catalog checkpoint.
+    ///
+    /// Flushes the catalog heaps, persists the commit log and the CRC header,
+    /// then records the current WAL position as the redo LSN in the control
+    /// file. Recovery after this point starts at the returned LSN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Storage`] when a flush or write fails.
+    pub fn checkpoint(&mut self) -> Result<CatalogCheckpoint, CatalogError> {
+        for heap in self.heaps.values() {
+            heap.flush()?;
+        }
+        write_meta(&self.root, &self.meta)?;
+        self.manager.checkpoint()?;
+        self.wal.flush()?;
+        let redo_lsn = self.wal.write_lsn();
+        ControlFile::new(SYSTEM_IDENTIFIER, DEFAULT_SEGMENT_SIZE, TimelineId::FIRST)
+            .with_lsns(redo_lsn, redo_lsn)
+            .with_state(ControlFileState::Running)
+            .write_atomic(self.control_path())?;
+        Ok(CatalogCheckpoint { redo_lsn })
+    }
+
     fn create_heaps(&mut self) -> Result<(), CatalogError> {
         for definition in SYSTEM_RELATIONS {
             let path = Self::relation_path_in(&self.root, definition.oid);
             let heap = HeapTable::create(&path)?;
-            heap.enable_wal(self.wal_path(definition.oid))?;
-            self.heaps.insert(definition.oid, heap);
-        }
-        Ok(())
-    }
-
-    fn open_heaps(&mut self) -> Result<(), CatalogError> {
-        for definition in SYSTEM_RELATIONS {
-            let path = Self::relation_path_in(&self.root, definition.oid);
-            let heap = HeapTable::open(&path).map_err(|err| {
-                CatalogError::Storage(format!(
-                    "opening system relation {}: {err}",
-                    definition.name
-                ))
-            })?;
             heap.enable_wal(self.wal_path(definition.oid))?;
             self.heaps.insert(definition.oid, heap);
         }
@@ -1585,12 +1684,34 @@ impl CatalogTransaction<'_> {
     fn write_row(&mut self, row: CatalogRow) -> Result<(), CatalogError> {
         let relation = row.relation_oid();
         let values = row.encode()?;
+        let key = row.natural_key()?;
         let header = HeapTupleHeader::new(self.xid, self.cid);
+        let tuple = rusty_heap::encode_tuple(&header, &values)?;
+        self.append_record(CatalogRecord::RowInsert {
+            catalog: relation,
+            key,
+            tuple,
+        })?;
         let heap = self.store.heaps.get(&relation).ok_or_else(|| {
             CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
         })?;
         let tid = heap.insert(header, &values)?;
         self.index_row(relation, &values, tid)
+    }
+
+    /// Appends one catalog WAL record and makes it durable.
+    ///
+    /// The record is flushed before the caller writes the heap or index page it
+    /// describes, which is the write-ahead ordering rule.
+    fn append_record(&mut self, record: CatalogRecord) -> Result<Lsn, CatalogError> {
+        let lsn = self.store.wal.append(
+            self.xid.as_u32(),
+            CATALOG_RMID,
+            record.kind(),
+            &record.encode(),
+        )?;
+        self.store.wal.flush()?;
+        Ok(lsn)
     }
 
     /// Adds the row's entries to every system index defined on its relation.
@@ -1605,10 +1726,16 @@ impl CatalogTransaction<'_> {
             .filter(|definition| definition.relation == relation)
         {
             let key = encode_system_index_key(definition, values)?;
+            let index_tid = encode_heap_tid(tid);
+            self.append_record(CatalogRecord::IndexInsert {
+                index: definition.oid,
+                key: key.clone(),
+                tid: index_tid.raw(),
+            })?;
             let index = self.store.indexes.get_mut(&definition.oid).ok_or_else(|| {
                 CatalogError::Storage(format!("missing system index {}", definition.name))
             })?;
-            let _inserted = index.insert(&key, encode_heap_tid(tid))?;
+            let _inserted = index.insert(&key, index_tid)?;
         }
         Ok(())
     }
@@ -1651,9 +1778,14 @@ impl CatalogTransaction<'_> {
         let mut deleted = 0;
         for tuple in tuples {
             let row = CatalogRow::decode(relation, &tuple.values, &self.store.access_methods)?;
-            if !matches(&row) {
+            if !matches(&row) || tuple.header.has_xmax() {
                 continue;
             }
+            let key = row.natural_key()?;
+            self.append_record(CatalogRecord::RowDelete {
+                catalog: relation,
+                key,
+            })?;
             let heap = self.store.heaps.get(&relation).ok_or_else(|| {
                 CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
             })?;
@@ -1665,16 +1797,18 @@ impl CatalogTransaction<'_> {
         Ok(deleted)
     }
 
-    /// Commits the transaction and publishes the staged catalog.
+    /// Commits the transaction, records the metadata in the WAL and publishes
+    /// the staged catalog.
     ///
-    /// The header is written before the commit-log record so a crash can leave
-    /// an unused OID gap but never a committed row that the header does not
-    /// cover.
+    /// The commit-log record is made durable before the metadata WAL record,
+    /// so a crash can leave an unused OID gap but never a committed row that
+    /// the header does not cover. Index deletions are logged and applied after
+    /// the staged catalog is published.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogError::Storage`] when the header or commit log cannot
-    /// be written. The transaction is aborted in that case.
+    /// Returns [`CatalogError::Storage`] when the WAL, header or commit log
+    /// cannot be written.
     pub fn commit(mut self) -> Result<(), CatalogError> {
         let member_deletes = std::mem::take(&mut self.member_deletes);
         let dirty = std::mem::take(&mut self.dirty);
@@ -1693,21 +1827,36 @@ impl CatalogTransaction<'_> {
                 self.rewrite_object(object)?;
             }
         }
-        let generation = self.store.meta.generation.wrapping_add(1);
+
         let mut meta = self.store.meta;
-        meta.generation = generation;
+        meta.generation = meta.generation.wrapping_add(1);
         meta.next_oid = self.staged.oid_allocator().next_oid();
         meta.next_xid = self.store.manager.next_xid().as_u32();
-        write_meta(&self.store.root, &meta)?;
+
         self.store.manager.commit(self.handle)?;
         self.store.manager.checkpoint()?;
+
+        let root_oids: Vec<Oid> = SYSTEM_RELATIONS
+            .iter()
+            .map(|relation| relation.oid)
+            .collect();
+        let lsn = self.append_record(CatalogRecord::Meta { meta, root_oids })?;
+        meta.applied_lsn = lsn.as_u64();
+        write_meta(&self.store.root, &meta)?;
+
         self.store.meta = meta;
         self.store.catalog = std::mem::take(&mut self.staged);
         let invalidations = std::mem::take(&mut self.invalidations);
-        self.store.cache.invalidate(generation, &invalidations);
+        self.store.cache.invalidate(meta.generation, &invalidations);
         self.finished = true;
+
         let deletes = std::mem::take(&mut self.index_deletes);
         for (index_oid, key, tid) in deletes {
+            self.append_record(CatalogRecord::IndexDelete {
+                index: index_oid,
+                key: key.clone(),
+                tid: tid.raw(),
+            })?;
             if let Some(index) = self.store.indexes.get_mut(&index_oid) {
                 match index.delete(&key, tid) {
                     Ok(_) | Err(rusty_index::IndexError::NotFound) => {}
@@ -1848,18 +1997,31 @@ pub enum DdlPayload {
     Analyze(Oid, Vec<Vec<Datum>>),
 }
 
-/// Packs a heap tuple identifier into the index's opaque 64-bit value.
-fn encode_heap_tid(tid: HeapTid) -> IndexTid {
-    IndexTid::new((u64::from(tid.block()) << 16) | u64::from(tid.offset()))
+/// The result of a catalog checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogCheckpoint {
+    redo_lsn: Lsn,
 }
 
-/// Unpacks an index tuple identifier back into a heap TID.
-fn decode_heap_tid(tid: IndexTid) -> HeapTid {
-    let raw = tid.raw();
-    HeapTid::new(
-        u32::try_from(raw >> 16).unwrap_or(u32::MAX),
-        u16::try_from(raw & 0xFFFF).unwrap_or(u16::MAX),
-    )
+impl CatalogCheckpoint {
+    /// Returns the redo LSN written to the control file.
+    pub fn redo_lsn(&self) -> Lsn {
+        self.redo_lsn
+    }
+}
+
+/// Reads the control file, defaulting to a zero redo LSN when it is absent.
+fn read_control(root: &Path) -> Result<ControlFile, CatalogError> {
+    let path = root.join(CONTROL_FILE);
+    if path.exists() {
+        Ok(ControlFile::read(&path)?)
+    } else {
+        Ok(ControlFile::new(
+            SYSTEM_IDENTIFIER,
+            DEFAULT_SEGMENT_SIZE,
+            TimelineId::FIRST,
+        ))
+    }
 }
 
 /// Extracts `(relation, attnum, default expression)` from a `pg_attrdef` row.

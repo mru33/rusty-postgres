@@ -127,6 +127,7 @@ fn scan(relation_oid: Oid, rte_index: usize, schema: &[PlanColumn]) -> Plan {
         relation_name: "t".into(),
         relation_oid,
         filter: None,
+        parallel_aware: false,
         schema: schema.to_vec(),
         stats: stats(),
     })
@@ -139,6 +140,7 @@ fn scan_filtered(relation_oid: Oid, rte_index: usize, schema: &[PlanColumn], fil
         relation_name: "t".into(),
         relation_oid,
         filter: Some(filter),
+        parallel_aware: false,
         schema: schema.to_vec(),
         stats: stats(),
     })
@@ -253,6 +255,7 @@ fn hash_join(
         hash_condition: pairs,
         join_filter,
         null_aware: false,
+        parallel_aware: false,
         schema,
         stats: stats(),
     })

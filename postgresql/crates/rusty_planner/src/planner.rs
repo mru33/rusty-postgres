@@ -19,16 +19,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusty_catalog::Catalog;
-use rusty_types::oid::OID_BOOL;
+use rusty_types::oid::{OID_BOOL, OID_INT4};
 
 use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectivity, selectivity};
 use crate::error::PlannerError;
 use crate::index::{IndexDescriptor, IndexRegistry, PathKey};
 use crate::plan::{
-    AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, HashAggregate, HashJoin,
-    IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, NestedLoopJoin, NodeStats, Plan,
-    PlanColumn, Project, ResultPlan, SeqScan, SetOpPlan, Sort, SubPlan, SubqueryScan, Unique,
-    UpdatePlan, ValuesPlan, WindowAggPlan, WindowFuncPlan, concat_schema, schema_width,
+    AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, Gather, GroupingPlan,
+    HashAggregate, HashJoin, IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, MergeJoin,
+    NestedLoopJoin, NodeStats, Plan, PlanColumn, Project, ResultPlan, SeqScan, SetOpPlan,
+    SetOpStrategy, Sort, SubPlan, SubqueryScan, Unique, UpdatePlan, ValuesPlan, WindowAggPlan,
+    WindowFuncPlan, concat_schema, schema_width,
 };
 use crate::query::{
     AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
@@ -144,10 +145,20 @@ impl<'a> Planner<'a> {
         }
         let needed = needed_columns(query);
         let (where_clause, semi_joins) = extract_semi_joins(&query.where_clause);
-        let required_sort = if query.sort_clause.is_empty() {
+        let distinct_sort = if query.distinct_on.is_empty() {
+            Vec::new()
+        } else {
+            distinct_sort_keys(query)
+        };
+        let ordering: Vec<SortGroupClause> = if distinct_sort.is_empty() {
+            query.sort_clause.clone()
+        } else {
+            distinct_sort.clone()
+        };
+        let required_sort = if ordering.is_empty() {
             None
         } else {
-            Some(query.sort_clause.as_slice())
+            Some(ordering.as_slice())
         };
         let mut plan = self.plan_from_where(
             &query.rtable,
@@ -178,8 +189,10 @@ impl<'a> Planner<'a> {
                 plan = self.plan_sort(plan, &query.sort_clause);
             }
         } else {
-            let sort_keys = distinct_sort_keys(query);
-            plan = self.plan_sort(plan, &sort_keys);
+            let sort_keys = distinct_sort;
+            if !crate::index::pathkeys_satisfy(&plan.pathkeys(), &sort_keys) {
+                plan = self.plan_sort(plan, &sort_keys);
+            }
             let unique_keys = sort_keys
                 .iter()
                 .take(query.distinct_on.len())
@@ -332,21 +345,22 @@ impl<'a> Planner<'a> {
             seq_cost.total += DISABLE_PATH_COST;
         }
         let seq_rows = relation_stats.tuples * seq_select;
-        let seq_effective = match required_sort {
-            Some(sort) if !sort.is_empty() => {
-                self.model
-                    .sort(seq_cost, seq_rows, relation_stats.width)
-                    .total
-            }
-            _ => seq_cost.total,
-        };
+        let seq_effective = effective_cost(
+            &self.model,
+            seq_cost,
+            seq_rows,
+            relation_stats.width,
+            &[],
+            required_sort,
+        );
         let mut best_effective = seq_effective;
         let mut best_plan = Plan::SeqScan(SeqScan {
             rte_index: rte.rte_index,
             alias: rte.alias.clone(),
             relation_name: rte.relation_name.clone(),
             relation_oid: rte.relation_oid,
-            filter: seq_filter,
+            filter: seq_filter.clone(),
+            parallel_aware: false,
             schema: schema.clone(),
             stats: NodeStats::new(
                 seq_cost,
@@ -354,6 +368,39 @@ impl<'a> Planner<'a> {
                 relation_stats.width,
             ),
         });
+
+        let workers = self.model.parallel_workers(relation_stats.pages);
+        if workers > 0 && self.model.enable_seqscan {
+            let gather_cost = self.model.gather(seq_cost, seq_rows, workers);
+            let gather_effective = effective_cost(
+                &self.model,
+                gather_cost,
+                seq_rows,
+                relation_stats.width,
+                &[],
+                required_sort,
+            );
+            if gather_effective < best_effective {
+                best_effective = gather_effective;
+                let parallel_scan = Plan::SeqScan(SeqScan {
+                    rte_index: rte.rte_index,
+                    alias: rte.alias.clone(),
+                    relation_name: rte.relation_name.clone(),
+                    relation_oid: rte.relation_oid,
+                    filter: seq_filter,
+                    parallel_aware: true,
+                    schema: schema.clone(),
+                    stats: NodeStats::new(seq_cost, seq_rows, relation_stats.width),
+                });
+                best_plan = Plan::Gather(Gather {
+                    input: Box::new(parallel_scan),
+                    workers,
+                    single_copy: false,
+                    schema: schema.clone(),
+                    stats: NodeStats::new(gather_cost, seq_rows, relation_stats.width),
+                });
+            }
+        }
 
         for index in self.indexes_for(rte.relation_oid) {
             let Some(resolved) = self.resolve_index(rte, &index) else {
@@ -436,6 +483,7 @@ impl<'a> Planner<'a> {
                         matched.selectivity,
                         index_pages,
                         index_tuples,
+                        index.all_visible_fraction,
                     );
                     cost.total += heap_rows * residual_select * self.model.cpu_operator_cost;
                     let candidate = effective(cost);
@@ -451,7 +499,7 @@ impl<'a> Planner<'a> {
                             index_cond: matched.conditions.clone(),
                             filter: residual.clone(),
                             pathkeys: pathkeys.clone(),
-                            heap_fetches: heap_rows * 0.1,
+                            heap_fetches: heap_rows * (1.0 - index.all_visible_fraction),
                             schema: schema.clone(),
                             stats: NodeStats::new(cost, output_rows, relation_stats.width),
                         });
@@ -572,7 +620,7 @@ impl<'a> Planner<'a> {
             rows *= (1.0 - crate::cost::DEFAULT_NULL_FRACTION).powi(2);
         }
         let selectivity = match_fraction.max(crate::cost::MIN_SELECTIVITY);
-        let cost = self.model.hash_join(
+        let hash_cost = self.model.hash_join(
             inner.cost(),
             outer.cost(),
             inner.rows(),
@@ -589,16 +637,58 @@ impl<'a> Planner<'a> {
         } else {
             None
         };
-        Ok(Plan::HashJoin(HashJoin {
-            build: Box::new(inner),
-            probe: Box::new(outer),
+        let mut best_plan = Plan::HashJoin(HashJoin {
+            build: Box::new(inner.clone()),
+            probe: Box::new(outer.clone()),
             join_type,
-            hash_condition: vec![(semi_join.left.clone(), inner_key)],
-            join_filter,
+            hash_condition: vec![(semi_join.left.clone(), inner_key.clone())],
+            join_filter: join_filter.clone(),
             null_aware,
-            schema,
-            stats: NodeStats::new(cost, rows, width),
-        }))
+            parallel_aware: false,
+            schema: schema.clone(),
+            stats: NodeStats::new(hash_cost, rows, width),
+        });
+        let best_cost = hash_cost;
+
+        if self.model.enable_mergejoin {
+            let required = vec![PathKey::ascending(semi_join.left.clone())];
+            let required_sort = vec![SortGroupClause {
+                expr: semi_join.left.clone(),
+                ascending: true,
+                nulls_first: false,
+            }];
+            let left_plan = if crate::index::pathkeys_match(&outer.pathkeys(), &required) {
+                outer.clone()
+            } else {
+                self.plan_sort(outer.clone(), &required_sort)
+            };
+            let right_plan = if crate::index::pathkeys_match(&inner.pathkeys(), &required) {
+                inner.clone()
+            } else {
+                self.plan_sort(inner.clone(), &required_sort)
+            };
+            let merge_cost = self.model.merge_join(
+                left_plan.cost(),
+                right_plan.cost(),
+                left_plan.rows(),
+                right_plan.rows(),
+                selectivity,
+                1,
+            );
+            if !self.model.enable_hashjoin || merge_cost.total < best_cost.total {
+                best_plan = Plan::MergeJoin(MergeJoin {
+                    left: Box::new(left_plan),
+                    right: Box::new(right_plan),
+                    join_type,
+                    merge_clauses: vec![(semi_join.left.clone(), inner_key)],
+                    join_filter,
+                    null_aware,
+                    schema,
+                    stats: NodeStats::new(merge_cost, rows, width),
+                });
+            }
+        }
+        Ok(best_plan)
     }
 
     /// Attaches uncorrelated subqueries as [`Plan::InitPlan`] and correlated
@@ -701,7 +791,7 @@ impl<'a> Planner<'a> {
         if relations.len() == 1 {
             return relations[0].plan.clone();
         }
-        let tree = if relations.len() <= 4 {
+        let tree = if relations.len() <= 8 {
             self.dynamic_programming_join(&relations, predicates)
         } else {
             self.greedy_join(&relations, predicates)
@@ -716,13 +806,15 @@ impl<'a> Planner<'a> {
     ) -> JoinTreePlan {
         let count = relations.len();
         let full = (1usize << count) - 1;
-        let mut best: Vec<Option<DpEntry>> = vec![None; 1 << count];
+        let mut best: Vec<Vec<DpEntry>> = vec![Vec::new(); 1 << count];
         for (index, relation) in relations.iter().enumerate() {
-            best[1 << index] = Some(DpEntry {
+            best[1 << index] = vec![DpEntry {
                 cost: relation.plan.cost(),
                 rows: relation.plan.rows(),
+                width: relation.plan.width(),
+                pathkeys: relation.plan.pathkeys(),
                 tree: JoinTreePlan::Leaf(relation.rte_index),
-            });
+            }];
         }
 
         for subset in 1..=full {
@@ -731,35 +823,39 @@ impl<'a> Planner<'a> {
             }
             let lowest = subset & subset.wrapping_neg();
             let mut left_mask = (subset - 1) & subset;
-            let mut chosen: Option<DpEntry> = None;
+            let mut candidates = Vec::new();
             while left_mask > 0 {
                 if left_mask & lowest != 0 {
                     let right_mask = subset ^ left_mask;
                     if right_mask != 0 {
-                        if let (Some(left), Some(right)) =
-                            (best[left_mask].as_ref(), best[right_mask].as_ref())
-                        {
-                            let left_rtes = mask_rtes(left_mask, relations);
-                            let right_rtes = mask_rtes(right_mask, relations);
-                            let available =
-                                available_predicates(predicates, &left_rtes, &right_rtes);
-                            let candidate =
-                                self.join_candidate(left, right, predicates, &available);
-                            if is_better(&candidate, chosen.as_ref()) {
-                                chosen = Some(candidate);
+                        let left_rtes = mask_rtes(left_mask, relations);
+                        let right_rtes = mask_rtes(right_mask, relations);
+                        let available = available_predicates(predicates, &left_rtes, &right_rtes);
+                        for left in &best[left_mask] {
+                            for right in &best[right_mask] {
+                                candidates
+                                    .push(self.join_candidate(left, right, predicates, &available));
                             }
                         }
                     }
                 }
                 left_mask = (left_mask - 1) & subset;
             }
-            best[subset] = chosen;
+            best[subset] = prune_entries(candidates);
         }
 
-        best[full].take().map_or_else(
-            || JoinTreePlan::Leaf(relations[0].rte_index),
-            |entry| entry.tree,
-        )
+        best[full]
+            .iter()
+            .min_by(|left, right| {
+                left.cost
+                    .total
+                    .total_cmp(&right.cost.total)
+                    .then_with(|| left.rows.total_cmp(&right.rows))
+            })
+            .map_or_else(
+                || JoinTreePlan::Leaf(relations[0].rte_index),
+                |entry| entry.tree.clone(),
+            )
     }
 
     fn greedy_join(&self, relations: &[Relation], predicates: &[JoinPredicate]) -> JoinTreePlan {
@@ -778,6 +874,8 @@ impl<'a> Planner<'a> {
         let mut tree = JoinTreePlan::Leaf(relations[start].rte_index);
         let mut cost = relations[start].plan.cost();
         let mut rows = relations[start].plan.rows();
+        let mut width = relations[start].plan.width();
+        let mut pathkeys = relations[start].plan.pathkeys();
 
         while joined.len() < relations.len() {
             let mut best: Option<(usize, DpEntry)> = None;
@@ -790,11 +888,15 @@ impl<'a> Planner<'a> {
                 let left = DpEntry {
                     cost,
                     rows,
+                    width,
+                    pathkeys: pathkeys.clone(),
                     tree: tree.clone(),
                 };
                 let right = DpEntry {
                     cost: relation.plan.cost(),
                     rows: relation.plan.rows(),
+                    width: relation.plan.width(),
+                    pathkeys: relation.plan.pathkeys(),
                     tree: JoinTreePlan::Leaf(relation.rte_index),
                 };
                 let candidate = self.join_candidate(&left, &right, predicates, &available);
@@ -812,6 +914,8 @@ impl<'a> Planner<'a> {
             tree = entry.tree;
             cost = entry.cost;
             rows = entry.rows;
+            width = entry.width;
+            pathkeys = entry.pathkeys;
         }
         tree
     }
@@ -832,13 +936,11 @@ impl<'a> Planner<'a> {
         if left.rows > 0.0 && right.rows > 0.0 {
             rows = rows.max(1.0);
         }
-
         let left_rtes = left.tree.rtes();
         let right_rtes = right.tree.rtes();
-        let hashable = available
-            .iter()
-            .any(|index| cross_equality(&predicates[*index].expr, &left_rtes, &right_rtes));
-        let (cost, method) = if hashable {
+        let mut best: Option<(Cost, JoinMethod, Vec<PathKey>)> = None;
+
+        if self.model.enable_hashjoin {
             let build_left = left.rows <= right.rows;
             let (build, probe) = if build_left {
                 (left, right)
@@ -848,8 +950,61 @@ impl<'a> Planner<'a> {
             let cost = self
                 .model
                 .hash_join(build.cost, probe.cost, build.rows, probe.rows, select);
-            (cost, JoinMethod::Hash { build_left })
-        } else {
+            let mut chosen_cost = cost;
+            let mut method = JoinMethod::Hash {
+                build_left,
+                parallel_workers: 0,
+            };
+            let workers = self.model.max_parallel_workers_per_gather;
+            if workers > 0 {
+                let gather = self.model.gather(cost, rows, workers);
+                if gather.total < chosen_cost.total {
+                    chosen_cost = gather;
+                    method = JoinMethod::Hash {
+                        build_left,
+                        parallel_workers: workers,
+                    };
+                }
+            }
+            consider(&mut best, chosen_cost, method, Vec::new());
+        }
+
+        let merge_pairs: Vec<(Expr, Expr)> = available
+            .iter()
+            .filter_map(|index| merge_pair(&predicates[*index].expr, &left_rtes, &right_rtes))
+            .collect();
+        if self.model.enable_mergejoin && !merge_pairs.is_empty() {
+            let required: Vec<PathKey> = merge_pairs
+                .iter()
+                .map(|(left_key, _)| PathKey::ascending(left_key.clone()))
+                .collect();
+            let left_cost = if crate::index::pathkeys_match(&left.pathkeys, &required) {
+                left.cost
+            } else {
+                self.model.sort(left.cost, left.rows, left.width)
+            };
+            let right_cost = if crate::index::pathkeys_match(&right.pathkeys, &required) {
+                right.cost
+            } else {
+                self.model.sort(right.cost, right.rows, right.width)
+            };
+            let cost = self.model.merge_join(
+                left_cost,
+                right_cost,
+                left.rows,
+                right.rows,
+                select,
+                merge_pairs.len(),
+            );
+            consider(
+                &mut best,
+                cost,
+                JoinMethod::Merge { keys: merge_pairs },
+                required,
+            );
+        }
+
+        if self.model.enable_nestloop {
             let cost = self.model.nested_loop(
                 left.cost,
                 right.cost,
@@ -858,12 +1013,26 @@ impl<'a> Planner<'a> {
                 select,
                 available.len(),
             );
-            (cost, JoinMethod::NestedLoop)
-        };
+            consider(&mut best, cost, JoinMethod::NestedLoop, Vec::new());
+        }
+
+        let (cost, method, pathkeys) = best.unwrap_or_else(|| {
+            let cost = self.model.nested_loop(
+                left.cost,
+                right.cost,
+                left.rows,
+                right.rows,
+                select,
+                available.len(),
+            );
+            (cost, JoinMethod::NestedLoop, Vec::new())
+        });
 
         DpEntry {
             cost,
             rows,
+            width: left.width.saturating_add(right.width),
+            pathkeys,
             tree: JoinTreePlan::Join {
                 left: Box::new(left.tree.clone()),
                 right: Box::new(right.tree.clone()),
@@ -909,7 +1078,10 @@ impl<'a> Planner<'a> {
                     .map(|index| predicates[*index].expr.clone())
                     .collect();
                 match method {
-                    JoinMethod::Hash { build_left } => {
+                    JoinMethod::Hash {
+                        build_left,
+                        parallel_workers,
+                    } => {
                         let probe_rtes: BTreeSet<usize> = if *build_left {
                             right.rtes()
                         } else {
@@ -917,27 +1089,98 @@ impl<'a> Planner<'a> {
                         };
                         let mut hash_condition = Vec::new();
                         let mut join_filter = Vec::new();
-                        for expr in exprs {
+                        for expr in exprs.clone() {
                             if let Some(pair) = split_hash_operand(&expr, &probe_rtes) {
                                 hash_condition.push(pair);
                             } else {
                                 join_filter.push(expr);
                             }
                         }
+                        let select = join_selectivity(&exprs, left_plan.rows(), right_plan.rows());
                         let (build, probe) = if *build_left {
                             (left_plan, right_plan)
                         } else {
                             (right_plan, left_plan)
                         };
-                        Plan::HashJoin(HashJoin {
+                        let base_cost = self.model.hash_join(
+                            build.cost(),
+                            probe.cost(),
+                            build.rows(),
+                            probe.rows(),
+                            select,
+                        );
+                        let hash_plan = Plan::HashJoin(HashJoin {
                             build: Box::new(build),
                             probe: Box::new(probe),
                             join_type: JoinType::Inner,
                             hash_condition,
                             join_filter: combine_conjuncts(join_filter),
                             null_aware: false,
+                            parallel_aware: *parallel_workers > 0,
+                            schema: schema.clone(),
+                            stats: NodeStats::new(base_cost, *rows, width.max(1)),
+                        });
+                        if *parallel_workers > 0 {
+                            let gather_cost =
+                                self.model.gather(base_cost, *rows, *parallel_workers);
+                            let gather_schema = hash_plan.schema().to_vec();
+                            Plan::Gather(Gather {
+                                input: Box::new(hash_plan),
+                                workers: *parallel_workers,
+                                single_copy: false,
+                                schema: gather_schema,
+                                stats: NodeStats::new(gather_cost, *rows, width.max(1)),
+                            })
+                        } else {
+                            hash_plan
+                        }
+                    }
+                    JoinMethod::Merge { keys } => {
+                        let required: Vec<SortGroupClause> = keys
+                            .iter()
+                            .map(|(left_key, _)| SortGroupClause {
+                                expr: left_key.clone(),
+                                ascending: true,
+                                nulls_first: false,
+                            })
+                            .collect();
+                        let left_plan =
+                            if crate::index::pathkeys_satisfy(&left_plan.pathkeys(), &required) {
+                                left_plan
+                            } else {
+                                self.plan_sort(left_plan, &required)
+                            };
+                        let right_plan =
+                            if crate::index::pathkeys_satisfy(&right_plan.pathkeys(), &required) {
+                                right_plan
+                            } else {
+                                self.plan_sort(right_plan, &required)
+                            };
+                        let select = join_selectivity(&exprs, left_plan.rows(), right_plan.rows());
+                        let cost = self.model.merge_join(
+                            left_plan.cost(),
+                            right_plan.cost(),
+                            left_plan.rows(),
+                            right_plan.rows(),
+                            select,
+                            keys.len(),
+                        );
+                        let join_filter = combine_conjuncts(
+                            exprs
+                                .iter()
+                                .filter(|expr| !is_merge_key(expr, keys))
+                                .cloned()
+                                .collect(),
+                        );
+                        Plan::MergeJoin(MergeJoin {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            join_type: JoinType::Inner,
+                            merge_clauses: keys.clone(),
+                            join_filter,
+                            null_aware: false,
                             schema,
-                            stats,
+                            stats: NodeStats::new(cost, *rows, width.max(1)),
                         })
                     }
                     JoinMethod::NestedLoop => Plan::NestedLoopJoin(NestedLoopJoin {
@@ -1001,12 +1244,29 @@ impl<'a> Planner<'a> {
                         .quals
                         .iter()
                         .any(|qual| cross_equality(qual, &left_rtes, &right_rtes));
+                let mut best_cost = self.model.nested_loop(
+                    left.cost(),
+                    right.cost(),
+                    left.rows(),
+                    right.rows(),
+                    select,
+                    node.quals.len(),
+                );
+                let mut best_plan = Plan::NestedLoopJoin(NestedLoopJoin {
+                    left: Box::new(left.clone()),
+                    right: Box::new(right.clone()),
+                    join_type,
+                    condition: condition.clone(),
+                    schema: schema.clone(),
+                    stats: NodeStats::new(best_cost, rows, width),
+                });
+
                 if hashable {
                     let build_left = left.rows() <= right.rows();
                     let (build, probe) = if build_left {
-                        (left, right)
+                        (&left, &right)
                     } else {
-                        (right, left)
+                        (&right, &left)
                     };
                     let cost = self.model.hash_join(
                         build.cost(),
@@ -1015,44 +1275,102 @@ impl<'a> Planner<'a> {
                         probe.rows(),
                         select,
                     );
-                    let probe_rtes = mask_of_plan(&probe);
-                    let mut hash_condition = Vec::new();
-                    let mut join_filter = Vec::new();
-                    for expr in node.quals.clone() {
-                        if let Some(pair) = split_hash_operand(&expr, &probe_rtes) {
-                            hash_condition.push(pair);
-                        } else {
-                            join_filter.push(expr);
+                    if cost.total < best_cost.total {
+                        best_cost = cost;
+                        let probe_rtes = mask_of_plan(probe);
+                        let mut hash_condition = Vec::new();
+                        let mut join_filter = Vec::new();
+                        for expr in node.quals.clone() {
+                            if let Some(pair) = split_hash_operand(&expr, &probe_rtes) {
+                                hash_condition.push(pair);
+                            } else {
+                                join_filter.push(expr);
+                            }
+                        }
+                        best_plan = Plan::HashJoin(HashJoin {
+                            build: Box::new(build.clone()),
+                            probe: Box::new(probe.clone()),
+                            join_type,
+                            hash_condition,
+                            join_filter: combine_conjuncts(join_filter),
+                            null_aware: false,
+                            parallel_aware: false,
+                            schema: schema.clone(),
+                            stats: NodeStats::new(cost, rows, width),
+                        });
+                    }
+                }
+
+                if self.model.enable_mergejoin {
+                    let merge_keys: Vec<(Expr, Expr)> = node
+                        .quals
+                        .iter()
+                        .filter_map(|qual| merge_pair(qual, &left_rtes, &right_rtes))
+                        .collect();
+                    if !merge_keys.is_empty() {
+                        let left_keys: Vec<PathKey> = merge_keys
+                            .iter()
+                            .map(|(left_key, _)| PathKey::ascending(left_key.clone()))
+                            .collect();
+                        let right_keys: Vec<PathKey> = merge_keys
+                            .iter()
+                            .map(|(_, right_key)| PathKey::ascending(right_key.clone()))
+                            .collect();
+                        let outer_sorted = match join_type {
+                            JoinType::Right => {
+                                crate::index::pathkeys_match(&right.pathkeys(), &right_keys)
+                            }
+                            JoinType::Left | JoinType::Full | JoinType::Inner => {
+                                crate::index::pathkeys_match(&left.pathkeys(), &left_keys)
+                            }
+                            _ => false,
+                        };
+                        if outer_sorted {
+                            let left_sort = pathkey_sort_clauses(&left_keys);
+                            let right_sort = pathkey_sort_clauses(&right_keys);
+                            let left_plan =
+                                if crate::index::pathkeys_match(&left.pathkeys(), &left_keys) {
+                                    left.clone()
+                                } else {
+                                    self.plan_sort(left.clone(), &left_sort)
+                                };
+                            let right_plan =
+                                if crate::index::pathkeys_match(&right.pathkeys(), &right_keys) {
+                                    right.clone()
+                                } else {
+                                    self.plan_sort(right.clone(), &right_sort)
+                                };
+                            let cost = self.model.merge_join(
+                                left_plan.cost(),
+                                right_plan.cost(),
+                                left_plan.rows(),
+                                right_plan.rows(),
+                                select,
+                                merge_keys.len(),
+                            );
+                            if cost.total < best_cost.total {
+                                let join_filter = combine_conjuncts(
+                                    node.quals
+                                        .iter()
+                                        .filter(|qual| !is_merge_key(qual, &merge_keys))
+                                        .cloned()
+                                        .collect(),
+                                );
+                                best_plan = Plan::MergeJoin(MergeJoin {
+                                    left: Box::new(left_plan),
+                                    right: Box::new(right_plan),
+                                    join_type,
+                                    merge_clauses: merge_keys,
+                                    join_filter,
+                                    null_aware: false,
+                                    schema,
+                                    stats: NodeStats::new(cost, rows, width),
+                                });
+                            }
                         }
                     }
-                    Plan::HashJoin(HashJoin {
-                        build: Box::new(build),
-                        probe: Box::new(probe),
-                        join_type,
-                        hash_condition,
-                        join_filter: combine_conjuncts(join_filter),
-                        null_aware: false,
-                        schema,
-                        stats: NodeStats::new(cost, rows, width),
-                    })
-                } else {
-                    let cost = self.model.nested_loop(
-                        left.cost(),
-                        right.cost(),
-                        left.rows(),
-                        right.rows(),
-                        select,
-                        node.quals.len(),
-                    );
-                    Plan::NestedLoopJoin(NestedLoopJoin {
-                        left: Box::new(left),
-                        right: Box::new(right),
-                        join_type,
-                        condition,
-                        schema,
-                        stats: NodeStats::new(cost, rows, width),
-                    })
                 }
+                best_plan
             }
         }
     }
@@ -1082,25 +1400,71 @@ impl<'a> Planner<'a> {
                 stats: NodeStats::new(cost, rows, width),
             }));
         }
-        let rows = match set_op.op {
-            crate::query::SetOperationKind::Union => {
+        let rows = match (set_op.op, set_op.all) {
+            (crate::query::SetOperationKind::Union, _) => {
                 estimate_groups(input_rows, set_op.target_list.len())
             }
-            crate::query::SetOperationKind::Intersect => {
+            (crate::query::SetOperationKind::Intersect, false) => {
                 (left.rows().min(right.rows()) * 0.5).max(0.0)
             }
-            crate::query::SetOperationKind::Except => (left.rows() * 0.5).max(0.0),
+            (crate::query::SetOperationKind::Intersect, true) => left.rows().min(right.rows()),
+            (crate::query::SetOperationKind::Except, false) => (left.rows() * 0.5).max(0.0),
+            (crate::query::SetOperationKind::Except, true) => (left.rows() - right.rows()).max(0.0),
         };
-        let cost = Cost::new(
+        let hash_cost = Cost::new(
             left.startup_cost() + right.startup_cost(),
             left.total_cost()
                 + right.total_cost()
                 + input_rows * self.model.cpu_operator_cost
                 + rows * self.model.cpu_tuple_cost,
         );
+        let required: Vec<SortGroupClause> = set_op
+            .target_list
+            .iter()
+            .map(|entry| SortGroupClause {
+                expr: entry.expr.clone(),
+                ascending: true,
+                nulls_first: false,
+            })
+            .collect();
+        let left_sorted = if crate::index::pathkeys_satisfy(&left.pathkeys(), &required) {
+            left.clone()
+        } else {
+            self.plan_sort(left.clone(), &required)
+        };
+        let right_sorted = if crate::index::pathkeys_satisfy(&right.pathkeys(), &required) {
+            right.clone()
+        } else {
+            self.plan_sort(right.clone(), &required)
+        };
+        let sorted_cost = Cost::new(
+            left_sorted.startup_cost() + right_sorted.startup_cost(),
+            left_sorted.total_cost()
+                + right_sorted.total_cost()
+                + input_rows * self.model.cpu_operator_cost
+                + rows * self.model.cpu_tuple_cost,
+        );
+        let (left, right, cost, strategy, pathkeys) = if sorted_cost.total <= hash_cost.total + 1e-9
+        {
+            let pathkeys = required
+                .iter()
+                .map(PathKey::from_sort_clause)
+                .collect::<Vec<_>>();
+            (
+                left_sorted,
+                right_sorted,
+                sorted_cost,
+                SetOpStrategy::Sorted,
+                pathkeys,
+            )
+        } else {
+            (left, right, hash_cost, SetOpStrategy::Hash, Vec::new())
+        };
         Ok(Plan::SetOp(SetOpPlan {
             op: set_op.op,
             all: set_op.all,
+            strategy,
+            pathkeys,
             left: Box::new(left),
             right: Box::new(right),
             schema,
@@ -1214,6 +1578,27 @@ impl<'a> Planner<'a> {
                 stats: NodeStats::new(cost, total_rows, width),
             })
         };
+
+        let set_masks: Vec<u32> = query
+            .grouping_sets
+            .iter()
+            .map(|set| grouping_mask(&query.group_by, set))
+            .collect();
+        let mut schema = plan.schema().to_vec();
+        schema.push(PlanColumn::new("grouping", OID_INT4));
+        let width = schema_width(&schema).max(1);
+        let rows = plan.rows();
+        let cost = Cost::new(
+            plan.startup_cost(),
+            plan.total_cost() + rows * self.model.cpu_operator_cost,
+        );
+        plan = Plan::Grouping(GroupingPlan {
+            input: Box::new(plan),
+            group_by: query.group_by.clone(),
+            set_masks,
+            schema,
+            stats: NodeStats::new(cost, rows, width),
+        });
 
         if let Some(having) = &query.having {
             plan = apply_filters(plan, vec![having.clone()], &self.model);
@@ -1532,6 +1917,8 @@ struct Relation {
 struct DpEntry {
     cost: Cost,
     rows: f64,
+    width: u32,
+    pathkeys: Vec<PathKey>,
     tree: JoinTreePlan,
 }
 
@@ -1568,10 +1955,116 @@ impl JoinTreePlan {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum JoinMethod {
-    Hash { build_left: bool },
+    Hash {
+        build_left: bool,
+        parallel_workers: usize,
+    },
+    Merge {
+        keys: Vec<(Expr, Expr)>,
+    },
     NestedLoop,
+}
+
+/// Maximum number of distinct-pathkey entries kept per relation set.
+const MAX_DP_ENTRIES_PER_SET: usize = 4;
+
+fn consider(
+    best: &mut Option<(Cost, JoinMethod, Vec<PathKey>)>,
+    cost: Cost,
+    method: JoinMethod,
+    pathkeys: Vec<PathKey>,
+) {
+    if best
+        .as_ref()
+        .is_none_or(|(current, _, _)| cost.total < current.total - 1e-9)
+    {
+        *best = Some((cost, method, pathkeys));
+    }
+}
+
+/// Prunes a relation set's candidate paths: for each produced ordering keep
+/// only the cheapest, then cap the list at [`MAX_DP_ENTRIES_PER_SET`].
+fn prune_entries(mut entries: Vec<DpEntry>) -> Vec<DpEntry> {
+    let mut pruned: Vec<DpEntry> = Vec::new();
+    for entry in entries.drain(..) {
+        if let Some(existing) = pruned
+            .iter_mut()
+            .find(|existing| existing.pathkeys == entry.pathkeys)
+        {
+            if is_better(&entry, Some(existing)) {
+                *existing = entry;
+            }
+        } else {
+            pruned.push(entry);
+        }
+    }
+    pruned.sort_by(|left, right| {
+        left.cost
+            .total
+            .total_cmp(&right.cost.total)
+            .then_with(|| left.rows.total_cmp(&right.rows))
+    });
+    pruned.truncate(MAX_DP_ENTRIES_PER_SET);
+    pruned
+}
+
+/// Extracts a merge key pair `(left key, right key)` from an equality that
+/// spans the two sides.
+fn merge_pair(
+    expr: &Expr,
+    left: &BTreeSet<usize>,
+    right: &BTreeSet<usize>,
+) -> Option<(Expr, Expr)> {
+    let Expr::Op {
+        op: OpKind::Eq,
+        left: expr_left,
+        right: expr_right,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let left_refs = expr_left.referenced_rtes();
+    let right_refs = expr_right.referenced_rtes();
+    let left_on_left = left_refs.iter().all(|index| left.contains(index));
+    let right_on_right = right_refs.iter().all(|index| right.contains(index));
+    if left_on_left && right_on_right {
+        return Some(((**expr_left).clone(), (**expr_right).clone()));
+    }
+    let left_on_right = left_refs.iter().all(|index| right.contains(index));
+    let right_on_left = right_refs.iter().all(|index| left.contains(index));
+    if left_on_right && right_on_left {
+        return Some(((**expr_right).clone(), (**expr_left).clone()));
+    }
+    None
+}
+
+fn pathkey_sort_clauses(keys: &[PathKey]) -> Vec<SortGroupClause> {
+    keys.iter()
+        .map(|key| SortGroupClause {
+            expr: key.expr.clone(),
+            ascending: key.ascending,
+            nulls_first: key.nulls_first,
+        })
+        .collect()
+}
+
+fn is_merge_key(expr: &Expr, keys: &[(Expr, Expr)]) -> bool {
+    let Expr::Op {
+        op: OpKind::Eq,
+        left,
+        right,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    keys.iter().any(|(key_left, key_right)| {
+        (left.as_ref() == key_left && right.as_ref() == key_right)
+            || (left.as_ref() == key_right && right.as_ref() == key_left)
+    })
 }
 
 fn is_better(candidate: &DpEntry, current: Option<&DpEntry>) -> bool {
@@ -1713,7 +2206,13 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
             collect_plan_rtes(&node.probe, out);
             collect_plan_rtes(&node.build, out);
         }
+        Plan::MergeJoin(node) => {
+            collect_plan_rtes(&node.left, out);
+            collect_plan_rtes(&node.right, out);
+        }
+        Plan::Gather(node) => collect_plan_rtes(&node.input, out),
         Plan::HashAggregate(node) => collect_plan_rtes(&node.input, out),
+        Plan::Grouping(node) => collect_plan_rtes(&node.input, out),
         Plan::WindowAgg(node) => collect_plan_rtes(&node.input, out),
         Plan::CreateTable(_) => {}
         Plan::Insert(node) => collect_plan_rtes(&node.source, out),
@@ -1742,6 +2241,42 @@ fn distinct_sort_keys(query: &SelectQuery) -> Vec<crate::query::SortGroupClause>
 }
 
 const DISABLE_PATH_COST: f64 = 1.0e10;
+
+/// Cost of a path including the sort it would still need to satisfy
+/// `required`.
+fn effective_cost(
+    model: &CostModel,
+    cost: Cost,
+    rows: f64,
+    width: u32,
+    pathkeys: &[PathKey],
+    required: Option<&[SortGroupClause]>,
+) -> f64 {
+    match required {
+        Some(sort) if !sort.is_empty() && !crate::index::pathkeys_satisfy(pathkeys, sort) => {
+            model.sort(cost, rows, width).total
+        }
+        _ => cost.total,
+    }
+}
+
+/// Bitmask of aggregated-away grouping columns for one grouping set.
+///
+/// The first `group_by` expression is the most significant bit, matching
+/// PostgreSQL's `GROUPING(a, b)` numbering.
+fn grouping_mask(group_by: &[Expr], set: &[Expr]) -> u32 {
+    let mut mask = 0u32;
+    for (index, expr) in group_by.iter().enumerate() {
+        if set.contains(expr) {
+            continue;
+        }
+        let shift = group_by.len().saturating_sub(1 + index);
+        if shift < 32 {
+            mask |= 1 << shift;
+        }
+    }
+    mask
+}
 
 /// Columns referenced by a query, as `(range-table index, attribute number)`.
 /// Every window function in the query's select list, `ORDER BY` and

@@ -532,18 +532,98 @@ impl ResourceManager for TwoPhaseManager {
     }
 }
 
+/// Writes two-phase records and directory entries in the durable order.
+///
+/// `prepare` appends and flushes the WAL record before creating the prepared
+/// file.  `commit_prepared` and `abort_prepared` append and flush the
+/// resolution record before removing it.  Redo of those records is handled by
+/// [`TwoPhaseManager`] and is idempotent.
+#[derive(Clone, Debug)]
+pub struct TwoPhaseCoordinator {
+    dir: PreparedXactDir,
+}
+
+impl TwoPhaseCoordinator {
+    /// Creates a coordinator over a prepared-transaction directory.
+    pub fn new(dir: PreparedXactDir) -> Self {
+        Self { dir }
+    }
+
+    /// The prepared-transaction directory.
+    pub fn dir(&self) -> &PreparedXactDir {
+        &self.dir
+    }
+
+    /// Logs `XACT_PREPARE`, flushes it, then writes `pg_twophase/<xid>`.
+    pub fn prepare(
+        &self,
+        writer: &mut crate::writer::WalWriter,
+        xid: u32,
+        gid: &str,
+        subxids: impl IntoIterator<Item = u32>,
+    ) -> Result<Lsn, WalError> {
+        let record = TwoPhaseRecord::new(TwoPhaseKind::Prepare, gid, subxids);
+        let wal = record.to_record(writer.prev_lsn(), xid)?;
+        let lsn = writer.append_record(&wal)?;
+        writer.flush()?;
+        self.dir.write(&PreparedTransaction {
+            xid,
+            gid: record.gid,
+            subxids: record.subxids,
+        })?;
+        Ok(lsn)
+    }
+
+    /// Logs `XACT_COMMIT_PREPARED`, flushes it, then removes the prepared file.
+    pub fn commit_prepared(
+        &self,
+        writer: &mut crate::writer::WalWriter,
+        xid: u32,
+    ) -> Result<Lsn, WalError> {
+        self.resolve(writer, xid, TwoPhaseKind::CommitPrepared)
+    }
+
+    /// Logs `XACT_ABORT_PREPARED`, flushes it, then removes the prepared file.
+    pub fn abort_prepared(
+        &self,
+        writer: &mut crate::writer::WalWriter,
+        xid: u32,
+    ) -> Result<Lsn, WalError> {
+        self.resolve(writer, xid, TwoPhaseKind::AbortPrepared)
+    }
+
+    fn resolve(
+        &self,
+        writer: &mut crate::writer::WalWriter,
+        xid: u32,
+        kind: TwoPhaseKind,
+    ) -> Result<Lsn, WalError> {
+        let xact = self.dir.read(xid)?;
+        let record = TwoPhaseRecord::new(kind, xact.gid, xact.subxids);
+        let wal = record.to_record(writer.prev_lsn(), xid)?;
+        let lsn = writer.append_record(&wal)?;
+        writer.flush()?;
+        self.dir.remove(xid)?;
+        Ok(lsn)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        PreparedResolution, PreparedTransaction, PreparedXactDir, PreparedXacts, TwoPhaseKind,
-        TwoPhaseManager, TwoPhaseRecord, XACT_RMID,
+        PreparedResolution, PreparedTransaction, PreparedXactDir, PreparedXacts,
+        TwoPhaseCoordinator, TwoPhaseKind, TwoPhaseManager, TwoPhaseRecord, XACT_RMID,
     };
     use crate::error::WalError;
     use crate::lsn::Lsn;
+    use crate::reader::WalReader;
+    use crate::record::WalRecord;
     use crate::redo::ResourceManager;
     use crate::test_support::TempDir;
+    use crate::timeline::TimelineId;
+    use crate::writer::{WalConfig, WalWriter};
 
     fn sample(kind: TwoPhaseKind) -> TwoPhaseRecord {
         TwoPhaseRecord::new(kind, "gid-42", [7u32, 9, 7])
@@ -711,5 +791,114 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(err, WalError::Corrupt(_)));
+    }
+
+    fn open_writer(dir: &TempDir) -> WalWriter {
+        WalWriter::create(dir.path().join("pg_wal"), WalConfig::new(1024)).unwrap()
+    }
+
+    fn read_records(dir: &TempDir) -> Vec<WalRecord> {
+        let mut reader = WalReader::open(
+            dir.path().join("pg_wal"),
+            TimelineId::FIRST,
+            1024,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        reader.records().map(|record| record.unwrap()).collect()
+    }
+
+    #[test]
+    fn prepare_flushes_wal_before_writing_the_directory_file() {
+        let dir = TempDir::new("twophase_coord_prepare");
+        let prepared = PreparedXactDir::new(dir.path().join("pg_twophase"));
+        let coordinator = TwoPhaseCoordinator::new(prepared.clone());
+        let mut writer = open_writer(&dir);
+
+        let lsn = coordinator.prepare(&mut writer, 42, "gid", [1, 2]).unwrap();
+        assert_eq!(writer.flushed_lsn(), writer.write_lsn());
+        assert!(writer.flushed_lsn() > Lsn::ZERO);
+        let stored = prepared.read(42).unwrap();
+        assert_eq!(stored.gid, "gid");
+        assert_eq!(stored.subxids, BTreeSet::from([1, 2]));
+
+        let records = read_records(&dir);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].lsn, lsn);
+        assert_eq!(
+            TwoPhaseRecord::from_record(&records[0]).unwrap().kind,
+            TwoPhaseKind::Prepare
+        );
+    }
+
+    #[test]
+    fn commit_prepared_writes_resolution_then_removes_the_file() {
+        let dir = TempDir::new("twophase_coord_commit");
+        let prepared = PreparedXactDir::new(dir.path().join("pg_twophase"));
+        let coordinator = TwoPhaseCoordinator::new(prepared.clone());
+        let mut writer = open_writer(&dir);
+        coordinator.prepare(&mut writer, 7, "gid-7", [3]).unwrap();
+        let commit_lsn = coordinator.commit_prepared(&mut writer, 7).unwrap();
+        assert!(!prepared.path_for(7).exists());
+        assert_eq!(writer.flushed_lsn(), writer.write_lsn());
+
+        let records = read_records(&dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].lsn, commit_lsn);
+        let resolution = TwoPhaseRecord::from_record(&records[1]).unwrap();
+        assert_eq!(resolution.kind, TwoPhaseKind::CommitPrepared);
+        assert_eq!(resolution.gid, "gid-7");
+        assert_eq!(resolution.subxids, BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn abort_prepared_writes_resolution_then_removes_the_file() {
+        let dir = TempDir::new("twophase_coord_abort");
+        let prepared = PreparedXactDir::new(dir.path().join("pg_twophase"));
+        let coordinator = TwoPhaseCoordinator::new(prepared.clone());
+        let mut writer = open_writer(&dir);
+        coordinator
+            .prepare(&mut writer, 8, "gid-8", std::iter::empty::<u32>())
+            .unwrap();
+        coordinator.abort_prepared(&mut writer, 8).unwrap();
+        assert!(!prepared.path_for(8).exists());
+        let records = read_records(&dir);
+        assert_eq!(
+            TwoPhaseRecord::from_record(&records[1]).unwrap().kind,
+            TwoPhaseKind::AbortPrepared
+        );
+    }
+
+    #[test]
+    fn failed_directory_write_leaves_the_wal_record_durable() {
+        let dir = TempDir::new("twophase_coord_fail");
+        let not_a_dir = dir.path().join("pg_twophase");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        let coordinator = TwoPhaseCoordinator::new(PreparedXactDir::new(not_a_dir.clone()));
+        let mut writer = open_writer(&dir);
+        assert!(coordinator.prepare(&mut writer, 9, "g", [1]).is_err());
+        assert_eq!(writer.flushed_lsn(), writer.write_lsn());
+        assert_eq!(read_records(&dir).len(), 1);
+    }
+
+    #[test]
+    fn redo_of_prepare_and_commit_is_idempotent() {
+        let dir = TempDir::new("twophase_coord_idempotent");
+        let prepared = PreparedXactDir::new(dir.path().join("pg_twophase"));
+        let coordinator = TwoPhaseCoordinator::new(prepared.clone());
+        let mut writer = open_writer(&dir);
+        coordinator.prepare(&mut writer, 10, "gid-10", [4]).unwrap();
+        coordinator.commit_prepared(&mut writer, 10).unwrap();
+        let records = read_records(&dir);
+
+        let mut manager = TwoPhaseManager::open(prepared.clone()).unwrap();
+        for _ in 0..2 {
+            for record in &records {
+                manager.redo(record).unwrap();
+            }
+        }
+        assert!(!prepared.path_for(10).exists());
+        assert!(manager.prepared().is_empty());
+        assert_eq!(manager.resolutions().len(), 2);
     }
 }

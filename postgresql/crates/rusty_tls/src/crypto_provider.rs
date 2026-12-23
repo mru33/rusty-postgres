@@ -4,14 +4,13 @@ use rusty_crypto::{AesGcm, ChaCha20Poly1305};
 
 use crate::error::TlsError;
 use crate::handshake::{CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384};
+use crate::hash::{HashProvider, SHA256_PROVIDER, SHA384_PROVIDER};
 
 /// A cipher suite implementation used by [`crate::RecordKeys`].
 ///
-/// The trait keeps the record layer independent of a concrete AEAD. Two
-/// providers ship with this crate: ChaCha20-Poly1305, which is available, and
-/// an AES-128-GCM provider whose AEAD operations report
-/// [`TlsError::Unsupported`] because `rusty_crypto` does not export an AES-GCM
-/// implementation.
+/// The trait keeps the record layer independent of a concrete AEAD. Three
+/// providers ship with this crate: ChaCha20-Poly1305 and AES-128-GCM, both
+/// using SHA-256, and AES-256-GCM using SHA-384.
 pub trait CryptoProvider: Send + Sync {
     /// The TLS cipher suite code point, for example
     /// [`CHACHA20_POLY1305_SHA256`].
@@ -25,6 +24,9 @@ pub trait CryptoProvider: Send + Sync {
 
     /// Whether the AEAD operations can actually run.
     fn is_available(&self) -> bool;
+
+    /// The hash and HKDF used by this suite's key schedule.
+    fn hash(&self) -> &'static dyn HashProvider;
 
     /// Whether the TLS handshake key schedule can use this suite.
     ///
@@ -76,6 +78,10 @@ impl CryptoProvider for ChaCha20Poly1305Provider {
         true
     }
 
+    fn hash(&self) -> &'static dyn HashProvider {
+        &SHA256_PROVIDER
+    }
+
     fn seal(
         &self,
         key: &[u8],
@@ -118,6 +124,10 @@ impl CryptoProvider for Aes128GcmProvider {
         true
     }
 
+    fn hash(&self) -> &'static dyn HashProvider {
+        &SHA256_PROVIDER
+    }
+
     fn seal(
         &self,
         key: &[u8],
@@ -141,10 +151,8 @@ impl CryptoProvider for Aes128GcmProvider {
 
 /// AES-256-GCM with SHA-384.
 ///
-/// The AEAD is available for the record layer, but the TLS 1.3 key schedule
-/// for this suite needs SHA-384, which this implementation does not provide.
-/// [`CryptoProvider::supports_handshake`] is therefore false and the suite is
-/// never selected during negotiation.
+/// The SHA-384 transcript, HKDF and Finished computations come from
+/// [`crate::Sha384Provider`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Aes256GcmProvider;
 
@@ -165,8 +173,8 @@ impl CryptoProvider for Aes256GcmProvider {
         true
     }
 
-    fn supports_handshake(&self) -> bool {
-        false
+    fn hash(&self) -> &'static dyn HashProvider {
+        &SHA384_PROVIDER
     }
 
     fn seal(
@@ -215,8 +223,7 @@ pub fn provider_for_suite(suite: u16) -> Option<&'static dyn CryptoProvider> {
 /// Choose a suite the client offered.
 ///
 /// Preference order is ChaCha20-Poly1305, AES-128-GCM, then AES-256-GCM.
-/// Only suites whose handshake hash is provided are eligible, so AES-256-GCM
-/// is skipped until a SHA-384 key schedule exists.
+/// Suites whose AEAD or handshake hash is unavailable are skipped.
 pub(crate) fn select_cipher_suite(
     offered: &[u16],
 ) -> Result<&'static dyn CryptoProvider, TlsError> {
@@ -260,11 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_or_unknown_suites() {
-        assert!(matches!(
-            select_cipher_suite(&[TLS_AES_256_GCM_SHA384]),
-            Err(TlsError::Alert(40))
-        ));
+    fn selects_aes256_when_it_is_the_only_option() {
+        assert_eq!(
+            select_cipher_suite(&[TLS_AES_256_GCM_SHA384])
+                .unwrap()
+                .cipher_suite(),
+            TLS_AES_256_GCM_SHA384
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_suites() {
         assert!(matches!(
             select_cipher_suite(&[0x1234]),
             Err(TlsError::Alert(40))
@@ -289,6 +302,9 @@ mod tests {
             assert!(provider.open(&key, &nonce, b"other", &sealed).is_err());
         }
         assert!(AES_256_GCM_PROVIDER.is_available());
-        assert!(!AES_256_GCM_PROVIDER.supports_handshake());
+        assert!(AES_256_GCM_PROVIDER.supports_handshake());
+        assert_eq!(AES_256_GCM_PROVIDER.hash().hash_len(), 48);
+        assert_eq!(AES_128_GCM_PROVIDER.hash().hash_len(), 32);
+        assert_eq!(CHACHA20_POLY1305_PROVIDER.hash().hash_len(), 32);
     }
 }

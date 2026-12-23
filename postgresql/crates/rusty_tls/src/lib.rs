@@ -20,9 +20,9 @@
 //!
 //! The cipher suites are `TLS_CHACHA20_POLY1305_SHA256` (the default),
 //! `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, negotiated in that
-//! preference order. AES-256-GCM records are implemented, but its SHA-384
-//! handshake key schedule is not, so it is not selected during a handshake.
-//! The only key exchange group is `x25519`.
+//! preference order. The first two use SHA-256 for the transcript and key
+//! schedule; AES-256-GCM uses SHA-384. The only key exchange group is
+//! `x25519`.
 //!
 //! # Authentication
 //!
@@ -37,6 +37,10 @@
 //! can be resumed through a [`SessionCache`] using the tickets issued in
 //! [`NewSessionTicket`] messages, and either side can rotate keys with
 //! [`TlsStream::key_update`].
+//!
+//! CertificateVerify signatures always use Ed25519 or ECDSA P-256 with
+//! SHA-256, independently of the cipher suite's transcript hash (SHA-256 or
+//! SHA-384).
 //!
 //! [`AnonymousIdentity`] remains available for in-memory tests and other
 //! already-trusted channels. It performs the key exchange, key schedule and
@@ -62,6 +66,7 @@ mod crypto_provider;
 mod error;
 mod field;
 mod handshake;
+mod hash;
 mod identity;
 mod keyschedule;
 mod private_key;
@@ -84,6 +89,7 @@ pub use handshake::{
     EncryptedExtensions, Finished, KeyShareEntry, KeyUpdate, NewSessionTicket, PskIdentity,
     ServerHello, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS13_VERSION, X25519_GROUP,
 };
+pub use hash::{HashProvider, SHA256_PROVIDER, SHA384_PROVIDER, Sha256Provider, Sha384Provider};
 pub use identity::{AnonymousIdentity, CertificateKey, ServerIdentity};
 pub use keyschedule::{
     ApplicationSecrets, HASH_LEN, HandshakeSecrets, IV_LEN, KEY_LEN, KeySchedule, TrafficSecret,

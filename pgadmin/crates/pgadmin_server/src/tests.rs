@@ -4,17 +4,22 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rusty_pgwire as pgwire;
 
 use crate::app::{App, AppServices};
+use crate::backup::{
+    ArchiveFormat, BackupEngine, BackupLimits, BackupService, RestoreSettings, RestoreSummary,
+    RustyDumpEngine,
+};
 use crate::cancel::CancelFlag;
 use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::http::{Headers, Method, Query, Request, Response, Version, read_request};
+use crate::jobs::JobManager;
 use crate::json::{self, Value};
 use crate::logging::RequestLog;
 use crate::metrics::Metrics;
@@ -58,16 +63,26 @@ fn request(method: Method, path: &str) -> Request {
 }
 
 fn send(app: &App, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Response {
-    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+    send_bytes(app, method, path, headers, body.as_bytes())
+}
+
+fn send_bytes(
+    app: &App,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
+    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
     for (name, value) in headers {
-        raw.push_str(&format!("{name}: {value}\r\n"));
+        raw.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     if !body.is_empty() {
-        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        raw.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
-    raw.push_str("\r\n");
-    raw.push_str(body);
-    app.handle_bytes(raw.as_bytes())
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(body);
+    app.handle_bytes(&raw)
         .expect("request should produce a response")
 }
 
@@ -307,6 +322,14 @@ fn send_rows(stream: &mut TcpStream, columns: &[(&str, i32)], rows: &[&[Option<&
 fn send_server_error(stream: &mut TcpStream, code: &str, message: &str) {
     let fields = pgwire::ErrorFields::new("ERROR", code, message);
     write_message(stream, &pgwire::error_response(&fields));
+    write_message(
+        stream,
+        &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+    );
+}
+
+fn send_command(stream: &mut TcpStream, tag: &str) {
+    write_message(stream, &pgwire::command_complete(tag));
     write_message(
         stream,
         &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
@@ -2429,6 +2452,689 @@ fn duplicate_user_names_are_rejected() {
         create_user_api(&app, &cookie, &csrf, "DUP", "pw", "viewer", true).status,
         409
     );
+}
+
+// ---------------------------------------------------------------------------
+// Backup, restore and jobs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum FakeRestore {
+    Success(u64),
+    SqlState(&'static str),
+    WaitForCancel,
+}
+
+struct FakeEngine {
+    dump_bytes: Vec<u8>,
+    preview_lines: Vec<String>,
+    restore_mode: FakeRestore,
+    seen: Mutex<Vec<(ArchiveFormat, RestoreSettings)>>,
+}
+
+impl FakeEngine {
+    fn new(dump_bytes: &[u8]) -> Self {
+        Self {
+            dump_bytes: dump_bytes.to_vec(),
+            preview_lines: Vec::new(),
+            restore_mode: FakeRestore::Success(1),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_preview(mut self, lines: &[&str]) -> Self {
+        self.preview_lines = lines.iter().map(|line| (*line).to_owned()).collect();
+        self
+    }
+
+    fn with_restore(mut self, mode: FakeRestore) -> Self {
+        self.restore_mode = mode;
+        self
+    }
+
+    fn seen(&self) -> Vec<(ArchiveFormat, RestoreSettings)> {
+        self.seen.lock().expect("seen").clone()
+    }
+}
+
+impl BackupEngine for FakeEngine {
+    fn dump(
+        &self,
+        _profile: &crate::profiles::ConnectionProfile,
+        _request: &crate::backup::DumpRequest,
+        out: &mut dyn Write,
+        cancel: &CancelFlag,
+    ) -> crate::error::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(crate::error::Error::new(400, "query cancelled").with_code("57014"));
+        }
+        out.write_all(&self.dump_bytes)
+            .map_err(|_| crate::error::Error::internal("fake dump write failed"))?;
+        Ok(())
+    }
+
+    fn preview(
+        &self,
+        _profile: &crate::profiles::ConnectionProfile,
+        _archive_path: &std::path::Path,
+        _format: ArchiveFormat,
+    ) -> crate::error::Result<Vec<String>> {
+        Ok(self.preview_lines.clone())
+    }
+
+    fn restore(
+        &self,
+        _profile: &crate::profiles::ConnectionProfile,
+        _archive_path: &std::path::Path,
+        format: ArchiveFormat,
+        settings: &RestoreSettings,
+        progress: &dyn Fn(u64, u64),
+        cancel: &CancelFlag,
+    ) -> crate::error::Result<RestoreSummary> {
+        self.seen.lock().expect("seen").push((format, *settings));
+        match self.restore_mode {
+            FakeRestore::Success(statements) => {
+                progress(statements, statements);
+                Ok(RestoreSummary { statements })
+            }
+            FakeRestore::SqlState(code) => {
+                progress(1, 2);
+                Err(crate::error::Error::new(400, "restore failed").with_code(code))
+            }
+            FakeRestore::WaitForCancel => {
+                for _ in 0..400 {
+                    if cancel.is_cancelled() {
+                        return Err(
+                            crate::error::Error::new(400, "query cancelled").with_code("57014")
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(crate::error::Error::internal(
+                    "fake restore was not cancelled",
+                ))
+            }
+        }
+    }
+}
+
+fn fake_app(engine: Arc<FakeEngine>, limits: BackupLimits) -> App {
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
+    let mut services = AppServices::new();
+    services.profiles = Arc::new(InMemoryProfileStore::new(Arc::clone(&cipher)));
+    services.connector = Arc::new(PgConnector::new(cipher, ConnectorConfig::default()));
+    services.backup = Arc::new(BackupService::new(engine, limits));
+    services.jobs = Arc::new(JobManager::new(limits.jobs_per_user));
+    services.ui = Arc::new(UiAssets::embedded());
+    App::with_services(services)
+}
+
+fn backup_request(app: &App, cookie: &str, csrf: &str, id: &str, body: &str) -> Response {
+    send(
+        app,
+        "POST",
+        &format!("/api/servers/{id}/backup"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        body,
+    )
+}
+
+fn preview_request(app: &App, cookie: &str, csrf: &str, id: &str, body: &[u8]) -> Response {
+    send_bytes(
+        app,
+        "POST",
+        &format!("/api/servers/{id}/restore/preview"),
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        body,
+    )
+}
+
+fn restore_request(
+    app: &App,
+    cookie: &str,
+    csrf: &str,
+    id: &str,
+    body: &[u8],
+    single_transaction: bool,
+) -> Response {
+    let path = if single_transaction {
+        format!("/api/servers/{id}/restore?single_transaction=1")
+    } else {
+        format!("/api/servers/{id}/restore")
+    };
+    send_bytes(
+        app,
+        "POST",
+        &path,
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        body,
+    )
+}
+
+fn streamed_body(response: &Response) -> Vec<u8> {
+    let mut raw = Vec::new();
+    response
+        .write_to(&mut raw, false, false)
+        .expect("write streamed response");
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end")
+        + 4;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    assert!(headers.contains("transfer-encoding: chunked"), "{headers}");
+    let mut position = header_end;
+    let mut body = Vec::new();
+    loop {
+        let line_end = raw[position..]
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk line")
+            + position;
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&raw[position..line_end])
+                .expect("chunk size")
+                .trim(),
+            16,
+        )
+        .expect("chunk size");
+        position = line_end + 2;
+        if size == 0 {
+            break;
+        }
+        body.extend_from_slice(&raw[position..position + size]);
+        position += size + 2;
+    }
+    body
+}
+
+fn job_id(response: &Response) -> String {
+    body_json(response)
+        .get("job")
+        .and_then(|job| job.get("id"))
+        .and_then(Value::as_str)
+        .expect("job id")
+        .to_owned()
+}
+
+fn wait_for_job(app: &App, cookie: &str, id: &str, expected: &[&str]) -> Value {
+    for _ in 0..300 {
+        let response = send(
+            app,
+            "GET",
+            &format!("/api/jobs/{id}"),
+            &[("Cookie", cookie)],
+            "",
+        );
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        if let Some(status) = value.get("status").and_then(Value::as_str)
+            && expected.contains(&status)
+        {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("job {id} did not reach {expected:?}");
+}
+
+fn backup_case(format: &str, content_type: &str, extension: &str) {
+    let engine = Arc::new(FakeEngine::new(b"FAKE-DUMP-BYTES"));
+    let app = fake_app(Arc::clone(&engine), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "Owned", None);
+    let id = profile_id(&created);
+    let response = backup_request(
+        &app,
+        &cookie,
+        &csrf,
+        &id,
+        &format!(r#"{{"format":"{format}"}}"#),
+    );
+    assert_eq!(response.status, 200, "{:?}", body_json(&response));
+    assert_eq!(header(&response, "Content-Type"), Some(content_type));
+    let disposition = header(&response, "Content-Disposition").expect("disposition");
+    assert!(disposition.contains("attachment;"), "{disposition}");
+    assert!(disposition.contains(extension), "{disposition}");
+    assert_eq!(streamed_body(&response), b"FAKE-DUMP-BYTES");
+
+    let jobs = send(&app, "GET", "/api/jobs", &[("Cookie", &cookie)], "");
+    let jobs = body_json(&jobs);
+    let entries = array(jobs.get("jobs").expect("jobs"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].get("status").and_then(Value::as_str),
+        Some("done")
+    );
+    assert_eq!(entries[0].get("percent").and_then(Value::as_u64), Some(100));
+}
+
+#[test]
+fn backup_plain_download() {
+    backup_case("plain", "application/sql", ".sql");
+}
+
+#[test]
+fn backup_custom_download() {
+    backup_case("custom", "application/octet-stream", ".dump");
+}
+
+#[test]
+fn backup_tar_download() {
+    backup_case("tar", "application/x-tar", ".tar");
+}
+
+#[test]
+fn backup_directory_download() {
+    backup_case("directory", "application/x-tar", ".tar");
+}
+
+#[test]
+fn restore_preview_lists_objects() {
+    let engine = Arc::new(FakeEngine::new(b"x").with_preview(&["TABLE public.t", "DATA public.t"]));
+    let app = fake_app(engine, BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "Owned", None);
+    let id = profile_id(&created);
+    let response = preview_request(&app, &cookie, &csrf, &id, b"SELECT 1;");
+    assert_eq!(response.status, 200, "{:?}", body_json(&response));
+    let value = body_json(&response);
+    assert_eq!(value.get("format").and_then(Value::as_str), Some("plain"));
+    let objects = array(value.get("objects").expect("objects"));
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[0].as_str(), Some("TABLE public.t"));
+}
+
+#[test]
+fn restore_apply_success_records_single_transaction() {
+    let engine = Arc::new(FakeEngine::new(b"x").with_restore(FakeRestore::Success(3)));
+    let app = fake_app(Arc::clone(&engine), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "Owned", None);
+    let id = profile_id(&created);
+    let response = restore_request(&app, &cookie, &csrf, &id, b"SELECT 1;", true);
+    assert_eq!(response.status, 202, "{:?}", body_json(&response));
+    let job = job_id(&response);
+    let value = wait_for_job(&app, &cookie, &job, &["done"]);
+    assert_eq!(value.get("percent").and_then(Value::as_u64), Some(100));
+    assert_eq!(
+        engine.seen(),
+        vec![(
+            ArchiveFormat::Plain,
+            RestoreSettings {
+                single_transaction: true
+            }
+        )]
+    );
+}
+
+#[test]
+fn restore_sqlstate_failure_is_reported() {
+    let engine = Arc::new(FakeEngine::new(b"x").with_restore(FakeRestore::SqlState("42P01")));
+    let app = fake_app(engine, BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "Owned", None);
+    let id = profile_id(&created);
+    let response = restore_request(&app, &cookie, &csrf, &id, b"SELECT 1;", false);
+    assert_eq!(response.status, 202);
+    let job = job_id(&response);
+    let value = wait_for_job(&app, &cookie, &job, &["failed"]);
+    assert_eq!(value.get("sqlstate").and_then(Value::as_str), Some("42P01"));
+    assert!(value.get("error").and_then(Value::as_str).is_some());
+}
+
+#[test]
+fn job_lifecycle_and_cancel() {
+    let engine = Arc::new(FakeEngine::new(b"x").with_restore(FakeRestore::WaitForCancel));
+    let app = fake_app(engine, BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server(&app, &cookie, &csrf, "Owned", None);
+    let id = profile_id(&created);
+    let response = restore_request(&app, &cookie, &csrf, &id, b"SELECT 1;", false);
+    assert_eq!(response.status, 202);
+    let job = job_id(&response);
+    wait_for_job(&app, &cookie, &job, &["running"]);
+
+    let cancelled = send(
+        &app,
+        "POST",
+        &format!("/api/jobs/{job}/cancel"),
+        &[("Cookie", &cookie), ("X-CSRF-Token", &csrf)],
+        "",
+    );
+    assert_eq!(cancelled.status, 200);
+    let value = wait_for_job(&app, &cookie, &job, &["cancelled"]);
+    assert_eq!(
+        value.get("status").and_then(Value::as_str),
+        Some("cancelled")
+    );
+}
+
+#[test]
+fn backup_restore_authorization_matrix() {
+    let engine = Arc::new(FakeEngine::new(b"DUMP"));
+    let app = fake_app(engine, BackupLimits::default());
+    let (admin_cookie, admin_csrf) = login(&app);
+    for (name, role) in [("operator", "operator"), ("viewer", "viewer")] {
+        assert_eq!(
+            create_user_api(&app, &admin_cookie, &admin_csrf, name, "pw", role, true).status,
+            201
+        );
+    }
+    let (operator_cookie, operator_csrf) = session_parts(&login_as(&app, "operator", "pw"));
+    let (viewer_cookie, viewer_csrf) = session_parts(&login_as(&app, "viewer", "pw"));
+    let admin_profile = profile_id(&create_server(
+        &app,
+        &admin_cookie,
+        &admin_csrf,
+        "admin",
+        None,
+    ));
+    let operator_profile = profile_id(&create_server(
+        &app,
+        &operator_cookie,
+        &operator_csrf,
+        "operator",
+        None,
+    ));
+
+    assert_eq!(
+        backup_request(&app, &viewer_cookie, &viewer_csrf, &admin_profile, "{}").status,
+        403
+    );
+    assert_eq!(
+        backup_request(&app, &operator_cookie, &operator_csrf, &admin_profile, "{}").status,
+        403,
+        "operator cannot use another user's profile"
+    );
+    assert_eq!(
+        backup_request(
+            &app,
+            &operator_cookie,
+            &operator_csrf,
+            &operator_profile,
+            "{}"
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        restore_request(
+            &app,
+            &operator_cookie,
+            &operator_csrf,
+            &operator_profile,
+            b"SELECT 1;",
+            false
+        )
+        .status,
+        403,
+        "restore is admin-only"
+    );
+    assert_eq!(
+        restore_request(
+            &app,
+            &admin_cookie,
+            &admin_csrf,
+            &operator_profile,
+            b"SELECT 1;",
+            false
+        )
+        .status,
+        202,
+        "admin can restore another user's profile"
+    );
+}
+
+#[test]
+fn restore_upload_size_cap() {
+    let app = fake_app(
+        Arc::new(FakeEngine::new(b"x")),
+        BackupLimits {
+            max_upload_bytes: 8,
+            ..BackupLimits::default()
+        },
+    );
+    let (cookie, csrf) = login(&app);
+    let id = profile_id(&create_server(&app, &cookie, &csrf, "Owned", None));
+    let response = restore_request(&app, &cookie, &csrf, &id, b"SELECT 1;", false);
+    assert_eq!(response.status, 413);
+}
+
+#[test]
+fn backup_dump_size_cap() {
+    let app = fake_app(
+        Arc::new(FakeEngine::new(b"12345678")),
+        BackupLimits {
+            max_dump_bytes: 4,
+            ..BackupLimits::default()
+        },
+    );
+    let (cookie, csrf) = login(&app);
+    let id = profile_id(&create_server(&app, &cookie, &csrf, "Owned", None));
+    let response = backup_request(&app, &cookie, &csrf, &id, "{}");
+    assert_eq!(response.status, 502);
+    assert!(
+        body_json(&response)
+            .get("error")
+            .and_then(Value::as_str)
+            .expect("error")
+            .contains("size limit")
+    );
+}
+
+#[test]
+fn invalid_archive_is_rejected() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"x")), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let id = profile_id(&create_server(&app, &cookie, &csrf, "Owned", None));
+    let response = restore_request(&app, &cookie, &csrf, &id, &[0xff, 0xfe, 0x00], false);
+    assert_eq!(response.status, 400);
+    assert!(
+        body_json(&response)
+            .get("error")
+            .and_then(Value::as_str)
+            .expect("error")
+            .contains("archive format")
+    );
+}
+
+#[test]
+fn jobs_are_isolated_per_user() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"DUMP")), BackupLimits::default());
+    let (admin_cookie, admin_csrf) = login(&app);
+    for name in ["one", "two"] {
+        assert_eq!(
+            create_user_api(
+                &app,
+                &admin_cookie,
+                &admin_csrf,
+                name,
+                "pw",
+                "operator",
+                true
+            )
+            .status,
+            201
+        );
+    }
+    let (one_cookie, one_csrf) = session_parts(&login_as(&app, "one", "pw"));
+    let (two_cookie, two_csrf) = session_parts(&login_as(&app, "two", "pw"));
+    let one_profile = profile_id(&create_server(&app, &one_cookie, &one_csrf, "one", None));
+    let two_profile = profile_id(&create_server(&app, &two_cookie, &two_csrf, "two", None));
+    assert_eq!(
+        backup_request(&app, &one_cookie, &one_csrf, &one_profile, "{}").status,
+        200
+    );
+    assert_eq!(
+        backup_request(&app, &two_cookie, &two_csrf, &two_profile, "{}").status,
+        200
+    );
+
+    let one_jobs = body_json(&send(
+        &app,
+        "GET",
+        "/api/jobs",
+        &[("Cookie", &one_cookie)],
+        "",
+    ));
+    let two_jobs = body_json(&send(
+        &app,
+        "GET",
+        "/api/jobs",
+        &[("Cookie", &two_cookie)],
+        "",
+    ));
+    let admin_jobs = body_json(&send(
+        &app,
+        "GET",
+        "/api/jobs",
+        &[("Cookie", &admin_cookie)],
+        "",
+    ));
+    assert_eq!(array(one_jobs.get("jobs").expect("jobs")).len(), 1);
+    assert_eq!(array(two_jobs.get("jobs").expect("jobs")).len(), 1);
+    assert_eq!(array(admin_jobs.get("jobs").expect("jobs")).len(), 2);
+    let one_id = array(one_jobs.get("jobs").unwrap())[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("id");
+    let two_id = array(two_jobs.get("jobs").unwrap())[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("id");
+    assert_ne!(one_id, two_id);
+}
+
+#[test]
+fn backup_and_jobs_never_expose_the_password() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"DUMP")), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let created = create_server_at(
+        &app,
+        &cookie,
+        &csrf,
+        "Secret",
+        5432,
+        Some("job-secret-password"),
+        true,
+    );
+    let id = profile_id(&created);
+    let response = backup_request(&app, &cookie, &csrf, &id, "{}");
+    assert_eq!(response.status, 200);
+    let dump = streamed_body(&response);
+    assert!(!String::from_utf8_lossy(&dump).contains("job-secret-password"));
+    let jobs = send(&app, "GET", "/api/jobs", &[("Cookie", &cookie)], "");
+    let text = String::from_utf8_lossy(&jobs.body);
+    assert!(!text.contains("job-secret-password"), "{text}");
+    assert!(!text.contains("password"), "{text}");
+}
+
+#[test]
+fn backup_requires_csrf() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"DUMP")), BackupLimits::default());
+    let (cookie, _csrf) = login(&app);
+    let id = profile_id(&create_server(&app, &cookie, &_csrf, "Owned", None));
+    let response = send(
+        &app,
+        "POST",
+        &format!("/api/servers/{id}/backup"),
+        &[("Content-Type", "application/json"), ("Cookie", &cookie)],
+        "{}",
+    );
+    assert_eq!(response.status, 403);
+}
+
+#[test]
+fn restore_unknown_profile_is_404() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"x")), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let response = restore_request(&app, &cookie, &csrf, "999", b"SELECT 1;", false);
+    assert_eq!(response.status, 404);
+}
+
+#[test]
+fn cancel_unknown_job_is_404() {
+    let app = fake_app(Arc::new(FakeEngine::new(b"x")), BackupLimits::default());
+    let (cookie, csrf) = login(&app);
+    let response = send(
+        &app,
+        "POST",
+        "/api/jobs/nope/cancel",
+        &[("Cookie", &cookie), ("X-CSRF-Token", &csrf)],
+        "",
+    );
+    assert_eq!(response.status, 404);
+}
+
+#[test]
+fn single_transaction_restore_rolls_back_on_sqlstate_error() {
+    let (port, server) = spawn_pg_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        for expected in [
+            "SET standard_conforming_strings = on",
+            "SET check_function_bodies = false",
+            "SET search_path = ''",
+            "BEGIN",
+            "SELECT 1;",
+        ] {
+            assert_eq!(read_query(&mut stream), expected);
+            send_command(&mut stream, "SET");
+        }
+        assert_eq!(read_query(&mut stream), "SELECT * FROM missing;");
+        send_server_error(&mut stream, "42P01", "relation \"missing\" does not exist");
+        assert_eq!(read_query(&mut stream), "ROLLBACK");
+        send_command(&mut stream, "ROLLBACK");
+    });
+
+    let cipher: Arc<dyn SecretCipher> = Arc::new(AeadCipher::for_tests(b"test secret"));
+    let store = InMemoryProfileStore::new(Arc::clone(&cipher));
+    let profile = store
+        .create(NewProfile {
+            name: "mock".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            user: "postgres".to_owned(),
+            database: "postgres".to_owned(),
+            password: None,
+            read_only: false,
+            owner_id: 0,
+        })
+        .expect("profile");
+    let (path, mut file) = crate::backup::create_temp_file("restore-sql").expect("temp");
+    file.write_all(b"SELECT 1;\nSELECT * FROM missing;\n")
+        .expect("write");
+    drop(file);
+
+    let engine = RustyDumpEngine::new(cipher, Duration::from_secs(5));
+    let error = engine
+        .restore(
+            &profile,
+            &path,
+            ArchiveFormat::Plain,
+            &RestoreSettings {
+                single_transaction: true,
+            },
+            &|_, _| {},
+            &CancelFlag::new(),
+        )
+        .expect_err("restore fails");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(error.code(), Some("42P01"));
+    server.join().expect("server thread");
 }
 
 // ---------------------------------------------------------------------------

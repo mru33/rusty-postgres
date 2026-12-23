@@ -11,30 +11,28 @@
 //!
 //! Statuses are grouped into 8 KiB pages (32 768 xids per page), and pages into
 //! SLRU-style segments of [`CLOG_PAGES_PER_SEGMENT`] pages (1 048 576 xids per
-//! segment). Each segment is one [`RelationFile`] named `0000`, `0001`, ... in
-//! the commit log directory, which is exactly PostgreSQL's `pg_xact` layout.
+//! segment). Each segment is one [`rusty_storage::RelationFile`] named `0000`,
+//! `0001`, ... in the commit log directory, which is exactly PostgreSQL's
+//! `pg_xact` layout.
 //!
-//! Persistence is explicit: [`Clog::set_status`] only updates the in-memory
-//! page cache. [`Clog::checkpoint`] writes every dirty page and *then* fsyncs
-//! each touched segment, so a crash leaves either the old or the new complete
-//! page on disk. [`Clog::truncate`] drops segments below a floor once the
-//! vacuum horizon proves nobody needs them.
+//! Persistence is explicit: [`Clog::set_status`] only updates the buffer pool.
+//! [`Clog::checkpoint`] writes every dirty page and *then* fsyncs each touched
+//! segment, so a crash leaves either the old or the new complete page on disk.
+//! [`Clog::truncate`] drops segments below a floor once the vacuum horizon
+//! proves nobody needs them.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io;
-use std::path::{Path, PathBuf};
-
-use rusty_storage::{PAGE_SIZE, Page, RelationFile, StorageError};
+use std::path::Path;
+use std::sync::Mutex;
 
 use crate::error::MvccError;
-use crate::watermark::WatermarkFile;
+use crate::slru::{DEFAULT_SLRU_SLOTS, SLRU_PAYLOAD_SIZE, SlruBuffer, SlruPage, SlruStats};
 use crate::xid::TransactionId;
 
 /// Number of transaction statuses stored in one byte.
 pub const CLOG_XACTS_PER_BYTE: u32 = 4;
 /// Number of transaction statuses stored in one page.
-pub const CLOG_XACTS_PER_PAGE: u32 = PAGE_SIZE as u32 * CLOG_XACTS_PER_BYTE;
+pub const CLOG_XACTS_PER_PAGE: u32 = SLRU_PAYLOAD_SIZE as u32 * CLOG_XACTS_PER_BYTE;
 /// Number of pages in one SLRU segment.
 pub const CLOG_PAGES_PER_SEGMENT: u32 = 32;
 /// Number of transaction statuses stored in one SLRU segment.
@@ -120,7 +118,7 @@ pub fn segment_name(segment: u32) -> String {
 ///
 /// Tests use it to count syncs or inject a failure. The default is a real
 /// `fsync`.
-pub type SyncHook = Box<dyn FnMut(&mut RelationFile) -> Result<(), StorageError> + Send>;
+pub use crate::slru::SyncHook;
 
 fn page_of(raw: u32) -> u32 {
     raw / CLOG_XACTS_PER_PAGE
@@ -147,31 +145,16 @@ fn shift_byte(byte: u8, shift: u32) -> u8 {
 /// The commit log.
 ///
 /// It can be purely in memory ([`Clog::in_memory`]) or backed by a directory of
-/// segment files ([`Clog::open`]). All pages are cached in memory; the file is
-/// the durable copy.
+/// segment files ([`Clog::open`]). Pages live in a bounded SLRU buffer pool;
+/// the file is the durable copy.
 pub struct Clog {
-    dir: Option<PathBuf>,
-    segments: BTreeMap<u32, RelationFile>,
-    pages: BTreeMap<u32, Box<[u8]>>,
-    dirty: BTreeSet<u32>,
-    oldest_page: u32,
-    floor: WatermarkFile,
-    writes: u64,
-    syncs: u64,
-    sync_hook: Option<SyncHook>,
+    buffer: Mutex<SlruBuffer<SlruPage>>,
 }
 
 impl fmt::Debug for Clog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Clog")
-            .field("file_backed", &self.dir.is_some())
-            .field("segments", &self.segments.len())
-            .field("cached_pages", &self.pages.len())
-            .field("dirty_pages", &self.dirty.len())
-            .field("oldest_page", &self.oldest_page)
-            .field("writes", &self.writes)
-            .field("syncs", &self.syncs)
-            .finish()
+        let buffer = crate::lock(&self.buffer);
+        f.debug_struct("Clog").field("buffer", &*buffer).finish()
     }
 }
 
@@ -180,108 +163,40 @@ impl Clog {
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            dir: None,
-            segments: BTreeMap::new(),
-            pages: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            oldest_page: 0,
-            floor: WatermarkFile::in_memory(0),
-            writes: 0,
-            syncs: 0,
-            sync_hook: None,
+            buffer: Mutex::new(SlruBuffer::in_memory(DEFAULT_SLRU_SLOTS)),
         }
     }
 
-    /// Opens (or creates) a commit log stored in `dir`, loading every page.
+    /// Opens (or creates) a commit log stored in `dir`.
+    ///
+    /// Pages are loaded on demand through the SLRU buffer pool.
     ///
     /// # Errors
     ///
     /// Returns [`MvccError::Io`] when the directory or a segment cannot be
     /// accessed and [`MvccError::Corrupt`] when a segment file is malformed.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
-        let floor = WatermarkFile::open(dir.join("xact_floor"), 0)?;
-        let oldest_page = floor.value();
-        let mut clog = Self {
-            dir: Some(dir.clone()),
-            segments: BTreeMap::new(),
-            pages: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            oldest_page,
-            floor,
-            writes: 0,
-            syncs: 0,
-            sync_hook: None,
-        };
-
-        let mut paths = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if path.is_file() && name.len() == 4 && name.chars().all(|c| c.is_ascii_hexdigit()) {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-
-        for path in paths {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let segment = u32::from_str_radix(&name, 16)
-                .map_err(|_| MvccError::Corrupt(format!("bad commit log segment name {name}")))?;
-            let file = RelationFile::open(&path)?;
-            let blocks = file.nblocks()?;
-            if blocks > u64::from(CLOG_PAGES_PER_SEGMENT) {
-                return Err(MvccError::Corrupt(format!(
-                    "commit log segment {segment} has {blocks} pages, at most {CLOG_PAGES_PER_SEGMENT} allowed"
-                )));
-            }
-            clog.segments.insert(segment, file);
-        }
-
-        let segments: Vec<u32> = clog.segments.keys().copied().collect();
-        for segment in segments {
-            let blocks = clog
-                .segments
-                .get(&segment)
-                .ok_or_else(|| MvccError::Corrupt(format!("missing segment {segment}")))?
-                .nblocks()?;
-            for block in 0..u32::try_from(blocks).unwrap_or(u32::MAX) {
-                let mut page = Page::new();
-                clog.segments
-                    .get_mut(&segment)
-                    .ok_or_else(|| MvccError::Corrupt(format!("missing segment {segment}")))?
-                    .read_block(block, &mut page)?;
-                let absolute = segment * CLOG_PAGES_PER_SEGMENT + block;
-                clog.pages
-                    .insert(absolute, page.as_bytes().to_vec().into_boxed_slice());
-            }
-        }
-
-        Ok(clog)
+        Ok(Self {
+            buffer: Mutex::new(SlruBuffer::open(dir, DEFAULT_SLRU_SLOTS)?),
+        })
     }
 
     /// Returns `true` when this commit log is backed by files.
     #[must_use]
     pub fn is_file_backed(&self) -> bool {
-        self.dir.is_some()
+        crate::lock(&self.buffer).is_file_backed()
     }
 
     /// Returns the number of cached pages.
     #[must_use]
     pub fn cached_pages(&self) -> usize {
-        self.pages.len()
+        crate::lock(&self.buffer).stats().resident
     }
 
     /// Returns the number of pages changed since the last checkpoint.
     #[must_use]
     pub fn dirty_pages(&self) -> usize {
-        self.dirty.len()
+        crate::lock(&self.buffer).dirty_pages()
     }
 
     /// Returns the first page this commit log still tracks.
@@ -291,48 +206,61 @@ impl Clog {
     /// frozen, so a late read must not resurrect them as "in progress".
     #[must_use]
     pub fn oldest_page(&self) -> u32 {
-        self.oldest_page
+        crate::lock(&self.buffer).floor()
     }
 
     /// Returns how many pages have been written to disk so far.
     #[must_use]
     pub fn writes(&self) -> u64 {
-        self.writes
+        crate::lock(&self.buffer).stats().writes
     }
 
     /// Returns how many segment syncs have been performed so far.
     #[must_use]
     pub fn syncs(&self) -> u64 {
-        self.syncs
+        crate::lock(&self.buffer).stats().syncs
     }
 
     /// Returns the number of open segment files.
     #[must_use]
     pub fn segment_count(&self) -> usize {
-        self.segments.len()
+        crate::lock(&self.buffer).segment_count()
+    }
+
+    /// Returns the buffer pool statistics.
+    #[must_use]
+    pub fn stats(&self) -> SlruStats {
+        crate::lock(&self.buffer).stats()
     }
 
     /// Installs a hook used instead of `fsync` by [`Clog::checkpoint`].
     pub fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
-        self.sync_hook = hook;
+        crate::lock(&self.buffer).set_sync_hook(hook);
     }
 
     /// Returns the status recorded for `xid`.
+    ///
+    /// A page that fails its checksum is reported as
+    /// [`TransactionStatus::InProgress`]; use [`Clog::stats`] or a direct
+    /// buffer read to observe the corruption.
     #[must_use]
     pub fn get_status(&self, xid: TransactionId) -> TransactionStatus {
+        let mut buffer = crate::lock(&self.buffer);
         let page = page_of(xid.as_u32());
-        if page < self.oldest_page {
+        if page < buffer.floor() {
             return TransactionStatus::Committed;
         }
-        match self.pages.get(&page) {
-            Some(buf) => decode(buf, xid.as_u32()),
-            None => TransactionStatus::InProgress,
+        match buffer.pin_existing(page) {
+            Ok(Some(pin)) => decode(pin.as_slice(), xid.as_u32()),
+            Ok(None) => TransactionStatus::InProgress,
+            Err(_) => TransactionStatus::InProgress,
         }
     }
 
     /// Records `status` for `xid` in memory.
     ///
-    /// The change becomes durable only after [`Clog::checkpoint`].
+    /// The change becomes durable only after [`Clog::checkpoint`] or
+    /// [`Clog::flush`].
     ///
     /// # Errors
     ///
@@ -343,16 +271,13 @@ impl Clog {
         xid: TransactionId,
         status: TransactionStatus,
     ) -> Result<(), MvccError> {
+        let mut buffer = crate::lock(&self.buffer);
         let page = page_of(xid.as_u32());
-        if page < self.oldest_page {
+        if page < buffer.floor() {
             return Err(MvccError::InvalidXid(xid));
         }
-        let buf = self
-            .pages
-            .entry(page)
-            .or_insert_with(|| vec![0u8; PAGE_SIZE].into_boxed_slice());
-        encode(buf, xid.as_u32(), status);
-        self.dirty.insert(page);
+        let mut pin = buffer.pin(page)?;
+        encode(pin.as_mut_slice(), xid.as_u32(), status);
         Ok(())
     }
 
@@ -366,51 +291,23 @@ impl Clog {
     /// Returns [`MvccError::Io`] when a write or sync fails and
     /// [`MvccError::Corrupt`] when internal bookkeeping is inconsistent.
     pub fn checkpoint(&mut self) -> Result<(), MvccError> {
-        if self.dirty.is_empty() {
-            return Ok(());
-        }
-        if self.dir.is_none() {
-            self.dirty.clear();
-            return Ok(());
-        }
+        crate::lock(&self.buffer).checkpoint()
+    }
 
-        let dirty: Vec<u32> = self.dirty.iter().copied().collect();
-        let mut touched = BTreeSet::new();
-        for page in dirty {
-            let segment = page / CLOG_PAGES_PER_SEGMENT;
-            let block = page % CLOG_PAGES_PER_SEGMENT;
-            let bytes = self
-                .pages
-                .get(&page)
-                .ok_or_else(|| {
-                    MvccError::Corrupt(format!("dirty commit log page {page} is not cached"))
-                })?
-                .clone();
-            self.ensure_segment(segment)?;
-            let file = self.segments.get_mut(&segment).ok_or_else(|| {
-                MvccError::Corrupt(format!("commit log segment {segment} is missing"))
-            })?;
-            file.extend_to(u64::from(block) + 1)?;
-            let mut storage_page = Page::new();
-            storage_page.as_bytes_mut().copy_from_slice(&bytes);
-            file.write_block(block, &storage_page)?;
-            touched.insert(segment);
-            self.writes += 1;
-        }
+    /// Group-commit barrier: flushes dirty pages, fsyncs the touched segments
+    /// and records `lsn` as durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Clog::checkpoint`].
+    pub fn flush(&mut self, lsn: u64) -> Result<(), MvccError> {
+        crate::lock(&self.buffer).flush(lsn)
+    }
 
-        for segment in touched {
-            let file = self.segments.get_mut(&segment).ok_or_else(|| {
-                MvccError::Corrupt(format!("commit log segment {segment} is missing"))
-            })?;
-            match self.sync_hook.as_mut() {
-                Some(hook) => hook(file)?,
-                None => file.fsync()?,
-            }
-            self.syncs += 1;
-        }
-
-        self.dirty.clear();
-        Ok(())
+    /// Returns the durable-LSN watermark recorded by [`Clog::flush`].
+    #[must_use]
+    pub fn flushed_lsn(&self) -> u64 {
+        crate::lock(&self.buffer).flushed_lsn()
     }
 
     /// Discards every page older than the page containing `before` and removes
@@ -423,66 +320,11 @@ impl Clog {
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Io`] when a segment file cannot be removed.
+    /// Returns [`MvccError::Unsupported`] while any buffer page is pinned and
+    /// [`MvccError::Io`] when a segment file cannot be removed.
     pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = page_of(before.as_u32());
-        if keep_page <= self.oldest_page {
-            return Ok(0);
-        }
-
-        self.floor.store(keep_page)?;
-        let dropped: Vec<u32> = self
-            .pages
-            .range(..keep_page)
-            .map(|(&page, _)| page)
-            .collect();
-        for page in &dropped {
-            self.pages.remove(page);
-            self.dirty.remove(page);
-        }
-
-        let old_segments: Vec<u32> = self
-            .segments
-            .keys()
-            .copied()
-            .filter(|&segment| {
-                segment * CLOG_PAGES_PER_SEGMENT + CLOG_PAGES_PER_SEGMENT - 1 < keep_page
-            })
-            .collect();
-        for segment in old_segments {
-            self.segments.remove(&segment);
-            if let Some(dir) = &self.dir {
-                let path = dir.join(segment_name(segment));
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(MvccError::Io(err)),
-                }
-            }
-        }
-
-        self.oldest_page = keep_page;
-        Ok(u64::try_from(dropped.len()).unwrap_or(u64::MAX))
-    }
-
-    fn ensure_segment(&mut self, segment: u32) -> Result<(), MvccError> {
-        if self.segments.contains_key(&segment) {
-            return Ok(());
-        }
-        let dir = self
-            .dir
-            .clone()
-            .ok_or_else(|| MvccError::Unsupported("commit log is not file-backed".into()))?;
-        let path = dir.join(segment_name(segment));
-        let file = match RelationFile::open(&path) {
-            Ok(file) => file,
-            Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                RelationFile::create(&path)?
-            }
-            Err(err) => return Err(err.into()),
-        };
-        self.segments.insert(segment, file);
-        Ok(())
+        crate::lock(&self.buffer).truncate(keep_page)
     }
 }
 
@@ -497,6 +339,7 @@ mod tests {
     use rusty_storage::StorageError;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -553,6 +396,65 @@ mod tests {
     }
 
     #[test]
+    fn statuses_survive_buffer_eviction() {
+        let mut clog = Clog::in_memory();
+        let mut expected = Vec::new();
+        for page in 0..40u32 {
+            let xid = xid(page * CLOG_XACTS_PER_PAGE + 7);
+            let status = match page % 4 {
+                0 => TransactionStatus::Committed,
+                1 => TransactionStatus::Aborted,
+                2 => TransactionStatus::SubCommitted,
+                _ => TransactionStatus::InProgress,
+            };
+            clog.set_status(xid, status).unwrap();
+            expected.push((xid, status));
+        }
+        for (xid, status) in expected {
+            assert_eq!(clog.get_status(xid), status);
+        }
+        assert!(clog.stats().evictions > 0);
+    }
+
+    #[test]
+    fn concurrent_status_updates_are_serialized() {
+        let clog = Arc::new(Mutex::new(Clog::in_memory()));
+        let threads = 8u32;
+        let per_thread = 100u32;
+        let mut joins = Vec::new();
+        for thread in 0..threads {
+            let clog = Arc::clone(&clog);
+            joins.push(std::thread::spawn(move || {
+                for index in 0..per_thread {
+                    let xid = xid(thread * 1000 + index);
+                    let status = if (thread + index) % 2 == 0 {
+                        TransactionStatus::Committed
+                    } else {
+                        TransactionStatus::Aborted
+                    };
+                    clog.lock().unwrap().set_status(xid, status).unwrap();
+                    assert_eq!(clog.lock().unwrap().get_status(xid), status);
+                }
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        let clog = clog.lock().unwrap();
+        for thread in 0..threads {
+            for index in 0..per_thread {
+                let xid = xid(thread * 1000 + index);
+                let expected = if (thread + index) % 2 == 0 {
+                    TransactionStatus::Committed
+                } else {
+                    TransactionStatus::Aborted
+                };
+                assert_eq!(clog.get_status(xid), expected);
+            }
+        }
+    }
+
+    #[test]
     fn statuses_share_a_byte_without_interference() {
         let mut clog = Clog::in_memory();
         let base = 400;
@@ -592,8 +494,8 @@ mod tests {
 
     #[test]
     fn page_and_segment_math() {
-        assert_eq!(CLOG_XACTS_PER_PAGE, 32_768);
-        assert_eq!(CLOG_XACTS_PER_SEGMENT, 1_048_576);
+        assert_eq!(CLOG_XACTS_PER_PAGE, 32_752);
+        assert_eq!(CLOG_XACTS_PER_SEGMENT, 1_048_064);
         assert_eq!(xid_page(xid(0)), 0);
         assert_eq!(xid_page(xid(CLOG_XACTS_PER_PAGE - 1)), 0);
         assert_eq!(xid_page(xid(CLOG_XACTS_PER_PAGE)), 1);

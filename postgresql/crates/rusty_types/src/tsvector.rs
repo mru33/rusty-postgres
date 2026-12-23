@@ -138,6 +138,13 @@ impl TsVector {
         Ok(vector)
     }
 
+    /// Builds a vector from lexemes, normalizing order and positions.
+    pub fn from_lexemes(lexemes: Vec<TsLexeme>) -> Self {
+        let mut vector = Self { lexemes };
+        vector.normalize();
+        vector
+    }
+
     /// Builds a vector from words with no positions.
     pub fn from_words(words: &[&str]) -> Self {
         let mut vector = Self {
