@@ -26,9 +26,11 @@ options are `-h`, `-p`, `-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`,
 `pg_restore` reads custom, tar and directory archives (and copies plain SQL
 through). It supports `--list`, `--table`, `--section` (repeatable),
 `--schema-only`, `--data-only`, `--clean`, `--if-exists`, `--no-owner`,
-`--no-acl`, `--create`, `--jobs`, `--file` and `--dbname`. With `--dbname` the
-archive is restored through client connections; directory restores use
-`--jobs` worker connections.
+`--no-acl`, `--create`, `--single-transaction`, `--jobs`, `--file` and
+`--dbname`. With `--dbname` the archive is restored through client connections
+and errors report the server's SQLSTATE; directory and custom data blocks use
+`--jobs` worker connections. `--single-transaction` wraps a client restore in
+one transaction and cannot be combined with `--jobs`.
 
 ```sh
 pg_dump -d app -Fc -f app.dump
@@ -113,3 +115,9 @@ snapshot.finish()?;
 - ACL rendering is a simplified revoke-then-grant form rather than
   `pg_dump`'s exact privilege diff.
 - A table's COPY payload is buffered by the client before it is streamed.
+- Against Rusty PostgreSQL the catalog is read through its own subset of
+  `pg_catalog`. Objects the server cannot create or describe, such as enum
+  types, sequences with parameters, views without a stored definition,
+  functions, policies, publications, foreign servers, collations, statistics
+  and storage parameters, are skipped or dumped in reduced form. The
+  end-to-end test records each skipped statement.

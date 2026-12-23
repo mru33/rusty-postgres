@@ -81,10 +81,7 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the server rejects the transaction statement.
-    pub fn begin_in(
-        client: Client,
-        database: impl Into<String>,
-    ) -> Result<Self, DumpError> {
+    pub fn begin_in(client: Client, database: impl Into<String>) -> Result<Self, DumpError> {
         let mut snapshot = Self::begin(client)?;
         snapshot.database_hint = database.into();
         Ok(snapshot)
@@ -110,6 +107,29 @@ impl Snapshot {
             flavor: Flavor::Postgres,
             database_hint: String::new(),
         })
+    }
+
+    /// Whether the server provides `pg_export_snapshot`.
+    ///
+    /// Parallel dumps need it to give workers the leader's snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog query fails.
+    pub fn supports_snapshot_export(&mut self) -> Result<bool, DumpError> {
+        let result = query_result(
+            &mut self.client,
+            "SELECT count(*) AS n FROM pg_catalog.pg_proc \
+             WHERE proname::text = 'pg_export_snapshot'",
+        )?;
+        let value = result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_deref())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        Ok(value.parse::<i64>().unwrap_or(0) > 0)
     }
 
     /// Exports the current snapshot for other connections.
@@ -1627,7 +1647,10 @@ fn schema_name(oid: u32, discovered: &str) -> String {
 
 fn split_acl(acl: &str) -> Vec<String> {
     let acl = acl.trim();
-    let Some(inner) = acl.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else {
+    let Some(inner) = acl
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
         return acl.split_whitespace().map(str::to_owned).collect();
     };
     if inner.is_empty() {
@@ -1791,6 +1814,7 @@ impl Rows {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -2437,7 +2461,7 @@ SELECT coalesce(tn.nspname::text, '') AS "schema",
        '' AS "definition",
        '' AS "comment",
        coalesce(u.rolname::text, '') AS "owner",
-       am.amname AS "access_method",
+       coalesce(am.amname::text, 'btree') AS "access_method",
        i.indisunique AS "is_unique",
        i.indisprimary AS "is_primary",
        coalesce(i.indkey::text, '') AS "indkey",
@@ -2448,7 +2472,7 @@ JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
 LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = ic.relowner
-JOIN pg_catalog.pg_am am ON am.oid = i.indam
+LEFT JOIN pg_catalog.pg_am am ON am.oid = i.indam
 WHERE i.indisvalid
   AND NOT i.indisprimary
   AND coalesce(tn.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
@@ -2493,8 +2517,8 @@ ORDER BY t.oid
 
 const FUNCTIONS_RUSTY_SQL: &str = r#"
 SELECT p.oid::text AS "oid",
-       n.nspname AS "schema",
-       p.proname AS "name",
+       n.nspname::text AS "schema",
+       p.proname::text AS "name",
        coalesce(u.rolname::text, '') AS "owner",
        p.proacl AS "acl",
        p.prorettype::text AS "rettype",
@@ -2505,8 +2529,8 @@ FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = p.proowner
 WHERE p.prokind::text IN ('f', 'p')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
+  AND n.nspname::text NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname::text NOT LIKE 'pg_toast%'
 ORDER BY p.oid
 "#;
 
@@ -2533,24 +2557,24 @@ ORDER BY n.nspname, c.relname, t.tgname
 "#;
 
 const TRIGGERS_RUSTY_SQL: &str = r#"
-SELECT n.nspname AS "schema",
-       c.relname AS "table_name",
-       t.tgname AS "name",
+SELECT n.nspname::text AS "schema",
+       c.relname::text AS "table_name",
+       t.tgname::text AS "name",
        '' AS "definition",
        '' AS "comment",
        t.tgtype AS "tgtype",
        t.tgenabled::text AS "enabled",
-       pn.nspname AS "function_schema",
-       p.proname AS "function_name"
+       pn.nspname::text AS "function_schema",
+       p.proname::text AS "function_name"
 FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
 WHERE NOT t.tgisinternal
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-ORDER BY n.nspname, c.relname, t.tgname
+  AND n.nspname::text NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname::text NOT LIKE 'pg_toast%'
+ORDER BY n.nspname::text, c.relname::text, t.tgname::text
 "#;
 
 const POLICIES_SQL: &str = r#"

@@ -209,6 +209,12 @@ fn dump_directory_parallel(
     if specs.is_empty() {
         return Ok(());
     }
+    if !snapshot.supports_snapshot_export()? {
+        eprintln!("pg_dump: pg_export_snapshot is unavailable; dumping data sequentially");
+        let mut writer = DirectoryDataWriter::new(directory.to_path_buf());
+        stream::stream_table_data(plan, snapshot, &mut writer, mode)?;
+        return Ok(());
+    }
     let snapshot_id = snapshot.export_snapshot()?;
     let chunks = stream::worker_chunks(&specs, jobs);
 

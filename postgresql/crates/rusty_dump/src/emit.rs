@@ -1117,6 +1117,15 @@ fn plan_view(builder: &mut Builder<'_>, relation: &Relation) {
         .trim()
         .trim_end_matches(';')
         .trim_end();
+    if definition.is_empty() {
+        builder.entry(
+            EntryKind::Other,
+            quoted.clone(),
+            Some(quoted.clone()),
+            format!("-- view {quoted} has no stored definition\n"),
+        );
+        return;
+    }
     let (create, object_type) = match relation.kind {
         RelationKind::MaterializedView => (
             format!("CREATE MATERIALIZED VIEW {quoted} AS\n{definition}\n  WITH NO DATA;\n"),
@@ -1257,12 +1266,21 @@ fn data_spec(relation: &Relation, flavor: ServerFlavor) -> Option<DataSpec> {
         format!("ONLY {qualified}")
     };
     let select_sql = format!("SELECT {} FROM {from}", quoted.join(", "));
+    let copy_sql = if flavor == ServerFlavor::Rusty {
+        format!(
+            "COPY {} ({}) TO STDOUT",
+            relation.qualified_name(),
+            quoted.join(", ")
+        )
+    } else {
+        format!("COPY ({select_sql}) TO STDOUT")
+    };
     Some(DataSpec {
         schema: relation.schema.clone(),
         table: relation.name.clone(),
         qualified,
         columns,
-        copy_sql: format!("COPY ({select_sql}) TO STDOUT"),
+        copy_sql,
         copy_header: format!(
             "COPY {} ({}) FROM stdin;\n",
             relation.qualified_name(),
