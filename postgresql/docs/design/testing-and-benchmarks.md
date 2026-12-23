@@ -43,8 +43,12 @@ crash tests and failpoints (`rusty_storage/src/crash_tests.rs`,
   timeout and a bounded output cap. stderr is merged at shell level with
   `exec 2>&1;` so interleaving is preserved
   (`rusty_testkit/src/command.rs:run_with_env`).
-- `DEFAULT_OUTPUT_LIMIT` is 64 MiB. A waiter thread polls every 5 ms and kills
-  the direct child on deadline (`rusty_testkit/src/command.rs`).
+- `DEFAULT_OUTPUT_LIMIT` is 64 MiB. A waiter thread polls every 5 ms and, on
+  deadline, kills the child's whole process group (the child is spawned with
+  `process_group(0)`), so helpers it started do not outlive the test
+  (`rusty_testkit/src/command.rs:kill_tree`). Container transports such as
+  `docker exec` still need an in-container `timeout`, because the process
+  inside the container is not part of the local group.
 
 ## 3. Fuzzing
 
@@ -109,11 +113,12 @@ Normalization (`rusty_testkit/src/normalize.rs:normalize`):
 - configured path prefixes replaced longest-first (`<CORPUS>`, `<EXPECTED>`,
   `<ACTUAL>`, `<INPUTDIR>`, `<FUZZ_TMP>`, ...);
 - `Time:`, `Planning Time:`, `Execution Time:`, `duration: N ms`,
-  `actual time=a..b` → `<TIME>`.
+  `actual time=a..b` → `<TIME>`;
+- `PostgreSQL <version> ...` and `psql (<version> ...)` banners → `<VERSION>`.
 
 Trailing whitespace is deliberately preserved. **Not** normalized: command
-tags, row ordering, NOTICE sequences, EXPLAIN tree shapes, version strings and
-locale output. The ADR says EXPLAIN shapes are never compared, but nothing in
+tags, row ordering, NOTICE sequences, EXPLAIN tree shapes and locale output.
+The ADR says EXPLAIN shapes are never compared, but nothing in
 `normalize.rs` enforces that, so EXPLAIN tests do diff on plan text.
 
 Mismatches are reported as text diffs; there is no SQLSTATE/severity/detail/
@@ -142,15 +147,23 @@ psql arguments mirror `pg_regress`:
 with SQL on stdin and no `-f`, so messages carry no file prefix
 (`psql_args`, `HIDE_TABLEAM`).
 
-Environment: `PGTZ=UTC`, `PGDATESTYLE=Postgres,MDY`, `LC_MESSAGES=C`,
+Environment: `PGAPPNAME=pg_regress`, `PGTZ=America/Los_Angeles` (or the
+caller's inherited `PGTZ`), `PGDATESTYLE=Postgres,MDY`, `LC_MESSAGES=C`,
 `PGOPTIONS` appended with `-c intervalstyle=postgres_verbose`,
-`PG_ABS_SRCDIR=<canonical inputdir>`, and the inherited `PGPORT`
-(`psql_environment`).
+`PG_ABS_SRCDIR=<canonical inputdir>` and `PG_ABS_BUILDDIR=<canonical build dir>`
+(`psql_environment`). The build directory is the parent of the results
+directory, so `<abs_builddir>/results` is the directory tests such as `copy`
+write into; it is created before the run. Inherited `PG*` variables that change
+test behaviour (`PGDATABASE`, `PGCLIENTENCODING`, `PGTZ`, ...) are removed,
+while connection settings (`PGHOST`, `PGPORT`, `PGUSER`, ...) are preserved.
 
-Database lifecycle: unless `--use-existing`, a unique name
-`<sanitized base>_<pid>_<counter>` (base truncated to 32 characters) is created
-with `CREATE DATABASE` against `postgres`, and `DROP DATABASE IF EXISTS` runs
-from a `Drop` guard (`Database::prepare`, `unique_database_name`).
+Database lifecycle: unless `--use-existing`, the database named by `--dbname`
+(default `regression`) is dropped if present and recreated from `template0`
+with the C locale, then `lc_messages`/`lc_monetary`/`lc_numeric`/`lc_time` are
+set to `C` and `bytea_output=hex` and `timezone_abbreviations=Default` are set,
+exactly like `pg_regress` (`Database::prepare`). Using the configured name
+rather than a unique one matters because several upstream expected files
+contain the database name.
 
 Expected-file resolution (`rusty_testkit/src/expected.rs`):
 
@@ -370,25 +383,25 @@ transaction sample; they are indicative only, not a performance claim.
 
 ### 9.2 Upstream regression schedule
 
-From `tmp/regress-baseline-report.md`, `tmp/regress-our-server-report.md` and
-`tmp/regress-envmatched-table.md`:
+Latest runs through `rusty_regress` from the testkit branch (artifacts under
+`tmp/`, which is gitignored):
 
-- Stock PostgreSQL 18.7 through `rusty_regress`: run A 235 tests / 63 pass /
-  163 fail / 9 timeout (invalid, cascading `too many clients`); run B 232 / 137
-  / 95 / 0; clean run C 230 / **186 pass** / 44 fail / 0 timeout. About
-  189/230 (~82%) after three verified environment fixes (`copy`, `copyencoding`,
-  `misc`).
-- This server on the same `parallel_schedule`: **235 tests, 0 PASS, 232 FAIL,
-  3 TIMEOUT, 0.0%**, versus 186/230 (80.9%) for the reference baseline. Every
-  one of the 44 baseline failures also fails here, and none of the 186 stock
-  passes are reproduced.
-- First-error categories for this server: parser 92, unsupported feature 66,
-  GUC 22, cascade 18, missing function 14, other 12, type/input 6, timeout 3,
-  missing operator 2.
-- Dominant errors: `DROP is not supported yet` in 156 tests, `TEMPORARY tables
-  is not supported yet` in 72, `ALTER TABLE` 47, `ANALYZE` 40, `TRUNCATE` 33,
-  `VACUUM` 28; `INSERT has more expressions than target columns` in 73 (a
-  suspected real correctness bug, not only a missing feature).
+- Stock PostgreSQL 18.7 in `rusty-reference-pg`:
+  - with the `REL_18_7` regression tree, i.e. expected files pinned to the
+    server version: **235/235 pass, 0 fail, 0 timeout**;
+  - with the `tmp/postgres-src` snapshot (post-18.7 SQL and expected files),
+    five server-crashing tests ignored: **191/230 pass, 39 fail, 0 timeout**.
+    The 39 failures are version skew: every one of them passes when the tree
+    matches the 18.7 server.
+- This server on the same `parallel_schedule`: **235 tests, 0 PASS, 233 FAIL,
+  2 TIMEOUT, 0.0%**. The two timeouts are `vacuum` and `alter_table`.
+- Top first-diff clusters for this server: `syntax error` 47,
+  `CREATE function is not supported yet` 20, `unrecognized configuration
+  parameter` 11, `statement is not supported yet` 10, `column ... does not
+  exist` 9, `getdatabaseencoding() does not exist` 7, `type serial is not
+  supported yet` 7, `relation ... does not exist` 7, `CREATE schema` 6,
+  `CREATE role` 6, `COPY to a file or program` 5, `PRIMARY KEY` constraint 5,
+  `CREATE type` 4, `DEFAULT` constraint 4, `integer out of range` 4.
 
 ## 10. Known gaps
 
@@ -405,11 +418,14 @@ From `tmp/regress-baseline-report.md`, `tmp/regress-our-server-report.md` and
   (`rusty_testkit/src/minimize.rs`).
 - **Isolation blockers are not enforced** and there is no deadlock graph
   (`rusty_testkit/src/isolation_runner.rs:execute_permutation`).
-- **pg_regress environment gaps**: `PG_ABS_BUILDDIR` is never set, `PGTZ` is
-  `UTC` instead of pg_regress's `America/Los_Angeles`, the database is created
-  from `template1` instead of `template0` with C-locale settings, and a timeout
-  kills only the direct child, not the process group
-  (`rusty_testkit/src/pg_regress.rs`, `rusty_testkit/src/command.rs`).
+- **Container transports need an inner timeout**: process-group cleanup covers
+  the local tree, but a process inside `docker exec` is outside that group, so
+  the command template must add an in-container `timeout`
+  (`rusty_testkit/src/command.rs`).
+- **Database creation depends on server support**: the `template0`/C-locale
+  setup is faithful to `pg_regress`, but an incomplete server may reject it;
+  `--use-existing` remains available for such runs
+  (`rusty_testkit/src/pg_regress.rs`).
 - **`--load-extension` is unimplemented** (`rusty_testkit/src/pg_regress.rs`).
 - **No EXPLAIN-shape filtering** despite the ADR policy
   (`rusty_testkit/src/normalize.rs`).

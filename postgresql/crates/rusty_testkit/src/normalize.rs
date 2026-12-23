@@ -15,12 +15,16 @@
 //!   `Time: <TIME>`, `Planning Time: <TIME>`, `Execution Time: <TIME>`;
 //! * `duration: <number> ms` becomes `duration: <TIME> ms`;
 //! * `actual time=<a>..<b>` becomes `actual time=<TIME>..<TIME>`;
+//! * server and client version banners (`PostgreSQL 18.7 (...) on ...`,
+//!   `psql (18.7 ...)`) become `PostgreSQL <VERSION>` / `psql (<VERSION>)`;
 //! * trailing whitespace is preserved (psql aligns columns with it).
 //!
 //! Normalized output always ends with a single newline unless it is empty.
 
 /// Placeholder substituted for timing values.
 pub const TIME_PLACEHOLDER: &str = "<TIME>";
+/// Placeholder substituted for server/client version strings.
+pub const VERSION_PLACEHOLDER: &str = "<VERSION>";
 
 /// A normalization pipeline with a configurable set of path replacements.
 ///
@@ -98,6 +102,7 @@ fn normalize_line(line: &str, paths: &[(String, String)]) -> Option<String> {
     }
     let line = replace_pg_temp(&line);
     let line = replace_timings(&line);
+    let line = replace_version(&line);
     Some(line)
 }
 
@@ -131,6 +136,26 @@ fn replace_timings(line: &str) -> String {
     }
     let line = replace_number_after(&line, "duration: ");
     replace_actual_time(&line)
+}
+
+/// Replace the version in `PostgreSQL ...` and `psql (...)` banners.
+fn replace_version(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("PostgreSQL ") {
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            if let Some(index) = rest.find(" on ") {
+                return format!("PostgreSQL {VERSION_PLACEHOLDER}{}", &rest[index..]);
+            }
+            let end = rest.find(' ').unwrap_or(rest.len());
+            return format!("PostgreSQL {VERSION_PLACEHOLDER}{}", &rest[end..]);
+        }
+        return line.to_string();
+    }
+    if let Some(rest) = line.strip_prefix("psql (") {
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return format!("psql ({VERSION_PLACEHOLDER})");
+        }
+    }
+    line.to_string()
 }
 
 /// Parse a non-negative decimal number: digits, optionally followed by one
@@ -264,6 +289,22 @@ mod tests {
         assert_eq!(
             normalize(input),
             "Seq Scan (actual time=<TIME>..<TIME> rows=10 loops=1)\n"
+        );
+    }
+
+    #[test]
+    fn replaces_version_banners() {
+        assert_eq!(
+            normalize("PostgreSQL 18.7 (Debian 18.7-1) on x86_64-pc-linux-gnu, compiled by gcc\n"),
+            "PostgreSQL <VERSION> on x86_64-pc-linux-gnu, compiled by gcc\n"
+        );
+        assert_eq!(
+            normalize("psql (18.7 (Debian 18.7-1))\n"),
+            "psql (<VERSION>)\n"
+        );
+        assert_eq!(
+            normalize("PostgreSQL is a database\n"),
+            "PostgreSQL is a database\n"
         );
     }
 

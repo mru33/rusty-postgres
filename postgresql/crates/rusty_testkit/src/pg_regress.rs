@@ -24,21 +24,32 @@
 //! `sh -c '<template>' rusty_regress <arguments...>`, so `psql "$@"` forwards
 //! the arguments to psql while `cat` ignores them.
 //!
-//! The environment contains `PGTZ=UTC`, `PGDATESTYLE=Postgres,MDY`,
-//! `LC_MESSAGES=C`, `PGOPTIONS=-c intervalstyle=postgres_verbose` (appended to
-//! any inherited options) and `PG_ABS_SRCDIR=<absolute inputdir>` (used by
-//! upstream `test_setup.sql`). `PGPORT` is inherited from the parent process
-//! when set (otherwise libpq's default applies).
+//! The environment follows `pg_regress`: `PGAPPNAME=pg_regress`,
+//! `PGTZ=America/Los_Angeles` (unless the caller already set `PGTZ`),
+//! `PGDATESTYLE=Postgres,MDY`, `LC_MESSAGES=C`,
+//! `PGOPTIONS=-c intervalstyle=postgres_verbose` (appended to inherited
+//! options), `PG_ABS_SRCDIR=<absolute inputdir>` and
+//! `PG_ABS_BUILDDIR=<absolute build directory>`. The build directory is the
+//! parent of the results directory, so `<abs_builddir>/results` is where tests
+//! such as `copy` write their files; it is created before the run. Inherited
+//! `PG*` variables that affect test behaviour are removed, while connection
+//! settings (`PGHOST`, `PGPORT`, `PGUSER`, ...) are passed through. `PGPORT`
+//! is inherited from the parent process when set (otherwise libpq's default
+//! applies).
+//!
+//! Like `pg_regress`, the test database is created from `template0` with the C
+//! locale and with `bytea_output=hex` and `timezone_abbreviations=Default`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::command::{CommandSpec, RunConfig, RunOutcome, RunStatus, run_with_env};
+use crate::command::{
+    CommandSpec, EnvOverlay, RunConfig, RunOutcome, RunStatus, run_with_env_overlay,
+};
 use crate::diff::{DEFAULT_CONTEXT, unified_diff};
 use crate::expected::ExpectedResolver;
 use crate::normalize::Normalizer;
@@ -124,28 +135,122 @@ pub fn psql_args(dbname: &str, _sql_file: &Path) -> Vec<String> {
     ]
 }
 
+/// Environment variables kept from the caller's environment.
+///
+/// These select or authenticate the connection. Everything else that starts
+/// with `PG` is removed so an inherited `PGDATABASE`, `PGTZ`,
+/// `PGCLIENTENCODING`, `PGOPTIONS`, ... cannot silently change test output.
+/// `PG_LIBDIR` and `PG_DLSUFFIX` are kept because upstream test files load
+/// `regress.so` through them.
+const PRESERVED_PG_VARIABLES: &[&str] = &[
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGCONNECT_TIMEOUT",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGSSLCRL",
+    "PGSSLCRLDIR",
+    "PGSSLMINPROTOCOLVERSION",
+    "PGSSLMAXPROTOCOLVERSION",
+    "PGSSLCIPHER",
+    "PGKRBSRVNAME",
+    "PGGSSENCMODE",
+    "PGGSSDELEGATION",
+    "PGGSSLIB",
+    "PGREQUIREPEER",
+    "PGREQUIRESSL",
+    "PGCHANNELBINDING",
+    "PGTARGETSESSIONATTRS",
+    "PGLOADBALANCEHOSTS",
+    "PGTCPKEEPALIVESIDLE",
+    "PGTCPKEEPALIVESINTERVAL",
+    "PGTCPKEEPALIVECOUNT",
+    "PG_LIBDIR",
+    "PG_DLSUFFIX",
+];
+
+/// Environment variables removed regardless of prefix, mirroring
+/// `pg_regress`'s translation cleanup.
+const REMOVED_NON_PG_VARIABLES: &[&str] = &["LANGUAGE", "LC_ALL"];
+
 /// Environment variables applied to every psql invocation.
-pub fn psql_environment(inputdir: &Path) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("PGTZ".to_string(), "UTC".to_string()),
-        ("PGDATESTYLE".to_string(), "Postgres,MDY".to_string()),
-        ("LC_MESSAGES".to_string(), "C".to_string()),
-    ];
-    let mut options = std::env::var("PGOPTIONS").unwrap_or_default();
+pub fn psql_environment(inputdir: &Path, builddir: &Path) -> EnvOverlay {
+    pg_environment(std::env::vars(), inputdir, builddir)
+}
+
+/// Pure form of [`psql_environment`] over an inherited environment.
+fn pg_environment(
+    inherited: impl IntoIterator<Item = (String, String)>,
+    inputdir: &Path,
+    builddir: &Path,
+) -> EnvOverlay {
+    let inherited: BTreeMap<String, String> = inherited.into_iter().collect();
+    let mut env = EnvOverlay::new();
+
+    for key in inherited.keys() {
+        if key.starts_with("PG") && !PRESERVED_PG_VARIABLES.contains(&key.as_str()) {
+            env.remove.push(key.clone());
+        }
+    }
+    for key in REMOVED_NON_PG_VARIABLES {
+        env.remove.push((*key).to_string());
+    }
+
+    let pgtz = inherited
+        .get("PGTZ")
+        .cloned()
+        .unwrap_or_else(|| "America/Los_Angeles".to_string());
+    env.set.push(("PGTZ".to_string(), pgtz));
+    env.set
+        .push(("PGDATESTYLE".to_string(), "Postgres,MDY".to_string()));
+    env.set.push(("LC_MESSAGES".to_string(), "C".to_string()));
+    env.set
+        .push(("PGAPPNAME".to_string(), "pg_regress".to_string()));
+
+    let mut options = inherited.get("PGOPTIONS").cloned().unwrap_or_default();
     if !options.is_empty() {
         options.push(' ');
     }
     options.push_str("-c intervalstyle=postgres_verbose");
-    env.push(("PGOPTIONS".to_string(), options));
+    env.set.push(("PGOPTIONS".to_string(), options));
+
     let absolute_inputdir = fs::canonicalize(inputdir).unwrap_or_else(|_| inputdir.to_path_buf());
-    env.push((
+    env.set.push((
         "PG_ABS_SRCDIR".to_string(),
         absolute_inputdir.to_string_lossy().into_owned(),
     ));
-    if let Ok(port) = std::env::var("PGPORT") {
-        env.push(("PGPORT".to_string(), port));
-    }
+    let absolute_builddir = fs::canonicalize(builddir).unwrap_or_else(|_| builddir.to_path_buf());
+    env.set.push((
+        "PG_ABS_BUILDDIR".to_string(),
+        absolute_builddir.to_string_lossy().into_owned(),
+    ));
     env
+}
+
+/// The results directory for a run: `actual` when set, otherwise
+/// `<inputdir>/results` (pg_regress's default output directory).
+pub fn results_directory(config: &ScheduleConfig) -> PathBuf {
+    config
+        .actual
+        .clone()
+        .unwrap_or_else(|| config.inputdir.join("results"))
+}
+
+/// The build/output directory whose `results/` subdirectory receives files
+/// written by tests. It is the parent of the results directory.
+pub fn build_directory(results: &Path) -> PathBuf {
+    results
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| results.to_path_buf())
 }
 
 /// Run a schedule corpus.
@@ -191,7 +296,10 @@ pub fn run_schedule(config: &ScheduleConfig) -> io::Result<Report> {
     let normalizer = config.normalizer();
     let resolver = ExpectedResolver::new(&config.expected, &config.platform)
         .load_from_inputdir(&config.inputdir)?;
-    let environment = psql_environment(&config.inputdir);
+    let results = results_directory(config);
+    fs::create_dir_all(&results)?;
+    let builddir = build_directory(&results);
+    let environment = psql_environment(&config.inputdir, &builddir);
     let database = Database::prepare(config, &environment)?;
     let dbname = database.name().to_string();
 
@@ -261,7 +369,7 @@ fn run_one(
     normalizer: &Normalizer,
     resolver: &ExpectedResolver,
     dbname: &str,
-    environment: &[(String, String)],
+    environment: &EnvOverlay,
 ) -> TestResult {
     let sql_path = config.inputdir.join("sql").join(format!("{test}.sql"));
     let stdin = match fs::File::open(&sql_path) {
@@ -275,12 +383,13 @@ fn run_one(
         timeout: config.timeout,
         output_limit: config.output_limit,
     };
-    let outcome = match run_with_env(&config.command, stdin, &args, environment, &run_config) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return TestResult::fail(test, format!("failed to execute command: {error}"));
-        }
-    };
+    let outcome =
+        match run_with_env_overlay(&config.command, stdin, &args, environment, &run_config) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return TestResult::fail(test, format!("failed to execute command: {error}"));
+            }
+        };
     let actual = normalizer.normalize(&outcome.output);
 
     if let Some(actual_dir) = &config.actual {
@@ -387,23 +496,36 @@ struct Database {
 
 struct DropCommand {
     command: CommandSpec,
-    environment: Vec<(String, String)>,
+    environment: EnvOverlay,
     output_limit: usize,
 }
 
 impl Database {
-    fn prepare(config: &ScheduleConfig, environment: &[(String, String)]) -> io::Result<Self> {
+    fn prepare(config: &ScheduleConfig, environment: &EnvOverlay) -> io::Result<Self> {
         if config.use_existing {
             return Ok(Self {
                 name: config.dbname.clone(),
                 drop_command: None,
             });
         }
-        let name = unique_database_name(&config.dbname);
-        let sql = format!("CREATE DATABASE {}", quote_ident(&name));
+        let name = config.dbname.clone();
+        let drop = format!("DROP DATABASE IF EXISTS {}", quote_ident(&name));
+        // pg_regress drops any leftover database of the same name before
+        // creating it; failures here are reported by the create step.
+        let _ = run_admin(
+            &config.command,
+            &["SET client_min_messages = warning".to_string(), drop],
+            environment,
+            config.output_limit,
+        );
+        let mut statements = vec![format!(
+            "CREATE DATABASE {} TEMPLATE=template0 LOCALE='C'",
+            quote_ident(&name)
+        )];
+        statements.extend(database_settings(&name));
         let outcome = run_admin(
             &config.command,
-            &admin_args(&sql),
+            &statements,
             environment,
             config.output_limit,
         )?;
@@ -417,7 +539,7 @@ impl Database {
             name,
             drop_command: Some(DropCommand {
                 command: config.command.clone(),
-                environment: environment.to_vec(),
+                environment: environment.clone(),
                 output_limit: config.output_limit,
             }),
         })
@@ -428,18 +550,28 @@ impl Database {
     }
 }
 
+/// Database-level settings applied by `pg_regress` after creating the test
+/// database.
+fn database_settings(name: &str) -> Vec<String> {
+    let quoted = quote_ident(name);
+    let mut statements: Vec<String> = ["lc_messages", "lc_monetary", "lc_numeric", "lc_time"]
+        .iter()
+        .map(|setting| format!("ALTER DATABASE {quoted} SET {setting} TO 'C'"))
+        .collect();
+    statements.push(format!("ALTER DATABASE {quoted} SET bytea_output TO 'hex'"));
+    statements.push(format!(
+        "ALTER DATABASE {quoted} SET timezone_abbreviations TO 'Default'"
+    ));
+    statements
+}
+
 impl Drop for Database {
     fn drop(&mut self) {
         let Some(spec) = self.drop_command.take() else {
             return;
         };
         let sql = format!("DROP DATABASE IF EXISTS {}", quote_ident(&self.name));
-        let outcome = run_admin(
-            &spec.command,
-            &admin_args(&sql),
-            &spec.environment,
-            spec.output_limit,
-        );
+        let outcome = run_admin(&spec.command, &[sql], &spec.environment, spec.output_limit);
         match outcome {
             Ok(outcome) if outcome.succeeded() => {}
             Ok(outcome) => eprintln!(
@@ -456,8 +588,8 @@ impl Drop for Database {
 
 fn run_admin(
     command: &CommandSpec,
-    args: &[String],
-    environment: &[(String, String)],
+    statements: &[String],
+    environment: &EnvOverlay,
     output_limit: usize,
 ) -> io::Result<RunOutcome> {
     let config = RunConfig {
@@ -465,45 +597,33 @@ fn run_admin(
         timeout: Some(Duration::from_secs(60)),
         output_limit,
     };
-    run_with_env(command, Stdio::null(), args, environment, &config)
+    run_with_env_overlay(
+        command,
+        Stdio::null(),
+        &admin_args(statements),
+        environment,
+        &config,
+    )
 }
 
-fn admin_args(sql: &str) -> Vec<String> {
-    vec![
+fn admin_args(statements: &[String]) -> Vec<String> {
+    let mut args = vec![
         "-X".to_string(),
         "-q".to_string(),
         "-d".to_string(),
         "postgres".to_string(),
         "-v".to_string(),
         "ON_ERROR_STOP=1".to_string(),
-        "-c".to_string(),
-        sql.to_string(),
-    ]
+    ];
+    for statement in statements {
+        args.push("-c".to_string());
+        args.push(statement.clone());
+    }
+    args
 }
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn unique_database_name(base: &str) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut safe: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        safe.push_str("regression");
-    }
-    // Leave room for the suffix inside PostgreSQL's 63-byte identifier limit.
-    safe.truncate(32);
-    format!("{safe}_{}_{count}", std::process::id())
 }
 
 #[cfg(test)]
@@ -530,15 +650,6 @@ mod tests {
     }
 
     #[test]
-    fn database_names_are_unique_and_safe() {
-        let first = unique_database_name("my db-name");
-        let second = unique_database_name("my db-name");
-        assert_ne!(first, second);
-        assert!(first.starts_with("my_db_name_"), "{first}");
-        assert!(first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-    }
-
-    #[test]
     fn identifiers_are_quoted() {
         assert_eq!(quote_ident("simple"), "\"simple\"");
         assert_eq!(quote_ident("weird\"name"), "\"weird\"\"name\"");
@@ -546,15 +657,124 @@ mod tests {
 
     #[test]
     fn environment_sets_pg_regress_variables() {
-        let env = psql_environment(Path::new("."));
-        assert!(env.contains(&("PGTZ".to_string(), "UTC".to_string())));
-        assert!(env.contains(&("PGDATESTYLE".to_string(), "Postgres,MDY".to_string())));
-        assert!(env.contains(&("LC_MESSAGES".to_string(), "C".to_string())));
+        let inherited = vec![
+            ("PGPORT".to_string(), "6543".to_string()),
+            ("PGDATABASE".to_string(), "wrong".to_string()),
+            ("PGCLIENTENCODING".to_string(), "LATIN1".to_string()),
+            ("PGTZ".to_string(), "Europe/Berlin".to_string()),
+        ];
+        let env = pg_environment(inherited, Path::new("."), Path::new("."));
         assert!(
-            env.iter().any(|(key, value)| key == "PGOPTIONS"
+            env.set
+                .contains(&("PGTZ".to_string(), "Europe/Berlin".to_string()))
+        );
+        assert!(
+            env.set
+                .contains(&("PGDATESTYLE".to_string(), "Postgres,MDY".to_string()))
+        );
+        assert!(
+            env.set
+                .contains(&("LC_MESSAGES".to_string(), "C".to_string()))
+        );
+        assert!(
+            env.set
+                .contains(&("PGAPPNAME".to_string(), "pg_regress".to_string()))
+        );
+        assert!(
+            env.set.iter().any(|(key, value)| key == "PGOPTIONS"
                 && value.contains("intervalstyle=postgres_verbose"))
         );
-        assert!(env.iter().any(|(key, _)| key == "PG_ABS_SRCDIR"));
+        assert!(env.set.iter().any(|(key, _)| key == "PG_ABS_SRCDIR"));
+        assert!(env.set.iter().any(|(key, _)| key == "PG_ABS_BUILDDIR"));
+        assert!(env.remove.contains(&"PGDATABASE".to_string()));
+        assert!(env.remove.contains(&"PGCLIENTENCODING".to_string()));
+        assert!(!env.remove.contains(&"PGPORT".to_string()));
+        // PGTZ is replaced after removal; the overlay sets the final value.
+        assert_eq!(
+            env.set
+                .iter()
+                .find(|(key, _)| key == "PGTZ")
+                .map(|(_, value)| value.as_str()),
+            Some("Europe/Berlin")
+        );
+    }
+
+    #[test]
+    fn default_timezone_is_pg_regress_default() {
+        let env = pg_environment(Vec::new(), Path::new("."), Path::new("."));
+        assert!(
+            env.set
+                .contains(&("PGTZ".to_string(), "America/Los_Angeles".to_string()))
+        );
+    }
+
+    #[test]
+    fn inherited_pgoptions_are_preserved_and_extended() {
+        let inherited = vec![("PGOPTIONS".to_string(), "-c search_path=public".to_string())];
+        let env = pg_environment(inherited, Path::new("."), Path::new("."));
+        let options = env
+            .set
+            .iter()
+            .find(|(key, _)| key == "PGOPTIONS")
+            .map(|(_, value)| value.as_str())
+            .expect("PGOPTIONS");
+        assert!(options.contains("search_path=public"), "{options}");
+        assert!(
+            options.contains("intervalstyle=postgres_verbose"),
+            "{options}"
+        );
+    }
+
+    #[test]
+    fn build_directory_is_the_parent_of_results() {
+        let results = Path::new("/tmp/regress-input/results");
+        assert_eq!(
+            build_directory(results),
+            PathBuf::from("/tmp/regress-input")
+        );
+        assert_eq!(build_directory(Path::new("results")), PathBuf::from(""));
+    }
+
+    #[test]
+    fn database_is_created_from_template0_with_pg_regress_settings() {
+        let create = format!(
+            "CREATE DATABASE {} TEMPLATE=template0 LOCALE='C'",
+            quote_ident("regression")
+        );
+        let statements = database_settings("regression");
+        let sql = std::iter::once(create)
+            .chain(statements)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sql.contains("TEMPLATE=template0"), "{sql}");
+        assert!(sql.contains("LOCALE='C'"), "{sql}");
+        for setting in [
+            "lc_messages TO 'C'",
+            "lc_monetary TO 'C'",
+            "lc_numeric TO 'C'",
+            "lc_time TO 'C'",
+            "bytea_output TO 'hex'",
+            "timezone_abbreviations TO 'Default'",
+        ] {
+            assert!(sql.contains(setting), "missing {setting} in {sql}");
+        }
+    }
+
+    #[test]
+    fn admin_arguments_keep_statements_separate() {
+        let args = admin_args(&[
+            "CREATE DATABASE x".to_string(),
+            "ALTER DATABASE x SET a TO 'b'".to_string(),
+        ]);
+        let commands: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            commands,
+            vec!["CREATE DATABASE x", "ALTER DATABASE x SET a TO 'b'"]
+        );
     }
 
     #[test]
