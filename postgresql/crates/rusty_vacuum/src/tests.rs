@@ -449,6 +449,11 @@ fn autovacuum_insert_threshold_triggers_a_vacuum() {
         .with_inserts_since_vacuum(59);
     assert!(!config.insert_vacuum_needed(&activity));
     let activity = activity.with_inserts_since_vacuum(60);
+    assert!(
+        !config.insert_vacuum_needed(&activity),
+        "the threshold itself does not trigger"
+    );
+    let activity = activity.with_inserts_since_vacuum(61);
     assert!(config.insert_vacuum_needed(&activity));
     assert_eq!(config.effective_insert_threshold(100), 60.0);
     assert!(
@@ -882,6 +887,40 @@ fn visibility_map_fraction_is_measured_across_pages() {
     assert!(!outcome.is_all_visible(last_block));
     let expected = f64::from(blocks - 1) / f64::from(blocks);
     assert!((outcome.visible_fraction() - expected).abs() < f64::EPSILON);
+}
+
+#[test]
+fn visibility_map_respects_the_oldest_snapshot() {
+    let dir = TempDir::new("vm_oldest");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 500, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = snapshot(100, 1000, &[], 1);
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        100,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert!(
+        !outcome.is_all_visible(0),
+        "a snapshot older than the inserter must not treat the page as all-visible"
+    );
+
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        600,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert!(outcome.is_all_visible(0));
 }
 
 #[test]

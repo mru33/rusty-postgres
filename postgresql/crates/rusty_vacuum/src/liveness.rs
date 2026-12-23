@@ -79,9 +79,14 @@ pub(crate) fn tuple_dead_with(
 
 /// Returns `true` when every tuple on the page is visible to every snapshot.
 ///
-/// Redirect stubs, in-progress inserters and deleters that did not abort keep a
-/// page out of the visibility map. An empty page counts as all-visible.
-pub(crate) fn page_all_visible(page: &Page, clog: &Clog) -> Result<bool, VacuumError> {
+/// Redirect stubs, inserters that are in progress or not yet below
+/// `oldest_xmin`, and deleters that did not abort keep a page out of the
+/// visibility map. An empty page counts as all-visible.
+pub(crate) fn page_all_visible(
+    page: &Page,
+    clog: &Clog,
+    oldest_xmin: TransactionId,
+) -> Result<bool, VacuumError> {
     for index in 0..page.item_count() {
         let id = page.item_id(index)?;
         match id.flags() {
@@ -93,6 +98,11 @@ pub(crate) fn page_all_visible(page: &Page, clog: &Clog) -> Result<bool, VacuumE
                     continue;
                 }
                 if clog.get_status(header.xmin()) != TransactionStatus::Committed {
+                    return Ok(false);
+                }
+                // A tuple inserted by a transaction newer than the oldest live
+                // snapshot is not visible to that snapshot yet.
+                if !header.xmin().is_older_than(oldest_xmin) {
                     return Ok(false);
                 }
                 if header.has_xmax() && clog.get_status(header.xmax()) != TransactionStatus::Aborted

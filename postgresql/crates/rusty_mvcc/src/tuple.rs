@@ -139,7 +139,14 @@ enum Xmax {
 pub struct HeapTupleHeader {
     xmin: TransactionId,
     xmax: Xmax,
-    cid: CommandId,
+    /// Command id that inserted the tuple (`cmin`).
+    cmin: CommandId,
+    /// Command id of the latest update or delete (`cmax`), when known.
+    ///
+    /// The on-disk format stores a single command id, so a decoded tuple
+    /// carries only `cmin`. In memory the two are tracked separately, which is
+    /// what makes a tuple updated earlier in the same command stay visible.
+    cmax: Option<CommandId>,
     infomask: InfoMask,
     hints: Cell<InfoMask>,
 }
@@ -148,7 +155,7 @@ impl PartialEq for HeapTupleHeader {
     fn eq(&self, other: &Self) -> bool {
         self.xmin == other.xmin
             && self.xmax == other.xmax
-            && self.cid == other.cid
+            && self.cid() == other.cid()
             && self.infomask == other.infomask
     }
 }
@@ -162,7 +169,8 @@ impl HeapTupleHeader {
         Self {
             xmin,
             xmax: Xmax::None,
-            cid,
+            cmin: cid,
+            cmax: None,
             infomask: InfoMask::EMPTY,
             hints: Cell::new(InfoMask::EMPTY),
         }
@@ -196,7 +204,19 @@ impl HeapTupleHeader {
     /// Returns the command id of the last change.
     #[must_use]
     pub fn cid(&self) -> CommandId {
-        self.cid
+        self.cmax.unwrap_or(self.cmin)
+    }
+
+    /// Returns the command id that inserted the tuple.
+    #[must_use]
+    pub fn cmin(&self) -> CommandId {
+        self.cmin
+    }
+
+    /// Returns the command id of the latest update or delete, when known.
+    #[must_use]
+    pub fn cmax(&self) -> Option<CommandId> {
+        self.cmax
     }
 
     /// Returns the info mask.
@@ -244,7 +264,7 @@ impl HeapTupleHeader {
     /// Marks the tuple as updated by `xmax` in command `cid`.
     pub fn mark_updated(&mut self, xmax: TransactionId, cid: CommandId) {
         self.xmax = Xmax::Xid(xmax);
-        self.cid = cid;
+        self.cmax = Some(cid);
         self.infomask.insert(InfoMask::HAS_XMAX | InfoMask::UPDATED);
         self.clear_xmax_hints();
     }
@@ -252,7 +272,7 @@ impl HeapTupleHeader {
     /// Marks the tuple as deleted by `xmax` in command `cid`.
     pub fn mark_deleted(&mut self, xmax: TransactionId, cid: CommandId) {
         self.xmax = Xmax::Xid(xmax);
-        self.cid = cid;
+        self.cmax = Some(cid);
         self.infomask.insert(InfoMask::HAS_XMAX | InfoMask::DELETED);
         self.clear_xmax_hints();
     }
@@ -261,7 +281,7 @@ impl HeapTupleHeader {
     /// its members.
     pub fn mark_multixact(&mut self, mxid: MultiXactId, cid: CommandId, flags: InfoMask) {
         self.xmax = Xmax::Multi(mxid);
-        self.cid = cid;
+        self.cmax = Some(cid);
         self.infomask
             .insert(InfoMask::HAS_XMAX | InfoMask::IS_MULTI | flags);
         self.clear_xmax_hints();
@@ -321,7 +341,8 @@ impl HeapTupleHeader {
             // Frozen tuples are visible from the xmin side.
         } else if self.xmin == current_xid {
             // Inserted by this transaction: only earlier commands are visible.
-            if snapshot.takes_effect_after(self.cid) {
+            // The insert command is `cmin`, not the command of a later update.
+            if snapshot.takes_effect_after(self.cmin) {
                 return Visibility::NotVisible;
             }
         } else if let Some(status) = self.xmin_hint(snapshot) {
@@ -369,7 +390,7 @@ impl HeapTupleHeader {
         if xmax == current_xid {
             // Deleted/updated by this transaction: effective only for earlier
             // commands.
-            return if snapshot.takes_effect_after(self.cid) {
+            return if snapshot.takes_effect_after(self.cid()) {
                 Visibility::Visible
             } else {
                 Visibility::NotVisible
@@ -465,14 +486,17 @@ impl HeapTupleHeader {
         };
 
         if updater.xid == current_xid {
-            return if snapshot.takes_effect_after(self.cid) {
+            return if snapshot.takes_effect_after(self.cid()) {
                 Visibility::Visible
             } else {
                 Visibility::NotVisible
             };
         }
         if snapshot.xid_in_progress(updater.xid) {
-            return Visibility::InProgress;
+            // The update that produced this multixact was still running when
+            // the snapshot was taken (or had not started yet): the tuple is
+            // not deleted from that snapshot's point of view.
+            return Visibility::Visible;
         }
         match clog.get_status(updater.xid) {
             TransactionStatus::Committed => Visibility::NotVisible,
@@ -639,6 +663,65 @@ mod tests {
         );
         assert_eq!(
             tuple.visibility(&snapshot(3), &clog, current),
+            Visibility::NotVisible
+        );
+    }
+
+    #[test]
+    fn update_by_self_keeps_the_old_version_visible_in_the_same_command() {
+        let clog = Clog::in_memory();
+        let current = xid(20);
+        let mut old = HeapTupleHeader::new(current, cid(1));
+        old.mark_updated(current, cid(2));
+        assert_eq!(old.cmin(), cid(1));
+        assert_eq!(old.cmax(), Some(cid(2)));
+        assert_eq!(old.cid(), cid(2));
+        // In the updating command the delete is not effective, and the insert
+        // is from an earlier command, so the old version is still visible.
+        assert_eq!(
+            old.visibility(&snapshot(2), &clog, current),
+            Visibility::Visible
+        );
+        // The next command sees the update instead.
+        assert_eq!(
+            old.visibility(&snapshot(3), &clog, current),
+            Visibility::NotVisible
+        );
+        // The new version only becomes visible to the next command.
+        let new = HeapTupleHeader::new(current, cid(2));
+        assert_eq!(
+            new.visibility(&snapshot(2), &clog, current),
+            Visibility::NotVisible
+        );
+        assert_eq!(
+            new.visibility(&snapshot(3), &clog, current),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn multixact_update_running_in_the_snapshot_keeps_tuple_visible() {
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (20, TransactionStatus::Committed),
+            (21, TransactionStatus::Committed),
+        ]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::Update),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED | InfoMask::IS_UPDATED);
+        // The updater was still running when this snapshot was taken.
+        let snap = Snapshot::new(xid(5), xid(100), vec![xid(21)], cid(0));
+        assert_eq!(
+            tuple.visibility_with_multixact(&snap, &clog, &store, TransactionId::INVALID),
+            Visibility::Visible
+        );
+        // A snapshot taken afterwards sees the committed update.
+        let after = Snapshot::new(xid(5), xid(100), vec![], cid(0));
+        assert_eq!(
+            tuple.visibility_with_multixact(&after, &clog, &store, TransactionId::INVALID),
             Visibility::NotVisible
         );
     }

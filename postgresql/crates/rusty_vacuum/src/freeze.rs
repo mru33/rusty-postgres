@@ -172,7 +172,7 @@ impl TableFreezePlan {
         let current_mxid = catalog
             .relminmxid(self.relation)
             .unwrap_or(MultiXactId::INVALID);
-        let target_mxid = if current_mxid.as_u32() < relminmxid.as_u32() {
+        let target_mxid = if current_mxid.is_older_than(relminmxid) {
             relminmxid
         } else {
             current_mxid
@@ -315,6 +315,31 @@ mod tests {
         assert!(update.mxid_advanced);
         assert_eq!(catalog.relfrozenxid(1), Some(xid(600)));
         assert_eq!(catalog.relminmxid(1), Some(mxid(7)));
+    }
+
+    #[test]
+    fn multixact_bound_advances_across_wraparound() {
+        let mut catalog = MemoryFreezeCatalog::new();
+        let near_wrap = MultiXactId::from_u32(u32::MAX - 9);
+        catalog.insert(1, xid(500), near_wrap);
+        let plan = TableFreezePlan {
+            relation: 1,
+            relfrozenxid: xid(500),
+            relminmxid: mxid(4),
+            oldest_xmin: xid(900),
+            cutoff_xid: xid(900),
+            aggressive: false,
+        };
+        let update = plan.apply(&mut catalog, xid(500), mxid(4)).unwrap();
+        assert!(update.mxid_advanced);
+        assert_eq!(catalog.relminmxid(1), Some(mxid(4)));
+
+        // A bound from before the wrap must not move the catalog backward.
+        let mut catalog = MemoryFreezeCatalog::new();
+        catalog.insert(1, xid(500), mxid(4));
+        let update = plan.apply(&mut catalog, xid(500), near_wrap).unwrap();
+        assert!(!update.mxid_advanced);
+        assert_eq!(catalog.relminmxid(1), Some(mxid(4)));
     }
 
     #[test]

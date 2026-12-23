@@ -431,21 +431,20 @@ impl AutoVacuumConfig {
     /// Returns `true` when the dead tuple count crosses the vacuum threshold.
     #[must_use]
     pub fn vacuum_needed(&self, activity: &TableActivity) -> bool {
-        activity.dead_tuples as f64 >= self.effective_vacuum_threshold(activity.live_tuples)
+        activity.dead_tuples as f64 > self.effective_vacuum_threshold(activity.live_tuples)
     }
 
     /// Returns `true` when enough rows were inserted to justify a vacuum.
     #[must_use]
     pub fn insert_vacuum_needed(&self, activity: &TableActivity) -> bool {
-        activity.inserts_since_vacuum as f64
-            >= self.effective_insert_threshold(activity.live_tuples)
+        activity.inserts_since_vacuum as f64 > self.effective_insert_threshold(activity.live_tuples)
     }
 
     /// Returns `true` when enough rows changed to justify an analyze.
     #[must_use]
     pub fn analyze_needed(&self, activity: &TableActivity) -> bool {
         activity.modifications_since_analyze as f64
-            >= self.effective_analyze_threshold(activity.live_tuples)
+            > self.effective_analyze_threshold(activity.live_tuples)
     }
 
     /// Returns `true` when `relfrozenxid` is old enough to force freezing.
@@ -998,6 +997,36 @@ mod tests {
         assert!(catalog.updated[2].queued);
         assert_eq!(autovacuum.worker_count(), 2);
         autovacuum.shutdown();
+    }
+
+    #[test]
+    fn thresholds_trigger_only_above_the_limit() {
+        let config = AutoVacuumConfig {
+            vacuum_threshold: 10,
+            vacuum_scale_factor: 0.0,
+            analyze_threshold: 10,
+            analyze_scale_factor: 0.0,
+            insert_threshold: 10,
+            insert_scale_factor: 0.0,
+            ..AutoVacuumConfig::default()
+        };
+        let at_limit = TableActivity::new(1, xid(900))
+            .with_live_tuples(0)
+            .with_dead_tuples(10)
+            .with_modifications_since_analyze(10)
+            .with_inserts_since_vacuum(10);
+        assert!(!config.vacuum_needed(&at_limit));
+        assert!(!config.insert_vacuum_needed(&at_limit));
+        assert!(!config.analyze_needed(&at_limit));
+
+        let over_limit = TableActivity::new(1, xid(900))
+            .with_live_tuples(0)
+            .with_dead_tuples(11)
+            .with_modifications_since_analyze(11)
+            .with_inserts_since_vacuum(11);
+        assert!(config.vacuum_needed(&over_limit));
+        assert!(config.insert_vacuum_needed(&over_limit));
+        assert!(config.analyze_needed(&over_limit));
     }
 
     #[test]

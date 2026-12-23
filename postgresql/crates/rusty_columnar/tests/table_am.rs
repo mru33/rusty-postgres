@@ -121,6 +121,19 @@ fn insert_and_scan_row_store() {
 }
 
 #[test]
+fn deleting_row_store_rows_releases_their_stable_ids() {
+    let (_dir, mut table) = table(1, 4);
+    let ids = table.insert(&[vec![int(1)], vec![int(2)]]).expect("insert");
+    assert_eq!(table.row_id_map().len(), 2);
+    assert_eq!(table.delete(&ids).expect("delete"), 2);
+    assert_eq!(table.row_store_rows(), 0);
+    assert!(table.row_id_map().is_empty());
+    // The emptied tail is reclaimed, so the next insert restarts at slot 0.
+    let next = table.insert(&[vec![int(3)]]).expect("insert");
+    assert_eq!(next[0].row, 0);
+}
+
+#[test]
 fn flush_creates_part_and_preserves_rows() {
     let (_dir, mut table) = table(1, 2);
     table

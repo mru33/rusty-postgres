@@ -757,6 +757,18 @@ impl RowStore {
     fn clear(&mut self) {
         self.rows.clear();
     }
+
+    /// Drops empty slots at the end of the store.
+    ///
+    /// Deletions leave holes so live row positions stay stable. Once the tail
+    /// is empty those slots can never be addressed again, and keeping them
+    /// would let the high-water mark grow without bound across delete/insert
+    /// cycles that never flush.
+    fn truncate_trailing_empty(&mut self) {
+        while self.rows.last().is_some_and(Option::is_none) {
+            self.rows.pop();
+        }
+    }
 }
 
 const META_MAGIC: [u8; 8] = *b"RCMETA01";
@@ -1859,7 +1871,18 @@ impl ColumnarTable {
             let Some(stored) = slot else {
                 continue;
             };
-            if statuses.transaction_status(stored.version.xmin) == TransactionStatus::Aborted {
+            let xmin_status = if stored.version.xmin == TransactionId::FROZEN {
+                TransactionStatus::Committed
+            } else {
+                statuses.transaction_status(stored.version.xmin)
+            };
+            let dead = xmin_status == TransactionStatus::Aborted
+                || stored.version.xmax == TransactionId::FROZEN
+                || (stored.version.xmax.is_valid()
+                    && statuses.transaction_status(stored.version.xmax)
+                        == TransactionStatus::Committed
+                    && stored.version.xmax.is_older_than(horizon));
+            if dead {
                 let stable = stored.stable;
                 *slot = None;
                 self.row_id_map.remove(stable);
@@ -1874,7 +1897,16 @@ impl ColumnarTable {
                 stored.version.xmax = TransactionId::INVALID;
                 stats.xmax_cleared += 1;
             }
+            if xmin_status == TransactionStatus::Committed
+                && stored.version.xmax == TransactionId::INVALID
+                && stored.version.xmin != TransactionId::FROZEN
+                && stored.version.xmin.is_older_than(horizon)
+            {
+                stored.version.xmin = TransactionId::FROZEN;
+                stats.rows_frozen += 1;
+            }
         }
+        self.row_store.truncate_trailing_empty();
 
         stats.row_groups_before = self
             .parts
@@ -1911,7 +1943,7 @@ impl ColumnarTable {
                         stats.xmax_cleared += 1;
                     }
                     TransactionStatus::Committed => {
-                        if version.xmax == horizon || version.xmax.is_older_than(horizon) {
+                        if version.xmax.is_older_than(horizon) {
                             removed_stable.push(stable);
                             stats.rows_removed += 1;
                             continue;
@@ -1922,7 +1954,8 @@ impl ColumnarTable {
             }
             if xmin_status == TransactionStatus::Committed
                 && version.xmax == TransactionId::INVALID
-                && (version.xmin == horizon || version.xmin.is_older_than(horizon))
+                && version.xmin != TransactionId::FROZEN
+                && version.xmin.is_older_than(horizon)
             {
                 version.xmin = TransactionId::FROZEN;
                 stats.rows_frozen += 1;
@@ -2357,14 +2390,30 @@ impl TableAm for ColumnarTable {
     fn delete(&mut self, ids: &[RowId]) -> Result<usize, TableError> {
         let mut deleted = 0;
         let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        let mut removed_stable = Vec::new();
         for id in ids {
             if id.is_row_store() {
+                let stable = self.row_store.stable_at(id.row);
                 if self.row_store.delete(id.row) {
+                    if let Some(stable) = stable {
+                        self.row_id_map.remove(stable);
+                        removed_stable.push(stable);
+                    }
                     deleted += 1;
                 }
             } else {
                 per_part.entry(id.part).or_default().push(id.row);
             }
+        }
+        self.row_store.truncate_trailing_empty();
+        for stable in removed_stable {
+            self.indexes.notify(
+                IndexOperation::Vacuum,
+                TransactionId::INVALID,
+                stable,
+                None,
+                None,
+            )?;
         }
         for (part_id, rows) in per_part {
             let index = self
