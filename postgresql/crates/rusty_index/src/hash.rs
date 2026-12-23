@@ -37,9 +37,14 @@ use std::path::Path;
 use rusty_storage::page::{ITEM_ID_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
 use crate::am::{IndexAm, IndexKind};
+use crate::amcheck::CheckReport;
 use crate::error::IndexError;
 use crate::index::MAX_KEY_SIZE;
 use crate::layout::{INVALID_BLOCK, item_cost};
+use crate::pageinspect::{
+    FLAG_BUCKET, FLAG_DIRECTORY, FLAG_OVERFLOW, IndexItem, IndexStat, PageClass, PageHeaderInfo,
+    PageInspect, scan_stat,
+};
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -1092,6 +1097,93 @@ impl HashIndex {
             }
         }
         Ok(())
+    }
+}
+
+impl HashIndex {
+    /// Runs the hash verification and returns a structured report.
+    #[must_use]
+    pub fn hash_check(&mut self) -> CheckReport {
+        let pages = u64::from(self.store.nblocks());
+        let entries = self.meta.ntuples;
+        let mut report = CheckReport::new(pages, entries);
+        if let Err(error) = self.check() {
+            report.push_error(error);
+        }
+        report
+    }
+}
+
+impl PageInspect for HashIndex {
+    fn page_header(&mut self, block: u32) -> Result<PageHeaderInfo, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            return Ok(PageHeaderInfo::new(
+                block,
+                "meta",
+                page.item_count() as u32,
+                &page,
+            ));
+        }
+        let header = read_header(&page)?;
+        let kind = match header.kind {
+            HashPageKind::Bucket => "bucket",
+            HashPageKind::Overflow => "overflow",
+            HashPageKind::Directory => "directory",
+            HashPageKind::Free => "free",
+        };
+        let mut info = PageHeaderInfo::new(block, kind, page.item_count() as u32, &page);
+        info.left = Some(header.prev);
+        info.right = Some(header.next);
+        info.next = Some(header.next);
+        Ok(info)
+    }
+
+    fn index_items(&mut self, block: u32) -> Result<Vec<IndexItem>, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            let payload = page
+                .get_item(0)
+                .map_err(|err| IndexError::Corrupt(format!("hash metapage item: {err}")))?;
+            return Ok(vec![(0, payload.to_vec(), None, FLAG_DIRECTORY)]);
+        }
+        let header = read_header(&page)?;
+        let mut items = Vec::new();
+        match header.kind {
+            HashPageKind::Bucket | HashPageKind::Overflow => {
+                let flag = if header.kind == HashPageKind::Bucket {
+                    FLAG_BUCKET
+                } else {
+                    FLAG_OVERFLOW
+                };
+                for (item, (key, tid)) in read_entries(&page)?.into_iter().enumerate() {
+                    items.push((item as u32, key, Some(tid), flag));
+                }
+            }
+            HashPageKind::Directory => {
+                for (item, entry) in decode_directory(&page)?.into_iter().enumerate() {
+                    items.push((
+                        item as u32,
+                        entry.to_le_bytes().to_vec(),
+                        None,
+                        FLAG_DIRECTORY,
+                    ));
+                }
+            }
+            HashPageKind::Free => {}
+        }
+        Ok(items)
+    }
+
+    fn stat(&mut self) -> Result<IndexStat, IndexError> {
+        scan_stat(&mut self.store, IndexKind::Hash, 0, 0, |page| {
+            let header = read_header(page)?;
+            Ok(match header.kind {
+                HashPageKind::Bucket | HashPageKind::Overflow => PageClass::Leaf,
+                HashPageKind::Directory => PageClass::Internal,
+                HashPageKind::Free => PageClass::Free,
+            })
+        })
     }
 }
 

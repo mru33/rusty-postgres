@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -93,7 +93,9 @@ fn main() -> ExitCode {
     }
 
     let variables: BTreeMap<String, String> = cli.variables.iter().cloned().collect();
-    let interactive = cli.actions.is_empty();
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let interactive = cli.actions.is_empty() && stdin_is_terminal;
+    let script_stdin = cli.actions.is_empty() && !stdin_is_terminal;
     let history_path = if interactive {
         default_history_path(|name| std::env::var(name).ok())
     } else {
@@ -104,6 +106,7 @@ fn main() -> ExitCode {
         variables,
         history_path,
         watch_limit: None,
+        stdout_is_terminal: io::stdout().is_terminal(),
     };
     let mut session = Session::new(client, options, config);
 
@@ -119,6 +122,16 @@ fn main() -> ExitCode {
         let mut input = stdin.lock();
         match session.run_interactive(&mut input, &mut out, &mut err) {
             Ok(()) => false,
+            Err(error) => {
+                let _ = writeln!(err, "psql: error: {error}");
+                true
+            }
+        }
+    } else if script_stdin {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        match session.run_script(&mut input, &mut out, &mut err) {
+            Ok(had_error) => had_error,
             Err(error) => {
                 let _ = writeln!(err, "psql: error: {error}");
                 true

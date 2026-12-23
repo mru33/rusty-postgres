@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 rusty_client = { path = "../../../postgresql/crates/rusty_client" }
 rusty_crypto = { path = "../../../postgresql/crates/rusty_crypto" }
+rusty_tls = { path = "../../../postgresql/crates/rusty_tls" }
 
 [dev-dependencies]
 rusty_pgwire = { path = "../../../postgresql/crates/rusty_pgwire" }

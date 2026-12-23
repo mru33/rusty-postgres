@@ -18,6 +18,16 @@ fn page_with(marker: u32) -> Page {
     page
 }
 
+fn retry_out_of_buffers<T>(mut op: impl FnMut() -> Result<T, StorageError>) -> T {
+    loop {
+        match op() {
+            Ok(value) => return value,
+            Err(StorageError::OutOfBuffers) => std::thread::yield_now(),
+            Err(err) => panic!("unexpected buffer-pool error: {err}"),
+        }
+    }
+}
+
 #[test]
 fn registered_lsn_is_flushed_before_the_data_write() {
     let wal = Arc::new(RecordingWal::new());
@@ -242,29 +252,29 @@ fn eight_threads_mix_pins_reads_writes_and_flushes() {
             scope.spawn(move || {
                 for step in 0..ITERATIONS {
                     let block = worker as u32 * TAGS_PER_THREAD + (step as u32 % TAGS_PER_THREAD);
-                    let tag = BufferTag::new(1, block);
+                    let tag = BufferTag::new(worker as u32 + 1, block);
                     match step % 5 {
                         0 | 1 => {
-                            let id = pool
-                                .read(tag, |_| {
+                            let id = retry_out_of_buffers(|| {
+                                pool.read(tag, |_| {
                                     let mut page = Page::new();
                                     page.init();
                                     Ok(page)
                                 })
-                                .unwrap();
+                            });
                             pool.pin(id).unwrap();
-                            assert_eq!(pool.pin_count(id).unwrap(), 2);
+                            assert!(pool.pin_count(id).unwrap() >= 2);
                             let _ = pool.page(id).unwrap();
                             pool.unpin(id).unwrap();
                             pool.unpin(id).unwrap();
                         }
                         2 | 3 => {
                             let value = (worker as u64) * 1_000_000 + step as u64 + 1;
-                            let id = pool.write(tag, page_with(0)).unwrap();
+                            let id = retry_out_of_buffers(|| pool.write(tag, page_with(0)));
                             let mut page = pool.page(id).unwrap();
                             page.set_lsn(value);
                             pool.unpin(id).unwrap();
-                            let id = pool.write(tag, page).unwrap();
+                            let id = retry_out_of_buffers(|| pool.write(tag, page.clone()));
                             pool.unpin(id).unwrap();
                             expected.lock().unwrap().insert(block, value);
                         }

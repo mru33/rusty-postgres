@@ -42,11 +42,26 @@
 //! [`FunctionResolver`]: [`PlpgsqlFunction::call`] installs a no-op resolver,
 //! while [`PlpgsqlFunction::call_with_resolver`] and
 //! [`PlpgsqlFunction::call_with_resolver_dyn`] accept a schema-backed one.
-//! Unsupported constructs: subqueries in expressions, array slicing
-//! assignment, `FOREACH ... SLICE`, and `OPEN cursor(arguments)`.
+//!
+//! Bodies can be compiled as functions or procedures ([`RoutineKind`]).
+//! Procedures accept `CALL`, may run `COMMIT`/`ROLLBACK` through the SPI, and
+//! return `OUT`/`INOUT` parameters as a result row. Subquery expressions are
+//! executed through the [`Spi`] layer, `FOREACH ... SLICE` walks nested
+//! arrays, bound cursors accept `OPEN cursor(args)`, and `ASSERT` raises
+//! `P0004`. Polymorphic `anyelement`/`anyarray` parameters bind to the actual
+//! argument types ([`OID_ANYELEMENT`], [`OID_ANYARRAY`]).
+//!
+//! Unsupported constructs: array-slicing assignment, `ARRAY(SELECT ...)`, and
+//! field access on arbitrary expressions.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+/// Pseudo type OID for `anyelement` (`pg_type.oid` 2283).
+pub const OID_ANYELEMENT: u32 = 2283;
+
+/// Pseudo type OID for `anyarray` (`pg_type.oid` 2277).
+pub const OID_ANYARRAY: u32 = 2277;
 
 mod ast;
 mod error;
@@ -62,7 +77,7 @@ mod value;
 pub use error::{PlpgsqlError, Result, sqlstate};
 pub use exec::{
     CallResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITERATIONS, Notice, NoticeLevel, ParamDef,
-    ParamMode, PlpgsqlFunction,
+    ParamMode, PlpgsqlFunction, RoutineKind,
 };
 pub use memory_spi::MemorySpi;
 pub use resolver::{FunctionResolver, FunctionSignature};

@@ -40,14 +40,18 @@ mod test_support;
 
 pub use error::HeapError;
 pub use fsm::FreeSpaceMap;
-pub use heap::{ColumnStats, HeapTable, ScanOptions, ScanTuple, TableStats, Tid};
+pub use heap::{
+    ColumnStats, HeapTable, IndexMaintenance, NoIndexMaintenance, ScanOptions, ScanTuple,
+    TableStats, Tid,
+};
 pub use rusty_mvcc::VacuumStats;
 pub use store::{PageStore, fork_path};
 pub use toast::ToastRelation;
 pub use tuple::{
-    EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, MAX_ATTRIBUTES, MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE,
-    TUPLE_MAGIC, TUPLE_VERSION, ToastReader, ToastWriter, decode_header, decode_tuple,
-    decode_tuple_with, encode_tuple, encode_tuple_external, overwrite_header,
+    EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, INVALID_CTID_BLOCK, MAX_ATTRIBUTES,
+    MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, TUPLE_VERSION, ToastReader, ToastWriter,
+    decode_header, decode_tuple, decode_tuple_with, encode_tuple, encode_tuple_external,
+    overwrite_ctid, overwrite_header, tuple_ctid,
 };
-pub use vm::VisibilityMap;
+pub use vm::{VisibilityMap, VisibilitySnapshot};
 pub use wal::{HEAP_RMID, HeapRecord, HeapRecordKind, HeapRedo};

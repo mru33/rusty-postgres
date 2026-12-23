@@ -193,12 +193,12 @@ fn find_subsequence(haystack: &[char], start: usize, needle: &[char]) -> Option<
 
 /// A deterministic xorshift64* generator.
 #[derive(Clone, Debug)]
-struct Rng {
+pub(crate) struct Rng {
     state: u64,
 }
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             state: if seed == 0 {
                 0x9E37_79B9_7F4A_7C15
@@ -208,7 +208,7 @@ impl Rng {
         }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -218,7 +218,7 @@ impl Rng {
     }
 
     /// Inclusive range.
-    fn range(&mut self, low: u64, high: u64) -> u64 {
+    pub(crate) fn range(&mut self, low: u64, high: u64) -> u64 {
         if high <= low {
             return low;
         }
@@ -254,8 +254,8 @@ pub fn tpcb_transaction_sql(params: TpcbParams) -> String {
          UPDATE pgbench_tellers SET tbalance = tbalance + {delta} WHERE tid = {tid};\n\
          UPDATE pgbench_branches SET bbalance = bbalance + {delta} WHERE bid = {bid};\n\
          INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) \
-         VALUES ({tid}, {bid}, {aid}, {delta}, CURRENT_TIMESTAMP);\n\
-         END;"
+         VALUES ({tid}, {bid}, {aid}, {delta}, '2026-01-01 00:00:00');\n\
+         COMMIT;"
     )
 }
 
@@ -275,10 +275,12 @@ pub fn tpcb_schema_sql(scale: u32) -> Vec<String> {
         "CREATE TABLE pgbench_branches (bid integer PRIMARY KEY, \
          bbalance integer NOT NULL DEFAULT 0, filler character(88) NOT NULL DEFAULT '')"
             .to_owned(),
-        "CREATE TABLE pgbench_tellers (tid integer PRIMARY KEY, bid integer NOT NULL, \
+        "CREATE TABLE pgbench_tellers (tid integer PRIMARY KEY, bid integer NOT NULL \
+         REFERENCES pgbench_branches (bid), \
          tbalance integer NOT NULL DEFAULT 0, filler character(84) NOT NULL DEFAULT '')"
             .to_owned(),
-        "CREATE TABLE pgbench_accounts (aid integer PRIMARY KEY, bid integer NOT NULL, \
+        "CREATE TABLE pgbench_accounts (aid integer PRIMARY KEY, bid integer NOT NULL \
+         REFERENCES pgbench_branches (bid), \
          abalance integer NOT NULL DEFAULT 0, filler character(84) NOT NULL DEFAULT '')"
             .to_owned(),
         "CREATE TABLE pgbench_history (tid integer, bid integer, aid integer, \
@@ -318,12 +320,19 @@ impl TpcbWorkload {
     }
 
     /// Draws the parameters for the next transaction.
+    ///
+    /// The account's branch determines the branch id, and the teller is drawn
+    /// from that branch, so the generated keys respect the schema's foreign
+    /// keys.
     pub fn next_params(&mut self) -> TpcbParams {
         let scale = u64::from(self.scale);
+        let aid = self.rng.range(1, scale * 100_000);
+        let bid = (aid - 1) / 100_000 + 1;
+        let tid = (bid - 1) * 10 + self.rng.range(1, 10);
         TpcbParams {
-            aid: self.rng.range(1, scale * 100_000),
-            bid: self.rng.range(1, scale),
-            tid: self.rng.range(1, scale * 10),
+            aid,
+            bid,
+            tid,
             delta: self.rng.range(0, 10_000) as i64 - 5_000,
         }
     }
@@ -617,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn tpcb_params_respect_foreign_keys() {
+        let mut workload = TpcbWorkload::new(3, 11);
+        for _ in 0..200 {
+            let params = workload.next_params();
+            assert_eq!((params.aid - 1) / 100_000 + 1, params.bid, "account branch");
+            assert_eq!((params.tid - 1) / 10 + 1, params.bid, "teller branch");
+        }
+        let schema = tpcb_schema_sql(1).join("\n");
+        assert!(schema.contains("REFERENCES pgbench_branches (bid)"));
+    }
+
+    #[test]
     fn tpcb_sql_contains_the_pgbench_statements() {
         let sql = tpcb_transaction_sql(TpcbParams {
             aid: 17,
@@ -636,7 +657,7 @@ mod tests {
             sql.contains("UPDATE pgbench_branches SET bbalance = bbalance + -25 WHERE bid = 3;")
         );
         assert!(sql.contains("INSERT INTO pgbench_history"));
-        assert!(sql.ends_with("END;"));
+        assert!(sql.ends_with("COMMIT;"));
     }
 
     #[test]

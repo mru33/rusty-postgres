@@ -31,9 +31,9 @@ use crate::plan::{
     UpdatePlan, ValuesPlan, concat_schema, schema_width,
 };
 use crate::query::{
-    Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery, InsertSource, JoinTree,
-    JoinType, OpKind, Query, RangeTblEntry, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery,
-    Var,
+    AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
+    InsertSource, JoinTree, JoinType, OpKind, Query, RangeTblEntry, SelectQuery, SortGroupClause,
+    TargetEntry, UpdateQuery, Var,
 };
 
 /// A planner bound to one catalog and cost model.
@@ -122,6 +122,7 @@ impl<'a> Planner<'a> {
             Query::Insert(query) => self.plan_insert(query),
             Query::Update(query) => self.plan_update(query),
             Query::Delete(query) => self.plan_delete(query),
+            Query::CreateTable(query) => self.plan_create_table(query),
         }
     }
 
@@ -502,6 +503,7 @@ impl<'a> Planner<'a> {
             .subquery
             .as_ref()
             .expect("subquery_scan is only called for subquery entries");
+        let (correlated, params) = subquery_correlation(subquery);
         let (subquery, remaining) = pushdown_into_subquery(rte.rte_index, subquery, &filters);
         let subplan = self.plan_select(&subquery)?;
         let schema: Vec<PlanColumn> = rte
@@ -521,6 +523,8 @@ impl<'a> Planner<'a> {
             alias: rte.alias.clone(),
             subplan: Box::new(subplan),
             filter: residual,
+            correlated,
+            params,
             schema,
             stats: NodeStats::new(cost, rows, width),
         }))
@@ -1315,6 +1319,25 @@ impl<'a> Planner<'a> {
             stats: NodeStats::new(cost, rows, width),
         }))
     }
+
+    fn plan_create_table(
+        &self,
+        query: &crate::query::CreateTableQuery,
+    ) -> Result<Plan, PlannerError> {
+        let columns: Vec<PlanColumn> = query
+            .columns
+            .iter()
+            .map(|column| PlanColumn::new(&column.name, column.type_oid))
+            .collect();
+        let width = schema_width(&columns).max(1);
+        Ok(Plan::CreateTable(crate::plan::CreateTablePlan {
+            relation_name: query.relation_name.clone(),
+            namespace_name: query.namespace_name.clone(),
+            access_method: query.access_method.clone(),
+            columns,
+            stats: NodeStats::new(Cost::ZERO, 0.0, width),
+        }))
+    }
 }
 
 /// Plans an analyzed query with a default [`Planner`].
@@ -1533,6 +1556,8 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
             collect_plan_rtes(&node.build, out);
         }
         Plan::HashAggregate(node) => collect_plan_rtes(&node.input, out),
+        Plan::WindowAgg(node) => collect_plan_rtes(&node.input, out),
+        Plan::CreateTable(_) => {}
         Plan::Insert(node) => collect_plan_rtes(&node.source, out),
         Plan::Update(node) => collect_plan_rtes(&node.input, out),
         Plan::Delete(node) => collect_plan_rtes(&node.input, out),
@@ -2023,6 +2048,30 @@ fn extract_semi_joins(where_clause: &Option<Expr>) -> (Option<Expr>, Vec<SemiJoi
                     left: (**expr).clone(),
                     subquery: (**subquery).clone(),
                     negated: *negated,
+                });
+            }
+            Expr::AnyAllSubquery {
+                op: OpKind::Eq,
+                quantifier: AnyAllQuantifier::Any,
+                left,
+                subquery,
+            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
+                joins.push(SemiJoin {
+                    left: (**left).clone(),
+                    subquery: (**subquery).clone(),
+                    negated: false,
+                });
+            }
+            Expr::AnyAllSubquery {
+                op: OpKind::NotEq,
+                quantifier: AnyAllQuantifier::All,
+                left,
+                subquery,
+            } if semi_joinable(subquery) && !subquery_correlation(subquery).0 => {
+                joins.push(SemiJoin {
+                    left: (**left).clone(),
+                    subquery: (**subquery).clone(),
+                    negated: true,
                 });
             }
             _ => kept.push(conjunct),

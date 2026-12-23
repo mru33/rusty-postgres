@@ -27,9 +27,14 @@ use std::path::Path;
 use rusty_storage::page::{ITEM_ID_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
 use crate::am::{IndexAm, IndexKind};
+use crate::amcheck::CheckReport;
 use crate::error::IndexError;
 use crate::index::MAX_KEY_SIZE;
 use crate::layout::{INVALID_BLOCK, item_cost};
+use crate::pageinspect::{
+    FLAG_DIRECTORY, FLAG_SUMMARY, IndexItem, IndexStat, PageClass, PageHeaderInfo, PageInspect,
+    scan_stat,
+};
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -1144,6 +1149,88 @@ impl BrinIndex {
             }
         }
         Ok(())
+    }
+}
+
+impl BrinIndex {
+    /// Runs the BRIN verification and returns a structured report.
+    #[must_use]
+    pub fn brin_check(&mut self) -> CheckReport {
+        let pages = u64::from(self.store.nblocks());
+        let entries = self.meta.ntuples;
+        let mut report = CheckReport::new(pages, entries);
+        if let Err(error) = self.check() {
+            report.push_error(error);
+        }
+        report
+    }
+}
+
+impl PageInspect for BrinIndex {
+    fn page_header(&mut self, block: u32) -> Result<PageHeaderInfo, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            return Ok(PageHeaderInfo::new(
+                block,
+                "meta",
+                page.item_count() as u32,
+                &page,
+            ));
+        }
+        let header = read_header(&page)?;
+        let kind = match header.kind {
+            BrinPageKind::Summary => "summary",
+            BrinPageKind::Revmap => "revmap",
+            BrinPageKind::Free => "free",
+        };
+        let mut info = PageHeaderInfo::new(block, kind, page.item_count() as u32, &page);
+        info.next = Some(header.next);
+        Ok(info)
+    }
+
+    fn index_items(&mut self, block: u32) -> Result<Vec<IndexItem>, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            let payload = page
+                .get_item(0)
+                .map_err(|err| IndexError::Corrupt(format!("BRIN metapage item: {err}")))?;
+            return Ok(vec![(0, payload.to_vec(), None, FLAG_DIRECTORY)]);
+        }
+        let header = read_header(&page)?;
+        let mut items = Vec::new();
+        match header.kind {
+            BrinPageKind::Summary => {
+                let payload = page
+                    .get_item(0)
+                    .map_err(|err| IndexError::Corrupt(format!("BRIN summary item: {err}")))?;
+                let summary = RangeSummary::decode(payload)?;
+                items.push((0, summary.min().unwrap_or(&[]).to_vec(), None, FLAG_SUMMARY));
+            }
+            BrinPageKind::Revmap => {
+                for (item, entry) in decode_revmap(&page)?.into_iter().enumerate() {
+                    items.push((
+                        item as u32,
+                        (header.index + item as u32).to_le_bytes().to_vec(),
+                        Some(Tid::new(u64::from(entry))),
+                        FLAG_DIRECTORY,
+                    ));
+                }
+            }
+            BrinPageKind::Free => {}
+        }
+        Ok(items)
+    }
+
+    fn stat(&mut self) -> Result<IndexStat, IndexError> {
+        let root = self.meta.revmap_head;
+        scan_stat(&mut self.store, IndexKind::Brin, root, 0, |page| {
+            let header = read_header(page)?;
+            Ok(match header.kind {
+                BrinPageKind::Summary => PageClass::Leaf,
+                BrinPageKind::Revmap => PageClass::Internal,
+                BrinPageKind::Free => PageClass::Free,
+            })
+        })
     }
 }
 

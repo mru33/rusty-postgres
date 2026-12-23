@@ -36,7 +36,7 @@ pub(crate) struct Declaration {
 }
 
 /// The type of a declared variable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DeclType {
     /// A SQL type written by name, kept as source text.
     Named(String),
@@ -56,6 +56,22 @@ pub(crate) enum DeclType {
     Record,
     /// `refcursor`.
     RefCursor,
+    /// A bound cursor declared as `name CURSOR [(params)] FOR query`.
+    Cursor {
+        /// Cursor parameters.
+        params: Vec<CursorParam>,
+        /// Query executed when the cursor is opened.
+        query: Query,
+    },
+}
+
+/// One parameter of a bound cursor declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CursorParam {
+    /// Parameter name.
+    pub name: String,
+    /// Parameter type OID.
+    pub type_oid: u32,
 }
 
 /// What an `ALIAS FOR` declaration points at.
@@ -273,6 +289,8 @@ pub(crate) enum Stmt {
         cursor: String,
         /// Optional query bound to the cursor.
         query: Option<Query>,
+        /// Arguments for a bound cursor, `OPEN c(arg, ...)`.
+        args: Vec<Expr>,
         /// Source span.
         span: Span,
     },
@@ -296,6 +314,22 @@ pub(crate) enum Stmt {
     },
     /// `NULL;`
     Null {
+        /// Source span.
+        span: Span,
+    },
+    /// `CALL routine(args);`
+    Call {
+        /// The callee expression: a name or a function call with arguments.
+        callee: Expr,
+        /// Source span.
+        span: Span,
+    },
+    /// `ASSERT condition [, message];`
+    Assert {
+        /// Condition that must evaluate to true.
+        condition: Expr,
+        /// Optional message expression.
+        message: Option<Expr>,
         /// Source span.
         span: Span,
     },

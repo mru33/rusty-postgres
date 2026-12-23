@@ -4,20 +4,30 @@
 //! [`SockAddr`] buffer, so callers never assemble a C `sockaddr` by hand. New
 //! descriptors are returned as [`OwnedFd`] values.
 
+use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::mem::size_of;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::time::Duration;
 
 use crate::{CInt, CSize, CSsize, CUInt, CVoid, O_NONBLOCK};
 
+/// `AF_UNSPEC`
+pub const AF_UNSPEC: CInt = 0;
 /// `AF_UNIX`
 pub const AF_UNIX: CInt = 1;
 /// `AF_INET`
 pub const AF_INET: CInt = 2;
+/// `AF_INET6`
+pub const AF_INET6: CInt = 10;
+/// `AI_PASSIVE`
+pub const AI_PASSIVE: CInt = 0x0001;
+/// `AI_NUMERICSERV`
+pub const AI_NUMERICSERV: CInt = 0x0400;
 /// `SOCK_STREAM`
 pub const SOCK_STREAM: CInt = 1;
 /// `SOCK_DGRAM`
@@ -44,8 +54,26 @@ pub const MSG_NOSIGNAL: CInt = 0x4000;
 const F_GETFL: CInt = 3;
 /// `F_SETFL`
 const F_SETFL: CInt = 4;
+/// `SO_ERROR`
+const SO_ERROR: CInt = 4;
+/// `SO_RCVTIMEO`
+const SO_RCVTIMEO: CInt = 20;
+/// `SO_SNDTIMEO`
+const SO_SNDTIMEO: CInt = 21;
+/// `TCP_KEEPIDLE`
+const TCP_KEEPIDLE: CInt = 4;
+/// `TCP_KEEPINTVL`
+const TCP_KEEPINTVL: CInt = 5;
+/// `TCP_KEEPCNT`
+const TCP_KEEPCNT: CInt = 6;
+/// `TCP_USER_TIMEOUT`
+const TCP_USER_TIMEOUT: CInt = 18;
+/// `EINPROGRESS`
+const EINPROGRESS: CInt = 115;
 /// Length of `sun_path` in `sockaddr_un`.
 const SUN_PATH_LEN: usize = 108;
+/// Size of `sockaddr_storage`.
+const SOCKADDR_STORAGE_LEN: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -63,9 +91,54 @@ struct SockAddrUn {
     sun_path: [core::ffi::c_char; SUN_PATH_LEN],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+/// A `sockaddr_storage` large enough for every address family we support.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct SockAddrStorage {
+    data: [u8; SOCKADDR_STORAGE_LEN],
+}
+
+impl Default for SockAddrStorage {
+    fn default() -> Self {
+        Self {
+            data: [0; SOCKADDR_STORAGE_LEN],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeVal {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[repr(C)]
+struct AddrInfo {
+    ai_flags: CInt,
+    ai_family: CInt,
+    ai_socktype: CInt,
+    ai_protocol: CInt,
+    ai_addrlen: CUInt,
+    ai_addr: *mut CVoid,
+    ai_canonname: *mut core::ffi::c_char,
+    ai_next: *mut AddrInfo,
+}
+
 #[derive(Clone, Copy)]
 enum SockAddrInner {
     In(SockAddrIn),
+    In6(SockAddrIn6),
     Un(SockAddrUn),
 }
 
@@ -91,16 +164,28 @@ impl SockAddr {
         }
     }
 
+    /// Builds an IPv6 socket address.
+    pub fn inet6(addr: SocketAddrV6) -> Self {
+        let raw = SockAddrIn6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: addr.port().to_be(),
+            sin6_flowinfo: addr.flowinfo().to_be(),
+            sin6_addr: addr.ip().octets(),
+            sin6_scope_id: addr.scope_id(),
+        };
+        Self {
+            inner: SockAddrInner::In6(raw),
+            len: size_of::<SockAddrIn6>() as CUInt,
+        }
+    }
+
     /// Builds a socket address from a [`SocketAddr`].
     ///
-    /// IPv4 addresses are supported; IPv6 returns `Unsupported`.
+    /// Both IPv4 and IPv6 addresses are supported.
     pub fn from_socket_addr(addr: SocketAddr) -> io::Result<Self> {
         match addr {
             SocketAddr::V4(v4) => Ok(Self::inet(v4)),
-            SocketAddr::V6(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "IPv6 socket addresses are not supported",
-            )),
+            SocketAddr::V6(v6) => Ok(Self::inet6(v6)),
         }
     }
 
@@ -167,6 +252,7 @@ impl SockAddr {
     fn as_ptr(&self) -> *const CVoid {
         match &self.inner {
             SockAddrInner::In(addr) => (addr as *const SockAddrIn).cast(),
+            SockAddrInner::In6(addr) => (addr as *const SockAddrIn6).cast(),
             SockAddrInner::Un(addr) => (addr as *const SockAddrUn).cast(),
         }
     }
@@ -194,13 +280,14 @@ impl Shutdown {
 }
 
 mod ffi {
-    use super::{CInt, CSize, CSsize, CUInt, CVoid};
+    use super::{AddrInfo, CInt, CSize, CSsize, CUInt, CVoid};
 
     unsafe extern "C" {
         pub(super) fn socket(domain: CInt, ty: CInt, protocol: CInt) -> CInt;
         pub(super) fn socketpair(domain: CInt, ty: CInt, protocol: CInt, sv: *mut CInt) -> CInt;
         pub(super) fn bind(fd: CInt, addr: *const CVoid, len: CUInt) -> CInt;
         pub(super) fn getsockname(fd: CInt, addr: *mut CVoid, len: *mut CUInt) -> CInt;
+        pub(super) fn getpeername(fd: CInt, addr: *mut CVoid, len: *mut CUInt) -> CInt;
         pub(super) fn listen(fd: CInt, backlog: CInt) -> CInt;
         pub(super) fn accept4(fd: CInt, addr: *mut CVoid, len: *mut CUInt, flags: CInt) -> CInt;
         pub(super) fn connect(fd: CInt, addr: *const CVoid, len: CUInt) -> CInt;
@@ -213,8 +300,24 @@ mod ffi {
             value: *const CVoid,
             len: CUInt,
         ) -> CInt;
+        pub(super) fn getsockopt(
+            fd: CInt,
+            level: CInt,
+            name: CInt,
+            value: *mut CVoid,
+            len: *mut CUInt,
+        ) -> CInt;
         pub(super) fn shutdown(fd: CInt, how: CInt) -> CInt;
         pub(super) fn fcntl(fd: CInt, cmd: CInt, ...) -> CInt;
+        pub(super) fn getaddrinfo(
+            node: *const core::ffi::c_char,
+            service: *const core::ffi::c_char,
+            hints: *const AddrInfo,
+            res: *mut *mut AddrInfo,
+        ) -> CInt;
+        pub(super) fn freeaddrinfo(res: *mut AddrInfo);
+        pub(super) fn gai_strerror(code: CInt) -> *const core::ffi::c_char;
+        pub(super) fn gethostname(name: *mut core::ffi::c_char, len: CSize) -> CInt;
     }
 }
 
@@ -255,28 +358,403 @@ pub fn bind(fd: RawFd, addr: &SockAddr) -> io::Result<()> {
 }
 
 /// Returns the local IPv4 address bound to `fd`.
+///
+/// This is the IPv4-only convenience form of [`getsockname`]; use that for
+/// IPv6 and Unix sockets.
 pub fn local_addr(fd: RawFd) -> io::Result<SocketAddrV4> {
-    let mut storage = SockAddrIn {
-        sin_family: 0,
-        sin_port: 0,
-        sin_addr: [0; 4],
-        sin_zero: [0; 8],
-    };
-    let mut len = size_of::<SockAddrIn>() as CUInt;
-    // SAFETY: storage is large enough for an IPv4 sockaddr and len says so.
-    if unsafe { ffi::getsockname(fd, (&mut storage as *mut SockAddrIn).cast(), &mut len) } < 0 {
-        return Err(last_error());
-    }
-    if CInt::from(storage.sin_family) != AF_INET {
-        return Err(io::Error::new(
+    match getsockname(fd)? {
+        SocketAddress::Inet(SocketAddr::V4(v4)) => Ok(v4),
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "socket is not bound to an IPv4 address",
+        )),
+    }
+}
+
+/// A socket address of any supported family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketAddress {
+    /// An IPv4 or IPv6 address.
+    Inet(SocketAddr),
+    /// A Unix-domain socket in the filesystem.
+    Unix(PathBuf),
+    /// A Linux abstract-namespace Unix socket.
+    Abstract(Vec<u8>),
+    /// An unbound Unix socket with no name.
+    Unnamed,
+}
+
+impl SocketAddress {
+    /// Returns the internet address, if this is an IPv4 or IPv6 address.
+    pub fn as_inet(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Inet(addr) => Some(*addr),
+            _ => None,
+        }
+    }
+}
+
+fn socket_name(fd: RawFd, peer: bool) -> io::Result<SocketAddress> {
+    let mut storage = SockAddrStorage::default();
+    let mut len = SOCKADDR_STORAGE_LEN as CUInt;
+    let ptr = (&mut storage as *mut SockAddrStorage).cast();
+    // SAFETY: storage is a live sockaddr_storage, len describes its size, and
+    // the kernel writes at most len bytes and updates len.
+    let rc = unsafe {
+        if peer {
+            ffi::getpeername(fd, ptr, &mut len)
+        } else {
+            ffi::getsockname(fd, ptr, &mut len)
+        }
+    };
+    if rc < 0 {
+        return Err(last_error());
+    }
+    parse_socket_address(&storage, len)
+}
+
+fn parse_socket_address(storage: &SockAddrStorage, len: CUInt) -> io::Result<SocketAddress> {
+    let len = (len as usize).min(SOCKADDR_STORAGE_LEN);
+    if len < size_of::<u16>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned a short socket address",
         ));
     }
-    Ok(SocketAddrV4::new(
-        Ipv4Addr::from(storage.sin_addr),
-        u16::from_be(storage.sin_port),
+    // SAFETY: the buffer holds at least two bytes and is sufficiently aligned.
+    let family = unsafe { std::ptr::read_unaligned(storage.data.as_ptr().cast::<u16>()) };
+    match CInt::from(family) {
+        AF_INET => {
+            if len < size_of::<SockAddrIn>() {
+                return Err(short_address());
+            }
+            // SAFETY: len covers a full sockaddr_in in an aligned buffer.
+            let raw =
+                unsafe { std::ptr::read_unaligned(storage.data.as_ptr().cast::<SockAddrIn>()) };
+            Ok(SocketAddress::Inet(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(raw.sin_addr),
+                u16::from_be(raw.sin_port),
+            ))))
+        }
+        AF_INET6 => {
+            if len < size_of::<SockAddrIn6>() {
+                return Err(short_address());
+            }
+            // SAFETY: len covers a full sockaddr_in6 in an aligned buffer.
+            let raw =
+                unsafe { std::ptr::read_unaligned(storage.data.as_ptr().cast::<SockAddrIn6>()) };
+            Ok(SocketAddress::Inet(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(raw.sin6_addr),
+                u16::from_be(raw.sin6_port),
+                u32::from_be(raw.sin6_flowinfo),
+                raw.sin6_scope_id,
+            ))))
+        }
+        AF_UNIX => {
+            if len <= 2 {
+                return Ok(SocketAddress::Unnamed);
+            }
+            let bytes = &storage.data[2..len];
+            if bytes[0] == 0 {
+                Ok(SocketAddress::Abstract(bytes[1..].to_vec()))
+            } else {
+                let path_len = bytes
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(bytes.len());
+                Ok(SocketAddress::Unix(PathBuf::from(OsStr::from_bytes(
+                    &bytes[..path_len],
+                ))))
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported socket address family",
+        )),
+    }
+}
+
+fn short_address() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "kernel returned a truncated socket address",
+    )
+}
+
+/// Returns the local address the socket is bound to.
+pub fn getsockname(fd: RawFd) -> io::Result<SocketAddress> {
+    socket_name(fd, false)
+}
+
+/// Returns the address of the peer connected to the socket.
+pub fn getpeername(fd: RawFd) -> io::Result<SocketAddress> {
+    socket_name(fd, true)
+}
+
+fn addr_info_to_socket_addr(info: &AddrInfo) -> Option<SocketAddr> {
+    let addr = info.ai_addr;
+    let len = info.ai_addrlen as usize;
+    if addr.is_null() || len < size_of::<u16>() {
+        return None;
+    }
+    // SAFETY: getaddrinfo filled ai_addr with ai_addrlen bytes of sockaddr data.
+    let family = unsafe { std::ptr::read_unaligned(addr.cast::<u16>()) };
+    match CInt::from(family) {
+        AF_INET if len >= size_of::<SockAddrIn>() => {
+            // SAFETY: the kernel buffer holds a complete sockaddr_in.
+            let raw = unsafe { std::ptr::read_unaligned(addr.cast::<SockAddrIn>()) };
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(raw.sin_addr),
+                u16::from_be(raw.sin_port),
+            )))
+        }
+        AF_INET6 if len >= size_of::<SockAddrIn6>() => {
+            // SAFETY: the kernel buffer holds a complete sockaddr_in6.
+            let raw = unsafe { std::ptr::read_unaligned(addr.cast::<SockAddrIn6>()) };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(raw.sin6_addr),
+                u16::from_be(raw.sin6_port),
+                u32::from_be(raw.sin6_flowinfo),
+                raw.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn gai_error(code: CInt) -> io::Error {
+    // SAFETY: gai_strerror returns a static NUL-terminated string for any code.
+    let message = unsafe { CStr::from_ptr(ffi::gai_strerror(code)) }.to_string_lossy();
+    io::Error::other(format!("getaddrinfo failed: {message} (EAI {code})"))
+}
+
+/// Resolves a host and service to stream socket addresses.
+///
+/// `host` may be a name or a numeric address; `None` yields wildcard addresses
+/// because `AI_PASSIVE` is set. `service` must be a numeric port string or
+/// `None` because `AI_NUMERICSERV` is set. The query uses `AF_UNSPEC`, so both
+/// IPv4 and IPv6 results are returned.
+pub fn resolve(host: Option<&str>, service: Option<&str>) -> io::Result<Vec<SocketAddr>> {
+    let host = host
+        .map(|name| CString::new(name).map_err(|_| nul_argument()))
+        .transpose()?;
+    let service = service
+        .map(|name| CString::new(name).map_err(|_| nul_argument()))
+        .transpose()?;
+    let hints = AddrInfo {
+        ai_flags: AI_PASSIVE | AI_NUMERICSERV,
+        ai_family: AF_UNSPEC,
+        ai_socktype: SOCK_STREAM,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_addr: null_mut(),
+        ai_canonname: null_mut(),
+        ai_next: null_mut(),
+    };
+    let mut res: *mut AddrInfo = null_mut();
+    // SAFETY: host and service are live NUL-terminated strings (or null),
+    // hints is a fully initialized addrinfo, and res is a valid out-pointer.
+    let rc = unsafe {
+        ffi::getaddrinfo(
+            host.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+            service
+                .as_ref()
+                .map_or(std::ptr::null(), |name| name.as_ptr()),
+            &hints,
+            &mut res,
+        )
+    };
+    if rc != 0 {
+        return Err(gai_error(rc));
+    }
+    let mut addrs = Vec::new();
+    let mut cursor = res;
+    while !cursor.is_null() {
+        // SAFETY: cursor points to a node of the list returned by getaddrinfo.
+        let info = unsafe { &*cursor };
+        if let Some(addr) = addr_info_to_socket_addr(info) {
+            addrs.push(addr);
+        }
+        cursor = info.ai_next;
+    }
+    // SAFETY: res was returned by getaddrinfo and is not used afterwards.
+    unsafe { ffi::freeaddrinfo(res) };
+    Ok(addrs)
+}
+
+fn nul_argument() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL")
+}
+
+/// Returns the host name of this machine.
+pub fn gethostname() -> io::Result<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is a live writable buffer of buf.len() bytes.
+    if unsafe { ffi::gethostname(buf.as_mut_ptr().cast(), buf.len()) } < 0 {
+        return Err(last_error());
+    }
+    let end = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+fn set_timeout(fd: RawFd, option: CInt, timeout: Duration) -> io::Result<()> {
+    let value = TimeVal {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_usec: i64::from(timeout.subsec_micros()),
+    };
+    // SAFETY: value is a live timeval read by the kernel during the call.
+    let rc = unsafe {
+        ffi::setsockopt(
+            fd,
+            SOL_SOCKET,
+            option,
+            (&value as *const TimeVal).cast(),
+            size_of::<TimeVal>() as CUInt,
+        )
+    };
+    if rc < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+fn get_timeout(fd: RawFd, option: CInt) -> io::Result<Duration> {
+    let mut value = TimeVal {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = size_of::<TimeVal>() as CUInt;
+    // SAFETY: value is a live timeval and len describes its size.
+    if unsafe {
+        ffi::getsockopt(
+            fd,
+            SOL_SOCKET,
+            option,
+            (&mut value as *mut TimeVal).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(last_error());
+    }
+    if value.tv_sec < 0 || value.tv_usec < 0 || value.tv_usec >= 1_000_000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an invalid timeval",
+        ));
+    }
+    Ok(Duration::new(
+        value.tv_sec as u64,
+        value.tv_usec as u32 * 1000,
     ))
+}
+
+/// Sets the receive timeout; [`Duration::ZERO`] disables it.
+pub fn set_recv_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
+    set_timeout(fd, SO_RCVTIMEO, timeout)
+}
+
+/// Returns the receive timeout, or [`Duration::ZERO`] when disabled.
+pub fn recv_timeout(fd: RawFd) -> io::Result<Duration> {
+    get_timeout(fd, SO_RCVTIMEO)
+}
+
+/// Sets the send timeout; [`Duration::ZERO`] disables it.
+pub fn set_send_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
+    set_timeout(fd, SO_SNDTIMEO, timeout)
+}
+
+/// Returns the send timeout, or [`Duration::ZERO`] when disabled.
+pub fn send_timeout(fd: RawFd) -> io::Result<Duration> {
+    get_timeout(fd, SO_SNDTIMEO)
+}
+
+fn set_int_option(fd: RawFd, level: CInt, name: CInt, value: CInt) -> io::Result<()> {
+    // SAFETY: value is a live C int read by the kernel during the call.
+    let rc = unsafe {
+        ffi::setsockopt(
+            fd,
+            level,
+            name,
+            (&value as *const CInt).cast(),
+            size_of::<CInt>() as CUInt,
+        )
+    };
+    if rc < 0 { Err(last_error()) } else { Ok(()) }
+}
+
+fn get_int_option(fd: RawFd, level: CInt, name: CInt) -> io::Result<CInt> {
+    let mut value: CInt = 0;
+    let mut len = size_of::<CInt>() as CUInt;
+    // SAFETY: value is a live C int and len describes its size.
+    if unsafe { ffi::getsockopt(fd, level, name, (&mut value as *mut CInt).cast(), &mut len) } < 0 {
+        Err(last_error())
+    } else {
+        Ok(value)
+    }
+}
+
+fn seconds(value: Duration) -> io::Result<CInt> {
+    CInt::try_from(value.as_secs()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "duration does not fit in a 32-bit second count",
+        )
+    })
+}
+
+/// Sets `TCP_USER_TIMEOUT`: how long transmitted data may stay unacknowledged.
+pub fn set_tcp_user_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
+    let millis = CInt::try_from(timeout.as_millis()).unwrap_or(CInt::MAX);
+    set_int_option(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, millis)
+}
+
+/// Enables TCP keepalive and sets the idle time, probe interval and probe count.
+pub fn set_tcp_keepalive(
+    fd: RawFd,
+    idle: Duration,
+    interval: Duration,
+    count: u32,
+) -> io::Result<()> {
+    let count = CInt::try_from(count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "keepalive probe count does not fit in a C int",
+        )
+    })?;
+    set_int_option(fd, SOL_SOCKET, SO_KEEPALIVE, 1)?;
+    set_int_option(fd, IPPROTO_TCP, TCP_KEEPIDLE, seconds(idle)?)?;
+    set_int_option(fd, IPPROTO_TCP, TCP_KEEPINTVL, seconds(interval)?)?;
+    set_int_option(fd, IPPROTO_TCP, TCP_KEEPCNT, count)
+}
+
+fn connect_deadline(fd: RawFd, addr: &SockAddr, timeout: Duration) -> io::Result<()> {
+    match connect(fd, addr) {
+        Ok(()) => return Ok(()),
+        Err(err)
+            if err.raw_os_error() == Some(EINPROGRESS)
+                || err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) => return Err(err),
+    }
+    let mut fds = [crate::PollFd::new(fd, crate::POLLOUT)];
+    if crate::poll(&mut fds, Some(timeout))? == 0 {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+    }
+    let err = get_int_option(fd, SOL_SOCKET, SO_ERROR)?;
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err));
+    }
+    Ok(())
+}
+
+/// Connects `fd` to `addr`, giving up after `timeout`.
+///
+/// The socket is switched to non-blocking mode for the attempt and its original
+/// flag is restored before returning. Returns [`io::ErrorKind::TimedOut`] when
+/// the deadline expires.
+pub fn connect_timeout(fd: RawFd, addr: &SockAddr, timeout: Duration) -> io::Result<()> {
+    let was_nonblocking = is_nonblocking(fd)?;
+    set_nonblocking(fd, true)?;
+    let result = connect_deadline(fd, addr, timeout);
+    let restored = set_nonblocking(fd, was_nonblocking);
+    result.and(restored)
 }
 
 /// Marks `fd` as a passive socket with the given connection backlog.
@@ -522,10 +1000,173 @@ mod tests {
     }
 
     #[test]
-    fn socket_addr_conversion_supports_ipv4_only() {
+    fn socket_addr_conversion_supports_both_families() {
         let v4: SocketAddr = "127.0.0.1:5432".parse().unwrap();
-        assert!(SockAddr::from_socket_addr(v4).is_ok());
+        let SockAddr { inner, .. } = SockAddr::from_socket_addr(v4).unwrap();
+        assert!(matches!(inner, SockAddrInner::In(_)));
         let v6: SocketAddr = "[::1]:5432".parse().unwrap();
-        assert!(SockAddr::from_socket_addr(v6).is_err());
+        let SockAddr { inner, .. } = SockAddr::from_socket_addr(v6).unwrap();
+        assert!(matches!(inner, SockAddrInner::In6(_)));
+    }
+
+    #[test]
+    fn resolve_localhost_returns_loopback() {
+        let addrs = resolve(Some("localhost"), Some("5432")).unwrap();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs.iter().all(|addr| addr.ip().is_loopback()),
+            "{addrs:?}"
+        );
+        assert!(addrs.iter().all(|addr| addr.port() == 5432));
+    }
+
+    #[test]
+    fn resolve_numeric_service_sets_port() {
+        let addrs = resolve(Some("127.0.0.1"), Some("8080")).unwrap();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs
+                .iter()
+                .all(|addr| addr.ip() == Ipv4Addr::LOCALHOST && addr.port() == 8080)
+        );
+    }
+
+    #[test]
+    fn resolve_without_host_yields_wildcards() {
+        let addrs = resolve(None, Some("0")).unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.ip().is_unspecified()));
+        assert!(resolve(Some("127.0.0.1"), Some("not-a-port")).is_err());
+    }
+
+    #[test]
+    fn gethostname_is_nonempty() {
+        let name = gethostname().unwrap();
+        assert!(!name.is_empty());
+        assert!(!name.contains('\0'));
+    }
+
+    #[test]
+    fn ipv6_bind_and_name_when_available() {
+        let listener = match socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(_) => return,
+        };
+        let addr = SockAddr::inet6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+        if bind(listener.as_raw_fd(), &addr).is_err() {
+            return;
+        }
+        match getsockname(listener.as_raw_fd()).unwrap() {
+            SocketAddress::Inet(SocketAddr::V6(v6)) => {
+                assert_eq!(*v6.ip(), Ipv6Addr::LOCALHOST);
+                assert_ne!(v6.port(), 0);
+            }
+            other => panic!("unexpected address: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timeout_options_roundtrip() {
+        let (a, _b) = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
+        let fd = a.as_raw_fd();
+        assert_eq!(recv_timeout(fd).unwrap(), Duration::ZERO);
+        set_recv_timeout(fd, Duration::from_millis(200)).unwrap();
+        assert_eq!(recv_timeout(fd).unwrap(), Duration::from_millis(200));
+        set_send_timeout(fd, Duration::from_millis(100)).unwrap();
+        assert_eq!(send_timeout(fd).unwrap(), Duration::from_millis(100));
+        set_recv_timeout(fd, Duration::ZERO).unwrap();
+        assert_eq!(recv_timeout(fd).unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn tcp_keepalive_and_user_timeout_apply() {
+        let sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        let fd = sock.as_raw_fd();
+        set_tcp_keepalive(fd, Duration::from_secs(10), Duration::from_secs(2), 3).unwrap();
+        assert_eq!(get_int_option(fd, SOL_SOCKET, SO_KEEPALIVE).unwrap(), 1);
+        assert_eq!(get_int_option(fd, IPPROTO_TCP, TCP_KEEPIDLE).unwrap(), 10);
+        assert_eq!(get_int_option(fd, IPPROTO_TCP, TCP_KEEPINTVL).unwrap(), 2);
+        assert_eq!(get_int_option(fd, IPPROTO_TCP, TCP_KEEPCNT).unwrap(), 3);
+        set_tcp_user_timeout(fd, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            get_int_option(fd, IPPROTO_TCP, TCP_USER_TIMEOUT).unwrap(),
+            5000
+        );
+    }
+
+    #[test]
+    fn connect_timeout_expires_on_blackhole() {
+        let sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        let addr = SockAddr::inet(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9));
+        let started = std::time::Instant::now();
+        let err = connect_timeout(sock.as_raw_fd(), &addr, Duration::from_millis(50)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn getpeername_matches_bound_address() {
+        let listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        set_reuseaddr(listener.as_raw_fd()).unwrap();
+        let addr = SockAddr::inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        bind(listener.as_raw_fd(), &addr).unwrap();
+        listen(listener.as_raw_fd(), 4).unwrap();
+        let bound = local_addr(listener.as_raw_fd()).unwrap();
+
+        let client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        connect(client.as_raw_fd(), &SockAddr::inet(bound)).unwrap();
+        let server = accept4(listener.as_raw_fd(), SOCK_CLOEXEC).unwrap();
+
+        let expected = SocketAddress::Inet(SocketAddr::V4(bound));
+        assert_eq!(getsockname(listener.as_raw_fd()).unwrap(), expected);
+        assert_eq!(getpeername(client.as_raw_fd()).unwrap(), expected);
+        let client_local = getsockname(client.as_raw_fd()).unwrap();
+        assert_eq!(getpeername(server.as_raw_fd()).unwrap(), client_local);
+    }
+
+    #[test]
+    fn unix_socket_names_roundtrip() {
+        let path = temp_socket_path("names");
+        let _ = std::fs::remove_file(&path);
+        let listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        bind(listener.as_raw_fd(), &SockAddr::unix(&path).unwrap()).unwrap();
+        listen(listener.as_raw_fd(), 4).unwrap();
+        assert_eq!(
+            getsockname(listener.as_raw_fd()).unwrap(),
+            SocketAddress::Unix(path.clone())
+        );
+
+        let client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        connect(client.as_raw_fd(), &SockAddr::unix(&path).unwrap()).unwrap();
+        let server = accept4(listener.as_raw_fd(), SOCK_CLOEXEC).unwrap();
+        assert_eq!(
+            getpeername(client.as_raw_fd()).unwrap(),
+            SocketAddress::Unix(path.clone())
+        );
+        // The client never bound a path, so its address is unnamed.
+        assert_eq!(
+            getpeername(server.as_raw_fd()).unwrap(),
+            SocketAddress::Unnamed
+        );
+
+        drop((listener, client, server));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn abstract_unix_socket_name() {
+        let name = format!("rusty_sys_abstract_{}", std::process::id());
+        let raw_path = format!("\0{name}");
+        let path = Path::new(&raw_path);
+        let listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        bind(listener.as_raw_fd(), &SockAddr::unix(path).unwrap()).unwrap();
+        assert_eq!(
+            getsockname(listener.as_raw_fd()).unwrap(),
+            SocketAddress::Abstract(name.into_bytes())
+        );
     }
 }

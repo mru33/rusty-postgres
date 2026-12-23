@@ -6,16 +6,21 @@
 //! `work_mem`-style byte limit turns into a clean [`ExecError::OutOfMemory`]
 //! instead of an allocation abort.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rusty_mem::{MemoryContext, MemoryError};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 
 use crate::error::ExecError;
+use crate::metrics::NodeMetrics;
 
 /// A memory context plus the executor's error mapping.
 #[derive(Debug)]
 pub(crate) struct MemoryAccount {
     context: MemoryContext,
+    metrics: Option<Rc<RefCell<NodeMetrics>>>,
 }
 
 impl MemoryAccount {
@@ -25,7 +30,22 @@ impl MemoryAccount {
             Some(limit) => MemoryContext::with_limit(name, limit),
             None => MemoryContext::new(name),
         };
-        Self { context }
+        Self {
+            context,
+            metrics: None,
+        }
+    }
+
+    /// Creates an account that also records its peak in `metrics`.
+    pub fn with_metrics(
+        name: &str,
+        limit: Option<usize>,
+        metrics: Rc<RefCell<NodeMetrics>>,
+    ) -> Self {
+        Self {
+            metrics: Some(metrics),
+            ..Self::new(name, limit)
+        }
     }
 
     /// Reserves `bytes` from the account.
@@ -39,7 +59,14 @@ impl MemoryAccount {
             return Ok(());
         }
         match self.context.alloc(bytes) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if let Some(metrics) = &self.metrics {
+                    let used = self.context.total_bytes();
+                    let mut metrics = metrics.borrow_mut();
+                    metrics.memory_peak = metrics.memory_peak.max(used);
+                }
+                Ok(())
+            }
             Err(MemoryError::LimitExceeded {
                 requested,
                 used,

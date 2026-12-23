@@ -374,6 +374,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
+        Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
     }
 }

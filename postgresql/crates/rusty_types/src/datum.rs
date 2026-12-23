@@ -2,15 +2,24 @@
 
 use std::fmt;
 
+use crate::array;
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
+use crate::money::Money;
+use crate::network::{Cidr, Inet, MacAddr};
 use crate::numeric::Numeric;
 use crate::oid::{
-    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ,
+    OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
+    OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC,
+    OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR,
+    OID_UUID, OID_XML,
 };
+use crate::range::{MultirangeDatum, RangeDatum};
+use crate::tsquery::TsQuery;
+use crate::tsvector::TsVector;
+use crate::uuid::Uuid;
+use crate::xml::Xml;
 
 /// A single value of any supported type.
 ///
@@ -29,6 +38,8 @@ pub enum Datum {
     Int4(i32),
     /// `int8` (`bigint`).
     Int8(i64),
+    /// `oid`.
+    Oid(u32),
     /// `float4` (`real`).
     Float4(f32),
     /// `float8` (`double precision`).
@@ -63,6 +74,26 @@ pub enum Datum {
     Jsonb(String),
     /// An array of datums.
     Array(Vec<Datum>),
+    /// A range value.
+    Range(Box<RangeDatum>),
+    /// A multirange value.
+    Multirange(Box<MultirangeDatum>),
+    /// `uuid`.
+    Uuid(Uuid),
+    /// `inet`.
+    Inet(Inet),
+    /// `cidr`.
+    Cidr(Cidr),
+    /// `macaddr`.
+    MacAddr(MacAddr),
+    /// `tsvector`.
+    TsVector(TsVector),
+    /// `tsquery`.
+    TsQuery(TsQuery),
+    /// `money`.
+    Money(Money),
+    /// `xml`.
+    Xml(Xml),
 }
 
 impl Datum {
@@ -83,6 +114,7 @@ impl Datum {
             Self::Int2(_) => OID_INT2,
             Self::Int4(_) => OID_INT4,
             Self::Int8(_) => OID_INT8,
+            Self::Oid(_) => OID_OID,
             Self::Float4(_) => OID_FLOAT4,
             Self::Float8(_) => OID_FLOAT8,
             Self::Numeric(_) => OID_NUMERIC,
@@ -95,6 +127,16 @@ impl Datum {
             Self::Interval(_) => OID_INTERVAL,
             Self::Json(_) => OID_JSON,
             Self::Jsonb(_) => OID_JSONB,
+            Self::Range(value) => value.type_oid(),
+            Self::Multirange(value) => value.type_oid(),
+            Self::Uuid(_) => OID_UUID,
+            Self::Inet(_) => OID_INET,
+            Self::Cidr(_) => OID_CIDR,
+            Self::MacAddr(_) => OID_MACADDR,
+            Self::TsVector(_) => OID_TSVECTOR,
+            Self::TsQuery(_) => OID_TSQUERY,
+            Self::Money(_) => OID_MONEY,
+            Self::Xml(_) => OID_XML,
         }
     }
 
@@ -106,6 +148,7 @@ impl Datum {
             Self::Int2(_) => "int2",
             Self::Int4(_) => "int4",
             Self::Int8(_) => "int8",
+            Self::Oid(_) => "oid",
             Self::Float4(_) => "float4",
             Self::Float8(_) => "float8",
             Self::Numeric(_) => "numeric",
@@ -119,6 +162,16 @@ impl Datum {
             Self::Json(_) => "json",
             Self::Jsonb(_) => "jsonb",
             Self::Array(_) => "array",
+            Self::Range(value) => value.type_name(),
+            Self::Multirange(value) => value.type_name(),
+            Self::Uuid(_) => "uuid",
+            Self::Inet(_) => "inet",
+            Self::Cidr(_) => "cidr",
+            Self::MacAddr(_) => "macaddr",
+            Self::TsVector(_) => "tsvector",
+            Self::TsQuery(_) => "tsquery",
+            Self::Money(_) => "money",
+            Self::Xml(_) => "xml",
         }
     }
 
@@ -183,6 +236,7 @@ impl fmt::Display for Datum {
             Self::Int2(value) => write!(f, "{value}"),
             Self::Int4(value) => write!(f, "{value}"),
             Self::Int8(value) => write!(f, "{value}"),
+            Self::Oid(value) => write!(f, "{value}"),
             Self::Float4(value) => f.write_str(&format_float(f64::from(*value), true)),
             Self::Float8(value) => f.write_str(&format_float(*value, false)),
             Self::Numeric(value) => write!(f, "{value}"),
@@ -204,7 +258,17 @@ impl fmt::Display for Datum {
                 Ok(value) => write!(f, "{value}"),
                 Err(_) => f.write_str(value),
             },
-            Self::Array(values) => write_array(f, values),
+            Self::Array(values) => f.write_str(&array::format(values)),
+            Self::Range(value) => write!(f, "{value}"),
+            Self::Multirange(value) => write!(f, "{value}"),
+            Self::Uuid(value) => write!(f, "{value}"),
+            Self::Inet(value) => write!(f, "{value}"),
+            Self::Cidr(value) => write!(f, "{value}"),
+            Self::MacAddr(value) => write!(f, "{value}"),
+            Self::TsVector(value) => write!(f, "{value}"),
+            Self::TsQuery(value) => write!(f, "{value}"),
+            Self::Money(value) => write!(f, "{value}"),
+            Self::Xml(value) => write!(f, "{value}"),
         }
     }
 }
@@ -226,51 +290,4 @@ fn format_float(value: f64, single_precision: bool) -> String {
     } else {
         value.to_string()
     }
-}
-
-/// Writes a PostgreSQL array literal, quoting elements that need it.
-fn write_array(f: &mut fmt::Formatter<'_>, values: &[Datum]) -> fmt::Result {
-    f.write_str("{")?;
-    for (index, value) in values.iter().enumerate() {
-        if index != 0 {
-            f.write_str(",")?;
-        }
-        write_array_element(f, value)?;
-    }
-    f.write_str("}")
-}
-
-/// Writes one array element, recursing into nested arrays.
-fn write_array_element(f: &mut fmt::Formatter<'_>, value: &Datum) -> fmt::Result {
-    match value {
-        Datum::Null => f.write_str("NULL"),
-        Datum::Array(values) => write_array(f, values),
-        other => {
-            let text = other.to_string();
-            if needs_quotes(&text) {
-                f.write_str("\"")?;
-                for character in text.chars() {
-                    if character == '"' || character == '\\' {
-                        f.write_str("\\")?;
-                    }
-                    write!(f, "{character}")?;
-                }
-                f.write_str("\"")
-            } else {
-                f.write_str(&text)
-            }
-        }
-    }
-}
-
-/// Returns whether an array element must be quoted.
-fn needs_quotes(text: &str) -> bool {
-    text.is_empty()
-        || text.eq_ignore_ascii_case("NULL")
-        || text.chars().any(|character| {
-            matches!(
-                character,
-                '{' | '}' | '"' | '\\' | ',' | ' ' | '\t' | '\n' | '\r'
-            )
-        })
 }

@@ -85,6 +85,7 @@ mod tests {
             target_list: Vec::new(),
             where_clause: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             sort_clause: Vec::new(),
             limit: None,

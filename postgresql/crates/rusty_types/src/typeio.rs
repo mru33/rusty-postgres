@@ -1,0 +1,1704 @@
+//! Type input/output registry and binary wire formats.
+//!
+//! [`TypeIo`] dispatches on a PostgreSQL type OID, mirroring the
+//! `typinput`/`typoutput`/`typsend`/`typreceive`/`typmodin`/`typmodout`
+//! functions recorded in `pg_type`. Binary values use network byte order and
+//! the layouts PostgreSQL uses on the wire.
+//!
+//! Typmods follow PostgreSQL's `int32` encoding: `numeric(p,s)` is
+//! `((p << 16) | s) + 4`, `varchar(n)` and `bpchar(n)` are `n + 4`, and
+//! `timestamp(p)` is `p`.
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::array;
+use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use crate::datum::Datum;
+use crate::error::TypeError;
+use crate::json::{JsonError, JsonValue};
+use crate::jsonb::Jsonb;
+use crate::network::{Cidr, Inet, MacAddr};
+use crate::numeric::{Numeric, NumericSign};
+use crate::oid::{
+    OID_BOOL, OID_BOOL_ARRAY, OID_BPCHAR, OID_BYTEA, OID_BYTEA_ARRAY, OID_CHAR, OID_CHAR_ARRAY,
+    OID_CIDR, OID_CIDR_ARRAY, OID_DATE, OID_DATE_ARRAY, OID_DATERANGE, OID_DATERANGE_ARRAY,
+    OID_FLOAT4, OID_FLOAT4_ARRAY, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INET, OID_INET_ARRAY, OID_INT2,
+    OID_INT2_ARRAY, OID_INT4, OID_INT4_ARRAY, OID_INT4MULTIRANGE, OID_INT4RANGE,
+    OID_INT4RANGE_ARRAY, OID_INT8, OID_INT8_ARRAY, OID_INT8RANGE, OID_INT8RANGE_ARRAY,
+    OID_INTERVAL, OID_INTERVAL_ARRAY, OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_JSONB_ARRAY,
+    OID_MACADDR, OID_MACADDR_ARRAY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
+    OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_TEXT, OID_TEXT_ARRAY, OID_TIME,
+    OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY,
+    OID_TSRANGE, OID_TSRANGE_ARRAY, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR,
+};
+use crate::range::{
+    DateRange, Int4Range, Int8Range, MultirangeDatum, NumericRange, Range, RangeDatum,
+    TimestampRange,
+};
+use crate::uuid::Uuid;
+
+/// Maximum number of array dimensions accepted on the wire.
+const MAX_ARRAY_DIMENSIONS: i32 = 6;
+
+/// Size of a varlena header, added to some typmods.
+const VARHDRSZ: i32 = 4;
+
+/// Maximum precision accepted for `numeric(p,s)`.
+const NUMERIC_MAX_PRECISION: i32 = 1000;
+
+/// Maximum length accepted for `varchar(n)` and `bpchar(n)`.
+const MAX_TEXT_TYPMOD: i32 = 10_485_760;
+
+/// Range flag: the range is empty.
+const RANGE_EMPTY: u8 = 0x01;
+/// Range flag: the lower bound is included.
+const RANGE_LB_INC: u8 = 0x02;
+/// Range flag: the upper bound is included.
+const RANGE_UB_INC: u8 = 0x04;
+/// Range flag: the lower bound is unbounded.
+const RANGE_LB_INF: u8 = 0x08;
+/// Range flag: the upper bound is unbounded.
+const RANGE_UB_INF: u8 = 0x10;
+
+/// JSONB binary format version.
+const JSONB_VERSION: u8 = 1;
+
+/// JSONB node kind: array.
+const JB_ARRAY: u32 = 0x0;
+/// JSONB node kind: object.
+const JB_OBJECT: u32 = 0x1;
+/// JSONB node kind: string.
+const JB_STRING: u32 = 0x2;
+/// JSONB node kind: numeric.
+const JB_NUMERIC: u32 = 0x3;
+/// JSONB node kind: boolean.
+const JB_BOOL: u32 = 0x4;
+/// JSONB node kind: null.
+const JB_NULL: u32 = 0x5;
+
+/// Interval field mask bit for months.
+const INTERVAL_MASK_MONTH: i32 = 1 << 1;
+/// Interval field mask bit for years.
+const INTERVAL_MASK_YEAR: i32 = 1 << 2;
+/// Interval field mask bit for days.
+const INTERVAL_MASK_DAY: i32 = 1 << 3;
+/// Interval field mask bit for hours.
+const INTERVAL_MASK_HOUR: i32 = 1 << 10;
+/// Interval field mask bit for minutes.
+const INTERVAL_MASK_MINUTE: i32 = 1 << 11;
+/// Interval field mask bit for seconds.
+const INTERVAL_MASK_SECOND: i32 = 1 << 12;
+/// Interval mask covering every field.
+const INTERVAL_FULL_RANGE: i32 = 0x7FFF;
+
+/// An error from type input/output or typmod processing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeIoError {
+    sqlstate: &'static str,
+    message: String,
+}
+
+impl TypeIoError {
+    /// Creates an error with a SQLSTATE code and message.
+    pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate,
+            message: message.into(),
+        }
+    }
+
+    /// Returns the five-character SQLSTATE code.
+    pub const fn sqlstate(&self) -> &'static str {
+        self.sqlstate
+    }
+
+    /// Returns the human-readable message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Creates a `22P02` invalid-text-representation error.
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new("22P02", message)
+    }
+
+    /// Creates a `22003` numeric-value-out-of-range error.
+    pub fn out_of_range(message: impl Into<String>) -> Self {
+        Self::new("22003", message)
+    }
+
+    /// Creates a `22001` string-data-right-truncation error.
+    pub fn string_too_long(message: impl Into<String>) -> Self {
+        Self::new("22001", message)
+    }
+}
+
+impl fmt::Display for TypeIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TypeIoError {}
+
+impl From<TypeError> for TypeIoError {
+    fn from(error: TypeError) -> Self {
+        type_error(error)
+    }
+}
+
+/// PostgreSQL type input/output registry.
+pub struct TypeIo;
+
+impl TypeIo {
+    /// Parses text for type `oid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] for invalid text (`22P02`), out-of-range values
+    /// (`22003`), or an unknown type OID (`42704`).
+    pub fn from_text(oid: u32, text: &str) -> Result<Datum, TypeIoError> {
+        if let Some(element_oid) = array_element_oid(oid) {
+            let parsed = array::parse(text).map_err(type_error)?;
+            return parsed.to_datum_with(|element| Self::from_text(element_oid, element));
+        }
+        match oid {
+            OID_BOOL => parse_bool(text).map(Datum::Bool),
+            OID_INT2 => parse_int(text, oid).map(Datum::Int2),
+            OID_INT4 => parse_int(text, oid).map(Datum::Int4),
+            OID_INT8 => parse_int(text, oid).map(Datum::Int8),
+            OID_OID => text
+                .trim()
+                .parse::<u32>()
+                .map(Datum::Oid)
+                .map_err(|_| invalid_for(oid, text)),
+            OID_FLOAT4 => parse_float4(text),
+            OID_FLOAT8 => parse_float8(text),
+            OID_NUMERIC => Numeric::parse(text)
+                .map(Datum::Numeric)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => Ok(Datum::Text(text.to_owned())),
+            OID_CHAR => {
+                let character = text.chars().next().ok_or_else(|| invalid_for(oid, text))?;
+                Ok(Datum::Text(character.to_string()))
+            }
+            OID_BYTEA => parse_bytea(text).map(Datum::Bytea),
+            OID_DATE => Date::from_str(text)
+                .map(Datum::Date)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TIME => Time::from_str(text)
+                .map(Datum::Time)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TIMESTAMP => Timestamp::from_str(text)
+                .map(Datum::Timestamp)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TIMESTAMPTZ => TimestampTz::from_str(text)
+                .map(Datum::TimestampTz)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INTERVAL => Interval::parse(text)
+                .map(Datum::Interval)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_UUID => Uuid::parse(text)
+                .map(Datum::Uuid)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INET => Inet::from_str(text)
+                .map(Datum::Inet)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_CIDR => Cidr::from_str(text)
+                .map(Datum::Cidr)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_MACADDR => MacAddr::from_str(text)
+                .map(Datum::MacAddr)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_JSON => JsonValue::parse(text)
+                .map(|_| Datum::Json(text.to_owned()))
+                .map_err(convert_json_error),
+            OID_JSONB => Jsonb::parse(text)
+                .map(|value| Datum::Jsonb(value.to_string()))
+                .map_err(convert_json_error),
+            OID_INT4RANGE => Int4Range::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::Int4(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INT8RANGE => Int8Range::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::Int8(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_NUMRANGE => NumericRange::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::Numeric(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_DATERANGE => DateRange::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::Date(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_TSRANGE => TimestampRange::from_str(text)
+                .map(|value| Datum::Range(Box::new(RangeDatum::Timestamp(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_INT4MULTIRANGE => text
+                .parse::<crate::range::Int4Multirange>()
+                .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int4(value))))
+                .map_err(|error| convert_type_error(oid, error)),
+            _ => Err(unknown_oid(oid)),
+        }
+    }
+
+    /// Renders a datum in PostgreSQL text output format.
+    ///
+    /// [`Datum::Null`] renders as `NULL`, since this API returns text rather
+    /// than an optional value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] so callers can propagate failures uniformly.
+    pub fn to_text(datum: &Datum) -> Result<String, TypeIoError> {
+        Ok(datum.to_string())
+    }
+
+    /// Parses a binary value for type `oid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] for malformed binary data (`22P02`),
+    /// out-of-range values (`22003`), or an unknown type OID (`42704`).
+    pub fn from_binary(oid: u32, bytes: &[u8]) -> Result<Datum, TypeIoError> {
+        if let Some(element_oid) = array_element_oid(oid) {
+            return decode_array(bytes, Some(element_oid));
+        }
+        let mut reader = Reader::new(bytes);
+        let datum = match oid {
+            OID_BOOL => {
+                let value = reader.read_u8()?;
+                match value {
+                    0 => Datum::Bool(false),
+                    1 => Datum::Bool(true),
+                    _ => return Err(TypeIoError::invalid_input("invalid boolean byte")),
+                }
+            }
+            OID_INT2 => Datum::Int2(reader.read_i16()?),
+            OID_INT4 => Datum::Int4(reader.read_i32()?),
+            OID_INT8 => Datum::Int8(reader.read_i64()?),
+            OID_OID => Datum::Oid(reader.read_u32()?),
+            OID_FLOAT4 => Datum::Float4(f32::from_bits(reader.read_u32()?)),
+            OID_FLOAT8 => Datum::Float8(f64::from_bits(reader.read_u64()?)),
+            OID_NUMERIC => Datum::Numeric(decode_numeric(&mut reader)?),
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => Datum::Text(reader.read_text()?),
+            OID_CHAR => {
+                let value = reader.read_u8()?;
+                Datum::Text(char::from(value).to_string())
+            }
+            OID_BYTEA => Datum::Bytea(reader.read_remaining().to_vec()),
+            OID_DATE => Datum::Date(Date::from_days(reader.read_i32()?)),
+            OID_TIME => Datum::Time(
+                Time::from_micros(reader.read_i64()?)
+                    .map_err(|error| convert_type_error(oid, error))?,
+            ),
+            OID_TIMESTAMP => Datum::Timestamp(Timestamp::from_micros(reader.read_i64()?)),
+            OID_TIMESTAMPTZ => Datum::TimestampTz(TimestampTz::from_micros(reader.read_i64()?)),
+            OID_INTERVAL => {
+                let micros = reader.read_i64()?;
+                let days = reader.read_i32()?;
+                let months = reader.read_i32()?;
+                Datum::Interval(Interval::new(months, days, micros))
+            }
+            OID_UUID => {
+                let mut value = [0u8; 16];
+                value.copy_from_slice(reader.read_exact(16)?);
+                Datum::Uuid(Uuid::from_bytes(value))
+            }
+            OID_JSON => Datum::Json(reader.read_text()?),
+            OID_JSONB => decode_jsonb(&mut reader)?,
+            OID_INET => decode_inet(&mut reader, false)?,
+            OID_CIDR => decode_inet(&mut reader, true)?,
+            OID_MACADDR => {
+                let mut value = [0u8; 6];
+                value.copy_from_slice(reader.read_exact(6)?);
+                Datum::MacAddr(MacAddr::from_bytes(value))
+            }
+            OID_INT4RANGE => {
+                Datum::Range(Box::new(RangeDatum::Int4(decode_int4_range(&mut reader)?)))
+            }
+            OID_INT8RANGE => {
+                Datum::Range(Box::new(RangeDatum::Int8(decode_int8_range(&mut reader)?)))
+            }
+            OID_NUMRANGE => Datum::Range(Box::new(RangeDatum::Numeric(decode_numeric_range(
+                &mut reader,
+            )?))),
+            OID_DATERANGE => {
+                Datum::Range(Box::new(RangeDatum::Date(decode_date_range(&mut reader)?)))
+            }
+            OID_TSRANGE => Datum::Range(Box::new(RangeDatum::Timestamp(decode_timestamp_range(
+                &mut reader,
+            )?))),
+            _ => return Err(unknown_oid(oid)),
+        };
+        if !reader.is_empty() {
+            return Err(TypeIoError::invalid_input(
+                "binary value has trailing bytes",
+            ));
+        }
+        Ok(datum)
+    }
+
+    /// Encodes a datum in PostgreSQL binary format.
+    ///
+    /// Arrays carry their element OID in the payload; other values use the
+    /// OID reported by [`Datum::type_oid`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] for unsupported values (multiranges, SQL null)
+    /// or values that do not match their declared type.
+    pub fn to_binary(datum: &Datum) -> Result<Vec<u8>, TypeIoError> {
+        match datum {
+            Datum::Null => Err(TypeIoError::new(
+                "22004",
+                "null value cannot be encoded as binary",
+            )),
+            Datum::Array(_) => encode_array(datum, None),
+            Datum::Range(value) => encode_range_datum(value),
+            Datum::Multirange(_) => Err(TypeIoError::new(
+                "0A000",
+                "multirange binary encoding is not supported",
+            )),
+            other => Self::to_binary_oid(other.type_oid(), other),
+        }
+    }
+
+    /// Encodes a datum as binary using an explicit type OID.
+    ///
+    /// This is useful for OIDs that share a [`Datum`] variant, such as
+    /// `varchar` and `bpchar` both using [`Datum::Text`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeIoError`] when the datum does not match `oid` or the type
+    /// is unsupported.
+    pub fn to_binary_oid(oid: u32, datum: &Datum) -> Result<Vec<u8>, TypeIoError> {
+        if array_element_oid(oid).is_some() {
+            let element_oid = array_element_oid(oid);
+            return encode_array(datum, element_oid);
+        }
+        match (oid, datum) {
+            (OID_BOOL, Datum::Bool(value)) => Ok(vec![u8::from(*value)]),
+            (OID_INT2, Datum::Int2(value)) => Ok(value.to_be_bytes().to_vec()),
+            (OID_INT4, Datum::Int4(value)) => Ok(value.to_be_bytes().to_vec()),
+            (OID_INT8, Datum::Int8(value)) => Ok(value.to_be_bytes().to_vec()),
+            (OID_OID, Datum::Oid(value)) => Ok(value.to_be_bytes().to_vec()),
+            (OID_FLOAT4, Datum::Float4(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
+            (OID_FLOAT8, Datum::Float8(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
+            (OID_NUMERIC, Datum::Numeric(value)) => encode_numeric(value),
+            (OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME, Datum::Text(value)) => {
+                Ok(value.as_bytes().to_vec())
+            }
+            (OID_CHAR, Datum::Text(value)) => {
+                let byte = value.bytes().next().unwrap_or(0);
+                Ok(vec![byte])
+            }
+            (OID_BYTEA, Datum::Bytea(value)) => Ok(value.clone()),
+            (OID_DATE, Datum::Date(value)) => Ok(value.days().to_be_bytes().to_vec()),
+            (OID_TIME, Datum::Time(value)) => Ok(value.micros().to_be_bytes().to_vec()),
+            (OID_TIMESTAMP, Datum::Timestamp(value)) => Ok(value.micros().to_be_bytes().to_vec()),
+            (OID_TIMESTAMPTZ, Datum::TimestampTz(value)) => {
+                Ok(value.micros().to_be_bytes().to_vec())
+            }
+            (OID_INTERVAL, Datum::Interval(value)) => {
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&value.micros.to_be_bytes());
+                bytes.extend_from_slice(&value.days.to_be_bytes());
+                bytes.extend_from_slice(&value.months.to_be_bytes());
+                Ok(bytes)
+            }
+            (OID_UUID, Datum::Uuid(value)) => Ok(value.as_bytes().to_vec()),
+            (OID_JSON, Datum::Json(value)) => Ok(value.as_bytes().to_vec()),
+            (OID_JSONB, Datum::Jsonb(value)) => encode_jsonb_text(value),
+            (OID_INET, Datum::Inet(value)) => {
+                Ok(encode_inet(value.address(), value.prefix(), false))
+            }
+            (OID_CIDR, Datum::Cidr(value)) => {
+                Ok(encode_inet(value.address(), value.prefix(), true))
+            }
+            (OID_MACADDR, Datum::MacAddr(value)) => Ok(value.as_bytes().to_vec()),
+            (OID_INT4RANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::Int4(range) => encode_int4_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            (OID_INT8RANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::Int8(range) => encode_int8_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            (OID_NUMRANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::Numeric(range) => encode_numeric_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            (OID_DATERANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::Date(range) => encode_date_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            (OID_TSRANGE, Datum::Range(value)) => match value.as_ref() {
+                RangeDatum::Timestamp(range) => encode_timestamp_range(range),
+                _ => Err(datum_mismatch(oid, datum)),
+            },
+            _ => Err(unknown_oid(oid)),
+        }
+    }
+
+    /// Parses text and applies an optional typmod.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TypeIo::from_text`] or
+    /// [`TypeIo::apply_typmod`].
+    pub fn from_text_typmod(
+        oid: u32,
+        text: &str,
+        typmod: Option<i32>,
+    ) -> Result<Datum, TypeIoError> {
+        let datum = Self::from_text(oid, text)?;
+        Self::apply_typmod(oid, datum, typmod)
+    }
+
+    /// Parses binary and applies an optional typmod.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TypeIo::from_binary`] or
+    /// [`TypeIo::apply_typmod`].
+    pub fn from_binary_typmod(
+        oid: u32,
+        bytes: &[u8],
+        typmod: Option<i32>,
+    ) -> Result<Datum, TypeIoError> {
+        let datum = Self::from_binary(oid, bytes)?;
+        Self::apply_typmod(oid, datum, typmod)
+    }
+
+    /// Applies a typmod with input-function semantics.
+    ///
+    /// Numeric values are rounded and checked for precision overflow,
+    /// `varchar`/`bpchar` values are length-checked (`bpchar` is padded), and
+    /// timestamp values are rounded to the requested precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns `22001` for overlong strings, `22003` for numeric overflow, and
+    /// `22023` for an invalid typmod.
+    pub fn apply_typmod(oid: u32, datum: Datum, typmod: Option<i32>) -> Result<Datum, TypeIoError> {
+        apply_typmod(oid, datum, typmod, false)
+    }
+
+    /// Applies a typmod with explicit-cast semantics.
+    ///
+    /// This differs from [`TypeIo::apply_typmod`] by truncating overlong
+    /// `varchar`/`bpchar` values instead of raising `22001`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `22003` for numeric overflow and `22023` for an invalid
+    /// typmod.
+    pub fn coerce_typmod(
+        oid: u32,
+        datum: Datum,
+        typmod: Option<i32>,
+    ) -> Result<Datum, TypeIoError> {
+        apply_typmod(oid, datum, typmod, true)
+    }
+
+    /// Converts type modifiers to PostgreSQL's encoded typmod.
+    ///
+    /// Supported modifiers are `numeric(p[,s])`, `varchar(n)`, `bpchar(n)`,
+    /// `timestamp(p)`, `timestamptz(p)`, `time(p)`, and interval field lists.
+    ///
+    /// # Errors
+    ///
+    /// Returns `22023` for invalid modifiers and `0A000` for types without
+    /// typmod support.
+    pub fn typmod_in(oid: u32, modifiers: &[&str]) -> Result<i32, TypeIoError> {
+        match oid {
+            OID_NUMERIC => {
+                if modifiers.is_empty() || modifiers.len() > 2 {
+                    return Err(invalid_typmod(
+                        "numeric requires precision and optional scale",
+                    ));
+                }
+                let precision: i32 = modifiers[0]
+                    .parse()
+                    .map_err(|_| invalid_typmod("invalid numeric precision"))?;
+                let scale: i32 = match modifiers.get(1) {
+                    Some(scale) => scale
+                        .parse()
+                        .map_err(|_| invalid_typmod("invalid numeric scale"))?,
+                    None => 0,
+                };
+                if !(1..=NUMERIC_MAX_PRECISION).contains(&precision) {
+                    return Err(invalid_typmod(format!(
+                        "precision {precision} must be between 1 and {NUMERIC_MAX_PRECISION}"
+                    )));
+                }
+                if !(0..=precision).contains(&scale) {
+                    return Err(invalid_typmod(format!(
+                        "scale {scale} must be between 0 and {precision}"
+                    )));
+                }
+                Ok(((precision << 16) | scale) + VARHDRSZ)
+            }
+            OID_VARCHAR | OID_BPCHAR => {
+                if modifiers.len() != 1 {
+                    return Err(invalid_typmod(
+                        "character type requires exactly one length modifier",
+                    ));
+                }
+                let length: i32 = modifiers[0]
+                    .parse()
+                    .map_err(|_| invalid_typmod("invalid character length"))?;
+                if !(0..=MAX_TEXT_TYPMOD).contains(&length) {
+                    return Err(invalid_typmod(format!(
+                        "length {length} must be between 0 and {MAX_TEXT_TYPMOD}"
+                    )));
+                }
+                Ok(length + VARHDRSZ)
+            }
+            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => {
+                if modifiers.len() != 1 {
+                    return Err(invalid_typmod("time type requires one precision modifier"));
+                }
+                let precision: i32 = modifiers[0]
+                    .parse()
+                    .map_err(|_| invalid_typmod("invalid time precision"))?;
+                if !(0..=6).contains(&precision) {
+                    return Err(invalid_typmod(format!(
+                        "precision {precision} must be between 0 and 6"
+                    )));
+                }
+                Ok(precision)
+            }
+            OID_INTERVAL => parse_interval_typmod(modifiers),
+            _ => Err(TypeIoError::new(
+                "0A000",
+                format!("type OID {oid} does not support typmods"),
+            )),
+        }
+    }
+
+    /// Converts an encoded typmod back to its text form.
+    ///
+    /// A typmod of `-1` means "no typmod" and returns an empty string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `0A000` for types without typmod support.
+    pub fn typmod_out(oid: u32, typmod: i32) -> Result<String, TypeIoError> {
+        if typmod < 0 {
+            return Ok(String::new());
+        }
+        match oid {
+            OID_NUMERIC => {
+                let value = typmod - VARHDRSZ;
+                let precision = (value >> 16) & 0xffff;
+                let scale = value & 0xffff;
+                Ok(format!("({precision},{scale})"))
+            }
+            OID_VARCHAR | OID_BPCHAR => Ok(format!("({})", typmod - VARHDRSZ)),
+            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => Ok(format!("({typmod})")),
+            OID_INTERVAL => Ok(describe_interval_typmod(typmod)),
+            _ => Err(TypeIoError::new(
+                "0A000",
+                format!("type OID {oid} does not support typmods"),
+            )),
+        }
+    }
+}
+
+/// Applies a typmod, optionally using cast truncation rules.
+fn apply_typmod(
+    oid: u32,
+    datum: Datum,
+    typmod: Option<i32>,
+    truncate: bool,
+) -> Result<Datum, TypeIoError> {
+    let Some(typmod) = typmod else {
+        return Ok(datum);
+    };
+    if typmod < 0 {
+        return Ok(datum);
+    }
+    match oid {
+        OID_NUMERIC => {
+            let Datum::Numeric(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let encoded = typmod - VARHDRSZ;
+            let precision = (encoded >> 16) & 0xffff;
+            let scale = encoded & 0xffff;
+            if !(1..=NUMERIC_MAX_PRECISION).contains(&precision)
+                || !(0..=precision).contains(&scale)
+            {
+                return Err(invalid_typmod(format!(
+                    "numeric typmod ({precision},{scale}) is invalid"
+                )));
+            }
+            let rounded = round_numeric(&value, scale as i16)?;
+            let integer_digits = numeric_integer_digits(&rounded);
+            if integer_digits > (precision - scale) as usize {
+                return Err(TypeIoError::out_of_range("numeric field overflow"));
+            }
+            Ok(Datum::Numeric(rounded))
+        }
+        OID_VARCHAR | OID_BPCHAR => {
+            let Datum::Text(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let limit = (typmod - VARHDRSZ) as usize;
+            let (trimmed, type_name) = if oid == OID_VARCHAR {
+                (value.as_str(), "character varying")
+            } else {
+                (value.trim_end_matches(' '), "character")
+            };
+            let length = trimmed.chars().count();
+            let result = if length > limit {
+                if truncate {
+                    trimmed.chars().take(limit).collect::<String>()
+                } else {
+                    return Err(TypeIoError::string_too_long(format!(
+                        "value too long for type {type_name}({limit})"
+                    )));
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            if oid == OID_BPCHAR {
+                let mut padded = result;
+                let current = padded.chars().count();
+                padded.extend(std::iter::repeat_n(' ', limit.saturating_sub(current)));
+                Ok(Datum::Text(padded))
+            } else {
+                Ok(Datum::Text(result))
+            }
+        }
+        OID_TIMESTAMP => {
+            let Datum::Timestamp(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let precision = u32::try_from(typmod).map_err(|_| invalid_typmod("time precision"))?;
+            if precision > 6 {
+                return Err(invalid_typmod(format!(
+                    "precision {precision} must be between 0 and 6"
+                )));
+            }
+            Ok(Datum::Timestamp(Timestamp::from_micros(round_micros(
+                value.micros(),
+                precision,
+            )?)))
+        }
+        OID_TIMESTAMPTZ => {
+            let Datum::TimestampTz(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let precision = u32::try_from(typmod).map_err(|_| invalid_typmod("time precision"))?;
+            if precision > 6 {
+                return Err(invalid_typmod(format!(
+                    "precision {precision} must be between 0 and 6"
+                )));
+            }
+            Ok(Datum::TimestampTz(TimestampTz::from_micros(round_micros(
+                value.micros(),
+                precision,
+            )?)))
+        }
+        OID_INTERVAL => {
+            let Datum::Interval(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            apply_interval_typmod(value, typmod).map(Datum::Interval)
+        }
+        _ => Err(TypeIoError::new(
+            "0A000",
+            format!("type OID {oid} does not support typmods"),
+        )),
+    }
+}
+
+/// Rounds a numeric to `scale` decimal places, half away from zero.
+fn round_numeric(value: &Numeric, scale: i16) -> Result<Numeric, TypeIoError> {
+    let scale = u16::try_from(scale).map_err(|_| invalid_typmod("negative numeric scale"))?;
+    value.round(scale).map_err(type_error)
+}
+
+/// Counts integer digits in a numeric.
+fn numeric_integer_digits(value: &Numeric) -> usize {
+    if !value.is_finite() || value.is_zero() || value.weight() < 0 {
+        return 0;
+    }
+    let first = value.digits().first().copied().unwrap_or(0);
+    let first_length = first.to_string().len();
+    (i32::from(value.weight()) * 4 + first_length as i32) as usize
+}
+
+/// Rounds microseconds to `precision` fractional decimal digits.
+fn round_micros(micros: i64, precision: u32) -> Result<i64, TypeIoError> {
+    if precision >= 6 {
+        return Ok(micros);
+    }
+    let factor = 10i64.pow(6 - precision);
+    let magnitude = micros.unsigned_abs();
+    let quotient = magnitude / factor as u64;
+    let remainder = magnitude % factor as u64;
+    let rounded = if remainder * 2 >= factor as u64 {
+        quotient + 1
+    } else {
+        quotient
+    };
+    let value = i128::from(rounded) * i128::from(factor);
+    let value =
+        i64::try_from(value).map_err(|_| TypeIoError::out_of_range("timestamp out of range"))?;
+    Ok(if micros < 0 { -value } else { value })
+}
+
+/// Parses an interval field-list typmod.
+fn parse_interval_typmod(modifiers: &[&str]) -> Result<i32, TypeIoError> {
+    let mut mask = 0i32;
+    let mut precision = INTERVAL_FULL_RANGE as u16;
+    for modifier in modifiers {
+        match modifier.to_ascii_lowercase().as_str() {
+            "year" | "years" | "y" => mask |= INTERVAL_MASK_YEAR,
+            "month" | "months" | "mon" | "mons" => mask |= INTERVAL_MASK_MONTH,
+            "day" | "days" | "d" => mask |= INTERVAL_MASK_DAY,
+            "hour" | "hours" | "h" => mask |= INTERVAL_MASK_HOUR,
+            "minute" | "minutes" | "min" | "mins" => mask |= INTERVAL_MASK_MINUTE,
+            "second" | "seconds" | "sec" | "secs" => mask |= INTERVAL_MASK_SECOND,
+            "to" => {}
+            other => {
+                let value: u16 = other
+                    .parse()
+                    .map_err(|_| invalid_typmod(format!("invalid interval field {other:?}")))?;
+                if value > 6 {
+                    return Err(invalid_typmod(format!(
+                        "interval precision {value} must be between 0 and 6"
+                    )));
+                }
+                precision = value;
+            }
+        }
+    }
+    if mask == 0 {
+        mask = INTERVAL_FULL_RANGE;
+    }
+    Ok(((mask & 0x7FFF) << 16) | i32::from(precision))
+}
+
+/// Describes an interval typmod.
+fn describe_interval_typmod(typmod: i32) -> String {
+    let mask = (typmod >> 16) & 0x7FFF;
+    let precision = typmod & 0xFFFF;
+    let mut fields = Vec::new();
+    if mask & INTERVAL_MASK_YEAR != 0 {
+        fields.push("year");
+    }
+    if mask & INTERVAL_MASK_MONTH != 0 {
+        fields.push("month");
+    }
+    if mask & INTERVAL_MASK_DAY != 0 {
+        fields.push("day");
+    }
+    if mask & INTERVAL_MASK_HOUR != 0 {
+        fields.push("hour");
+    }
+    if mask & INTERVAL_MASK_MINUTE != 0 {
+        fields.push("minute");
+    }
+    if mask & INTERVAL_MASK_SECOND != 0 {
+        fields.push("second");
+    }
+    let fields = fields.join(" to ");
+    if precision == u16::MAX as i32 {
+        fields
+    } else if fields.is_empty() {
+        format!("({precision})")
+    } else {
+        format!("{fields}({precision})")
+    }
+}
+
+/// Applies interval field and precision restrictions.
+fn apply_interval_typmod(value: Interval, typmod: i32) -> Result<Interval, TypeIoError> {
+    let mask = (typmod >> 16) & 0x7FFF;
+    let precision = (typmod & 0xFFFF) as u32;
+    let mut result = value;
+    if mask & (INTERVAL_MASK_YEAR | INTERVAL_MASK_MONTH) == 0 {
+        result.months = 0;
+    }
+    if mask & INTERVAL_MASK_DAY == 0 {
+        result.days = 0;
+    }
+    let has_time = mask & (INTERVAL_MASK_HOUR | INTERVAL_MASK_MINUTE | INTERVAL_MASK_SECOND) != 0;
+    if !has_time {
+        result.micros = 0;
+    } else if mask & INTERVAL_MASK_SECOND != 0 {
+        result.micros = round_micros(result.micros, precision)?;
+    } else if mask & INTERVAL_MASK_MINUTE != 0 {
+        result.micros = round_micros(result.micros, 0)? / 60_000_000 * 60_000_000;
+    } else {
+        result.micros = round_micros(result.micros, 0)? / 3_600_000_000 * 3_600_000_000;
+    }
+    Ok(result)
+}
+
+/// Parses a PostgreSQL boolean literal.
+fn parse_bool(text: &str) -> Result<bool, TypeIoError> {
+    let value = text.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
+        _ => Err(TypeIoError::invalid_input(format!(
+            "invalid input syntax for type boolean: {text:?}"
+        ))),
+    }
+}
+
+/// Parses a signed integer and maps overflow to `22003`.
+fn parse_int<T>(text: &str, oid: u32) -> Result<T, TypeIoError>
+where
+    T: FromStr,
+{
+    text.trim().parse::<T>().map_err(|_| {
+        let trimmed = text.trim();
+        let digits = trimmed
+            .strip_prefix('+')
+            .or_else(|| trimmed.strip_prefix('-'))
+            .unwrap_or(trimmed);
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            TypeIoError::out_of_range(format!(
+                "value {trimmed:?} is out of range for type {}",
+                type_label(oid)
+            ))
+        } else {
+            invalid_for(oid, text)
+        }
+    })
+}
+
+/// Parses a float4 value.
+fn parse_float4(text: &str) -> Result<Datum, TypeIoError> {
+    text.trim()
+        .parse::<f32>()
+        .map(Datum::Float4)
+        .map_err(|_| invalid_for(OID_FLOAT4, text))
+}
+
+/// Parses a float8 value.
+fn parse_float8(text: &str) -> Result<Datum, TypeIoError> {
+    text.trim()
+        .parse::<f64>()
+        .map(Datum::Float8)
+        .map_err(|_| invalid_for(OID_FLOAT8, text))
+}
+
+/// Parses PostgreSQL bytea text (hex or escape format).
+fn parse_bytea(text: &str) -> Result<Vec<u8>, TypeIoError> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("\\x") {
+        if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid_for(OID_BYTEA, text));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for chunk in hex.as_bytes().chunks_exact(2) {
+            let chunk = std::str::from_utf8(chunk).map_err(|_| invalid_for(OID_BYTEA, text))?;
+            bytes.push(u8::from_str_radix(chunk, 16).map_err(|_| invalid_for(OID_BYTEA, text))?);
+        }
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::new();
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => match characters.next() {
+                Some('\\') => bytes.push(b'\\'),
+                Some(digit @ '0'..='7') => {
+                    let mut value = digit.to_digit(8).unwrap_or(0);
+                    for _ in 0..2 {
+                        let next = characters
+                            .next()
+                            .and_then(|character| character.to_digit(8))
+                            .ok_or_else(|| invalid_for(OID_BYTEA, text))?;
+                        value = value * 8 + next;
+                    }
+                    bytes.push(value as u8);
+                }
+                _ => return Err(invalid_for(OID_BYTEA, text)),
+            },
+            character => {
+                let mut buffer = [0u8; 4];
+                bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Maps a [`JsonError`] to a [`TypeIoError`].
+fn convert_json_error(error: JsonError) -> TypeIoError {
+    match error {
+        JsonError::Parse { position, message } => TypeIoError::invalid_input(format!(
+            "invalid input syntax for type json at byte {position}: {message}"
+        )),
+        JsonError::DepthExceeded => TypeIoError::invalid_input("JSON nesting depth exceeded"),
+        JsonError::Unsupported => TypeIoError::new("0A000", "unsupported JSON operation"),
+    }
+}
+
+/// Maps a [`TypeError`] for `oid` to a [`TypeIoError`].
+fn convert_type_error(oid: u32, error: TypeError) -> TypeIoError {
+    match error {
+        TypeError::InvalidInput(message) => TypeIoError::invalid_input(format!(
+            "invalid input syntax for type {}: {message}",
+            type_label(oid)
+        )),
+        TypeError::OutOfRange(message) => TypeIoError::out_of_range(message),
+        TypeError::NumericOverflow => TypeIoError::out_of_range("numeric field overflow"),
+        TypeError::Scale(message) => TypeIoError::out_of_range(message),
+        TypeError::DivisionByZero => TypeIoError::new("22012", "division by zero"),
+    }
+}
+
+/// Maps an array parser error.
+fn type_error(error: TypeError) -> TypeIoError {
+    match error {
+        TypeError::InvalidInput(message) => TypeIoError::invalid_input(message),
+        TypeError::OutOfRange(message) => TypeIoError::out_of_range(message),
+        TypeError::NumericOverflow => TypeIoError::out_of_range("numeric field overflow"),
+        TypeError::Scale(message) => TypeIoError::out_of_range(message),
+        TypeError::DivisionByZero => TypeIoError::new("22012", "division by zero"),
+    }
+}
+
+/// Builds an invalid input error for `oid`.
+fn invalid_for(oid: u32, text: &str) -> TypeIoError {
+    TypeIoError::invalid_input(format!(
+        "invalid input syntax for type {}: {text:?}",
+        type_label(oid)
+    ))
+}
+
+/// Builds an unknown type error.
+fn unknown_oid(oid: u32) -> TypeIoError {
+    TypeIoError::new("42704", format!("type with OID {oid} does not exist"))
+}
+
+/// Builds a datum/type mismatch error.
+fn datum_mismatch(oid: u32, datum: &Datum) -> TypeIoError {
+    TypeIoError::new(
+        "42804",
+        format!(
+            "datum of type {} does not match type OID {oid}",
+            datum.type_name()
+        ),
+    )
+}
+
+/// Builds an invalid typmod error.
+fn invalid_typmod(message: impl Into<String>) -> TypeIoError {
+    TypeIoError::new("22023", message)
+}
+
+/// Returns a short name for an OID.
+fn type_label(oid: u32) -> &'static str {
+    match oid {
+        OID_BOOL => "boolean",
+        OID_INT2 => "smallint",
+        OID_INT4 => "integer",
+        OID_INT8 => "bigint",
+        OID_OID => "oid",
+        OID_FLOAT4 => "real",
+        OID_FLOAT8 => "double precision",
+        OID_NUMERIC => "numeric",
+        OID_TEXT => "text",
+        OID_VARCHAR => "character varying",
+        OID_BPCHAR => "character",
+        OID_BYTEA => "bytea",
+        OID_DATE => "date",
+        OID_TIME => "time",
+        OID_TIMESTAMP => "timestamp",
+        OID_TIMESTAMPTZ => "timestamp with time zone",
+        OID_INTERVAL => "interval",
+        OID_UUID => "uuid",
+        OID_JSON => "json",
+        OID_JSONB => "jsonb",
+        OID_INET => "inet",
+        OID_CIDR => "cidr",
+        OID_MACADDR => "macaddr",
+        _ => "unknown",
+    }
+}
+
+/// Maps an array type OID to its element OID.
+fn array_element_oid(oid: u32) -> Option<u32> {
+    Some(match oid {
+        OID_BOOL_ARRAY => OID_BOOL,
+        OID_BYTEA_ARRAY => OID_BYTEA,
+        OID_CHAR_ARRAY => OID_CHAR,
+        OID_NAME_ARRAY => OID_NAME,
+        OID_INT2_ARRAY => OID_INT2,
+        OID_INT4_ARRAY => OID_INT4,
+        OID_TEXT_ARRAY => OID_TEXT,
+        OID_INT8_ARRAY => OID_INT8,
+        OID_FLOAT4_ARRAY => OID_FLOAT4,
+        OID_FLOAT8_ARRAY => OID_FLOAT8,
+        OID_OID_ARRAY => OID_OID,
+        OID_JSON_ARRAY => OID_JSON,
+        OID_JSONB_ARRAY => OID_JSONB,
+        OID_DATE_ARRAY => OID_DATE,
+        OID_TIME_ARRAY => OID_TIME,
+        OID_TIMESTAMP_ARRAY => OID_TIMESTAMP,
+        OID_TIMESTAMPTZ_ARRAY => OID_TIMESTAMPTZ,
+        OID_INTERVAL_ARRAY => OID_INTERVAL,
+        OID_NUMERIC_ARRAY => OID_NUMERIC,
+        OID_UUID_ARRAY => OID_UUID,
+        OID_INET_ARRAY => OID_INET,
+        OID_CIDR_ARRAY => OID_CIDR,
+        OID_MACADDR_ARRAY => OID_MACADDR,
+        OID_INT4RANGE_ARRAY => OID_INT4RANGE,
+        OID_INT8RANGE_ARRAY => OID_INT8RANGE,
+        OID_NUMRANGE_ARRAY => OID_NUMRANGE,
+        OID_DATERANGE_ARRAY => OID_DATERANGE,
+        OID_TSRANGE_ARRAY => OID_TSRANGE,
+        _ => return None,
+    })
+}
+
+/// A bounds-checked big-endian binary reader.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Creates a reader over `bytes`.
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    /// Returns whether all bytes were consumed.
+    fn is_empty(&self) -> bool {
+        self.position == self.bytes.len()
+    }
+
+    /// Reads exactly `length` bytes.
+    fn read_exact(&mut self, length: usize) -> Result<&'a [u8], TypeIoError> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(|| TypeIoError::invalid_input("binary length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.position..end)
+            .ok_or_else(|| TypeIoError::invalid_input("insufficient binary data"))?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    /// Reads the remaining bytes.
+    fn read_remaining(&mut self) -> &'a [u8] {
+        let remaining = &self.bytes[self.position..];
+        self.position = self.bytes.len();
+        remaining
+    }
+
+    /// Reads one byte.
+    fn read_u8(&mut self) -> Result<u8, TypeIoError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    /// Reads a big-endian signed 16-bit integer.
+    fn read_i16(&mut self) -> Result<i16, TypeIoError> {
+        let bytes = self.read_exact(2)?;
+        Ok(i16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Reads a big-endian unsigned 16-bit integer.
+    fn read_u16(&mut self) -> Result<u16, TypeIoError> {
+        let bytes = self.read_exact(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Reads a big-endian signed 32-bit integer.
+    fn read_i32(&mut self) -> Result<i32, TypeIoError> {
+        let bytes = self.read_exact(4)?;
+        Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Reads a big-endian unsigned 32-bit integer.
+    fn read_u32(&mut self) -> Result<u32, TypeIoError> {
+        let bytes = self.read_exact(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Reads a big-endian signed 64-bit integer.
+    fn read_i64(&mut self) -> Result<i64, TypeIoError> {
+        let bytes = self.read_exact(8)?;
+        Ok(i64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    /// Reads a big-endian unsigned 64-bit integer.
+    fn read_u64(&mut self) -> Result<u64, TypeIoError> {
+        let bytes = self.read_exact(8)?;
+        Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    /// Reads UTF-8 text until the end.
+    fn read_text(&mut self) -> Result<String, TypeIoError> {
+        let bytes = self.read_remaining();
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| TypeIoError::invalid_input("invalid UTF-8 in binary text value"))
+    }
+}
+
+/// Encodes a numeric in PostgreSQL's base-10000 binary format.
+fn encode_numeric(value: &Numeric) -> Result<Vec<u8>, TypeIoError> {
+    let (sign, digits, weight, dscale) = match value.sign() {
+        NumericSign::NaN => (0xC000u16, &[][..], 0i16, 0u16),
+        NumericSign::PositiveInfinity => (0xD000u16, &[][..], 0i16, 0u16),
+        NumericSign::NegativeInfinity => (0xF000u16, &[][..], 0i16, 0u16),
+        NumericSign::Positive => (0u16, value.digits(), value.weight(), value.dscale()),
+        NumericSign::Negative => (0x4000u16, value.digits(), value.weight(), value.dscale()),
+    };
+    let ndigits = i16::try_from(digits.len())
+        .map_err(|_| TypeIoError::out_of_range("numeric has too many digits"))?;
+    let mut bytes = Vec::with_capacity(8 + digits.len() * 2);
+    bytes.extend_from_slice(&ndigits.to_be_bytes());
+    bytes.extend_from_slice(&weight.to_be_bytes());
+    bytes.extend_from_slice(&sign.to_be_bytes());
+    bytes.extend_from_slice(&dscale.to_be_bytes());
+    for digit in digits {
+        bytes.extend_from_slice(&digit.to_be_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Decodes PostgreSQL's base-10000 numeric binary format.
+fn decode_numeric(reader: &mut Reader<'_>) -> Result<Numeric, TypeIoError> {
+    let ndigits = reader.read_i16()?;
+    let weight = reader.read_i16()?;
+    let sign = reader.read_u16()?;
+    let dscale = reader.read_u16()?;
+    if ndigits < 0 {
+        return Err(TypeIoError::invalid_input("negative numeric digit count"));
+    }
+    let mut digits = Vec::with_capacity(ndigits as usize);
+    for _ in 0..ndigits {
+        let digit = reader.read_i16()?;
+        if !(0..=9999).contains(&digit) {
+            return Err(TypeIoError::invalid_input("numeric digit out of range"));
+        }
+        digits.push(digit as u16);
+    }
+    let sign = match sign {
+        0x0000 => NumericSign::Positive,
+        0x4000 => NumericSign::Negative,
+        0xC000 => return Ok(Numeric::nan()),
+        0xD000 => return Ok(Numeric::infinity()),
+        0xF000 => return Ok(Numeric::neg_infinity()),
+        _ => return Err(TypeIoError::invalid_input("invalid numeric sign")),
+    };
+    Numeric::from_digits(digits, weight, dscale, sign).map_err(type_error)
+}
+
+/// Encodes a range with a value encoder.
+fn encode_range<T, F>(range: &Range<T>, encode_value: F) -> Result<Vec<u8>, TypeIoError>
+where
+    T: Ord,
+    F: Fn(&T) -> Result<Vec<u8>, TypeIoError>,
+{
+    if range.is_empty() {
+        return Ok(vec![RANGE_EMPTY]);
+    }
+    let mut flags = 0u8;
+    match &range.lower {
+        crate::range::Bound::Unbounded => flags |= RANGE_LB_INF,
+        crate::range::Bound::Included(_) => flags |= RANGE_LB_INC,
+        crate::range::Bound::Excluded(_) => {}
+    }
+    match &range.upper {
+        crate::range::Bound::Unbounded => flags |= RANGE_UB_INF,
+        crate::range::Bound::Included(_) => flags |= RANGE_UB_INC,
+        crate::range::Bound::Excluded(_) => {}
+    }
+    let mut bytes = vec![flags];
+    if let crate::range::Bound::Included(value) | crate::range::Bound::Excluded(value) =
+        &range.lower
+    {
+        bytes.extend_from_slice(&encode_value(value)?);
+    }
+    if let crate::range::Bound::Included(value) | crate::range::Bound::Excluded(value) =
+        &range.upper
+    {
+        bytes.extend_from_slice(&encode_value(value)?);
+    }
+    Ok(bytes)
+}
+
+/// Decodes a range with a value decoder.
+fn decode_range<T, F>(reader: &mut Reader<'_>, decode_value: F) -> Result<Range<T>, TypeIoError>
+where
+    T: Ord + Clone + Default,
+    F: Fn(&mut Reader<'_>) -> Result<T, TypeIoError>,
+{
+    let flags = reader.read_u8()?;
+    if flags & RANGE_EMPTY != 0 {
+        if !reader.is_empty() {
+            return Err(TypeIoError::invalid_input("empty range has trailing bytes"));
+        }
+        let empty = T::default();
+        return Ok(Range::new(
+            crate::range::Bound::Included(empty.clone()),
+            crate::range::Bound::Excluded(empty),
+        ));
+    }
+    let lower = if flags & RANGE_LB_INF != 0 {
+        crate::range::Bound::Unbounded
+    } else {
+        let value = decode_value(reader)?;
+        if flags & RANGE_LB_INC != 0 {
+            crate::range::Bound::Included(value)
+        } else {
+            crate::range::Bound::Excluded(value)
+        }
+    };
+    let upper = if flags & RANGE_UB_INF != 0 {
+        crate::range::Bound::Unbounded
+    } else {
+        let value = decode_value(reader)?;
+        if flags & RANGE_UB_INC != 0 {
+            crate::range::Bound::Included(value)
+        } else {
+            crate::range::Bound::Excluded(value)
+        }
+    };
+    Ok(Range::new(lower, upper).canonical())
+}
+
+/// Encodes an `int4range`.
+fn encode_int4_range(range: &Int4Range) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, |value| Ok(value.to_be_bytes().to_vec()))
+}
+
+/// Decodes an `int4range`.
+fn decode_int4_range(reader: &mut Reader<'_>) -> Result<Int4Range, TypeIoError> {
+    decode_range(reader, |reader| reader.read_i32())
+}
+
+/// Encodes an `int8range`.
+fn encode_int8_range(range: &Int8Range) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, |value| Ok(value.to_be_bytes().to_vec()))
+}
+
+/// Decodes an `int8range`.
+fn decode_int8_range(reader: &mut Reader<'_>) -> Result<Int8Range, TypeIoError> {
+    decode_range(reader, |reader| reader.read_i64())
+}
+
+/// Encodes a `numrange`.
+fn encode_numeric_range(range: &NumericRange) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, encode_numeric)
+}
+
+/// Decodes a `numrange`.
+fn decode_numeric_range(reader: &mut Reader<'_>) -> Result<NumericRange, TypeIoError> {
+    decode_range(reader, decode_numeric)
+}
+
+/// Encodes a `daterange`.
+fn encode_date_range(range: &DateRange) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, |value| Ok(value.days().to_be_bytes().to_vec()))
+}
+
+/// Decodes a `daterange`.
+fn decode_date_range(reader: &mut Reader<'_>) -> Result<DateRange, TypeIoError> {
+    decode_range(reader, |reader| Ok(Date::from_days(reader.read_i32()?)))
+}
+
+/// Encodes a `tsrange`.
+fn encode_timestamp_range(range: &TimestampRange) -> Result<Vec<u8>, TypeIoError> {
+    encode_range(range, |value| Ok(value.micros().to_be_bytes().to_vec()))
+}
+
+/// Decodes a `tsrange`.
+fn decode_timestamp_range(reader: &mut Reader<'_>) -> Result<TimestampRange, TypeIoError> {
+    decode_range(reader, |reader| {
+        Ok(Timestamp::from_micros(reader.read_i64()?))
+    })
+}
+
+/// Encodes a [`RangeDatum`].
+fn encode_range_datum(value: &RangeDatum) -> Result<Vec<u8>, TypeIoError> {
+    match value {
+        RangeDatum::Int4(range) => encode_int4_range(range),
+        RangeDatum::Int8(range) => encode_int8_range(range),
+        RangeDatum::Numeric(range) => encode_numeric_range(range),
+        RangeDatum::Date(range) => encode_date_range(range),
+        RangeDatum::Timestamp(range) => encode_timestamp_range(range),
+    }
+}
+
+/// Encodes an array datum, optionally with an expected element OID.
+fn encode_array(datum: &Datum, expected_element_oid: Option<u32>) -> Result<Vec<u8>, TypeIoError> {
+    let Datum::Array(values) = datum else {
+        return Err(datum_mismatch(OID_INT4_ARRAY, datum));
+    };
+    let shape = array_shape(values)?;
+    let mut flat = Vec::new();
+    flatten_array(values, &mut flat);
+    let product = shape
+        .iter()
+        .try_fold(1usize, |product, length| product.checked_mul(*length))
+        .ok_or_else(|| TypeIoError::out_of_range("array size overflow"))?;
+    if (!shape.is_empty() && product != flat.len()) || (shape.is_empty() && !flat.is_empty()) {
+        return Err(TypeIoError::invalid_input(
+            "array dimensions do not match its elements",
+        ));
+    }
+    let has_null = flat.iter().any(|value| matches!(value, Datum::Null));
+    let element_oid = expected_element_oid
+        .or_else(|| {
+            flat.iter().find_map(|value| {
+                let oid = value.type_oid();
+                if oid == 0 { None } else { Some(oid) }
+            })
+        })
+        .unwrap_or(OID_TEXT);
+    let ndim = i32::try_from(shape.len())
+        .map_err(|_| TypeIoError::out_of_range("too many array dimensions"))?;
+    if ndim > MAX_ARRAY_DIMENSIONS {
+        return Err(TypeIoError::out_of_range("too many array dimensions"));
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&ndim.to_be_bytes());
+    bytes.extend_from_slice(&i32::from(has_null).to_be_bytes());
+    bytes.extend_from_slice(&element_oid.to_be_bytes());
+    for length in &shape {
+        let length = i32::try_from(*length)
+            .map_err(|_| TypeIoError::out_of_range("array dimension too large"))?;
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(&1i32.to_be_bytes());
+    }
+    for value in flat {
+        if matches!(value, Datum::Null) {
+            bytes.extend_from_slice(&(-1i32).to_be_bytes());
+        } else {
+            let encoded = TypeIo::to_binary_oid(element_oid, value)?;
+            let length = i32::try_from(encoded.len())
+                .map_err(|_| TypeIoError::out_of_range("array element too large"))?;
+            bytes.extend_from_slice(&length.to_be_bytes());
+            bytes.extend_from_slice(&encoded);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Decodes a binary array.
+fn decode_array(bytes: &[u8], expected_element_oid: Option<u32>) -> Result<Datum, TypeIoError> {
+    let mut reader = Reader::new(bytes);
+    let ndim = reader.read_i32()?;
+    if !(0..=MAX_ARRAY_DIMENSIONS).contains(&ndim) {
+        return Err(TypeIoError::out_of_range(
+            "invalid number of array dimensions",
+        ));
+    }
+    let flags = reader.read_i32()?;
+    let has_null = flags & 1 != 0;
+    let element_oid = reader.read_u32()?;
+    if let Some(expected) = expected_element_oid {
+        if expected != element_oid {
+            return Err(TypeIoError::invalid_input(format!(
+                "array element OID {element_oid} does not match expected {expected}"
+            )));
+        }
+    }
+    if ndim == 0 {
+        if !reader.is_empty() {
+            return Err(TypeIoError::invalid_input("empty array has trailing bytes"));
+        }
+        return Ok(Datum::Array(Vec::new()));
+    }
+    let mut dimensions = Vec::with_capacity(ndim as usize);
+    let mut total: usize = 1;
+    for _ in 0..ndim {
+        let length = reader.read_i32()?;
+        let _lower = reader.read_i32()?;
+        if length < 0 {
+            return Err(TypeIoError::out_of_range("negative array dimension"));
+        }
+        total = total
+            .checked_mul(length as usize)
+            .ok_or_else(|| TypeIoError::out_of_range("array size overflow"))?;
+        dimensions.push(length as usize);
+    }
+    let mut elements = Vec::with_capacity(total);
+    let mut saw_null = false;
+    for _ in 0..total {
+        let length = reader.read_i32()?;
+        if length == -1 {
+            saw_null = true;
+            elements.push(Datum::Null);
+        } else if length < 0 {
+            return Err(TypeIoError::invalid_input("invalid array element length"));
+        } else {
+            let data = reader.read_exact(length as usize)?;
+            elements.push(TypeIo::from_binary(element_oid, data)?);
+        }
+    }
+    if has_null != saw_null {
+        return Err(TypeIoError::invalid_input(
+            "array null flag does not match its elements",
+        ));
+    }
+    if !reader.is_empty() {
+        return Err(TypeIoError::invalid_input("array has trailing bytes"));
+    }
+    let mut elements = elements.into_iter();
+    build_array_datum(&dimensions, &mut elements)
+}
+
+/// Computes the rectangular shape of nested array datums.
+fn array_shape(values: &[Datum]) -> Result<Vec<usize>, TypeIoError> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    match &values[0] {
+        Datum::Array(first) => {
+            let child_shape = array_shape(first)?;
+            for value in values {
+                let Datum::Array(items) = value else {
+                    return Err(TypeIoError::invalid_input(
+                        "multidimensional array has mixed nesting",
+                    ));
+                };
+                if array_shape(items)? != child_shape {
+                    return Err(TypeIoError::invalid_input(
+                        "multidimensional array is not rectangular",
+                    ));
+                }
+            }
+            let mut shape = vec![values.len()];
+            shape.extend(child_shape);
+            Ok(shape)
+        }
+        _ => {
+            if values.iter().any(|value| matches!(value, Datum::Array(_))) {
+                return Err(TypeIoError::invalid_input(
+                    "multidimensional array has mixed nesting",
+                ));
+            }
+            Ok(vec![values.len()])
+        }
+    }
+}
+
+/// Flattens nested array datums into the innermost elements.
+fn flatten_array<'a>(values: &'a [Datum], output: &mut Vec<&'a Datum>) {
+    for value in values {
+        match value {
+            Datum::Array(items) => flatten_array(items, output),
+            other => output.push(other),
+        }
+    }
+}
+
+/// Builds nested array datums from dimensions and flat elements.
+fn build_array_datum(
+    dimensions: &[usize],
+    elements: &mut impl Iterator<Item = Datum>,
+) -> Result<Datum, TypeIoError> {
+    let Some((&length, rest)) = dimensions.split_first() else {
+        return Ok(Datum::Array(Vec::new()));
+    };
+    let mut items = Vec::with_capacity(length);
+    if rest.is_empty() {
+        for _ in 0..length {
+            items.push(
+                elements
+                    .next()
+                    .ok_or_else(|| TypeIoError::invalid_input("missing array element"))?,
+            );
+        }
+    } else {
+        for _ in 0..length {
+            items.push(build_array_datum(rest, elements)?);
+        }
+    }
+    Ok(Datum::Array(items))
+}
+
+/// Encodes a `Jsonb` datum stored as text.
+fn encode_jsonb_text(text: &str) -> Result<Vec<u8>, TypeIoError> {
+    let value = Jsonb::parse(text).map_err(convert_json_error)?;
+    let mut bytes = vec![JSONB_VERSION];
+    encode_jsonb_node(value.as_value(), &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Encodes one JSONB binary node.
+fn encode_jsonb_node(value: &JsonValue, output: &mut Vec<u8>) -> Result<(), TypeIoError> {
+    match value {
+        JsonValue::Null => {
+            push_jsonb_header(output, JB_NULL, 0)?;
+        }
+        JsonValue::Bool(value) => {
+            push_jsonb_header(output, JB_BOOL, 1)?;
+            output.push(u8::from(*value));
+        }
+        JsonValue::String(text) => {
+            push_jsonb_header(output, JB_STRING, text.len())?;
+            output.extend_from_slice(text.as_bytes());
+        }
+        JsonValue::Number(text) => {
+            let numeric = Numeric::parse(text).map_err(type_error)?;
+            let encoded = encode_numeric(&numeric)?;
+            push_jsonb_header(output, JB_NUMERIC, encoded.len())?;
+            output.extend_from_slice(&encoded);
+        }
+        JsonValue::Array(items) => {
+            push_jsonb_header(output, JB_ARRAY, items.len())?;
+            for item in items {
+                encode_jsonb_node(item, output)?;
+            }
+        }
+        JsonValue::Object(entries) => {
+            push_jsonb_header(output, JB_OBJECT, entries.len())?;
+            for (key, value) in entries {
+                push_jsonb_header(output, JB_STRING, key.len())?;
+                output.extend_from_slice(key.as_bytes());
+                encode_jsonb_node(value, output)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends a JSONB node header.
+fn push_jsonb_header(output: &mut Vec<u8>, kind: u32, length: usize) -> Result<(), TypeIoError> {
+    let length =
+        u32::try_from(length).map_err(|_| TypeIoError::out_of_range("JSONB node too large"))?;
+    if length >= 1 << 28 {
+        return Err(TypeIoError::out_of_range("JSONB node too large"));
+    }
+    output.extend_from_slice(&((kind << 28) | length).to_be_bytes());
+    Ok(())
+}
+
+/// Decodes a JSONB binary value.
+fn decode_jsonb(reader: &mut Reader<'_>) -> Result<Datum, TypeIoError> {
+    let version = reader.read_u8()?;
+    if version != JSONB_VERSION {
+        return Err(TypeIoError::invalid_input(format!(
+            "unsupported JSONB version {version}"
+        )));
+    }
+    let value = decode_jsonb_node(reader)?;
+    let value = Jsonb::from_value(value).map_err(convert_json_error)?;
+    Ok(Datum::Jsonb(value.to_string()))
+}
+
+/// Decodes one JSONB binary node.
+fn decode_jsonb_node(reader: &mut Reader<'_>) -> Result<JsonValue, TypeIoError> {
+    let header = reader.read_u32()?;
+    let kind = header >> 28;
+    let length = (header & 0x0fff_ffff) as usize;
+    match kind {
+        JB_ARRAY => {
+            let mut items = Vec::with_capacity(length);
+            for _ in 0..length {
+                items.push(decode_jsonb_node(reader)?);
+            }
+            Ok(JsonValue::Array(items))
+        }
+        JB_OBJECT => {
+            let mut entries = Vec::with_capacity(length);
+            for _ in 0..length {
+                let key = match decode_jsonb_node(reader)? {
+                    JsonValue::String(key) => key,
+                    _ => {
+                        return Err(TypeIoError::invalid_input(
+                            "JSONB object key is not a string",
+                        ));
+                    }
+                };
+                entries.push((key, decode_jsonb_node(reader)?));
+            }
+            Ok(JsonValue::Object(entries))
+        }
+        JB_STRING => {
+            let bytes = reader.read_exact(length)?;
+            let text = String::from_utf8(bytes.to_vec())
+                .map_err(|_| TypeIoError::invalid_input("invalid UTF-8 in JSONB string"))?;
+            Ok(JsonValue::String(text))
+        }
+        JB_NUMERIC => {
+            let numeric = decode_numeric(reader)?;
+            Ok(JsonValue::Number(numeric.to_string()))
+        }
+        JB_BOOL => {
+            if length != 1 {
+                return Err(TypeIoError::invalid_input("invalid JSONB boolean length"));
+            }
+            Ok(JsonValue::Bool(reader.read_u8()? != 0))
+        }
+        JB_NULL => {
+            if length != 0 {
+                return Err(TypeIoError::invalid_input("invalid JSONB null length"));
+            }
+            Ok(JsonValue::Null)
+        }
+        _ => Err(TypeIoError::invalid_input("unknown JSONB node type")),
+    }
+}
+
+/// Encodes an inet/cidr address.
+fn encode_inet(address: std::net::IpAddr, bits: u8, is_cidr: bool) -> Vec<u8> {
+    let (family, bytes) = match address {
+        std::net::IpAddr::V4(address) => (2u8, address.octets().to_vec()),
+        std::net::IpAddr::V6(address) => (3u8, address.octets().to_vec()),
+    };
+    let mut output = vec![family, bits, u8::from(is_cidr), bytes.len() as u8];
+    output.extend_from_slice(&bytes);
+    output
+}
+
+/// Decodes an inet/cidr address.
+fn decode_inet(reader: &mut Reader<'_>, as_cidr: bool) -> Result<Datum, TypeIoError> {
+    let family = reader.read_u8()?;
+    let bits = reader.read_u8()?;
+    let is_cidr = reader.read_u8()?;
+    let length = reader.read_u8()?;
+    let address = match (family, length) {
+        (2, 4) => {
+            let bytes = reader.read_exact(4)?;
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ))
+        }
+        (3, 16) => {
+            let bytes = reader.read_exact(16)?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(bytes);
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+        _ => {
+            return Err(TypeIoError::invalid_input(
+                "invalid inet address family or length",
+            ));
+        }
+    };
+    if is_cidr > 1 {
+        return Err(TypeIoError::invalid_input("invalid inet is_cidr flag"));
+    }
+    if as_cidr {
+        Cidr::new(address, bits)
+            .map(Datum::Cidr)
+            .map_err(type_error)
+    } else {
+        Inet::new(address, bits)
+            .map(Datum::Inet)
+            .map_err(type_error)
+    }
+}

@@ -36,15 +36,19 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod catalog_util;
+mod cursors;
 mod error;
 mod function;
 mod heap_store;
+mod infer;
 mod session;
 mod state;
 
 #[cfg(test)]
 mod tests;
 
+pub use cursors::Portal;
 pub use error::SpiBridgeError;
 pub use function::FunctionCaller;
 pub use session::SpiSession;

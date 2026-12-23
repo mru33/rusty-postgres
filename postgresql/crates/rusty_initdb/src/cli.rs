@@ -87,6 +87,10 @@ pub struct Options {
     pub encoding: Encoding,
     /// Whether to use the C locale.
     pub no_locale: bool,
+    /// An explicit locale name, or `None` to use the default.
+    pub locale: Option<String>,
+    /// Whether heap pages carry data checksums.
+    pub data_checksums: bool,
     /// Whether to read a superuser password from standard input.
     pub pwprompt: bool,
     /// Whether to proceed when the data directory is not empty.
@@ -103,6 +107,8 @@ impl Options {
             auth_host: AuthMethod::ScramSha256,
             encoding: Encoding::Utf8,
             no_locale: false,
+            locale: None,
+            data_checksums: true,
             pwprompt: false,
             force: false,
         }
@@ -137,7 +143,10 @@ Options:
       --auth-host=METHOD   authentication method for TCP connections
                            (default: scram-sha-256)
   -E, --encoding=ENCODING  database encoding (only UTF8 is supported)
+      --locale=LOCALE      locale for the database (default: C)
       --no-locale          use the C locale
+  -k, --data-checksums     enable data page checksums (default: on)
+      --no-data-checksums  disable data page checksums
   -W, --pwprompt           prompt for the superuser password
       --force              proceed even if DIRECTORY is not empty
   -h, --help               show this help, then exit
@@ -166,16 +175,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let args: Vec<OsString> = args.into_iter().collect();
-    let mut options = Options {
-        pgdata: PathBuf::new(),
-        username: None,
-        auth_local: AuthMethod::Trust,
-        auth_host: AuthMethod::ScramSha256,
-        encoding: Encoding::Utf8,
-        no_locale: false,
-        pwprompt: false,
-        force: false,
-    };
+    let mut options = Options::with_pgdata(PathBuf::new());
     let mut pgdata: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -208,8 +208,14 @@ where
                 let value = next_value(&args, &mut index, flag)?;
                 options.encoding = Encoding::parse(&utf8(value, "--encoding")?)?;
             }
+            Some("--locale") => {
+                let value = next_value(&args, &mut index, "--locale")?;
+                options.locale = Some(locale(utf8(value, "--locale")?)?);
+            }
             Some("-W" | "--pwprompt") => options.pwprompt = true,
             Some("--no-locale") => options.no_locale = true,
+            Some("-k" | "--data-checksums") => options.data_checksums = true,
+            Some("--no-data-checksums") => options.data_checksums = false,
             Some("--force") => options.force = true,
             Some("-h" | "--help" | "-?") => return Ok(Command::Help),
             Some("-V" | "--version") => return Ok(Command::Version),
@@ -228,6 +234,8 @@ where
                     options.auth_host = AuthMethod::parse(value)?;
                 } else if let Some(value) = other.strip_prefix("--encoding=") {
                     options.encoding = Encoding::parse(value)?;
+                } else if let Some(value) = other.strip_prefix("--locale=") {
+                    options.locale = Some(locale(value.to_owned())?);
                 } else {
                     return Err(InitdbError::InvalidOption(format!(
                         "unrecognized option \"{other}\""
@@ -257,6 +265,20 @@ fn utf8(value: OsString, option: &str) -> Result<String, InitdbError> {
     value.into_string().map_err(|_| {
         InitdbError::InvalidOption(format!("the value of {option} must be valid UTF-8"))
     })
+}
+
+fn locale(value: String) -> Result<String, InitdbError> {
+    if value.is_empty() {
+        return Err(InitdbError::InvalidOption(
+            "the locale must not be empty".to_owned(),
+        ));
+    }
+    if value.contains(['\0', '\n', '\r']) {
+        return Err(InitdbError::InvalidOption(
+            "the locale must not contain NUL or line breaks".to_owned(),
+        ));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -365,6 +387,45 @@ mod tests {
     fn unknown_option_is_rejected() {
         assert!(matches!(
             parse(args(&["-D", "/tmp/a", "--bogus"])),
+            Err(InitdbError::InvalidOption(_))
+        ));
+    }
+
+    #[test]
+    fn checksums_default_on_and_can_be_disabled() {
+        let Command::Run(defaults) = parse(args(&["-D", "/tmp/a"])).unwrap() else {
+            panic!("expected a run command");
+        };
+        assert!(defaults.data_checksums);
+        let Command::Run(disabled) = parse(args(&["-D", "/tmp/a", "--no-data-checksums"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert!(!disabled.data_checksums);
+        let Command::Run(enabled) = parse(args(&["-D", "/tmp/a", "-k"])).unwrap() else {
+            panic!("expected a run command");
+        };
+        assert!(enabled.data_checksums);
+    }
+
+    #[test]
+    fn locale_is_recorded_and_validated() {
+        let Command::Run(options) = parse(args(&["-D", "/tmp/a", "--locale=en_US.UTF-8"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(options.locale.as_deref(), Some("en_US.UTF-8"));
+        let Command::Run(separate) = parse(args(&["-D", "/tmp/a", "--locale", "C"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(separate.locale.as_deref(), Some("C"));
+        assert!(matches!(
+            parse(args(&["-D", "/tmp/a", "--locale="])),
+            Err(InitdbError::InvalidOption(_))
+        ));
+        assert!(matches!(
+            parse(args(&["-D", "/tmp/a", "--locale=a\nb"])),
             Err(InitdbError::InvalidOption(_))
         ));
     }

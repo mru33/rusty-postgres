@@ -1,5 +1,7 @@
 //! Deterministic output rendering: text tables, JSON and CSV.
 
+use crate::BenchError;
+
 /// Formats `value` with exactly `decimals` fractional digits.
 ///
 /// Rounding is half away from zero and uses only IEEE arithmetic, so the same
@@ -82,6 +84,24 @@ impl Json {
         out
     }
 
+    /// Parses JSON text.
+    ///
+    /// The parser accepts standard JSON (objects, arrays, strings, numbers,
+    /// booleans and `null`) and is the inverse of [`Self::render`] for values
+    /// this crate produces.
+    pub fn parse(input: &str) -> Result<Self, BenchError> {
+        let mut parser = JsonParser {
+            chars: input.chars().collect(),
+            index: 0,
+        };
+        let value = parser.value()?;
+        parser.skip_whitespace();
+        if parser.index != parser.chars.len() {
+            return Err(parser.error("trailing characters after the value"));
+        }
+        Ok(value)
+    }
+
     fn write(&self, out: &mut String, indent: usize) {
         match self {
             Self::Null => out.push_str("null"),
@@ -123,6 +143,229 @@ impl Json {
                 }
                 indent_into(out, indent);
                 out.push('}');
+            }
+        }
+    }
+}
+
+struct JsonParser {
+    chars: Vec<char>,
+    index: usize,
+}
+
+impl JsonParser {
+    fn error(&self, message: impl Into<String>) -> BenchError {
+        BenchError::Parse(format!(
+            "invalid JSON at character {}: {}",
+            self.index,
+            message.into()
+        ))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.index).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.index += 1;
+        Some(ch)
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.index += 1;
+        }
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), BenchError> {
+        match self.next() {
+            Some(ch) if ch == expected => Ok(()),
+            Some(ch) => Err(self.error(format!("expected {expected:?}, found {ch:?}"))),
+            None => Err(self.error(format!("expected {expected:?}, found end of input"))),
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, BenchError> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some('{') => self.object(),
+            Some('[') => self.array(),
+            Some('"') => Ok(Json::String(self.string()?)),
+            Some('t') => {
+                self.literal("true")?;
+                Ok(Json::Bool(true))
+            }
+            Some('f') => {
+                self.literal("false")?;
+                Ok(Json::Bool(false))
+            }
+            Some('n') => {
+                self.literal("null")?;
+                Ok(Json::Null)
+            }
+            Some('-' | '0'..='9') => self.number(),
+            Some(ch) => Err(self.error(format!("unexpected {ch:?}"))),
+            None => Err(self.error("unexpected end of input")),
+        }
+    }
+
+    fn literal(&mut self, text: &str) -> Result<(), BenchError> {
+        for expected in text.chars() {
+            match self.next() {
+                Some(ch) if ch == expected => {}
+                _ => return Err(self.error(format!("expected {text:?}"))),
+            }
+        }
+        Ok(())
+    }
+
+    fn string(&mut self) -> Result<String, BenchError> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            let ch = self
+                .next()
+                .ok_or_else(|| self.error("unterminated string"))?;
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let escape = self
+                        .next()
+                        .ok_or_else(|| self.error("unterminated escape"))?;
+                    match escape {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let first = self.hex4()?;
+                            let code = if (0xD800..=0xDBFF).contains(&first) {
+                                self.expect('\\')?;
+                                self.expect('u')?;
+                                let second = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return Err(self.error("invalid surrogate pair"));
+                                }
+                                0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                            } else {
+                                first
+                            };
+                            out.push(
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.error("invalid unicode escape"))?,
+                            );
+                        }
+                        other => {
+                            return Err(self.error(format!("invalid escape \\{other}")));
+                        }
+                    }
+                }
+                ch if ch < '\u{20}' => {
+                    return Err(self.error("unescaped control character in string"));
+                }
+                ch => out.push(ch),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, BenchError> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let ch = self
+                .next()
+                .ok_or_else(|| self.error("truncated unicode escape"))?;
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| self.error("invalid unicode escape digit"))?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<Json, BenchError> {
+        let start = self.index;
+        if self.peek() == Some('-') {
+            self.index += 1;
+        }
+        match self.peek() {
+            Some('0') => self.index += 1,
+            Some('1'..='9') => {
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.index += 1;
+                }
+            }
+            _ => return Err(self.error("expected a digit")),
+        }
+        if self.peek() == Some('.') {
+            self.index += 1;
+            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                return Err(self.error("expected a digit after '.'"));
+            }
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.index += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.index += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.index += 1;
+            }
+            if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                return Err(self.error("expected an exponent digit"));
+            }
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.index += 1;
+            }
+        }
+        Ok(Json::Number(self.chars[start..self.index].iter().collect()))
+    }
+
+    fn array(&mut self) -> Result<Json, BenchError> {
+        self.expect('[')?;
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.peek() == Some(']') {
+            self.index += 1;
+            return Ok(Json::Array(values));
+        }
+        loop {
+            values.push(self.value()?);
+            self.skip_whitespace();
+            match self.next() {
+                Some(',') => self.skip_whitespace(),
+                Some(']') => return Ok(Json::Array(values)),
+                Some(ch) => return Err(self.error(format!("expected ',' or ']', found {ch:?}"))),
+                None => return Err(self.error("unterminated array")),
+            }
+        }
+    }
+
+    fn object(&mut self) -> Result<Json, BenchError> {
+        self.expect('{')?;
+        let mut entries = Vec::new();
+        self.skip_whitespace();
+        if self.peek() == Some('}') {
+            self.index += 1;
+            return Ok(Json::Object(entries));
+        }
+        loop {
+            self.skip_whitespace();
+            let key = self.string()?;
+            self.skip_whitespace();
+            self.expect(':')?;
+            let value = self.value()?;
+            entries.push((key, value));
+            self.skip_whitespace();
+            match self.next() {
+                Some(',') => self.skip_whitespace(),
+                Some('}') => return Ok(Json::Object(entries)),
+                Some(ch) => return Err(self.error(format!("expected ',' or '}}', found {ch:?}"))),
+                None => return Err(self.error("unterminated object")),
             }
         }
     }
@@ -281,6 +524,57 @@ mod tests {
         assert_eq!(Json::Object(Vec::new()).render(), "{}");
         assert_eq!(Json::Bool(true).render(), "true");
         assert_eq!(Json::i64(-7).render(), "-7");
+    }
+
+    #[test]
+    fn json_roundtrips_through_the_parser() {
+        let value = Json::Object(vec![
+            ("name".to_owned(), Json::string("a\"b\\c\n")),
+            (
+                "numbers".to_owned(),
+                Json::Array(vec![Json::u64(1), Json::i64(-2), Json::f64(0.5, 2)]),
+            ),
+            ("flag".to_owned(), Json::Bool(false)),
+            ("nothing".to_owned(), Json::Null),
+        ]);
+        let text = value.render();
+        assert_eq!(Json::parse(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn json_parser_rejects_corrupt_input() {
+        for bad in [
+            "",
+            "{",
+            "[1,]",
+            "{\"a\" 1}",
+            "true false",
+            "\"oops",
+            "01",
+            "tru",
+        ] {
+            assert!(
+                matches!(Json::parse(bad), Err(BenchError::Parse(_))),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            Json::parse(" { \"a\" : [ 1 , 2 ] } ").unwrap(),
+            Json::Object(vec![(
+                "a".to_owned(),
+                Json::Array(vec![Json::u64(1), Json::u64(2)])
+            )])
+        );
+    }
+
+    #[test]
+    fn json_parses_escapes_and_surrogate_pairs() {
+        assert_eq!(Json::parse(r#""a\u0041\n""#).unwrap(), Json::string("aA\n"));
+        assert_eq!(
+            Json::parse(r#""\ud83d\ude00""#).unwrap(),
+            Json::string("\u{1f600}")
+        );
+        assert!(Json::parse(r#""\ud83d""#).is_err());
     }
 
     #[test]

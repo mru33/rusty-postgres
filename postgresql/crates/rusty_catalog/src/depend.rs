@@ -67,6 +67,18 @@ impl DependencyKind {
             Self::Pin => 'p',
         }
     }
+
+    /// Parses a `pg_depend.deptype` code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'n' => Some(Self::Normal),
+            'a' => Some(Self::Auto),
+            'i' => Some(Self::Internal),
+            'e' => Some(Self::Extension),
+            'p' => Some(Self::Pin),
+            _ => None,
+        }
+    }
 }
 
 /// One `pg_depend` row: `dependent` depends on `referenced`.

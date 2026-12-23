@@ -13,6 +13,7 @@ rusty_crypto = { path = "../rusty_crypto" }
 rusty_exec = { path = "../rusty_exec" }
 rusty_funcs = { path = "../rusty_funcs" }
 rusty_heap = { path = "../rusty_heap" }
+rusty_index = { path = "../rusty_index" }
 rusty_initdb = { path = "../rusty_initdb" }
 rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_pgwire = { path = "../rusty_pgwire" }

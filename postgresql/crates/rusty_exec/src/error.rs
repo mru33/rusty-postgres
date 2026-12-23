@@ -33,6 +33,8 @@ pub enum ExecError {
     },
     /// The feature is recognized but not supported by the executor.
     Unsupported(String),
+    /// The query was cancelled through the executor's cancel flag.
+    Cancelled,
     /// An underlying storage or I/O operation failed.
     Io(io::Error),
 }
@@ -52,6 +54,7 @@ impl ExecError {
             Self::Function(error) => error.sqlstate(),
             Self::OutOfMemory { .. } => "53200",
             Self::Unsupported(_) => "0A000",
+            Self::Cancelled => "57014",
             Self::Io(_) => "58030",
         }
     }
@@ -76,6 +79,7 @@ impl fmt::Display for ExecError {
                 None => write!(f, "out of memory: requested {requested} bytes, {used} used"),
             },
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::Cancelled => write!(f, "canceling statement due to user request"),
             Self::Io(error) => write!(f, "i/o error: {error}"),
         }
     }

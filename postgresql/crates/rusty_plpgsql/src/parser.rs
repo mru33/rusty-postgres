@@ -11,11 +11,12 @@ use rusty_sql::parse_sql;
 use rusty_sql::span::Span;
 
 use crate::ast::{
-    AliasTarget, Block, Condition, DeclType, Declaration, DiagnosticItem, ExceptionHandler,
-    FetchDirection, IntoClause, Query, RaiseLevel, RaiseOption, RaiseOptionKind, SqlStmt, Stmt,
-    Target, TransactionKind,
+    AliasTarget, Block, Condition, CursorParam, DeclType, Declaration, DiagnosticItem,
+    ExceptionHandler, FetchDirection, IntoClause, Query, RaiseLevel, RaiseOption, RaiseOptionKind,
+    SqlStmt, Stmt, Target, TransactionKind,
 };
 use crate::error::{PlpgsqlError, Result};
+use crate::types::type_oid_for_name;
 
 /// Parses a complete PL/pgSQL function body.
 pub(crate) fn parse_program(source: &str) -> Result<Block> {
@@ -32,6 +33,22 @@ pub(crate) fn parse_program(source: &str) -> Result<Block> {
         return Err(parser.error("expected end of function body"));
     }
     Ok(block)
+}
+
+/// Parses a standalone SQL expression such as a parameter default.
+pub(crate) fn parse_expression(source: &str) -> Result<Expr> {
+    let tokens =
+        lex(source).map_err(|error| PlpgsqlError::syntax(error.message, error.position))?;
+    let mut parser = Parser {
+        source,
+        tokens,
+        index: 0,
+    };
+    let expr = parser.parse_expr_until(&[], false, false)?;
+    if !parser.at_eof() {
+        return Err(parser.error("unexpected trailing tokens after expression"));
+    }
+    Ok(expr)
 }
 
 /// Words that begin a query clause after a `SELECT ... INTO` target list.
@@ -272,6 +289,12 @@ impl Parser<'_> {
             });
         }
         let _ = self.eat_word("constant");
+        if self.check_word("cursor")
+            || self.check_word("scroll")
+            || (self.check_word("no") && self.check_word_at(1, "scroll"))
+        {
+            return self.parse_cursor_declaration(name, start);
+        }
         let type_start = self.index;
         while !self.at_eof() {
             if self.check_word("default")
@@ -343,11 +366,64 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_cursor_declaration(&mut self, name: String, start: usize) -> Result<Declaration> {
+        if self.eat_word("no") {
+            self.expect_word("scroll")?;
+        } else {
+            let _ = self.eat_word("scroll");
+        }
+        self.expect_word("cursor")?;
+        let mut params = Vec::new();
+        if self.eat_punct(Punct::LeftParen) {
+            loop {
+                let param_name = self.take_name()?;
+                let type_start = self.index;
+                let mut depth = 0i32;
+                while !self.at_eof() {
+                    if depth == 0
+                        && (self.check_punct(Punct::Comma) || self.check_punct(Punct::RightParen))
+                    {
+                        break;
+                    }
+                    match self.peek().kind {
+                        TokenKind::Punct(Punct::LeftParen | Punct::LeftBracket) => depth += 1,
+                        TokenKind::Punct(Punct::RightParen | Punct::RightBracket) => depth -= 1,
+                        _ => {}
+                    }
+                    self.advance();
+                }
+                if self.index == type_start {
+                    return Err(self.error("expected cursor parameter type"));
+                }
+                let type_text = self.source
+                    [self.tokens[type_start].span.start..self.tokens[self.index - 1].span.end]
+                    .to_owned();
+                params.push(CursorParam {
+                    name: param_name,
+                    type_oid: type_oid_for_name(&type_text),
+                });
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
+        self.expect_word("for")?;
+        let query = self.parse_query_source(&[";"])?;
+        self.expect_semicolon()?;
+        Ok(Declaration {
+            name,
+            kind: DeclType::Cursor { params, query },
+            not_null: false,
+            default: None,
+            alias: None,
+            span: Span::new(start, self.tokens[self.index - 1].span.end),
+        })
+    }
+
     fn eat_default_marker(&mut self) -> bool {
         self.eat_word("default") || self.eat_assign() || self.eat_operator("=")
     }
-
-    /// Returns `true` at an assignment token written `:=`.
     fn check_assign(&self) -> bool {
         self.check_assign_at(0)
     }
@@ -448,6 +524,8 @@ impl Parser<'_> {
                 "open" => return self.parse_open(),
                 "fetch" => return self.parse_fetch(),
                 "close" => return self.parse_close(),
+                "call" => return self.parse_call(),
+                "assert" => return self.parse_assert(),
                 "null" => {
                     let span = self.advance().span;
                     self.expect_semicolon()?;
@@ -909,15 +987,59 @@ impl Parser<'_> {
         let start = self.position();
         self.expect_word("open")?;
         let cursor = self.take_name()?;
+        let mut args = Vec::new();
+        if self.eat_punct(Punct::LeftParen) {
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    args.push(self.parse_expr_with(&[], true, false, true)?);
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
         let query = if self.eat_word("for") {
             Some(self.parse_query_source(&[";"])?)
         } else {
             None
         };
+        if query.is_some() && !args.is_empty() {
+            return Err(self.error("cursor arguments cannot be combined with FOR"));
+        }
         self.expect_semicolon()?;
         Ok(Stmt::Open {
             cursor,
             query,
+            args,
+            span: Span::new(start, self.tokens[self.index - 1].span.end),
+        })
+    }
+
+    fn parse_call(&mut self) -> Result<Stmt> {
+        let start = self.position();
+        self.expect_word("call")?;
+        let callee = self.expr_until(&[";"])?;
+        self.expect_semicolon()?;
+        Ok(Stmt::Call {
+            callee,
+            span: Span::new(start, self.tokens[self.index - 1].span.end),
+        })
+    }
+
+    fn parse_assert(&mut self) -> Result<Stmt> {
+        let start = self.position();
+        self.expect_word("assert")?;
+        let condition = self.parse_expr_until(&[], true, false)?;
+        let message = if self.eat_punct(Punct::Comma) {
+            Some(self.parse_expr_until(&[";"], false, false)?)
+        } else {
+            None
+        };
+        self.expect_semicolon()?;
+        Ok(Stmt::Assert {
+            condition,
+            message,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
         })
     }
@@ -1245,6 +1367,16 @@ impl Parser<'_> {
         stop_comma: bool,
         stop_dots: bool,
     ) -> Result<Expr> {
+        self.parse_expr_with(stops, stop_comma, stop_dots, false)
+    }
+
+    fn parse_expr_with(
+        &mut self,
+        stops: &[&str],
+        stop_comma: bool,
+        stop_dots: bool,
+        stop_paren: bool,
+    ) -> Result<Expr> {
         let start = self.index;
         let start_pos = self.peek().span.start;
         let mut depth = 0i32;
@@ -1254,6 +1386,7 @@ impl Parser<'_> {
             if depth == 0 && case_depth == 0 {
                 if matches!(token.kind, TokenKind::Punct(Punct::Semicolon))
                     || (stop_comma && matches!(token.kind, TokenKind::Punct(Punct::Comma)))
+                    || (stop_paren && matches!(token.kind, TokenKind::Punct(Punct::RightParen)))
                     || (stop_dots && self.range_dots_ahead())
                 {
                     break;
@@ -1281,14 +1414,28 @@ impl Parser<'_> {
         }
         let end = self.tokens[self.index - 1].span.end;
         let text = &self.source[start_pos..end];
-        let statements = parse_sql(&format!("SELECT {text}")).map_err(|error| {
-            let local = error.position.saturating_sub("SELECT ".len());
+        // Pad the SELECT prefix so that every span in the parsed expression
+        // stays aligned with the original function source.
+        let (wrapped, fallback) = if start_pos >= "SELECT ".len() {
+            let mut wrapped = String::from("SELECT");
+            wrapped.push_str(&" ".repeat(start_pos - "SELECT".len()));
+            wrapped.push_str(text);
+            (wrapped, None)
+        } else {
+            (format!("SELECT {text}"), Some(start_pos))
+        };
+        let statements = parse_sql(&wrapped).map_err(|error| {
+            let position = match fallback {
+                Some(offset) => offset + error.position.saturating_sub("SELECT ".len()),
+                None => error.position,
+            };
+            let snippet: String = text.chars().take(60).collect();
             PlpgsqlError::syntax(
                 format!(
-                    "invalid expression: {} at or near \"{}\"",
+                    "invalid expression \"{snippet}\": {} at or near \"{}\"",
                     error.message, error.near
                 ),
-                (start_pos + local).min(end),
+                position.min(end).max(start_pos),
             )
         })?;
         let statement = statements

@@ -88,6 +88,101 @@ pub fn like_escape(
     let tokens = tokenize(pattern, escape);
     let characters: Vec<char> = text.chars().collect();
 
+    if let Some(result) = fast_path(&characters, &tokens, collation, case_insensitive) {
+        return result;
+    }
+
+    match_tokens(&characters, &tokens, collation, case_insensitive)
+}
+
+/// Checks the literal prefix and suffix required by a pattern.
+///
+/// Returns `Some` when the answer is already known (the pattern has no
+/// wildcards, or a required literal prefix or suffix is missing) and `None`
+/// when the dynamic program still has to decide. This never accepts a string
+/// the full matcher would reject.
+fn fast_path(
+    characters: &[char],
+    tokens: &[Token],
+    collation: &dyn Collation,
+    case_insensitive: bool,
+) -> Option<bool> {
+    let prefix_len = tokens
+        .iter()
+        .take_while(|token| matches!(token, Token::Literal(_)))
+        .count();
+    let suffix_len = tokens
+        .iter()
+        .rev()
+        .take_while(|token| matches!(token, Token::Literal(_)))
+        .count();
+
+    if prefix_len == tokens.len() {
+        if characters.len() != tokens.len() {
+            return Some(false);
+        }
+        return Some(literal_slice_matches(
+            characters,
+            tokens,
+            collation,
+            case_insensitive,
+        ));
+    }
+
+    if prefix_len > characters.len() {
+        return Some(false);
+    }
+    if prefix_len > 0
+        && !literal_slice_matches(
+            &characters[..prefix_len],
+            &tokens[..prefix_len],
+            collation,
+            case_insensitive,
+        )
+    {
+        return Some(false);
+    }
+
+    if suffix_len > characters.len() {
+        return Some(false);
+    }
+    if suffix_len > 0
+        && !literal_slice_matches(
+            &characters[characters.len() - suffix_len..],
+            &tokens[tokens.len() - suffix_len..],
+            collation,
+            case_insensitive,
+        )
+    {
+        return Some(false);
+    }
+
+    None
+}
+
+fn literal_slice_matches(
+    characters: &[char],
+    tokens: &[Token],
+    collation: &dyn Collation,
+    case_insensitive: bool,
+) -> bool {
+    characters
+        .iter()
+        .zip(tokens)
+        .all(|(&character, token)| match token {
+            Token::Literal(literal) => {
+                chars_equal(*literal, character, collation, case_insensitive)
+            }
+            Token::AnyChar | Token::AnySequence => false,
+        })
+}
+
+fn match_tokens(
+    characters: &[char],
+    tokens: &[Token],
+    collation: &dyn Collation,
+    case_insensitive: bool,
+) -> bool {
     // previous[j] is true when the first j tokens match the text prefix
     // processed so far.
     let mut previous = vec![false; tokens.len() + 1];
@@ -96,7 +191,7 @@ pub fn like_escape(
         previous[index + 1] = previous[index] && *token == Token::AnySequence;
     }
 
-    for &character in &characters {
+    for &character in characters {
         let mut current = vec![false; tokens.len() + 1];
         for (index, token) in tokens.iter().enumerate() {
             let position = index + 1;
@@ -206,6 +301,59 @@ mod tests {
         assert!(like_c("", ""));
         assert!(!like_c("a", ""));
         assert!(like_c("", "%%%"));
+    }
+
+    #[test]
+    fn prefix_and_suffix_fast_paths() {
+        assert!(!like_c("xyz", "abc%"));
+        assert!(!like_c("abcxyz", "%xyzq"));
+        assert!(like_c("abcdef", "abc%def"));
+        assert!(!like_c("abcde", "abc%def"));
+        assert!(like_c("abcdef", "abc%"));
+        assert!(like_c("abcdef", "%def"));
+        assert!(like_c("abc", "abc"));
+        assert!(!like_c("abc", "abcd"));
+        assert!(!like_c("abcd", "abc"));
+        assert!(!like_c("ab", "abc"));
+    }
+
+    #[test]
+    fn fast_paths_handle_multibyte() {
+        assert!(!like_c("中文字", "日本語%"));
+        assert!(like_c("中文字", "中%字"));
+        assert!(!like_c("中文字", "中%日"));
+        assert!(!ilike_c("Éclair", "éclai%x"));
+        assert!(ilike_c("Éclair", "écl%r"));
+    }
+
+    #[test]
+    fn fast_paths_agree_with_dynamic_program() {
+        let mut state = 0x0BAD_F00D_1234_5678_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let alphabet = ['a', 'b', 'É', '中', '%', '_', '\\'];
+        for _ in 0..2_000 {
+            let text: String = (0..(next() % 9))
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            let pattern: String = (0..(next() % 7))
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            let characters: Vec<char> = text.chars().collect();
+            let tokens = tokenize(&pattern, '\\');
+            for case_insensitive in [false, true] {
+                let expected = match_tokens(&characters, &tokens, &C, case_insensitive);
+                assert_eq!(
+                    like(&text, &pattern, &C, case_insensitive),
+                    expected,
+                    "text={text:?} pattern={pattern:?} ci={case_insensitive}"
+                );
+            }
+        }
     }
 
     #[test]

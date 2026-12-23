@@ -14,15 +14,22 @@ pub const FILE_MODE: u32 = 0o600;
 /// Name of the cluster format version file.
 pub const VERSION_FILE: &str = "PG_VERSION";
 /// Subdirectories created below `PGDATA`.
+///
+/// `base/1` is the per-database directory for the bootstrap database, which is
+/// where [`rusty_catalog::CatalogStore`] keeps its system relation heaps.
 pub const DATA_DIRECTORIES: &[&str] = &[
     "base",
+    "base/1",
     "global",
     "pg_wal",
     "pg_xact",
-    "pg_tblspc",
+    "pg_twophase",
     "pg_multixact",
+    "pg_subtrans",
+    "pg_tblspc",
     "pg_stat",
     "pg_stat_tmp",
+    "pg_replslot",
 ];
 /// Configuration files written below `PGDATA`.
 pub const CONFIG_FILES: &[&str] = &[
@@ -138,6 +145,27 @@ pub fn write_file(path: &Path, contents: &[u8]) -> Result<(), InitdbError> {
     file.sync_all()
         .map_err(|error| InitdbError::io(path, error))?;
     set_mode(path, FILE_MODE).map_err(|error| InitdbError::io(path, error))
+}
+
+/// Applies private permissions to everything below `root`.
+///
+/// Directories receive [`DATA_DIR_MODE`] and regular files [`FILE_MODE`].
+/// Symbolic links and special files are left alone. This is used after the
+/// catalog and WAL have created files of their own so the whole data
+/// directory ends up with the same permissions.
+pub fn secure_tree(root: &Path) -> Result<(), InitdbError> {
+    let metadata = fs::symlink_metadata(root).map_err(|error| InitdbError::io(root, error))?;
+    if metadata.is_dir() {
+        set_mode(root, DATA_DIR_MODE).map_err(|error| InitdbError::io(root, error))?;
+        let entries = fs::read_dir(root).map_err(|error| InitdbError::io(root, error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| InitdbError::io(root, error))?;
+            secure_tree(&entry.path())?;
+        }
+    } else if metadata.is_file() {
+        set_mode(root, FILE_MODE).map_err(|error| InitdbError::io(root, error))?;
+    }
+    Ok(())
 }
 
 /// Sets permission bits on a path.

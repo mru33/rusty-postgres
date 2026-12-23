@@ -1,7 +1,6 @@
 //! TLS 1.3 record protection (RFC 8446 section 5).
 
-use rusty_crypto::ChaCha20Poly1305;
-
+use crate::crypto_provider::{CryptoProvider, default_provider};
 use crate::error::TlsError;
 use crate::keyschedule::{IV_LEN, KEY_LEN, TrafficSecret};
 
@@ -100,24 +99,56 @@ pub(crate) fn decode_plaintext(record: &[u8]) -> Result<(ContentType, &[u8]), Tl
 /// Every record consumes one sequence number, so a replayed or reordered
 /// record decrypts under the wrong nonce and fails authentication.
 pub struct RecordKeys {
-    aead: ChaCha20Poly1305,
-    iv: [u8; IV_LEN],
+    provider: &'static dyn CryptoProvider,
+    key: Vec<u8>,
+    iv: Vec<u8>,
     sequence: u64,
 }
 
 impl RecordKeys {
-    /// Create record keys from raw key material.
+    /// Create record keys from raw key material for the default provider.
     pub fn new(key: &[u8; KEY_LEN], iv: &[u8; IV_LEN]) -> Result<Self, TlsError> {
+        Self::with_provider(default_provider(), key, iv)
+    }
+
+    /// Create record keys for a specific cipher provider.
+    ///
+    /// Returns [`TlsError::Crypto`] when `key` or `iv` does not have the
+    /// provider's length.
+    pub fn with_provider(
+        provider: &'static dyn CryptoProvider,
+        key: &[u8],
+        iv: &[u8],
+    ) -> Result<Self, TlsError> {
+        if key.len() != provider.key_len() || iv.len() != provider.iv_len() {
+            return Err(TlsError::Crypto(
+                "record key material has the wrong length".into(),
+            ));
+        }
         Ok(Self {
-            aead: ChaCha20Poly1305::new(key)?,
-            iv: *iv,
+            provider,
+            key: key.to_vec(),
+            iv: iv.to_vec(),
             sequence: 0,
         })
     }
 
-    /// Create record keys from a traffic secret.
+    /// Create record keys from a traffic secret for the default provider.
     pub fn from_traffic(secret: &TrafficSecret) -> Result<Self, TlsError> {
-        Self::new(secret.key(), secret.iv())
+        Self::from_traffic_with(default_provider(), secret)
+    }
+
+    /// Create record keys from a traffic secret for a specific provider.
+    pub fn from_traffic_with(
+        provider: &'static dyn CryptoProvider,
+        secret: &TrafficSecret,
+    ) -> Result<Self, TlsError> {
+        Self::with_provider(provider, secret.key(), secret.iv())
+    }
+
+    /// The cipher suite these keys belong to.
+    pub fn cipher_suite(&self) -> u16 {
+        self.provider.cipher_suite()
     }
 
     /// The next sequence number to be used, starting at zero.
@@ -125,9 +156,10 @@ impl RecordKeys {
         self.sequence
     }
 
-    fn nonce(&self) -> [u8; IV_LEN] {
-        let mut nonce = self.iv;
-        for (slot, byte) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
+    fn nonce(&self) -> Vec<u8> {
+        let mut nonce = self.iv.clone();
+        let offset = nonce.len() - 8;
+        for (slot, byte) in nonce[offset..].iter_mut().zip(self.sequence.to_be_bytes()) {
             *slot ^= byte;
         }
         nonce
@@ -169,7 +201,7 @@ impl RecordKeys {
         header[3..].copy_from_slice(&(length as u16).to_be_bytes());
 
         let nonce = self.nonce();
-        let ciphertext = self.aead.encrypt(&nonce, &header, &inner)?;
+        let ciphertext = self.provider.seal(&self.key, &nonce, &header, &inner)?;
         let mut record = Vec::with_capacity(5 + ciphertext.len());
         record.extend_from_slice(&header);
         record.extend_from_slice(&ciphertext);
@@ -203,7 +235,9 @@ impl RecordKeys {
         self.check_sequence()?;
 
         let nonce = self.nonce();
-        let mut inner = self.aead.decrypt(&nonce, &record[..5], &record[5..])?;
+        let mut inner = self
+            .provider
+            .open(&self.key, &nonce, &record[..5], &record[5..])?;
 
         while inner.last() == Some(&0) {
             inner.pop();
@@ -227,6 +261,7 @@ impl RecordKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto_provider::CHACHA20_POLY1305_PROVIDER;
 
     fn keys() -> RecordKeys {
         RecordKeys::new(&[0x11; KEY_LEN], &[0x22; IV_LEN]).expect("valid key")
@@ -375,7 +410,6 @@ mod tests {
     #[test]
     fn padding_is_stripped() {
         let mut receiver = keys();
-        let aead = ChaCha20Poly1305::new(&[0x11; KEY_LEN]).expect("key");
         let mut inner = b"data".to_vec();
         inner.push(ContentType::ApplicationData.as_u8());
         inner.extend_from_slice(&[0, 0, 0]);
@@ -388,7 +422,9 @@ mod tests {
             length as u8,
         ];
         let nonce = [0x22u8; IV_LEN];
-        let ciphertext = aead.encrypt(&nonce, &header, &inner).expect("encrypt");
+        let ciphertext = CHACHA20_POLY1305_PROVIDER
+            .seal(&[0x11; KEY_LEN], &nonce, &header, &inner)
+            .expect("encrypt");
         let mut record = header.to_vec();
         record.extend_from_slice(&ciphertext);
         let (content_type, plaintext) = receiver.decrypt(&record).expect("decrypt");
@@ -399,7 +435,6 @@ mod tests {
     #[test]
     fn all_zero_inner_plaintext_is_rejected() {
         let mut receiver = keys();
-        let aead = ChaCha20Poly1305::new(&[0x11; KEY_LEN]).expect("key");
         let inner = [0u8; 4];
         let length = inner.len() + TAG_LEN;
         let header = [
@@ -410,9 +445,27 @@ mod tests {
             length as u8,
         ];
         let nonce = [0x22u8; IV_LEN];
-        let ciphertext = aead.encrypt(&nonce, &header, &inner).expect("encrypt");
+        let ciphertext = CHACHA20_POLY1305_PROVIDER
+            .seal(&[0x11; KEY_LEN], &nonce, &header, &inner)
+            .expect("encrypt");
         let mut record = header.to_vec();
         record.extend_from_slice(&ciphertext);
+        assert!(receiver.decrypt(&record).is_err());
+    }
+
+    #[test]
+    fn key_update_makes_old_records_unreadable() {
+        let traffic =
+            TrafficSecret::from_secret(crate::crypto_provider::default_provider(), [5u8; 32])
+                .expect("traffic");
+        let mut sender = RecordKeys::from_traffic(&traffic).expect("keys");
+        let record = sender
+            .encrypt(ContentType::ApplicationData, b"before update")
+            .expect("encrypt");
+        let next = traffic
+            .next(crate::crypto_provider::default_provider())
+            .expect("next secret");
+        let mut receiver = RecordKeys::from_traffic(&next).expect("new keys");
         assert!(receiver.decrypt(&record).is_err());
     }
 }

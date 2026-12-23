@@ -42,8 +42,16 @@ pub struct ClientOptions {
     pub password: Option<String>,
     /// Optional `application_name` startup parameter.
     pub application_name: Option<String>,
+    /// Optional `replication` startup parameter, such as `database`.
+    pub replication: Option<String>,
     /// Limit for establishing the connection and completing startup.
     pub connect_timeout: Option<Duration>,
+    /// Request TCP keepalive.
+    ///
+    /// The standard library exposes no portable `SO_KEEPALIVE` setter and this
+    /// crate has no socket-extension dependency, so the flag is carried in the
+    /// options but is not applied to the socket.
+    pub keepalive: bool,
     /// TLS negotiation and verification mode.
     pub sslmode: SslMode,
     /// PEM CA bundle used to authenticate the server certificate.
@@ -68,7 +76,9 @@ impl Default for ClientOptions {
             database: None,
             password: None,
             application_name: None,
+            replication: None,
             connect_timeout: None,
+            keepalive: false,
             sslmode: SslMode::Prefer,
             sslrootcert: None,
             sslcert: None,
@@ -116,9 +126,21 @@ impl ClientOptions {
         self
     }
 
+    /// Sets the `replication` startup parameter.
+    pub fn with_replication(mut self, mode: impl Into<String>) -> Self {
+        self.replication = Some(mode.into());
+        self
+    }
+
     /// Sets the connection timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Requests TCP keepalive.
+    pub fn with_keepalive(mut self, keepalive: bool) -> Self {
+        self.keepalive = keepalive;
         self
     }
 
@@ -150,12 +172,11 @@ impl ClientOptions {
 /// Best-effort libpq-style default user: `PGUSER`, then the OS user.
 fn default_user() -> String {
     for name in ["PGUSER", "USER", "USERNAME"] {
-        if let Some(value) = std::env::var_os(name) {
-            if let Some(value) = value.to_str() {
-                if !value.is_empty() {
-                    return value.to_owned();
-                }
-            }
+        if let Some(value) = std::env::var_os(name)
+            && let Some(value) = value.to_str()
+            && !value.is_empty()
+        {
+            return value.to_owned();
         }
     }
     "postgres".to_owned()
@@ -181,6 +202,7 @@ mod tests {
             .with_database("app")
             .with_application_name("tests")
             .with_connect_timeout(Duration::from_secs(5))
+            .with_keepalive(true)
             .with_sslmode(SslMode::VerifyFull)
             .with_sslrootcert("/tmp/root.pem")
             .with_sslcert("/tmp/client.pem")
@@ -192,6 +214,7 @@ mod tests {
         assert_eq!(options.database.as_deref(), Some("app"));
         assert_eq!(options.application_name.as_deref(), Some("tests"));
         assert_eq!(options.connect_timeout, Some(Duration::from_secs(5)));
+        assert!(options.keepalive);
         assert_eq!(options.sslmode, SslMode::VerifyFull);
         assert_eq!(
             options.sslrootcert.as_deref(),

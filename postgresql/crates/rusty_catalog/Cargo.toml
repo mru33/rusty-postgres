@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "In-memory catalog and bootstrap definitions for Rusty PostgreSQL."
+description = "System catalog, bootstrap definitions and durable catalog store for Rusty PostgreSQL."
 
 [dependencies]
+rusty_heap = { path = "../rusty_heap" }
+rusty_mvcc = { path = "../rusty_mvcc" }
+rusty_storage = { path = "../rusty_storage" }
 rusty_types = { path = "../rusty_types" }

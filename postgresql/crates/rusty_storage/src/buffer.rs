@@ -4,19 +4,26 @@
 //! to stay resident pins it; the clock sweep only reuses slots with a pin count
 //! of zero, giving recently used pages a second chance via a usage counter.
 //!
-//! Synchronisation uses [`Latch`](crate::latch::Latch), an atomic
-//! reader/writer latch with a writer-preferring fairness policy. The public API
-//! is the same as with the previous mutex-based pool.
+//! [`BufferPool`] is split into a power-of-two number of shards. Each shard has
+//! its own slots, [`Latch`](crate::latch::Latch), clock hand, write-back queue
+//! and counters, so unrelated relations rarely contend on the same lock. A
+//! tag's shard is selected by hashing its relation id, so every page of one
+//! relation lands in the same shard while different relations spread across
+//! the pool. Cross-shard operations such as flush, checkpoint and statistics
+//! gather the per-shard results one shard at a time, never holding two shard
+//! latches.
 //!
 //! Dirty pages are never silently dropped. When the sweep evicts a dirty
-//! buffer it moves it to a write-back queue, and [`BufferPool::flush`] sends
-//! both resident dirty pages and queued pages to a caller-supplied writer.
-//! With a [`WalWriterHandle`] installed, every dirty page is preceded by a
-//! durable WAL record (or a flushed registered LSN), so the write-ahead rule
-//! holds even across a crash.
+//! buffer it moves it to that shard's write-back queue, and
+//! [`BufferPool::flush`] sends both resident dirty pages and queued pages to a
+//! caller-supplied writer. With a [`WalWriterHandle`] installed, every dirty
+//! page is preceded by a durable WAL record (or a flushed registered LSN), so
+//! the write-ahead rule holds even across a crash.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::error::StorageError;
 use crate::failpoint::{Failpoint, FailpointKind};
@@ -27,15 +34,31 @@ use crate::wal::WalWriterHandle;
 /// Number of clock-sweep "second chances" a buffer gets after use.
 pub const USAGE_MAX: u32 = 5;
 
+/// How long a buffer request waits for a pinned buffer to be released.
+const BUFFER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Identifies a slot inside a [`BufferPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BufferId(usize);
+pub struct BufferId {
+    shard: usize,
+    slot: usize,
+}
 
 impl BufferId {
-    /// Returns the slot index.
+    fn new(shard: usize, slot: usize) -> Self {
+        Self { shard, slot }
+    }
+
+    /// Returns the slot index inside the shard.
     #[must_use]
     pub fn index(self) -> usize {
-        self.0
+        self.slot
+    }
+
+    /// Returns the shard that owns this buffer.
+    #[must_use]
+    pub fn shard_index(self) -> usize {
+        self.shard
     }
 }
 
@@ -69,14 +92,82 @@ pub struct BufferStats {
     pub writes: u64,
 }
 
+impl BufferStats {
+    fn add(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.evictions += other.evictions;
+        self.writes += other.writes;
+    }
+}
+
+/// Options controlling buffer-pool memory behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferPoolConfig {
+    /// Ask the kernel to back the pool memory with huge pages.
+    pub huge_pages: bool,
+    /// Ask the kernel to fault the pool memory in ahead of first use.
+    pub prefault: bool,
+}
+
+/// Result of one memory-advice request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryAdviceOutcome {
+    /// The caller did not request this advice.
+    #[default]
+    NotRequested,
+    /// The kernel accepted the advice.
+    Applied,
+    /// The pool memory is not an mmap region, so the advice cannot be applied.
+    Unsupported,
+    /// The kernel rejected the advice; the pool keeps its normal allocation.
+    Failed,
+}
+
+/// Per-pool memory-advice results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryAdviceReport {
+    /// Huge-page request outcome.
+    pub huge_pages: MemoryAdviceOutcome,
+    /// Prefault request outcome.
+    pub prefault: MemoryAdviceOutcome,
+}
+
+fn apply_memory_advice(
+    config: BufferPoolConfig,
+    region: Option<&rusty_sys::Mmap>,
+) -> MemoryAdviceReport {
+    fn one(
+        requested: bool,
+        region: Option<&rusty_sys::Mmap>,
+        advice: rusty_sys::MemoryAdvice,
+    ) -> MemoryAdviceOutcome {
+        if !requested {
+            return MemoryAdviceOutcome::NotRequested;
+        }
+        match region {
+            Some(region) => match rusty_sys::madvise(region, advice) {
+                Ok(()) => MemoryAdviceOutcome::Applied,
+                Err(_) => MemoryAdviceOutcome::Failed,
+            },
+            None => MemoryAdviceOutcome::Unsupported,
+        }
+    }
+    MemoryAdviceReport {
+        huge_pages: one(config.huge_pages, region, rusty_sys::MemoryAdvice::HugePage),
+        prefault: one(config.prefault, region, rusty_sys::MemoryAdvice::WillNeed),
+    }
+}
+
 #[derive(Debug)]
 struct BufferSlot {
     tag: Option<BufferTag>,
     page: Page,
     usage_count: u32,
-    pin_count: u32,
+    pin_count: AtomicU32,
     dirty: bool,
     lsn: u64,
+    version: u64,
 }
 
 #[derive(Debug)]
@@ -87,18 +178,36 @@ struct WritebackEntry {
 }
 
 #[derive(Debug)]
-struct PoolInner {
+struct ShardInner {
     slots: Vec<BufferSlot>,
     index: HashMap<BufferTag, usize>,
     clock_hand: usize,
     writeback: VecDeque<WritebackEntry>,
     stats: BufferStats,
-    wal: Option<WalWriterHandle>,
-    failpoint: Option<Arc<dyn Failpoint>>,
-    last_checkpoint: Option<Checkpoint>,
 }
 
-impl PoolInner {
+impl ShardInner {
+    fn new(capacity: usize) -> Self {
+        let slots = (0..capacity)
+            .map(|_| BufferSlot {
+                tag: None,
+                page: Page::new(),
+                usage_count: 0,
+                pin_count: AtomicU32::new(0),
+                dirty: false,
+                lsn: 0,
+                version: 0,
+            })
+            .collect();
+        Self {
+            slots,
+            index: HashMap::new(),
+            clock_hand: 0,
+            writeback: VecDeque::new(),
+            stats: BufferStats::default(),
+        }
+    }
+
     /// Chooses a victim slot, queueing its page for write-back if dirty.
     fn evict_one(&mut self) -> Result<usize, StorageError> {
         let capacity = self.slots.len();
@@ -111,7 +220,7 @@ impl PoolInner {
             self.clock_hand = (self.clock_hand + 1) % capacity;
 
             let slot = &mut self.slots[index];
-            if slot.pin_count > 0 {
+            if slot.pin_count.load(Ordering::SeqCst) > 0 {
                 continue;
             }
             if slot.usage_count > 0 {
@@ -140,6 +249,16 @@ impl PoolInner {
     }
 }
 
+/// One independently latched shard.
+///
+/// The 64-byte alignment and padding keep neighbouring shards' latch words and
+/// counters on separate cache lines.
+#[repr(align(64))]
+#[derive(Debug)]
+struct Shard {
+    inner: Latch<ShardInner>,
+}
+
 /// Result of a [`BufferPool::checkpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -154,72 +273,104 @@ pub struct Checkpoint {
 /// A fixed-capacity cache of pages.
 #[derive(Debug)]
 pub struct BufferPool {
-    inner: Latch<PoolInner>,
+    shards: Vec<Shard>,
+    shard_mask: usize,
     capacity: usize,
+    config: BufferPoolConfig,
+    memory_advice: MemoryAdviceReport,
+    wal: Option<WalWriterHandle>,
+    failpoint: Latch<Option<Arc<dyn Failpoint>>>,
+    last_checkpoint: Latch<Option<Checkpoint>>,
 }
 
 impl BufferPool {
-    /// Creates a pool with `capacity` buffers.
+    /// Creates a pool with `capacity` buffers and the default configuration.
     ///
     /// A capacity of zero is allowed; every [`read`](Self::read) then fails
     /// with [`StorageError::OutOfBuffers`].
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        let slots = (0..capacity)
-            .map(|_| BufferSlot {
-                tag: None,
-                page: Page::new(),
-                usage_count: 0,
-                pin_count: 0,
-                dirty: false,
-                lsn: 0,
+        Self::with_config(capacity, BufferPoolConfig::default())
+    }
+
+    /// Creates a pool with `capacity` buffers and explicit memory options.
+    ///
+    /// The pool is split into `capacity.next_power_of_two()` shards. Slots are
+    /// shared evenly. A pool of one or two buffers keeps that many slots in
+    /// every shard so the clock sweep still has a full window; larger pools
+    /// divide their capacity, and every shard receives at least one slot.
+    #[must_use]
+    pub fn with_config(capacity: usize, config: BufferPoolConfig) -> Self {
+        let shard_count = capacity.next_power_of_two();
+        let mut slot_counts = vec![0usize; shard_count];
+        if capacity > 0 {
+            let floor = if capacity <= 2 { capacity } else { 1 };
+            for count in &mut slot_counts {
+                *count = (capacity / shard_count).max(floor);
+            }
+            let assigned: usize = slot_counts.iter().sum();
+            let mut extra = capacity.saturating_sub(assigned);
+            for count in &mut slot_counts {
+                if extra == 0 {
+                    break;
+                }
+                *count += 1;
+                extra -= 1;
+            }
+        }
+        let shards = slot_counts
+            .into_iter()
+            .map(|slots| Shard {
+                inner: Latch::new(ShardInner::new(slots)),
             })
             .collect();
+        let memory_advice = apply_memory_advice(config, None);
         Self {
-            inner: Latch::new(PoolInner {
-                slots,
-                index: HashMap::new(),
-                clock_hand: 0,
-                writeback: VecDeque::new(),
-                stats: BufferStats::default(),
-                wal: None,
-                failpoint: None,
-                last_checkpoint: None,
-            }),
+            shards,
+            shard_mask: shard_count - 1,
             capacity,
+            config,
+            memory_advice,
+            wal: None,
+            failpoint: Latch::new(None),
+            last_checkpoint: Latch::new(None),
         }
     }
 
     /// Installs a WAL handle used to enforce the write-ahead rule.
     #[must_use]
-    pub fn with_wal(self, wal: WalWriterHandle) -> Self {
-        self.inner.write().wal = Some(wal);
+    pub fn with_wal(mut self, wal: WalWriterHandle) -> Self {
+        self.wal = Some(wal);
         self
     }
 
     /// Installs or clears the crash-simulation hook.
     pub fn set_failpoint(&self, failpoint: Option<Arc<dyn Failpoint>>) {
-        self.inner.write().failpoint = failpoint;
+        *self.failpoint.write() = failpoint;
+    }
+
+    /// Returns the pool configuration.
+    #[must_use]
+    pub fn config(&self) -> BufferPoolConfig {
+        self.config
+    }
+
+    /// Returns the memory-advice results recorded at construction.
+    #[must_use]
+    pub fn memory_advice(&self) -> MemoryAdviceReport {
+        self.memory_advice
     }
 
     /// Returns the durable WAL LSN, or zero without a WAL.
     #[must_use]
     pub fn wal_durable_lsn(&self) -> u64 {
-        self.inner
-            .read()
-            .wal
-            .as_ref()
-            .map_or(0, WalWriterHandle::durable_lsn)
+        self.wal.as_ref().map_or(0, WalWriterHandle::durable_lsn)
     }
 
     /// Returns the last recorded checkpoint.
     #[must_use]
     pub fn last_checkpoint(&self) -> Option<Checkpoint> {
-        self.inner.read().last_checkpoint
-    }
-
-    fn lock(&self) -> LatchWriteGuard<'_, PoolInner> {
-        self.inner.write()
+        *self.last_checkpoint.read()
     }
 
     /// Returns the configured capacity.
@@ -228,78 +379,144 @@ impl BufferPool {
         self.capacity
     }
 
+    /// Returns the number of shards.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    fn shard_for(&self, tag: BufferTag) -> usize {
+        let mut hash = u64::from(tag.rel).wrapping_mul(0x9E37_79B1_85EB_CA87);
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        hash ^= hash >> 33;
+        (hash as usize) & self.shard_mask
+    }
+
+    fn lock_shard(&self, shard: usize) -> LatchWriteGuard<'_, ShardInner> {
+        self.shards[shard].inner.write()
+    }
+
+    fn buffer(&self, id: BufferId) -> Result<LatchWriteGuard<'_, ShardInner>, StorageError> {
+        let shard = self.shards.get(id.shard).ok_or_else(|| {
+            StorageError::Corrupt(format!("buffer shard {} is out of range", id.shard))
+        })?;
+        let inner = shard.inner.write();
+        if id.slot >= inner.slots.len() {
+            return Err(StorageError::Corrupt(format!(
+                "buffer slot {} is out of range in shard {}",
+                id.slot, id.shard
+            )));
+        }
+        Ok(inner)
+    }
+
     /// Returns the number of slots currently holding a page.
     #[must_use]
     pub fn resident_count(&self) -> usize {
-        self.lock().index.len()
+        self.shards
+            .iter()
+            .map(|shard| shard.inner.read().index.len())
+            .sum()
     }
 
-    /// Returns the number of dirty pages waiting in the write-back queue.
+    /// Returns the number of dirty pages waiting in write-back queues.
     #[must_use]
     pub fn writeback_len(&self) -> usize {
-        self.lock().writeback.len()
+        self.shards
+            .iter()
+            .map(|shard| shard.inner.read().writeback.len())
+            .sum()
     }
 
-    /// Returns a snapshot of the pool counters.
+    /// Returns a snapshot of the pool counters summed over every shard.
     #[must_use]
     pub fn stats(&self) -> BufferStats {
-        self.lock().stats
+        let mut total = BufferStats::default();
+        for shard in &self.shards {
+            total.add(shard.inner.read().stats);
+        }
+        total
     }
 
     /// Returns `true` when `tag` is resident.
     #[must_use]
     pub fn contains(&self, tag: BufferTag) -> bool {
-        self.lock().index.contains_key(&tag)
+        let shard = self.shard_for(tag);
+        self.shards[shard].inner.read().index.contains_key(&tag)
     }
 
     /// Reads `tag` through the cache, calling `loader` on a miss.
     ///
     /// The returned buffer is **pinned**; the caller must call
-    /// [`unpin`](Self::unpin) when finished. `loader` runs without the pool lock
-    /// held and must not re-enter the pool.
+    /// [`unpin`](Self::unpin) when finished. `loader` runs without the shard
+    /// latch held and must not re-enter the pool.
     ///
     /// # Errors
     ///
     /// Returns the loader's error, or [`StorageError::OutOfBuffers`] when every
-    /// buffer is pinned.
+    /// buffer in the tag's shard is pinned.
     pub fn read<F>(&self, tag: BufferTag, loader: F) -> Result<BufferId, StorageError>
     where
         F: FnOnce(BufferTag) -> Result<Page, StorageError>,
     {
+        let shard = self.shard_for(tag);
         {
-            let mut inner = self.lock();
+            let mut inner = self.lock_shard(shard);
             if let Some(&index) = inner.index.get(&tag) {
                 inner.slots[index].usage_count = USAGE_MAX;
-                inner.slots[index].pin_count += 1;
+                inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
                 inner.stats.hits += 1;
-                return Ok(BufferId(index));
+                return Ok(BufferId::new(shard, index));
             }
             inner.stats.misses += 1;
         }
 
         let page = loader(tag)?;
+        let lsn = page.lsn();
 
-        let mut inner = self.lock();
+        let mut inner = self.lock_shard(shard);
         if let Some(&index) = inner.index.get(&tag) {
-            // Another caller loaded the same page while we were outside the
-            // lock; use theirs and discard ours.
             inner.slots[index].usage_count = USAGE_MAX;
-            inner.slots[index].pin_count += 1;
+            inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
             inner.stats.hits += 1;
-            return Ok(BufferId(index));
+            return Ok(BufferId::new(shard, index));
         }
-        let index = inner.evict_one()?;
-        {
-            let slot = &mut inner.slots[index];
-            slot.tag = Some(tag);
-            slot.page = page;
-            slot.usage_count = USAGE_MAX;
-            slot.pin_count = 1;
-            slot.dirty = false;
-            slot.lsn = slot.page.lsn();
+        drop(inner);
+
+        let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
+        loop {
+            let mut inner = self.lock_shard(shard);
+            if let Some(&index) = inner.index.get(&tag) {
+                inner.slots[index].usage_count = USAGE_MAX;
+                inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
+                inner.stats.hits += 1;
+                return Ok(BufferId::new(shard, index));
+            }
+            match inner.evict_one() {
+                Ok(index) => {
+                    {
+                        let slot = &mut inner.slots[index];
+                        slot.tag = Some(tag);
+                        slot.page = page;
+                        slot.usage_count = USAGE_MAX;
+                        slot.pin_count.store(1, Ordering::SeqCst);
+                        slot.dirty = false;
+                        slot.lsn = lsn;
+                        slot.version = slot.version.wrapping_add(1);
+                    }
+                    inner.index.insert(tag, index);
+                    return Ok(BufferId::new(shard, index));
+                }
+                Err(StorageError::OutOfBuffers) => {}
+                Err(err) => return Err(err),
+            }
+            drop(inner);
+            if Instant::now() >= deadline {
+                return Err(StorageError::OutOfBuffers);
+            }
+            std::thread::yield_now();
         }
-        inner.index.insert(tag, index);
-        Ok(BufferId(index))
     }
 
     /// Stores `page` for `tag`, marking the buffer dirty.
@@ -309,31 +526,48 @@ impl BufferPool {
     /// # Errors
     ///
     /// Returns [`StorageError::OutOfBuffers`] when a new buffer is needed and
-    /// every buffer is pinned.
+    /// every buffer in the tag's shard is pinned.
     pub fn write(&self, tag: BufferTag, page: Page) -> Result<BufferId, StorageError> {
-        let mut inner = self.lock();
-        inner.stats.writes += 1;
-        if let Some(&index) = inner.index.get(&tag) {
-            let slot = &mut inner.slots[index];
-            slot.page = page;
-            slot.dirty = true;
-            slot.usage_count = USAGE_MAX;
-            slot.pin_count += 1;
-            slot.lsn = slot.page.lsn();
-            return Ok(BufferId(index));
+        let shard = self.shard_for(tag);
+        let page_lsn = page.lsn();
+        self.lock_shard(shard).stats.writes += 1;
+        let deadline = Instant::now() + BUFFER_WAIT_TIMEOUT;
+        loop {
+            let mut inner = self.lock_shard(shard);
+            if let Some(&index) = inner.index.get(&tag) {
+                let slot = &mut inner.slots[index];
+                slot.page = page;
+                slot.dirty = true;
+                slot.usage_count = USAGE_MAX;
+                slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                slot.lsn = page_lsn;
+                slot.version = slot.version.wrapping_add(1);
+                return Ok(BufferId::new(shard, index));
+            }
+            match inner.evict_one() {
+                Ok(index) => {
+                    {
+                        let slot = &mut inner.slots[index];
+                        slot.tag = Some(tag);
+                        slot.page = page;
+                        slot.usage_count = USAGE_MAX;
+                        slot.pin_count.store(1, Ordering::SeqCst);
+                        slot.dirty = true;
+                        slot.lsn = page_lsn;
+                        slot.version = slot.version.wrapping_add(1);
+                    }
+                    inner.index.insert(tag, index);
+                    return Ok(BufferId::new(shard, index));
+                }
+                Err(StorageError::OutOfBuffers) => {}
+                Err(err) => return Err(err),
+            }
+            drop(inner);
+            if Instant::now() >= deadline {
+                return Err(StorageError::OutOfBuffers);
+            }
+            std::thread::yield_now();
         }
-        let index = inner.evict_one()?;
-        {
-            let slot = &mut inner.slots[index];
-            slot.tag = Some(tag);
-            slot.page = page;
-            slot.usage_count = USAGE_MAX;
-            slot.pin_count = 1;
-            slot.dirty = true;
-            slot.lsn = slot.page.lsn();
-        }
-        inner.index.insert(tag, index);
-        Ok(BufferId(index))
     }
 
     /// Marks a resident buffer dirty and records the WAL LSN that must be
@@ -346,7 +580,8 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] when `tag` is not resident.
     pub fn register_dirty(&self, tag: BufferTag, lsn: u64) -> Result<BufferId, StorageError> {
-        let mut inner = self.lock();
+        let shard = self.shard_for(tag);
+        let mut inner = self.lock_shard(shard);
         let index = *inner.index.get(&tag).ok_or_else(|| {
             StorageError::Corrupt(format!(
                 "cannot register a WAL record for non-resident tag {tag:?}"
@@ -359,18 +594,8 @@ impl BufferPool {
             slot.page.set_lsn(lsn);
         }
         slot.usage_count = USAGE_MAX;
-        Ok(BufferId(index))
-    }
-
-    fn slot(&self, id: BufferId) -> Result<(), StorageError> {
-        if id.0 < self.capacity {
-            Ok(())
-        } else {
-            Err(StorageError::Corrupt(format!(
-                "buffer id {} is out of range",
-                id.0
-            )))
-        }
+        slot.version = slot.version.wrapping_add(1);
+        Ok(BufferId::new(shard, index))
     }
 
     /// Pins a buffer, preventing the clock sweep from reusing it.
@@ -379,11 +604,9 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn pin(&self, id: BufferId) -> Result<(), StorageError> {
-        self.slot(id)?;
-        let mut inner = self.lock();
-        let slot = &mut inner.slots[id.0];
-        slot.pin_count = slot.pin_count.saturating_add(1);
-        slot.usage_count = USAGE_MAX;
+        let inner = self.buffer(id)?;
+        let slot = &inner.slots[id.slot];
+        slot.pin_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -394,16 +617,14 @@ impl BufferPool {
     /// Returns [`StorageError::Corrupt`] for an out-of-range id or when the
     /// buffer has no pin to release.
     pub fn unpin(&self, id: BufferId) -> Result<(), StorageError> {
-        self.slot(id)?;
-        let mut inner = self.lock();
-        let slot = &mut inner.slots[id.0];
-        if slot.pin_count == 0 {
+        let inner = self.buffer(id)?;
+        let slot = &inner.slots[id.slot];
+        if !release_pin(&slot.pin_count) {
             return Err(StorageError::Corrupt(format!(
                 "buffer {} is not pinned",
-                id.0
+                id.slot
             )));
         }
-        slot.pin_count -= 1;
         Ok(())
     }
 
@@ -413,8 +634,8 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn pin_count(&self, id: BufferId) -> Result<u32, StorageError> {
-        self.slot(id)?;
-        Ok(self.lock().slots[id.0].pin_count)
+        let inner = self.buffer(id)?;
+        Ok(inner.slots[id.slot].pin_count.load(Ordering::SeqCst))
     }
 
     /// Returns the clock-sweep usage count of a buffer.
@@ -423,8 +644,8 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn usage_count(&self, id: BufferId) -> Result<u32, StorageError> {
-        self.slot(id)?;
-        Ok(self.lock().slots[id.0].usage_count)
+        let inner = self.buffer(id)?;
+        Ok(inner.slots[id.slot].usage_count)
     }
 
     /// Returns whether a buffer is dirty.
@@ -433,8 +654,8 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn is_dirty(&self, id: BufferId) -> Result<bool, StorageError> {
-        self.slot(id)?;
-        Ok(self.lock().slots[id.0].dirty)
+        let inner = self.buffer(id)?;
+        Ok(inner.slots[id.slot].dirty)
     }
 
     /// Marks a buffer dirty.
@@ -443,8 +664,10 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn mark_dirty(&self, id: BufferId) -> Result<(), StorageError> {
-        self.slot(id)?;
-        self.lock().slots[id.0].dirty = true;
+        let mut inner = self.buffer(id)?;
+        let slot = &mut inner.slots[id.slot];
+        slot.dirty = true;
+        slot.version = slot.version.wrapping_add(1);
         Ok(())
     }
 
@@ -454,11 +677,11 @@ impl BufferPool {
     ///
     /// Returns [`StorageError::Corrupt`] for an out-of-range id.
     pub fn page(&self, id: BufferId) -> Result<Page, StorageError> {
-        self.slot(id)?;
-        Ok(self.lock().slots[id.0].page.clone())
+        let inner = self.buffer(id)?;
+        Ok(inner.slots[id.slot].page.clone())
     }
 
-    /// Runs `f` on a buffer's page while the pool lock is held.
+    /// Runs `f` on a buffer's page while the shard latch is held.
     ///
     /// # Errors
     ///
@@ -468,9 +691,8 @@ impl BufferPool {
         id: BufferId,
         f: impl FnOnce(&Page) -> R,
     ) -> Result<R, StorageError> {
-        self.slot(id)?;
-        let inner = self.lock();
-        Ok(f(&inner.slots[id.0].page))
+        let inner = self.buffer(id)?;
+        Ok(f(&inner.slots[id.slot].page))
     }
 
     /// Writes back every dirty buffer and queued page through `writer`.
@@ -480,20 +702,25 @@ impl BufferPool {
     /// final order of versions for a tag.
     ///
     /// With a WAL installed, each page's registered LSN (or a freshly appended
-    /// full-page image) is flushed before `writer` runs. `writer` runs with the
-    /// pool latch held and must not re-enter the pool. Returns the number of
-    /// pages written.
+    /// full-page image) is flushed before `writer` runs. `writer` runs without
+    /// the shard latch held, while the page being written stays pinned.
+    /// Returns the number of pages written.
     ///
     /// # Errors
     ///
     /// Propagates the writer's or WAL's error. Pages that were not written stay
     /// dirty (or queued) so a later flush can retry them.
-    pub fn flush<F>(&self, writer: F) -> Result<usize, StorageError>
+    pub fn flush<F>(&self, mut writer: F) -> Result<usize, StorageError>
     where
         F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
     {
-        let mut inner = self.lock();
-        Self::flush_inner(&mut inner, writer)
+        let wal = self.wal.as_ref();
+        let failpoint = self.failpoint.read().clone();
+        let mut flushed = 0;
+        for shard in 0..self.shards.len() {
+            flushed += self.flush_shard(shard, &mut writer, wal, failpoint.as_deref())?;
+        }
+        Ok(flushed)
     }
 
     /// Flushes every dirty buffer, then records the redo LSN.
@@ -505,73 +732,26 @@ impl BufferPool {
     /// # Errors
     ///
     /// Propagates the writer's, WAL's or failpoint's error.
-    pub fn checkpoint<F>(&self, writer: F) -> Result<Checkpoint, StorageError>
+    pub fn checkpoint<F>(&self, mut writer: F) -> Result<Checkpoint, StorageError>
     where
         F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
     {
-        let mut inner = self.lock();
-        let redo_lsn = inner.wal.as_ref().map_or(0, WalWriterHandle::durable_lsn);
-        let flushed = Self::flush_inner(&mut inner, writer)?;
-        hit_failpoint(inner.failpoint.as_deref(), FailpointKind::DuringFsync)?;
-        let end_lsn = inner.wal.as_ref().map_or(0, WalWriterHandle::durable_lsn);
+        let redo_lsn = self.wal_durable_lsn();
+        let wal = self.wal.as_ref();
+        let failpoint = self.failpoint.read().clone();
+        let mut flushed = 0;
+        for shard in 0..self.shards.len() {
+            flushed += self.flush_shard(shard, &mut writer, wal, failpoint.as_deref())?;
+        }
+        hit_failpoint(failpoint.as_deref(), FailpointKind::DuringFsync)?;
+        let end_lsn = self.wal_durable_lsn();
         let checkpoint = Checkpoint {
             redo_lsn,
             end_lsn,
             flushed,
         };
-        inner.last_checkpoint = Some(checkpoint);
+        *self.last_checkpoint.write() = Some(checkpoint);
         Ok(checkpoint)
-    }
-
-    fn flush_inner<F>(inner: &mut PoolInner, mut writer: F) -> Result<usize, StorageError>
-    where
-        F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
-    {
-        let wal = inner.wal.clone();
-        let failpoint = inner.failpoint.clone();
-        let wal_ref = wal.as_ref();
-        let failpoint_ref = failpoint.as_deref();
-        let mut flushed = 0;
-
-        while let Some(mut entry) = inner.writeback.pop_front() {
-            if let Err(err) = prepare_wal(
-                wal_ref,
-                failpoint_ref,
-                entry.tag,
-                &mut entry.page,
-                &mut entry.lsn,
-            ) {
-                inner.writeback.push_front(entry);
-                return Err(err);
-            }
-            if let Err(err) = hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite) {
-                inner.writeback.push_front(entry);
-                return Err(err);
-            }
-            match writer(entry.tag, &entry.page) {
-                Ok(()) => flushed += 1,
-                Err(err) => {
-                    inner.writeback.push_front(entry);
-                    return Err(err);
-                }
-            }
-        }
-
-        for index in 0..inner.slots.len() {
-            let slot = &mut inner.slots[index];
-            let Some(tag) = slot.tag else {
-                continue;
-            };
-            if !slot.dirty {
-                continue;
-            }
-            prepare_wal(wal_ref, failpoint_ref, tag, &mut slot.page, &mut slot.lsn)?;
-            hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite)?;
-            writer(tag, &slot.page)?;
-            slot.dirty = false;
-            flushed += 1;
-        }
-        Ok(flushed)
     }
 
     /// Writes back one tag if it is dirty or queued.
@@ -586,44 +766,198 @@ impl BufferPool {
     where
         F: FnOnce(BufferTag, &Page) -> Result<(), StorageError>,
     {
-        let mut inner = self.lock();
-        let wal = inner.wal.clone();
-        let failpoint = inner.failpoint.clone();
-        let wal_ref = wal.as_ref();
-        let failpoint_ref = failpoint.as_deref();
-        if let Some(&index) = inner.index.get(&tag) {
-            let slot = &mut inner.slots[index];
-            if !slot.dirty {
-                return Ok(false);
+        let shard = self.shard_for(tag);
+        let wal = self.wal.as_ref();
+        let failpoint = self.failpoint.read().clone();
+        let mut writer = Some(writer);
+
+        let resident = {
+            let inner = self.lock_shard(shard);
+            match inner.index.get(&tag).copied() {
+                Some(index) if inner.slots[index].dirty => {
+                    inner.slots[index].pin_count.fetch_add(1, Ordering::SeqCst);
+                    let slot = &inner.slots[index];
+                    Some((index, slot.page.clone(), slot.lsn, slot.version))
+                }
+                Some(_) => return Ok(false),
+                None => None,
             }
-            prepare_wal(wal_ref, failpoint_ref, tag, &mut slot.page, &mut slot.lsn)?;
-            hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite)?;
-            writer(tag, &slot.page)?;
-            slot.dirty = false;
-            return Ok(true);
+        };
+
+        if let Some((index, mut page, mut lsn, version)) = resident {
+            let guard = PinnedBuffer {
+                pool: self,
+                shard,
+                slot: index,
+            };
+            let result = (|| {
+                prepare_wal(wal, failpoint.as_deref(), tag, &mut page, &mut lsn)?;
+                hit_failpoint(failpoint.as_deref(), FailpointKind::DuringDataWrite)?;
+                writer.take().expect("the writer is called once")(tag, &page)?;
+                Ok(())
+            })();
+            drop(guard);
+            if result.is_ok() {
+                let mut inner = self.lock_shard(shard);
+                let slot = &mut inner.slots[index];
+                if slot.tag == Some(tag) && slot.version == version {
+                    slot.dirty = false;
+                    slot.lsn = lsn;
+                    if slot.page.lsn() < lsn {
+                        slot.page.set_lsn(lsn);
+                    }
+                }
+            }
+            return result.map(|()| true);
         }
-        if let Some(position) = inner.writeback.iter().position(|entry| entry.tag == tag) {
-            let mut entry = inner
+
+        let queued = {
+            let mut inner = self.lock_shard(shard);
+            inner
                 .writeback
-                .remove(position)
-                .expect("the position came from the queue");
-            if let Err(err) =
-                prepare_wal(wal_ref, failpoint_ref, tag, &mut entry.page, &mut entry.lsn)
-            {
-                inner.writeback.insert(position, entry);
-                return Err(err);
-            }
-            if let Err(err) = hit_failpoint(failpoint_ref, FailpointKind::DuringDataWrite) {
-                inner.writeback.insert(position, entry);
-                return Err(err);
-            }
-            if let Err(err) = writer(tag, &entry.page) {
-                inner.writeback.insert(position, entry);
-                return Err(err);
-            }
-            return Ok(true);
+                .iter()
+                .position(|entry| entry.tag == tag)
+                .map(|position| {
+                    (
+                        position,
+                        inner
+                            .writeback
+                            .remove(position)
+                            .expect("the position came from the queue"),
+                    )
+                })
+        };
+        let Some((position, mut entry)) = queued else {
+            return Ok(false);
+        };
+        let result = (|| {
+            prepare_wal(
+                wal,
+                failpoint.as_deref(),
+                tag,
+                &mut entry.page,
+                &mut entry.lsn,
+            )?;
+            hit_failpoint(failpoint.as_deref(), FailpointKind::DuringDataWrite)?;
+            writer.take().expect("the writer is called once")(tag, &entry.page)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.lock_shard(shard).writeback.insert(position, entry);
         }
-        Ok(false)
+        result.map(|()| true)
+    }
+
+    fn flush_shard<F>(
+        &self,
+        shard: usize,
+        writer: &mut F,
+        wal: Option<&WalWriterHandle>,
+        failpoint: Option<&dyn Failpoint>,
+    ) -> Result<usize, StorageError>
+    where
+        F: FnMut(BufferTag, &Page) -> Result<(), StorageError>,
+    {
+        let mut flushed = 0;
+
+        let queued = self.lock_shard(shard).writeback.len();
+        for _ in 0..queued {
+            let entry = self.lock_shard(shard).writeback.pop_front();
+            let Some(mut entry) = entry else {
+                break;
+            };
+            if let Err(err) =
+                prepare_wal(wal, failpoint, entry.tag, &mut entry.page, &mut entry.lsn)
+            {
+                self.lock_shard(shard).writeback.push_front(entry);
+                return Err(err);
+            }
+            if let Err(err) = hit_failpoint(failpoint, FailpointKind::DuringDataWrite) {
+                self.lock_shard(shard).writeback.push_front(entry);
+                return Err(err);
+            }
+            if let Err(err) = writer(entry.tag, &entry.page) {
+                self.lock_shard(shard).writeback.push_front(entry);
+                return Err(err);
+            }
+            flushed += 1;
+        }
+
+        let slots = self.shards[shard].inner.read().slots.len();
+        for index in 0..slots {
+            let job = {
+                let mut inner = self.lock_shard(shard);
+                let slot = &mut inner.slots[index];
+                match slot.tag {
+                    Some(tag) if slot.dirty => {
+                        slot.pin_count.fetch_add(1, Ordering::SeqCst);
+                        Some((tag, slot.page.clone(), slot.lsn, slot.version))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((tag, mut page, mut lsn, version)) = job else {
+                continue;
+            };
+            let guard = PinnedBuffer {
+                pool: self,
+                shard,
+                slot: index,
+            };
+            let result: Result<(), StorageError> = (|| {
+                prepare_wal(wal, failpoint, tag, &mut page, &mut lsn)?;
+                hit_failpoint(failpoint, FailpointKind::DuringDataWrite)?;
+                writer(tag, &page)?;
+                Ok(())
+            })();
+            drop(guard);
+            if result.is_ok() {
+                let mut inner = self.lock_shard(shard);
+                let slot = &mut inner.slots[index];
+                if slot.tag == Some(tag) && slot.version == version {
+                    slot.dirty = false;
+                    slot.lsn = lsn;
+                    if slot.page.lsn() < lsn {
+                        slot.page.set_lsn(lsn);
+                    }
+                }
+            }
+            result?;
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+}
+
+/// A pin held for the duration of an in-flight buffer write.
+struct PinnedBuffer<'a> {
+    pool: &'a BufferPool,
+    shard: usize,
+    slot: usize,
+}
+
+impl Drop for PinnedBuffer<'_> {
+    fn drop(&mut self) {
+        let inner = self.pool.shards[self.shard].inner.write();
+        release_pin(&inner.slots[self.slot].pin_count);
+    }
+}
+
+fn release_pin(counter: &AtomicU32) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
     }
 }
 
@@ -655,12 +989,17 @@ fn prepare_wal(
     wal.flush_upto(*lsn)?;
     hit_failpoint(failpoint, FailpointKind::AfterWalFlush)
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{BufferPool, BufferStats, BufferTag, USAGE_MAX};
+    use super::{
+        BufferPool, BufferPoolConfig, BufferStats, BufferTag, MemoryAdviceOutcome, Shard,
+        USAGE_MAX, apply_memory_advice,
+    };
     use crate::error::StorageError;
     use crate::page::Page;
+    use crate::test_support::TempDir;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::os::fd::AsRawFd;
 
     fn tag(block: u32) -> BufferTag {
         BufferTag::new(1, block)
@@ -874,5 +1213,292 @@ mod tests {
         let other = pool.read(tag(1), load).unwrap();
         pool.unpin(other).unwrap();
         assert!(!pool.contains(tag(0)));
+    }
+
+    fn shard_map(pool: &BufferPool, relations: impl IntoIterator<Item = u32>) -> Vec<(u32, usize)> {
+        let mut map = Vec::new();
+        for rel in relations {
+            let id = pool.read(BufferTag::new(rel, 0), load).unwrap();
+            map.push((rel, id.shard_index()));
+            pool.unpin(id).unwrap();
+        }
+        map
+    }
+
+    fn distinct_relations(pool: &BufferPool, count: usize) -> Vec<u32> {
+        let mut seen = BTreeSet::new();
+        let mut chosen = Vec::new();
+        for (rel, shard) in shard_map(pool, 1..=256) {
+            if seen.insert(shard) {
+                chosen.push(rel);
+                if chosen.len() == count {
+                    break;
+                }
+            }
+        }
+        assert_eq!(chosen.len(), count);
+        chosen
+    }
+
+    #[test]
+    fn shard_count_is_next_power_of_two() {
+        assert_eq!(BufferPool::new(0).shard_count(), 1);
+        assert_eq!(BufferPool::new(1).shard_count(), 1);
+        assert_eq!(BufferPool::new(2).shard_count(), 2);
+        assert_eq!(BufferPool::new(3).shard_count(), 4);
+        assert_eq!(BufferPool::new(5).shard_count(), 8);
+        assert_eq!(BufferPool::new(8).shard_count(), 8);
+        assert_eq!(BufferPool::new(9).shard_count(), 16);
+    }
+
+    #[test]
+    fn same_relation_pages_share_a_shard() {
+        let pool = BufferPool::new(8);
+        let first = pool.read(BufferTag::new(1, 0), load).unwrap();
+        let shard = first.shard_index();
+        pool.unpin(first).unwrap();
+        let second = pool.read(BufferTag::new(1, 99), load).unwrap();
+        assert_eq!(shard, second.shard_index());
+        assert!(shard < pool.shard_count());
+        pool.unpin(second).unwrap();
+    }
+
+    #[test]
+    fn different_relations_spread_across_shards() {
+        let pool = BufferPool::new(8);
+        let shards: BTreeSet<_> = shard_map(&pool, 1..=64)
+            .into_iter()
+            .map(|(_, shard)| shard)
+            .collect();
+        assert!(shards.len() > 1, "all relations landed in one shard");
+    }
+
+    #[test]
+    fn per_shard_eviction_is_independent() {
+        let probe = BufferPool::new(8);
+        let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for (rel, shard) in shard_map(&probe, 1..=128) {
+            groups.entry(shard).or_default().push(rel);
+        }
+        let (&shard_a, pair) = groups
+            .iter()
+            .find(|(_, relations)| relations.len() >= 2)
+            .expect("pigeonhole guarantees a shard with two relations");
+        let (ra, rb) = (pair[0], pair[1]);
+        let (_, other) = groups
+            .iter()
+            .find(|(shard, _)| **shard != shard_a)
+            .expect("more than one shard is used");
+        let rc = other[0];
+
+        let pool = BufferPool::new(8);
+        let a = pool.read(BufferTag::new(ra, 0), load).unwrap();
+        pool.unpin(a).unwrap();
+        let c = pool.read(BufferTag::new(rc, 0), load).unwrap();
+        pool.unpin(c).unwrap();
+        assert!(pool.contains(BufferTag::new(ra, 0)));
+        assert!(pool.contains(BufferTag::new(rc, 0)));
+
+        let b = pool.read(BufferTag::new(rb, 0), load).unwrap();
+        pool.unpin(b).unwrap();
+        assert!(pool.contains(BufferTag::new(rb, 0)));
+        assert!(!pool.contains(BufferTag::new(ra, 0)));
+        assert!(pool.contains(BufferTag::new(rc, 0)));
+    }
+
+    #[test]
+    fn flush_gathers_every_shard() {
+        let pool = BufferPool::new(8);
+        for rel in 1..=8 {
+            let id = pool
+                .write(BufferTag::new(rel, 0), dirty_page(u64::from(rel)))
+                .unwrap();
+            pool.unpin(id).unwrap();
+        }
+        let mut seen = BTreeSet::new();
+        let flushed = pool
+            .flush(|tag, page| {
+                seen.insert((tag.rel, page.lsn()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(flushed, 8);
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn stats_sum_across_shards() {
+        let probe = BufferPool::new(8);
+        let relations = distinct_relations(&probe, 3);
+        let pool = BufferPool::new(8);
+        for &rel in &relations {
+            let id = pool.read(BufferTag::new(rel, 0), load).unwrap();
+            pool.unpin(id).unwrap();
+        }
+        let id = pool.read(BufferTag::new(relations[0], 0), load).unwrap();
+        pool.unpin(id).unwrap();
+        let id = pool
+            .write(BufferTag::new(relations[0], 0), dirty_page(5))
+            .unwrap();
+        pool.unpin(id).unwrap();
+
+        let stats = pool.stats();
+        assert_eq!(
+            stats,
+            BufferStats {
+                hits: 1,
+                misses: 3,
+                evictions: 0,
+                writes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn huge_page_fallback_without_mmap() {
+        let config = BufferPoolConfig {
+            huge_pages: true,
+            prefault: true,
+        };
+        let pool = BufferPool::with_config(4, config);
+        assert_eq!(pool.config(), config);
+        assert_eq!(
+            pool.memory_advice().huge_pages,
+            MemoryAdviceOutcome::Unsupported
+        );
+        assert_eq!(
+            pool.memory_advice().prefault,
+            MemoryAdviceOutcome::Unsupported
+        );
+
+        let id = pool.read(tag(0), load).unwrap();
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.resident_count(), 1);
+    }
+
+    #[test]
+    fn huge_page_fallback_keeps_the_pool_usable() {
+        let config = BufferPoolConfig {
+            huge_pages: true,
+            prefault: false,
+        };
+        let pool = BufferPool::with_config(2, config);
+        assert_eq!(
+            pool.memory_advice().huge_pages,
+            MemoryAdviceOutcome::Unsupported
+        );
+        assert_eq!(
+            pool.memory_advice().prefault,
+            MemoryAdviceOutcome::NotRequested
+        );
+
+        let id = pool.write(tag(0), dirty_page(1)).unwrap();
+        assert!(pool.is_dirty(id).unwrap());
+        pool.unpin(id).unwrap();
+        assert_eq!(pool.flush(|_, _| Ok(())).unwrap(), 1);
+    }
+
+    #[test]
+    fn madvise_requests_are_attempted_on_mmap() {
+        let dir = TempDir::new("madvise");
+        let path = dir.join("region.bin");
+        std::fs::write(&path, vec![0u8; 128 * 1024]).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let map = rusty_sys::Mmap::map(file.as_raw_fd(), 128 * 1024, 0, true).unwrap();
+
+        let config = BufferPoolConfig {
+            huge_pages: true,
+            prefault: true,
+        };
+        let report = apply_memory_advice(config, Some(&map));
+        assert!(matches!(
+            report.huge_pages,
+            MemoryAdviceOutcome::Applied | MemoryAdviceOutcome::Failed
+        ));
+        assert!(matches!(
+            report.prefault,
+            MemoryAdviceOutcome::Applied | MemoryAdviceOutcome::Failed
+        ));
+
+        let fallback = apply_memory_advice(config, None);
+        assert_eq!(fallback.huge_pages, MemoryAdviceOutcome::Unsupported);
+        assert_eq!(fallback.prefault, MemoryAdviceOutcome::Unsupported);
+    }
+
+    #[test]
+    fn pin_during_io_blocks_eviction() {
+        let pool = BufferPool::new(1);
+        let first = pool.write(tag(0), dirty_page(1)).unwrap();
+        pool.unpin(first).unwrap();
+
+        let mut checked = false;
+        pool.flush(|flushed_tag, _page| {
+            if flushed_tag == tag(0) {
+                assert!(matches!(
+                    pool.read(tag(1), load),
+                    Err(StorageError::OutOfBuffers)
+                ));
+                checked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(checked);
+        assert!(pool.contains(tag(0)));
+        let second = pool.read(tag(1), load).unwrap();
+        pool.unpin(second).unwrap();
+        assert!(pool.contains(tag(1)));
+    }
+
+    #[test]
+    fn flush_one_targets_a_single_shard() {
+        let pool = BufferPool::new(8);
+        let first = pool.write(BufferTag::new(1, 0), dirty_page(1)).unwrap();
+        pool.unpin(first).unwrap();
+        let second = pool.write(BufferTag::new(2, 0), dirty_page(2)).unwrap();
+        pool.unpin(second).unwrap();
+
+        let mut written = Vec::new();
+        assert!(
+            pool.flush_one(BufferTag::new(1, 0), |tag, _| {
+                written.push(tag);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(written, vec![BufferTag::new(1, 0)]);
+        assert!(pool.contains(BufferTag::new(2, 0)));
+    }
+
+    #[test]
+    fn flush_one_writes_a_queued_entry() {
+        let pool = BufferPool::new(1);
+        let id = pool.write(tag(0), dirty_page(9)).unwrap();
+        pool.unpin(id).unwrap();
+        let other = pool.read(tag(1), load).unwrap();
+        pool.unpin(other).unwrap();
+        assert_eq!(pool.writeback_len(), 1);
+
+        let mut seen = None;
+        assert!(
+            pool.flush_one(tag(0), |tag, page| {
+                seen = Some((tag, page.lsn()));
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(seen, Some((tag(0), 9)));
+        assert_eq!(pool.writeback_len(), 0);
+        assert!(!pool.flush_one(tag(0), |_, _| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn shards_are_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<Shard>(), 64);
+        assert_eq!(std::mem::size_of::<Shard>() % 64, 0);
     }
 }

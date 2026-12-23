@@ -8,19 +8,24 @@
 //! * ids at or above `xmax` had not started yet,
 //! * ids in between are running exactly when they appear in `xip`.
 //!
-//! The [`SnapshotBuilder`] can be fed from any [`TransactionTable`], which is
-//! the seam a shared process table will implement later.
+//! When a snapshot holds more than [`MAX_SUBXIDS`] ids, subtransactions are
+//! compressed to their top-level parents and [`Snapshot::suboverflowed`] is
+//! set. [`Snapshot::xid_in_progress`] then resolves subxids transitively
+//! through the [`SubtransStore`].
+
+use std::sync::{Arc, Mutex};
 
 use crate::error::MvccError;
+use crate::subtrans::SubtransStore;
 use crate::xid::{CommandId, TransactionId};
 
-/// Maximum number of subtransaction ids a limited snapshot may hold.
-///
-/// PostgreSQL caps subxids per snapshot to keep the snapshot small; once a
-/// transaction has more, it falls back to `pg_subtrans`. This crate only has
-/// the stub: [`SnapshotBuilder::from_table`] reports
-/// [`MvccError::SubXidOverflow`] instead.
+/// Number of subtransaction ids a snapshot keeps before compressing them to
+/// their top-level parents.
 pub const MAX_SUBXIDS: usize = 64;
+
+/// Hard cap on `xip` entries when no subtransaction store is available to
+/// compress them.
+pub const MAX_SNAPSHOT_XIP: usize = 1_000_000;
 
 /// Read-only view of a transaction table, used to build snapshots.
 pub trait TransactionTable {
@@ -32,19 +37,34 @@ pub trait TransactionTable {
     fn in_progress_xids(&self) -> Vec<TransactionId>;
     /// The command id of the currently running transaction.
     fn current_command_id(&self) -> CommandId;
+    /// The subtransaction parent store, when one is available.
+    fn subtrans(&self) -> Option<Arc<Mutex<SubtransStore>>> {
+        None
+    }
 }
 
 /// An immutable MVCC snapshot.
-///
-/// Use [`Snapshot::new`] or [`SnapshotBuilder`] to construct one, and
-/// [`Snapshot::xid_in_progress`] to test transaction ids against it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     xmin: TransactionId,
     xmax: TransactionId,
     xip: Vec<TransactionId>,
     curcid: CommandId,
+    suboverflowed: bool,
+    subtrans: Option<Arc<Mutex<SubtransStore>>>,
 }
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.xmin == other.xmin
+            && self.xmax == other.xmax
+            && self.xip == other.xip
+            && self.curcid == other.curcid
+            && self.suboverflowed == other.suboverflowed
+    }
+}
+
+impl Eq for Snapshot {}
 
 impl Snapshot {
     /// Builds a snapshot, sorting and deduplicating `xip` numerically.
@@ -65,6 +85,28 @@ impl Snapshot {
             xmax,
             xip,
             curcid,
+            suboverflowed: false,
+            subtrans: None,
+        }
+    }
+
+    fn assemble(
+        xmin: TransactionId,
+        xmax: TransactionId,
+        mut xip: Vec<TransactionId>,
+        curcid: CommandId,
+        suboverflowed: bool,
+        subtrans: Option<Arc<Mutex<SubtransStore>>>,
+    ) -> Self {
+        xip.sort_unstable_by_key(|xid| xid.as_u32());
+        xip.dedup();
+        Self {
+            xmin,
+            xmax,
+            xip,
+            curcid,
+            suboverflowed,
+            subtrans,
         }
     }
 
@@ -92,20 +134,28 @@ impl Snapshot {
         self.curcid
     }
 
+    /// Returns `true` when subtransactions were compressed to their parents.
+    #[must_use]
+    pub fn suboverflowed(&self) -> bool {
+        self.suboverflowed
+    }
+
+    /// Returns the subtransaction store used to resolve compressed ids.
+    #[must_use]
+    pub fn subtrans(&self) -> Option<&Arc<Mutex<SubtransStore>>> {
+        self.subtrans.as_ref()
+    }
+
     /// Replaces the current command id.
-    ///
-    /// PostgreSQL does this between commands so a snapshot can be reused
-    /// within one transaction.
     pub fn set_curcid(&mut self, curcid: CommandId) {
         self.curcid = curcid;
     }
 
     /// Returns `true` when `xid` was still running when the snapshot was taken.
     ///
-    /// Special ids (invalid, bootstrap, frozen) are never in progress. Normal
-    /// ids follow PostgreSQL's `XidInMVCCSnapshot` rule: below `xmin` is
-    /// finished, at or above `xmax` is in progress, and in between is decided by
-    /// `xip`.
+    /// Special ids are never in progress. Normal ids follow PostgreSQL's
+    /// `XidInMVCCSnapshot` rule. For a suboverflowed snapshot, a subxid that is
+    /// not listed directly is resolved to its top-level parent first.
     #[must_use]
     pub fn xid_in_progress(&self, xid: TransactionId) -> bool {
         if !xid.is_normal() {
@@ -117,6 +167,19 @@ impl Snapshot {
         if !xid.is_older_than(self.xmax) {
             return true;
         }
+        if self.contains(xid) {
+            return true;
+        }
+        if self.suboverflowed
+            && let Some(store) = &self.subtrans
+        {
+            let top = crate::lock(store).top_parent(xid);
+            return self.contains(top);
+        }
+        false
+    }
+
+    fn contains(&self, xid: TransactionId) -> bool {
         self.xip
             .binary_search_by_key(&xid.as_u32(), |entry| entry.as_u32())
             .is_ok()
@@ -124,9 +187,6 @@ impl Snapshot {
 
     /// Returns `true` when the snapshot can already see the outcome of `xid`,
     /// i.e. the transaction is not in progress according to this snapshot.
-    ///
-    /// This says nothing about whether the transaction committed: combine it
-    /// with the commit log to decide visibility.
     #[must_use]
     pub fn xid_visible(&self, xid: TransactionId) -> bool {
         !self.xid_in_progress(xid)
@@ -134,10 +194,6 @@ impl Snapshot {
 
     /// Returns `true` when a command with id `cid` takes effect only after this
     /// snapshot, i.e. `cid >= curcid`.
-    ///
-    /// This implements the "current command" rule used for a transaction's own
-    /// changes: a tuple written by the command that is still running is not
-    /// visible to it.
     #[must_use]
     pub fn takes_effect_after(&self, cid: CommandId) -> bool {
         cid >= self.curcid
@@ -165,10 +221,12 @@ pub struct SnapshotBuilder {
     xip: Vec<TransactionId>,
     curcid: CommandId,
     max_subxids: usize,
+    suboverflowed: bool,
+    subtrans: Option<Arc<Mutex<SubtransStore>>>,
 }
 
 impl SnapshotBuilder {
-    /// Creates an empty builder that accepts up to [`MAX_SUBXIDS`] entries.
+    /// Creates an empty builder that compresses after [`MAX_SUBXIDS`] entries.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -177,6 +235,8 @@ impl SnapshotBuilder {
             xip: Vec::new(),
             curcid: CommandId::FIRST,
             max_subxids: MAX_SUBXIDS,
+            suboverflowed: false,
+            subtrans: None,
         }
     }
 
@@ -195,24 +255,44 @@ impl SnapshotBuilder {
         self
     }
 
-    /// Sets the maximum number of in-progress ids this builder accepts.
+    /// Sets the number of in-progress ids kept before compression.
     #[must_use]
     pub fn with_max_subxids(mut self, max_subxids: usize) -> Self {
         self.max_subxids = max_subxids;
         self
     }
 
+    /// Provides the subtransaction store used for compression and resolution.
+    #[must_use]
+    pub fn with_subtrans(mut self, subtrans: Arc<Mutex<SubtransStore>>) -> Self {
+        self.subtrans = Some(subtrans);
+        self
+    }
+
     /// Adds one in-progress id.
+    ///
+    /// Once the soft limit is crossed, ids are compressed to their top-level
+    /// parents if a subtransaction store is available.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::SubXidOverflow`] when the configured limit is
-    /// reached.
+    /// Returns [`MvccError::SubXidOverflow`] only when the hard cap
+    /// [`MAX_SNAPSHOT_XIP`] is reached and compression is impossible.
     pub fn add_xip(&mut self, xid: TransactionId) -> Result<(), MvccError> {
-        if self.xip.len() >= self.max_subxids {
+        if self.suboverflowed {
+            let top = self.resolve_top(xid);
+            if !self.xip.contains(&top) {
+                self.xip.push(top);
+            }
+            return Ok(());
+        }
+        if self.subtrans.is_none() && self.xip.len() >= MAX_SNAPSHOT_XIP {
             return Err(MvccError::SubXidOverflow);
         }
         self.xip.push(xid);
+        if self.xip.len() > self.max_subxids {
+            self.compress();
+        }
         Ok(())
     }
 
@@ -220,8 +300,8 @@ impl SnapshotBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::SubXidOverflow`] when the configured limit is
-    /// exceeded.
+    /// Returns [`MvccError::SubXidOverflow`] under the same conditions as
+    /// [`SnapshotBuilder::add_xip`].
     pub fn add_xips(
         &mut self,
         xids: impl IntoIterator<Item = TransactionId>,
@@ -232,16 +312,38 @@ impl SnapshotBuilder {
         Ok(())
     }
 
-    /// Builds a builder from a transaction table, enforcing [`MAX_SUBXIDS`].
+    fn resolve_top(&self, xid: TransactionId) -> TransactionId {
+        match &self.subtrans {
+            Some(store) => crate::lock(store).top_parent(xid),
+            None => xid,
+        }
+    }
+
+    fn compress(&mut self) {
+        if self.subtrans.is_none() {
+            return;
+        }
+        let mut tops: Vec<TransactionId> =
+            self.xip.iter().map(|&xid| self.resolve_top(xid)).collect();
+        tops.sort_unstable_by_key(|xid| xid.as_u32());
+        tops.dedup();
+        self.xip = tops;
+        self.suboverflowed = true;
+    }
+
+    /// Builds a builder from a transaction table.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::SubXidOverflow`] when the table has more
-    /// in-progress ids than [`MAX_SUBXIDS`].
+    /// Returns [`MvccError::SubXidOverflow`] only when the hard cap is reached
+    /// and compression is impossible.
     pub fn from_table(table: &impl TransactionTable) -> Result<Self, MvccError> {
         let mut builder = Self::new()
             .with_bounds(table.snapshot_xmin(), table.snapshot_xmax())
             .with_curcid(table.current_command_id());
+        if let Some(subtrans) = table.subtrans() {
+            builder = builder.with_subtrans(subtrans);
+        }
         builder.add_xips(table.in_progress_xids())?;
         Ok(builder)
     }
@@ -249,7 +351,14 @@ impl SnapshotBuilder {
     /// Finishes the snapshot.
     #[must_use]
     pub fn build(self) -> Snapshot {
-        Snapshot::new(self.xmin, self.xmax, self.xip, self.curcid)
+        Snapshot::assemble(
+            self.xmin,
+            self.xmax,
+            self.xip,
+            self.curcid,
+            self.suboverflowed,
+            self.subtrans,
+        )
     }
 }
 
@@ -261,9 +370,10 @@ impl Default for SnapshotBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, SnapshotBuilder, TransactionTable};
-    use crate::error::MvccError;
+    use super::{MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
+    use crate::subtrans::SubtransStore;
     use crate::xid::{CommandId, TransactionId};
+    use std::sync::{Arc, Mutex};
 
     fn xid(raw: u32) -> TransactionId {
         TransactionId::from_u32(raw)
@@ -324,7 +434,6 @@ mod tests {
 
     #[test]
     fn xip_boundaries_follow_postgresql_rules() {
-        // xip entries outside [xmin, xmax) are ignored by the boundary checks.
         let snap = snapshot(10, 20, &[5, 15, 25], 0);
         assert!(!snap.xid_in_progress(xid(5)));
         assert!(snap.xid_in_progress(xid(15)));
@@ -352,14 +461,37 @@ mod tests {
     }
 
     #[test]
-    fn builder_reports_subxid_overflow() {
+    fn builder_keeps_xip_without_a_subtrans_store() {
         let mut builder = SnapshotBuilder::new().with_max_subxids(2);
         builder.add_xip(xid(10)).unwrap();
         builder.add_xip(xid(11)).unwrap();
-        assert!(matches!(
-            builder.add_xip(xid(12)),
-            Err(MvccError::SubXidOverflow)
-        ));
+        builder.add_xip(xid(12)).unwrap();
+        let snap = builder.build();
+        assert_eq!(snap.xip(), &[xid(10), xid(11), xid(12)]);
+        assert!(!snap.suboverflowed());
+    }
+
+    #[test]
+    fn builder_compresses_to_top_level_parents() {
+        let mut store = SubtransStore::in_memory();
+        for child in 10..200 {
+            store.set_parent(xid(child), xid(5)).unwrap();
+        }
+        let store = Arc::new(Mutex::new(store));
+        let mut builder = SnapshotBuilder::new()
+            .with_bounds(xid(3), xid(1000))
+            .with_max_subxids(4)
+            .with_subtrans(Arc::clone(&store));
+        for child in 10..200 {
+            builder.add_xip(xid(child)).unwrap();
+        }
+        let snap = builder.build();
+        assert!(snap.suboverflowed());
+        assert_eq!(snap.xip(), &[xid(5)]);
+        assert!(snap.xid_in_progress(xid(5)));
+        assert!(snap.xid_in_progress(xid(50)));
+        assert!(snap.xid_in_progress(xid(199)));
+        assert!(!snap.xid_in_progress(xid(500)));
     }
 
     struct FakeTable {
@@ -401,16 +533,14 @@ mod tests {
     }
 
     #[test]
-    fn builder_from_table_enforces_subxid_limit() {
+    fn builder_from_table_accepts_many_subxids() {
         let table = FakeTable {
             xmin: xid(3),
             xmax: xid(1000),
-            in_progress: (3..(3 + super::MAX_SUBXIDS as u32 + 1)).map(xid).collect(),
+            in_progress: (3..(3 + MAX_SUBXIDS as u32 + 1)).map(xid).collect(),
             curcid: CommandId::FIRST,
         };
-        assert!(matches!(
-            SnapshotBuilder::from_table(&table),
-            Err(MvccError::SubXidOverflow)
-        ));
+        let snap = SnapshotBuilder::from_table(&table).unwrap().build();
+        assert_eq!(snap.xip().len(), MAX_SUBXIDS + 1);
     }
 }

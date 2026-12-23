@@ -1,10 +1,17 @@
-//! Vacuum foundations: freeze horizons, xid age and accounting.
+//! Vacuum foundations: freeze horizons, freeze planning, xid age and
+//! accounting.
 //!
 //! Vacuum may freeze a tuple once its inserting transaction is older than the
 //! freeze horizon. Age is measured with wrapping arithmetic, exactly like
 //! PostgreSQL's `TransactionIdAge`, so a horizon just past the wrap point
 //! still works.
+//!
+//! [`FreezePlan`] combines the oldest xmin held by live snapshots with
+//! `relfrozenxid`-style per-relation inputs, producing the list of relations a
+//! vacuum pass should process and the cutoff below which tuples may freeze.
 
+use crate::multixact::MultiXactId;
+use crate::snapshot_registry::SnapshotRegistry;
 use crate::xid::TransactionId;
 
 /// The xid window below which tuples may be frozen.
@@ -84,6 +91,104 @@ pub fn xid_age(xid: TransactionId, now: TransactionId) -> u32 {
     now.as_u32().wrapping_sub(xid.as_u32())
 }
 
+/// Per-relation horizon inputs, mirroring `pg_class.relfrozenxid` and
+/// `pg_class.relminmxid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationFrozenXid {
+    /// Relation identifier.
+    pub relation: u32,
+    /// Oldest xid that may still appear in the relation.
+    pub relfrozenxid: TransactionId,
+    /// Oldest multixact that may still appear in the relation.
+    pub relminmxid: MultiXactId,
+}
+
+impl RelationFrozenXid {
+    /// Creates the input for one relation.
+    #[must_use]
+    pub const fn new(relation: u32, relfrozenxid: TransactionId, relminmxid: MultiXactId) -> Self {
+        Self {
+            relation,
+            relfrozenxid,
+            relminmxid,
+        }
+    }
+}
+
+/// Work produced for a vacuum pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreezePlan {
+    /// Relations that need a freeze pass, in input order.
+    pub tables: Vec<u32>,
+    /// Whether the aggressive cutoff (the oldest xmin itself) is in use.
+    pub aggressive: bool,
+    /// The normal freeze horizon.
+    pub horizon: FreezeHorizon,
+    /// Tuples with an xid older than this may be frozen.
+    pub cutoff_xid: TransactionId,
+}
+
+impl FreezePlan {
+    /// Computes a plan from live snapshots and relation horizons.
+    ///
+    /// Returns `None` when no snapshot is registered, because there is no
+    /// horizon to plan against.
+    #[must_use]
+    pub fn compute(
+        registry: &SnapshotRegistry,
+        relations: &[RelationFrozenXid],
+        freeze_min_age: u32,
+        aggressive_age: u32,
+    ) -> Option<Self> {
+        let oldest_xmin = registry.oldest_xmin()?;
+        Some(Self::compute_from(
+            oldest_xmin,
+            relations,
+            freeze_min_age,
+            aggressive_age,
+        ))
+    }
+
+    /// Computes a plan from an explicit oldest xmin.
+    #[must_use]
+    pub fn compute_from(
+        oldest_xmin: TransactionId,
+        relations: &[RelationFrozenXid],
+        freeze_min_age: u32,
+        aggressive_age: u32,
+    ) -> Self {
+        let horizon = FreezeHorizon::from_age(oldest_xmin, freeze_min_age);
+        let aggressive_horizon = FreezeHorizon::from_age(oldest_xmin, aggressive_age);
+        let aggressive = relations.iter().any(|relation| {
+            relation
+                .relfrozenxid
+                .is_older_than(aggressive_horizon.freeze_limit())
+        });
+        let cutoff_xid = if aggressive {
+            oldest_xmin
+        } else {
+            horizon.freeze_limit()
+        };
+        let tables = relations
+            .iter()
+            .filter(|relation| relation.relfrozenxid.is_older_than(cutoff_xid))
+            .map(|relation| relation.relation)
+            .collect();
+        Self {
+            tables,
+            aggressive,
+            horizon,
+            cutoff_xid,
+        }
+    }
+
+    /// Returns `true` when `relation` is listed in this plan.
+    #[must_use]
+    pub fn needs_freeze(&self, relation: u32) -> bool {
+        self.tables.contains(&relation)
+    }
+}
+
 /// Counters collected by a vacuum pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VacuumStats {
@@ -131,8 +236,11 @@ impl VacuumStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{FreezeHorizon, VacuumStats, can_freeze, xid_age};
-    use crate::xid::TransactionId;
+    use super::{FreezeHorizon, FreezePlan, RelationFrozenXid, VacuumStats, can_freeze, xid_age};
+    use crate::multixact::MultiXactId;
+    use crate::snapshot::Snapshot;
+    use crate::snapshot_registry::SnapshotRegistry;
+    use crate::xid::{CommandId, TransactionId};
 
     fn xid(raw: u32) -> TransactionId {
         TransactionId::from_u32(raw)
@@ -182,6 +290,43 @@ mod tests {
             wrapped.freeze_limit(),
             TransactionId::from_u32(50u32.wrapping_sub(100))
         );
+    }
+
+    #[test]
+    fn freeze_plan_uses_a_long_lived_snapshot() {
+        let registry = SnapshotRegistry::new();
+        let _guard = registry.register(Snapshot::new(
+            xid(100),
+            xid(200),
+            Vec::new(),
+            CommandId::FIRST,
+        ));
+        let relations = [
+            RelationFrozenXid::new(1, xid(50), MultiXactId::INVALID),
+            RelationFrozenXid::new(2, xid(150), MultiXactId::INVALID),
+        ];
+        let plan = FreezePlan::compute(&registry, &relations, 10, 40).unwrap();
+        assert_eq!(plan.horizon.oldest_xmin(), xid(100));
+        assert_eq!(plan.horizon.freeze_limit(), xid(90));
+        assert!(plan.aggressive, "xid 50 is older than the aggressive limit");
+        assert_eq!(plan.cutoff_xid, xid(100));
+        assert_eq!(plan.tables, vec![1]);
+        assert!(plan.needs_freeze(1));
+        assert!(!plan.needs_freeze(2));
+    }
+
+    #[test]
+    fn freeze_plan_stays_non_aggressive_when_relations_are_recent() {
+        let relations = [RelationFrozenXid::new(7, xid(80), MultiXactId::INVALID)];
+        let plan = FreezePlan::compute_from(xid(100), &relations, 10, 40);
+        assert!(!plan.aggressive);
+        assert_eq!(plan.cutoff_xid, xid(90));
+        assert_eq!(plan.tables, vec![7]);
+    }
+
+    #[test]
+    fn freeze_plan_without_snapshots_is_empty() {
+        assert!(FreezePlan::compute(&SnapshotRegistry::new(), &[], 10, 40).is_none());
     }
 
     #[test]

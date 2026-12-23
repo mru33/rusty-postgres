@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusty_catalog::Oid;
-use rusty_plpgsql::Spi;
+use rusty_plpgsql::{PlpgsqlFunction, Spi};
+use rusty_types::datetime::Date;
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_INT4, OID_TEXT};
+use rusty_types::oid::{OID_DATE, OID_INT4, OID_TEXT};
 
 use crate::{FunctionCaller, SpiBridgeError, SpiSession};
 
@@ -368,7 +369,7 @@ fn syntax_error_is_reported() {
 #[test]
 fn unsupported_statement_is_feature_not_supported() {
     let (_dir, mut session) = session("unsupported");
-    let error = session.run("CREATE TABLE x (id int)", &[]).unwrap_err();
+    let error = session.run("SET search_path = public", &[]).unwrap_err();
     assert_eq!(error.sqlstate(), "0A000");
 }
 
@@ -606,4 +607,514 @@ fn null_parameter_in_predicate_matches_nothing() {
         .unwrap()
         .rows;
     assert!(rows.is_empty());
+}
+
+// -- DDL ------------------------------------------------------------------
+
+#[test]
+fn create_table_through_dynamic_sql() {
+    let (_dir, mut session) = session("ddl_create");
+    let result = session
+        .run("CREATE TABLE created (id int, name text)", &[])
+        .unwrap();
+    assert_eq!(result.command_tag, "CREATE TABLE");
+    let oid = session.relation_oid("created").unwrap();
+    assert!(session.catalog().relation_by_oid(oid).is_ok());
+    session
+        .run("INSERT INTO created VALUES (1, 'a')", &[])
+        .unwrap();
+    assert_eq!(
+        text_rows(&mut session, "SELECT id, name FROM created"),
+        vec![vec![Datum::Int4(1), Datum::Text("a".into())]]
+    );
+}
+
+#[test]
+fn create_table_if_not_exists_is_idempotent() {
+    let (_dir, mut session) = session("ddl_if_not_exists");
+    session.run("CREATE TABLE t (id int)", &[]).unwrap();
+    session
+        .run("CREATE TABLE IF NOT EXISTS t (id int)", &[])
+        .unwrap();
+    assert!(session.relation_oid("t").unwrap().value() > 0);
+}
+
+#[test]
+fn create_table_twice_is_duplicate_relation() {
+    let (_dir, mut session) = session("ddl_duplicate");
+    session.run("CREATE TABLE t (id int)", &[]).unwrap();
+    let error = session.run("CREATE TABLE t (id int)", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42P07");
+}
+
+#[test]
+fn create_and_drop_index_through_sql() {
+    let (_dir, mut session) = session("ddl_index");
+    create_table(&mut session);
+    let result = session.run("CREATE INDEX t_id_idx ON t (id)", &[]).unwrap();
+    assert_eq!(result.command_tag, "CREATE INDEX");
+    assert!(
+        session
+            .catalog()
+            .indexes()
+            .any(|index| index.name == "t_id_idx")
+    );
+    let result = session.run("DROP INDEX t_id_idx", &[]).unwrap();
+    assert_eq!(result.command_tag, "DROP INDEX");
+    assert!(
+        !session
+            .catalog()
+            .indexes()
+            .any(|index| index.name == "t_id_idx")
+    );
+}
+
+#[test]
+fn drop_table_removes_relation_and_storage() {
+    let (_dir, mut session) = session("ddl_drop");
+    session.run("CREATE TABLE doomed (id int)", &[]).unwrap();
+    let oid = session.relation_oid("doomed").unwrap();
+    session.run("INSERT INTO doomed VALUES (1)", &[]).unwrap();
+    let result = session.run("DROP TABLE doomed", &[]).unwrap();
+    assert_eq!(result.command_tag, "DROP TABLE");
+    assert!(session.relation_oid("doomed").is_err());
+    assert!(
+        !session
+            .data_dir()
+            .join("base")
+            .join(oid.value().to_string())
+            .exists()
+    );
+}
+
+#[test]
+fn drop_table_if_exists_is_idempotent() {
+    let (_dir, mut session) = session("ddl_drop_if_exists");
+    session.run("DROP TABLE IF EXISTS missing", &[]).unwrap();
+    let error = session.run("DROP TABLE missing", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42P01");
+}
+
+#[test]
+fn alter_table_add_and_drop_column() {
+    let (_dir, mut session) = session("ddl_alter");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    session
+        .run("ALTER TABLE t ADD COLUMN extra text", &[])
+        .unwrap();
+    assert_eq!(
+        text_rows(&mut session, "SELECT id, name, extra FROM t ORDER BY id"),
+        vec![
+            vec![Datum::Int4(1), Datum::Text("a".into()), Datum::Null],
+            vec![Datum::Int4(2), Datum::Text("b".into()), Datum::Null],
+        ]
+    );
+    session
+        .run("INSERT INTO t VALUES (3, 'c', 'x')", &[])
+        .unwrap();
+    session.run("ALTER TABLE t DROP COLUMN extra", &[]).unwrap();
+    assert_eq!(
+        text_rows(&mut session, "SELECT id, name FROM t ORDER BY id"),
+        vec![
+            vec![Datum::Int4(1), Datum::Text("a".into())],
+            vec![Datum::Int4(2), Datum::Text("b".into())],
+            vec![Datum::Int4(3), Datum::Text("c".into())],
+        ]
+    );
+}
+
+#[test]
+fn truncate_table_removes_rows() {
+    let (_dir, mut session) = session("ddl_truncate");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    let result = session.run("TRUNCATE t", &[]).unwrap();
+    assert_eq!(result.command_tag, "TRUNCATE TABLE");
+    assert!(ints(&mut session, "SELECT id FROM t").is_empty());
+    session.run("INSERT INTO t VALUES (3, 'c')", &[]).unwrap();
+    assert_eq!(ints(&mut session, "SELECT id FROM t"), vec![3]);
+}
+
+#[test]
+fn comment_is_recorded() {
+    let (_dir, mut session) = session("ddl_comment");
+    create_table(&mut session);
+    let result = session.run("COMMENT ON TABLE t IS 'hello'", &[]).unwrap();
+    assert_eq!(result.command_tag, "COMMENT");
+    assert_eq!(session.comment("TABLE", "t"), Some("hello"));
+    session.run("COMMENT ON TABLE t IS NULL", &[]).unwrap();
+    assert_eq!(session.comment("TABLE", "t"), None);
+}
+
+#[test]
+fn savepoint_rolls_back_ddl() {
+    let (_dir, mut session) = session("ddl_savepoint");
+    let savepoint = session.savepoint();
+    session.run("CREATE TABLE transient (id int)", &[]).unwrap();
+    assert!(session.relation_oid("transient").is_ok());
+    session.rollback_to(savepoint);
+    session.release(savepoint);
+    assert!(session.relation_oid("transient").is_err());
+    session.run("CREATE TABLE transient (id int)", &[]).unwrap();
+}
+
+// -- Cursors --------------------------------------------------------------
+
+fn declare_numbers(session: &mut SpiSession) {
+    session
+        .run(
+            "DECLARE numbers CURSOR FOR SELECT id FROM t ORDER BY id",
+            &[],
+        )
+        .unwrap();
+}
+
+#[test]
+fn cursor_fetch_next_and_close() {
+    let (_dir, mut session) = session("cursor_next");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    declare_numbers(&mut session);
+    assert_eq!(session.open_cursors(), vec!["numbers".to_owned()]);
+    let first = session.run("FETCH NEXT FROM numbers", &[]).unwrap();
+    assert_eq!(first.command_tag, "FETCH 1");
+    assert_eq!(first.rows, vec![vec![Datum::Int4(1)]]);
+    let second = session.run("FETCH numbers", &[]).unwrap();
+    assert_eq!(second.rows, vec![vec![Datum::Int4(2)]]);
+    let closed = session.run("CLOSE numbers", &[]).unwrap();
+    assert_eq!(closed.command_tag, "CLOSE CURSOR");
+    assert!(session.open_cursors().is_empty());
+}
+
+#[test]
+fn cursor_fetch_all_and_backward() {
+    let (_dir, mut session) = session("cursor_all");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+    declare_numbers(&mut session);
+    let all = session.run("FETCH FORWARD ALL FROM numbers", &[]).unwrap();
+    assert_eq!(all.command_tag, "FETCH 3");
+    let back = session.run("FETCH BACKWARD 2 FROM numbers", &[]).unwrap();
+    assert_eq!(back.command_tag, "FETCH 2");
+    assert_eq!(back.rows, vec![vec![Datum::Int4(3)], vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn cursor_move_does_not_return_rows() {
+    let (_dir, mut session) = session("cursor_move");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+    declare_numbers(&mut session);
+    let moved = session.run("MOVE FORWARD 2 FROM numbers", &[]).unwrap();
+    assert_eq!(moved.command_tag, "MOVE 2");
+    assert!(moved.rows.is_empty());
+    let fetched = session.run("FETCH NEXT FROM numbers", &[]).unwrap();
+    assert_eq!(fetched.rows, vec![vec![Datum::Int4(3)]]);
+}
+
+#[test]
+fn cursor_unknown_name_is_invalid_cursor_name() {
+    let (_dir, mut session) = session("cursor_missing");
+    let error = session.run("FETCH missing", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "34000");
+    let error = session.run("CLOSE missing", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "34000");
+}
+
+#[test]
+fn with_hold_cursor_survives_commit() {
+    let (_dir, mut session) = session("cursor_hold");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    session
+        .run(
+            "DECLARE held CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    session.run("FETCH 1 FROM held", &[]).unwrap();
+    session.commit().unwrap();
+    assert_eq!(session.open_cursors(), vec!["held".to_owned()]);
+    let rows = session.run("FETCH NEXT FROM held", &[]).unwrap();
+    assert_eq!(rows.rows, vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn plain_cursor_is_closed_by_commit() {
+    let (_dir, mut session) = session("cursor_commit");
+    create_table(&mut session);
+    session.run("INSERT INTO t VALUES (1, 'a')", &[]).unwrap();
+    declare_numbers(&mut session);
+    session.commit().unwrap();
+    assert!(session.open_cursors().is_empty());
+    let error = session.run("FETCH numbers", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "34000");
+}
+
+#[test]
+fn cursor_position_is_restored_by_savepoint() {
+    let (_dir, mut session) = session("cursor_savepoint");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", &[])
+        .unwrap();
+    declare_numbers(&mut session);
+    session.run("FETCH NEXT FROM numbers", &[]).unwrap();
+    let savepoint = session.savepoint();
+    session.run("FETCH 2 FROM numbers", &[]).unwrap();
+    session.rollback_to(savepoint);
+    session.release(savepoint);
+    let rows = session.run("FETCH NEXT FROM numbers", &[]).unwrap();
+    assert_eq!(rows.rows, vec![vec![Datum::Int4(2)]]);
+}
+
+// -- Parameter inference --------------------------------------------------
+
+#[test]
+fn parameter_inference_uses_column_type() {
+    let (_dir, mut session) = session("infer_int");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, '1'), (2, 'b')", &[])
+        .unwrap();
+    let rows = session
+        .run("SELECT id FROM t WHERE id = $1", &[Datum::Text("2".into())])
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Datum::Int4(2)]]);
+}
+
+#[test]
+fn parameter_inference_for_text_column() {
+    let (_dir, mut session) = session("infer_text");
+    create_table(&mut session);
+    session
+        .run("INSERT INTO t VALUES (1, '7'), (2, 'b')", &[])
+        .unwrap();
+    let rows = session
+        .run("SELECT id FROM t WHERE name = $1", &[Datum::Int4(7)])
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Datum::Int4(1)]]);
+}
+
+#[test]
+fn parameter_inference_for_date_column() {
+    let (_dir, mut session) = session("infer_date");
+    session.create_table("d", &[("day", OID_DATE)]).unwrap();
+    session
+        .run(
+            "INSERT INTO d VALUES ($1)",
+            &[Datum::Date(Date::from_ymd(2024, 1, 2).unwrap())],
+        )
+        .unwrap();
+    let rows = session
+        .run(
+            "SELECT day FROM d WHERE day = $1",
+            &[Datum::Text("2024-01-02".into())],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_string(), "2024-01-02");
+}
+
+#[test]
+fn parameter_inference_from_insert_target() {
+    let (_dir, mut session) = session("infer_insert");
+    create_table(&mut session);
+    let result = session
+        .run(
+            "INSERT INTO t VALUES ($1, $2) RETURNING id, name",
+            &[Datum::Text("9".into()), Datum::Int4(5)],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![Datum::Int4(9), Datum::Text("5".into())]]
+    );
+}
+
+// -- SETOF and batching ---------------------------------------------------
+
+#[test]
+fn setof_function_returns_every_row() {
+    let (_dir, session) = session("setof");
+    let source = "
+DECLARE
+    i int;
+BEGIN
+    FOR i IN 1..3 LOOP
+        RETURN NEXT i;
+    END LOOP;
+    RETURN;
+END";
+    let mut caller = FunctionCaller::new(session);
+    let result = caller.call_source(source, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.rows.len(), 3);
+    assert_eq!(result.rows[0], vec![Datum::Int4(1)]);
+    assert_eq!(result.rows[2], vec![Datum::Int4(3)]);
+}
+
+#[test]
+fn row_mode_flattens_every_batch() {
+    let (_dir, mut session) = session("row_mode");
+    create_table(&mut session);
+    session
+        .run(
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')",
+            &[],
+        )
+        .unwrap();
+    session.set_batch_size(1);
+    let rows = session
+        .run("SELECT id FROM t ORDER BY id", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 5);
+}
+
+// -- Nested SPI -----------------------------------------------------------
+
+#[test]
+fn nested_function_calls_through_perform() {
+    let (_dir, mut session) = session("nested_call");
+    create_table(&mut session);
+    let mut caller = FunctionCaller::new(session);
+    let inner = PlpgsqlFunction::compile(
+        "BEGIN INSERT INTO t VALUES (1, 'inner'); INSERT INTO t VALUES (2, 'inner'); RETURN 2; END",
+        &[],
+        OID_INT4,
+    )
+    .unwrap();
+    caller.register("inner_fn", inner);
+    let outer = "
+DECLARE
+    affected int;
+BEGIN
+    PERFORM inner_fn();
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    RETURN affected;
+END";
+    let result = caller.call_source(outer, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.value, Datum::Int4(1));
+    assert_eq!(caller.session().call_depth(), 0);
+    assert_eq!(caller.session().savepoint_depth(), 0);
+    assert_eq!(
+        caller
+            .session_mut()
+            .run("SELECT count(*) FROM t", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int8(2)]]
+    );
+}
+
+#[test]
+fn nested_two_levels_share_the_session() {
+    let (_dir, mut session) = session("nested_two_levels");
+    create_table(&mut session);
+    let mut caller = FunctionCaller::new(session);
+    let innermost = PlpgsqlFunction::compile(
+        "BEGIN INSERT INTO t VALUES (1, 'deep'); RETURN 1; END",
+        &[],
+        OID_INT4,
+    )
+    .unwrap();
+    caller.register("innermost_fn", innermost);
+    let middle =
+        PlpgsqlFunction::compile("BEGIN PERFORM innermost_fn(); RETURN 1; END", &[], OID_INT4)
+            .unwrap();
+    caller.register("middle_fn", middle);
+    let result = caller
+        .call_source(
+            "BEGIN PERFORM middle_fn(); RETURN 1; END",
+            &[],
+            OID_INT4,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.value, Datum::Int4(1));
+    assert_eq!(caller.session().call_depth(), 0);
+    assert_eq!(
+        caller
+            .session_mut()
+            .run("SELECT count(*) FROM t", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int8(1)]]
+    );
+}
+
+// -- Error mapping --------------------------------------------------------
+
+#[test]
+fn division_by_zero_maps_to_22012() {
+    let (_dir, mut session) = session("error_division");
+    let error = session.run("SELECT 1 / 0", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "22012");
+}
+
+#[test]
+fn drop_missing_index_maps_to_42704() {
+    let (_dir, mut session) = session("error_drop_index");
+    let error = session.run("DROP INDEX missing_idx", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), "42704");
+}
+
+#[test]
+fn alter_missing_table_maps_to_42p01() {
+    let (_dir, mut session) = session("error_alter");
+    let error = session
+        .run("ALTER TABLE missing ADD COLUMN x int", &[])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), "42P01");
+}
+
+#[test]
+fn bridge_error_exposes_sqlstate_and_message() {
+    let error = SpiBridgeError::Parameter {
+        number: 1,
+        message: "cannot be converted".to_owned(),
+    };
+    assert_eq!(error.sqlstate(), "42804");
+    assert!(error.to_string().contains("parameter $1"));
+    let spi = error.into_spi_error();
+    assert_eq!(spi.sqlstate, "42804");
+}
+
+#[test]
+fn plpgsql_execute_runs_ddl() {
+    let (_dir, session) = session("plpgsql_ddl");
+    let mut caller = FunctionCaller::new(session);
+    let source = "
+BEGIN
+    EXECUTE 'CREATE TABLE made (id int, name text)';
+    EXECUTE 'INSERT INTO made VALUES (1, ''a'')';
+    RETURN 1;
+END";
+    let result = caller.call_source(source, &[], OID_INT4, &[]).unwrap();
+    assert_eq!(result.value, Datum::Int4(1));
+    assert!(caller.session().relation_oid("made").is_ok());
+    assert_eq!(
+        caller
+            .session_mut()
+            .run("SELECT id, name FROM made", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int4(1), Datum::Text("a".into())]]
+    );
 }

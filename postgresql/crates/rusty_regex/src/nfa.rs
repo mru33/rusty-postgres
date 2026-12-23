@@ -1,12 +1,17 @@
 //! Thompson NFA instruction set.
 
-use crate::ast::{CharClass, case_eq, class_matches_ci};
+use crate::ast::{CharClass, case_eq};
+
+pub(crate) use crate::ast::AssertKind;
 
 /// A single-character test attached to a consuming instruction.
 #[derive(Debug, Clone)]
 pub(crate) enum Matcher {
-    /// `.`: matches any character.
-    Any,
+    /// `.`: any character, optionally excluding newline.
+    Any {
+        /// Whether newline is matched.
+        match_newline: bool,
+    },
     /// A literal character.
     Literal {
         /// The character to match.
@@ -27,7 +32,7 @@ impl Matcher {
     /// Test one input character.
     pub(crate) fn matches(&self, c: char) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any { match_newline } => *match_newline || c != '\n',
             Self::Literal {
                 ch,
                 case_insensitive,
@@ -41,28 +46,9 @@ impl Matcher {
             Self::Class {
                 class,
                 case_insensitive,
-            } => {
-                if *case_insensitive {
-                    class_matches_ci(class, c)
-                } else {
-                    class.matches(c)
-                }
-            }
+            } => class.matches_with(c, *case_insensitive),
         }
     }
-}
-
-/// Zero-width assertions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AssertKind {
-    /// `^`: at the start of the haystack.
-    Start,
-    /// `$`: at the end of the haystack.
-    End,
-    /// `\b`: on a word boundary.
-    WordBoundary,
-    /// `\B`: not on a word boundary.
-    NotWordBoundary,
 }
 
 /// One NFA instruction.

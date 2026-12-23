@@ -89,19 +89,17 @@ fn is_word(c: char) -> bool {
 }
 
 fn assertion_holds(kind: AssertKind, haystack: &[char], pos: usize) -> bool {
+    let before_word = pos > 0 && is_word(haystack[pos - 1]);
+    let after_word = pos < haystack.len() && is_word(haystack[pos]);
     match kind {
         AssertKind::Start => pos == 0,
         AssertKind::End => pos == haystack.len(),
-        AssertKind::WordBoundary => {
-            let before = pos > 0 && is_word(haystack[pos - 1]);
-            let after = pos < haystack.len() && is_word(haystack[pos]);
-            before != after
-        }
-        AssertKind::NotWordBoundary => {
-            let before = pos > 0 && is_word(haystack[pos - 1]);
-            let after = pos < haystack.len() && is_word(haystack[pos]);
-            before == after
-        }
+        AssertKind::LineStart => pos == 0 || haystack[pos - 1] == '\n',
+        AssertKind::LineEnd => pos == haystack.len() || haystack[pos] == '\n',
+        AssertKind::WordBoundary => before_word != after_word,
+        AssertKind::NotWordBoundary => before_word == after_word,
+        AssertKind::WordStart => !before_word && after_word,
+        AssertKind::WordEnd => before_word && !after_word,
     }
 }
 

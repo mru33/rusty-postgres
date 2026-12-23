@@ -1,8 +1,8 @@
 //! ChaCha20-Poly1305 authenticated encryption with associated data (RFC 8439 §2.8).
 
-use crate::chacha20::{ChaCha20, block_with_key};
+use crate::chacha20::{ChaCha20, block_with_key, hchacha20};
 use crate::poly1305::poly1305_with_key;
-use crate::{CryptoError, ct_eq};
+use crate::{CryptoError, ct_eq, zeroize};
 
 const TAG_LEN: usize = 16;
 
@@ -129,5 +129,67 @@ fn pad16(buffer: &mut Vec<u8>) {
     let remainder = buffer.len() % 16;
     if remainder != 0 {
         buffer.resize(buffer.len() + (16 - remainder), 0);
+    }
+}
+
+/// XChaCha20-Poly1305 AEAD with a 256-bit key and a 24-byte nonce.
+///
+/// The first 16 nonce bytes are used with HChaCha20 to derive a subkey; the
+/// remaining 8 bytes form a 96-bit ChaCha20-Poly1305 nonce with a zero prefix.
+/// The same key and nonce pair must never be used for two different messages.
+#[derive(Clone)]
+pub struct XChaCha20Poly1305 {
+    key: [u8; 32],
+}
+
+impl XChaCha20Poly1305 {
+    /// Create an AEAD instance from a 32-byte key.
+    ///
+    /// Returns [`CryptoError::InvalidLength`] for any other key size.
+    pub fn new(key: &[u8]) -> Result<Self, CryptoError> {
+        if key.len() != 32 {
+            return Err(CryptoError::InvalidLength);
+        }
+        let mut k = [0u8; 32];
+        k.copy_from_slice(key);
+        Ok(Self { key: k })
+    }
+
+    fn derive(&self, nonce: &[u8]) -> Result<([u8; 32], [u8; 12]), CryptoError> {
+        if nonce.len() != 24 {
+            return Err(CryptoError::InvalidLength);
+        }
+        let subkey = hchacha20(&self.key, &nonce[..16])?;
+        let mut inner = [0u8; 12];
+        inner[4..].copy_from_slice(&nonce[16..]);
+        Ok((subkey, inner))
+    }
+
+    /// Encrypt `plaintext`, returning `ciphertext || tag`.
+    ///
+    /// Returns [`CryptoError::InvalidLength`] unless `nonce` is 24 bytes.
+    pub fn encrypt(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let (mut subkey, inner) = self.derive(nonce)?;
+        let result =
+            ChaCha20Poly1305::new(&subkey).and_then(|aead| aead.encrypt(&inner, aad, plaintext));
+        zeroize(&mut subkey);
+        result
+    }
+
+    /// Decrypt `ciphertext || tag`, authenticating before releasing plaintext.
+    ///
+    /// Returns [`CryptoError::InvalidLength`] unless `nonce` is 24 bytes and
+    /// [`CryptoError::AuthenticationFailed`] on a bad tag.
+    pub fn decrypt(&self, nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (mut subkey, inner) = self.derive(nonce)?;
+        let result =
+            ChaCha20Poly1305::new(&subkey).and_then(|aead| aead.decrypt(&inner, aad, sealed));
+        zeroize(&mut subkey);
+        result
     }
 }

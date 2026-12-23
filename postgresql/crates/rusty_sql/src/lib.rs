@@ -15,9 +15,14 @@
 #![deny(missing_docs)]
 
 pub mod ast;
+pub mod deparse;
 pub mod lexer;
 pub mod parser;
 pub mod span;
 
+pub use deparse::{
+    DeparseOptions, KeywordCase, QuoteIdentifiers, deparse_statement, deparse_statements,
+    roundtrip_ok,
+};
 pub use parser::{ParseError, parse_sql};
 pub use span::Span;

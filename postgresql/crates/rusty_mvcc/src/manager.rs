@@ -1,35 +1,54 @@
-//! Transaction lifecycle and snapshot acquisition.
+//! Transaction lifecycle, snapshots, subtransactions and two-phase commit.
 //!
-//! [`TransactionManager`] owns the transaction table, the next transaction id
-//! and the [`Clog`]. Transaction ids are assigned lazily: [`begin`] only
-//! creates an entry, and [`assign_xid`] hands out an id the first time a
-//! transaction actually writes something.
+//! [`TransactionManager`] is shared through an [`Arc`] and synchronises its
+//! state internally, so several threads can begin, commit, abort and take
+//! snapshots concurrently.
 //!
-//! Subtransactions form a stack: [`begin_subtransaction`] nests above the
-//! current transaction, and commits/aborts must happen in stack order. A
-//! subtransaction that commits is recorded as
-//! [`TransactionStatus::SubCommitted`] until its top-level parent commits or
-//! aborts, at which point every descendant is resolved.
+//! # Lock order
 //!
-//! # Thread safety
+//! The manager owns four locks. Code must acquire them in this order and never
+//! acquire an earlier lock while holding a later one:
 //!
-//! This is a **single-writer** design: all mutation goes through `&mut self`,
-//! so one backend owns a manager at a time and no locking is required inside.
-//! The commit log files are assumed to have exactly one writer process. A
-//! future shared version will keep a process table behind a lock and give each
-//! backend its own transaction state; [`TransactionTable`] already abstracts
-//! the snapshot-relevant part of that table.
+//! 1. `inner` - the transaction table, active set, next xid and prepared state,
+//! 2. `snapshots` - the registry of live snapshots,
+//! 3. `clog` - transaction commit status,
+//! 4. `subtrans` - subtransaction parent links,
+//! 5. `xidgen` - the batch-reservation lock inside [`XidGen`], taken only while
+//!    `inner` is held or by a standalone caller.
 //!
-//! [`begin`]: TransactionManager::begin
-//! [`assign_xid`]: TransactionManager::assign_xid
-//! [`begin_subtransaction`]: TransactionManager::begin_subtransaction
+//! Most methods take a single lock at a time. `assign_xid`, `commit` and
+//! `abort` take `inner` and then `clog` (and `subtrans` for `assign_xid`);
+//! everything else releases one lock before taking the next.
+//!
+//! # Subtransactions
+//!
+//! Subtransactions nest above a parent and must finish before it. A committed
+//! subtransaction is recorded as [`TransactionStatus::SubCommitted`] until its
+//! top-level transaction resolves. Parent links live in a
+//! [`SubtransStore`], which lets a compressed snapshot resolve any subxid to
+//! its top-level transaction.
+//!
+//! # Two-phase commit
+//!
+//! [`TransactionManager::prepare`] writes the GID and participating xids to a
+//! [`TwoPhaseStore`], removes the transaction from the active set and leaves
+//! its xids in progress. [`TransactionManager::commit_prepared`] and
+//! [`TransactionManager::rollback_prepared`] resolve them later, possibly in a
+//! new process after [`TransactionManager::open`] has reloaded the directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::clog::{Clog, TransactionStatus};
 use crate::error::MvccError;
-use crate::snapshot::{MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
+use crate::snapshot::{Snapshot, SnapshotBuilder, TransactionTable};
+use crate::snapshot_registry::{SnapshotGuard, SnapshotRegistry};
+use crate::subtrans::SubtransStore;
+use crate::twophase::{PreparedTransaction, TwoPhaseStore};
+use crate::vacuum::FreezeHorizon;
 use crate::xid::{CommandId, TransactionId};
+use crate::xidgen::XidGen;
 
 /// A handle to a transaction or subtransaction.
 ///
@@ -52,6 +71,7 @@ enum TransactionState {
     Committed,
     Aborted,
     SubCommitted,
+    Prepared,
 }
 
 #[derive(Debug)]
@@ -63,18 +83,170 @@ struct TransactionData {
     children: Vec<TransactionHandle>,
 }
 
-/// Owns the transaction table, the next xid and the commit log.
 #[derive(Debug)]
-pub struct TransactionManager {
+struct Inner {
     next_xid: TransactionId,
     next_handle: u64,
     transactions: BTreeMap<TransactionHandle, TransactionData>,
-    active: Vec<TransactionHandle>,
-    clog: Clog,
+    active: BTreeSet<TransactionHandle>,
+    prepared_handles: BTreeMap<String, TransactionHandle>,
+    twophase: TwoPhaseStore,
+}
+
+impl Inner {
+    fn new(next_xid: TransactionId, twophase: TwoPhaseStore) -> Self {
+        Self {
+            next_xid,
+            next_handle: 1,
+            transactions: BTreeMap::new(),
+            active: BTreeSet::new(),
+            prepared_handles: BTreeMap::new(),
+            twophase,
+        }
+    }
+
+    fn transaction(&self, handle: TransactionHandle) -> Result<&TransactionData, MvccError> {
+        self.transactions
+            .get(&handle)
+            .ok_or_else(|| unknown_handle(handle))
+    }
+
+    fn transaction_mut(
+        &mut self,
+        handle: TransactionHandle,
+    ) -> Result<&mut TransactionData, MvccError> {
+        self.transactions
+            .get_mut(&handle)
+            .ok_or_else(|| unknown_handle(handle))
+    }
+
+    fn is_descendant(&self, child: TransactionHandle, ancestor: TransactionHandle) -> bool {
+        let mut current = Some(child);
+        let mut steps = 0usize;
+        while let Some(handle) = current {
+            if handle == ancestor {
+                return true;
+            }
+            steps += 1;
+            if steps > self.transactions.len() {
+                return false;
+            }
+            current = self.transactions.get(&handle).and_then(|data| data.parent);
+        }
+        false
+    }
+
+    fn has_active_descendant(&self, handle: TransactionHandle) -> bool {
+        self.active
+            .iter()
+            .copied()
+            .any(|other| other != handle && self.is_descendant(other, handle))
+    }
+
+    fn in_progress_xids(&self) -> Vec<TransactionId> {
+        let mut xids = BTreeSet::new();
+        for data in self.transactions.values() {
+            if matches!(
+                data.state,
+                TransactionState::InProgress
+                    | TransactionState::SubCommitted
+                    | TransactionState::Prepared
+            ) && data.xid.is_valid()
+            {
+                xids.insert(data.xid);
+            }
+        }
+        for record in self.twophase.recover() {
+            for xid in record.xids() {
+                xids.insert(*xid);
+            }
+        }
+        xids.into_iter().collect()
+    }
+
+    fn local_oldest_xmin(&self) -> TransactionId {
+        self.in_progress_xids()
+            .into_iter()
+            .reduce(TransactionId::min)
+            .unwrap_or(self.next_xid)
+    }
+
+    fn current_command_id(&self) -> CommandId {
+        self.active
+            .iter()
+            .next_back()
+            .and_then(|handle| self.transactions.get(handle))
+            .map_or(CommandId::FIRST, |data| data.cid)
+    }
+
+    fn resolve_descendants(
+        &mut self,
+        handle: TransactionHandle,
+        status: TransactionStatus,
+        clog: &mut Clog,
+    ) -> Result<(), MvccError> {
+        let children = self.transaction(handle)?.children.clone();
+        for child in children {
+            self.resolve_descendants(child, status, clog)?;
+            let (xid, state) = {
+                let data = self.transaction(child)?;
+                (data.xid, data.state)
+            };
+            if xid.is_valid() && state == TransactionState::SubCommitted {
+                clog.set_status(xid, status)?;
+                let new_state = match status {
+                    TransactionStatus::Committed => TransactionState::Committed,
+                    TransactionStatus::Aborted => TransactionState::Aborted,
+                    _ => state,
+                };
+                self.transaction_mut(child)?.state = new_state;
+            }
+        }
+        Ok(())
+    }
+
+    fn abort_tree(&mut self, handle: TransactionHandle, clog: &mut Clog) -> Result<(), MvccError> {
+        let children = self.transaction(handle)?.children.clone();
+        for child in children {
+            self.abort_tree(child, clog)?;
+        }
+        let xid = self.transaction(handle)?.xid;
+        if xid.is_valid() {
+            clog.set_status(xid, TransactionStatus::Aborted)?;
+        }
+        self.transaction_mut(handle)?.state = TransactionState::Aborted;
+        Ok(())
+    }
+
+    fn collect_xids(&self, handle: TransactionHandle, out: &mut Vec<TransactionId>) {
+        if let Some(data) = self.transactions.get(&handle) {
+            if data.xid.is_valid() {
+                out.push(data.xid);
+            }
+            for child in &data.children {
+                self.collect_xids(*child, out);
+            }
+        }
+    }
+}
+
+fn unknown_handle(handle: TransactionHandle) -> MvccError {
+    MvccError::Corrupt(format!("unknown transaction handle {}", handle.raw()))
+}
+
+/// Shared transaction manager with interior synchronisation.
+#[derive(Debug)]
+pub struct TransactionManager {
+    inner: Mutex<Inner>,
+    clog: Mutex<Clog>,
+    subtrans: Arc<Mutex<SubtransStore>>,
+    snapshots: Arc<SnapshotRegistry>,
+    xidgen: XidGen,
 }
 
 impl TransactionManager {
-    /// Creates a manager with an in-memory commit log.
+    /// Creates a manager with in-memory commit log, subtransaction store and
+    /// two-phase state.
     ///
     /// `start_xid` is the first id that will be assigned; special ids are
     /// advanced to [`TransactionId::FIRST_NORMAL`].
@@ -86,93 +258,215 @@ impl TransactionManager {
     /// Creates a manager that uses `clog` for transaction status.
     #[must_use]
     pub fn with_clog(start_xid: TransactionId, clog: Clog) -> Self {
+        Self::with_clog_and_twophase(start_xid, clog, TwoPhaseStore::in_memory())
+    }
+
+    /// Creates a manager backed by a `pg_twophase`-style directory.
+    ///
+    /// Prepared transactions found in the directory are loaded and the next
+    /// xid is advanced past them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError`] when the directory cannot be read or a prepared
+    /// record is corrupt.
+    pub fn open(
+        start_xid: TransactionId,
+        clog: Clog,
+        twophase_dir: impl AsRef<Path>,
+    ) -> Result<Self, MvccError> {
+        Self::open_with_xidgen(start_xid, clog, twophase_dir, XidGen::new(start_xid))
+    }
+
+    /// Like [`TransactionManager::open`], but resumes an existing
+    /// [`XidGen`] so reserved transaction ids are never reused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError`] when the directory cannot be read or a prepared
+    /// record is corrupt.
+    pub fn open_with_xidgen(
+        start_xid: TransactionId,
+        clog: Clog,
+        twophase_dir: impl AsRef<Path>,
+        xidgen: XidGen,
+    ) -> Result<Self, MvccError> {
+        let twophase = TwoPhaseStore::open(twophase_dir)?;
+        let manager = Self::with_parts(start_xid, clog, twophase, xidgen);
+        {
+            let mut inner = crate::lock(&manager.inner);
+            let recovered = inner
+                .twophase
+                .recover()
+                .iter()
+                .flat_map(|record| record.xids().iter().copied())
+                .reduce(TransactionId::max);
+            let mut floor = manager.xidgen.peek();
+            if let Some(max) = recovered {
+                floor = floor.max(max.next());
+            }
+            if inner.next_xid.is_older_than(floor) {
+                inner.next_xid = floor;
+            }
+        }
+        Ok(manager)
+    }
+
+    /// Creates a manager from an existing commit log and two-phase store.
+    #[must_use]
+    pub fn with_clog_and_twophase(
+        start_xid: TransactionId,
+        clog: Clog,
+        twophase: TwoPhaseStore,
+    ) -> Self {
+        Self::with_parts(start_xid, clog, twophase, XidGen::new(start_xid))
+    }
+
+    fn with_parts(
+        start_xid: TransactionId,
+        clog: Clog,
+        twophase: TwoPhaseStore,
+        xidgen: XidGen,
+    ) -> Self {
         let start_xid = if start_xid.is_normal() {
             start_xid
         } else {
             TransactionId::FIRST_NORMAL
         };
+        let next_xid = start_xid.max(xidgen.peek());
         Self {
-            next_xid: start_xid,
-            next_handle: 1,
-            transactions: BTreeMap::new(),
-            active: Vec::new(),
-            clog,
+            inner: Mutex::new(Inner::new(next_xid, twophase)),
+            clog: Mutex::new(clog),
+            subtrans: Arc::new(Mutex::new(SubtransStore::in_memory())),
+            snapshots: Arc::new(SnapshotRegistry::new()),
+            xidgen,
         }
     }
 
-    /// Returns the commit log.
+    /// Returns the transaction id generator.
     #[must_use]
-    pub fn clog(&self) -> &Clog {
-        &self.clog
+    pub fn xidgen(&self) -> &XidGen {
+        &self.xidgen
     }
 
-    /// Returns the commit log for checkpointing or truncation.
-    pub fn clog_mut(&mut self) -> &mut Clog {
-        &mut self.clog
+    /// Returns the commit log.
+    pub fn clog(&self) -> MutexGuard<'_, Clog> {
+        crate::lock(&self.clog)
+    }
+
+    /// Returns the commit log. The guard is the same as [`TransactionManager::clog`].
+    pub fn clog_mut(&self) -> MutexGuard<'_, Clog> {
+        crate::lock(&self.clog)
+    }
+
+    /// Returns the subtransaction parent store.
+    pub fn subtrans(&self) -> MutexGuard<'_, SubtransStore> {
+        crate::lock(&self.subtrans)
+    }
+
+    /// Returns the snapshot registry.
+    #[must_use]
+    pub fn snapshot_registry(&self) -> &SnapshotRegistry {
+        &self.snapshots
     }
 
     /// Returns the next transaction id that will be assigned.
     #[must_use]
     pub fn next_xid(&self) -> TransactionId {
-        self.next_xid
+        crate::lock(&self.inner).next_xid
     }
 
-    /// Returns the number of nested transactions currently open.
+    /// Returns the number of open transactions and subtransactions.
     #[must_use]
     pub fn active_depth(&self) -> usize {
-        self.active.len()
+        crate::lock(&self.inner).active.len()
+    }
+
+    /// Returns the open transaction handles, in ascending order.
+    #[must_use]
+    pub fn active_handles(&self) -> Vec<TransactionHandle> {
+        crate::lock(&self.inner).active.iter().copied().collect()
     }
 
     /// Returns the number of transaction entries ever created.
     #[must_use]
     pub fn transaction_count(&self) -> usize {
-        self.transactions.len()
+        crate::lock(&self.inner).transactions.len()
     }
 
-    /// Starts a transaction, or a subtransaction when one is already active.
-    pub fn begin(&mut self) -> TransactionHandle {
-        let handle = TransactionHandle(self.next_handle);
-        self.next_handle = self.next_handle.wrapping_add(1);
-        let parent = self.active.last().copied();
-        self.transactions.insert(
+    /// Starts a top-level transaction.
+    pub fn begin(&self) -> TransactionHandle {
+        let mut inner = crate::lock(&self.inner);
+        let handle = TransactionHandle(inner.next_handle);
+        inner.next_handle = inner.next_handle.wrapping_add(1);
+        inner.transactions.insert(
             handle,
             TransactionData {
                 xid: TransactionId::INVALID,
                 cid: CommandId::FIRST,
                 state: TransactionState::InProgress,
-                parent,
+                parent: None,
                 children: Vec::new(),
             },
         );
-        if let Some(parent) = parent
-            && let Some(data) = self.transactions.get_mut(&parent)
-        {
-            data.children.push(handle);
-        }
-        self.active.push(handle);
+        inner.active.insert(handle);
         handle
     }
 
-    /// Starts a subtransaction nested in the current transaction.
+    /// Starts a subtransaction below the most recently started transaction.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Unsupported`] when no transaction is active and
-    /// [`MvccError::SubXidOverflow`] when the nesting limit is reached. The
-    /// overflow case is the stub for PostgreSQL's `pg_subtrans` fallback.
-    pub fn begin_subtransaction(&mut self) -> Result<TransactionHandle, MvccError> {
-        if self.active.is_empty() {
-            return Err(MvccError::Unsupported(
+    /// Returns [`MvccError::Unsupported`] when no transaction is active.
+    pub fn begin_subtransaction(&self) -> Result<TransactionHandle, MvccError> {
+        let parent = {
+            let inner = crate::lock(&self.inner);
+            inner.active.iter().next_back().copied()
+        };
+        match parent {
+            Some(parent) => self.begin_subtransaction_of(parent),
+            None => Err(MvccError::Unsupported(
                 "subtransaction requires a parent transaction".into(),
-            ));
+            )),
         }
-        if self.active.len() >= MAX_SUBXIDS {
-            return Err(MvccError::SubXidOverflow);
-        }
-        Ok(self.begin())
     }
 
-    /// Assigns a transaction id to `handle` if it does not have one yet.
+    /// Starts a subtransaction below `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Unsupported`] when `parent` is not active.
+    pub fn begin_subtransaction_of(
+        &self,
+        parent: TransactionHandle,
+    ) -> Result<TransactionHandle, MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        if !inner.active.contains(&parent) {
+            return Err(MvccError::Unsupported(format!(
+                "transaction {} is not active",
+                parent.raw()
+            )));
+        }
+        let handle = TransactionHandle(inner.next_handle);
+        inner.next_handle = inner.next_handle.wrapping_add(1);
+        inner.transactions.insert(
+            handle,
+            TransactionData {
+                xid: TransactionId::INVALID,
+                cid: CommandId::FIRST,
+                state: TransactionState::InProgress,
+                parent: Some(parent),
+                children: Vec::new(),
+            },
+        );
+        if let Some(data) = inner.transactions.get_mut(&parent) {
+            data.children.push(handle);
+        }
+        inner.active.insert(handle);
+        Ok(handle)
+    }
+
+    /// Assigns transaction ids to `handle` and any ancestors that lack one.
     ///
     /// Repeated calls return the same id.
     ///
@@ -180,25 +474,73 @@ impl TransactionManager {
     ///
     /// Returns [`MvccError::Corrupt`] for an unknown handle,
     /// [`MvccError::Unsupported`] for a finished transaction and any commit-log
-    /// error from storing the initial `InProgress` status.
-    pub fn assign_xid(&mut self, handle: TransactionHandle) -> Result<TransactionId, MvccError> {
-        let existing = self.transaction(handle)?.xid;
+    /// or subtransaction-store error.
+    pub fn assign_xid(&self, handle: TransactionHandle) -> Result<TransactionId, MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let existing = inner.transaction(handle)?.xid;
         if existing.is_valid() {
             return Ok(existing);
         }
-        if self.transaction(handle)?.state != TransactionState::InProgress {
-            return Err(MvccError::Unsupported(
-                "cannot assign an xid to a finished transaction".into(),
-            ));
+
+        let mut chain = Vec::new();
+        let mut cursor = Some(handle);
+        while let Some(current) = cursor {
+            chain.push(current);
+            cursor = inner
+                .transactions
+                .get(&current)
+                .and_then(|data| data.parent);
         }
-        let xid = self.next_xid;
-        self.next_xid = xid.next();
-        self.transaction_mut(handle)?.xid = xid;
-        self.clog.set_status(xid, TransactionStatus::InProgress)?;
+        chain.reverse();
+
+        let mut assignments = Vec::new();
+        for current in chain {
+            let parent_xid = inner
+                .transactions
+                .get(&current)
+                .and_then(|data| data.parent)
+                .and_then(|parent| inner.transactions.get(&parent))
+                .map(|data| data.xid);
+            let (state, has_xid) = {
+                let data = inner
+                    .transactions
+                    .get(&current)
+                    .ok_or_else(|| unknown_handle(current))?;
+                (data.state, data.xid.is_valid())
+            };
+            if has_xid {
+                continue;
+            }
+            if state != TransactionState::InProgress {
+                return Err(MvccError::Unsupported(
+                    "cannot assign an xid to a finished transaction".into(),
+                ));
+            }
+            let xid = self.xidgen.next_xid()?;
+            inner.next_xid = xid.next();
+            if let Some(data) = inner.transactions.get_mut(&current) {
+                data.xid = xid;
+            }
+            assignments.push((xid, parent_xid));
+        }
+
+        let xid = inner.transaction(handle)?.xid;
+        let mut clog = crate::lock(&self.clog);
+        for (assigned, _) in &assignments {
+            clog.set_status(*assigned, TransactionStatus::InProgress)?;
+        }
+        let mut subtrans = crate::lock(&self.subtrans);
+        for (assigned, parent) in assignments {
+            if let Some(parent) = parent
+                && parent.is_valid()
+            {
+                subtrans.set_parent(assigned, parent)?;
+            }
+        }
         Ok(xid)
     }
 
-    /// Commits `handle`, which must be the innermost active transaction.
+    /// Commits `handle`, which must have no active descendants.
     ///
     /// A subtransaction becomes [`TransactionStatus::SubCommitted`]; a
     /// top-level commit resolves every descendant to
@@ -206,16 +548,24 @@ impl TransactionManager {
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Unsupported`] when the commit is out of stack order
-    /// and any commit-log error.
-    pub fn commit(&mut self, handle: TransactionHandle) -> Result<(), MvccError> {
-        if self.active.last().copied() != Some(handle) {
+    /// Returns [`MvccError::Unsupported`] when the transaction is not active or
+    /// still has active descendants, and any commit-log error.
+    pub fn commit(&self, handle: TransactionHandle) -> Result<(), MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let mut clog = crate::lock(&self.clog);
+        if !inner.active.contains(&handle) {
+            return Err(MvccError::Unsupported(format!(
+                "transaction {} is not active",
+                handle.raw()
+            )));
+        }
+        if inner.has_active_descendant(handle) {
             return Err(MvccError::Unsupported(
-                "transactions must be committed in stack order".into(),
+                "subtransactions must finish before their parent".into(),
             ));
         }
         let (xid, parent) = {
-            let data = self.transaction(handle)?;
+            let data = inner.transaction(handle)?;
             (data.xid, data.parent)
         };
         let status = if parent.is_some() {
@@ -224,131 +574,182 @@ impl TransactionManager {
             TransactionStatus::Committed
         };
         if xid.is_valid() {
-            self.clog.set_status(xid, status)?;
+            clog.set_status(xid, status)?;
         }
         {
-            let data = self.transaction_mut(handle)?;
+            let data = inner.transaction_mut(handle)?;
             data.state = if parent.is_some() {
                 TransactionState::SubCommitted
             } else {
                 TransactionState::Committed
             };
         }
+        inner.active.remove(&handle);
         if parent.is_none() {
-            self.resolve_descendants(handle, TransactionStatus::Committed)?;
+            inner.resolve_descendants(handle, TransactionStatus::Committed, &mut clog)?;
         }
-        self.active.pop();
         Ok(())
     }
 
-    /// Aborts `handle`, which must be the innermost active transaction.
-    ///
-    /// Every descendant is aborted as well.
+    /// Aborts `handle` and every descendant.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::Unsupported`] when the abort is out of stack order
-    /// and any commit-log error.
-    pub fn abort(&mut self, handle: TransactionHandle) -> Result<(), MvccError> {
-        if self.active.last().copied() != Some(handle) {
+    /// Returns [`MvccError::Unsupported`] when the transaction is not active or
+    /// still has active descendants, and any commit-log error.
+    pub fn abort(&self, handle: TransactionHandle) -> Result<(), MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let mut clog = crate::lock(&self.clog);
+        if !inner.active.contains(&handle) {
+            return Err(MvccError::Unsupported(format!(
+                "transaction {} is not active",
+                handle.raw()
+            )));
+        }
+        if inner.has_active_descendant(handle) {
             return Err(MvccError::Unsupported(
-                "transactions must be aborted in stack order".into(),
+                "subtransactions must finish before their parent".into(),
             ));
         }
-        self.abort_tree(handle)?;
-        self.active.pop();
+        inner.abort_tree(handle, &mut clog)?;
+        inner.active.remove(&handle);
         Ok(())
     }
 
-    /// Takes a snapshot without limiting the number of in-progress ids.
+    /// Takes a snapshot of the current transaction table.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let mut builder = SnapshotBuilder::new()
-            .with_bounds(self.snapshot_xmin(), self.snapshot_xmax())
-            .with_curcid(self.current_command_id())
-            .with_max_subxids(usize::MAX);
-        for xid in self.in_progress_xids() {
-            // The limit is usize::MAX, so this cannot overflow.
-            let _ = builder.add_xip(xid);
-        }
-        builder.build()
+        self.build_snapshot()
     }
 
-    /// Takes a snapshot, reporting an error when more than [`MAX_SUBXIDS`]
-    /// transactions are in progress.
+    /// Takes a snapshot, keeping the fallible signature for callers that want
+    /// to handle a hard capacity error.
     ///
     /// # Errors
     ///
-    /// Returns [`MvccError::SubXidOverflow`] when the subxid limit is reached.
+    /// Returns [`MvccError::SubXidOverflow`] only if the snapshot's hard cap is
+    /// reached without a subtransaction store to compress it.
     pub fn try_snapshot(&self) -> Result<Snapshot, MvccError> {
-        Ok(SnapshotBuilder::from_table(self)?.build())
+        self.try_build_snapshot()
     }
 
-    /// Returns the oldest transaction id that may still be needed, or the next
-    /// id when nothing is active.
-    ///
-    /// This is the `oldestXmin` horizon used for vacuum and commit-log
-    /// truncation.
+    fn build_snapshot(&self) -> Snapshot {
+        self.try_build_snapshot().unwrap_or_else(|_| {
+            let inner = crate::lock(&self.inner);
+            Snapshot::new(
+                inner.local_oldest_xmin(),
+                inner.next_xid,
+                Vec::new(),
+                inner.current_command_id(),
+            )
+        })
+    }
+
+    fn try_build_snapshot(&self) -> Result<Snapshot, MvccError> {
+        let (xmin, xmax, curcid, xids) = {
+            let inner = crate::lock(&self.inner);
+            (
+                inner.local_oldest_xmin(),
+                inner.next_xid,
+                inner.current_command_id(),
+                inner.in_progress_xids(),
+            )
+        };
+        let mut builder = SnapshotBuilder::new()
+            .with_bounds(xmin, xmax)
+            .with_curcid(curcid)
+            .with_subtrans(Arc::clone(&self.subtrans));
+        builder.add_xips(xids)?;
+        Ok(builder.build())
+    }
+
+    /// Registers a snapshot and returns a guard that unregisters it on drop.
+    #[must_use]
+    pub fn register_snapshot(&self) -> SnapshotGuard {
+        let snapshot = self.snapshot();
+        self.snapshots.register(snapshot)
+    }
+
+    /// Returns the oldest transaction id that may still be needed by an active
+    /// transaction or a registered snapshot, or the next id when there is
+    /// none.
     #[must_use]
     pub fn oldest_xmin(&self) -> TransactionId {
-        let mut oldest = self.next_xid;
-        for data in self.transactions.values() {
-            if matches!(
-                data.state,
-                TransactionState::InProgress | TransactionState::SubCommitted
-            ) && data.xid.is_valid()
-                && data.xid.is_older_than(oldest)
-            {
-                oldest = data.xid;
-            }
+        let local = crate::lock(&self.inner).local_oldest_xmin();
+        match self.snapshots.oldest_xmin() {
+            Some(registered) => local.min(registered),
+            None => local,
         }
-        oldest
     }
 
-    /// Returns the xid of the innermost active transaction, or
+    /// Computes the freeze horizon from the current oldest-xmin horizon.
+    #[must_use]
+    pub fn freeze_horizon(&self, freeze_min_age: u32) -> FreezeHorizon {
+        FreezeHorizon::from_age(self.oldest_xmin(), freeze_min_age)
+    }
+
+    /// Returns the xid of the most recently started active transaction, or
     /// [`TransactionId::INVALID`].
     #[must_use]
     pub fn current_xid(&self) -> TransactionId {
-        self.active
-            .last()
-            .and_then(|handle| self.transactions.get(handle))
+        let inner = crate::lock(&self.inner);
+        inner
+            .active
+            .iter()
+            .next_back()
+            .and_then(|handle| inner.transactions.get(handle))
             .map_or(TransactionId::INVALID, |data| data.xid)
     }
 
-    /// Returns `true` when `xid` belongs to an active transaction or one of its
-    /// subtransactions.
+    /// Returns `true` when `xid` belongs to an open or prepared transaction.
     #[must_use]
     pub fn is_current_xid(&self, xid: TransactionId) -> bool {
-        self.transactions.values().any(|data| {
+        crate::lock(&self.inner).transactions.values().any(|data| {
             data.xid == xid
                 && matches!(
                     data.state,
-                    TransactionState::InProgress | TransactionState::SubCommitted
+                    TransactionState::InProgress
+                        | TransactionState::SubCommitted
+                        | TransactionState::Prepared
                 )
         })
     }
 
-    /// Advances the command id of the innermost active transaction and returns
-    /// the new value.
+    /// Advances the command id of the most recently started transaction.
     ///
     /// Returns [`CommandId::INVALID`] when no transaction is active.
-    pub fn advance_command_id(&mut self) -> CommandId {
-        let Some(handle) = self.active.last().copied() else {
-            return CommandId::INVALID;
+    pub fn advance_command_id(&self) -> CommandId {
+        let handle = {
+            let inner = crate::lock(&self.inner);
+            inner.active.iter().next_back().copied()
         };
-        match self.transactions.get_mut(&handle) {
-            Some(data) => {
-                data.cid = data.cid.next();
-                data.cid
-            }
+        match handle {
+            Some(handle) => self
+                .advance_command_id_for(handle)
+                .unwrap_or(CommandId::INVALID),
             None => CommandId::INVALID,
         }
+    }
+
+    /// Advances the command id of `handle` and returns the new value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Corrupt`] for an unknown handle.
+    pub fn advance_command_id_for(
+        &self,
+        handle: TransactionHandle,
+    ) -> Result<CommandId, MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let data = inner.transaction_mut(handle)?;
+        data.cid = data.cid.next();
+        Ok(data.cid)
     }
 
     /// Returns the commit-log status of `xid`.
     #[must_use]
     pub fn status(&self, xid: TransactionId) -> TransactionStatus {
-        self.clog.get_status(xid)
+        crate::lock(&self.clog).get_status(xid)
     }
 
     /// Persists pending commit-log changes.
@@ -356,117 +757,169 @@ impl TransactionManager {
     /// # Errors
     ///
     /// Returns any [`MvccError`] reported by [`Clog::checkpoint`].
-    pub fn checkpoint(&mut self) -> Result<(), MvccError> {
-        self.clog.checkpoint()
+    pub fn checkpoint(&self) -> Result<(), MvccError> {
+        crate::lock(&self.clog).checkpoint()
     }
 
-    /// Truncates commit-log state older than the current [`oldest_xmin`]
-    /// horizon and returns the number of dropped pages.
+    /// Truncates commit-log state older than the current oldest-xmin horizon.
     ///
     /// The caller must have frozen or removed every tuple that could still
-    /// reference the discarded ids, exactly like PostgreSQL's vacuum
-    /// truncation step.
+    /// reference the discarded ids.
     ///
     /// # Errors
     ///
     /// Returns any [`MvccError`] reported by [`Clog::truncate`].
-    ///
-    /// [`oldest_xmin`]: TransactionManager::oldest_xmin
-    pub fn truncate_clog(&mut self) -> Result<u64, MvccError> {
+    pub fn truncate_clog(&self) -> Result<u64, MvccError> {
         let horizon = self.oldest_xmin();
-        self.clog.truncate(horizon)
+        crate::lock(&self.clog).truncate(horizon)
     }
 
-    fn transaction(&self, handle: TransactionHandle) -> Result<&TransactionData, MvccError> {
-        self.transactions.get(&handle).ok_or_else(|| {
-            MvccError::Corrupt(format!("unknown transaction handle {}", handle.raw()))
-        })
-    }
-
-    fn transaction_mut(
-        &mut self,
-        handle: TransactionHandle,
-    ) -> Result<&mut TransactionData, MvccError> {
-        self.transactions.get_mut(&handle).ok_or_else(|| {
-            MvccError::Corrupt(format!("unknown transaction handle {}", handle.raw()))
-        })
-    }
-
-    fn abort_tree(&mut self, handle: TransactionHandle) -> Result<(), MvccError> {
-        let children = self.transaction(handle)?.children.clone();
-        for child in children {
-            self.abort_tree(child)?;
+    /// Prepares the top-level transaction `handle` under `gid`.
+    ///
+    /// The GID and every participating xid are persisted, the transaction
+    /// leaves the active set, and its xids remain in progress until
+    /// [`TransactionManager::commit_prepared`] or
+    /// [`TransactionManager::rollback_prepared`] runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::DuplicateGid`] when `gid` is already prepared
+    /// (SQLSTATE 42710), [`MvccError::Unsupported`] for invalid transaction
+    /// shapes, and any store error.
+    pub fn prepare(&self, handle: TransactionHandle, gid: &str) -> Result<(), MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        if inner.twophase.get(gid).is_some() || inner.prepared_handles.contains_key(gid) {
+            return Err(MvccError::DuplicateGid(gid.to_string()));
         }
-        let xid = self.transaction(handle)?.xid;
-        if xid.is_valid() {
-            self.clog.set_status(xid, TransactionStatus::Aborted)?;
+        let data = inner.transaction(handle)?;
+        if data.parent.is_some() {
+            return Err(MvccError::Unsupported(
+                "only top-level transactions can be prepared".into(),
+            ));
         }
-        self.transaction_mut(handle)?.state = TransactionState::Aborted;
+        if !data.xid.is_valid() {
+            return Err(MvccError::Unsupported(
+                "prepared transaction requires an assigned xid".into(),
+            ));
+        }
+        if !inner.active.contains(&handle) {
+            return Err(MvccError::Unsupported(format!(
+                "transaction {} is not active",
+                handle.raw()
+            )));
+        }
+        if inner.has_active_descendant(handle) {
+            return Err(MvccError::Unsupported(
+                "subtransactions must finish before prepare".into(),
+            ));
+        }
+        let mut xids = Vec::new();
+        inner.collect_xids(handle, &mut xids);
+        let record = PreparedTransaction::new(gid.to_string(), xids)?;
+        inner.twophase.prepare(record)?;
+        inner.prepared_handles.insert(gid.to_string(), handle);
+        inner.transaction_mut(handle)?.state = TransactionState::Prepared;
+        inner.active.remove(&handle);
         Ok(())
     }
 
-    fn resolve_descendants(
-        &mut self,
-        handle: TransactionHandle,
-        status: TransactionStatus,
-    ) -> Result<(), MvccError> {
-        let children = self.transaction(handle)?.children.clone();
-        for child in children {
-            self.resolve_descendants(child, status)?;
-            let (xid, state) = {
-                let data = self.transaction(child)?;
-                (data.xid, data.state)
-            };
-            if xid.is_valid() && state == TransactionState::SubCommitted {
-                self.clog.set_status(xid, status)?;
-                let new_state = match status {
+    /// Commits the prepared transaction `gid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Unsupported`] when no such GID is prepared and any
+    /// commit-log or two-phase store error.
+    pub fn commit_prepared(&self, gid: &str) -> Result<(), MvccError> {
+        self.finish_prepared(gid, TransactionStatus::Committed)
+    }
+
+    /// Rolls back the prepared transaction `gid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Unsupported`] when no such GID is prepared and any
+    /// commit-log or two-phase store error.
+    pub fn rollback_prepared(&self, gid: &str) -> Result<(), MvccError> {
+        self.finish_prepared(gid, TransactionStatus::Aborted)
+    }
+
+    fn finish_prepared(&self, gid: &str, status: TransactionStatus) -> Result<(), MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let record = inner.twophase.get(gid).cloned().ok_or_else(|| {
+            MvccError::Unsupported(format!("no prepared transaction with GID {gid}"))
+        })?;
+        let mut clog = crate::lock(&self.clog);
+        for xid in record.xids() {
+            clog.set_status(*xid, status)?;
+        }
+        match status {
+            TransactionStatus::Committed => {
+                inner.twophase.commit(gid)?;
+            }
+            _ => {
+                inner.twophase.rollback(gid)?;
+            }
+        }
+        if let Some(handle) = inner.prepared_handles.remove(gid) {
+            inner.resolve_descendants(handle, status, &mut clog)?;
+            if let Some(data) = inner.transactions.get_mut(&handle) {
+                data.state = match status {
                     TransactionStatus::Committed => TransactionState::Committed,
-                    TransactionStatus::Aborted => TransactionState::Aborted,
-                    _ => state,
+                    _ => TransactionState::Aborted,
                 };
-                self.transaction_mut(child)?.state = new_state;
             }
         }
         Ok(())
+    }
+
+    /// Returns the prepared transactions currently known, including those
+    /// loaded from disk at startup.
+    #[must_use]
+    pub fn recover_prepared(&self) -> Vec<PreparedTransaction> {
+        crate::lock(&self.inner).twophase.recover()
+    }
+
+    /// Returns the prepared GIDs currently known.
+    #[must_use]
+    pub fn prepared_gids(&self) -> Vec<String> {
+        crate::lock(&self.inner).twophase.gids()
     }
 }
 
 impl TransactionTable for TransactionManager {
     fn snapshot_xmin(&self) -> TransactionId {
-        self.oldest_xmin()
+        crate::lock(&self.inner).local_oldest_xmin()
     }
 
     fn snapshot_xmax(&self) -> TransactionId {
-        self.next_xid
+        crate::lock(&self.inner).next_xid
     }
 
     fn in_progress_xids(&self) -> Vec<TransactionId> {
-        self.transactions
-            .values()
-            .filter(|data| {
-                matches!(
-                    data.state,
-                    TransactionState::InProgress | TransactionState::SubCommitted
-                ) && data.xid.is_valid()
-            })
-            .map(|data| data.xid)
-            .collect()
+        crate::lock(&self.inner).in_progress_xids()
     }
 
     fn current_command_id(&self) -> CommandId {
-        self.active
-            .last()
-            .and_then(|handle| self.transactions.get(handle))
-            .map_or(CommandId::FIRST, |data| data.cid)
+        crate::lock(&self.inner).current_command_id()
+    }
+
+    fn subtrans(&self) -> Option<Arc<Mutex<SubtransStore>>> {
+        Some(Arc::clone(&self.subtrans))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TransactionManager;
+    use super::{TransactionHandle, TransactionManager};
     use crate::clog::{Clog, TransactionStatus};
-    use crate::snapshot::MAX_SUBXIDS;
+    use crate::snapshot::{MAX_SUBXIDS, Snapshot};
     use crate::xid::{CommandId, TransactionId};
+    use crate::xidgen::{XID_BATCH_SIZE, XidGen};
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn xid(raw: u32) -> TransactionId {
         TransactionId::from_u32(raw)
@@ -476,9 +929,40 @@ mod tests {
         TransactionManager::new(xid(100))
     }
 
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rusty_mvcc_{prefix}_{}_{sequence}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
     fn begin_is_lazy_about_xid_assignment() {
-        let mut m = manager();
+        let m = manager();
         let handle = m.begin();
         assert_eq!(m.next_xid(), xid(100));
         assert_eq!(m.current_xid(), TransactionId::INVALID);
@@ -496,7 +980,7 @@ mod tests {
 
     #[test]
     fn commit_marks_the_clog() {
-        let mut m = manager();
+        let m = manager();
         let handle = m.begin();
         let assigned = m.assign_xid(handle).unwrap();
         m.commit(handle).unwrap();
@@ -507,7 +991,7 @@ mod tests {
 
     #[test]
     fn abort_marks_the_clog() {
-        let mut m = manager();
+        let m = manager();
         let handle = m.begin();
         let assigned = m.assign_xid(handle).unwrap();
         m.abort(handle).unwrap();
@@ -517,7 +1001,7 @@ mod tests {
 
     #[test]
     fn snapshot_lists_in_progress_xids() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let top_xid = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -533,7 +1017,7 @@ mod tests {
 
     #[test]
     fn subtransaction_commit_waits_for_parent() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let top_xid = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -551,7 +1035,7 @@ mod tests {
 
     #[test]
     fn subtransaction_abort_is_final() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let _ = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -569,7 +1053,7 @@ mod tests {
 
     #[test]
     fn aborting_parent_aborts_committed_children() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let top_xid = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -583,7 +1067,7 @@ mod tests {
 
     #[test]
     fn out_of_order_commit_is_rejected() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let _sub = m.begin_subtransaction().unwrap();
         let err = m.commit(top).unwrap_err();
@@ -592,7 +1076,7 @@ mod tests {
 
     #[test]
     fn subtransaction_requires_a_parent() {
-        let mut m = manager();
+        let m = manager();
         assert!(matches!(
             m.begin_subtransaction(),
             Err(crate::error::MvccError::Unsupported(_))
@@ -600,22 +1084,41 @@ mod tests {
     }
 
     #[test]
-    fn subxid_overflow_is_a_stub() {
-        let mut m = manager();
-        let _top = m.begin();
-        let mut overflowed = false;
-        for _ in 0..MAX_SUBXIDS {
-            if m.begin_subtransaction().is_err() {
-                overflowed = true;
-                break;
-            }
+    fn deep_subtransactions_compress_snapshot() {
+        let m = manager();
+        let top = m.begin();
+        let top_xid = m.assign_xid(top).unwrap();
+        let mut current = top;
+        let mut last_xid = top_xid;
+        for _ in 0..(MAX_SUBXIDS * 2) {
+            current = m.begin_subtransaction_of(current).unwrap();
+            last_xid = m.assign_xid(current).unwrap();
         }
-        assert!(overflowed, "nesting must stop at MAX_SUBXIDS");
+        let snap = m.snapshot();
+        assert!(snap.suboverflowed());
+        assert_eq!(snap.xip(), &[top_xid]);
+        assert!(snap.xid_in_progress(last_xid));
+        assert_eq!(m.subtrans().top_parent(last_xid), top_xid);
+    }
+
+    #[test]
+    fn try_snapshot_compresses_instead_of_overflowing() {
+        let m = manager();
+        let top = m.begin();
+        let top_xid = m.assign_xid(top).unwrap();
+        let mut current = top;
+        for _ in 0..=MAX_SUBXIDS {
+            current = m.begin_subtransaction_of(current).unwrap();
+            let _ = m.assign_xid(current).unwrap();
+        }
+        let snap = m.try_snapshot().unwrap();
+        assert!(snap.suboverflowed());
+        assert_eq!(snap.xip(), &[top_xid]);
     }
 
     #[test]
     fn oldest_xmin_tracks_active_transactions() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let top_xid = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -630,7 +1133,7 @@ mod tests {
 
     #[test]
     fn command_ids_advance_per_transaction() {
-        let mut m = manager();
+        let m = manager();
         let handle = m.begin();
         assert_eq!(m.snapshot().curcid(), CommandId::FIRST);
         assert_eq!(m.advance_command_id(), CommandId::from_u32(1));
@@ -641,39 +1144,8 @@ mod tests {
     }
 
     #[test]
-    fn try_snapshot_reports_subxid_overflow() {
-        let mut m = manager();
-        let _top = m.begin();
-        for _ in 0..MAX_SUBXIDS - 1 {
-            if m.begin_subtransaction().is_err() {
-                break;
-            }
-        }
-        // Give every nested transaction an xid: exactly MAX_SUBXIDS are active.
-        let handles = m.active.clone();
-        for handle in handles {
-            let _ = m.assign_xid(handle);
-        }
-        assert_eq!(m.snapshot().xip().len(), MAX_SUBXIDS);
-
-        // A committed subtransaction stays in progress for other snapshots, so
-        // freeing its stack slot lets another xid push us over the limit.
-        let sub = *m.active.last().unwrap();
-        m.commit(sub).unwrap();
-        let extra = m.begin_subtransaction().unwrap();
-        let _ = m.assign_xid(extra).unwrap();
-
-        assert!(matches!(
-            m.try_snapshot(),
-            Err(crate::error::MvccError::SubXidOverflow)
-        ));
-        // The unlimited snapshot always works.
-        assert_eq!(m.snapshot().xip().len(), MAX_SUBXIDS + 1);
-    }
-
-    #[test]
     fn is_current_xid_covers_subtransactions() {
-        let mut m = manager();
+        let m = manager();
         let top = m.begin();
         let top_xid = m.assign_xid(top).unwrap();
         let sub = m.begin_subtransaction().unwrap();
@@ -685,7 +1157,7 @@ mod tests {
 
     #[test]
     fn checkpoint_with_in_memory_clog_succeeds() {
-        let mut m = manager();
+        let m = manager();
         let handle = m.begin();
         let _ = m.assign_xid(handle).unwrap();
         m.checkpoint().unwrap();
@@ -697,11 +1169,208 @@ mod tests {
         let mut clog = Clog::in_memory();
         clog.set_status(xid(5), TransactionStatus::Committed)
             .unwrap();
-        let mut m = TransactionManager::with_clog(xid(32_768), clog);
+        let m = TransactionManager::with_clog(xid(32_768), clog);
         let handle = m.begin();
         let _ = m.assign_xid(handle).unwrap();
-        // The horizon is page 1, so the old page-0 entry is discarded.
         assert_eq!(m.truncate_clog().unwrap(), 1);
         assert_eq!(m.clog().oldest_page(), 1);
+    }
+
+    #[test]
+    fn prepare_commit_roundtrip() {
+        let m = manager();
+        let handle = m.begin();
+        let assigned = m.assign_xid(handle).unwrap();
+        m.prepare(handle, "gid-commit").unwrap();
+        assert_eq!(m.active_depth(), 0);
+        assert_eq!(m.status(assigned), TransactionStatus::InProgress);
+        assert!(m.snapshot().xid_in_progress(assigned));
+        assert_eq!(m.recover_prepared().len(), 1);
+        m.commit_prepared("gid-commit").unwrap();
+        assert_eq!(m.status(assigned), TransactionStatus::Committed);
+        assert!(m.recover_prepared().is_empty());
+    }
+
+    #[test]
+    fn prepare_rollback_roundtrip() {
+        let m = manager();
+        let handle = m.begin();
+        let assigned = m.assign_xid(handle).unwrap();
+        m.prepare(handle, "gid-rollback").unwrap();
+        m.rollback_prepared("gid-rollback").unwrap();
+        assert_eq!(m.status(assigned), TransactionStatus::Aborted);
+        assert!(m.recover_prepared().is_empty());
+    }
+
+    #[test]
+    fn duplicate_gid_is_rejected() {
+        let m = manager();
+        let first = m.begin();
+        let _ = m.assign_xid(first).unwrap();
+        m.prepare(first, "same-gid").unwrap();
+        let second = m.begin();
+        let _ = m.assign_xid(second).unwrap();
+        let err = m.prepare(second, "same-gid").unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::MvccError::DuplicateGid(ref gid) if gid == "same-gid"
+        ));
+        assert!(err.to_string().contains("42710"));
+    }
+
+    #[test]
+    fn prepared_survives_reopen_and_commits() {
+        let dir = TempDir::new("manager_2pc_commit");
+        let assigned;
+        {
+            let m = TransactionManager::open(xid(100), Clog::in_memory(), dir.path()).unwrap();
+            let handle = m.begin();
+            assigned = m.assign_xid(handle).unwrap();
+            m.prepare(handle, "persisted").unwrap();
+        }
+        let m = TransactionManager::open(xid(100), Clog::in_memory(), dir.path()).unwrap();
+        assert_eq!(m.next_xid(), assigned.next());
+        assert!(m.snapshot().xid_in_progress(assigned));
+        assert_eq!(m.recover_prepared()[0].gid(), "persisted");
+        m.commit_prepared("persisted").unwrap();
+        assert_eq!(m.status(assigned), TransactionStatus::Committed);
+    }
+
+    #[test]
+    fn prepared_survives_reopen_and_rolls_back() {
+        let dir = TempDir::new("manager_2pc_rollback");
+        let assigned;
+        {
+            let m = TransactionManager::open(xid(100), Clog::in_memory(), dir.path()).unwrap();
+            let handle = m.begin();
+            assigned = m.assign_xid(handle).unwrap();
+            m.prepare(handle, "persisted").unwrap();
+        }
+        let m = TransactionManager::open(xid(100), Clog::in_memory(), dir.path()).unwrap();
+        m.rollback_prepared("persisted").unwrap();
+        assert_eq!(m.status(assigned), TransactionStatus::Aborted);
+        assert!(m.recover_prepared().is_empty());
+    }
+
+    #[test]
+    fn prepare_requires_an_assigned_xid() {
+        let m = manager();
+        let handle = m.begin();
+        assert!(matches!(
+            m.prepare(handle, "gid"),
+            Err(crate::error::MvccError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn horizon_is_held_by_registered_snapshots() {
+        let m = manager();
+        let first = m.begin();
+        let first_xid = m.assign_xid(first).unwrap();
+        let guard = m.register_snapshot();
+        assert_eq!(guard.xmin(), first_xid);
+        let second = m.begin();
+        let _ = m.assign_xid(second).unwrap();
+        m.commit(second).unwrap();
+        m.commit(first).unwrap();
+
+        assert_eq!(m.oldest_xmin(), first_xid);
+        let horizon = m.freeze_horizon(10);
+        assert_eq!(horizon.oldest_xmin(), first_xid);
+
+        drop(guard);
+        assert_eq!(m.oldest_xmin(), xid(102));
+        assert!(m.snapshot_registry().is_empty());
+    }
+
+    #[test]
+    fn persisted_xidgen_is_not_reused_after_reopen() {
+        let dir = TempDir::new("manager_xidgen");
+        let watermark = dir.path().join("xid_high_water");
+        let twophase = dir.path().join("twophase");
+        let first;
+        {
+            let xidgen = XidGen::open(&watermark, xid(100)).unwrap();
+            let m = TransactionManager::open_with_xidgen(
+                xid(100),
+                Clog::in_memory(),
+                &twophase,
+                xidgen,
+            )
+            .unwrap();
+            let handle = m.begin();
+            first = m.assign_xid(handle).unwrap();
+        }
+        let xidgen = XidGen::open(&watermark, xid(100)).unwrap();
+        let m =
+            TransactionManager::open_with_xidgen(xid(100), Clog::in_memory(), &twophase, xidgen)
+                .unwrap();
+        assert_eq!(m.next_xid(), xid(100 + XID_BATCH_SIZE));
+        assert!(first.is_older_than(m.next_xid()));
+        let handle = m.begin();
+        assert_eq!(m.assign_xid(handle).unwrap(), xid(100 + XID_BATCH_SIZE));
+    }
+
+    #[test]
+    fn concurrent_transactions_are_correct() {
+        let m = Arc::new(TransactionManager::new(xid(1000)));
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut joins = Vec::new();
+        for index in 0..threads {
+            let m = Arc::clone(&m);
+            let barrier = Arc::clone(&barrier);
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let top: TransactionHandle = m.begin();
+                let top_xid = m.assign_xid(top).unwrap();
+                let sub = m.begin_subtransaction_of(top).unwrap();
+                let sub_xid = m.assign_xid(sub).unwrap();
+                let snap = m.snapshot();
+                if index % 2 == 0 {
+                    m.commit(sub).unwrap();
+                    m.commit(top).unwrap();
+                } else {
+                    m.abort(sub).unwrap();
+                    m.abort(top).unwrap();
+                }
+                (top_xid, sub_xid, snap)
+            }));
+        }
+
+        let mut xids = Vec::new();
+        let mut snapshots = Vec::new();
+        for join in joins {
+            let (top, sub, snap) = join.join().unwrap();
+            xids.push(top);
+            xids.push(sub);
+            snapshots.push(snap);
+        }
+
+        let unique: BTreeSet<TransactionId> = xids.iter().copied().collect();
+        assert_eq!(unique.len(), xids.len(), "xids must be unique");
+        assert_eq!(m.active_depth(), 0);
+        assert_eq!(m.next_xid(), xid(1000 + 16));
+        for xid in &xids {
+            assert!(matches!(
+                m.status(*xid),
+                TransactionStatus::Committed | TransactionStatus::Aborted
+            ));
+        }
+        for snap in snapshots {
+            check_snapshot(&snap, &unique);
+        }
+    }
+
+    fn check_snapshot(snapshot: &Snapshot, assigned: &BTreeSet<TransactionId>) {
+        assert!(snapshot.xmin().as_u32() <= snapshot.xmax().as_u32());
+        let mut previous = 0;
+        for xid in snapshot.xip() {
+            assert!(assigned.contains(xid), "snapshot lists an unassigned xid");
+            assert!(xid.as_u32() >= previous, "xip must be sorted and unique");
+            previous = xid.as_u32();
+            assert!(!xid.is_older_than(snapshot.xmin()));
+            assert!(xid.is_older_than(snapshot.xmax()));
+        }
     }
 }

@@ -21,6 +21,8 @@
 
 use std::fmt;
 
+use crate::single_byte_tables::{ISO_8859_15_TO_UNICODE, KOI8R_TO_UNICODE, WIN1251_TO_UNICODE};
+
 /// Size of PostgreSQL's `NameData` buffer, including the terminating NUL.
 pub const NAMEDATALEN: usize = 64;
 
@@ -36,10 +38,23 @@ pub enum Encoding {
     Latin1,
     /// Windows code page 1252.
     Win1252,
+    /// Windows code page 1251 (Cyrillic).
+    Win1251,
+    /// ISO 8859-15 (Latin-9), known to PostgreSQL as `LATIN9`.
+    Iso885915,
+    /// KOI8-R (Cyrillic).
+    Koi8R,
     /// The "no encoding" byte pass-through encoding.
     SqlAscii,
     /// Seven-bit US-ASCII.
     Ascii,
+    /// A multibyte encoding that is recognized by name but has no conversion
+    /// tables here.
+    ///
+    /// Conversions for it fail with [`EncodingError::UnsupportedEncoding`]
+    /// instead of silently mangling text. The payload is the canonical name,
+    /// for example `EUC_JP` or `SJIS`.
+    Unsupported(&'static str),
 }
 
 impl Encoding {
@@ -49,8 +64,12 @@ impl Encoding {
             Self::Utf8 => "UTF8",
             Self::Latin1 => "LATIN1",
             Self::Win1252 => "WIN1252",
+            Self::Win1251 => "WIN1251",
+            Self::Iso885915 => "LATIN9",
+            Self::Koi8R => "KOI8R",
             Self::SqlAscii => "SQL_ASCII",
             Self::Ascii => "ASCII",
+            Self::Unsupported(name) => name,
         }
     }
 
@@ -66,15 +85,38 @@ impl Encoding {
             "UTF8" | "UNICODE" => Ok(Self::Utf8),
             "LATIN1" | "ISO88591" | "L1" | "CP819" => Ok(Self::Latin1),
             "WIN1252" | "CP1252" | "WINDOWS1252" => Ok(Self::Win1252),
+            "WIN1251" | "CP1251" | "WINDOWS1251" => Ok(Self::Win1251),
+            "LATIN9" | "ISO885915" | "L9" => Ok(Self::Iso885915),
+            "KOI8R" => Ok(Self::Koi8R),
             "SQLASCII" => Ok(Self::SqlAscii),
             "ASCII" | "USASCII" => Ok(Self::Ascii),
+            "EUCJP" => Ok(Self::Unsupported("EUC_JP")),
+            "SJIS" | "SHIFTJIS" => Ok(Self::Unsupported("SJIS")),
+            "BIG5" => Ok(Self::Unsupported("BIG5")),
+            "GBK" => Ok(Self::Unsupported("GBK")),
+            "EUCKR" => Ok(Self::Unsupported("EUC_KR")),
+            "EUCCN" => Ok(Self::Unsupported("EUC_CN")),
             _ => Err(EncodingError::UnknownEncoding(name.to_string())),
         }
     }
 
     /// Returns whether every character of the encoding occupies one byte.
     pub fn is_single_byte(self) -> bool {
-        !matches!(self, Self::Utf8)
+        matches!(
+            self,
+            Self::Ascii
+                | Self::Latin1
+                | Self::Win1252
+                | Self::Win1251
+                | Self::Iso885915
+                | Self::Koi8R
+                | Self::SqlAscii
+        )
+    }
+
+    /// Returns whether conversions are implemented for this encoding.
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported(_))
     }
 }
 
@@ -102,6 +144,8 @@ pub enum EncodingError {
     UnknownEncoding(String),
     /// The collation name is not known.
     UnknownCollation(String),
+    /// The encoding is recognized but conversions for it are not implemented.
+    UnsupportedEncoding(String),
 }
 
 impl fmt::Display for EncodingError {
@@ -118,6 +162,9 @@ impl fmt::Display for EncodingError {
             }
             Self::UnknownEncoding(name) => write!(f, "unknown encoding: {name}"),
             Self::UnknownCollation(name) => write!(f, "unknown collation: {name}"),
+            Self::UnsupportedEncoding(name) => {
+                write!(f, "encoding is recognized but not supported: {name}")
+            }
         }
     }
 }
@@ -155,17 +202,29 @@ const WIN1252_TO_UNICODE: [u16; 256] = [
     0x00FC, 0x00FD, 0x00FE, 0x00FF,
 ];
 
-fn win1252_decode(byte: u8) -> char {
-    char::from_u32(u32::from(WIN1252_TO_UNICODE[usize::from(byte)]))
-        .unwrap_or(char::REPLACEMENT_CHARACTER)
+fn decode_with_table(bytes: &[u8], table: &[u16; 256]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| {
+            char::from_u32(u32::from(table[usize::from(byte)]))
+                .unwrap_or(char::REPLACEMENT_CHARACTER)
+        })
+        .collect()
 }
 
-fn win1252_encode(character: char) -> Option<u8> {
-    let code = character as u32;
-    WIN1252_TO_UNICODE
-        .iter()
-        .position(|&candidate| u32::from(candidate) == code)
-        .map(|position| position as u8)
+fn encode_with_table(text: &str, table: &[u16; 256]) -> Result<Vec<u8>, EncodingError> {
+    let mut out = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        let code = character as u32;
+        match table
+            .iter()
+            .position(|&candidate| u32::from(candidate) == code)
+        {
+            Some(position) => out.push(position as u8),
+            None => return Err(EncodingError::Unrepresentable { character }),
+        }
+    }
+    Ok(out)
 }
 
 /// Decodes `bytes` from `from` into a UTF-8 string.
@@ -188,7 +247,11 @@ pub fn convert_to_utf8(bytes: &[u8], from: Encoding) -> Result<String, EncodingE
             Ok(bytes.iter().map(|&byte| char::from(byte)).collect())
         }
         Encoding::Latin1 => Ok(bytes.iter().map(|&byte| char::from(byte)).collect()),
-        Encoding::Win1252 => Ok(bytes.iter().map(|&byte| win1252_decode(byte)).collect()),
+        Encoding::Win1252 => Ok(decode_with_table(bytes, &WIN1252_TO_UNICODE)),
+        Encoding::Win1251 => Ok(decode_with_table(bytes, &WIN1251_TO_UNICODE)),
+        Encoding::Iso885915 => Ok(decode_with_table(bytes, &ISO_8859_15_TO_UNICODE)),
+        Encoding::Koi8R => Ok(decode_with_table(bytes, &KOI8R_TO_UNICODE)),
+        Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
 
@@ -220,16 +283,11 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
             }
             Ok(out)
         }
-        Encoding::Win1252 => {
-            let mut out = Vec::with_capacity(text.len());
-            for character in text.chars() {
-                match win1252_encode(character) {
-                    Some(byte) => out.push(byte),
-                    None => return Err(EncodingError::Unrepresentable { character }),
-                }
-            }
-            Ok(out)
-        }
+        Encoding::Win1252 => encode_with_table(text, &WIN1252_TO_UNICODE),
+        Encoding::Win1251 => encode_with_table(text, &WIN1251_TO_UNICODE),
+        Encoding::Iso885915 => encode_with_table(text, &ISO_8859_15_TO_UNICODE),
+        Encoding::Koi8R => encode_with_table(text, &KOI8R_TO_UNICODE),
+        Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
 
@@ -239,8 +297,14 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
 pub fn is_valid(bytes: &[u8], encoding: Encoding) -> bool {
     match encoding {
         Encoding::Utf8 => std::str::from_utf8(bytes).is_ok(),
-        Encoding::SqlAscii | Encoding::Latin1 | Encoding::Win1252 => true,
+        Encoding::SqlAscii
+        | Encoding::Latin1
+        | Encoding::Win1252
+        | Encoding::Win1251
+        | Encoding::Iso885915
+        | Encoding::Koi8R => true,
         Encoding::Ascii => bytes.iter().all(u8::is_ascii),
+        Encoding::Unsupported(_) => false,
     }
 }
 
@@ -300,13 +364,17 @@ pub fn truncate_identifier(identifier: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn all_encodings() -> [Encoding; 5] {
+    fn all_encodings() -> [Encoding; 9] {
         [
             Encoding::Utf8,
             Encoding::Latin1,
             Encoding::Win1252,
+            Encoding::Win1251,
+            Encoding::Iso885915,
+            Encoding::Koi8R,
             Encoding::SqlAscii,
             Encoding::Ascii,
+            Encoding::Unsupported("EUC_JP"),
         ]
     }
 
@@ -333,9 +401,9 @@ mod tests {
 
     #[test]
     fn unknown_encoding_is_reported() {
-        let error = Encoding::from_name("KOI8R").unwrap_err();
-        assert_eq!(error, EncodingError::UnknownEncoding("KOI8R".to_string()));
-        assert!(error.to_string().contains("KOI8R"));
+        let error = Encoding::from_name("KOI8U").unwrap_err();
+        assert_eq!(error, EncodingError::UnknownEncoding("KOI8U".to_string()));
+        assert!(error.to_string().contains("KOI8U"));
     }
 
     #[test]
@@ -379,6 +447,133 @@ mod tests {
             convert_from_utf8("€Ÿ“", Encoding::Win1252).unwrap(),
             vec![0x80, 0x9F, 0x93]
         );
+    }
+
+    #[test]
+    fn win1251_roundtrips_every_byte() {
+        for byte in 0..=u8::MAX {
+            let text = convert_to_utf8(&[byte], Encoding::Win1251).unwrap();
+            assert_eq!(
+                convert_from_utf8(&text, Encoding::Win1251).unwrap(),
+                vec![byte],
+                "byte {byte:#04x}"
+            );
+        }
+        assert_eq!(convert_to_utf8(&[0xC0], Encoding::Win1251).unwrap(), "А");
+        assert_eq!(convert_to_utf8(&[0xFF], Encoding::Win1251).unwrap(), "я");
+    }
+
+    #[test]
+    fn iso_8859_15_uses_euro_and_ligatures() {
+        assert_eq!(convert_to_utf8(&[0xA4], Encoding::Iso885915).unwrap(), "€");
+        assert_eq!(convert_to_utf8(&[0xA6], Encoding::Iso885915).unwrap(), "Š");
+        assert_eq!(convert_to_utf8(&[0xBC], Encoding::Iso885915).unwrap(), "Œ");
+        assert_eq!(convert_to_utf8(&[0xBD], Encoding::Iso885915).unwrap(), "œ");
+        assert_eq!(convert_to_utf8(&[0xBE], Encoding::Iso885915).unwrap(), "Ÿ");
+        assert_eq!(
+            convert_from_utf8("€ŠšŽžŒœŸ", Encoding::Iso885915).unwrap(),
+            vec![0xA4, 0xA6, 0xA8, 0xB4, 0xB8, 0xBC, 0xBD, 0xBE]
+        );
+    }
+
+    #[test]
+    fn iso_8859_15_roundtrips_every_byte() {
+        for byte in 0..=u8::MAX {
+            let text = convert_to_utf8(&[byte], Encoding::Iso885915).unwrap();
+            assert_eq!(
+                convert_from_utf8(&text, Encoding::Iso885915).unwrap(),
+                vec![byte],
+                "byte {byte:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn iso_8859_15_agrees_with_latin1_outside_special_positions() {
+        let special = [0xA4, 0xA6, 0xA8, 0xB4, 0xB8, 0xBC, 0xBD, 0xBE];
+        for byte in 0..=u8::MAX {
+            if special.contains(&byte) {
+                continue;
+            }
+            assert_eq!(
+                convert_to_utf8(&[byte], Encoding::Iso885915).unwrap(),
+                convert_to_utf8(&[byte], Encoding::Latin1).unwrap(),
+                "byte {byte:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn koi8r_roundtrips_every_byte() {
+        for byte in 0..=u8::MAX {
+            let text = convert_to_utf8(&[byte], Encoding::Koi8R).unwrap();
+            assert_eq!(
+                convert_from_utf8(&text, Encoding::Koi8R).unwrap(),
+                vec![byte],
+                "byte {byte:#04x}"
+            );
+        }
+        assert_eq!(convert_to_utf8(&[0xE1], Encoding::Koi8R).unwrap(), "А");
+        assert_eq!(convert_to_utf8(&[0xC1], Encoding::Koi8R).unwrap(), "а");
+    }
+
+    #[test]
+    fn new_encoding_names_and_aliases() {
+        for (name, expected) in [
+            ("WIN1251", Encoding::Win1251),
+            ("cp1251", Encoding::Win1251),
+            ("windows-1251", Encoding::Win1251),
+            ("LATIN9", Encoding::Iso885915),
+            ("iso-8859-15", Encoding::Iso885915),
+            ("ISO_8859_15", Encoding::Iso885915),
+            ("KOI8R", Encoding::Koi8R),
+            ("koi8-r", Encoding::Koi8R),
+            ("EUC_JP", Encoding::Unsupported("EUC_JP")),
+            ("euc-jp", Encoding::Unsupported("EUC_JP")),
+            ("SJIS", Encoding::Unsupported("SJIS")),
+            ("Shift_JIS", Encoding::Unsupported("SJIS")),
+        ] {
+            assert_eq!(Encoding::from_name(name).unwrap(), expected, "{name}");
+        }
+        assert_eq!(Encoding::Win1251.name(), "WIN1251");
+        assert_eq!(Encoding::Iso885915.name(), "LATIN9");
+        assert_eq!(Encoding::Koi8R.name(), "KOI8R");
+    }
+
+    #[test]
+    fn unsupported_encodings_error_instead_of_mangling() {
+        let encoding = Encoding::from_name("EUC-JP").unwrap();
+        assert_eq!(encoding.name(), "EUC_JP");
+        assert!(!encoding.is_supported());
+        assert!(!encoding.is_single_byte());
+        assert!(!is_valid(b"abc", encoding));
+        assert_eq!(
+            convert_to_utf8(b"abc", encoding).unwrap_err(),
+            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+        );
+        assert_eq!(
+            convert_from_utf8("abc", encoding).unwrap_err(),
+            EncodingError::UnsupportedEncoding("EUC_JP".to_string())
+        );
+        assert!(char_length_in(b"abc", encoding).is_err());
+    }
+
+    #[test]
+    fn single_byte_flags_are_accurate() {
+        for encoding in [
+            Encoding::Ascii,
+            Encoding::Latin1,
+            Encoding::Win1252,
+            Encoding::Win1251,
+            Encoding::Iso885915,
+            Encoding::Koi8R,
+        ] {
+            assert!(encoding.is_single_byte(), "{encoding}");
+            assert!(encoding.is_supported(), "{encoding}");
+        }
+        assert!(!Encoding::Utf8.is_single_byte());
+        assert!(Encoding::Utf8.is_supported());
+        assert!(Encoding::SqlAscii.is_single_byte());
     }
 
     #[test]

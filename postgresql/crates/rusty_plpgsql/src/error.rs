@@ -10,6 +10,10 @@ pub mod sqlstate {
     pub const UNDEFINED_COLUMN: &str = "42703";
     /// `42883`: undefined function.
     pub const UNDEFINED_FUNCTION: &str = "42883";
+    /// `42725`: ambiguous function.
+    pub const AMBIGUOUS_FUNCTION: &str = "42725";
+    /// `21000`: cardinality violation.
+    pub const CARDINALITY_VIOLATION: &str = "21000";
     /// `42804`: datatype mismatch.
     pub const DATATYPE_MISMATCH: &str = "42804";
     /// `22012`: division by zero.

@@ -45,11 +45,27 @@ impl Locale {
         } else {
             value
         };
+        Self::uniform(&value)
+    }
+
+    /// Resolves the locale from parsed options.
+    ///
+    /// `--no-locale` selects `C`. An explicit `--locale` value is applied to
+    /// every category; without either option the default is `C`.
+    pub fn for_options(options: &Options) -> Self {
+        if options.no_locale {
+            return Self::c();
+        }
+        Self::uniform(options.locale.as_deref().unwrap_or("C"))
+    }
+
+    /// Uses `value` for every locale category.
+    pub fn uniform(value: &str) -> Self {
         Self {
-            messages: value.clone(),
-            monetary: value.clone(),
-            numeric: value.clone(),
-            time: value,
+            messages: value.to_owned(),
+            monetary: value.to_owned(),
+            numeric: value.to_owned(),
+            time: value.to_owned(),
         }
     }
 }

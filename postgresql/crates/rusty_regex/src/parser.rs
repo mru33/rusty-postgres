@@ -1,9 +1,10 @@
 //! Recursive-descent parser for the supported regular expression syntax.
 
-use crate::ast::{Ast, CharClass, ClassItem, PosixClass};
+use crate::ast::{AssertKind, Ast, CharClass, PosixClass};
 use crate::error::RegexError;
+use crate::unicode::Property;
 
-/// Maximum nesting depth of groups and classes.
+/// Maximum nesting depth of groups and bracket expressions.
 const MAX_DEPTH: usize = 128;
 /// Maximum number of capture groups.
 const MAX_GROUPS: usize = 512;
@@ -27,7 +28,7 @@ pub(crate) fn parse(pattern: &str, case_insensitive: bool) -> Result<Parsed, Reg
         pos: 0,
         groups: 0,
         names: Vec::new(),
-        case_insensitive,
+        flags: Flags::new(case_insensitive),
     };
     let ast = parser.parse_alt(0)?;
     if parser.pos < parser.chars.len() {
@@ -62,12 +63,32 @@ fn validate_backrefs(ast: &Ast, groups: u32) -> Result<(), RegexError> {
     Ok(())
 }
 
+/// Parse-time option flags.
+#[derive(Debug, Clone, Copy)]
+struct Flags {
+    case_insensitive: bool,
+    newline_sensitive: bool,
+    expanded: bool,
+    quoted: bool,
+}
+
+impl Flags {
+    fn new(case_insensitive: bool) -> Self {
+        Self {
+            case_insensitive,
+            newline_sensitive: false,
+            expanded: false,
+            quoted: false,
+        }
+    }
+}
+
 /// One unit inside a bracket expression.
 enum ClassUnit {
     /// A plain character, which may start or end a range.
     Char(char),
-    /// A named class or other non-range member.
-    Item(ClassItem),
+    /// A named class, property or other non-range member.
+    Expr(CharClass),
 }
 
 struct Parser {
@@ -75,7 +96,7 @@ struct Parser {
     pos: usize,
     groups: u32,
     names: Vec<(String, u32)>,
-    case_insensitive: bool,
+    flags: Flags,
 }
 
 impl Parser {
@@ -113,7 +134,28 @@ impl Parser {
     fn literal(&self, ch: char) -> Ast {
         Ast::Literal {
             ch,
-            case_insensitive: self.case_insensitive,
+            case_insensitive: self.flags.case_insensitive,
+        }
+    }
+
+    /// Skip insignificant whitespace and comments in expanded mode.
+    fn skip_expanded(&mut self) {
+        if !self.flags.expanded {
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => self.pos += 1,
+                Some('#') => {
+                    while let Some(c) = self.peek() {
+                        self.pos += 1;
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
         }
     }
 
@@ -134,11 +176,21 @@ impl Parser {
 
     fn parse_concat(&mut self, depth: usize) -> Result<Ast, RegexError> {
         let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
+        loop {
+            if self.flags.quoted {
+                let before = self.pos;
+                let quoted = self.parse_quoted();
+                items.push(quoted);
+                if self.pos == before && self.flags.quoted {
+                    break;
+                }
+                continue;
             }
-            items.push(self.parse_repeat(depth)?);
+            self.skip_expanded();
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                _ => items.push(self.parse_repeat(depth)?),
+            }
         }
         match items.len() {
             0 => Ok(Ast::Empty),
@@ -147,8 +199,32 @@ impl Parser {
         }
     }
 
+    /// Consume literal text after `(?q)` until `\E` or the end of the
+    /// enclosing group.
+    fn parse_quoted(&mut self) -> Ast {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' {
+                break;
+            }
+            if c == '\\' && self.peek_at(1) == Some('E') {
+                self.pos += 2;
+                self.flags.quoted = false;
+                break;
+            }
+            self.pos += 1;
+            items.push(self.literal(c));
+        }
+        match items.len() {
+            0 => Ast::Empty,
+            1 => items.pop().unwrap_or(Ast::Empty),
+            _ => Ast::Concat(items),
+        }
+    }
+
     fn parse_repeat(&mut self, depth: usize) -> Result<Ast, RegexError> {
         let atom = self.parse_atom(depth)?;
+        self.skip_expanded();
         let Some((min, max)) = self.try_parse_bound()? else {
             return Ok(atom);
         };
@@ -250,18 +326,28 @@ impl Parser {
         };
         match c {
             '(' => self.parse_group(depth),
-            '[' => self.parse_class(),
+            '[' => self.parse_class(depth),
             '.' => {
                 self.pos += 1;
-                Ok(Ast::Any)
+                Ok(Ast::Any {
+                    match_newline: !self.flags.newline_sensitive,
+                })
             }
             '^' => {
                 self.pos += 1;
-                Ok(Ast::Start)
+                Ok(Ast::Assert(if self.flags.newline_sensitive {
+                    AssertKind::LineStart
+                } else {
+                    AssertKind::Start
+                }))
             }
             '$' => {
                 self.pos += 1;
-                Ok(Ast::End)
+                Ok(Ast::Assert(if self.flags.newline_sensitive {
+                    AssertKind::LineEnd
+                } else {
+                    AssertKind::End
+                }))
             }
             '\\' => {
                 self.pos += 1;
@@ -278,7 +364,7 @@ impl Parser {
 
     fn parse_group(&mut self, depth: usize) -> Result<Ast, RegexError> {
         self.pos += 1;
-        let saved_ci = self.case_insensitive;
+        let saved = self.flags;
         let mut capture_index = None;
         if self.eat('?') {
             match self.peek() {
@@ -294,40 +380,6 @@ impl Parser {
                         }
                     }
                     return Err(self.error("unterminated comment group"));
-                }
-                Some('i') | Some('-') => {
-                    let mut ci = self.case_insensitive;
-                    loop {
-                        match self.peek() {
-                            Some('i') => {
-                                ci = true;
-                                self.pos += 1;
-                            }
-                            Some('-') => {
-                                self.pos += 1;
-                                if self.eat('i') {
-                                    ci = false;
-                                } else {
-                                    return Err(self.error("expected flag name after '-'"));
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    self.case_insensitive = ci;
-                    if self.eat(')') {
-                        return Ok(Ast::Empty);
-                    }
-                    if !self.eat(':') {
-                        return Err(self.error("expected ':' or ')' after group flags"));
-                    }
-                    let inner = self.parse_alt(depth + 1)?;
-                    self.expect_close()?;
-                    self.case_insensitive = saved_ci;
-                    return Ok(Ast::Group {
-                        index: None,
-                        node: Box::new(inner),
-                    });
                 }
                 Some('<') => {
                     self.pos += 1;
@@ -348,6 +400,9 @@ impl Parser {
                 Some('=') | Some('!') => {
                     return Err(RegexError::Unsupported("lookahead assertions".to_string()));
                 }
+                Some('i' | 'c' | 'n' | 'm' | 's' | 'x' | 'q' | '-') => {
+                    return self.parse_flag_group(depth, saved);
+                }
                 _ => return Err(self.error("unsupported group syntax")),
             }
         } else {
@@ -355,9 +410,82 @@ impl Parser {
         }
         let inner = self.parse_alt(depth + 1)?;
         self.expect_close()?;
-        self.case_insensitive = saved_ci;
+        self.flags = saved;
         Ok(Ast::Group {
             index: capture_index,
+            node: Box::new(inner),
+        })
+    }
+
+    fn parse_flag_group(&mut self, depth: usize, saved: Flags) -> Result<Ast, RegexError> {
+        let mut flags = self.flags;
+        loop {
+            match self.peek() {
+                Some('i') => {
+                    flags.case_insensitive = true;
+                    self.pos += 1;
+                }
+                Some('c') => {
+                    flags.case_insensitive = false;
+                    self.pos += 1;
+                }
+                Some('n') | Some('m') => {
+                    flags.newline_sensitive = true;
+                    self.pos += 1;
+                }
+                Some('s') => {
+                    flags.newline_sensitive = false;
+                    self.pos += 1;
+                }
+                Some('x') => {
+                    flags.expanded = true;
+                    self.pos += 1;
+                }
+                Some('q') => {
+                    flags.quoted = true;
+                    self.pos += 1;
+                }
+                Some('-') => {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some('i') => {
+                            flags.case_insensitive = false;
+                            self.pos += 1;
+                        }
+                        Some('n') | Some('m') => {
+                            flags.newline_sensitive = false;
+                            self.pos += 1;
+                        }
+                        Some('s') => {
+                            flags.newline_sensitive = true;
+                            self.pos += 1;
+                        }
+                        Some('x') => {
+                            flags.expanded = false;
+                            self.pos += 1;
+                        }
+                        Some('q') => {
+                            flags.quoted = false;
+                            self.pos += 1;
+                        }
+                        _ => return Err(self.error("expected flag name after '-'")),
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.flags = flags;
+        if self.eat(')') {
+            return Ok(Ast::Empty);
+        }
+        if !self.eat(':') {
+            return Err(self.error("expected ':' or ')' after group flags"));
+        }
+        let inner = self.parse_alt(depth + 1)?;
+        self.expect_close()?;
+        self.flags = saved;
+        Ok(Ast::Group {
+            index: None,
             node: Box::new(inner),
         })
     }
@@ -420,17 +548,19 @@ impl Parser {
                     _ => (PosixClass::Space, true),
                 };
                 Ok(Ast::Class {
-                    class: CharClass {
-                        negated: false,
-                        items: vec![ClassItem::Posix { class, negated }],
-                    },
+                    class: CharClass::Posix { class, negated },
                     case_insensitive: false,
                 })
             }
-            'b' => Ok(Ast::WordBoundary(true)),
-            'B' => Ok(Ast::WordBoundary(false)),
-            'A' => Ok(Ast::Start),
-            'z' | 'Z' => Ok(Ast::End),
+            'b' => Ok(Ast::Assert(AssertKind::WordBoundary)),
+            'B' => Ok(Ast::Assert(AssertKind::NotWordBoundary)),
+            'y' => Ok(Ast::Assert(AssertKind::WordBoundary)),
+            'Y' => Ok(Ast::Assert(AssertKind::NotWordBoundary)),
+            'm' => Ok(Ast::Assert(AssertKind::WordStart)),
+            'M' => Ok(Ast::Assert(AssertKind::WordEnd)),
+            'A' => Ok(Ast::Assert(AssertKind::Start)),
+            'z' | 'Z' => Ok(Ast::Assert(AssertKind::End)),
+            'E' => Ok(Ast::Empty),
             '1'..='9' => Ok(Ast::Backref(u32::from(c as u8 - b'0'))),
             'n' => Ok(self.literal('\n')),
             't' => Ok(self.literal('\t')),
@@ -439,9 +569,14 @@ impl Parser {
             'v' => Ok(self.literal('\u{b}')),
             'a' => Ok(self.literal('\u{7}')),
             'e' => Ok(self.literal('\u{1b}')),
-            'p' | 'P' => Err(RegexError::Unsupported(
-                "Unicode property escapes".to_string(),
-            )),
+            'p' | 'P' => {
+                let class = self.parse_property()?;
+                let class = if c == 'P' { negate_class(class) } else { class };
+                Ok(Ast::Class {
+                    class,
+                    case_insensitive: false,
+                })
+            }
             _ if c.is_ascii_alphanumeric() => {
                 Err(self.error(format!("invalid escape sequence '\\{c}'")))
             }
@@ -449,87 +584,176 @@ impl Parser {
         }
     }
 
-    fn parse_class(&mut self) -> Result<Ast, RegexError> {
+    fn parse_property(&mut self) -> Result<CharClass, RegexError> {
+        if !self.eat('{') {
+            return Err(self.error("expected '{' after Unicode property escape"));
+        }
+        let start = self.pos;
+        let mut name = String::new();
+        loop {
+            match self.peek() {
+                Some('}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(c) => {
+                    name.push(c);
+                    self.pos += 1;
+                }
+                None => {
+                    return Err(RegexError::Parse(format!(
+                        "unterminated Unicode property starting at character {}",
+                        start + 1
+                    )));
+                }
+            }
+        }
+        let property = Property::from_name(&name)
+            .ok_or_else(|| RegexError::Unsupported(format!("Unicode property '{name}'")))?;
+        Ok(CharClass::Property {
+            property,
+            negated: false,
+        })
+    }
+
+    fn parse_class(&mut self, depth: usize) -> Result<Ast, RegexError> {
+        let class = self.parse_bracket(depth)?;
+        Ok(Ast::Class {
+            class,
+            case_insensitive: self.flags.case_insensitive,
+        })
+    }
+
+    fn parse_bracket(&mut self, depth: usize) -> Result<CharClass, RegexError> {
+        if depth > MAX_DEPTH {
+            return Err(RegexError::TooLarge);
+        }
         self.pos += 1;
         let negated = self.eat('^');
+        let mut leading = Vec::new();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            leading.push(CharClass::Range(']', ']'));
+        }
+        let mut left = self.parse_bracket_term(depth)?;
+        if !leading.is_empty() {
+            leading.push(left);
+            left = CharClass::Union(leading);
+        }
+        loop {
+            if self.peek() == Some('&') && self.peek_at(1) == Some('&') {
+                self.pos += 2;
+                let right = self.parse_bracket_term(depth)?;
+                left = CharClass::Intersection(Box::new(left), Box::new(right));
+            } else if self.peek() == Some('-') && self.peek_at(1) == Some('-') {
+                self.pos += 2;
+                let right = self.parse_bracket_term(depth)?;
+                left = CharClass::Difference(Box::new(left), Box::new(right));
+            } else if self.peek() == Some('~') && self.peek_at(1) == Some('~') {
+                self.pos += 2;
+                let right = self.parse_bracket_term(depth)?;
+                left = CharClass::SymmetricDifference(Box::new(left), Box::new(right));
+            } else {
+                break;
+            }
+        }
+        if !self.eat(']') {
+            return Err(self.error("unterminated character class"));
+        }
+        let class = if negated {
+            CharClass::Complement(Box::new(left))
+        } else {
+            left
+        };
+        if negated && self.flags.newline_sensitive {
+            Ok(CharClass::Intersection(
+                Box::new(class),
+                Box::new(CharClass::Complement(Box::new(CharClass::Range(
+                    '\n', '\n',
+                )))),
+            ))
+        } else {
+            Ok(class)
+        }
+    }
+
+    /// Whether the next characters start a set operator with a right-hand
+    /// operand.
+    fn at_set_operator(&self) -> bool {
+        matches!(self.peek(), Some('&') | Some('-') | Some('~'))
+            && self.peek_at(1) == self.peek()
+            && self.peek_at(2).is_some_and(|next| next != ']')
+    }
+
+    fn parse_bracket_term(&mut self, depth: usize) -> Result<CharClass, RegexError> {
         let mut items = Vec::new();
-        let mut first = true;
         loop {
             match self.peek() {
                 None => return Err(self.error("unterminated character class")),
-                Some(']') => {
-                    self.pos += 1;
-                    if first {
-                        items.push(ClassItem::Range(']', ']'));
-                        first = false;
-                        continue;
+                Some(']') => break,
+                Some('[') if self.peek_at(1) == Some(':') => {
+                    items.push(self.parse_posix_class()?);
+                }
+                Some('[') => {
+                    items.push(self.parse_bracket(depth + 1)?);
+                }
+                _ if self.at_set_operator() => break,
+                _ => {
+                    let unit = self.parse_class_unit()?;
+                    match unit {
+                        ClassUnit::Expr(expr) => items.push(expr),
+                        ClassUnit::Char(start) => {
+                            let has_range = self.peek() == Some('-')
+                                && self.peek_at(1).is_some()
+                                && self.peek_at(1) != Some(']')
+                                && self.peek_at(1) != Some('-')
+                                && self.peek_at(1) != Some('[');
+                            if has_range {
+                                self.pos += 1;
+                                match self.parse_class_unit()? {
+                                    ClassUnit::Char(end) => {
+                                        if end < start {
+                                            return Err(self.error("invalid character class range"));
+                                        }
+                                        items.push(CharClass::Range(start, end));
+                                    }
+                                    ClassUnit::Expr(expr) => {
+                                        items.push(CharClass::Range(start, start));
+                                        items.push(CharClass::Range('-', '-'));
+                                        items.push(expr);
+                                    }
+                                }
+                            } else {
+                                items.push(CharClass::Range(start, start));
+                            }
+                        }
                     }
+                }
+            }
+        }
+        Ok(CharClass::Union(items))
+    }
+
+    fn parse_posix_class(&mut self) -> Result<CharClass, RegexError> {
+        self.pos += 2;
+        let negated = self.eat('^');
+        let mut name = String::new();
+        loop {
+            match self.peek() {
+                Some(':') if self.peek_at(1) == Some(']') => {
+                    self.pos += 2;
                     break;
                 }
-                Some('[') if self.peek_at(1) == Some(':') => {
-                    self.pos += 2;
-                    let class_negated = self.eat('^');
-                    let mut name = String::new();
-                    loop {
-                        match self.peek() {
-                            Some(':') if self.peek_at(1) == Some(']') => {
-                                self.pos += 2;
-                                break;
-                            }
-                            Some(c) => {
-                                name.push(c);
-                                self.pos += 1;
-                            }
-                            None => {
-                                return Err(self.error("unterminated POSIX character class"));
-                            }
-                        }
-                    }
-                    let class = PosixClass::from_name(&name).ok_or_else(|| {
-                        self.error(format!("unknown POSIX character class '[:{name}:]'"))
-                    })?;
-                    items.push(ClassItem::Posix {
-                        class,
-                        negated: class_negated,
-                    });
-                    first = false;
-                    continue;
+                Some(c) => {
+                    name.push(c);
+                    self.pos += 1;
                 }
-                _ => {}
+                None => return Err(self.error("unterminated POSIX character class")),
             }
-            let unit = self.parse_class_unit()?;
-            match unit {
-                ClassUnit::Item(item) => items.push(item),
-                ClassUnit::Char(start) => {
-                    let has_range = self.peek() == Some('-')
-                        && self.peek_at(1).is_some()
-                        && self.peek_at(1) != Some(']');
-                    if has_range {
-                        self.pos += 1;
-                        match self.parse_class_unit()? {
-                            ClassUnit::Char(end) => {
-                                if end < start {
-                                    return Err(self.error("invalid character class range"));
-                                }
-                                items.push(ClassItem::Range(start, end));
-                            }
-                            ClassUnit::Item(item) => {
-                                items.push(ClassItem::Range(start, start));
-                                items.push(ClassItem::Range('-', '-'));
-                                items.push(item);
-                            }
-                        }
-                    } else {
-                        items.push(ClassItem::Range(start, start));
-                    }
-                }
-            }
-            first = false;
         }
-        Ok(Ast::Class {
-            class: CharClass { negated, items },
-            case_insensitive: self.case_insensitive,
-        })
+        let class = PosixClass::from_name(&name)
+            .ok_or_else(|| self.error(format!("unknown POSIX character class '[:{name}:]'")))?;
+        Ok(CharClass::Posix { class, negated })
     }
 
     fn parse_class_unit(&mut self) -> Result<ClassUnit, RegexError> {
@@ -551,31 +775,22 @@ impl Parser {
             return Err(self.error("trailing backslash"));
         };
         self.pos += 1;
+        let posix = |class, negated| ClassUnit::Expr(CharClass::Posix { class, negated });
         match c {
-            'd' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Digit,
-                negated: false,
-            })),
-            'D' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Digit,
-                negated: true,
-            })),
-            'w' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Word,
-                negated: false,
-            })),
-            'W' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Word,
-                negated: true,
-            })),
-            's' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Space,
-                negated: false,
-            })),
-            'S' => Ok(ClassUnit::Item(ClassItem::Posix {
-                class: PosixClass::Space,
-                negated: true,
-            })),
+            'd' => Ok(posix(PosixClass::Digit, false)),
+            'D' => Ok(posix(PosixClass::Digit, true)),
+            'w' => Ok(posix(PosixClass::Word, false)),
+            'W' => Ok(posix(PosixClass::Word, true)),
+            's' => Ok(posix(PosixClass::Space, false)),
+            'S' => Ok(posix(PosixClass::Space, true)),
+            'p' | 'P' => {
+                let class = self.parse_property()?;
+                Ok(ClassUnit::Expr(if c == 'P' {
+                    negate_class(class)
+                } else {
+                    class
+                }))
+            }
             'b' => Ok(ClassUnit::Char('\u{8}')),
             'n' => Ok(ClassUnit::Char('\n')),
             't' => Ok(ClassUnit::Char('\t')),
@@ -584,14 +799,22 @@ impl Parser {
             'v' => Ok(ClassUnit::Char('\u{b}')),
             'a' => Ok(ClassUnit::Char('\u{7}')),
             'e' => Ok(ClassUnit::Char('\u{1b}')),
-            'p' | 'P' => Err(RegexError::Unsupported(
-                "Unicode property escapes".to_string(),
-            )),
             '1'..='9' => Err(self.error("backreferences are not allowed inside character classes")),
             _ if c.is_ascii_alphanumeric() => {
                 Err(self.error(format!("invalid escape sequence '\\{c}'")))
             }
             _ => Ok(ClassUnit::Char(c)),
         }
+    }
+}
+
+/// Complement a class, keeping property negation on the leaf when possible.
+fn negate_class(class: CharClass) -> CharClass {
+    match class {
+        CharClass::Property { property, negated } => CharClass::Property {
+            property,
+            negated: !negated,
+        },
+        other => CharClass::Complement(Box::new(other)),
     }
 }

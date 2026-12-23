@@ -1,5 +1,9 @@
 //! The catalog snapshot persisted in `global/`.
 //!
+//! This file is transitional: the current server reads it at startup, while
+//! the durable [`rusty_catalog::CatalogStore`] below `base/1` is the
+//! authoritative catalog. `initdb` writes both from the same catalog state.
+//!
 //! The snapshot is Rusty PostgreSQL's own format. It starts with an 8-byte
 //! magic, a 32-bit format version and a 64-bit payload length, followed by the
 //! payload and a trailing CRC32C that covers everything before it. The server

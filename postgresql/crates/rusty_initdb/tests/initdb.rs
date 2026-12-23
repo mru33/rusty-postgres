@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusty_initdb::{
-    AuthMethod, CatalogSnapshot, DATA_DIRECTORIES, InitdbError, Options, Outcome, SNAPSHOT_FILE,
-    initialize, read_snapshot, resolve_data_directory, run,
+    AuthMethod, CATALOG_FORMAT_VERSION, CatalogSnapshot, ClusterMetadata, DATA_DIRECTORIES,
+    INITDB_PARTIAL_MARKER, InitdbError, METADATA_FILE, Options, Outcome, SNAPSHOT_FILE,
+    control_file_data_checksums, first_segment_name, initialize, read_metadata, read_snapshot,
+    resolve_data_directory, run,
 };
-use rusty_wal::{ControlFile, ControlFileState, DEFAULT_SEGMENT_SIZE, TimelineId};
+use rusty_wal::{ControlFile, ControlFileState, DEFAULT_SEGMENT_SIZE, Lsn, TimelineId};
 
 /// A temporary directory that removes itself when the test ends.
 struct TempDir {
@@ -70,6 +72,14 @@ fn initialize_ok(options: &Options) -> rusty_initdb::InitSummary {
 
 fn snapshot_of(data: &Path) -> CatalogSnapshot {
     read_snapshot(&data.join("global").join(SNAPSHOT_FILE)).expect("read snapshot")
+}
+
+fn metadata_of(data: &Path) -> ClusterMetadata {
+    read_metadata(&data.join("global").join(METADATA_FILE)).expect("read metadata")
+}
+
+fn control_of(data: &Path) -> ControlFile {
+    ControlFile::read(data.join("global").join("pg_control")).expect("read control file")
 }
 
 #[cfg(unix)]
@@ -416,4 +426,316 @@ fn run_initializes_through_the_public_entry_point() {
     assert_eq!(summary.username, "alice");
     assert!(summary.password_set);
     assert!(data.join("global").join("pg_control").is_file());
+}
+
+#[test]
+fn catalog_store_is_created_with_bootstrap_rows_and_reopens() {
+    let temp = TempDir::new("catalog_store");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    let store = rusty_catalog::CatalogStore::open(&data).expect("reopen catalog store");
+    assert!(
+        rusty_catalog::SYSTEM_RELATIONS.len() >= 11,
+        "the bootstrap catalog defines system relations"
+    );
+    for relation in rusty_catalog::SYSTEM_RELATIONS {
+        let path = data
+            .join("base")
+            .join("1")
+            .join(relation.oid.value().to_string());
+        assert!(path.is_file(), "missing heap for {}", relation.name);
+    }
+    assert!(store.catalog().role("postgres").is_ok());
+    assert!(store.generation() > 0);
+}
+
+#[test]
+fn catalog_store_and_snapshot_share_the_default_databases() {
+    let temp = TempDir::new("shared_databases");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    let store = rusty_catalog::CatalogStore::open(&data).expect("reopen catalog store");
+    let stored: Vec<String> = store
+        .catalog()
+        .databases()
+        .map(|database| database.name.clone())
+        .collect();
+    let snapshot = snapshot_of(&data);
+    let snapshotted: Vec<&str> = snapshot
+        .databases
+        .iter()
+        .map(|database| database.name.as_str())
+        .collect();
+    for expected in ["template0", "template1", "postgres"] {
+        assert!(
+            stored.iter().any(|name| name == expected),
+            "catalog store is missing {expected}"
+        );
+        assert!(
+            snapshotted.contains(&expected),
+            "snapshot is missing {expected}"
+        );
+    }
+}
+
+#[test]
+fn storage_layout_contains_every_required_directory() {
+    let temp = TempDir::new("storage_layout");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    for name in [
+        "base/1",
+        "pg_wal",
+        "pg_xact",
+        "pg_twophase",
+        "pg_multixact",
+        "pg_subtrans",
+        "pg_tblspc",
+        "pg_stat",
+        "pg_stat_tmp",
+        "pg_replslot",
+    ] {
+        assert!(data.join(name).is_dir(), "missing directory {name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_created_directories_are_private_too() {
+    let temp = TempDir::new("catalog_modes");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    assert_eq!(mode(&data.join("base/1")), 0o700);
+    assert_eq!(mode(&data.join("pg_xact")), 0o700);
+    for entry in fs::read_dir(data.join("pg_wal")).expect("read pg_wal") {
+        let entry = entry.expect("entry");
+        if entry.path().is_dir() {
+            assert_eq!(mode(&entry.path()), 0o700, "mode of {:?}", entry.path());
+        }
+    }
+}
+
+#[test]
+fn the_first_wal_segment_is_created() {
+    let temp = TempDir::new("wal_segment");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    let name = first_segment_name().expect("segment name");
+    assert_eq!(name, "000000010000000000000000");
+    let segment = data.join("pg_wal").join(name);
+    assert!(segment.is_file());
+    assert_eq!(
+        fs::metadata(&segment).expect("segment metadata").len(),
+        DEFAULT_SEGMENT_SIZE
+    );
+}
+
+#[test]
+fn control_file_checkpoint_starts_at_the_first_lsn() {
+    let temp = TempDir::new("checkpoint");
+    let data = temp.data_dir();
+    let summary = initialize_ok(&Options::with_pgdata(&data));
+    let control = control_of(&data);
+    assert_eq!(control.system_identifier, summary.system_identifier);
+    assert_eq!(control.checkpoint_lsn, Lsn::ZERO);
+    assert_eq!(control.redo_lsn, Lsn::ZERO);
+    assert_eq!(control.timeline, TimelineId::FIRST);
+    assert_eq!(control.wal_segment_size, DEFAULT_SEGMENT_SIZE);
+    assert_eq!(control.state, ControlFileState::ShutDown);
+    assert_eq!(
+        control.checksum(),
+        ControlFile::decode(&control.encode()).unwrap().checksum()
+    );
+}
+
+#[test]
+fn data_checksums_default_on_and_are_recorded() {
+    let temp = TempDir::new("checksums_on");
+    let data = temp.data_dir();
+    let summary = initialize_ok(&Options::with_pgdata(&data));
+    assert!(summary.data_checksums);
+    assert_eq!(
+        control_file_data_checksums(&data.join("global").join("pg_control")).expect("control"),
+        Some(true)
+    );
+    assert!(metadata_of(&data).data_checksums);
+}
+
+#[test]
+fn data_checksums_can_be_disabled() {
+    let temp = TempDir::new("checksums_off");
+    let data = temp.data_dir();
+    let mut options = Options::with_pgdata(&data);
+    options.data_checksums = false;
+    let summary = initialize_ok(&options);
+    assert!(!summary.data_checksums);
+    assert_eq!(
+        control_file_data_checksums(&data.join("global").join("pg_control")).expect("control"),
+        Some(false)
+    );
+    assert!(!metadata_of(&data).data_checksums);
+}
+
+#[test]
+fn metadata_records_encoding_locale_and_identifier() {
+    let temp = TempDir::new("metadata");
+    let data = temp.data_dir();
+    let summary = initialize_ok(&Options::with_pgdata(&data));
+    let metadata = metadata_of(&data);
+    assert_eq!(metadata.system_identifier, summary.system_identifier);
+    assert_eq!(metadata.encoding, rusty_catalog::ENCODING_UTF8);
+    assert_eq!(metadata.locale, "C");
+    assert_eq!(metadata.catalog_format_version, CATALOG_FORMAT_VERSION);
+}
+
+#[test]
+fn explicit_locale_is_recorded_in_configuration_and_metadata() {
+    let temp = TempDir::new("locale");
+    let data = temp.data_dir();
+    let mut options = Options::with_pgdata(&data);
+    options.locale = Some("en_US.UTF-8".to_owned());
+    initialize_ok(&options);
+    assert_eq!(metadata_of(&data).locale, "en_US.UTF-8");
+    let conf = fs::read_to_string(data.join("postgresql.conf")).expect("postgresql.conf");
+    assert_eq!(conf.matches("= 'en_US.UTF-8'").count(), 4);
+}
+
+#[test]
+fn no_locale_wins_over_an_explicit_locale() {
+    let temp = TempDir::new("no_locale");
+    let data = temp.data_dir();
+    let mut options = Options::with_pgdata(&data);
+    options.locale = Some("en_US.UTF-8".to_owned());
+    options.no_locale = true;
+    initialize_ok(&options);
+    assert_eq!(metadata_of(&data).locale, "C");
+    let conf = fs::read_to_string(data.join("postgresql.conf")).expect("postgresql.conf");
+    assert_eq!(conf.matches("= 'C'").count(), 4);
+}
+
+#[test]
+fn system_identifier_is_random_between_clusters_and_stable_within_one() {
+    let first = TempDir::new("identifier_first");
+    let second = TempDir::new("identifier_second");
+    let first_data = first.data_dir();
+    let second_data = second.data_dir();
+    let first_summary = initialize_ok(&Options::with_pgdata(&first_data));
+    let second_summary = initialize_ok(&Options::with_pgdata(&second_data));
+    assert_ne!(first_summary.system_identifier, 0);
+    assert_ne!(
+        first_summary.system_identifier,
+        second_summary.system_identifier
+    );
+    for (data, summary) in [
+        (&first_data, &first_summary),
+        (&second_data, &second_summary),
+    ] {
+        assert_eq!(
+            control_of(data).system_identifier,
+            summary.system_identifier
+        );
+        assert_eq!(
+            metadata_of(data).system_identifier,
+            summary.system_identifier
+        );
+        assert_eq!(
+            snapshot_of(data).system_identifier,
+            summary.system_identifier
+        );
+    }
+}
+
+#[test]
+fn refusing_a_non_empty_directory_leaves_it_untouched() {
+    let temp = TempDir::new("untouched");
+    let data = temp.data_dir();
+    fs::create_dir_all(data.join("nested")).expect("create nested");
+    fs::write(data.join("keep-me"), b"user data").expect("write marker");
+    fs::write(data.join("nested").join("also-keep"), b"more").expect("write nested marker");
+    let before = directory_entries(&data);
+    let (result, _out, _err) = run_init(&Options::with_pgdata(&data), b"");
+    assert!(matches!(result, Err(InitdbError::DirectoryNotEmpty(_))));
+    assert_eq!(directory_entries(&data), before);
+}
+
+#[test]
+fn a_failure_in_an_existing_directory_leaves_a_partial_marker() {
+    let temp = TempDir::new("partial_marker");
+    let data = temp.data_dir();
+    fs::create_dir_all(&data).expect("create data dir");
+    let mut options = Options::with_pgdata(&data);
+    options.pwprompt = true;
+    let (result, _out, _err) = run_init(&options, b"bad\0password\n");
+    assert!(matches!(result, Err(InitdbError::InvalidOption(_))));
+    assert!(data.is_dir(), "a pre-existing directory must survive");
+    assert!(
+        data.join(INITDB_PARTIAL_MARKER).is_file(),
+        "the incomplete directory is not marked"
+    );
+}
+
+#[test]
+fn a_successful_run_removes_the_partial_marker() {
+    let temp = TempDir::new("no_marker");
+    let data = temp.data_dir();
+    initialize_ok(&Options::with_pgdata(&data));
+    assert!(!data.join(INITDB_PARTIAL_MARKER).exists());
+}
+
+#[test]
+fn the_requested_superuser_is_durable_in_the_catalog_store() {
+    let temp = TempDir::new("catalog_username");
+    let data = temp.data_dir();
+    let mut options = Options::with_pgdata(&data);
+    options.username = Some("alice".to_owned());
+    initialize_ok(&options);
+    let store = rusty_catalog::CatalogStore::open(&data).expect("reopen catalog store");
+    let alice = store.catalog().role("alice").expect("alice role");
+    assert!(alice.superuser);
+    assert!(alice.login);
+}
+
+#[test]
+fn an_unsupported_encoding_is_rejected_before_creating_anything() {
+    let temp = TempDir::new("bad_encoding");
+    let data = temp.data_dir();
+    let mut input = Cursor::new(Vec::new());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run(
+        [
+            std::ffi::OsString::from("-D"),
+            data.clone().into_os_string(),
+            std::ffi::OsString::from("-E"),
+            std::ffi::OsString::from("LATIN1"),
+        ],
+        &mut input,
+        &mut out,
+        &mut err,
+    );
+    assert!(matches!(result, Err(InitdbError::InvalidOption(_))));
+    assert!(!data.exists());
+}
+
+fn directory_entries(path: &Path) -> Vec<String> {
+    let mut entries = Vec::new();
+    collect_entries(path, path, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn collect_entries(root: &Path, path: &Path, entries: &mut Vec<String>) {
+    for entry in fs::read_dir(path).expect("read directory") {
+        let entry = entry.expect("directory entry");
+        let entry_path = entry.path();
+        let relative = entry_path
+            .strip_prefix(root)
+            .expect("entry is below root")
+            .display()
+            .to_string();
+        entries.push(relative);
+        if entry_path.is_dir() {
+            collect_entries(root, &entry_path, entries);
+        }
+    }
 }

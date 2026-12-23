@@ -9,6 +9,16 @@ use crate::error::FuncError;
 use crate::numeric_ops;
 use crate::registry::{Registry, scalar};
 
+/// Registers the operator aliases `+ - * /` for one arithmetic family.
+macro_rules! register_symbols {
+    ($registry:expr, $oid:expr, $plus:ident, $minus:ident, $times:ident, $slash:ident) => {{
+        scalar($registry, "+", &[$oid, $oid], $oid, true, $plus)?;
+        scalar($registry, "-", &[$oid, $oid], $oid, true, $minus)?;
+        scalar($registry, "*", &[$oid, $oid], $oid, true, $times)?;
+        scalar($registry, "/", &[$oid, $oid], $oid, true, $slash)?;
+    }};
+}
+
 /// Registers integer, numeric and floating-point arithmetic.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     for (oid, ops) in [
@@ -122,6 +132,24 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     ] {
         register_float(registry, oid, ops)?;
     }
+
+    register_symbols!(registry, OID_INT2, int2pl, int2mi, int2mul, int2div);
+    register_symbols!(registry, OID_INT4, int4pl, int4mi, int4mul, int4div);
+    register_symbols!(registry, OID_INT8, int8pl, int8mi, int8mul, int8div);
+    register_symbols!(
+        registry,
+        OID_NUMERIC,
+        numeric_add,
+        numeric_sub,
+        numeric_mul,
+        numeric_div
+    );
+    register_symbols!(
+        registry, OID_FLOAT4, float4pl, float4mi, float4mul, float4div
+    );
+    register_symbols!(
+        registry, OID_FLOAT8, float8pl, float8mi, float8mul, float8div
+    );
     Ok(())
 }
 
@@ -419,7 +447,7 @@ fn numeric_mul(args: &[Datum]) -> Result<Datum, FuncError> {
 fn numeric_div(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = numeric_arg(args, 0)?;
     let right = numeric_arg(args, 1)?;
-    let scale = numeric_ops::division_scale(left.scale(), right.scale());
+    let scale = numeric_ops::division_scale(left, right);
     let result = numeric_ops::divide(left, right, scale)?;
     Ok(Datum::Numeric(result))
 }

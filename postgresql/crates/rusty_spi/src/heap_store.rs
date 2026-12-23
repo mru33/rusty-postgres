@@ -179,7 +179,7 @@ impl TableSink for HeapSink {
         for row in rows {
             let table =
                 HeapStore::relation(&mut heap.relations, &heap.paths, oid).map_err(exec_bridge)?;
-            table.insert(header, row).map_err(exec_heap)?;
+            table.insert(header.clone(), row).map_err(exec_heap)?;
             heap.inserted += 1;
             stored.push(row.clone());
         }
@@ -269,6 +269,23 @@ pub(crate) fn restore_relation(
         &fork_path(path, VM_SUFFIX),
     )?;
     Ok(())
+}
+
+/// Removes the heap forks of a relation.
+pub(crate) fn remove_relation_files(path: &Path) -> Result<(), SpiBridgeError> {
+    remove_if_exists(path)?;
+    remove_if_exists(&fork_path(path, FSM_SUFFIX))?;
+    remove_if_exists(&fork_path(path, TOAST_SUFFIX))?;
+    remove_if_exists(&fork_path(path, VM_SUFFIX))?;
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), SpiBridgeError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(SpiBridgeError::Io(error)),
+    }
 }
 
 fn copy_if_exists(from: &Path, to: &Path) -> Result<(), SpiBridgeError> {

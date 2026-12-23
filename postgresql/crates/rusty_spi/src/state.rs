@@ -1,8 +1,12 @@
 //! Transaction, statement and savepoint state kept by an SPI session.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use rusty_catalog::Catalog;
 use rusty_mvcc::{Clog, CommandId, Snapshot, TransactionId, TransactionStatus};
+
+use crate::cursors::Portal;
 
 /// The MVCC state of the session's current transaction.
 pub(crate) struct TransactionState {
@@ -82,7 +86,7 @@ impl TransactionState {
 
 /// One open savepoint: the statement state to restore and the heap files
 /// copied when it was opened.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SavepointState {
     /// Command id at the time the savepoint was opened.
     pub(crate) command_id: CommandId,
@@ -90,6 +94,12 @@ pub(crate) struct SavepointState {
     pub(crate) snapshot: Snapshot,
     /// Directory holding the copied relation files.
     pub(crate) backup: PathBuf,
+    /// Catalog as it was when the savepoint opened.
+    pub(crate) catalog: Catalog,
+    /// Relation heap paths as they were when the savepoint opened.
+    pub(crate) paths: HashMap<u32, PathBuf>,
+    /// Open portals as they were when the savepoint opened.
+    pub(crate) portals: HashMap<String, Portal>,
 }
 
 /// The outcome of the most recent statement.

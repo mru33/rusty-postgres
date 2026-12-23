@@ -165,6 +165,23 @@ impl<R: Read, W: Write> WalReceiver<R, W> {
         })
     }
 
+    /// Requests creation of a logical slot using `plugin`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates stream write errors.
+    pub fn request_logical_slot(
+        &mut self,
+        slot_name: &str,
+        plugin: &str,
+    ) -> Result<(), ReplicationError> {
+        self.send_command(&ReplicationCommand::CreateLogicalSlot {
+            slot_name: slot_name.to_owned(),
+            plugin: plugin.to_owned(),
+            temporary: false,
+        })
+    }
+
     /// Asks to stream WAL from `start_lsn` on the current timeline.
     ///
     /// # Errors
@@ -666,6 +683,10 @@ mod tests {
         harness.standby.request_drop_slot("standby_1").unwrap();
         harness
             .standby
+            .request_logical_slot("sub", "pgoutput")
+            .unwrap();
+        harness
+            .standby
             .request_timeline_history(TimelineId::new(3))
             .unwrap();
 
@@ -692,6 +713,14 @@ mod tests {
             ReplicationCommand::DropReplicationSlot {
                 slot_name: "standby_1".to_owned(),
                 wait: true,
+            }
+        );
+        assert_eq!(
+            read_command(&mut cursor).unwrap(),
+            ReplicationCommand::CreateLogicalSlot {
+                slot_name: "sub".to_owned(),
+                plugin: "pgoutput".to_owned(),
+                temporary: false,
             }
         );
         assert_eq!(

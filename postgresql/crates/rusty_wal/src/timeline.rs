@@ -129,10 +129,7 @@ impl TimelineHistory {
             contents.push_str(&entry.to_line());
             contents.push('\n');
         }
-        let tmp = self.path.with_extension("history.tmp");
-        fs::write(&tmp, contents.as_bytes())?;
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        crate::fsutil::write_atomic(&self.path, contents.as_bytes())
     }
 
     /// Writes a one-line stub recording a fork from `parent`.

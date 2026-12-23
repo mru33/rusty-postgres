@@ -33,6 +33,8 @@ pub enum InitdbError {
     Wal(WalError),
     /// A catalog snapshot is malformed, truncated, or fails its checksum.
     Snapshot(String),
+    /// The bootstrap metadata record is malformed or fails its checksum.
+    Metadata(String),
     /// The tool was started as `root`.
     RunningAsRoot,
 }
@@ -66,6 +68,7 @@ impl fmt::Display for InitdbError {
             Self::Catalog(err) => write!(f, "catalog bootstrap failed: {err}"),
             Self::Wal(err) => write!(f, "control file failed: {err}"),
             Self::Snapshot(reason) => write!(f, "catalog snapshot is invalid: {reason}"),
+            Self::Metadata(reason) => write!(f, "bootstrap metadata is invalid: {reason}"),
             Self::RunningAsRoot => f.write_str(
                 "cannot be run as root; the data directory must be owned by the user that runs the server",
             ),

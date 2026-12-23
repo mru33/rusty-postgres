@@ -51,14 +51,26 @@
 #![deny(missing_docs)]
 
 mod backend;
+mod cancel;
+#[cfg(test)]
+mod conformance;
+mod copy;
 mod error;
+mod format;
 mod frontend;
+mod function;
 mod startup;
 #[cfg(test)]
 mod tests;
 mod util;
+mod value;
 
 pub use backend::*;
+pub use cancel::*;
+pub use copy::*;
 pub use error::PgWireError;
+pub use format::*;
 pub use frontend::*;
+pub use function::*;
 pub use startup::*;
+pub use value::*;

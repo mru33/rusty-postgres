@@ -5,34 +5,57 @@
 //! Rust standard library only: no third-party crates and no `unsafe` code.
 //!
 //! Patterns are parsed into a syntax tree, compiled to a Thompson NFA, and
-//! executed by a Pike VM. The Pike VM keeps a priority-ordered set of threads
-//! and advances all of them together, one input character at a time, so a
-//! match takes time proportional to the program size times the haystack
-//! length. There is no backtracking and therefore no catastrophic
-//! backtracking on patterns such as `(a+)+$`. Every query, including
-//! match-only queries, runs on the Pike VM; there is no separate DFA fast
-//! path.
+//! executed by a Pike VM. Match-only queries first try a lazily built DFA
+//! whose states are cached in a bounded table; queries needing capture
+//! groups, or patterns with backreferences, use the Pike VM directly. Both
+//! machines simulate the NFA without backtracking, so a match takes time
+//! proportional to the program size times the haystack length. There is no
+//! catastrophic backtracking on patterns such as `(a+)+$`.
 //!
 //! # Supported syntax
 //!
-//! - Literals; `.` (any character, including newline); anchors `^` and `$`.
+//! - Literals; `.`; anchors `^` and `$`.
 //! - Bracket expressions: `[a-z]`, `[^...]`, POSIX classes such as
-//!   `[[:alpha:]]`, and escapes inside classes.
+//!   `[[:alpha:]]`, nested brackets, and the set operators `&&`
+//!   (intersection), `~~` (symmetric difference) and `--` (difference), as in
+//!   `[a-z&&[^aeiou]]`.
+//! - Unicode properties: `\p{L}`, `\p{Lu}`, `\p{Greek}`, `\p{Script=Han}`,
+//!   `\P{...}` and the `key=value` forms `General_Category=...` and
+//!   `Script=...`.
 //! - Escapes: `\d \D \w \W \s \S`, `\\`, `\.`, `\n`, `\t`, `\r`, `\f`, `\v`,
-//!   `\a`, `\e`, word boundaries `\b` and `\B`, and backreferences `\1`..`\9`.
+//!   `\a`, `\e`, word boundaries `\b`, `\B`, `\y`, `\Y`, word starts and ends
+//!   `\m`, `\M`, and backreferences `\1`..`\9`.
 //! - Alternation `|`, groups `(...)`, non-capturing groups `(?:...)`, named
 //!   groups `(?<name>...)` and `(?P<name>...)`, comments `(?#...)`.
 //! - Quantifiers `* + ? {m} {m,} {m,n}`, greedy and lazy (`*?`, `+?`, `??`,
 //!   `{m,n}?`).
-//! - Inline case flags `(?i)`, `(?-i)`, `(?i:...)` and `(?-i:...)`, as well as
-//!   [`Regex::new_with_flags`].
+//! - Embedded options `(?i)`, `(?c)`, `(?n)`, `(?m)`, `(?s)`, `(?x)`, `(?q)`
+//!   and their `(?flag:...)` scoped forms, plus [`Regex::new_with_flags`].
+//!   `n` and `m` enable newline-sensitive matching (`.` and `[^...]` stop at
+//!   newline, and `^`/`$` match at line boundaries); `s` disables it. `x`
+//!   ignores whitespace and `#` comments outside bracket expressions, and
+//!   `q` quotes everything up to `\E`.
+//!
+//! # Unicode data
+//!
+//! General categories and a set of common scripts are provided by compact
+//! range tables generated from Unicode 16.0.0 data and checked into the
+//! crate. General-category assignments come from the Unicode Character
+//! Database; script assignments come from `Scripts.txt`. Categories cover
+//! every code point (unassigned ones are `Cn`). The scripts covered are
+//! Latin, Greek, Cyrillic, Han, Hiragana, Katakana, Hangul, Arabic, Hebrew,
+//! Devanagari, Thai, Armenian, Georgian, Bengali, Tamil, Telugu, Malayalam,
+//! Gujarati, Gurmukhi, Kannada, Sinhala, Myanmar, Khmer, Lao, Tibetan and
+//! Ethiopic; other scripts report no script assignment.
 //!
 //! # Safety limits
 //!
 //! The compiled program is capped at 100,000 instructions, repetitions are
-//! capped at 10,000, capture groups at 512, and nesting at 128 levels. Every
-//! pattern is validated before use, so arbitrary pattern text produces a
-//! [`RegexError`] rather than a panic.
+//! capped at 10,000, capture groups at 512, nesting at 128 levels, and the
+//! lazy DFA caches at most 256 states before falling back to the Pike VM.
+//! An optional haystack length limit is available through
+//! [`Regex::with_input_limit`]. Every pattern is validated before use, so
+//! arbitrary pattern text produces a [`RegexError`] rather than a panic.
 //!
 //! # Example
 //!
@@ -46,6 +69,17 @@
 //! assert_eq!(caps.get(2), Some("42"));
 //! assert!(re.is_match("item-42"));
 //! assert!(!re.is_match("item-"));
+//! ```
+//!
+//! Unicode properties and class set operations work too:
+//!
+//! ```
+//! use rusty_regex::Regex;
+//!
+//! let greek = Regex::new(r"\p{Greek}+").unwrap();
+//! assert!(greek.is_match("αβγ"));
+//! let consonants = Regex::new(r"[a-z&&[^aeiou]]+").unwrap();
+//! assert_eq!(consonants.find("hello").unwrap().as_str("hello"), "h");
 //! ```
 //!
 //! SQL pattern helpers are available too:
@@ -63,12 +97,15 @@
 
 mod ast;
 mod compile;
+mod dfa;
 mod error;
 mod like;
 mod nfa;
 mod parser;
 mod pike;
 mod regex;
+mod unicode;
+mod unicode_data;
 
 pub use error::RegexError;
 pub use like::{

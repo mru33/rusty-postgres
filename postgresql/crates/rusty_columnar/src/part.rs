@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use rusty_storage::{PAGE_SIZE, Page, RelationFile, crc32c};
 
 use crate::bitmap::DeleteVector;
+use crate::bloom::BloomFilter;
 use crate::column::{
     ColumnKind, Reader, Recipe, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
 };
 use crate::error::TableError;
+use crate::statistics::TableStatistics;
 use crate::varint::write_u64;
 
 /// Magic stored at the start of the first storage page of every part.
@@ -46,6 +48,8 @@ pub struct ChunkDescriptor {
     pub null_count: u64,
     /// Minimum and maximum non-null values.
     pub zone_map: ZoneMap,
+    /// Bloom filter over the non-null values, if one was built.
+    pub bloom: Option<BloomFilter>,
 }
 
 /// Per-row MVCC metadata chunks of one row group.
@@ -119,6 +123,8 @@ pub struct PartFooter {
     pub row_groups: Vec<RowGroupDirectory>,
     /// Deleted row positions with their deleting transaction ids.
     pub delete_vector: DeleteVector,
+    /// Planner statistics last written for this part.
+    pub statistics: Option<TableStatistics>,
 }
 
 fn write_descriptor(out: &mut Vec<u8>, chunk: &ChunkDescriptor) {
@@ -132,6 +138,13 @@ fn write_descriptor(out: &mut Vec<u8>, chunk: &ChunkDescriptor) {
     put_u64(out, chunk.stored_len);
     put_u64(out, chunk.null_count);
     chunk.zone_map.encode(out);
+    match &chunk.bloom {
+        Some(bloom) => {
+            out.push(1);
+            bloom.encode(out);
+        }
+        None => out.push(0),
+    }
 }
 
 fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescriptor, TableError> {
@@ -166,6 +179,17 @@ fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescr
         return Err(TableError::corrupt("stored length differs without LZ4"));
     }
     let zone_map = ZoneMap::decode(reader)?;
+    let bloom = match reader.u8()? {
+        0 => None,
+        1 => {
+            let bit_len = reader.varint()?;
+            let hashes = reader.u8()?;
+            let len = reader.varint_usize()?;
+            let bits = reader.bytes(len)?.to_vec();
+            Some(BloomFilter::from_raw(bit_len, hashes, bits)?)
+        }
+        _ => return Err(TableError::corrupt("invalid Bloom filter flag")),
+    };
     Ok(ChunkDescriptor {
         column,
         kind,
@@ -177,6 +201,7 @@ fn read_descriptor(reader: &mut Reader<'_>, row_count: u64) -> Result<ChunkDescr
         stored_len,
         null_count,
         zone_map,
+        bloom,
     })
 }
 
@@ -212,6 +237,13 @@ impl PartFooter {
         write_u64(&mut out, self.delete_vector.len() as u64);
         write_u64(&mut out, delete.len() as u64);
         out.extend_from_slice(&delete);
+        match &self.statistics {
+            Some(statistics) => {
+                out.push(1);
+                statistics.encode(&mut out);
+            }
+            None => out.push(0),
+        }
         out
     }
 
@@ -289,6 +321,11 @@ impl PartFooter {
         let delete_bytes_len = reader.varint_usize()?;
         let delete_bytes = reader.bytes(delete_bytes_len)?;
         let delete_vector = DeleteVector::decode(delete_len, delete_bytes)?;
+        let statistics = match reader.u8()? {
+            0 => None,
+            1 => Some(TableStatistics::decode(&mut reader)?),
+            _ => return Err(TableError::corrupt("invalid statistics flag")),
+        };
         if !reader.is_empty() {
             return Err(TableError::corrupt("trailing bytes in part footer"));
         }
@@ -299,6 +336,7 @@ impl PartFooter {
             vacuum_horizon,
             row_groups,
             delete_vector,
+            statistics,
         })
     }
 
@@ -815,9 +853,11 @@ mod tests {
                         min: Some(ZoneValue::Int(1)),
                         max: Some(ZoneValue::Int(2)),
                     },
+                    bloom: None,
                 }],
             }],
             delete_vector: DeleteVector::new(2),
+            statistics: None,
         }
     }
 

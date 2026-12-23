@@ -1,5 +1,7 @@
 //! The in-memory catalog collected from a database.
 
+use crate::archive::{EntryKind, Section};
+
 /// Everything discovered during a dump.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Catalog {
@@ -19,6 +21,30 @@ pub struct Catalog {
     pub functions: Vec<Function>,
     /// Triggers.
     pub triggers: Vec<Trigger>,
+    /// Additional objects that are emitted as prepared entries.
+    pub extras: Vec<ExtraObject>,
+}
+
+/// A catalog object that is emitted as a prepared archive entry.
+///
+/// Discovery builds the SQL because most of these objects have no
+/// `pg_get_...def` function that returns a complete statement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtraObject {
+    /// Entry kind.
+    pub kind: EntryKind,
+    /// Restore section.
+    pub section: Section,
+    /// Display name.
+    pub name: String,
+    /// Qualified table this object belongs to, when any.
+    pub table: Option<String>,
+    /// SQL that creates the object.
+    pub sql: String,
+    /// SQL that drops the object.
+    pub drop: Option<String>,
+    /// SQL that drops the object with `IF EXISTS`.
+    pub drop_if_exists: Option<String>,
 }
 
 /// Properties of the database being dumped.
@@ -186,6 +212,10 @@ pub struct Relation {
     pub partition_key: Option<String>,
     /// Foreign server for a foreign table.
     pub foreign_server: Option<String>,
+    /// Whether this is an extension configuration table.
+    ///
+    /// Such tables are created by their extension, but their data is dumped.
+    pub extension_config: bool,
 }
 
 impl Relation {
@@ -244,6 +274,8 @@ pub struct Column {
     pub generated: Option<String>,
     /// Comment, if any.
     pub comment: Option<String>,
+    /// Column ACL items.
+    pub acl: Vec<String>,
     /// Serial shorthand detected from an owned sequence.
     pub serial: Option<SerialKind>,
 }

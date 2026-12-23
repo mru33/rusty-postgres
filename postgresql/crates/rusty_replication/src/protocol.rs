@@ -3,7 +3,7 @@
 //! The replication protocol reuses the v3 message framing: a one-byte tag, a
 //! big-endian `i32` length that includes itself, and a payload.  Commands such
 //! as `IDENTIFY_SYSTEM` or `START_REPLICATION` are sent as ordinary simple
-//! queries, while the streaming phase exchanges `CopyData` frames in both
+//! queries, while the streaming exchange uses `CopyData` frames in both
 //! directions.  This module encodes and decodes those messages with strict
 //! length checks and a hard upper bound on any single message.
 
@@ -122,6 +122,15 @@ pub enum ReplicationCommand {
         /// Whether to reserve WAL immediately.
         reserve_wal: bool,
     },
+    /// `CREATE_REPLICATION_SLOT <name> LOGICAL <plugin>`.
+    CreateLogicalSlot {
+        /// Name of the slot to create.
+        slot_name: String,
+        /// Output plugin that decodes the WAL.
+        plugin: String,
+        /// Whether the slot disappears when the session ends.
+        temporary: bool,
+    },
     /// `DROP_REPLICATION_SLOT <name>`.
     DropReplicationSlot {
         /// Name of the slot to drop.
@@ -143,6 +152,17 @@ pub enum ReplicationCommand {
         /// Timeline whose history is requested.
         timeline: TimelineId,
     },
+    /// `START_REPLICATION SLOT <slot> LOGICAL <lsn> (...)`.
+    StartLogicalReplication {
+        /// Slot that supplies decoding state and WAL retention.
+        slot_name: String,
+        /// First LSN the subscriber wants to receive.
+        start_lsn: Lsn,
+        /// Output plugin protocol version; only version 1 is supported.
+        proto_version: u32,
+        /// Publications that filter the stream.
+        publication_names: Vec<String>,
+    },
     /// `BASE_BACKUP`: start a physical base backup.
     BaseBackup(BaseBackupRequest),
 }
@@ -161,6 +181,17 @@ impl ReplicationCommand {
                 if *reserve_wal {
                     sql.push_str(" RESERVE_WAL");
                 }
+                if *temporary {
+                    sql.push_str(" TEMPORARY");
+                }
+                sql
+            }
+            Self::CreateLogicalSlot {
+                slot_name,
+                plugin,
+                temporary,
+            } => {
+                let mut sql = format!("CREATE_REPLICATION_SLOT {slot_name} LOGICAL {plugin}");
                 if *temporary {
                     sql.push_str(" TEMPORARY");
                 }
@@ -190,6 +221,18 @@ impl ReplicationCommand {
                     sql.push_str(&timeline.as_u32().to_string());
                 }
                 sql
+            }
+            Self::StartLogicalReplication {
+                slot_name,
+                start_lsn,
+                proto_version,
+                publication_names,
+            } => {
+                format!(
+                    "START_REPLICATION SLOT {slot_name} LOGICAL {start_lsn} \
+                     (proto_version '{proto_version}', publication_names '{}')",
+                    publication_names.join(",")
+                )
             }
             Self::TimelineHistory { timeline } => {
                 format!("TIMELINE_HISTORY {}", timeline.as_u32())
@@ -270,10 +313,17 @@ fn parse_create_slot<'a>(
         .to_owned();
     let mut temporary = false;
     let mut reserve_wal = false;
-    let mut saw_physical = false;
-    for word in words {
+    let mut physical = false;
+    let mut plugin: Option<String> = None;
+    while let Some(word) = words.next() {
         match word.to_ascii_uppercase().as_str() {
-            "PHYSICAL" => saw_physical = true,
+            "PHYSICAL" => physical = true,
+            "LOGICAL" => {
+                let name = words
+                    .next()
+                    .ok_or_else(|| ReplicationError::protocol("LOGICAL needs an output plugin"))?;
+                plugin = Some(name.to_owned());
+            }
             "TEMPORARY" => temporary = true,
             "RESERVE_WAL" => reserve_wal = true,
             other => {
@@ -283,16 +333,31 @@ fn parse_create_slot<'a>(
             }
         }
     }
-    if !saw_physical {
-        return Err(ReplicationError::protocol(
-            "only PHYSICAL replication slots are supported",
-        ));
+    match (physical, plugin) {
+        (true, None) => Ok(ReplicationCommand::CreatePhysicalSlot {
+            slot_name,
+            temporary,
+            reserve_wal,
+        }),
+        (false, Some(plugin)) => {
+            if reserve_wal {
+                return Err(ReplicationError::protocol(
+                    "RESERVE_WAL is only valid for physical slots",
+                ));
+            }
+            Ok(ReplicationCommand::CreateLogicalSlot {
+                slot_name,
+                plugin,
+                temporary,
+            })
+        }
+        (true, Some(_)) => Err(ReplicationError::protocol(
+            "a slot cannot be both PHYSICAL and LOGICAL",
+        )),
+        (false, None) => Err(ReplicationError::protocol(
+            "CREATE_REPLICATION_SLOT needs PHYSICAL or LOGICAL",
+        )),
     }
-    Ok(ReplicationCommand::CreatePhysicalSlot {
-        slot_name,
-        temporary,
-        reserve_wal,
-    })
 }
 
 fn parse_drop_slot<'a>(
@@ -322,16 +387,20 @@ fn parse_start_replication<'a>(
     let mut slot_name = None;
     let mut start_lsn = None;
     let mut timeline = None;
-    let mut saw_physical = false;
+    let mut physical = false;
+    let mut logical = false;
+    let mut tail = Vec::new();
     while let Some(word) = words.next() {
-        match word.to_ascii_uppercase().as_str() {
+        let upper = word.to_ascii_uppercase();
+        match upper.as_str() {
             "SLOT" => {
                 let name = words
                     .next()
                     .ok_or_else(|| ReplicationError::protocol("SLOT needs a name"))?;
                 slot_name = Some(name.to_owned());
             }
-            "PHYSICAL" => saw_physical = true,
+            "PHYSICAL" => physical = true,
+            "LOGICAL" => logical = true,
             "TIMELINE" => {
                 let value = words
                     .next()
@@ -341,28 +410,107 @@ fn parse_start_replication<'a>(
                     .map_err(|_| ReplicationError::protocol("invalid timeline number"))?;
                 timeline = Some(TimelineId::new(value));
             }
-            other => {
-                if start_lsn.is_some() {
-                    return Err(ReplicationError::protocol(format!(
-                        "unexpected START_REPLICATION argument {other:?}"
-                    )));
+            _ => {
+                if start_lsn.is_none() {
+                    start_lsn = Some(parse_lsn(word)?);
+                } else {
+                    tail.push(word);
                 }
-                start_lsn = Some(parse_lsn(other)?);
             }
         }
     }
-    if !saw_physical {
-        return Err(ReplicationError::protocol(
-            "only PHYSICAL replication is supported",
-        ));
-    }
     let start_lsn =
         start_lsn.ok_or_else(|| ReplicationError::protocol("START_REPLICATION needs an LSN"))?;
-    Ok(ReplicationCommand::StartReplication {
-        slot_name,
-        start_lsn,
-        timeline,
-    })
+    match (physical, logical) {
+        (true, false) => {
+            if !tail.is_empty() {
+                return Err(ReplicationError::protocol(format!(
+                    "unexpected START_REPLICATION argument {:?}",
+                    tail[0]
+                )));
+            }
+            Ok(ReplicationCommand::StartReplication {
+                slot_name,
+                start_lsn,
+                timeline,
+            })
+        }
+        (false, true) => {
+            if timeline.is_some() {
+                return Err(ReplicationError::protocol(
+                    "TIMELINE is only valid for physical replication",
+                ));
+            }
+            let slot_name = slot_name
+                .ok_or_else(|| ReplicationError::protocol("logical replication needs a SLOT"))?;
+            let (proto_version, publication_names) = parse_logical_options(&tail)?;
+            Ok(ReplicationCommand::StartLogicalReplication {
+                slot_name,
+                start_lsn,
+                proto_version,
+                publication_names,
+            })
+        }
+        (true, true) => Err(ReplicationError::protocol(
+            "START_REPLICATION cannot be both PHYSICAL and LOGICAL",
+        )),
+        (false, false) => Err(ReplicationError::protocol(
+            "START_REPLICATION needs PHYSICAL or LOGICAL",
+        )),
+    }
+}
+
+fn parse_logical_options(tail: &[&str]) -> Result<(u32, Vec<String>), ReplicationError> {
+    let mut proto_version = 1u32;
+    let mut publication_names = Vec::new();
+    if tail.is_empty() {
+        return Ok((proto_version, publication_names));
+    }
+    let joined = tail.join(" ");
+    let joined = joined.trim();
+    if !joined.starts_with('(') || !joined.ends_with(')') {
+        return Err(ReplicationError::protocol(
+            "logical replication options must be parenthesised",
+        ));
+    }
+    for option in split_options(&joined[1..joined.len() - 1]) {
+        let option = option.trim();
+        if option.is_empty() {
+            continue;
+        }
+        let (key, value) = match option.find(char::is_whitespace) {
+            Some(index) => (&option[..index], option[index..].trim()),
+            None => (option, ""),
+        };
+        match key.to_ascii_uppercase().as_str() {
+            "PROTO_VERSION" => {
+                let raw = parse_option_string(value, "PROTO_VERSION")?;
+                proto_version = raw.parse::<u32>().map_err(|_| {
+                    ReplicationError::protocol("PROTO_VERSION must be a positive integer")
+                })?;
+            }
+            "PUBLICATION_NAMES" => {
+                let raw = parse_option_string(value, "PUBLICATION_NAMES")?;
+                publication_names = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            other => {
+                return Err(ReplicationError::protocol(format!(
+                    "unsupported logical replication option {other:?}"
+                )));
+            }
+        }
+    }
+    if proto_version != 1 {
+        return Err(ReplicationError::protocol(format!(
+            "unsupported PROTO_VERSION {proto_version}"
+        )));
+    }
+    Ok((proto_version, publication_names))
 }
 
 fn parse_base_backup(sql: &str) -> Result<ReplicationCommand, ReplicationError> {
@@ -1127,6 +1275,26 @@ mod tests {
     }
 
     #[test]
+    fn create_logical_slot_command_roundtrip() {
+        roundtrip_command(ReplicationCommand::CreateLogicalSlot {
+            slot_name: "subscriber".to_owned(),
+            plugin: "pgoutput".to_owned(),
+            temporary: false,
+        });
+        roundtrip_command(ReplicationCommand::CreateLogicalSlot {
+            slot_name: "subscriber".to_owned(),
+            plugin: "pgoutput".to_owned(),
+            temporary: true,
+        });
+        assert_eq!(
+            ReplicationCommand::parse("create_replication_slot s logical pgoutput")
+                .unwrap()
+                .to_sql(),
+            "CREATE_REPLICATION_SLOT s LOGICAL pgoutput"
+        );
+    }
+
+    #[test]
     fn drop_slot_command_roundtrip() {
         roundtrip_command(ReplicationCommand::DropReplicationSlot {
             slot_name: "standby_1".to_owned(),
@@ -1146,6 +1314,46 @@ mod tests {
             start_lsn: Lsn::ZERO,
             timeline: None,
         });
+    }
+
+    #[test]
+    fn start_logical_replication_command_roundtrip() {
+        roundtrip_command(ReplicationCommand::StartLogicalReplication {
+            slot_name: "subscriber".to_owned(),
+            start_lsn: Lsn::new(0x1_0000_0028),
+            proto_version: 1,
+            publication_names: vec!["pub1".to_owned(), "pub2".to_owned()],
+        });
+        assert_eq!(
+            ReplicationCommand::parse(
+                "START_REPLICATION SLOT s LOGICAL 0/10 (proto_version '1', publication_names 'a,b')"
+            )
+            .unwrap(),
+            ReplicationCommand::StartLogicalReplication {
+                slot_name: "s".to_owned(),
+                start_lsn: Lsn::new(0x10),
+                proto_version: 1,
+                publication_names: vec!["a".to_owned(), "b".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_logical_start_is_rejected() {
+        for sql in [
+            "START_REPLICATION LOGICAL 0/0",
+            "START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2')",
+            "START_REPLICATION SLOT s LOGICAL 0/0 TIMELINE 1",
+            "START_REPLICATION SLOT s LOGICAL 0/0 (unknown '1')",
+            "START_REPLICATION SLOT s PHYSICAL 0/0 (proto_version '1')",
+            "START_REPLICATION SLOT s PHYSICAL LOGICAL 0/0",
+        ] {
+            let result = ReplicationCommand::parse(sql);
+            assert!(
+                matches!(result, Err(ReplicationError::Protocol(_))),
+                "expected protocol error for {sql:?}, got {result:?}"
+            );
+        }
     }
 
     #[test]

@@ -389,6 +389,7 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
         Datum::Int2(value) => JsonValue::Number(value.to_string()),
         Datum::Int4(value) => JsonValue::Number(value.to_string()),
         Datum::Int8(value) => JsonValue::Number(value.to_string()),
+        Datum::Oid(value) => JsonValue::Number(value.to_string()),
         Datum::Float4(value) => float_value(f64::from(*value), value.to_string()),
         Datum::Float8(value) => float_value(*value, value.to_string()),
         Datum::Numeric(value) => JsonValue::Number(value.to_string()),
@@ -407,6 +408,16 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
             }
             JsonValue::Array(values)
         }
+        Datum::Range(value) => JsonValue::String(value.to_string()),
+        Datum::Multirange(value) => JsonValue::String(value.to_string()),
+        Datum::Uuid(value) => JsonValue::String(value.to_string()),
+        Datum::Inet(value) => JsonValue::String(value.to_string()),
+        Datum::Cidr(value) => JsonValue::String(value.to_string()),
+        Datum::MacAddr(value) => JsonValue::String(value.to_string()),
+        Datum::TsVector(value) => JsonValue::String(value.to_string()),
+        Datum::TsQuery(value) => JsonValue::String(value.to_string()),
+        Datum::Money(value) => JsonValue::Number(value.to_numeric().to_string()),
+        Datum::Xml(value) => JsonValue::String(value.to_string()),
     };
     Jsonb::from_value(value)
 }

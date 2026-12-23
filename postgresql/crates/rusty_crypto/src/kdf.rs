@@ -1,6 +1,6 @@
 //! Password- and key-derivation functions: PBKDF2 (RFC 2898) and HKDF (RFC 5869).
 
-use crate::{CryptoError, hmac_sha256};
+use crate::{CryptoError, hmac_sha256, hmac_sha512};
 
 /// PBKDF2-HMAC-SHA-256.
 ///
@@ -74,26 +74,9 @@ pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 /// Returns [`CryptoError::InvalidInput`] when `len` is zero or exceeds the
 /// RFC limit of `255 * 32` bytes.
 pub fn hkdf_sha256_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
-    if len == 0 || len > 255 * 32 {
-        return Err(CryptoError::InvalidInput(
-            "HKDF output length must be between 1 and 255*32 bytes".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity(len);
-    let mut previous: Vec<u8> = Vec::new();
-    for block_index in 1u8..=255 {
-        let mut message = Vec::with_capacity(previous.len() + info.len() + 1);
-        message.extend_from_slice(&previous);
-        message.extend_from_slice(info);
-        message.push(block_index);
-        previous = hmac_sha256(prk, &message).to_vec();
-        out.extend_from_slice(&previous);
-        if out.len() >= len {
-            break;
-        }
-    }
-    out.truncate(len);
-    Ok(out)
+    hkdf_expand(prk, info, len, 32, |key, data| {
+        hmac_sha256(key, data).to_vec()
+    })
 }
 
 /// One-shot HKDF-SHA-256 (extract then expand).
@@ -108,4 +91,66 @@ pub fn hkdf_sha256(
 ) -> Result<Vec<u8>, CryptoError> {
     let prk = hkdf_sha256_extract(salt, ikm);
     hkdf_sha256_expand(&prk, info, len)
+}
+
+/// HKDF-SHA-512 extract step (RFC 5869 §2.2).
+///
+/// Returns the 64-byte pseudorandom key. An empty `salt` is treated as 64 zero
+/// bytes.
+pub fn hkdf_sha512_extract(salt: &[u8], ikm: &[u8]) -> [u8; 64] {
+    if salt.is_empty() {
+        hmac_sha512(&[0u8; 64], ikm)
+    } else {
+        hmac_sha512(salt, ikm)
+    }
+}
+
+/// HKDF-SHA-512 expand step (RFC 5869 §2.3).
+///
+/// Returns [`CryptoError::InvalidInput`] when `len` is zero or exceeds
+/// `255 * 64` bytes.
+pub fn hkdf_sha512_expand(prk: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, CryptoError> {
+    hkdf_expand(prk, info, len, 64, |key, data| {
+        hmac_sha512(key, data).to_vec()
+    })
+}
+
+/// One-shot HKDF-SHA-512 (extract then expand).
+pub fn hkdf_sha512(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+    len: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    let prk = hkdf_sha512_extract(salt, ikm);
+    hkdf_sha512_expand(&prk, info, len)
+}
+
+fn hkdf_expand(
+    prk: &[u8],
+    info: &[u8],
+    len: usize,
+    hash_len: usize,
+    mac: impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
+    if len == 0 || len > 255 * hash_len {
+        return Err(CryptoError::InvalidInput(format!(
+            "HKDF output length must be between 1 and 255*{hash_len} bytes"
+        )));
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut previous: Vec<u8> = Vec::new();
+    for block_index in 1u8..=255 {
+        let mut message = Vec::with_capacity(previous.len() + info.len() + 1);
+        message.extend_from_slice(&previous);
+        message.extend_from_slice(info);
+        message.push(block_index);
+        previous = mac(prk, &message);
+        out.extend_from_slice(&previous);
+        if out.len() >= len {
+            break;
+        }
+    }
+    out.truncate(len);
+    Ok(out)
 }

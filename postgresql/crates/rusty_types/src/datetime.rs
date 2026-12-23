@@ -83,6 +83,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date(i32);
 
+impl Default for Date {
+    fn default() -> Self {
+        Self::POSTGRES_EPOCH
+    }
+}
+
 impl Date {
     /// 1970-01-01, the Unix epoch.
     pub const UNIX_EPOCH: Self = Self(-(UNIX_TO_POSTGRES_DAYS as i32));
@@ -341,6 +347,12 @@ fn write_fraction(f: &mut fmt::Formatter<'_>, micro: i64) -> fmt::Result {
 /// 2000-01-01 00:00:00.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(i64);
+
+impl Default for Timestamp {
+    fn default() -> Self {
+        Self::POSTGRES_EPOCH
+    }
+}
 
 impl Timestamp {
     /// 2000-01-01 00:00:00, the PostgreSQL epoch.

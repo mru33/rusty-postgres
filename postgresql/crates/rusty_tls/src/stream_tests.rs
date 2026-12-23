@@ -1,11 +1,14 @@
 //! End-to-end handshake tests with certificate identities.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::identity::CertificateKey;
+use crate::crypto_provider::default_provider;
+use crate::identity::{AnonymousIdentity, CertificateKey};
+use crate::session::{MemorySessionCache, SessionCache};
 use crate::test_support::{NOW_2025, TestKey, build_ca, build_leaf, memory_pair, pem};
 
 fn clock() -> SystemTime {
@@ -14,6 +17,40 @@ fn clock() -> SystemTime {
 
 fn describe(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn anonymous() -> ServerIdentity {
+    ServerIdentity::Anonymous(AnonymousIdentity)
+}
+
+fn server_config<'a>(
+    identity: &'a ServerIdentity,
+    client_ca: Option<&'a [u8]>,
+    session_cache: Option<Arc<dyn SessionCache>>,
+) -> ServerConfig<'a> {
+    ServerConfig {
+        identity,
+        client_ca,
+        require_client_certificate: client_ca.is_some(),
+        session_cache,
+        provider: default_provider(),
+    }
+}
+
+fn client_config<'a>(
+    ca: Option<&'a [u8]>,
+    client_identity: Option<&'a CertificateKey>,
+    session_cache: Option<Arc<dyn SessionCache>>,
+    psk_mode: PskMode,
+) -> ClientConfig<'a> {
+    ClientConfig {
+        ca,
+        client_identity,
+        session_cache,
+        psk_mode,
+        send_initial_key_share: true,
+        provider: default_provider(),
+    }
 }
 
 fn certificate_identity(server: TestKey, ca: TestKey, hostname: &str) -> (ServerIdentity, String) {
@@ -151,5 +188,309 @@ fn client_without_ca_rejects_server_certificate() {
 
     let result = TlsConnector::connect_at(client_end, "localhost", None, clock());
     assert!(matches!(result, Err(TlsError::Unsupported(_))));
+    assert!(server_thread.join().expect("server thread").is_err());
+}
+
+#[test]
+fn hello_retry_request_transcript_matches_rfc8448() {
+    let client_hello_1 = rusty_crypto::hex_decode("010000b00303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010000810000000b0009000006736572766572ff01000100000a00080006001d00170018003300260024001d0020e8e8e3f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001").expect("hex");
+    let hello_retry_request = rusty_crypto::hex_decode("020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301000084003300020017002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002b00020304").expect("hex");
+    let client_hello_2 = rusty_crypto::hex_decode("010001fc0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00080006001d001700180033004700450017004104a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002d00020101001c00024001001500af00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").expect("hex");
+    let server_hello_2 = rusty_crypto::hex_decode("020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b9800130100004f003300450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d002b00020304").expect("hex");
+    let expected = rusty_crypto::hex_decode(
+        "8aa8e828ec2f8a884fec95a3139de01c15a3daa7ff5bfc3f4bfcc21b438d7bf8",
+    )
+    .expect("hex");
+
+    let mut transcript = Transcript::new();
+    transcript.update(&client_hello_1);
+    transcript.rollover(&hello_retry_request);
+    transcript.update(&client_hello_2);
+    transcript.update(&server_hello_2);
+    assert_eq!(transcript.hash().to_vec(), expected);
+}
+
+fn mutual_tls(server_key: TestKey, client_key: TestKey) -> (bool, bool) {
+    let ca = TestKey::ed25519(1);
+    let (server_identity, ca_pem) = certificate_identity(server_key, ca, "localhost");
+    let client_identity = CertificateKey::new(
+        vec![build_leaf(client_key, ca, "Test CA", "client.example")],
+        client_key.pkcs8_der(),
+    );
+    let (client_end, server_end) = memory_pair();
+    let ca_for_server = ca_pem.clone();
+    let server_thread = thread::spawn(move || -> Result<bool, String> {
+        let config = server_config(&server_identity, Some(ca_for_server.as_bytes()), None);
+        let mut stream = TlsAcceptor::accept_with_config(server_end, &config).map_err(describe)?;
+        let authenticated = stream.peer_authenticated();
+        let mut buffer = [0u8; 5];
+        stream.read_exact(&mut buffer).map_err(describe)?;
+        stream.write_all(b"ok").map_err(describe)?;
+        stream.close().map_err(describe)?;
+        Ok(authenticated && &buffer == b"hello")
+    });
+
+    let config = client_config(
+        Some(ca_pem.as_bytes()),
+        Some(&client_identity),
+        None,
+        PskMode::PskDheKe,
+    );
+    let mut stream =
+        TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock())
+            .expect("client handshake");
+    let client_peer = stream.peer_authenticated();
+    stream.write_all(b"hello").expect("write");
+    let mut ack = [0u8; 2];
+    stream.read_exact(&mut ack).expect("read");
+    assert_eq!(&ack, b"ok");
+    (
+        client_peer,
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("server"),
+    )
+}
+
+#[test]
+fn mutual_tls_ed25519_both_directions() {
+    assert_eq!(
+        mutual_tls(TestKey::ed25519(2), TestKey::ed25519(3)),
+        (true, true)
+    );
+}
+
+#[test]
+fn mutual_tls_p256_both_directions() {
+    assert_eq!(mutual_tls(TestKey::p256(2), TestKey::p256(3)), (true, true));
+}
+
+#[test]
+fn mutual_tls_rejects_client_certificate_from_wrong_ca() {
+    let server_ca = TestKey::ed25519(1);
+    let other_ca = TestKey::ed25519(9);
+    let server_key = TestKey::ed25519(2);
+    let client_key = TestKey::ed25519(3);
+    let (server_identity, ca_pem) = certificate_identity(server_key, server_ca, "localhost");
+    let client_identity = CertificateKey::new(
+        vec![build_leaf(
+            client_key,
+            other_ca,
+            "Other CA",
+            "client.example",
+        )],
+        client_key.pkcs8_der(),
+    );
+    let (client_end, server_end) = memory_pair();
+    let ca_for_server = ca_pem.clone();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let config = server_config(&server_identity, Some(ca_for_server.as_bytes()), None);
+        TlsAcceptor::accept_with_config(server_end, &config)
+            .map(|_| ())
+            .map_err(describe)
+    });
+
+    let config = client_config(
+        Some(ca_pem.as_bytes()),
+        Some(&client_identity),
+        None,
+        PskMode::PskDheKe,
+    );
+    let _ = TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock());
+    let error = server_thread
+        .join()
+        .expect("server thread")
+        .expect_err("server must reject the client");
+    // The client declines to send a certificate when its issuer is not in the
+    // server's CA list; the server then reports certificate_required (116)
+    // rather than unknown_ca (48). Either way the handshake must fail.
+    assert!(
+        error.contains("48") || error.contains("116"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn hello_retry_request_completes_handshake() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let identity = anonymous();
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.write_all(b"ok").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let config = ClientConfig {
+        send_initial_key_share: false,
+        ..ClientConfig::default()
+    };
+    let mut stream =
+        TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock())
+            .expect("handshake with retry");
+    let mut ok = [0u8; 2];
+    stream.read_exact(&mut ok).expect("read");
+    assert_eq!(&ok, b"ok");
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
+}
+
+#[test]
+fn key_update_roundtrip_and_sequence_reset() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<Vec<u8>, String> {
+        let identity = anonymous();
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        let message = stream.read_application_data().map_err(describe)?;
+        stream.write_all(b"pong").map_err(describe)?;
+        stream.close().map_err(describe)?;
+        Ok(message)
+    });
+
+    let mut stream = TlsConnector::connect(client_end, "localhost", None).expect("handshake");
+    stream.key_update(true).expect("key update");
+    assert_eq!(
+        stream.write_keys.as_ref().expect("write keys").sequence(),
+        0
+    );
+    stream.write_all(b"ping").expect("write");
+    let reply = stream.read_application_data().expect("read");
+    assert_eq!(reply, b"pong");
+    assert_eq!(
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("server"),
+        b"ping"
+    );
+}
+
+#[test]
+fn key_update_before_handshake_is_rejected() {
+    let (client_end, _server_end) = memory_pair();
+    let mut stream = TlsStream::new(client_end);
+    assert!(matches!(
+        stream.key_update(false),
+        Err(TlsError::Handshake(_))
+    ));
+}
+
+fn resumption_connection(
+    identity: ServerIdentity,
+    ca_pem: String,
+    cache: Arc<MemorySessionCache>,
+    mode: PskMode,
+) -> (bool, bool) {
+    let (client_end, server_end) = memory_pair();
+    let server_cache: Arc<dyn SessionCache> = cache.clone();
+    let server_thread = thread::spawn(move || -> Result<bool, String> {
+        let config = server_config(&identity, None, Some(server_cache));
+        let mut stream = TlsAcceptor::accept_with_config(server_end, &config).map_err(describe)?;
+        let resumed = stream.is_resumed();
+        stream.write_all(b"ready").map_err(describe)?;
+        stream.close().map_err(describe)?;
+        Ok(resumed)
+    });
+
+    let client_cache: Arc<dyn SessionCache> = cache;
+    let config = client_config(Some(ca_pem.as_bytes()), None, Some(client_cache), mode);
+    let mut stream =
+        TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock())
+            .expect("client handshake");
+    let resumed = stream.is_resumed();
+    let mut ready = [0u8; 5];
+    stream.read_exact(&mut ready).expect("read ready");
+    assert_eq!(&ready, b"ready");
+    (
+        resumed,
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("server"),
+    )
+}
+
+#[test]
+fn session_resumption_psk_dhe() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, ca_pem) = certificate_identity(server, ca, "localhost");
+    let cache = Arc::new(MemorySessionCache::new());
+
+    assert_eq!(
+        resumption_connection(
+            identity.clone(),
+            ca_pem.clone(),
+            cache.clone(),
+            PskMode::PskDheKe
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        resumption_connection(identity, ca_pem, cache, PskMode::PskDheKe),
+        (true, true)
+    );
+}
+
+#[test]
+fn session_resumption_psk_ke() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, ca_pem) = certificate_identity(server, ca, "localhost");
+    let cache = Arc::new(MemorySessionCache::new());
+
+    assert_eq!(
+        resumption_connection(
+            identity.clone(),
+            ca_pem.clone(),
+            cache.clone(),
+            PskMode::PskKe
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        resumption_connection(identity, ca_pem, cache, PskMode::PskKe),
+        (true, true)
+    );
+}
+
+#[test]
+fn psk_binder_mismatch_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, ca_pem) = certificate_identity(server, ca, "localhost");
+    let cache = Arc::new(MemorySessionCache::new());
+
+    resumption_connection(
+        identity.clone(),
+        ca_pem.clone(),
+        cache.clone(),
+        PskMode::PskDheKe,
+    );
+
+    let mut session = cache.get(b"localhost").expect("stored session");
+    session.psk[0] ^= 0xff;
+    cache.put(b"localhost", session);
+
+    let (client_end, server_end) = memory_pair();
+    let server_cache: Arc<dyn SessionCache> = cache.clone();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let config = server_config(&identity, None, Some(server_cache));
+        TlsAcceptor::accept_with_config(server_end, &config)
+            .map(|_| ())
+            .map_err(describe)
+    });
+
+    let client_cache: Arc<dyn SessionCache> = cache;
+    let config = client_config(
+        Some(ca_pem.as_bytes()),
+        None,
+        Some(client_cache),
+        PskMode::PskDheKe,
+    );
+    let result = TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock());
+    assert!(matches!(result, Err(TlsError::Alert(51))));
     assert!(server_thread.join().expect("server thread").is_err());
 }

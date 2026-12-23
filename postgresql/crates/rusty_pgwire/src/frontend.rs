@@ -3,13 +3,14 @@
 use std::io::Read;
 
 use crate::PgWireError;
-use crate::util::{frame, push_cstr, read_payload};
+use crate::function::FunctionCall;
+use crate::util::{PayloadReader, frame, push_cstr, read_payload};
 
 /// Default upper bound for a frontend message, in bytes: 16 MiB.
 ///
 /// The bound applies to the length field, which includes itself but excludes
-/// the tag byte. It is large enough for bulk `COPY` data yet small enough that
-/// a hostile peer cannot exhaust memory with a single length claim.
+/// the tag byte. It is large enough for bulk `COPY` data while remaining small
+/// enough that a hostile peer cannot exhaust memory with a single length claim.
 pub const DEFAULT_MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
 /// A decoded frontend (client-to-server) message.
@@ -28,10 +29,12 @@ pub enum FrontendMessage {
         /// Type OIDs for the statement parameters, in order.
         parameter_types: Vec<i32>,
     },
+    /// Function call (`'F'`).
+    FunctionCall(FunctionCall),
     /// Extended-protocol Bind (`'B'`).
     ///
     /// The payload is kept raw because binding involves parameter formats,
-    /// parameter values and result formats that are not needed yet.
+    /// parameter values and result formats that callers can decode as needed.
     Bind {
         /// Raw payload after the length header.
         payload: Vec<u8>,
@@ -222,6 +225,7 @@ fn decode_frontend(
         b'B' => FrontendMessage::Bind {
             payload: reader.rest().to_vec(),
         },
+        b'F' => FrontendMessage::FunctionCall(FunctionCall::parse(payload)?),
         b'D' => {
             let target = StatementTarget::from_byte(reader.u8()?)?;
             let name = reader.cstring()?.to_owned();
@@ -285,81 +289,6 @@ fn decode_frontend(
     Ok(message)
 }
 
-/// A bounds-checked cursor over a message payload.
-struct PayloadReader<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> PayloadReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], PgWireError> {
-        if self.data.len() < len {
-            return Err(PgWireError::Protocol("truncated frontend message payload"));
-        }
-        let (head, tail) = self.data.split_at(len);
-        self.data = tail;
-        Ok(head)
-    }
-
-    fn u8(&mut self) -> Result<u8, PgWireError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn i16(&mut self) -> Result<i16, PgWireError> {
-        let bytes: [u8; 2] = self
-            .take(2)?
-            .try_into()
-            .map_err(|_| PgWireError::Protocol("truncated i16"))?;
-        Ok(i16::from_be_bytes(bytes))
-    }
-
-    fn i32(&mut self) -> Result<i32, PgWireError> {
-        let bytes: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| PgWireError::Protocol("truncated i32"))?;
-        Ok(i32::from_be_bytes(bytes))
-    }
-
-    fn cstring(&mut self) -> Result<&'a str, PgWireError> {
-        let end = self
-            .data
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or(PgWireError::Protocol(
-                "unterminated string in frontend message",
-            ))?;
-        let bytes = &self.data[..end];
-        self.data = &self.data[end + 1..];
-        std::str::from_utf8(bytes).map_err(|_| PgWireError::InvalidUtf8)
-    }
-
-    fn rest(&mut self) -> &'a [u8] {
-        std::mem::take(&mut self.data)
-    }
-
-    fn finish(&self) -> Result<(), PgWireError> {
-        if self.data.is_empty() {
-            Ok(())
-        } else {
-            Err(PgWireError::Protocol("trailing bytes in frontend message"))
-        }
-    }
-
-    fn expect_empty(&self) -> Result<(), PgWireError> {
-        if self.data.is_empty() {
-            Ok(())
-        } else {
-            Err(PgWireError::Protocol(
-                "unexpected payload in frontend message",
-            ))
-        }
-    }
-}
-
 /// Encodes a simple query message.
 ///
 /// An interior NUL in `query` is truncated at the first NUL, as described in
@@ -391,6 +320,26 @@ pub fn encode_sync() -> Vec<u8> {
 /// Encodes a Flush message.
 pub fn encode_flush() -> Vec<u8> {
     frame(b'H', &[])
+}
+
+/// Encodes a `CopyData` message carrying one chunk of COPY payload.
+pub fn encode_copy_data(data: &[u8]) -> Vec<u8> {
+    frame(b'd', data)
+}
+
+/// Encodes a `CopyDone` message.
+pub fn encode_copy_done() -> Vec<u8> {
+    frame(b'c', &[])
+}
+
+/// Encodes a `CopyFail` message with the client's reason.
+///
+/// An interior NUL in `reason` is truncated at the first NUL, as described in
+/// the crate-level documentation.
+pub fn encode_copy_fail(reason: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(reason.len() + 1);
+    push_cstr(&mut payload, reason);
+    frame(b'f', &payload)
 }
 
 #[cfg(test)]
@@ -432,6 +381,18 @@ mod tests {
                 query: "SELECT $1".to_owned(),
                 parameter_types: vec![23],
             }
+        );
+    }
+
+    #[test]
+    fn function_call_message() {
+        let call = FunctionCall::new(99)
+            .with_argument(Some(b"x".to_vec()), 0)
+            .with_result_format(1);
+        let bytes = call.encode();
+        assert_eq!(
+            read_frontend_message(&mut bytes.as_slice()).unwrap(),
+            FrontendMessage::FunctionCall(call)
         );
     }
 

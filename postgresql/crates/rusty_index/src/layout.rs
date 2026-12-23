@@ -173,6 +173,126 @@ pub(crate) fn decode_leaf(payload: &[u8]) -> Result<LeafEntry, IndexError> {
     })
 }
 
+/// A deduplicated leaf item: one key and every tuple identifier for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeafPosting {
+    pub key: Vec<u8>,
+    pub tids: Vec<Tid>,
+}
+
+fn write_varint(mut value: u64, output: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            output.push(byte);
+            return;
+        }
+        output.push(byte | 0x80);
+    }
+}
+
+fn read_varint(input: &[u8], position: &mut usize) -> Result<u64, IndexError> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *input
+            .get(*position)
+            .ok_or_else(|| IndexError::Corrupt("varint overruns its payload".into()))?;
+        *position += 1;
+        if shift >= 64 {
+            return Err(IndexError::Corrupt("varint is too long".into()));
+        }
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+/// Encodes one deduplicated leaf item with delta-varint tuple identifiers.
+pub(crate) fn encode_leaf_posting(key: &[u8], tids: &[Tid]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(6 + key.len() + tids.len());
+    payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&(tids.len() as u32).to_le_bytes());
+    let mut previous = 0u64;
+    for (position, tid) in tids.iter().enumerate() {
+        let raw = tid.raw();
+        if position == 0 {
+            write_varint(raw, &mut payload);
+        } else {
+            write_varint(raw - previous, &mut payload);
+        }
+        previous = raw;
+    }
+    payload
+}
+
+/// Decodes one deduplicated leaf item.
+pub(crate) fn decode_leaf_posting(payload: &[u8]) -> Result<LeafPosting, IndexError> {
+    if payload.len() < 6 {
+        return Err(IndexError::Corrupt(
+            "posting item is shorter than six bytes".into(),
+        ));
+    }
+    let key_len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if 6 + key_len > payload.len() {
+        return Err(IndexError::Corrupt(
+            "posting item key overruns its payload".into(),
+        ));
+    }
+    let key = payload[2..2 + key_len].to_vec();
+    let mut count_bytes = [0u8; 4];
+    count_bytes.copy_from_slice(&payload[2 + key_len..6 + key_len]);
+    let count = u32::from_le_bytes(count_bytes) as usize;
+    let mut position = 6 + key_len;
+    let mut tids = Vec::with_capacity(count.min(1024));
+    let mut previous = 0u64;
+    for index in 0..count {
+        let value = read_varint(payload, &mut position)?;
+        let raw = if index == 0 {
+            value
+        } else {
+            if value == 0 {
+                return Err(IndexError::Corrupt(
+                    "posting item repeats a tuple identifier".into(),
+                ));
+            }
+            previous
+                .checked_add(value)
+                .ok_or_else(|| IndexError::Corrupt("posting tuple identifier overflow".into()))?
+        };
+        tids.push(Tid::new(raw));
+        previous = raw;
+    }
+    if position != payload.len() {
+        return Err(IndexError::Corrupt(
+            "posting item has trailing bytes".into(),
+        ));
+    }
+    Ok(LeafPosting { key, tids })
+}
+
+/// Reads every deduplicated leaf item from `page`.
+pub(crate) fn read_leaf_postings(page: &Page) -> Result<Vec<LeafPosting>, IndexError> {
+    let mut postings = Vec::with_capacity(page.item_count());
+    for index in 0..page.item_count() {
+        let payload = page
+            .get_item(index)
+            .map_err(|err| IndexError::Corrupt(format!("posting item {index}: {err}")))?;
+        let posting = decode_leaf_posting(payload)?;
+        if posting.tids.is_empty() {
+            return Err(IndexError::Corrupt(format!(
+                "posting item {index} has no tuple identifiers"
+            )));
+        }
+        postings.push(posting);
+    }
+    Ok(postings)
+}
+
 /// Encodes an internal downlink.
 pub(crate) fn encode_internal(child: u32, high: &Separator) -> Vec<u8> {
     let mut payload = Vec::with_capacity(14 + high.key.len());
@@ -209,13 +329,22 @@ pub(crate) fn decode_internal(payload: &[u8]) -> Result<InternalEntry, IndexErro
 }
 
 /// Reads every leaf entry from `page` in line-pointer order.
+///
+/// Leaf items are stored as deduplicated postings; each posting expands to one
+/// entry per tuple identifier.
 pub(crate) fn read_leaf_entries(page: &Page) -> Result<Vec<LeafEntry>, IndexError> {
     let mut entries = Vec::with_capacity(page.item_count());
     for index in 0..page.item_count() {
         let payload = page
             .get_item(index)
             .map_err(|err| IndexError::Corrupt(format!("leaf item {index}: {err}")))?;
-        entries.push(decode_leaf(payload)?);
+        let posting = decode_leaf_posting(payload)?;
+        for tid in posting.tids {
+            entries.push(LeafEntry {
+                key: posting.key.clone(),
+                tid,
+            });
+        }
     }
     Ok(entries)
 }
@@ -329,6 +458,7 @@ pub(crate) fn rebuild(
 }
 
 /// Creates a valid page that is not part of the tree.
+#[allow(dead_code)]
 pub(crate) fn free_page() -> Result<Page, IndexError> {
     let mut page = Page::new();
     init_empty(&mut page, &PageHeader::new(PageKind::Free, 0))?;
@@ -339,9 +469,8 @@ pub(crate) fn free_page() -> Result<Page, IndexError> {
 mod tests {
     use super::{
         INVALID_BLOCK, InternalEntry, LeafEntry, PageHeader, PageKind, Separator, capacity,
-        decode_internal, decode_leaf, encode_internal, encode_leaf, fits, free_page, init_empty,
-        item_cost, read_header, read_internal_entries, read_leaf_entries, rebuild, used,
-        write_header,
+        decode_internal, decode_leaf, encode_internal, fits, free_page, init_empty, item_cost,
+        read_header, read_internal_entries, read_leaf_entries, rebuild, used, write_header,
     };
     use crate::{IndexError, Tid};
     use rusty_storage::page::Page;
@@ -368,7 +497,7 @@ mod tests {
         ];
         let items: Vec<Vec<u8>> = entries
             .iter()
-            .map(|entry| encode_leaf(&entry.key, entry.tid))
+            .map(|entry| super::encode_leaf_posting(&entry.key, std::slice::from_ref(&entry.tid)))
             .collect();
         header.right = 7;
         rebuild(&mut page, &header, &items).unwrap();

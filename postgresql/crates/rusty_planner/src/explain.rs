@@ -153,6 +153,8 @@ fn node_label(plan: &Plan) -> String {
         Plan::HashAggregate(_) => "HashAggregate".to_owned(),
         Plan::Result(_) => "Result".to_owned(),
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
+        Plan::WindowAgg(_) => "WindowAgg".to_owned(),
+        Plan::CreateTable(node) => format!("Create Table on {}", node.relation_name),
         Plan::Insert(node) => format!("Insert on {}", node.relation_name),
         Plan::Update(node) => format!("Update on {}", node.relation_name),
         Plan::Delete(node) => format!("Delete on {}", node.relation_name),
@@ -222,6 +224,31 @@ fn node_details(plan: &Plan) -> Vec<String> {
                 .join(", ")
         )],
         Plan::Limit(_) | Plan::Values(_) => Vec::new(),
+        Plan::WindowAgg(node) => {
+            let mut details = Vec::new();
+            if !node.partition_by.is_empty() {
+                details.push(format!(
+                    "Partition Key: {}",
+                    node.partition_by
+                        .iter()
+                        .map(render_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !node.order_by.is_empty() {
+                details.push(format!(
+                    "Order Key: {}",
+                    node.order_by
+                        .iter()
+                        .map(render_sort_key)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            details
+        }
+        Plan::CreateTable(node) => vec![format!("Access Method: {}", node.access_method)],
         Plan::NestedLoopJoin(node) => node
             .condition
             .as_ref()
@@ -340,6 +367,11 @@ fn render_sort_key(key: &crate::query::SortGroupClause) -> String {
 #[must_use]
 pub fn render_expr(expr: &Expr) -> String {
     match expr {
+        Expr::WindowFunc(window) => window.name.clone(),
+        Expr::Grouping { args, .. } => format!(
+            "GROUPING({})",
+            args.iter().map(render_expr).collect::<Vec<_>>().join(", ")
+        ),
         Expr::Var(var) => format!("{}.{}", var.relation, var.name),
         Expr::Const(constant) => render_const(constant),
         Expr::Param(param) => format!("${}", param.number),
@@ -527,6 +559,30 @@ pub fn render_expr(expr: &Expr) -> String {
             "({} {} (SubPlan))",
             render_expr(expr),
             if *negated { "NOT IN" } else { "IN" }
+        ),
+        Expr::AnyAllSubquery {
+            op,
+            quantifier,
+            left,
+            ..
+        } => format!(
+            "({} {} {} (SubPlan))",
+            render_expr(left),
+            op.symbol(),
+            quantifier.as_str()
+        ),
+        Expr::AnyAllArray {
+            op,
+            quantifier,
+            left,
+            array,
+            ..
+        } => format!(
+            "({} {} {} ({}))",
+            render_expr(left),
+            op.symbol(),
+            quantifier.as_str(),
+            render_expr(array)
         ),
         Expr::Default => "DEFAULT".to_owned(),
     }

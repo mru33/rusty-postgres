@@ -6,20 +6,19 @@
 //! apply PostgreSQL identifier folding and, for schema-scoped objects,
 //! `search_path` resolution.
 //!
-//! ## MVCC integration
+//! ## MVCC
 //!
-//! There is no `Snapshot` parameter yet. The catalog is a single mutable
-//! image: writers take `&mut self`, readers take `&self`, so one thread never
-//! observes a torn update. When catalog rows move into system tables with
-//! `xmin`/`xmax`, a `CatalogSnapshot` built from an MVCC snapshot will wrap
-//! this container and filter rows by visibility before returning entries.
-//! Because lookups return borrowed entries from owned maps, the wrapper can
-//! materialize the visible subset (or clone entries) without changing call
-//! sites. Syscache invalidation will layer on top of the same boundary.
+//! The in-memory container is a single image: writers take `&mut self` and
+//! readers `&self`. Durable changes go through [`crate::CatalogStore`], which
+//! writes heap rows carrying transaction headers and commits them through the
+//! MVCC commit log. On open, rows are scanned through a snapshot, so rows from
+//! aborted or uncommitted transactions are never loaded.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::acl::{AclPlaceholder, Privilege};
+use rusty_types::Datum;
+
+use crate::acl::{Acl, PUBLIC, Privilege, Privileges};
 use crate::constraint::ConstraintEntry;
 use crate::database::DatabaseEntry;
 use crate::depend::{Dependency, ObjectAddress};
@@ -28,10 +27,14 @@ use crate::function::FunctionEntry;
 use crate::index::IndexEntry;
 use crate::name::Ident;
 use crate::namespace::Namespace;
-use crate::oid::Oid;
-use crate::oid::OidAllocator;
+use crate::oid::{
+    Oid, OidAllocator, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION,
+    PG_CLASS_RELATION, PG_CONSTRAINT_RELATION, PG_DATABASE_RELATION, PG_INDEX_RELATION,
+    PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TYPE_RELATION,
+};
 use crate::relation::{Attribute, RelKind, Relation};
 use crate::role::RoleEntry;
+use crate::system::{AuxRow, datum_oid, encode_index_key, system_index};
 use crate::type_entry::TypeEntry;
 
 /// The default `search_path`: `pg_catalog` followed by `public`.
@@ -61,6 +64,7 @@ pub struct Catalog {
     database_names: HashMap<String, Oid>,
     roles: BTreeMap<Oid, RoleEntry>,
     role_names: HashMap<String, Oid>,
+    aux: BTreeMap<(Oid, Vec<u8>), AuxRow>,
     dependencies: Vec<Dependency>,
     oid_allocator: OidAllocator,
     search_path: Vec<String>,
@@ -84,6 +88,7 @@ impl Catalog {
             database_names: HashMap::new(),
             roles: BTreeMap::new(),
             role_names: HashMap::new(),
+            aux: BTreeMap::new(),
             dependencies: Vec::new(),
             oid_allocator: OidAllocator::new(),
             search_path: DEFAULT_SEARCH_PATH
@@ -124,6 +129,14 @@ impl Catalog {
     /// Returns [`CatalogError::OutOfOids`] when the OID space is exhausted.
     pub fn allocate_oid(&mut self) -> Result<Oid, CatalogError> {
         self.oid_allocator.allocate()
+    }
+
+    /// Marks `oid` as already in use so the allocator never returns it.
+    ///
+    /// Returns `true` when the allocator moved forward, and `false` when the
+    /// OID was already below the next candidate.
+    pub fn reserve_oid(&mut self, oid: Oid) -> bool {
+        self.oid_allocator.reserve(oid)
     }
 
     /// Returns `true` if any catalog object currently uses `oid`.
@@ -439,6 +452,38 @@ impl Catalog {
         self.relations
             .values()
             .filter(move |relation| relation.namespace == namespace)
+    }
+
+    /// Removes a relation together with its indexes, constraints and
+    /// dependency rows.
+    ///
+    /// Attributes live inside the relation entry, so they are removed with
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no relation has that OID.
+    pub fn drop_relation(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let relation = self
+            .relations
+            .remove(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("relation OID {}", oid.value())))?;
+        if let Some(by_name) = self.relation_names.get_mut(&relation.namespace) {
+            by_name.remove(&relation.name);
+        }
+        self.indexes.retain(|_, index| index.relation != oid);
+        self.constraints
+            .retain(|_, constraint| constraint.relation != oid);
+        self.dependencies.retain(|dependency| {
+            !((dependency.dependent.class == crate::oid::PG_CLASS_RELATION
+                && dependency.dependent.object == oid)
+                || (dependency.referenced.class == crate::oid::PG_CLASS_RELATION
+                    && dependency.referenced.object == oid))
+        });
+        self.aux.retain(|(catalog, _), row| {
+            !(*catalog == PG_ATTRDEF_RELATION && row.values.get(1).and_then(datum_oid) == Some(oid))
+        });
+        Ok(())
     }
 
     /// Appends an attribute to a relation.
@@ -779,6 +824,11 @@ impl Catalog {
             .filter(move |constraint| constraint.relation == relation)
     }
 
+    /// Iterates over every constraint in OID order.
+    pub fn constraints(&self) -> impl Iterator<Item = &ConstraintEntry> {
+        self.constraints.values()
+    }
+
     /// Inserts an index entry.
     ///
     /// # Errors
@@ -823,6 +873,11 @@ impl Catalog {
             .filter(move |index| index.relation == relation)
     }
 
+    /// Iterates over every index in OID order.
+    pub fn indexes(&self) -> impl Iterator<Item = &IndexEntry> {
+        self.indexes.values()
+    }
+
     // -----------------------------------------------------------------------
     // Databases and roles
     // -----------------------------------------------------------------------
@@ -851,6 +906,33 @@ impl Catalog {
         self.database_names.insert(entry.name.clone(), entry.oid);
         self.databases.insert(entry.oid, entry);
         Ok(())
+    }
+
+    /// Creates a database with a freshly allocated OID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if `owner` is not a known role,
+    /// [`CatalogError::Duplicate`] if the name exists, and
+    /// [`CatalogError::InvalidName`] for an invalid name.
+    pub fn create_database(&mut self, name: &str, owner: Oid) -> Result<Oid, CatalogError> {
+        if !self.roles.contains_key(&owner) {
+            return Err(CatalogError::NotFound(format!(
+                "role OID {}",
+                owner.value()
+            )));
+        }
+        let ident = Ident::parse(name)?;
+        if self.database_names.contains_key(ident.as_str()) {
+            return Err(CatalogError::Duplicate(format!(
+                "database \"{}\"",
+                ident.as_str()
+            )));
+        }
+        let oid = self.allocate_oid()?;
+        let entry = DatabaseEntry::new(oid, ident.as_str(), owner)?;
+        self.add_database(entry)?;
+        Ok(oid)
     }
 
     /// Looks up a database by name, applying identifier folding.
@@ -968,6 +1050,11 @@ impl Catalog {
             .filter(move |dependency| dependency.dependent == address)
     }
 
+    /// Iterates over every recorded dependency row.
+    pub fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
+        self.dependencies.iter()
+    }
+
     /// Iterates over what depends on `address` (rows where it is the
     /// referenced object).
     pub fn dependents_of(&self, address: ObjectAddress) -> impl Iterator<Item = &Dependency> {
@@ -994,9 +1081,8 @@ impl Catalog {
 
     /// Checks a privilege for `role` on an object owned by `owner`.
     ///
-    /// The current ACL implementation is the owner-only placeholder described
-    /// in [`crate::acl`]: the owner and superusers pass, everybody else is
-    /// denied. Unknown roles are treated as non-superusers.
+    /// The owner and superusers pass; everybody else is denied by the
+    /// owner-only default ACL. Unknown roles are treated as non-superusers.
     ///
     /// # Errors
     ///
@@ -1007,8 +1093,477 @@ impl Catalog {
         role: Oid,
         privilege: Privilege,
     ) -> Result<(), CatalogError> {
-        let is_superuser = self.roles.get(&role).is_some_and(|entry| entry.superuser);
-        AclPlaceholder::owner_only().check(owner, role, is_superuser, privilege)
+        if self.is_superuser(role) || role == owner {
+            return Ok(());
+        }
+        Err(CatalogError::PermissionDenied(format!(
+            "{privilege} on object owned by role OID {}",
+            owner.value()
+        )))
+    }
+
+    /// Returns `true` when `role` is a superuser.
+    pub fn is_superuser(&self, role: Oid) -> bool {
+        self.roles.get(&role).is_some_and(|entry| entry.superuser)
+    }
+
+    /// Returns the roles `role` acts as: itself plus every role it inherits
+    /// through membership.
+    ///
+    /// A role with `rolinherit = false` (and no superuser bit) keeps only its
+    /// own identity.
+    pub fn effective_roles(&self, role: Oid) -> BTreeSet<Oid> {
+        let mut result = BTreeSet::new();
+        self.collect_roles(role, &mut result);
+        result
+    }
+
+    fn collect_roles(&self, role: Oid, result: &mut BTreeSet<Oid>) {
+        if !result.insert(role) {
+            return;
+        }
+        if let Some(entry) = self.roles.get(&role)
+            && (entry.inherit || entry.superuser)
+        {
+            for member_of in &entry.memberships {
+                self.collect_roles(*member_of, result);
+            }
+        }
+    }
+
+    /// Checks `privilege` for `role` on `object`.
+    ///
+    /// The object owner and superusers always pass. Otherwise an ACL item
+    /// granted to the role, one of its effective roles, or `PUBLIC` must
+    /// contain the privilege.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the object has no owner/ACL
+    /// entry for its address.
+    pub fn has_privilege(
+        &self,
+        role: Oid,
+        object: ObjectAddress,
+        privilege: Privilege,
+    ) -> Result<bool, CatalogError> {
+        let (owner, acl) = self.owner_and_acl(object).ok_or_else(|| {
+            CatalogError::NotFound(format!(
+                "catalog object OID {} in catalog OID {}",
+                object.object.value(),
+                object.class.value()
+            ))
+        })?;
+        if self.is_superuser(role) || role == owner {
+            return Ok(true);
+        }
+        let roles = self.effective_roles(role);
+        if roles.contains(&owner) || acl.has_privilege(PUBLIC, privilege) {
+            return Ok(true);
+        }
+        Ok(roles
+            .iter()
+            .any(|grantee| acl.has_privilege(*grantee, privilege)))
+    }
+
+    /// Grants `privileges` on `object` to `grantee`.
+    ///
+    /// The grantor is recorded in the ACL item. Grant-option checks are not
+    /// enforced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the object has no ACL.
+    pub fn grant_privilege(
+        &mut self,
+        grantor: Oid,
+        grantee: Oid,
+        object: ObjectAddress,
+        privileges: Privileges,
+    ) -> Result<(), CatalogError> {
+        let (_, acl) = self.owner_and_acl_mut(object).ok_or_else(|| {
+            CatalogError::NotFound(format!("catalog object OID {}", object.object.value()))
+        })?;
+        acl.grant(grantor, grantee, privileges);
+        Ok(())
+    }
+
+    /// Revokes `privileges` on `object` from `grantee`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the object has no ACL.
+    pub fn revoke_privilege(
+        &mut self,
+        grantee: Oid,
+        object: ObjectAddress,
+        privileges: Privileges,
+    ) -> Result<(), CatalogError> {
+        let (_, acl) = self.owner_and_acl_mut(object).ok_or_else(|| {
+            CatalogError::NotFound(format!("catalog object OID {}", object.object.value()))
+        })?;
+        acl.revoke(grantee, privileges);
+        Ok(())
+    }
+
+    fn owner_and_acl(&self, object: ObjectAddress) -> Option<(Oid, &Acl)> {
+        match object.class {
+            PG_CLASS_RELATION => self
+                .relations
+                .get(&object.object)
+                .map(|entry| (entry.owner, &entry.acl)),
+            PG_ATTRIBUTE_RELATION => self.relations.get(&object.object).and_then(|entry| {
+                entry
+                    .columns
+                    .iter()
+                    .find(|attribute| u32::try_from(attribute.attnum).ok() == Some(object.sub_id))
+                    .map(|attribute| (entry.owner, &attribute.acl))
+            }),
+            PG_NAMESPACE_RELATION => self
+                .namespaces
+                .get(&object.object)
+                .map(|entry| (entry.owner, &entry.acl)),
+            PG_DATABASE_RELATION => self
+                .databases
+                .get(&object.object)
+                .map(|entry| (entry.owner, &entry.acl)),
+            PG_PROC_RELATION => self
+                .functions
+                .get(&object.object)
+                .map(|entry| (entry.owner, &entry.acl)),
+            _ => None,
+        }
+    }
+
+    fn owner_and_acl_mut(&mut self, object: ObjectAddress) -> Option<(Oid, &mut Acl)> {
+        match object.class {
+            PG_CLASS_RELATION => self
+                .relations
+                .get_mut(&object.object)
+                .map(|entry| (entry.owner, &mut entry.acl)),
+            PG_ATTRIBUTE_RELATION => self.relations.get_mut(&object.object).and_then(|entry| {
+                let owner = entry.owner;
+                entry
+                    .columns
+                    .iter_mut()
+                    .find(|attribute| u32::try_from(attribute.attnum).ok() == Some(object.sub_id))
+                    .map(|attribute| (owner, &mut attribute.acl))
+            }),
+            PG_NAMESPACE_RELATION => self
+                .namespaces
+                .get_mut(&object.object)
+                .map(|entry| (entry.owner, &mut entry.acl)),
+            PG_DATABASE_RELATION => self
+                .databases
+                .get_mut(&object.object)
+                .map(|entry| (entry.owner, &mut entry.acl)),
+            PG_PROC_RELATION => self
+                .functions
+                .get_mut(&object.object)
+                .map(|entry| (entry.owner, &mut entry.acl)),
+            _ => None,
+        }
+    }
+
+    /// Grants role `role` to `member`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] for an unknown role and
+    /// [`CatalogError::InvalidOperation`] for self-membership or a cycle.
+    pub fn grant_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
+        if role == member {
+            return Err(CatalogError::InvalidOperation(
+                "a role cannot be a member of itself".into(),
+            ));
+        }
+        if !self.roles.contains_key(&role) {
+            return Err(CatalogError::NotFound(format!("role OID {}", role.value())));
+        }
+        if self.role_reaches(role, member) {
+            return Err(CatalogError::InvalidOperation(
+                "role membership would form a cycle".into(),
+            ));
+        }
+        let entry = self
+            .roles
+            .get_mut(&member)
+            .ok_or_else(|| CatalogError::NotFound(format!("role OID {}", member.value())))?;
+        if !entry.memberships.contains(&role) {
+            entry.memberships.push(role);
+            entry.memberships.sort_unstable();
+        }
+        Ok(())
+    }
+
+    /// Revokes role `role` from `member`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] for an unknown member role.
+    pub fn revoke_role(&mut self, role: Oid, member: Oid) -> Result<(), CatalogError> {
+        let entry = self
+            .roles
+            .get_mut(&member)
+            .ok_or_else(|| CatalogError::NotFound(format!("role OID {}", member.value())))?;
+        entry.memberships.retain(|member_of| *member_of != role);
+        Ok(())
+    }
+
+    /// Returns `true` when `target` is reachable from `start` through role
+    /// membership edges, ignoring inheritance flags.
+    fn role_reaches(&self, start: Oid, target: Oid) -> bool {
+        let mut stack = vec![start];
+        let mut seen = BTreeSet::new();
+        while let Some(role) = stack.pop() {
+            if !seen.insert(role) {
+                continue;
+            }
+            if role == target {
+                return true;
+            }
+            if let Some(entry) = self.roles.get(&role) {
+                stack.extend(entry.memberships.iter().copied());
+            }
+        }
+        false
+    }
+
+    // -----------------------------------------------------------------------
+    // Auxiliary catalogs
+    // -----------------------------------------------------------------------
+
+    /// Inserts a row into an auxiliary system catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Duplicate`] if the row's natural key exists,
+    /// [`CatalogError::NotFound`] for an unknown auxiliary catalog and
+    /// [`CatalogError::InvalidOperation`] for an unencodable key.
+    pub fn add_aux_row(&mut self, row: AuxRow) -> Result<(), CatalogError> {
+        let key = row.key()?;
+        if self.aux.contains_key(&(row.catalog, key.clone())) {
+            return Err(CatalogError::Duplicate(format!(
+                "row in auxiliary catalog OID {} with key {key:?}",
+                row.catalog.value()
+            )));
+        }
+        if let Some(oid) = row.values.first().and_then(datum_oid) {
+            self.oid_allocator.reserve(oid);
+        }
+        self.aux.insert((row.catalog, key), row);
+        Ok(())
+    }
+
+    /// Looks up an auxiliary row by catalog and key values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no row matches and
+    /// [`CatalogError::InvalidOperation`] for an unencodable key.
+    pub fn aux_row(&self, catalog: Oid, key: &[Datum]) -> Result<&AuxRow, CatalogError> {
+        let encoded = encode_index_key(key)?;
+        self.aux_row_by_key(catalog, &encoded)
+    }
+
+    /// Looks up an auxiliary row by catalog and encoded key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no row matches.
+    pub fn aux_row_by_key(&self, catalog: Oid, key: &[u8]) -> Result<&AuxRow, CatalogError> {
+        self.aux.get(&(catalog, key.to_vec())).ok_or_else(|| {
+            CatalogError::NotFound(format!(
+                "row in auxiliary catalog OID {} with key {key:?}",
+                catalog.value()
+            ))
+        })
+    }
+
+    /// Iterates over the rows of one auxiliary catalog.
+    pub fn aux_rows(&self, catalog: Oid) -> impl Iterator<Item = &AuxRow> {
+        self.aux
+            .iter()
+            .filter(move |((candidate, _), _)| *candidate == catalog)
+            .map(|(_, row)| row)
+    }
+
+    /// Iterates over every auxiliary row.
+    pub fn aux_rows_all(&self) -> impl Iterator<Item = &AuxRow> {
+        self.aux.values()
+    }
+
+    /// Removes an auxiliary row by catalog and key values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no row matches and
+    /// [`CatalogError::InvalidOperation`] for an unencodable key.
+    pub fn remove_aux_row(&mut self, catalog: Oid, key: &[Datum]) -> Result<AuxRow, CatalogError> {
+        let encoded = encode_index_key(key)?;
+        self.aux.remove(&(catalog, encoded)).ok_or_else(|| {
+            CatalogError::NotFound(format!(
+                "row in auxiliary catalog OID {} with key {key:?}",
+                catalog.value()
+            ))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // System index lookups
+    // -----------------------------------------------------------------------
+
+    /// Resolves `key` through the named system index.
+    ///
+    /// The indexes are the B-tree maps the catalog maintains for its primary
+    /// and unique keys, exposed under their `pg_index` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the index or the keyed object
+    /// does not exist and [`CatalogError::InvalidOperation`] for a malformed
+    /// key.
+    pub fn lookup_by_index(
+        &self,
+        index_name: &str,
+        key: &[Datum],
+    ) -> Result<Vec<ObjectAddress>, CatalogError> {
+        let definition = system_index(index_name)
+            .ok_or_else(|| CatalogError::NotFound(format!("system index \"{index_name}\"")))?;
+        if key.len() != definition.columns.len() {
+            return Err(CatalogError::InvalidOperation(format!(
+                "index {} takes {} key columns, got {}",
+                index_name,
+                definition.columns.len(),
+                key.len()
+            )));
+        }
+        match index_name {
+            "pg_class_oid_index" => {
+                let relation = self.relation_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_CLASS_RELATION, relation.oid)])
+            }
+            "pg_class_relname_nsp_index" => {
+                let relation =
+                    self.relation_in(key_oid(key, 1, index_name)?, key_text(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_CLASS_RELATION, relation.oid)])
+            }
+            "pg_attribute_relid_attnum_index" => {
+                let relation = key_oid(key, 0, index_name)?;
+                let attnum = key_i16(key, 1, index_name)?;
+                let attribute = self.attribute_by_number(relation, attnum)?;
+                Ok(vec![ObjectAddress::with_sub_id(
+                    PG_ATTRIBUTE_RELATION,
+                    relation,
+                    u32::try_from(attribute.attnum).unwrap_or(0),
+                )])
+            }
+            "pg_type_oid_index" => {
+                let entry = self.type_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_TYPE_RELATION, entry.oid)])
+            }
+            "pg_type_typname_nsp_index" => {
+                let entry =
+                    self.type_in(key_oid(key, 1, index_name)?, key_text(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_TYPE_RELATION, entry.oid)])
+            }
+            "pg_namespace_nspname_index" => {
+                let entry = self.namespace(key_text(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_NAMESPACE_RELATION, entry.oid)])
+            }
+            "pg_namespace_oid_index" => {
+                let entry = self.namespace_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_NAMESPACE_RELATION, entry.oid)])
+            }
+            "pg_proc_oid_index" => {
+                let entry = self.function_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_PROC_RELATION, entry.oid)])
+            }
+            "pg_database_datname_index" => {
+                let entry = self.database(key_text(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_DATABASE_RELATION, entry.oid)])
+            }
+            "pg_authid_rolname_index" => {
+                let entry = self.role(key_text(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_AUTHID_RELATION, entry.oid)])
+            }
+            "pg_index_indexrelid_index" => {
+                let entry = self.index_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_INDEX_RELATION, entry.oid)])
+            }
+            "pg_constraint_oid_index" => {
+                let entry = self.constraint_by_oid(key_oid(key, 0, index_name)?)?;
+                Ok(vec![ObjectAddress::new(PG_CONSTRAINT_RELATION, entry.oid)])
+            }
+            "pg_depend_depender_index" => {
+                let address = ObjectAddress::with_sub_id(
+                    key_oid(key, 0, index_name)?,
+                    key_oid(key, 1, index_name)?,
+                    key_u32(key, 2, index_name)?,
+                );
+                let addresses: BTreeSet<ObjectAddress> = self
+                    .dependencies_of(address)
+                    .map(|dependency| dependency.referenced)
+                    .collect();
+                Ok(addresses.into_iter().collect())
+            }
+            "pg_depend_reference_index" => {
+                let address = ObjectAddress::with_sub_id(
+                    key_oid(key, 0, index_name)?,
+                    key_oid(key, 1, index_name)?,
+                    key_u32(key, 2, index_name)?,
+                );
+                let addresses: BTreeSet<ObjectAddress> = self
+                    .dependents_of(address)
+                    .map(|dependency| dependency.dependent)
+                    .collect();
+                Ok(addresses.into_iter().collect())
+            }
+            other => Err(CatalogError::NotFound(format!(
+                "system index \"{other}\" lookup"
+            ))),
+        }
+    }
+}
+
+fn key_oid(key: &[Datum], index: usize, index_name: &str) -> Result<Oid, CatalogError> {
+    key.get(index).and_then(datum_oid).ok_or_else(|| {
+        CatalogError::InvalidOperation(format!(
+            "index {index_name} key column {index} is not an OID"
+        ))
+    })
+}
+
+fn key_u32(key: &[Datum], index: usize, index_name: &str) -> Result<u32, CatalogError> {
+    match key.get(index) {
+        Some(Datum::Int4(raw)) => Ok(u32::from_ne_bytes(raw.to_ne_bytes())),
+        Some(Datum::Int2(raw)) => Ok(u32::from(u16::from_ne_bytes(i16::to_ne_bytes(*raw)))),
+        _ => Err(CatalogError::InvalidOperation(format!(
+            "index {index_name} key column {index} is not a u32"
+        ))),
+    }
+}
+
+fn key_i16(key: &[Datum], index: usize, index_name: &str) -> Result<i16, CatalogError> {
+    match key.get(index) {
+        Some(Datum::Int2(raw)) => Ok(*raw),
+        Some(Datum::Int4(raw)) => i16::try_from(*raw).map_err(|_| {
+            CatalogError::InvalidOperation(format!(
+                "index {index_name} key column {index} is not an i16"
+            ))
+        }),
+        _ => Err(CatalogError::InvalidOperation(format!(
+            "index {index_name} key column {index} is not an i16"
+        ))),
+    }
+}
+
+fn key_text<'a>(key: &'a [Datum], index: usize, index_name: &str) -> Result<&'a str, CatalogError> {
+    match key.get(index) {
+        Some(Datum::Text(text)) => Ok(text),
+        _ => Err(CatalogError::InvalidOperation(format!(
+            "index {index_name} key column {index} is not text"
+        ))),
     }
 }
 

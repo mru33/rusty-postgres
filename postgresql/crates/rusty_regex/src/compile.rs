@@ -129,7 +129,9 @@ impl Compiler {
                 ch: *ch,
                 case_insensitive: *case_insensitive,
             }),
-            Ast::Any => self.consuming(Matcher::Any),
+            Ast::Any { match_newline } => self.consuming(Matcher::Any {
+                match_newline: *match_newline,
+            }),
             Ast::Class {
                 class,
                 case_insensitive,
@@ -137,10 +139,7 @@ impl Compiler {
                 class: class.clone(),
                 case_insensitive: *case_insensitive,
             }),
-            Ast::Start => self.assertion(AssertKind::Start),
-            Ast::End => self.assertion(AssertKind::End),
-            Ast::WordBoundary(true) => self.assertion(AssertKind::WordBoundary),
-            Ast::WordBoundary(false) => self.assertion(AssertKind::NotWordBoundary),
+            Ast::Assert(kind) => self.assertion(*kind),
             Ast::Group { index, node } => match index {
                 Some(group) => {
                     let open = self.emit(Inst::Save {

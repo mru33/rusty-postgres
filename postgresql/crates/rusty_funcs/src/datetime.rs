@@ -2,11 +2,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusty_types::datetime::{Date, Interval, Time, Timestamp};
+use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_DATE, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_DATE, OID_FLOAT8, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
     OID_TIMESTAMPTZ,
 };
 
@@ -36,41 +36,41 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         registry,
         "date_part",
         &[OID_TEXT, OID_DATE],
-        OID_NUMERIC,
+        OID_FLOAT8,
         true,
-        date_part,
+        date_part_float8,
     )?;
     scalar(
         registry,
         "date_part",
         &[OID_TEXT, OID_TIMESTAMP],
-        OID_NUMERIC,
+        OID_FLOAT8,
         true,
-        date_part,
+        date_part_float8,
     )?;
     scalar(
         registry,
         "date_part",
         &[OID_TEXT, OID_TIMESTAMPTZ],
-        OID_NUMERIC,
+        OID_FLOAT8,
         true,
-        date_part,
+        date_part_float8,
     )?;
     scalar(
         registry,
         "date_part",
         &[OID_TEXT, OID_TIME],
-        OID_NUMERIC,
+        OID_FLOAT8,
         true,
-        date_part,
+        date_part_float8,
     )?;
     scalar(
         registry,
         "date_part",
         &[OID_TEXT, OID_INTERVAL],
-        OID_NUMERIC,
+        OID_FLOAT8,
         true,
-        date_part,
+        date_part_float8,
     )?;
     scalar(
         registry,
@@ -179,6 +179,54 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INTERVAL,
         true,
         timestamp_minus_timestamp,
+    )?;
+    scalar(
+        registry,
+        "date_trunc",
+        &[OID_TEXT, OID_TIMESTAMP],
+        OID_TIMESTAMP,
+        true,
+        date_trunc_timestamp,
+    )?;
+    scalar(
+        registry,
+        "date_trunc",
+        &[OID_TEXT, OID_TIMESTAMPTZ],
+        OID_TIMESTAMPTZ,
+        true,
+        date_trunc_timestamptz,
+    )?;
+    scalar(
+        registry,
+        "date_trunc",
+        &[OID_TEXT, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        date_trunc_interval,
+    )?;
+    scalar(
+        registry,
+        "make_date",
+        &[OID_INT4, OID_INT4, OID_INT4],
+        OID_DATE,
+        true,
+        make_date,
+    )?;
+    scalar(
+        registry,
+        "make_time",
+        &[OID_INT4, OID_INT4, OID_FLOAT8],
+        OID_TIME,
+        true,
+        make_time,
+    )?;
+    scalar(
+        registry,
+        "make_timestamp",
+        &[OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_FLOAT8],
+        OID_TIMESTAMP,
+        true,
+        make_timestamp,
     )?;
     Ok(())
 }
@@ -564,4 +612,199 @@ fn timestamp_minus_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     let micros = difference.rem_euclid(MICROS_PER_DAY);
     let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
     Ok(Datum::Interval(Interval::new(0, days, micros)))
+}
+
+/// `date_part(field, value)`, returning `double precision` like PostgreSQL.
+fn date_part_float8(args: &[Datum]) -> Result<Datum, FuncError> {
+    match date_part(args)? {
+        Datum::Numeric(value) => Ok(Datum::Float8(value.to_string().parse().unwrap_or(f64::NAN))),
+        other => Ok(other),
+    }
+}
+
+/// Extracts an `int4` argument.
+fn int4_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Extracts a `float8` argument.
+fn float8_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
+    match args.get(index) {
+        Some(Datum::Float8(value)) => Ok(*value),
+        Some(Datum::Int4(value)) => Ok(f64::from(*value)),
+        other => Err(wrong_type("double precision", other)),
+    }
+}
+
+/// Builds a date, reporting PostgreSQL's out-of-range error.
+fn checked_date(year: i32, month: i32, day: i32) -> Result<Date, FuncError> {
+    let valid = (1..=12).contains(&month) && (1..=31).contains(&day);
+    if !valid {
+        return Err(FuncError::InvalidArgument(format!(
+            "date field value out of range: {year}-{month:02}-{day:02}"
+        )));
+    }
+    Date::from_ymd(year, month as u32, day as u32).map_err(|_| {
+        FuncError::InvalidArgument(format!(
+            "date field value out of range: {year}-{month:02}-{day:02}"
+        ))
+    })
+}
+
+/// Rebuilds a timestamp from a date and time-of-day fields.
+fn rebuild_timestamp(
+    date: Date,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    micro: u32,
+) -> Result<Timestamp, FuncError> {
+    let time = Time::from_hms_micro(hour, minute, second, micro)
+        .map_err(|_| FuncError::InvalidArgument("timestamp out of range".into()))?;
+    Timestamp::from_date_time(date, time).map_err(|_| FuncError::Overflow)
+}
+
+/// Truncates a timestamp to a field.
+fn truncate_timestamp(field: &str, timestamp: Timestamp) -> Result<Timestamp, FuncError> {
+    let date = timestamp.date();
+    let (year, month, _) = date.to_ymd();
+    let (hour, minute, second, micro) = timestamp.time().hms_micro();
+    match field {
+        "microsecond" => Ok(timestamp),
+        "millisecond" => rebuild_timestamp(date, hour, minute, second, micro / 1000 * 1000),
+        "second" => rebuild_timestamp(date, hour, minute, second, 0),
+        "minute" => rebuild_timestamp(date, hour, minute, 0, 0),
+        "hour" => rebuild_timestamp(date, hour, 0, 0, 0),
+        "day" => rebuild_timestamp(date, 0, 0, 0, 0),
+        "week" => {
+            let days = iso_day_of_week(date) as i32 - 1;
+            let monday = date.add_days(-days).map_err(|_| FuncError::Overflow)?;
+            rebuild_timestamp(monday, 0, 0, 0, 0)
+        }
+        "month" => rebuild_timestamp(checked_date(year, month as i32, 1)?, 0, 0, 0, 0),
+        "quarter" => {
+            let quarter_month = (month - 1) / 3 * 3 + 1;
+            rebuild_timestamp(checked_date(year, quarter_month as i32, 1)?, 0, 0, 0, 0)
+        }
+        "year" => rebuild_timestamp(checked_date(year, 1, 1)?, 0, 0, 0, 0),
+        "decade" => rebuild_timestamp(checked_date(year.div_euclid(10) * 10, 1, 1)?, 0, 0, 0, 0),
+        "century" => rebuild_timestamp(
+            checked_date((year - 1).div_euclid(100) * 100 + 1, 1, 1)?,
+            0,
+            0,
+            0,
+            0,
+        ),
+        "millennium" => rebuild_timestamp(
+            checked_date((year - 1).div_euclid(1000) * 1000 + 1, 1, 1)?,
+            0,
+            0,
+            0,
+            0,
+        ),
+        _ => Err(FuncError::InvalidArgument(format!(
+            "unit \"{field}\" not recognized for type timestamp without time zone"
+        ))),
+    }
+}
+
+/// `date_trunc(field, timestamp)`.
+fn date_trunc_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let field = normalize_field(text_arg(args, 0)?);
+    let timestamp = timestamp_arg(args, 1)?;
+    Ok(Datum::Timestamp(truncate_timestamp(&field, timestamp)?))
+}
+
+/// `date_trunc(field, timestamptz)`.
+fn date_trunc_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let field = normalize_field(text_arg(args, 0)?);
+    let timestamp = match args.get(1) {
+        Some(Datum::TimestampTz(value)) => value.as_timestamp(),
+        other => return Err(wrong_type("timestamp with time zone", other)),
+    };
+    let truncated = truncate_timestamp(&field, timestamp)?;
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(
+        truncated.micros(),
+    )))
+}
+
+/// `date_trunc(field, interval)`.
+fn date_trunc_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let field = normalize_field(text_arg(args, 0)?);
+    let mut interval = match args.get(1) {
+        Some(Datum::Interval(value)) => *value,
+        other => return Err(wrong_type("interval", other)),
+    };
+    match field.as_str() {
+        "microsecond" => {}
+        "millisecond" => interval.micros = interval.micros / 1_000 * 1_000,
+        "second" => interval.micros = interval.micros / MICROS_PER_SECOND * MICROS_PER_SECOND,
+        "minute" => interval.micros = interval.micros / MICROS_PER_MINUTE * MICROS_PER_MINUTE,
+        "hour" => interval.micros = interval.micros / MICROS_PER_HOUR * MICROS_PER_HOUR,
+        "day" | "week" => interval.micros = 0,
+        "month" => {}
+        "quarter" => interval.months = interval.months / 3 * 3,
+        "year" => interval.months = interval.months / 12 * 12,
+        "decade" => interval.months = interval.months / 120 * 120,
+        "century" => interval.months = interval.months / 1200 * 1200,
+        "millennium" => interval.months = interval.months / 12_000 * 12_000,
+        _ => {
+            return Err(FuncError::InvalidArgument(format!(
+                "unit \"{field}\" not recognized for type interval"
+            )));
+        }
+    }
+    Ok(Datum::Interval(interval))
+}
+
+/// `make_date(year, month, day)`.
+fn make_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let year = int4_arg(args, 0)?;
+    let month = int4_arg(args, 1)?;
+    let day = int4_arg(args, 2)?;
+    checked_date(year, month, day).map(Datum::Date)
+}
+
+/// Builds a time from fields, rounding the seconds to microseconds.
+fn checked_time(hour: i32, minute: i32, second: f64) -> Result<Time, FuncError> {
+    let valid = (0..=23).contains(&hour)
+        && (0..=59).contains(&minute)
+        && second.is_finite()
+        && (0.0..60.0).contains(&second);
+    if !valid {
+        return Err(FuncError::InvalidArgument(
+            "time field value out of range".into(),
+        ));
+    }
+    let micros = (second * 1_000_000.0).round() as i64;
+    let whole = (micros / 1_000_000) as u32;
+    let fraction = (micros % 1_000_000) as u32;
+    Time::from_hms_micro(hour as u32, minute as u32, whole, fraction)
+        .map_err(|_| FuncError::InvalidArgument("time field value out of range".into()))
+}
+
+/// `make_time(hour, minute, second)`.
+fn make_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    let hour = int4_arg(args, 0)?;
+    let minute = int4_arg(args, 1)?;
+    let second = float8_arg(args, 2)?;
+    checked_time(hour, minute, second).map(Datum::Time)
+}
+
+/// `make_timestamp(year, month, day, hour, minute, second)`.
+fn make_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let year = int4_arg(args, 0)?;
+    let month = int4_arg(args, 1)?;
+    let day = int4_arg(args, 2)?;
+    let hour = int4_arg(args, 3)?;
+    let minute = int4_arg(args, 4)?;
+    let second = float8_arg(args, 5)?;
+    let date = checked_date(year, month, day)?;
+    let time = checked_time(hour, minute, second)?;
+    Timestamp::from_date_time(date, time)
+        .map(Datum::Timestamp)
+        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))
 }

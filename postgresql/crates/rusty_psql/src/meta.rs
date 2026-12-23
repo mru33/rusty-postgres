@@ -50,6 +50,8 @@ pub enum MetaCommand {
         kind: RelationKind,
         /// Show extra columns.
         verbose: bool,
+        /// Include system catalogs (`S` suffix).
+        system: bool,
         /// Optional client-side name filter.
         pattern: Option<String>,
     },
@@ -57,6 +59,8 @@ pub enum MetaCommand {
     Describe {
         /// Show extra columns.
         verbose: bool,
+        /// Include system catalogs (`S` suffix).
+        system: bool,
         /// Relation to describe; `None` lists all relations.
         name: Option<String>,
     },
@@ -143,12 +147,16 @@ pub enum MetaCommand {
     IncludeRelative(String),
     /// `\o [file]`: redirect query output, or `-`/no argument for stdout.
     Output(Option<String>),
-    /// `\g`: execute the current query buffer.
-    Execute,
-    /// `\gx`: execute with expanded output.
-    ExecuteExpanded,
+    /// `\g [file|command]`: execute the current query buffer.
+    Execute(Option<String>),
+    /// `\gx [file|command]`: execute with expanded output.
+    ExecuteExpanded(Option<String>),
     /// `\gset [prefix]`: execute and store the single result row in variables.
     ExecuteSet(Option<String>),
+    /// `\gexec`: execute each result cell as SQL.
+    ExecuteEach,
+    /// `\gdesc`: describe the query's result columns without executing it.
+    DescribeQuery,
     /// `\watch [seconds] [count]`: re-execute the current or last query.
     Watch {
         /// Delay between executions in seconds.
@@ -158,6 +166,25 @@ pub enum MetaCommand {
     },
     /// `\copy ...`: client-side COPY.
     Copy(String),
+    /// `\e [file] [line]`: edit the query buffer or a file and execute it.
+    Edit {
+        /// File to edit; `None` edits the current query buffer.
+        file: Option<String>,
+        /// Line the editor should jump to.
+        line: Option<u32>,
+    },
+    /// `\ef [name]`: edit a function definition.
+    EditFunction(Option<String>),
+    /// `\ev [name]`: edit a view definition.
+    EditView(Option<String>),
+    /// `\if expression`: open a conditional block.
+    If(String),
+    /// `\elif expression`: try another branch.
+    Elif(String),
+    /// `\else`: the fallback branch.
+    Else,
+    /// `\endif`: close a conditional block.
+    EndIf,
     /// `\password [user]`: change a role's password.
     Password(Option<String>),
     /// `\?`: show meta-command help.
@@ -208,37 +235,44 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
             Some(argument.to_owned())
         }
     };
+    let (base, system) = split_system_suffix(name);
 
-    let command = match name {
+    let command = match base {
         "q" | "quit" => MetaCommand::Quit,
         "l" | "list" => MetaCommand::ListDatabases { verbose },
         "dt" => MetaCommand::ListRelations {
             kind: RelationKind::Table,
             verbose,
+            system,
             pattern: optional(),
         },
         "di" => MetaCommand::ListRelations {
             kind: RelationKind::Index,
             verbose,
+            system,
             pattern: optional(),
         },
         "ds" => MetaCommand::ListRelations {
             kind: RelationKind::Sequence,
             verbose,
+            system,
             pattern: optional(),
         },
         "dv" => MetaCommand::ListRelations {
             kind: RelationKind::View,
             verbose,
+            system,
             pattern: optional(),
         },
         "dm" => MetaCommand::ListRelations {
             kind: RelationKind::MaterializedView,
             verbose,
+            system,
             pattern: optional(),
         },
         "d" => MetaCommand::Describe {
             verbose,
+            system,
             name: optional(),
         },
         "dn" => MetaCommand::ListSchemas {
@@ -281,11 +315,20 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "i" | "include" => MetaCommand::Include(argument.to_owned()),
         "ir" | "include_relative" => MetaCommand::IncludeRelative(argument.to_owned()),
         "o" | "out" => MetaCommand::Output(optional()),
-        "g" => MetaCommand::Execute,
-        "gx" => MetaCommand::ExecuteExpanded,
+        "g" => MetaCommand::Execute(optional()),
+        "gx" => MetaCommand::ExecuteExpanded(optional()),
         "gset" => MetaCommand::ExecuteSet(optional()),
+        "gexec" => MetaCommand::ExecuteEach,
+        "gdesc" => MetaCommand::DescribeQuery,
         "watch" => parse_watch(argument),
         "copy" => MetaCommand::Copy(argument.to_owned()),
+        "e" => parse_edit(argument),
+        "ef" => MetaCommand::EditFunction(optional()),
+        "ev" => MetaCommand::EditView(optional()),
+        "if" => MetaCommand::If(argument.to_owned()),
+        "elif" => MetaCommand::Elif(argument.to_owned()),
+        "else" => MetaCommand::Else,
+        "endif" => MetaCommand::EndIf,
         "password" => MetaCommand::Password(optional()),
         "h" | "help" => MetaCommand::HelpSql(argument.to_owned()),
         "lo" | "lo_list" => MetaCommand::LoList,
@@ -325,6 +368,32 @@ fn parse_set(argument: &str) -> MetaCommand {
         None
     };
     MetaCommand::Set { name, value }
+}
+
+/// Splits the `S` (system objects) suffix off a `\d` command name.
+fn split_system_suffix(name: &str) -> (&str, bool) {
+    if name.len() > 1 && name.ends_with('S') {
+        let base = &name[..name.len() - 1];
+        if matches!(base, "d" | "dt" | "di" | "ds" | "dv" | "dm") {
+            return (base, true);
+        }
+    }
+    (name, false)
+}
+
+fn parse_edit(argument: &str) -> MetaCommand {
+    let mut parts = argument.split_whitespace();
+    let (file, line) = match parts.next() {
+        None => (None, None),
+        Some(first) => match first.parse::<u32>() {
+            Ok(line) => (None, Some(line)),
+            Err(_) => (
+                Some(first.to_owned()),
+                parts.next().and_then(|part| part.parse().ok()),
+            ),
+        },
+    };
+    MetaCommand::Edit { file, line }
 }
 
 fn parse_watch(argument: &str) -> MetaCommand {
@@ -434,6 +503,7 @@ mod tests {
                 Some(MetaCommand::ListRelations {
                     kind,
                     verbose: false,
+                    system: false,
                     pattern: None
                 })
             );
@@ -447,7 +517,29 @@ mod tests {
             Some(MetaCommand::ListRelations {
                 kind: RelationKind::Table,
                 verbose: true,
+                system: false,
                 pattern: Some("foo".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn system_suffix_is_recognised() {
+        assert_eq!(
+            parse_meta_command("\\dtS"),
+            Some(MetaCommand::ListRelations {
+                kind: RelationKind::Table,
+                verbose: false,
+                system: true,
+                pattern: None
+            })
+        );
+        assert_eq!(
+            parse_meta_command("\\dS"),
+            Some(MetaCommand::Describe {
+                verbose: false,
+                system: true,
+                name: None
             })
         );
     }
@@ -458,6 +550,7 @@ mod tests {
             parse_meta_command("\\d"),
             Some(MetaCommand::Describe {
                 verbose: false,
+                system: false,
                 name: None
             })
         );
@@ -465,6 +558,7 @@ mod tests {
             parse_meta_command("\\d+ \"My Table\""),
             Some(MetaCommand::Describe {
                 verbose: true,
+                system: false,
                 name: Some("\"My Table\"".to_owned())
             })
         );
@@ -593,15 +687,74 @@ mod tests {
             Some(MetaCommand::Output(Some("-".to_owned())))
         );
         assert_eq!(parse_meta_command("\\o"), Some(MetaCommand::Output(None)));
-        assert_eq!(parse_meta_command("\\g"), Some(MetaCommand::Execute));
+        assert_eq!(parse_meta_command("\\g"), Some(MetaCommand::Execute(None)));
+        assert_eq!(
+            parse_meta_command("\\g out.txt"),
+            Some(MetaCommand::Execute(Some("out.txt".to_owned())))
+        );
         assert_eq!(
             parse_meta_command("\\gx"),
-            Some(MetaCommand::ExecuteExpanded)
+            Some(MetaCommand::ExecuteExpanded(None))
         );
         assert_eq!(
             parse_meta_command("\\gset p_"),
             Some(MetaCommand::ExecuteSet(Some("p_".to_owned())))
         );
+        assert_eq!(
+            parse_meta_command("\\gexec"),
+            Some(MetaCommand::ExecuteEach)
+        );
+        assert_eq!(
+            parse_meta_command("\\gdesc"),
+            Some(MetaCommand::DescribeQuery)
+        );
+    }
+
+    #[test]
+    fn edit_forms() {
+        assert_eq!(
+            parse_meta_command("\\e"),
+            Some(MetaCommand::Edit {
+                file: None,
+                line: None
+            })
+        );
+        assert_eq!(
+            parse_meta_command("\\e script.sql 12"),
+            Some(MetaCommand::Edit {
+                file: Some("script.sql".to_owned()),
+                line: Some(12)
+            })
+        );
+        assert_eq!(
+            parse_meta_command("\\e 7"),
+            Some(MetaCommand::Edit {
+                file: None,
+                line: Some(7)
+            })
+        );
+        assert_eq!(
+            parse_meta_command("\\ef my_func"),
+            Some(MetaCommand::EditFunction(Some("my_func".to_owned())))
+        );
+        assert_eq!(
+            parse_meta_command("\\ev my_view"),
+            Some(MetaCommand::EditView(Some("my_view".to_owned())))
+        );
+    }
+
+    #[test]
+    fn conditional_forms() {
+        assert_eq!(
+            parse_meta_command("\\if :flag"),
+            Some(MetaCommand::If(":flag".to_owned()))
+        );
+        assert_eq!(
+            parse_meta_command("\\elif 1"),
+            Some(MetaCommand::Elif("1".to_owned()))
+        );
+        assert_eq!(parse_meta_command("\\else"), Some(MetaCommand::Else));
+        assert_eq!(parse_meta_command("\\endif"), Some(MetaCommand::EndIf));
     }
 
     #[test]

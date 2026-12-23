@@ -331,7 +331,7 @@ pub(crate) fn compile_hash(
         finished_probe: false,
         build_cursor: 0,
         output: Vec::new(),
-        memory: MemoryAccount::new("hash join", compiler.work_mem()),
+        memory: compiler.memory_account("hash join", compiler.work_mem()),
         batch_size: compiler.batch_size(),
         build_width,
         probe_width,
@@ -510,6 +510,6 @@ pub(crate) fn compile_nested_loop(
         right_cursor: 0,
         right_width: node.right.schema().len(),
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("nested loop", compiler.work_mem()),
+        memory: compiler.memory_account("nested loop", compiler.work_mem()),
     }))
 }

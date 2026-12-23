@@ -139,7 +139,56 @@ pub const PG_INDEX_RELATION: Oid = Oid::new(2610);
 /// OID of the `pg_namespace` relation.
 pub const PG_NAMESPACE_RELATION: Oid = Oid::new(2615);
 
-// Type OIDs that `rusty_types` does not define yet. The values match
+/// OID of the `pg_shdepend` relation.
+pub const PG_SHDEPEND_RELATION: Oid = Oid::new(1214);
+
+/// OID of the `pg_attrdef` relation.
+pub const PG_ATTRDEF_RELATION: Oid = Oid::new(2604);
+
+/// OID of the `pg_description` relation.
+pub const PG_DESCRIPTION_RELATION: Oid = Oid::new(2609);
+
+/// OID of the `pg_rewrite` relation.
+pub const PG_REWRITE_RELATION: Oid = Oid::new(2618);
+
+/// OID of the `pg_statistic` relation.
+pub const PG_STATISTIC_RELATION: Oid = Oid::new(2619);
+
+/// OID of the `pg_trigger` relation.
+pub const PG_TRIGGER_RELATION: Oid = Oid::new(2620);
+
+/// OID of the `pg_extension` relation.
+pub const PG_EXTENSION_RELATION: Oid = Oid::new(3079);
+
+/// OID of the `pg_policy` relation.
+pub const PG_POLICY_RELATION: Oid = Oid::new(3256);
+
+/// OID of the `pg_collation` relation.
+pub const PG_COLLATION_RELATION: Oid = Oid::new(3456);
+
+/// OID of the `pg_enum` relation.
+pub const PG_ENUM_RELATION: Oid = Oid::new(3501);
+
+/// OID of the `pg_subscription` relation.
+pub const PG_SUBSCRIPTION_RELATION: Oid = Oid::new(6100);
+
+/// OID of the `pg_publication` relation.
+pub const PG_PUBLICATION_RELATION: Oid = Oid::new(6104);
+
+/// OID of the built-in `btree` index access method (`pg_am.oid`).
+pub const BTREE_AM: Oid = Oid::new(403);
+
+/// OID of the built-in `heap` table access method (`pg_am.oid`).
+pub const HEAP_AM: Oid = Oid::new(2);
+
+/// OID of the built-in `columnar` table access method (`pg_am.oid`).
+///
+/// PostgreSQL numbers only its own access methods, so this OID is ours. It
+/// stays below [`FIRST_BOOTSTRAP_OBJECT_ID`] so it never collides with an
+/// allocator-produced OID.
+pub const COLUMNAR_AM: Oid = Oid::new(8000);
+
+// Type OIDs that `rusty_types` does not define. The values match
 // PostgreSQL's `pg_type.oid` assignments.
 
 /// `xid` (`transaction identifier`).
@@ -266,7 +315,7 @@ impl OidAllocator {
         Ok(oid)
     }
 
-    /// Marks `oid` as already in use so it is never allocated later.
+    /// Marks `oid` as already in use so it is never allocated.
     ///
     /// This is used when fixed bootstrap OIDs are inserted into a catalog. If
     /// the OID lies below the next candidate (for example a bootstrap OID

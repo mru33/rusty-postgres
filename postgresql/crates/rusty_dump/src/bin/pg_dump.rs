@@ -8,10 +8,14 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use rusty_client::{Client, ClientOptions};
+use rusty_dump::DumpError;
 use rusty_dump::archive;
-use rusty_dump::cli::{DumpOptions, Format};
+use rusty_dump::cli::{ConnectionParams, DumpOptions, Format};
 use rusty_dump::discover::Snapshot;
 use rusty_dump::emit::{self, RenderOptions};
+use rusty_dump::files::{self, DirectoryDataWriter, TarDataWriter};
+use rusty_dump::stream::{self, CustomWriter, DataMode, PlainWriter, TableSource};
+use rusty_dump::tar;
 
 const HELP: &str = "\
 Usage: pg_dump [OPTION]... [DBNAME]
@@ -28,7 +32,9 @@ Connection options:
 
 Output options:
   -f, --file=FILENAME      output file (default: standard output)
-  -F, --format=FORMAT     output format: plain (p) or custom (c)
+  -F, --format=FORMAT     output format: plain (p), custom (c), tar (t)
+                          or directory (d)
+  -j, --jobs=NUM          parallel data workers (directory format)
   -E, --encoding=ENCODING dump encoding written into the header
   -s, --schema-only       dump schema definitions only
   -a, --data-only         dump data only
@@ -74,25 +80,17 @@ fn main() -> ExitCode {
 
 fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
     let params = options.connection.resolve(|name| std::env::var(name).ok());
-    let mut client_options = ClientOptions::new(&params.user)
-        .with_host(&params.host)
-        .with_port(params.port)
-        .with_database(&params.database)
-        .with_application_name("pg_dump");
-    if let Some(password) = &params.password {
-        client_options = client_options.with_password(password);
-    }
-    if options.verbose {
-        eprintln!("pg_dump: connected to database \"{}\"", params.database);
-    }
-
-    let mut client = Client::connect(client_options)?;
+    let mut client = Client::connect(client_options(&params, "pg_dump"))?;
     if let Some(encoding) = &options.encoding {
         client.simple_query(&format!(
             "SET client_encoding = {}",
             rusty_dump::quote::quote_literal(encoding)
         ))?;
     }
+    if options.verbose {
+        eprintln!("pg_dump: connected to database \"{}\"", params.database);
+    }
+
     let mut snapshot = Snapshot::begin(client)?;
     let catalog = snapshot.discover()?;
     if options.verbose {
@@ -103,29 +101,6 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
             catalog.functions.len()
         );
     }
-
-    let mut data = Vec::new();
-    if !options.schema_only {
-        for relation in &catalog.relations {
-            if !relation.has_data()
-                || !emit::matches_table(&options.tables, &relation.schema, &relation.name)
-            {
-                continue;
-            }
-            if let Some(table) = snapshot.copy_table(relation)? {
-                if options.verbose {
-                    eprintln!(
-                        "pg_dump: read {} rows from \"{}\".\"{}\"",
-                        table.rows.len(),
-                        relation.schema,
-                        relation.name
-                    );
-                }
-                data.push(table);
-            }
-        }
-    }
-    snapshot.finish()?;
 
     let render = RenderOptions {
         schema_only: options.schema_only,
@@ -141,19 +116,125 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         tables: options.tables.clone(),
         encoding: options.encoding.clone(),
     };
-    let dump = emit::plan(&catalog, &data, &render);
+    let plan = emit::plan_dump(&catalog, &render);
+    let mode = DataMode::from(&render);
 
-    let mut out: Box<dyn Write> = match &options.file {
-        Some(path) => Box::new(File::create(path)?),
-        None => Box::new(io::stdout().lock()),
-    };
     match options.format {
-        Format::Plain => emit::write_plain(&mut out, &dump, &render)?,
+        Format::Plain => {
+            let drops = plan.drops(options.if_exists).into_iter().cloned().collect();
+            let mut writer = PlainWriter::new(open_output(options)?, render.clone(), drops);
+            stream::stream_dump(&plan, &mut snapshot, &mut writer, &mode)?;
+        }
         Format::Custom => {
-            let archive = dump.to_archive();
-            archive::write(&mut out, &archive)?;
+            let mut writer = CustomWriter::new(open_output(options)?)?;
+            stream::stream_dump(&plan, &mut snapshot, &mut writer, &mode)?;
+        }
+        Format::Tar => {
+            let mut out = open_output(options)?;
+            {
+                let mut writer = TarDataWriter::new(&mut out);
+                stream::stream_table_data(&plan, &mut snapshot, &mut writer, &mode)?;
+            }
+            let toc = plan.to_archive();
+            let mut toc_bytes = Vec::new();
+            archive::write(&mut toc_bytes, &toc)?;
+            tar::write_member(&mut out, files::TOC_NAME, &toc_bytes)?;
+            tar::finish(&mut out)?;
+            out.flush()?;
+        }
+        Format::Directory => {
+            let directory = options.file.clone().ok_or_else(|| {
+                DumpError::InvalidOption("directory format needs --file".to_owned())
+            })?;
+            std::fs::create_dir_all(&directory)?;
+            let toc = plan.to_archive();
+            let mut toc_bytes = Vec::new();
+            archive::write(&mut toc_bytes, &toc)?;
+            std::fs::write(directory.join(files::TOC_NAME), toc_bytes)?;
+            if options.jobs > 1 {
+                dump_directory_parallel(
+                    &mut snapshot,
+                    &plan,
+                    &directory,
+                    options.jobs,
+                    &params,
+                    &mode,
+                )?;
+            } else {
+                let mut writer = DirectoryDataWriter::new(directory.clone());
+                stream::stream_table_data(&plan, &mut snapshot, &mut writer, &mode)?;
+            }
         }
     }
-    out.flush()?;
+
+    snapshot.finish()?;
+    Ok(())
+}
+
+fn client_options(params: &ConnectionParams, application: &str) -> ClientOptions {
+    let mut options = ClientOptions::new(&params.user)
+        .with_host(&params.host)
+        .with_port(params.port)
+        .with_database(&params.database)
+        .with_application_name(application);
+    if let Some(password) = &params.password {
+        options = options.with_password(password);
+    }
+    options
+}
+
+fn open_output(options: &DumpOptions) -> Result<Box<dyn Write>, Box<dyn std::error::Error>> {
+    Ok(match &options.file {
+        Some(path) => Box::new(File::create(path)?),
+        None => Box::new(io::stdout().lock()),
+    })
+}
+
+fn dump_directory_parallel(
+    snapshot: &mut Snapshot,
+    plan: &emit::DumpPlan,
+    directory: &std::path::Path,
+    jobs: usize,
+    params: &ConnectionParams,
+    mode: &DataMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let specs: Vec<emit::DataSpec> = plan
+        .data
+        .iter()
+        .filter_map(|item| match item {
+            emit::DataItem::Table(spec) => Some(spec.clone()),
+            emit::DataItem::Sql(_) => None,
+        })
+        .collect();
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let snapshot_id = snapshot.export_snapshot()?;
+    let chunks = stream::worker_chunks(&specs, jobs);
+
+    std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+        let mut handles = Vec::new();
+        for (first, chunk) in chunks {
+            let directory = directory.to_path_buf();
+            let params = params.clone();
+            let snapshot_id = snapshot_id.clone();
+            let mode = *mode;
+            handles.push(scope.spawn(move || -> Result<(), DumpError> {
+                let client = Client::connect(client_options(&params, "pg_dump"))?;
+                let mut worker = Snapshot::begin_with_snapshot(client, &snapshot_id)?;
+                let mut writer = DirectoryDataWriter::with_first_ordinal(directory, first);
+                for spec in &chunk {
+                    worker.stream_table(spec, &mode, &mut writer)?;
+                }
+                worker.finish()
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| DumpError::Unsupported("a dump worker panicked".to_owned()))??;
+        }
+        Ok(())
+    })?;
     Ok(())
 }

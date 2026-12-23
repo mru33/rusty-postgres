@@ -5,26 +5,36 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use rusty_catalog::{Catalog, CatalogError, RoleEntry};
-use rusty_wal::{ControlFile, ControlFileState, DEFAULT_SEGMENT_SIZE, TimelineId};
+use rusty_catalog::{CatalogError, CatalogStore, RoleEntry};
 
 use crate::cli::{AuthMethod, Command, Encoding, Options, parse};
 use crate::config::{Locale, pg_hba_conf, pg_ident_conf, postgresql_auto_conf, postgresql_conf};
 use crate::error::InitdbError;
 use crate::layout::{
-    FILE_MODE, VERSION_FILE, create_data_directory, create_subdirectories, resolve_data_directory,
-    set_mode, write_file,
+    VERSION_FILE, create_data_directory, create_subdirectories, resolve_data_directory,
+    secure_tree, write_file,
 };
+use crate::metadata::{ClusterMetadata, path_in as metadata_path, write_metadata};
 use crate::scram::{SCRAM_ITERATIONS, generate_verifier, random_salt};
 use crate::snapshot::{CatalogSnapshot, CredentialRecord, path_in, write_snapshot};
+use crate::wal;
+
+pub use crate::wal::CONTROL_FILE_NAME;
 
 /// On-disk format version stored in `PG_VERSION`.
 ///
 /// This is the version of the cluster layout, not the release version of the
 /// software.
 pub const CLUSTER_FORMAT_VERSION: &str = "0.1";
-/// Name of the control file inside `global/`.
-pub const CONTROL_FILE_NAME: &str = "pg_control";
+/// Marker left in a pre-existing data directory when bootstrap fails.
+///
+/// A directory that did not exist before is removed on failure instead. When
+/// the directory already existed it cannot be removed safely, so this file
+/// signals that its contents are incomplete.
+pub const INITDB_PARTIAL_MARKER: &str = "initdb.partial";
+
+const PARTIAL_MARKER_CONTENTS: &[u8] =
+    b"initdb did not finish; this directory is incomplete and must not be started\n";
 
 /// A short description of the cluster that was created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +53,8 @@ pub struct InitSummary {
     pub auth_host: AuthMethod,
     /// Whether a password verifier was stored.
     pub password_set: bool,
+    /// Whether heap pages carry data checksums.
+    pub data_checksums: bool,
 }
 
 /// What [`run`] did.
@@ -87,9 +99,10 @@ where
 /// Creates and bootstraps a data directory.
 ///
 /// The directory is created with [`crate::layout::DATA_DIR_MODE`] permissions.
-/// A non-empty directory is refused unless `options.force` is set. If the
-/// directory did not exist and a later step fails, the partial directory is
-/// removed again.
+/// A non-empty directory is refused unless `options.force` is set. If a later
+/// step fails, a directory that did not exist before is removed again; a
+/// pre-existing directory keeps an [`INITDB_PARTIAL_MARKER`] file instead,
+/// because removing user-owned files would be unsafe.
 pub fn initialize(
     options: &Options,
     input: &mut dyn BufRead,
@@ -104,11 +117,21 @@ pub fn initialize(
     };
     let existed = pgdata.exists();
     create_data_directory(&pgdata, options.force, err)?;
-    let result = populate(&pgdata, options, password.as_deref(), out, err);
-    if result.is_err() && !existed {
-        let _ = fs::remove_dir_all(&pgdata);
+    let marker = pgdata.join(INITDB_PARTIAL_MARKER);
+    let result = write_file(&marker, PARTIAL_MARKER_CONTENTS)
+        .and_then(|()| populate(&pgdata, options, password.as_deref(), out, err));
+    match result {
+        Ok(summary) => {
+            let _ = fs::remove_file(&marker);
+            Ok(summary)
+        }
+        Err(error) => {
+            if !existed {
+                let _ = fs::remove_dir_all(&pgdata);
+            }
+            Err(error)
+        }
     }
-    result
 }
 
 fn populate(
@@ -122,8 +145,11 @@ fn populate(
 
     let system_identifier = new_system_identifier(pgdata);
     let username = options.username.clone().unwrap_or_else(default_username);
-    let mut catalog = Catalog::bootstrap()?;
-    ensure_role(&mut catalog, &username)?;
+
+    let mut store = CatalogStore::create(pgdata)?;
+    ensure_role(&mut store, &username)?;
+    let catalog = store.catalog().clone();
+    store.close()?;
 
     let credentials = match password {
         Some(password) => {
@@ -141,6 +167,8 @@ fn populate(
         None => Vec::new(),
     };
 
+    // The snapshot is transitional: the current server still reads it, while
+    // the durable CatalogStore under base/1 is the authoritative catalog.
     let snapshot = CatalogSnapshot::from_catalog(&catalog, system_identifier, credentials);
     write_snapshot(&path_in(pgdata), &snapshot)?;
 
@@ -149,7 +177,7 @@ fn populate(
         format!("{CLUSTER_FORMAT_VERSION}\n").as_bytes(),
     )?;
 
-    let locale = Locale::from_environment(options.no_locale);
+    let locale = Locale::for_options(options);
     write_file(
         &pgdata.join("postgresql.conf"),
         postgresql_conf(options, &locale).as_bytes(),
@@ -164,11 +192,18 @@ fn populate(
     )?;
     write_file(&pgdata.join("pg_ident.conf"), pg_ident_conf().as_bytes())?;
 
-    let control_path = pgdata.join("global").join(CONTROL_FILE_NAME);
-    ControlFile::new(system_identifier, DEFAULT_SEGMENT_SIZE, TimelineId::FIRST)
-        .with_state(ControlFileState::ShutDown)
-        .write_atomic(&control_path)?;
-    set_mode(&control_path, FILE_MODE).map_err(|error| InitdbError::io(&control_path, error))?;
+    wal::initialize(pgdata, system_identifier, options.data_checksums)?;
+
+    let metadata = ClusterMetadata {
+        system_identifier,
+        data_checksums: options.data_checksums,
+        encoding: options.encoding.code(),
+        locale: locale.messages.clone(),
+        catalog_format_version: crate::snapshot::CATALOG_FORMAT_VERSION,
+    };
+    write_metadata(&metadata_path(pgdata), &metadata)?;
+
+    secure_tree(pgdata)?;
 
     if options.auth_host == AuthMethod::ScramSha256 && password.is_none() {
         writeln!(
@@ -184,6 +219,8 @@ fn populate(
         "The database cluster will be initialized with this configuration:\n\
          \x20 Data directory: {}\n\
          \x20 Encoding: {}\n\
+         \x20 Locale: {}\n\
+         \x20 Data checksums: {}\n\
          \x20 Superuser: {}\n\
          \x20 Local authentication: {}\n\
          \x20 TCP/IP authentication: {}\n\
@@ -192,6 +229,8 @@ fn populate(
          Success. You can now start the database server.",
         pgdata.display(),
         options.encoding.as_str(),
+        locale.messages,
+        if options.data_checksums { "on" } else { "off" },
         username,
         options.auth_local.as_str(),
         options.auth_host.as_str(),
@@ -207,15 +246,16 @@ fn populate(
         auth_local: options.auth_local,
         auth_host: options.auth_host,
         password_set: password.is_some(),
+        data_checksums: options.data_checksums,
     })
 }
 
-fn ensure_role(catalog: &mut Catalog, username: &str) -> Result<(), InitdbError> {
-    match catalog.role(username) {
+fn ensure_role(store: &mut CatalogStore, username: &str) -> Result<(), InitdbError> {
+    match store.catalog().role(username) {
         Ok(_) => Ok(()),
         Err(CatalogError::NotFound(_)) => {
-            let oid = catalog.allocate_oid()?;
-            catalog.add_role(
+            let oid = store.allocate_oid()?;
+            store.add_role(
                 RoleEntry::new(oid, username)?
                     .with_superuser(true)
                     .with_login(true),
@@ -298,13 +338,15 @@ fn effective_uid() -> Option<u32> {
     }
 }
 
-/// Derives a cluster identifier from the data directory, the current time and
-/// the process id.
+/// Derives a cluster identifier from random bytes, the data directory, the
+/// current time and the process id.
 ///
-/// The value only has to distinguish clusters, not resist guessing.
+/// On Unix the random bytes come from `/dev/urandom`. The value only has to
+/// distinguish clusters, not resist guessing.
 pub fn new_system_identifier(seed: &Path) -> u64 {
     let mut hash = fnv1a(b"rusty-postgres", 0xcbf2_9ce4_8422_2325);
     hash = fnv1a(seed.to_string_lossy().as_bytes(), hash);
+    hash = fnv1a(&random_u64().to_le_bytes(), hash);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -313,6 +355,27 @@ pub fn new_system_identifier(seed: &Path) -> u64 {
     hash = fnv1a(&std::process::id().to_le_bytes(), hash);
     let mixed = mix64(hash);
     if mixed == 0 { 1 } else { mixed }
+}
+
+fn random_u64() -> u64 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+            let mut bytes = [0u8; 8];
+            if urandom.read_exact(&mut bytes).is_ok() {
+                return u64::from_le_bytes(bytes);
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&(nanos as u32).to_le_bytes());
+    bytes[4..].copy_from_slice(&std::process::id().to_le_bytes());
+    u64::from_le_bytes(bytes)
 }
 
 fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
@@ -345,6 +408,12 @@ mod tests {
         assert_ne!(first, 0);
         assert_ne!(second, 0);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn system_identifiers_are_random_across_calls() {
+        let seed = Path::new("/tmp/same");
+        assert_ne!(new_system_identifier(seed), new_system_identifier(seed));
     }
 
     #[test]

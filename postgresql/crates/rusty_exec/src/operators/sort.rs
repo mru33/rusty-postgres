@@ -16,6 +16,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rusty_funcs::Registry;
 use rusty_planner::plan::{PlanColumn, Sort};
@@ -158,6 +160,7 @@ struct SortNode {
     merge: Option<MergeCursor>,
     spill_dir: Option<SpillDir>,
     filled: bool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SortNode {
@@ -299,6 +302,9 @@ impl ExecNode for SortNode {
             return Some(Batch::from_rows(&chunk, &self.types));
         }
         let merge = self.merge.as_mut()?;
+        if let Err(error) = crate::exec::check_cancelled(&self.cancel) {
+            return Some(Err(error));
+        }
         let mut chunk = Vec::with_capacity(self.batch_size);
         for _ in 0..self.batch_size {
             match merge.next_row() {
@@ -423,7 +429,7 @@ pub(crate) fn compile(compiler: &Compiler, node: &Sort) -> Result<Box<dyn ExecNo
         registry: compiler.registry(),
         batch_size: compiler.batch_size(),
         budget,
-        memory: MemoryAccount::new("sort", budget),
+        memory: compiler.memory_account("sort", budget),
         buffer: Vec::new(),
         buffer_bytes: 0,
         next_sequence: 0,
@@ -433,5 +439,6 @@ pub(crate) fn compile(compiler: &Compiler, node: &Sort) -> Result<Box<dyn ExecNo
         merge: None,
         spill_dir: None,
         filled: false,
+        cancel: compiler.cancel_flag(),
     }))
 }

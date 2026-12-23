@@ -10,17 +10,23 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rusty_client::{Client, ClientError, ClientOptions, QueryResult};
+use rusty_client::{Client, ClientError, ClientOptions, Column, QueryResult};
 
 use crate::catalog::{CatalogQuery, catalog_query, quote_literal};
-use crate::copy::{CopyDirection, parse_copy};
+use crate::conditional::{ConditionalStack, evaluate_condition};
+use crate::copy::{CopyDirection, parse_copy, read_copy_data};
+use crate::edit;
 use crate::error::{render_client_error, render_connection_error, render_notice};
 use crate::format::{OutputFormat, PrintSettings, format_timing, render};
 use crate::history::append_history;
+use crate::interrupt;
 use crate::meta::{MetaCommand, parse_meta_command};
+use crate::pager::{pager_command, run_filter, run_pager, should_page};
 use crate::password::{PasswordAction, SttyEcho, next_password_action, prompt_password};
+use crate::pattern::matches as pattern_matches;
 use crate::prompt::{continuation_prompt, primary_prompt};
 use crate::split::StatementSplitter;
 use crate::variables::substitute;
@@ -43,11 +49,20 @@ const META_HELP: &str = r"General
   \unset NAME            unset a variable
   \reset [NAME]          reset one variable or all of them
   \o [FILE]              send query output to FILE, or back to stdout with - or no argument
-  \g                     execute the query buffer
-  \gx                    execute the query buffer with expanded output
+  \g [FILE|CMD]          execute the query buffer, optionally writing to a file or pipe
+  \gx [FILE|CMD]         execute the query buffer with expanded output
   \gset [PREFIX]         execute the query and store the single result row in variables
+  \gexec                 execute every result cell as SQL
+  \gdesc                 describe the query's result columns without executing it
   \watch [SEC] [COUNT]   execute the query repeatedly
-  \copy ...             perform client-side COPY to or from a file
+  \copy ...             perform client-side COPY to or from a file or stdin/stdout
+  \e [FILE] [LINE]       edit the query buffer or a file and execute it
+  \ef [NAME]             edit a function definition
+  \ev [NAME]             edit a view definition
+  \if EXPR               begin a conditional block
+  \elif EXPR             alternative branch
+  \else                  fallback branch
+  \endif                 end a conditional block
   \password [USER]      change a role's password
   \h [NAME]              SQL help
   \lo_list               list large objects
@@ -93,6 +108,8 @@ pub struct SessionConfig {
     pub history_path: Option<PathBuf>,
     /// Upper bound for `\watch` when no count is given; `None` means no bound.
     pub watch_limit: Option<u64>,
+    /// Whether standard output is a terminal, which enables the pager.
+    pub stdout_is_terminal: bool,
 }
 
 /// What happened while executing one statement.
@@ -109,6 +126,14 @@ enum MetaOutcome {
     Continue,
     Quit,
     Error,
+}
+
+/// What one processed input line did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepOutcome {
+    Continue,
+    Error,
+    Quit,
 }
 
 /// An open psql session.
@@ -129,6 +154,10 @@ pub struct Session {
     last_query: Option<String>,
     script_dirs: Vec<PathBuf>,
     watch_limit: Option<u64>,
+    client_encoding: String,
+    conditions: ConditionalStack,
+    stdout_is_terminal: bool,
+    statement_counter: u64,
 }
 
 /// Connects, prompting for a password when `force_prompt` is set or when the
@@ -189,6 +218,10 @@ impl Session {
             .clone()
             .unwrap_or_else(|| options.user.clone());
         let superuser = is_superuser(&client);
+        let client_encoding = client
+            .parameter("client_encoding")
+            .unwrap_or("UTF8")
+            .to_owned();
         Self {
             client,
             options,
@@ -205,6 +238,10 @@ impl Session {
             last_query: None,
             script_dirs: Vec::new(),
             watch_limit: config.watch_limit,
+            client_encoding,
+            conditions: ConditionalStack::new(),
+            stdout_is_terminal: config.stdout_is_terminal,
+            statement_counter: 0,
         }
     }
 
@@ -241,6 +278,7 @@ impl Session {
         err: &mut dyn Write,
     ) -> io::Result<()> {
         let mut splitter = StatementSplitter::new();
+        let initial_depth = self.conditions.depth();
         loop {
             let prompt = if splitter.is_empty() {
                 primary_prompt(&self.database, self.superuser)
@@ -257,24 +295,19 @@ impl Session {
             if let Some(path) = &self.history_path {
                 let _ = append_history(path, &line);
             }
-
-            if line.trim_start().starts_with('\\') {
-                if self.handle_meta(&line, &mut splitter, out, err)? == MetaOutcome::Quit {
-                    return Ok(());
-                }
-                if self.lost {
-                    return Ok(());
-                }
-                continue;
-            }
-
-            if self.run_statements(splitter.feed(&line), out, err)? {
-                return Ok(());
+            match self.step(&line, &mut splitter, input, out, err)? {
+                StepOutcome::Quit => return Ok(()),
+                StepOutcome::Error | StepOutcome::Continue => {}
             }
         }
-        if let Some(rest) = splitter.finish() {
-            let _ = self.execute_sql(&rest, out, err)?;
+        if self.conditions.is_active() {
+            if let Some(rest) = splitter.finish() {
+                let _ = self.execute_sql(&rest, out, err)?;
+            }
+        } else {
+            let _ = splitter.finish();
         }
+        self.report_unbalanced(initial_depth, err)?;
         Ok(())
     }
 
@@ -293,38 +326,98 @@ impl Session {
     ) -> io::Result<bool> {
         let mut splitter = StatementSplitter::new();
         let mut had_error = false;
+        let initial_depth = self.conditions.depth();
         loop {
             let mut line = String::new();
             if input.read_line(&mut line)? == 0 {
                 break;
             }
-            if line.trim_start().starts_with('\\') {
-                match self.handle_meta(&line, &mut splitter, out, err)? {
-                    MetaOutcome::Quit => return Ok(had_error),
-                    MetaOutcome::Error => had_error = true,
-                    MetaOutcome::Continue => {}
-                }
-                if self.lost {
-                    return Ok(true);
-                }
-                continue;
+            match self.step(&line, &mut splitter, input, out, err)? {
+                StepOutcome::Quit => return Ok(had_error),
+                StepOutcome::Error => had_error = true,
+                StepOutcome::Continue => {}
             }
-            for statement in splitter.feed(&line) {
-                match self.execute_sql(&statement, out, err)? {
+        }
+        if self.conditions.is_active() {
+            if let Some(rest) = splitter.finish() {
+                match self.execute_sql(&rest, out, err)? {
                     ExecOutcome::Error => had_error = true,
                     ExecOutcome::ConnectionLost => return Ok(true),
                     ExecOutcome::Ok => {}
                 }
             }
+        } else {
+            let _ = splitter.finish();
         }
-        if let Some(rest) = splitter.finish() {
-            match self.execute_sql(&rest, out, err)? {
+        if self.report_unbalanced(initial_depth, err)? {
+            had_error = true;
+        }
+        Ok(had_error)
+    }
+
+    /// Processes one input line, honouring conditional blocks.
+    fn step(
+        &mut self,
+        line: &str,
+        splitter: &mut StatementSplitter,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<StepOutcome> {
+        if line.trim_start().starts_with('\\') {
+            let command = parse_meta_command(line);
+            let conditional = matches!(
+                command,
+                Some(
+                    MetaCommand::If(_)
+                        | MetaCommand::Elif(_)
+                        | MetaCommand::Else
+                        | MetaCommand::EndIf
+                )
+            );
+            if !conditional && !self.conditions.is_active() {
+                return Ok(StepOutcome::Continue);
+            }
+            let outcome = self.handle_meta(line, splitter, input, out, err)?;
+            if self.lost {
+                return Ok(StepOutcome::Error);
+            }
+            return Ok(match outcome {
+                MetaOutcome::Quit => StepOutcome::Quit,
+                MetaOutcome::Error => StepOutcome::Error,
+                MetaOutcome::Continue => StepOutcome::Continue,
+            });
+        }
+        if !self.conditions.is_active() {
+            return Ok(StepOutcome::Continue);
+        }
+        let mut had_error = false;
+        for statement in splitter.feed(line) {
+            match self.execute_sql(&statement, out, err)? {
                 ExecOutcome::Error => had_error = true,
-                ExecOutcome::ConnectionLost => return Ok(true),
+                ExecOutcome::ConnectionLost => return Ok(StepOutcome::Error),
                 ExecOutcome::Ok => {}
             }
         }
-        Ok(had_error)
+        Ok(if had_error {
+            StepOutcome::Error
+        } else {
+            StepOutcome::Continue
+        })
+    }
+
+    /// Reports a conditional block left open by the current input source.
+    fn report_unbalanced(&self, initial_depth: usize, err: &mut dyn Write) -> io::Result<bool> {
+        if self.conditions.depth() == initial_depth {
+            Ok(false)
+        } else {
+            writeln!(
+                err,
+                "{}",
+                crate::conditional::ConditionalError::Unterminated
+            )?;
+            Ok(true)
+        }
     }
 
     /// Runs a SQL file, resolving `\ir` includes relative to its directory.
@@ -369,26 +462,13 @@ impl Session {
         let trimmed = command.trim_start();
         if trimmed.starts_with('\\') {
             let mut splitter = StatementSplitter::new();
+            let mut empty = io::Cursor::new(Vec::new());
             return Ok(!matches!(
-                self.handle_meta(trimmed, &mut splitter, out, err)?,
+                self.handle_meta(trimmed, &mut splitter, &mut empty, out, err)?,
                 MetaOutcome::Error
             ));
         }
         Ok(self.execute_sql(command, out, err)? == ExecOutcome::Ok)
-    }
-
-    fn run_statements(
-        &mut self,
-        statements: Vec<String>,
-        out: &mut dyn Write,
-        err: &mut dyn Write,
-    ) -> io::Result<bool> {
-        for statement in statements {
-            if self.execute_sql(&statement, out, err)? == ExecOutcome::ConnectionLost {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn execute_sql(
@@ -429,8 +509,7 @@ impl Session {
         match result {
             Ok(results) => {
                 if self.timing {
-                    let line = format!("{}\n", format_timing(elapsed));
-                    self.write_query_output(&line, out)?;
+                    writeln!(out, "{}", format_timing(elapsed))?;
                 }
                 Ok((ExecOutcome::Ok, results))
             }
@@ -446,27 +525,42 @@ impl Session {
         }
     }
 
-    fn print_result(&self, result: &QueryResult, out: &mut dyn Write) -> io::Result<()> {
+    fn render_result(&self, result: &QueryResult) -> String {
         if !result.columns.is_empty() {
-            let text = render(result, &self.settings);
-            self.write_query_output(&text, out)?;
+            render(result, &self.settings)
         } else if let Some(tag) = &result.command_tag {
-            if !self.settings.quiet {
-                self.write_query_output(&format!("{tag}\n"), out)?;
+            if self.settings.quiet {
+                String::new()
+            } else {
+                format!("{tag}\n")
             }
+        } else {
+            String::new()
         }
-        Ok(())
     }
 
-    /// Writes query output to `\o`'s file when redirected, else to `out`.
-    fn write_query_output(&self, text: &str, out: &mut dyn Write) -> io::Result<()> {
-        match &self.output_path {
-            Some(path) => {
-                let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-                file.write_all(text.as_bytes())
-            }
-            None => out.write_all(text.as_bytes()),
+    fn print_result(&self, result: &QueryResult, out: &mut dyn Write) -> io::Result<()> {
+        let text = self.render_result(result);
+        if text.is_empty() {
+            return Ok(());
         }
+        self.write_query_output(&text, out)
+    }
+
+    /// Writes query output to `\o`'s file when redirected, through the pager
+    /// when enabled, else to `out`.
+    fn write_query_output(&self, text: &str, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(path) = &self.output_path {
+            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            return file.write_all(text.as_bytes());
+        }
+        if should_page(self.settings.pager, self.stdout_is_terminal, false) {
+            let command = pager_command(|name| std::env::var(name).ok());
+            if run_pager(text, &command).is_ok() {
+                return Ok(());
+            }
+        }
+        out.write_all(text.as_bytes())
     }
 
     fn print_pending(&mut self, err: &mut dyn Write) -> io::Result<()> {
@@ -484,35 +578,41 @@ impl Session {
     }
 
     fn update_special_variables(&mut self, result: &Result<Vec<QueryResult>, ClientError>) {
-        let (sqlstate, error, row_count, message) = match result {
-            Ok(results) => (
-                "00000".to_owned(),
-                "false".to_owned(),
-                results
-                    .last()
-                    .map(result_row_count)
-                    .unwrap_or(0)
-                    .to_string(),
-                String::new(),
-            ),
-            Err(error) => (
-                error_sqlstate(error).to_owned(),
-                "true".to_owned(),
-                "0".to_owned(),
-                client_error_message(error),
-            ),
-        };
-        self.variables.insert("SQLSTATE".to_owned(), sqlstate);
-        self.variables.insert("ERROR".to_owned(), error);
-        self.variables.insert("ROW_COUNT".to_owned(), row_count);
+        match result {
+            Ok(results) => {
+                let row_count = results.last().map(result_row_count).unwrap_or(0);
+                self.set_success_variables(row_count);
+            }
+            Err(error) => self.set_error_variables(error),
+        }
+    }
+
+    fn set_success_variables(&mut self, row_count: usize) {
         self.variables
-            .insert("LAST_ERROR_MESSAGE".to_owned(), message);
+            .insert("SQLSTATE".to_owned(), "00000".to_owned());
+        self.variables
+            .insert("ERROR".to_owned(), "false".to_owned());
+        self.variables
+            .insert("ROW_COUNT".to_owned(), row_count.to_string());
+        self.variables
+            .insert("LAST_ERROR_MESSAGE".to_owned(), String::new());
+    }
+
+    fn set_error_variables(&mut self, error: &ClientError) {
+        self.variables
+            .insert("SQLSTATE".to_owned(), error_sqlstate(error).to_owned());
+        self.variables.insert("ERROR".to_owned(), "true".to_owned());
+        self.variables
+            .insert("ROW_COUNT".to_owned(), "0".to_owned());
+        self.variables
+            .insert("LAST_ERROR_MESSAGE".to_owned(), client_error_message(error));
     }
 
     fn handle_meta(
         &mut self,
         line: &str,
         splitter: &mut StatementSplitter,
+        input: &mut dyn BufRead,
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<MetaOutcome> {
@@ -607,15 +707,66 @@ impl Session {
             MetaCommand::Include(path) => self.include(&path, false, out, err),
             MetaCommand::IncludeRelative(path) => self.include(&path, true, out, err),
             MetaCommand::Output(path) => self.set_output(path, out, err),
-            MetaCommand::Execute => self.execute_buffer(splitter, BufferMode::Normal, out, err),
-            MetaCommand::ExecuteExpanded => {
-                self.execute_buffer(splitter, BufferMode::Expanded, out, err)
-            }
+            MetaCommand::Execute(target) => self.execute_buffer(
+                splitter,
+                BufferMode::Print {
+                    expanded: false,
+                    target,
+                },
+                out,
+                err,
+            ),
+            MetaCommand::ExecuteExpanded(target) => self.execute_buffer(
+                splitter,
+                BufferMode::Print {
+                    expanded: true,
+                    target,
+                },
+                out,
+                err,
+            ),
             MetaCommand::ExecuteSet(prefix) => {
                 self.execute_buffer(splitter, BufferMode::Set(prefix), out, err)
             }
+            MetaCommand::ExecuteEach => self.execute_buffer(splitter, BufferMode::Exec, out, err),
+            MetaCommand::DescribeQuery => {
+                self.execute_buffer(splitter, BufferMode::Describe, out, err)
+            }
             MetaCommand::Watch { seconds, count } => self.watch(seconds, count, splitter, out, err),
-            MetaCommand::Copy(arguments) => self.run_copy(&arguments, out, err),
+            MetaCommand::Copy(arguments) => self.run_copy(&arguments, input, out, err),
+            MetaCommand::Edit { file, line } => self.edit(file, line, splitter, out, err),
+            MetaCommand::EditFunction(name) => {
+                let name = name.unwrap_or_else(|| "(unnamed)".to_owned());
+                writeln!(
+                    err,
+                    "editing function definitions is not supported: \"{name}\"."
+                )?;
+                Ok(MetaOutcome::Error)
+            }
+            MetaCommand::EditView(name) => {
+                let name = name.unwrap_or_else(|| "(unnamed)".to_owned());
+                writeln!(
+                    err,
+                    "editing view definitions is not supported: \"{name}\"."
+                )?;
+                Ok(MetaOutcome::Error)
+            }
+            MetaCommand::If(expression) => self.conditional_if(&expression, err),
+            MetaCommand::Elif(expression) => self.conditional_elif(&expression, err),
+            MetaCommand::Else => match self.conditions.else_branch() {
+                Ok(()) => Ok(MetaOutcome::Continue),
+                Err(error) => {
+                    writeln!(err, "\\else: {error}")?;
+                    Ok(MetaOutcome::Error)
+                }
+            },
+            MetaCommand::EndIf => match self.conditions.pop() {
+                Ok(()) => Ok(MetaOutcome::Continue),
+                Err(error) => {
+                    writeln!(err, "\\endif: {error}")?;
+                    Ok(MetaOutcome::Error)
+                }
+            },
             MetaCommand::Password(user) => {
                 let user = user.unwrap_or_else(|| self.options.user.clone());
                 writeln!(
@@ -753,6 +904,11 @@ impl Session {
                 self.options = options;
                 self.database = database;
                 self.superuser = is_superuser(&self.client);
+                self.client_encoding = self
+                    .client
+                    .parameter("client_encoding")
+                    .unwrap_or("UTF8")
+                    .to_owned();
                 if !self.settings.quiet {
                     writeln!(
                         out,
@@ -781,14 +937,16 @@ impl Session {
     ) -> io::Result<MetaOutcome> {
         match encoding {
             None => {
-                let encoding = self.client.parameter("client_encoding").unwrap_or("UTF8");
-                writeln!(out, "{encoding}")?;
+                writeln!(out, "{}", self.client_encoding)?;
                 Ok(MetaOutcome::Continue)
             }
             Some(encoding) => {
                 let sql = format!("SET client_encoding TO {}", quote_literal(&encoding));
                 match self.execute_sql(&sql, out, err)? {
-                    ExecOutcome::Ok => Ok(MetaOutcome::Continue),
+                    ExecOutcome::Ok => {
+                        self.client_encoding = encoding;
+                        Ok(MetaOutcome::Continue)
+                    }
                     ExecOutcome::Error => Ok(MetaOutcome::Error),
                     ExecOutcome::ConnectionLost => Ok(MetaOutcome::Error),
                 }
@@ -878,21 +1036,167 @@ impl Session {
             return Ok(MetaOutcome::Error);
         };
         match mode {
-            BufferMode::Normal => match self.execute_sql(&sql, out, err)? {
-                ExecOutcome::Ok => Ok(MetaOutcome::Continue),
-                ExecOutcome::Error | ExecOutcome::ConnectionLost => Ok(MetaOutcome::Error),
-            },
-            BufferMode::Expanded => {
-                let previous = self.settings.format;
-                self.settings.format = OutputFormat::Expanded;
-                let outcome = self.execute_sql(&sql, out, err);
-                self.settings.format = previous;
-                match outcome? {
-                    ExecOutcome::Ok => Ok(MetaOutcome::Continue),
-                    ExecOutcome::Error | ExecOutcome::ConnectionLost => Ok(MetaOutcome::Error),
-                }
+            BufferMode::Print { expanded, target } => {
+                self.print_buffer(&sql, expanded, target, out, err)
             }
             BufferMode::Set(prefix) => self.gset(&sql, prefix.as_deref(), err),
+            BufferMode::Exec => self.gexec(&sql, out, err),
+            BufferMode::Describe => self.gdesc(&sql, out, err),
+        }
+    }
+
+    fn print_buffer(
+        &mut self,
+        sql: &str,
+        expanded: bool,
+        target: Option<String>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        self.last_query = Some(sql.to_owned());
+        let previous = self.settings.format;
+        if expanded {
+            self.settings.format = OutputFormat::Expanded;
+        }
+        let result = (|| -> io::Result<MetaOutcome> {
+            let (outcome, results) = self.run_query(sql, out, err)?;
+            if outcome != ExecOutcome::Ok {
+                return Ok(MetaOutcome::Error);
+            }
+            match &target {
+                None => {
+                    for result in &results {
+                        self.print_result(result, out)?;
+                    }
+                    Ok(MetaOutcome::Continue)
+                }
+                Some(target) => {
+                    let mut text = String::new();
+                    for result in &results {
+                        text.push_str(&self.render_result(result));
+                    }
+                    self.write_target(target, &text, out, err)
+                }
+            }
+        })();
+        self.settings.format = previous;
+        result
+    }
+
+    fn write_target(
+        &self,
+        target: &str,
+        text: &str,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let target = target.trim();
+        if let Some(command) = target.strip_prefix('|') {
+            return match run_filter(text, command.trim()) {
+                Ok(()) => Ok(MetaOutcome::Continue),
+                Err(error) => {
+                    writeln!(err, "psql: error: {error}")?;
+                    Ok(MetaOutcome::Error)
+                }
+            };
+        }
+        let path = unquote_path(target);
+        if path == "-" {
+            out.write_all(text.as_bytes())?;
+            return Ok(MetaOutcome::Continue);
+        }
+        match fs::write(&path, text) {
+            Ok(()) => Ok(MetaOutcome::Continue),
+            Err(error) => {
+                writeln!(err, "psql: error: could not write file \"{path}\": {error}")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
+    }
+
+    fn gexec(
+        &mut self,
+        sql: &str,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        self.last_query = Some(sql.to_owned());
+        let (outcome, results) = self.run_query(sql, out, err)?;
+        if outcome != ExecOutcome::Ok {
+            return Ok(MetaOutcome::Error);
+        }
+        let mut had_error = false;
+        for result in results {
+            for row in result.rows {
+                for cell in row.into_iter().flatten() {
+                    let command = String::from_utf8_lossy(&cell).into_owned();
+                    if command.trim().is_empty() {
+                        continue;
+                    }
+                    match self.execute_sql(&command, out, err)? {
+                        ExecOutcome::Ok => {}
+                        ExecOutcome::Error => had_error = true,
+                        ExecOutcome::ConnectionLost => return Ok(MetaOutcome::Error),
+                    }
+                }
+            }
+        }
+        Ok(if had_error {
+            MetaOutcome::Error
+        } else {
+            MetaOutcome::Continue
+        })
+    }
+
+    fn gdesc(
+        &mut self,
+        sql: &str,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        self.statement_counter += 1;
+        let name = format!("rusty_psql_gdesc_{}", self.statement_counter);
+        match self.client.prepare(&name, sql, &[]) {
+            Ok(statement) => {
+                let columns = vec![
+                    Column {
+                        name: "Column".to_owned(),
+                        type_oid: 25,
+                        format: 0,
+                    },
+                    Column {
+                        name: "Type".to_owned(),
+                        type_oid: 25,
+                        format: 0,
+                    },
+                ];
+                let rows = statement
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        vec![
+                            Some(column.name.clone().into_bytes()),
+                            Some(type_name(column.type_oid).as_bytes().to_vec()),
+                        ]
+                    })
+                    .collect();
+                let result = QueryResult {
+                    command_tag: Some("DESCRIBE".to_owned()),
+                    columns,
+                    rows,
+                };
+                self.print_result(&result, out)?;
+                let _ = self.client.close_prepared(&name);
+                Ok(MetaOutcome::Continue)
+            }
+            Err(error) => {
+                self.set_error_variables(&error);
+                writeln!(err, "{}", render_client_error(&error))?;
+                if is_connection_loss(&error) {
+                    self.lost = true;
+                }
+                Ok(MetaOutcome::Error)
+            }
         }
     }
 
@@ -924,14 +1228,13 @@ impl Session {
             )?;
             return Ok(MetaOutcome::Error);
         }
-        let prefix = prefix.unwrap_or("");
         for (column, value) in result.columns.iter().zip(&result.rows[0]) {
             let value = value
                 .as_ref()
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .unwrap_or_default();
             self.variables
-                .insert(format!("{prefix}{}", column.name), value);
+                .insert(variable_name(prefix, &column.name), value);
         }
         Ok(MetaOutcome::Continue)
     }
@@ -951,10 +1254,17 @@ impl Session {
         self.last_query = Some(sql.clone());
         let seconds = seconds.unwrap_or(DEFAULT_WATCH_SECONDS).max(0.0);
         let iterations = count.or(self.watch_limit).unwrap_or(u64::MAX);
+        let mut interrupt = interrupt::arm();
         let mut iteration = 0;
         while iteration < iterations {
+            if interrupted(&mut interrupt) {
+                break;
+            }
             if iteration > 0 && seconds > 0.0 {
-                std::thread::sleep(Duration::from_secs_f64(seconds));
+                sleep_interruptibly(seconds, &mut interrupt);
+                if interrupted(&mut interrupt) {
+                    break;
+                }
             }
             iteration += 1;
             let (outcome, results) = self.run_query(&sql, out, err)?;
@@ -974,6 +1284,7 @@ impl Session {
     fn run_copy(
         &mut self,
         arguments: &str,
+        input: &mut dyn BufRead,
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<MetaOutcome> {
@@ -987,24 +1298,34 @@ impl Session {
         let sql = command.sql();
         match command.direction {
             CopyDirection::From => {
-                let data = match fs::read(&command.file) {
-                    Ok(data) => data,
-                    Err(error) => {
-                        writeln!(
-                            err,
-                            "psql: error: could not read file \"{}\": {error}",
-                            command.file
-                        )?;
-                        return Ok(MetaOutcome::Error);
+                let data = if is_stdin(&command.file) {
+                    match read_copy_data(input) {
+                        Ok(text) => text.into_bytes(),
+                        Err(error) => {
+                            writeln!(err, "psql: error: could not read stdin: {error}")?;
+                            return Ok(MetaOutcome::Error);
+                        }
+                    }
+                } else {
+                    match fs::read(&command.file) {
+                        Ok(data) => data,
+                        Err(error) => {
+                            writeln!(
+                                err,
+                                "psql: error: could not read file \"{}\": {error}",
+                                command.file
+                            )?;
+                            return Ok(MetaOutcome::Error);
+                        }
                     }
                 };
                 match self.client.copy_in(&sql, &data) {
                     Ok(result) => {
                         self.copy_succeeded(result.command_tag.as_deref());
-                        if let Some(tag) = &result.command_tag {
-                            if !self.settings.quiet {
-                                self.write_query_output(&format!("{tag}\n"), out)?;
-                            }
+                        if let Some(tag) = &result.command_tag
+                            && !self.settings.quiet
+                        {
+                            self.write_query_output(&format!("{tag}\n"), out)?;
                         }
                         Ok(MetaOutcome::Continue)
                     }
@@ -1021,7 +1342,7 @@ impl Session {
             CopyDirection::To => match self.client.copy_out(&sql) {
                 Ok(result) => {
                     let bytes = &result.data;
-                    if command.file == "-" || command.file == "stdout" {
+                    if is_stdout(&command.file) {
                         out.write_all(bytes)?;
                     } else if let Err(error) = fs::write(&command.file, bytes) {
                         writeln!(
@@ -1032,10 +1353,10 @@ impl Session {
                         return Ok(MetaOutcome::Error);
                     }
                     self.copy_succeeded(result.command_tag.as_deref());
-                    if let Some(tag) = &result.command_tag {
-                        if !self.settings.quiet {
-                            self.write_query_output(&format!("{tag}\n"), out)?;
-                        }
+                    if let Some(tag) = &result.command_tag
+                        && !self.settings.quiet
+                    {
+                        self.write_query_output(&format!("{tag}\n"), out)?;
                     }
                     Ok(MetaOutcome::Continue)
                 }
@@ -1056,24 +1377,121 @@ impl Session {
             .and_then(|tag| tag.split_whitespace().last())
             .and_then(|last| last.parse::<usize>().ok())
             .unwrap_or(0);
-        self.variables
-            .insert("SQLSTATE".to_owned(), "00000".to_owned());
-        self.variables
-            .insert("ERROR".to_owned(), "false".to_owned());
-        self.variables
-            .insert("ROW_COUNT".to_owned(), row_count.to_string());
-        self.variables
-            .insert("LAST_ERROR_MESSAGE".to_owned(), String::new());
+        self.set_success_variables(row_count);
     }
 
     fn copy_failed(&mut self, error: &ClientError) {
-        self.variables
-            .insert("SQLSTATE".to_owned(), error_sqlstate(error).to_owned());
-        self.variables.insert("ERROR".to_owned(), "true".to_owned());
-        self.variables
-            .insert("ROW_COUNT".to_owned(), "0".to_owned());
-        self.variables
-            .insert("LAST_ERROR_MESSAGE".to_owned(), client_error_message(error));
+        self.set_error_variables(error);
+    }
+
+    fn conditional_if(&mut self, expression: &str, err: &mut dyn Write) -> io::Result<MetaOutcome> {
+        let mut invalid = false;
+        let condition = if self.conditions.is_active() {
+            let expanded = substitute(expression, &self.variables);
+            match evaluate_condition(&expanded) {
+                Ok(condition) => condition,
+                Err(error) => {
+                    writeln!(err, "\\if: {error}")?;
+                    invalid = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        match self.conditions.push(condition) {
+            Ok(()) => Ok(if invalid {
+                MetaOutcome::Error
+            } else {
+                MetaOutcome::Continue
+            }),
+            Err(error) => {
+                writeln!(err, "\\if: {error}")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
+    }
+
+    fn conditional_elif(
+        &mut self,
+        expression: &str,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let mut invalid = false;
+        let condition = if self.conditions.needs_elif_condition() {
+            let expanded = substitute(expression, &self.variables);
+            match evaluate_condition(&expanded) {
+                Ok(condition) => condition,
+                Err(error) => {
+                    writeln!(err, "\\elif: {error}")?;
+                    invalid = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        match self.conditions.elif(condition) {
+            Ok(()) => Ok(if invalid {
+                MetaOutcome::Error
+            } else {
+                MetaOutcome::Continue
+            }),
+            Err(error) => {
+                writeln!(err, "\\elif: {error}")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
+    }
+
+    fn edit(
+        &mut self,
+        file: Option<String>,
+        line: Option<u32>,
+        splitter: &mut StatementSplitter,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let (path, temporary) = match file {
+            Some(raw) => (PathBuf::from(unquote_path(&raw)), false),
+            None => {
+                let path = edit::temp_path();
+                let pending = splitter.finish().unwrap_or_default();
+                if let Err(error) = fs::write(&path, pending) {
+                    writeln!(
+                        err,
+                        "psql: error: could not write file \"{}\": {error}",
+                        path.display()
+                    )?;
+                    return Ok(MetaOutcome::Error);
+                }
+                (path, true)
+            }
+        };
+        let command = edit::editor_command(|name| std::env::var(name).ok(), &path, line);
+        let status = if cfg!(windows) {
+            Command::new("cmd").arg("/C").arg(&command).status()
+        } else {
+            Command::new("sh").arg("-c").arg(&command).status()
+        };
+        let contents = fs::read_to_string(&path).unwrap_or_default();
+        if temporary {
+            let _ = fs::remove_file(&path);
+        }
+        match status {
+            Ok(status) if status.success() => match self.execute_sql(&contents, out, err)? {
+                ExecOutcome::Ok => Ok(MetaOutcome::Continue),
+                ExecOutcome::Error | ExecOutcome::ConnectionLost => Ok(MetaOutcome::Error),
+            },
+            Ok(status) => {
+                writeln!(err, "psql: error: editor exited with {status}")?;
+                Ok(MetaOutcome::Error)
+            }
+            Err(error) => {
+                writeln!(err, "psql: error: could not run editor: {error}")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
     }
 
     fn include(
@@ -1126,10 +1544,11 @@ impl Session {
 
     fn resolve_include(&self, raw: &str, relative: bool) -> PathBuf {
         let path = PathBuf::from(unquote_path(raw));
-        if relative && path.is_relative() {
-            if let Some(directory) = self.script_dirs.last() {
-                return directory.join(path);
-            }
+        if relative
+            && path.is_relative()
+            && let Some(directory) = self.script_dirs.last()
+        {
+            return directory.join(path);
         }
         path
     }
@@ -1138,9 +1557,13 @@ impl Session {
 /// How `\g`-family commands treat the query buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BufferMode {
-    Normal,
-    Expanded,
+    Print {
+        expanded: bool,
+        target: Option<String>,
+    },
     Set(Option<String>),
+    Exec,
+    Describe,
 }
 
 fn describe_setting(key: &str, value: &str) -> String {
@@ -1196,16 +1619,73 @@ fn is_connection_loss(error: &ClientError) -> bool {
 }
 
 fn filter_rows(result: &mut QueryResult, pattern: &str) {
-    let needle = pattern.to_lowercase();
     result.rows.retain(|row| {
         row.iter().any(|cell| {
-            cell.as_ref().is_some_and(|bytes| {
-                String::from_utf8_lossy(bytes)
-                    .to_lowercase()
-                    .contains(&needle)
-            })
+            cell.as_ref()
+                .is_some_and(|bytes| pattern_matches(pattern, &String::from_utf8_lossy(bytes)))
         })
     });
+}
+
+fn variable_name(prefix: Option<&str>, column: &str) -> String {
+    match prefix
+        .map(|prefix| prefix.trim_end_matches('_'))
+        .filter(|prefix| !prefix.is_empty())
+    {
+        Some(prefix) => format!("{prefix}_{column}"),
+        None => column.to_owned(),
+    }
+}
+
+fn type_name(oid: i32) -> &'static str {
+    match oid {
+        16 => "boolean",
+        17 => "bytea",
+        20 => "bigint",
+        21 => "smallint",
+        23 => "integer",
+        25 => "text",
+        26 => "oid",
+        114 => "json",
+        700 => "real",
+        701 => "double precision",
+        1043 => "character varying",
+        1082 => "date",
+        1114 => "timestamp without time zone",
+        1184 => "timestamp with time zone",
+        1700 => "numeric",
+        2950 => "uuid",
+        3802 => "jsonb",
+        _ => "unknown",
+    }
+}
+
+fn is_stdin(file: &str) -> bool {
+    matches!(file, "-" | "stdin" | "pstdin")
+}
+
+fn is_stdout(file: &str) -> bool {
+    matches!(file, "-" | "stdout" | "pstdout")
+}
+
+fn interrupted(guard: &mut Option<interrupt::InterruptGuard>) -> bool {
+    guard
+        .as_mut()
+        .is_some_and(interrupt::InterruptGuard::triggered)
+}
+
+fn sleep_interruptibly(seconds: f64, guard: &mut Option<interrupt::InterruptGuard>) {
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    loop {
+        if interrupted(guard) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
 }
 
 fn unquote_path(raw: &str) -> String {

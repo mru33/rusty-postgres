@@ -8,6 +8,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::archive::Section;
+
 /// Connection settings shared by both commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionOptions {
@@ -123,6 +125,10 @@ pub enum Format {
     Plain,
     /// The Rusty custom archive.
     Custom,
+    /// A tar archive with `toc.dat` and numbered data files.
+    Tar,
+    /// A directory with `toc.dat` and numbered data files.
+    Directory,
 }
 
 impl fmt::Display for Format {
@@ -130,6 +136,8 @@ impl fmt::Display for Format {
         match self {
             Self::Plain => f.write_str("plain"),
             Self::Custom => f.write_str("custom"),
+            Self::Tar => f.write_str("tar"),
+            Self::Directory => f.write_str("directory"),
         }
     }
 }
@@ -167,6 +175,8 @@ pub struct DumpOptions {
     pub create: bool,
     /// `-E`/`--encoding`.
     pub encoding: Option<String>,
+    /// `-j`/`--jobs`, the number of parallel data workers.
+    pub jobs: usize,
     /// `-v`/`--verbose`.
     pub verbose: bool,
     /// `--help`.
@@ -239,6 +249,16 @@ impl DumpOptions {
                 "option --on-conflict-do-nothing requires --inserts or --column-inserts",
             ));
         }
+        if self.format == Format::Directory && self.file.is_none() {
+            return Err(CliError::Conflict(
+                "option -Fd/--format=directory requires -f/--file",
+            ));
+        }
+        if self.jobs > 1 && self.format != Format::Directory {
+            return Err(CliError::Conflict(
+                "option -j/--jobs requires -Fd/--format=directory",
+            ));
+        }
         Ok(())
     }
 
@@ -275,6 +295,10 @@ impl DumpOptions {
                 .tables
                 .push(take_value(inline, arguments, index, &option)?),
             "encoding" => self.encoding = Some(take_value(inline, arguments, index, &option)?),
+            "jobs" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.jobs = parse_jobs(&option, &value)?;
+            }
             "schema-only" => {
                 reject_inline(inline, &option)?;
                 self.schema_only = true;
@@ -352,7 +376,7 @@ impl DumpOptions {
                 'c' => self.clean = true,
                 'C' => self.create = true,
                 'v' => self.verbose = true,
-                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'E' => {
+                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'E' | 'j' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -369,6 +393,7 @@ impl DumpOptions {
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
                         'E' => self.encoding = Some(value),
+                        'j' => self.jobs = parse_jobs(&option, &value)?,
                         _ => unreachable!(),
                     }
                 }
@@ -392,6 +417,8 @@ pub struct RestoreOptions {
     pub list: bool,
     /// `-t`/`--table`, repeatable.
     pub tables: Vec<String>,
+    /// `--section`, repeatable.
+    pub sections: Vec<Section>,
     /// `-s`/`--schema-only`.
     pub schema_only: bool,
     /// `-a`/`--data-only`.
@@ -406,6 +433,8 @@ pub struct RestoreOptions {
     pub no_acl: bool,
     /// `-C`/`--create`.
     pub create: bool,
+    /// `-j`/`--jobs`, the number of parallel restore workers.
+    pub jobs: usize,
     /// `--help`.
     pub help: bool,
     /// `--version`.
@@ -501,6 +530,19 @@ impl RestoreOptions {
             "table" => self
                 .tables
                 .push(take_value(inline, arguments, index, &option)?),
+            "section" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                let section = Section::parse(&value).ok_or_else(|| CliError::InvalidValue {
+                    option: option.clone(),
+                    value,
+                    expected: "pre-data, data or post-data",
+                })?;
+                self.sections.push(section);
+            }
+            "jobs" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.jobs = parse_jobs(&option, &value)?;
+            }
             "list" => {
                 reject_inline(inline, &option)?;
                 self.list = true;
@@ -566,7 +608,7 @@ impl RestoreOptions {
                 'O' => self.no_owner = true,
                 'x' => self.no_acl = true,
                 'C' => self.create = true,
-                'h' | 'p' | 'U' | 'd' | 'f' | 't' => {
+                'h' | 'p' | 'U' | 'd' | 'f' | 't' | 'j' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -581,6 +623,7 @@ impl RestoreOptions {
                         'd' => self.connection.database = Some(value),
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
+                        'j' => self.jobs = parse_jobs(&option, &value)?,
                         _ => unreachable!(),
                     }
                 }
@@ -642,12 +685,30 @@ fn parse_format(option: &str, value: &str) -> Result<Format, CliError> {
     match value {
         "plain" | "p" => Ok(Format::Plain),
         "custom" | "c" => Ok(Format::Custom),
+        "tar" | "t" => Ok(Format::Tar),
+        "directory" | "d" => Ok(Format::Directory),
         other => Err(CliError::InvalidValue {
             option: option.to_owned(),
             value: other.to_owned(),
-            expected: "plain or custom",
+            expected: "plain, custom, tar or directory",
         }),
     }
+}
+
+fn parse_jobs(option: &str, value: &str) -> Result<usize, CliError> {
+    let jobs: usize = value.parse().map_err(|_| CliError::InvalidValue {
+        option: option.to_owned(),
+        value: value.to_owned(),
+        expected: "a positive number of jobs",
+    })?;
+    if jobs == 0 {
+        return Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            expected: "a positive number of jobs",
+        });
+    }
+    Ok(jobs)
 }
 
 #[cfg(test)]
@@ -726,6 +787,26 @@ mod tests {
     }
 
     #[test]
+    fn dump_tar_and_directory_formats() {
+        assert_eq!(dump(&["-Ft"]).unwrap().format, Format::Tar);
+        let directory = dump(&["-Fd", "-f", "out", "-j", "4"]).unwrap();
+        assert_eq!(directory.format, Format::Directory);
+        assert_eq!(directory.jobs, 4);
+        assert_eq!(directory.file, Some(PathBuf::from("out")));
+        assert!(matches!(dump(&["-Fd"]), Err(CliError::Conflict(_))));
+        assert!(matches!(dump(&["-j", "2"]), Err(CliError::Conflict(_))));
+        assert!(matches!(
+            dump(&["-j", "0"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn restore_jobs() {
+        assert_eq!(restore(&["-j", "3"]).unwrap().jobs, 3);
+    }
+
+    #[test]
     fn dump_tables_repeat() {
         let options = dump(&["-t", "a", "--table=b", "-t", "public.c"]).unwrap();
         assert_eq!(options.tables, ["a", "b", "public.c"]);
@@ -758,7 +839,7 @@ mod tests {
             Err(CliError::InvalidValue { .. })
         ));
         assert!(matches!(
-            dump(&["-F", "tar"]),
+            dump(&["-F", "nope"]),
             Err(CliError::InvalidValue { .. })
         ));
         assert_eq!(
@@ -778,6 +859,7 @@ mod tests {
             "-t",
             "users",
             "--table=public.orders",
+            "--section=data",
             "-s",
             "-c",
             "--if-exists",
@@ -789,6 +871,7 @@ mod tests {
         .unwrap();
         assert!(options.list);
         assert_eq!(options.tables, ["users", "public.orders"]);
+        assert_eq!(options.sections, [Section::Data]);
         assert!(options.schema_only);
         assert!(options.clean);
         assert!(options.if_exists);

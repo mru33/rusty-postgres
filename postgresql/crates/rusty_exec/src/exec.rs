@@ -4,22 +4,26 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rusty_catalog::Oid;
 use rusty_funcs::Registry;
 use rusty_mvcc::{CommandId, Snapshot, TransactionId};
 use rusty_planner::plan::{HashJoin, Plan, PlanColumn};
-use rusty_planner::query::Expr;
+use rusty_planner::query::{Expr, Var};
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
 use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
 use crate::index::IndexProvider;
+use crate::metrics::{AnalyzedPlan, NodeMetrics};
 use crate::operators;
-use crate::operators::aggregate::Aggregator;
+use crate::operators::aggregate::{Aggregator, AggregatorConfig};
 use crate::operators::window::WindowExpr;
 use crate::provider::{InMemoryTable, TableProvider, TableSink};
 use crate::push::{AggregateSink, CollectSink, Pipeline, PushSink, Stage};
+use crate::subquery::{Runtime, SubplanEntry, SubqueryScope};
 use crate::vector::Batch;
 
 /// The default target batch size: 1024 rows.
@@ -49,6 +53,11 @@ pub struct ExecConfig {
     pub work_mem: Option<usize>,
     /// MVCC snapshot used by index and heap access.
     pub snapshot: Snapshot,
+    /// Number of parallel workers a parallel sequential scan may start. `0`
+    /// or `1` runs the scan serially.
+    pub parallel_workers: usize,
+    /// Cooperative cancellation flag checked at batch boundaries.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ExecConfig {
@@ -59,6 +68,8 @@ impl ExecConfig {
             batch_size: 1,
             work_mem: None,
             snapshot: default_snapshot(),
+            parallel_workers: 0,
+            cancel: None,
         }
     }
 
@@ -69,6 +80,8 @@ impl ExecConfig {
             batch_size,
             work_mem: None,
             snapshot: default_snapshot(),
+            parallel_workers: 0,
+            cancel: None,
         }
     }
 
@@ -85,6 +98,20 @@ impl ExecConfig {
         self.snapshot = snapshot;
         self
     }
+
+    /// Returns a configuration with `workers` parallel scan workers.
+    #[must_use]
+    pub fn with_parallel_workers(mut self, workers: usize) -> Self {
+        self.parallel_workers = workers;
+        self
+    }
+
+    /// Returns a configuration sharing `cancel` with the executor.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
 }
 
 impl Default for ExecConfig {
@@ -93,6 +120,8 @@ impl Default for ExecConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             work_mem: None,
             snapshot: default_snapshot(),
+            parallel_workers: 0,
+            cancel: None,
         }
     }
 }
@@ -114,6 +143,51 @@ pub trait ExecNode {
 
     /// Produces the next batch, or `None` when exhausted.
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>>;
+}
+
+/// Checks a cancellation flag before pulling from its input.
+struct CancelNode {
+    input: Box<dyn ExecNode>,
+    flag: Arc<AtomicBool>,
+}
+
+impl ExecNode for CancelNode {
+    fn schema(&self) -> &[PlanColumn] {
+        self.input.schema()
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        if self.flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(Err(ExecError::Cancelled));
+        }
+        self.input.next_batch()
+    }
+}
+
+/// Records rows, batches and wall time for one node.
+struct InstrumentedNode {
+    input: Box<dyn ExecNode>,
+    metrics: Rc<RefCell<NodeMetrics>>,
+}
+
+impl ExecNode for InstrumentedNode {
+    fn schema(&self) -> &[PlanColumn] {
+        self.input.schema()
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        let start = std::time::Instant::now();
+        let result = self.input.next_batch();
+        let elapsed = start.elapsed();
+        let mut metrics = self.metrics.borrow_mut();
+        metrics.time = metrics.time.saturating_add(elapsed);
+        if let Some(Ok(batch)) = &result {
+            metrics.rows = metrics.rows.saturating_add(batch.len() as u64);
+            metrics.batches = metrics.batches.saturating_add(1);
+        }
+        drop(metrics);
+        result
+    }
 }
 
 /// A compiled and configured query executor.
@@ -213,6 +287,14 @@ impl Executor {
 
     /// Builds the compilation context for this executor's configuration.
     fn compiler(&self) -> Compiler<'_> {
+        self.compiler_with_metrics(None)
+    }
+
+    /// Builds a compilation context, optionally collecting metrics.
+    fn compiler_with_metrics(
+        &self,
+        metrics: Option<Rc<crate::metrics::MetricsCollector>>,
+    ) -> Compiler<'_> {
         Compiler {
             providers: &self.providers,
             sinks: &self.sinks,
@@ -220,6 +302,10 @@ impl Executor {
             registry: Rc::clone(&self.registry),
             config: &self.config,
             params: &self.params,
+            subqueries: None,
+            outer_bindings: &[],
+            cancel: self.config.cancel.clone(),
+            metrics,
         }
     }
 
@@ -236,6 +322,35 @@ impl Executor {
             batches.push(batch?);
         }
         Ok(batches)
+    }
+
+    /// Runs `plan` with per-node instrumentation.
+    ///
+    /// Returns the output batches and an [`AnalyzedPlan`] whose [`AnalyzedPlan::render`]
+    /// produces PostgreSQL-style `(actual time=... rows=... loops=...)` lines
+    /// plus planning/execution time and memory totals.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised while compiling or running.
+    pub fn execute_analyzed(&self, plan: &Plan) -> Result<(Vec<Batch>, AnalyzedPlan), ExecError> {
+        let collector = Rc::new(crate::metrics::MetricsCollector::new());
+        let compiler = self.compiler_with_metrics(Some(Rc::clone(&collector)));
+
+        let planning_start = std::time::Instant::now();
+        let mut node = compiler.compile_plan(plan)?;
+        let planning_time = planning_start.elapsed();
+
+        let execution_start = std::time::Instant::now();
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        let execution_time = execution_start.elapsed();
+        Ok((
+            batches,
+            AnalyzedPlan::new(collector.snapshot(), planning_time, execution_time),
+        ))
     }
 
     /// Compiles `plan` into a push-based [`Pipeline`] ending at `sink`.
@@ -284,11 +399,24 @@ impl Executor {
                     .map(|expression| compiler.expr(&layout, expression))
                     .collect::<Result<Vec<_>, _>>()?;
                 let aggregates = compiler.aggregates(&node.aggregates, &layout)?;
+                let input_types = node
+                    .input
+                    .schema()
+                    .iter()
+                    .map(|column| column.type_oid)
+                    .collect();
+                let work_mem = compiler.work_mem();
                 let aggregator = Aggregator::new(
                     group_expressions,
                     aggregates,
-                    node.group_by.is_empty(),
-                    crate::memory::MemoryAccount::new("hash aggregate (push)", compiler.work_mem()),
+                    AggregatorConfig {
+                        no_group: node.group_by.is_empty(),
+                        input_types,
+                        work_mem,
+                        batch_size: compiler.batch_size(),
+                        memory: compiler.memory_account("hash aggregate (push)", work_mem),
+                        cancel: compiler.cancel_flag(),
+                    },
                 );
                 let types = node.schema.iter().map(|column| column.type_oid).collect();
                 (
@@ -351,6 +479,52 @@ impl Executor {
         }
         Ok(batches)
     }
+
+    /// Builds a gather node that runs `inputs` sequentially over their batches.
+    ///
+    /// The output schema is the first input's schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when an input plan cannot be compiled.
+    pub fn gather(&self, inputs: &[Plan]) -> Result<Box<dyn ExecNode>, ExecError> {
+        let compiler = self.compiler();
+        let compiled = inputs
+            .iter()
+            .map(|input| compiler.compile_plan(input))
+            .collect::<Result<Vec<_>, _>>()?;
+        let schema = compiled
+            .first()
+            .map_or_else(Vec::new, |node| node.schema().to_vec());
+        Ok(operators::misc::gather(schema, compiled))
+    }
+
+    /// Runs [`Executor::gather`] and collects its batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ExecError`] raised while compiling or running.
+    pub fn execute_gather(&self, inputs: &[Plan]) -> Result<Vec<Batch>, ExecError> {
+        let mut node = self.gather(inputs)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = node.next_batch() {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
+    /// Builds the row-locking stub for `FOR UPDATE`.
+    ///
+    /// The returned node reports [`ExecError::Unsupported`] (SQLSTATE
+    /// `0A000`) because row locking needs heap integration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when `input` cannot be compiled.
+    pub fn lock_rows(&self, input: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
+        let compiler = self.compiler();
+        operators::misc::lock_rows(&compiler, input)
+    }
 }
 
 impl Default for Executor {
@@ -361,23 +535,69 @@ impl Default for Executor {
 
 /// State shared by every operator while a plan is compiled.
 pub(crate) struct Compiler<'a> {
-    providers: &'a HashMap<u32, Rc<dyn TableProvider>>,
-    sinks: &'a HashMap<u32, Rc<RefCell<dyn TableSink>>>,
-    indexes: &'a HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
-    registry: Rc<Registry>,
-    config: &'a ExecConfig,
-    params: &'a [Datum],
+    pub providers: &'a HashMap<u32, Rc<dyn TableProvider>>,
+    pub sinks: &'a HashMap<u32, Rc<RefCell<dyn TableSink>>>,
+    pub indexes: &'a HashMap<u32, Rc<RefCell<dyn IndexProvider>>>,
+    pub registry: Rc<Registry>,
+    pub config: &'a ExecConfig,
+    pub params: &'a [Datum],
+    pub subqueries: Option<Rc<SubqueryScope>>,
+    pub outer_bindings: &'a [(Var, Datum)],
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub metrics: Option<Rc<crate::metrics::MetricsCollector>>,
+}
+
+/// Returns [`ExecError::Cancelled`] when the flag is set.
+pub(crate) fn check_cancelled(cancel: &Option<Arc<AtomicBool>>) -> Result<(), ExecError> {
+    match cancel {
+        Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => Err(ExecError::Cancelled),
+        _ => Ok(()),
+    }
 }
 
 impl Compiler<'_> {
-    /// Compiles one plan node.
+    /// Compiles one plan node, wrapping it in a cancellation check and, when
+    /// metrics collection is enabled, in an instrumentation node.
     pub fn compile_plan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
+        self.check_cancel()?;
+        let metric = self
+            .metrics
+            .as_ref()
+            .map(|collector| collector.begin(plan.node_name()));
+        let result = self.compile_plan_inner(plan);
+        if let Some(collector) = &self.metrics {
+            collector.end();
+        }
+        let node = result?;
+        let node: Box<dyn ExecNode> = match &self.cancel {
+            Some(flag) => Box::new(CancelNode {
+                input: node,
+                flag: Arc::clone(flag),
+            }),
+            None => node,
+        };
+        Ok(match metric {
+            Some(metrics) => Box::new(InstrumentedNode {
+                input: node,
+                metrics,
+            }),
+            None => node,
+        })
+    }
+
+    /// Compiles one plan node without the cancellation wrapper.
+    fn compile_plan_inner(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
         match plan {
             Plan::SeqScan(node) => operators::scan::compile(self, node),
             Plan::IndexScan(node) => operators::index::compile_index_scan(self, node),
             Plan::IndexOnlyScan(node) => operators::index::compile_index_only_scan(self, node),
             Plan::BitmapIndexScan(node) => operators::index::compile_bitmap_index_scan(self, node),
             Plan::BitmapHeapScan(node) => operators::index::compile_bitmap_heap_scan(self, node),
+            Plan::SubqueryScan(node) => operators::misc::compile_subquery_scan(self, node),
+            Plan::Unique(node) => operators::misc::compile_unique(self, node),
+            Plan::SetOp(node) => operators::misc::compile_setop(self, node),
+            Plan::Append(node) => operators::misc::compile_append(self, node),
+            Plan::SubPlan(_) | Plan::InitPlan(_) => self.compile_subplan(plan),
             Plan::Filter(node) => operators::filter::compile(self, node),
             Plan::Project(node) => operators::project::compile(self, node),
             Plan::Sort(node) => operators::sort::compile(self, node),
@@ -387,19 +607,98 @@ impl Compiler<'_> {
             Plan::HashAggregate(node) => operators::aggregate::compile(self, node),
             Plan::Result(node) => operators::result::compile(self, node),
             Plan::Values(node) => operators::values::compile(self, node),
+            Plan::WindowAgg(node) => operators::misc::compile_window_agg(self, node),
+            Plan::CreateTable(node) => operators::misc::compile_create_table(self, node),
             Plan::Insert(node) => operators::dml::compile_insert(self, node),
             Plan::Update(node) => operators::dml::compile_update(self, node),
             Plan::Delete(node) => operators::dml::compile_delete(self, node),
-            other => Err(ExecError::Unsupported(format!(
-                "plan node {} is not executable",
-                other.node_name()
-            ))),
+        }
+    }
+
+    /// Returns the configured cancellation flag.
+    pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.clone()
+    }
+
+    /// Creates a memory account wired to the current node's metrics, when
+    /// metrics collection is enabled.
+    pub fn memory_account(&self, name: &str, limit: Option<usize>) -> crate::memory::MemoryAccount {
+        match self
+            .metrics
+            .as_ref()
+            .and_then(|collector| collector.current())
+        {
+            Some(metrics) => crate::memory::MemoryAccount::with_metrics(name, limit, metrics),
+            None => crate::memory::MemoryAccount::new(name, limit),
+        }
+    }
+
+    /// Fails with [`ExecError::Cancelled`] when the flag is set.
+    pub fn check_cancel(&self) -> Result<(), ExecError> {
+        check_cancelled(&self.cancel)
+    }
+
+    /// Compiles an `InitPlan`/`SubPlan` chain by registering every attached
+    /// subplan and compiling the parent with that scope.
+    pub fn compile_subplan(&self, plan: &Plan) -> Result<Box<dyn ExecNode>, ExecError> {
+        let mut entries = Vec::new();
+        let mut current = plan;
+        loop {
+            match current {
+                Plan::InitPlan(node) => {
+                    entries.push(SubplanEntry {
+                        id: node.id,
+                        kind: node.kind,
+                        plan: (*node.subplan).clone(),
+                        params: Vec::new(),
+                    });
+                    current = &node.parent;
+                }
+                Plan::SubPlan(node) => {
+                    entries.push(SubplanEntry {
+                        id: node.id,
+                        kind: node.kind,
+                        plan: (*node.subplan).clone(),
+                        params: node.params.clone(),
+                    });
+                    current = &node.parent;
+                }
+                _ => break,
+            }
+        }
+        let scope = Rc::new(SubqueryScope::new(entries, self.runtime()));
+        let inner = Compiler {
+            providers: self.providers,
+            sinks: self.sinks,
+            indexes: self.indexes,
+            registry: Rc::clone(&self.registry),
+            config: self.config,
+            params: self.params,
+            subqueries: Some(scope),
+            outer_bindings: self.outer_bindings,
+            cancel: self.cancel.clone(),
+            metrics: self.metrics.clone(),
+        };
+        inner.compile_plan(current)
+    }
+
+    /// Snapshots the executor context for nested plan execution.
+    pub fn runtime(&self) -> Runtime {
+        Runtime {
+            providers: self.providers.clone(),
+            sinks: self.sinks.clone(),
+            indexes: self.indexes.clone(),
+            registry: Rc::clone(&self.registry),
+            config: self.config.clone(),
+            params: self.params.to_vec(),
         }
     }
 
     /// Compiles an expression against a layout.
     pub fn expr(&self, layout: &Layout, expr: &Expr) -> Result<CompiledExpr, ExecError> {
-        ExprCompiler::new(layout, Rc::clone(&self.registry), self.params).compile(expr)
+        ExprCompiler::new(layout, Rc::clone(&self.registry), self.params)
+            .with_context(self.subqueries.clone(), self.outer_bindings)
+            .compile(expr)
     }
 
     /// Compiles an aggregate call against a layout.
@@ -449,6 +748,11 @@ impl Compiler<'_> {
         self.config.work_mem
     }
 
+    /// Returns the configured number of parallel scan workers.
+    pub fn parallel_workers(&self) -> usize {
+        self.config.parallel_workers
+    }
+
     /// Returns the function registry shared with compiled expressions.
     pub fn registry(&self) -> Rc<Registry> {
         Rc::clone(&self.registry)
@@ -490,6 +794,15 @@ impl Compiler<'_> {
             Plan::IndexOnlyScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
             Plan::BitmapIndexScan(_) => Ok(Layout::empty()),
             Plan::BitmapHeapScan(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::SubqueryScan(node) => {
+                let hints: Vec<&Expr> = node.filter.iter().collect();
+                Ok(Layout::from_scan(rte_hint(&hints), &node.schema))
+            }
+            Plan::Unique(node) => self.layout_of(&node.input),
+            Plan::SetOp(node) => Ok(Layout::from_columns(&node.schema)),
+            Plan::Append(node) => Ok(Layout::from_columns(&node.schema)),
+            Plan::SubPlan(node) => self.layout_of(&node.parent),
+            Plan::InitPlan(node) => self.layout_of(&node.parent),
             Plan::Filter(node) => self.layout_of(&node.input),
             Plan::Project(node) => Ok(Layout::from_project(&node.schema, &node.target_list)),
             Plan::Sort(node) => self.layout_of(&node.input),
@@ -514,14 +827,12 @@ impl Compiler<'_> {
                 &node.aggregates,
             )),
             Plan::Result(_) => Ok(Layout::empty()),
-            Plan::Values(_) => Ok(Layout::empty()),
+            Plan::Values(node) => Ok(Layout::from_columns(&node.schema)),
+            Plan::WindowAgg(node) => self.layout_of(&node.input),
+            Plan::CreateTable(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Update(node) => self.layout_of(&node.input),
             Plan::Delete(node) => self.layout_of(&node.input),
-            other => Err(ExecError::Unsupported(format!(
-                "plan node {} is not executable",
-                other.node_name()
-            ))),
         }
     }
 
@@ -557,6 +868,18 @@ impl Compiler<'_> {
     fn schema_of_layout(&self, layout: &Layout) -> Vec<PlanColumn> {
         layout.as_plan_columns()
     }
+}
+
+/// Returns the range-table index referenced by the first column in `exprs`.
+fn rte_hint(exprs: &[&Expr]) -> usize {
+    for expr in exprs {
+        let mut vars = Vec::new();
+        expr.collect_vars(&mut vars);
+        if let Some(var) = vars.first() {
+            return var.varno;
+        }
+    }
+    1
 }
 
 /// Returns `true` when `first ++ second` equals `expected` column by column.

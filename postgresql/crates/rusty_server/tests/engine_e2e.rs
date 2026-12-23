@@ -496,6 +496,188 @@ fn heap_access_method_supports_copy_and_restart() {
     handle.wait();
 }
 
+fn explain_text(client: &mut Client, sql: &str) -> String {
+    let results = run(client, &format!("EXPLAIN {sql}"));
+    results[0]
+        .rows
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .map(|bytes| String::from_utf8(bytes).expect("utf-8 plan"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn value_at(results: &[QueryResult], row: usize, column: usize) -> Option<String> {
+    results[0].rows[row][column]
+        .as_ref()
+        .map(|bytes| String::from_utf8(bytes.clone()).expect("utf-8 value"))
+}
+
+#[test]
+fn btree_index_is_used_and_maintained() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE indexed (id int, name text)");
+    let values = (1..=50)
+        .map(|id| format!("({id}, 'row-{id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&mut client, &format!("INSERT INTO indexed VALUES {values}"));
+    run(&mut client, "CREATE INDEX indexed_id_idx ON indexed (id)");
+
+    let plan = explain_text(&mut client, "SELECT name FROM indexed WHERE id = 25");
+    assert!(plan.contains("indexed_id_idx"), "{plan}");
+    assert!(plan.contains("Index"), "{plan}");
+
+    run(&mut client, "INSERT INTO indexed VALUES (51, 'row-51')");
+    run(
+        &mut client,
+        "UPDATE indexed SET name = 'changed' WHERE id = 25",
+    );
+    run(&mut client, "DELETE FROM indexed WHERE id = 26");
+    let results = run(&mut client, "SELECT name FROM indexed WHERE id = 25");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("changed"));
+    let results = run(&mut client, "SELECT count(*) FROM indexed WHERE id = 26");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("0"));
+    let results = run(&mut client, "SELECT name FROM indexed WHERE id = 51");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("row-51"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn unique_index_reports_violations_and_survives_rollback() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE uniq (id int)");
+    run(&mut client, "INSERT INTO uniq VALUES (1)");
+    run(&mut client, "CREATE UNIQUE INDEX uniq_id ON uniq (id)");
+
+    let error = client
+        .simple_query("INSERT INTO uniq VALUES (1)")
+        .expect_err("duplicate key");
+    assert_eq!(error.sqlstate(), Some("23505"));
+    assert!(error.to_string().contains("uniq_id"), "{error}");
+
+    run(&mut client, "BEGIN");
+    let error = client
+        .simple_query("INSERT INTO uniq VALUES (1)")
+        .expect_err("duplicate key in transaction");
+    assert_eq!(error.sqlstate(), Some("23505"));
+    run(&mut client, "ROLLBACK");
+
+    let results = run(&mut client, "SELECT count(*) FROM uniq");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("1"));
+    run(&mut client, "INSERT INTO uniq VALUES (2)");
+    let results = run(&mut client, "SELECT count(*) FROM uniq");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("2"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn drop_and_duplicate_index_errors() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE dropped (id int)");
+    run(&mut client, "CREATE INDEX dropped_id ON dropped (id)");
+    let error = client
+        .simple_query("CREATE INDEX dropped_id ON dropped (id)")
+        .expect_err("duplicate index");
+    assert_eq!(error.sqlstate(), Some("42P07"));
+
+    run(&mut client, "DROP INDEX dropped_id");
+    let error = client
+        .simple_query("DROP INDEX dropped_id")
+        .expect_err("missing index");
+    assert_eq!(error.sqlstate(), Some("42704"));
+    let plan = explain_text(&mut client, "SELECT * FROM dropped WHERE id = 1");
+    assert!(!plan.contains("Index Scan"), "{plan}");
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn index_scan_matches_sequential_scan_on_both_ams() {
+    for access_method in ["heap", "rustycolumnar"] {
+        let cluster = Cluster::new();
+        let handle = start_server(&cluster);
+        let mut client = connect(&handle);
+        run(
+            &mut client,
+            &format!("SET default_table_access_method = '{access_method}'"),
+        );
+        run(&mut client, "CREATE TABLE compare (id int, name text)");
+        let values = (1..=30)
+            .map(|id| format!("({id}, 'name-{}')", id % 4))
+            .collect::<Vec<_>>()
+            .join(", ");
+        run(&mut client, &format!("INSERT INTO compare VALUES {values}"));
+
+        let sql = "SELECT id, name FROM compare WHERE id >= 10 AND id <= 20 ORDER BY id";
+        let sequential = run(&mut client, sql);
+        run(&mut client, "CREATE INDEX compare_id ON compare (id)");
+        let indexed = run(&mut client, sql);
+        assert_eq!(
+            sequential[0].rows, indexed[0].rows,
+            "index and sequential scans differ on {access_method}"
+        );
+
+        let plan = explain_text(&mut client, "SELECT name FROM compare WHERE id = 12");
+        assert!(plan.contains("Index"), "{access_method}: {plan}");
+
+        client.close().expect("clean termination");
+        handle.shutdown();
+        handle.wait();
+    }
+}
+
+#[test]
+fn index_survives_restart_and_copy() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    run(&mut client, "CREATE TABLE copied_index (id int, name text)");
+    run(
+        &mut client,
+        "CREATE UNIQUE INDEX copied_index_id ON copied_index (id)",
+    );
+    client
+        .copy_in("COPY copied_index FROM STDIN", b"1\tone\n2\ttwo\n")
+        .expect("copy in");
+    let plan = explain_text(&mut client, "SELECT name FROM copied_index WHERE id = 2");
+    assert!(plan.contains("copied_index_id"), "{plan}");
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let plan = explain_text(&mut client, "SELECT name FROM copied_index WHERE id = 2");
+    assert!(plan.contains("copied_index_id"), "{plan}");
+    let results = run(&mut client, "SELECT name FROM copied_index WHERE id = 2");
+    assert_eq!(value_at(&results, 0, 0).as_deref(), Some("two"));
+    let error = client
+        .simple_query("INSERT INTO copied_index VALUES (2, 'duplicate')")
+        .expect_err("duplicate key after restart");
+    assert_eq!(error.sqlstate(), Some("23505"));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
 #[test]
 fn concurrent_sessions_see_committed_rows_only() {
     let cluster = Cluster::new();

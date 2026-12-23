@@ -10,17 +10,20 @@ use std::time::Duration;
 
 use rusty_pgwire as pgwire;
 
-use crate::app::{App, AppServices, Credentials};
-use crate::auth::Pbkdf2Verifier;
+use crate::app::{App, AppServices};
 use crate::cancel::CancelFlag;
 use crate::cipher::AeadCipher;
 use crate::connector::{ConnectorConfig, DatabaseConnector, PgConnector};
 use crate::http::{Headers, Method, Query, Request, Response, Version, read_request};
 use crate::json::{self, Value};
+use crate::logging::RequestLog;
+use crate::metrics::Metrics;
 use crate::profiles::{InMemoryProfileStore, NewProfile, ProfileStore, SecretCipher};
 use crate::ratelimit::LoginRateLimiter;
 use crate::router::Router;
+use crate::tls::TlsSettings;
 use crate::ui::UiAssets;
+use crate::users::{Argon2Config, Argon2Hasher, Role};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -81,21 +84,34 @@ fn body_json(response: &Response) -> Value {
 }
 
 fn login(app: &App) -> (String, String) {
-    let response = send(
+    let response = login_as(app, "admin", "secret");
+    assert_eq!(response.status, 200, "login should succeed");
+    session_parts(&response)
+}
+
+fn login_as(app: &App, username: &str, password: &str) -> Response {
+    let body = Value::object([
+        ("username", Value::from(username)),
+        ("password", Value::from(password)),
+    ])
+    .to_json();
+    send(
         app,
         "POST",
         "/api/session",
         &[("Content-Type", "application/json")],
-        r#"{"username":"admin","password":"secret"}"#,
-    );
-    assert_eq!(response.status, 200, "login should succeed");
-    let cookie = header(&response, "Set-Cookie")
+        &body,
+    )
+}
+
+fn session_parts(response: &Response) -> (String, String) {
+    let cookie = header(response, "Set-Cookie")
         .expect("session cookie")
         .split(';')
         .next()
         .expect("cookie pair")
         .to_owned();
-    let csrf = body_json(&response)
+    let csrf = body_json(response)
         .get("csrf_token")
         .and_then(Value::as_str)
         .expect("csrf token")
@@ -188,6 +204,26 @@ fn embedded_app() -> App {
     let mut services = AppServices::new();
     services.ui = Arc::new(UiAssets::embedded());
     App::with_services(services)
+}
+
+fn app_with_tls() -> App {
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::embedded());
+    services.metrics = Arc::new(Metrics::new());
+    services.tls = TlsSettings {
+        cert_file: None,
+        key_file: None,
+        enabled: true,
+    };
+    App::with_services(services)
+}
+
+fn app_with_metrics() -> (App, Arc<Metrics>) {
+    let metrics = Arc::new(Metrics::new());
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::embedded());
+    services.metrics = Arc::clone(&metrics);
+    (App::with_services(services), metrics)
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +362,88 @@ fn test_server(app: &App, cookie: &str, csrf: &str, id: &str) -> Response {
             ("X-CSRF-Token", csrf),
         ],
         "{}",
+    )
+}
+
+fn create_user_api(
+    app: &App,
+    cookie: &str,
+    csrf: &str,
+    name: &str,
+    password: &str,
+    role: &str,
+    enabled: bool,
+) -> Response {
+    let body = Value::object([
+        ("name", Value::from(name)),
+        ("password", Value::from(password)),
+        ("role", Value::from(role)),
+        ("enabled", Value::from(enabled)),
+    ])
+    .to_json();
+    send(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        &body,
+    )
+}
+
+fn user_id(app: &App, name: &str) -> u64 {
+    app.services()
+        .users
+        .find_by_name(name)
+        .unwrap_or_else(|| panic!("user {name}"))
+        .id()
+}
+
+fn change_role_api(app: &App, cookie: &str, csrf: &str, id: u64, role: &str) -> Response {
+    let body = Value::object([("role", Value::from(role))]).to_json();
+    send(
+        app,
+        "POST",
+        &format!("/api/users/{id}/role"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        &body,
+    )
+}
+
+fn set_enabled_api(app: &App, cookie: &str, csrf: &str, id: u64, enabled: bool) -> Response {
+    let body = Value::object([("enabled", Value::from(enabled))]).to_json();
+    send(
+        app,
+        "POST",
+        &format!("/api/users/{id}/enabled"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        &body,
+    )
+}
+
+fn change_password_api(app: &App, cookie: &str, csrf: &str, id: u64, password: &str) -> Response {
+    let body = Value::object([("password", Value::from(password))]).to_json();
+    send(
+        app,
+        "POST",
+        &format!("/api/users/{id}/password"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", cookie),
+            ("X-CSRF-Token", csrf),
+        ],
+        &body,
     )
 }
 
@@ -1192,25 +1310,21 @@ fn logout_invalidates_the_session() {
 }
 
 #[test]
-fn login_with_configured_credentials_checks_the_hash() {
-    use crate::app::Credentials;
-    use crate::auth::{PasswordVerifier, Pbkdf2Verifier};
-
-    let verifier = Pbkdf2Verifier::new(1_000);
-    let hash = verifier.hash("s3cret", b"salty-salt");
-    let mut services = AppServices::new();
-    services.verifier = Arc::new(verifier.clone());
-    services.credentials = Some(Credentials::new("admin", hash));
-    let app = App::with_services(services);
-
+fn argon2id_login_success_and_wrong_password() {
+    let app = App::new();
     let good = send(
         &app,
         "POST",
         "/api/session",
         &[("Content-Type", "application/json")],
-        r#"{"username":"admin","password":"s3cret"}"#,
+        r#"{"username":"admin","password":"secret"}"#,
     );
     assert_eq!(good.status, 200);
+    let value = body_json(&good);
+    let user = value.get("user").expect("user");
+    assert_eq!(user.get("name").and_then(Value::as_str), Some("admin"));
+    assert_eq!(user.get("role").and_then(Value::as_str), Some("admin"));
+    assert!(user.get("password_hash").is_none());
     let bad = send(
         &app,
         "POST",
@@ -1219,10 +1333,6 @@ fn login_with_configured_credentials_checks_the_hash() {
         r#"{"username":"admin","password":"wrong"}"#,
     );
     assert_eq!(bad.status, 401);
-
-    // The verifier is still exercised directly for the constant-time compare.
-    let encoded = verifier.hash("pw", b"salt");
-    assert!(PasswordVerifier::verify(&verifier, "pw", &encoded));
 }
 
 #[test]
@@ -1600,6 +1710,7 @@ fn cancelled_query_returns_sqlstate_57014() {
             database: "postgres".to_owned(),
             password: None,
             read_only: true,
+            owner_id: 0,
         })
         .expect("profile");
     let connector = PgConnector::new(cipher, ConnectorConfig::default());
@@ -1616,9 +1727,6 @@ fn cancelled_query_returns_sqlstate_57014() {
 #[test]
 fn login_rate_limit_and_audit() {
     let mut services = AppServices::new();
-    let verifier = Pbkdf2Verifier::new(100);
-    services.credentials = Some(Credentials::new("admin", verifier.hash("right", b"salt")));
-    services.verifier = Arc::new(verifier);
     services.login_limiter = Arc::new(LoginRateLimiter::new(2, Duration::from_secs(60)));
     let app = App::with_services(services);
 
@@ -1651,6 +1759,676 @@ fn login_rate_limit_and_audit() {
             .all(|entry| entry.reason == "invalid credentials")
     );
     assert!(!format!("{audit:?}").contains("wrong"));
+}
+
+// ---------------------------------------------------------------------------
+// TLS headers, metrics, readiness and panic isolation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tls_mode_sets_hsts_and_secure_cookie() {
+    let app = app_with_tls();
+    let health = send(&app, "GET", "/api/health", &[], "");
+    assert_eq!(
+        header(&health, "Strict-Transport-Security"),
+        Some(crate::middleware::HSTS)
+    );
+    let login = send(
+        &app,
+        "POST",
+        "/api/session",
+        &[("Content-Type", "application/json")],
+        r#"{"username":"admin","password":"secret"}"#,
+    );
+    assert_eq!(login.status, 200);
+    let cookie = header(&login, "Set-Cookie").expect("cookie");
+    assert!(cookie.contains("Secure"), "{cookie}");
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+}
+
+#[test]
+fn tls_headers_are_absent_in_plain_http() {
+    let app = embedded_app();
+    let health = send(&app, "GET", "/api/health", &[], "");
+    assert!(header(&health, "Strict-Transport-Security").is_none());
+    let login = send(
+        &app,
+        "POST",
+        "/api/session",
+        &[("Content-Type", "application/json")],
+        r#"{"username":"admin","password":"secret"}"#,
+    );
+    let cookie = header(&login, "Set-Cookie").expect("cookie");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+}
+
+#[test]
+fn metrics_endpoint_is_session_protected_and_prometheus_formatted() {
+    let (app, metrics) = app_with_metrics();
+    let unauthenticated = send(&app, "GET", "/metrics", &[], "");
+    assert_eq!(unauthenticated.status, 401);
+
+    let (cookie, _csrf) = login(&app);
+    metrics.record_query_error(Some("42P01"));
+    let response = send(&app, "GET", "/metrics", &[("Cookie", &cookie)], "");
+    assert_eq!(response.status, 200);
+    assert!(
+        header(&response, "Content-Type")
+            .expect("content type")
+            .starts_with("text/plain")
+    );
+    let text = String::from_utf8(response.body).expect("utf8");
+    assert!(text.contains("pgadmin_http_requests_total"));
+    assert!(text.contains("pgadmin_http_request_duration_seconds_bucket"));
+    assert!(text.contains("pgadmin_sessions_active 1"));
+    assert!(text.contains("pgadmin_query_errors_total{sqlstate_class=\"42\"} 1"));
+}
+
+#[test]
+fn readiness_endpoint_reports_store_status() {
+    let app = App::new();
+    let response = send(&app, "GET", "/api/ready", &[], "");
+    assert_eq!(response.status, 200);
+    let value = body_json(&response);
+    assert_eq!(value.get("ready"), Some(&Value::Bool(true)));
+    assert_eq!(
+        value.get("database").and_then(Value::as_str),
+        Some("not_checked")
+    );
+    assert_eq!(value.get("profiles").and_then(Value::as_u64), Some(0));
+}
+
+#[test]
+fn readiness_failure_path_returns_503() {
+    let port = closed_port();
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let created = create_server_at(&app, &cookie, &csrf, "Down", port, None, true);
+    let id = profile_id(&created);
+    let response = send(&app, "GET", &format!("/api/ready?profile_id={id}"), &[], "");
+    assert_eq!(response.status, 503);
+    let value = body_json(&response);
+    assert_eq!(value.get("ready"), Some(&Value::Bool(false)));
+    assert!(
+        value
+            .get("error")
+            .and_then(Value::as_str)
+            .expect("error")
+            .contains("could not connect")
+    );
+}
+
+#[test]
+fn readiness_unknown_profile_is_404() {
+    let app = App::new();
+    let response = send(&app, "GET", "/api/ready?profile_id=999", &[], "");
+    assert_eq!(response.status, 404);
+    let invalid = send(&app, "GET", "/api/ready?profile_id=nope", &[], "");
+    assert_eq!(invalid.status, 400);
+}
+
+#[test]
+fn panic_in_handler_returns_500_and_app_keeps_serving() {
+    let mut app = App::new();
+    app.add_route_for_test(Method::Get, "/panic", |_, _| panic!("boom with secret"));
+    let response = send(&app, "GET", "/panic", &[], "");
+    assert_eq!(response.status, 500);
+    let text = String::from_utf8(response.body).expect("utf8");
+    assert!(!text.contains("boom"), "{text}");
+    assert!(text.contains("internal server error"), "{text}");
+    let health = send(&app, "GET", "/api/health", &[], "");
+    assert_eq!(health.status, 200);
+}
+
+#[test]
+fn app_writes_structured_request_log() {
+    let (log, buffer) = RequestLog::buffer();
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::embedded());
+    services.request_log = Arc::new(log);
+    let app = App::with_services(services);
+
+    let response = send(&app, "GET", "/api/health?token=query-secret", &[], "");
+    assert_eq!(response.status, 200);
+    let text = String::from_utf8(buffer.lock().expect("buffer").clone()).expect("utf8");
+    assert!(text.contains("\"path\":\"/api/health\""), "{text}");
+    assert!(!text.contains("query-secret"), "{text}");
+    assert!(text.contains("\"status\":200"), "{text}");
+    assert!(text.contains("\"request_id\":\""), "{text}");
+    assert!(text.ends_with('\n'));
+}
+
+#[test]
+fn login_failure_increments_the_metric() {
+    let metrics = Arc::new(Metrics::new());
+    let mut services = AppServices::new();
+    services.ui = Arc::new(UiAssets::embedded());
+    services.metrics = Arc::clone(&metrics);
+    services.login_limiter = Arc::new(LoginRateLimiter::new(10, Duration::from_secs(60)));
+    let app = App::with_services(services);
+
+    let response = send(
+        &app,
+        "POST",
+        "/api/session",
+        &[("Content-Type", "application/json")],
+        r#"{"username":"admin","password":"wrong"}"#,
+    );
+    assert_eq!(response.status, 401);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("pgadmin_login_failures_total 1")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-user administration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bootstrap_admin_exists_and_never_exposes_its_hash() {
+    let app = App::new();
+    let users = app.services().users.list();
+    assert_eq!(users.len(), 1);
+    let admin = &users[0];
+    assert_eq!(admin.name(), "admin");
+    assert_eq!(admin.role(), Role::Admin);
+    assert!(admin.enabled());
+    assert!(admin.created_at() > 0);
+    assert!(admin.password_hash().starts_with("$argon2id$"));
+    let json = admin.to_json().to_json();
+    assert!(!json.contains("password_hash"));
+    assert!(!json.contains("$argon2id$"));
+}
+
+#[test]
+fn disabled_user_cannot_login() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let created = create_user_api(&app, &cookie, &csrf, "viewer", "pw", "viewer", false);
+    assert_eq!(created.status, 201, "{:?}", body_json(&created));
+    assert_eq!(login_as(&app, "viewer", "pw").status, 401);
+
+    let id = user_id(&app, "viewer");
+    let enabled = set_enabled_api(&app, &cookie, &csrf, id, true);
+    assert_eq!(enabled.status, 200);
+    assert_eq!(login_as(&app, "viewer", "pw").status, 200);
+}
+
+#[test]
+fn role_authorization_matrix() {
+    let app = App::new();
+    let (admin_cookie, admin_csrf) = login(&app);
+    assert_eq!(
+        create_user_api(
+            &app,
+            &admin_cookie,
+            &admin_csrf,
+            "operator",
+            "pw",
+            "operator",
+            true
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        create_user_api(
+            &app,
+            &admin_cookie,
+            &admin_csrf,
+            "viewer",
+            "pw",
+            "viewer",
+            true
+        )
+        .status,
+        201
+    );
+    let (operator_cookie, operator_csrf) = session_parts(&login_as(&app, "operator", "pw"));
+    let (viewer_cookie, viewer_csrf) = session_parts(&login_as(&app, "viewer", "pw"));
+
+    // Viewer: read-only.
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/servers",
+            &[("Cookie", &viewer_cookie)],
+            ""
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        send(&app, "GET", "/metrics", &[("Cookie", &viewer_cookie)], "").status,
+        200
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/query",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &viewer_cookie),
+                ("X-CSRF-Token", &viewer_csrf)
+            ],
+            r#"{"profile_id":"1","sql":"SELECT 1"}"#
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        create_server(&app, &viewer_cookie, &viewer_csrf, "viewer-profile", None).status,
+        403
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/users", &[("Cookie", &viewer_cookie)], "").status,
+        403
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/audit", &[("Cookie", &viewer_cookie)], "").status,
+        403
+    );
+
+    // Operator: queries and profiles, but no user administration.
+    let unknown = send(
+        &app,
+        "POST",
+        "/api/query",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &operator_cookie),
+            ("X-CSRF-Token", &operator_csrf),
+        ],
+        r#"{"profile_id":"999","sql":"SELECT 1"}"#,
+    );
+    assert_eq!(unknown.status, 404, "authorization passed, lookup failed");
+    assert_eq!(
+        create_server(&app, &operator_cookie, &operator_csrf, "op-profile", None).status,
+        201
+    );
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/users",
+            &[("Cookie", &operator_cookie)],
+            ""
+        )
+        .status,
+        403
+    );
+
+    // Admin: everything.
+    assert_eq!(
+        send(&app, "GET", "/api/users", &[("Cookie", &admin_cookie)], "").status,
+        200
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/audit", &[("Cookie", &admin_cookie)], "").status,
+        200
+    );
+
+    // Unauthenticated.
+    assert_eq!(send(&app, "GET", "/api/servers", &[], "").status, 401);
+    assert_eq!(send(&app, "GET", "/api/health", &[], "").status, 200);
+}
+
+#[test]
+fn last_admin_cannot_be_demoted_or_disabled() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let id = user_id(&app, "admin");
+    assert_eq!(
+        change_role_api(&app, &cookie, &csrf, id, "viewer").status,
+        409
+    );
+    assert_eq!(set_enabled_api(&app, &cookie, &csrf, id, false).status, 409);
+    assert_eq!(app.services().users.enabled_admin_count(), 1);
+}
+
+#[test]
+fn self_deletion_is_rejected() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let id = user_id(&app, "admin");
+    let response = send(
+        &app,
+        "DELETE",
+        &format!("/api/users/{id}"),
+        &[("Cookie", &cookie), ("X-CSRF-Token", &csrf)],
+        "",
+    );
+    assert_eq!(response.status, 400);
+    assert!(app.services().users.get(id).is_some());
+}
+
+#[test]
+fn sessions_invalidate_on_password_role_and_disable() {
+    let app = App::new();
+    let (admin_cookie, admin_csrf) = login(&app);
+    for name in ["one", "two", "three"] {
+        assert_eq!(
+            create_user_api(
+                &app,
+                &admin_cookie,
+                &admin_csrf,
+                name,
+                "pw",
+                "operator",
+                true
+            )
+            .status,
+            201
+        );
+    }
+    let (one_cookie, _) = session_parts(&login_as(&app, "one", "pw"));
+    let (two_cookie, _) = session_parts(&login_as(&app, "two", "pw"));
+    let (three_cookie, _) = session_parts(&login_as(&app, "three", "pw"));
+
+    let one = user_id(&app, "one");
+    let two = user_id(&app, "two");
+    let three = user_id(&app, "three");
+    assert_eq!(
+        change_password_api(&app, &admin_cookie, &admin_csrf, one, "new").status,
+        204
+    );
+    assert_eq!(
+        change_role_api(&app, &admin_cookie, &admin_csrf, two, "viewer").status,
+        200
+    );
+    assert_eq!(
+        set_enabled_api(&app, &admin_cookie, &admin_csrf, three, false).status,
+        200
+    );
+
+    for cookie in [&one_cookie, &two_cookie, &three_cookie] {
+        assert_eq!(
+            send(&app, "GET", "/api/servers", &[("Cookie", cookie)], "").status,
+            401
+        );
+    }
+    assert_eq!(
+        set_enabled_api(&app, &admin_cookie, &admin_csrf, three, true).status,
+        200
+    );
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/servers",
+            &[("Cookie", &three_cookie)],
+            ""
+        )
+        .status,
+        401,
+        "re-enabling does not revive old sessions"
+    );
+}
+
+#[test]
+fn profile_ownership_isolation() {
+    let app = App::new();
+    let (admin_cookie, admin_csrf) = login(&app);
+    for name in ["op1", "op2"] {
+        assert_eq!(
+            create_user_api(
+                &app,
+                &admin_cookie,
+                &admin_csrf,
+                name,
+                "pw",
+                "operator",
+                true
+            )
+            .status,
+            201
+        );
+    }
+    assert_eq!(
+        create_user_api(
+            &app,
+            &admin_cookie,
+            &admin_csrf,
+            "viewer",
+            "pw",
+            "viewer",
+            true
+        )
+        .status,
+        201
+    );
+    let (op1_cookie, op1_csrf) = session_parts(&login_as(&app, "op1", "pw"));
+    let (op2_cookie, op2_csrf) = session_parts(&login_as(&app, "op2", "pw"));
+    let (viewer_cookie, _) = session_parts(&login_as(&app, "viewer", "pw"));
+
+    let created = create_server(&app, &op1_cookie, &op1_csrf, "private", None);
+    assert_eq!(created.status, 201);
+    let id = profile_id(&created);
+
+    let op2_list = send(&app, "GET", "/api/servers", &[("Cookie", &op2_cookie)], "");
+    assert!(array(body_json(&op2_list).get("servers").expect("servers")).is_empty());
+    let viewer_list = send(
+        &app,
+        "GET",
+        "/api/servers",
+        &[("Cookie", &viewer_cookie)],
+        "",
+    );
+    assert_eq!(viewer_list.status, 200);
+    assert!(array(body_json(&viewer_list).get("servers").expect("servers")).is_empty());
+
+    assert_eq!(
+        update_server(
+            &app,
+            &op2_cookie,
+            &op2_csrf,
+            &id,
+            r#"{"name":"stolen","host":"h","user":"u","database":"d"}"#
+        )
+        .status,
+        403
+    );
+    assert_eq!(delete_server(&app, &op2_cookie, &op2_csrf, &id).status, 403);
+    assert_eq!(test_server(&app, &op2_cookie, &op2_csrf, &id).status, 403);
+    assert_eq!(
+        run_query(&app, &op2_cookie, &op2_csrf, &id, "SELECT 1").status,
+        403
+    );
+
+    let op1_list = send(&app, "GET", "/api/servers", &[("Cookie", &op1_cookie)], "");
+    assert_eq!(
+        array(body_json(&op1_list).get("servers").expect("servers")).len(),
+        1
+    );
+    let admin_list = send(
+        &app,
+        "GET",
+        "/api/servers",
+        &[("Cookie", &admin_cookie)],
+        "",
+    );
+    assert_eq!(
+        array(body_json(&admin_list).get("servers").expect("servers")).len(),
+        1
+    );
+}
+
+#[test]
+fn audit_log_records_actions_and_paginates() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    assert_eq!(login_as(&app, "admin", "wrong").status, 401);
+    assert_eq!(
+        create_user_api(&app, &cookie, &csrf, "operator", "pw", "operator", true).status,
+        201
+    );
+    let created = create_server_at(&app, &cookie, &csrf, "audited", closed_port(), None, true);
+    let id = profile_id(&created);
+    let _ = run_query(&app, &cookie, &csrf, &id, "SELECT 'audit-secret'");
+
+    let actions: Vec<String> = app
+        .services()
+        .audit
+        .page(0, 100)
+        .0
+        .iter()
+        .map(|e| e.action.clone())
+        .collect();
+    for expected in ["login", "user.create", "profile.create", "query.submit"] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "{actions:?}"
+        );
+    }
+    let audit_text = format!("{:?}", app.services().audit.page(0, 100).0);
+    assert!(!audit_text.contains("audit-secret"));
+    assert_eq!(app.services().login_audit.len(), 1);
+
+    let response = send(
+        &app,
+        "GET",
+        "/api/audit?limit=2",
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(response.status, 200);
+    let value = body_json(&response);
+    assert_eq!(array(value.get("entries").expect("entries")).len(), 2);
+    assert!(value.get("total").and_then(Value::as_u64).expect("total") >= 5);
+    assert_eq!(value.get("limit").and_then(Value::as_u64), Some(2));
+}
+
+#[test]
+fn password_hash_upgrades_on_login() {
+    let app = App::new();
+    let id = user_id(&app, "admin");
+    let old = Argon2Hasher::new(Argon2Config {
+        memory_kib: 32,
+        iterations: 1,
+        parallelism: 1,
+        output_len: 32,
+    });
+    let old_hash = old.hash_password("secret").expect("old hash");
+    assert!(app.services().users.needs_rehash(&old_hash));
+    app.services()
+        .users
+        .set_password_hash(id, &old_hash, false)
+        .expect("store old hash");
+
+    assert_eq!(login_as(&app, "admin", "secret").status, 200);
+    let current = app.services().users.get(id).expect("user");
+    assert_ne!(current.password_hash(), old_hash);
+    assert!(!app.services().users.needs_rehash(current.password_hash()));
+}
+
+#[test]
+fn self_password_change_invalidates_only_that_session() {
+    let app = App::new();
+    let (admin_cookie, admin_csrf) = login(&app);
+    assert_eq!(
+        create_user_api(
+            &app,
+            &admin_cookie,
+            &admin_csrf,
+            "viewer",
+            "old",
+            "viewer",
+            true
+        )
+        .status,
+        201
+    );
+    let (viewer_cookie, viewer_csrf) = session_parts(&login_as(&app, "viewer", "old"));
+    let viewer = user_id(&app, "viewer");
+    let admin = user_id(&app, "admin");
+
+    assert_eq!(
+        change_password_api(&app, &viewer_cookie, &viewer_csrf, admin, "x").status,
+        403
+    );
+    assert_eq!(
+        change_password_api(&app, &viewer_cookie, &viewer_csrf, viewer, "new").status,
+        204
+    );
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/servers",
+            &[("Cookie", &viewer_cookie)],
+            ""
+        )
+        .status,
+        401
+    );
+    assert_eq!(login_as(&app, "viewer", "new").status, 200);
+}
+
+#[test]
+fn user_crud_lifecycle() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    let created = create_user_api(&app, &cookie, &csrf, "temp", "pw", "operator", true);
+    assert_eq!(created.status, 201);
+    let text = String::from_utf8(created.body.clone()).expect("utf8");
+    assert!(!text.contains("password_hash"));
+    let id = user_id(&app, "temp");
+
+    let renamed = send(
+        &app,
+        "PUT",
+        &format!("/api/users/{id}"),
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &csrf),
+        ],
+        r#"{"name":"renamed"}"#,
+    );
+    assert_eq!(renamed.status, 200);
+    assert_eq!(
+        body_json(&renamed).get("name").and_then(Value::as_str),
+        Some("renamed")
+    );
+
+    assert_eq!(
+        change_role_api(&app, &cookie, &csrf, id, "viewer").status,
+        200
+    );
+    assert_eq!(set_enabled_api(&app, &cookie, &csrf, id, false).status, 200);
+    assert_eq!(
+        change_password_api(&app, &cookie, &csrf, id, "new").status,
+        204
+    );
+
+    let deleted = send(
+        &app,
+        "DELETE",
+        &format!("/api/users/{id}"),
+        &[("Cookie", &cookie), ("X-CSRF-Token", &csrf)],
+        "",
+    );
+    assert_eq!(deleted.status, 204);
+    assert!(app.services().users.get(id).is_none());
+}
+
+#[test]
+fn duplicate_user_names_are_rejected() {
+    let app = App::new();
+    let (cookie, csrf) = login(&app);
+    assert_eq!(
+        create_user_api(&app, &cookie, &csrf, "dup", "pw", "viewer", true).status,
+        201
+    );
+    assert_eq!(
+        create_user_api(&app, &cookie, &csrf, "DUP", "pw", "viewer", true).status,
+        409
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1714,6 +2492,7 @@ fn queries_a_reference_postgres() {
             database,
             password,
             read_only: true,
+            owner_id: 0,
         })
         .expect("profile");
     let connector = PgConnector::new(cipher, ConnectorConfig::default());

@@ -15,7 +15,7 @@
 //!   [`rusty_types::Datum`] types.
 //! * [`AggregateState`] is the init/accumulate/finalize state machine behind
 //!   `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
-//!   `string_agg` and `jsonb_agg`.
+//!   `string_agg`, `jsonb_agg`, `array_agg` and `range_agg`.
 //! * [`FuncError`] reports failures with PostgreSQL-style messages and
 //!   SQLSTATE codes.
 //!
@@ -25,7 +25,10 @@
 //! and field extraction. Pattern matching (`LIKE`, `ILIKE`, `SIMILAR TO` and
 //! the POSIX regex operators) is backed by `rusty_regex` and `rusty_encoding`,
 //! encoding conversion and case folding by `rusty_encoding`, and JSONB
-//! operators by `rusty_types`.
+//! operators by `rusty_types`. Range and multirange constructors, accessors
+//! and operators, UUID generation and comparison, network address functions,
+//! array manipulation, text search, money arithmetic and XML validation are
+//! built on `rusty_types`' value types.
 //!
 //! ## Example
 //!
@@ -43,20 +46,31 @@
 //! ## Limitations
 //!
 //! Window functions are recognized but not executed, and set-returning
-//! functions such as `regexp_matches` cannot be represented: `regexp_matches`
-//! returns [`FuncError::Unsupported`], while the JSONB set-returning functions
-//! return their whole result as one array. `numeric` division keeps a fixed
-//! 16-digit scale rather than PostgreSQL's weight-dependent scale, and `age`
-//! approximates calendar borrowing instead of reproducing every edge case of
-//! PostgreSQL's `timestamp_age`. Global `regexp_replace` searches the
-//! remaining suffix, so `^` anchors apply to each suffix rather than only to
-//! the start of the input.
+//! functions cannot be represented: `regexp_matches` returns
+//! [`FuncError::Unsupported`], while the JSONB and array set-returning
+//! functions return their whole result as one array. `age` approximates
+//! calendar borrowing instead of reproducing every edge case of PostgreSQL's
+//! `timestamp_age`. Global `regexp_replace` searches the remaining suffix, so
+//! `^` anchors apply to each suffix rather than only to the start of the
+//! input. Range operators are registered within one family: a range and a
+//! multirange cannot be mixed in one operator call. Arrays carry no dimension
+//! metadata, so lower bounds are always 1 and multidimensional bounds come
+//! from nesting alone; `pg_typeof` infers an array's element type from its
+//! first non-null element. `array_fill` is unsupported, `macaddr8` is
+//! unsupported, `quote_ident` does not consult PostgreSQL's keyword list, and
+//! `to_char` implements a basic template subset. Text-search configuration
+//! names are accepted but dictionaries and stopwords are not applied, and
+//! `ts_headline`, `xmlconcat`, `xpath` and `cash_words` report
+//! [`FuncError::Unsupported`]. XML content well-formedness is checked by
+//! wrapping the text in a synthetic root element. Numeric division still works
+//! on the `i128` fast path, so operands outside its range report overflow.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod aggregate;
 mod arithmetic;
+mod array;
 mod builtins;
 mod cast;
 mod codec;
@@ -66,11 +80,18 @@ mod encoding;
 mod error;
 mod function;
 mod jsonb;
+mod misc;
+mod money;
+mod network;
 mod numeric_ops;
 mod oid_names;
 mod pattern;
+mod range;
 mod registry;
 mod text;
+mod textsearch;
+mod uuid;
+mod xml;
 
 pub use aggregate::{AggregateKind, AggregateState};
 pub use cast::cast;

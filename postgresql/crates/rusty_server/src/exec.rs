@@ -179,6 +179,9 @@ fn eval_literal(literal: &Literal) -> Result<Value, DbError> {
         Literal::Null => Ok(Value::null(oid::OID_TEXT)),
         Literal::Boolean(value) => Ok(Value::from_datum(Datum::Bool(*value))),
         Literal::String(value) => Ok(text(value.clone())),
+        Literal::BitString(_) | Literal::HexString(_) => Err(DbError::feature_not_supported(
+            "bit-string and hexadecimal literals",
+        )),
         Literal::Number(text) => {
             if let Ok(value) = text.parse::<i32>() {
                 return Ok(Value::from_datum(Datum::Int4(value)));

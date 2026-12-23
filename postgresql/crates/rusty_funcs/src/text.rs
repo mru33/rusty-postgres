@@ -78,6 +78,25 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         starts_with,
     )?;
+    scalar(registry, "chr", &[OID_INT4], OID_TEXT, true, chr)?;
+    scalar(registry, "ascii", text, OID_INT4, true, ascii)?;
+    scalar(registry, "quote_ident", text, OID_TEXT, true, quote_ident)?;
+    scalar(
+        registry,
+        "quote_literal",
+        text,
+        OID_TEXT,
+        true,
+        quote_literal,
+    )?;
+    scalar(
+        registry,
+        "quote_nullable",
+        text,
+        OID_TEXT,
+        false,
+        quote_nullable,
+    )?;
     Ok(())
 }
 
@@ -288,7 +307,8 @@ fn concat(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `concat_ws(separator, any, ...)`, skipping `NULL` values.
 ///
-/// A `NULL` separator makes the whole result `NULL`.
+/// A `NULL` separator makes the whole result `NULL`. Array arguments are
+/// flattened into their elements.
 fn concat_ws(args: &[Datum]) -> Result<Datum, FuncError> {
     let separator = match args.first() {
         Some(Datum::Null) | None => return Ok(Datum::Null),
@@ -298,16 +318,27 @@ fn concat_ws(args: &[Datum]) -> Result<Datum, FuncError> {
     let mut result = String::new();
     let mut wrote = false;
     for value in &args[1..] {
-        if value.is_null() {
-            continue;
-        }
-        if wrote {
-            result.push_str(separator);
-        }
-        result.push_str(&value.to_string());
-        wrote = true;
+        push_concat_ws(value, separator, &mut result, &mut wrote);
     }
     Ok(Datum::Text(result))
+}
+
+/// Appends one `concat_ws` argument, flattening arrays.
+fn push_concat_ws(value: &Datum, separator: &str, result: &mut String, wrote: &mut bool) {
+    if value.is_null() {
+        return;
+    }
+    if let Datum::Array(items) = value {
+        for item in items {
+            push_concat_ws(item, separator, result, wrote);
+        }
+        return;
+    }
+    if *wrote {
+        result.push_str(separator);
+    }
+    result.push_str(&value.to_string());
+    *wrote = true;
 }
 
 /// `position(substring, string)`, 1-based, 0 when not found.
@@ -443,4 +474,83 @@ fn starts_with(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(
         text_arg(args, 0)?.starts_with(text_arg(args, 1)?),
     ))
+}
+
+/// `chr(code)`.
+fn chr(args: &[Datum]) -> Result<Datum, FuncError> {
+    let code = int_arg(args, 0)?;
+    if code == 0 {
+        return Err(FuncError::InvalidArgument(
+            "null character not permitted".into(),
+        ));
+    }
+    let code = u32::try_from(code).map_err(|_| {
+        FuncError::InvalidArgument(format!(
+            "requested character too large for encoding: {code}"
+        ))
+    })?;
+    let character = char::from_u32(code).ok_or_else(|| {
+        FuncError::InvalidArgument(format!(
+            "requested character too large for encoding: {code}"
+        ))
+    })?;
+    Ok(Datum::Text(character.to_string()))
+}
+
+/// `ascii(text)`.
+fn ascii(args: &[Datum]) -> Result<Datum, FuncError> {
+    let code = text_arg(args, 0)?
+        .chars()
+        .next()
+        .map_or(0, |character| character as i32);
+    Ok(Datum::Int4(code))
+}
+
+/// `quote_ident(text)`.
+fn quote_ident(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(quote_identifier(text_arg(args, 0)?)))
+}
+
+/// Quotes an identifier only when PostgreSQL would.
+pub(crate) fn quote_identifier(text: &str) -> String {
+    let safe = !text.is_empty()
+        && text
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_lowercase() || character == '_')
+        && text.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '_'
+                || character == '$'
+        });
+    if safe {
+        text.to_owned()
+    } else {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    }
+}
+
+/// `quote_literal(text)`.
+fn quote_literal(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(quote_literal_text(text_arg(args, 0)?)))
+}
+
+/// Quotes a string literal the way PostgreSQL does.
+pub(crate) fn quote_literal_text(text: &str) -> String {
+    if text.contains('\\') {
+        let escaped = text.replace('\\', "\\\\").replace('\'', "''");
+        format!("E'{escaped}'")
+    } else {
+        format!("'{}'", text.replace('\'', "''"))
+    }
+}
+
+/// `quote_nullable(text)`.
+fn quote_nullable(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(match args.first() {
+        Some(Datum::Null) | None => Datum::Text("NULL".to_owned()),
+        Some(Datum::Text(text)) => Datum::Text(quote_literal_text(text)),
+        Some(other) => return Err(wrong_type("text", Some(other))),
+    })
 }

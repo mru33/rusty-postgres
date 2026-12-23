@@ -1070,6 +1070,6 @@ pub(crate) fn compile(
         output: None,
         position: 0,
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("window aggregate", compiler.work_mem()),
+        memory: compiler.memory_account("window aggregate", compiler.work_mem()),
     }))
 }

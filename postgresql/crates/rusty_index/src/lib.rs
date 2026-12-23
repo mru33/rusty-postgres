@@ -1,12 +1,13 @@
 //! Index access methods for Rusty PostgreSQL.
 //!
-//! Five access methods share the [`IndexAm`] surface:
+//! Six access methods share the [`IndexAm`] surface:
 //!
 //! * [`BTreeIndex`] - an ordered, page-split B-tree.
 //! * [`HashIndex`] - a bucketed hash table that grows by bucket doubling.
 //! * [`BrinIndex`] - block-range summaries with a revmap and recheck scans.
 //! * [`GinIndex`] - an inverted index with posting lists and a pending list.
 //! * [`GistIndex`] - an extensible search tree parameterised by an opclass.
+//! * [`SpGistIndex`] - a space-partitioned quadtree.
 //!
 //! This crate implements a disk-backed B-tree over byte-encoded keys. It is
 //! deliberately byte-oriented: keys are opaque `&[u8]` values ordered by a
@@ -59,6 +60,7 @@
 #![deny(missing_docs)]
 
 mod am;
+mod amcheck;
 mod brin;
 mod error;
 mod gin;
@@ -68,6 +70,8 @@ mod hash;
 mod index;
 mod key;
 mod layout;
+mod pageinspect;
+mod spgist;
 mod store;
 mod tid;
 
@@ -77,6 +81,7 @@ mod am_tests;
 mod tests;
 
 pub use am::{IndexAm, IndexKind};
+pub use amcheck::{CheckError, CheckReport};
 pub use brin::{
     BrinIndex, BrinRange, BrinRecheck, BrinScan, DEFAULT_PAGES_PER_RANGE, RangeSummary,
 };
@@ -87,4 +92,12 @@ pub use gist::{GistIndex, GistMatch, OpClass, RangeKey, RangeOp, RangeOpClass, r
 pub use hash::HashIndex;
 pub use index::{BTreeIndex, MAX_KEY_SIZE, RangeIter};
 pub use key::{KeyComparator, OrdComparator};
+pub use pageinspect::{
+    FLAG_BUCKET, FLAG_DIRECTORY, FLAG_FREE, FLAG_INTERNAL, FLAG_LEAF, FLAG_OVERFLOW, FLAG_PENDING,
+    FLAG_POSTING, FLAG_SUMMARY, IndexItem, IndexStat, PageHeaderInfo, PageInspect,
+};
+pub use spgist::{
+    PointBoxKey, PointBoxOpClass, SpGistIndex, SpGistKey, SpGistMatch, SpGistOp, SpGistOpClass,
+    SpGistSplit, spgist_query,
+};
 pub use tid::Tid;

@@ -5,15 +5,16 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rusty_funcs::Registry;
-use rusty_sql::ast::ExprKind;
+use rusty_sql::ast::{Expr, ExprKind};
 use rusty_sql::lexer::{Punct, Token, TokenKind, lex};
 use rusty_sql::span::Span;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_INT4, OID_INVALID, OID_TEXT};
 
 use crate::ast::{
-    AliasTarget, Block, Condition, DeclType, DiagnosticItem, ExceptionHandler, FetchDirection,
-    IntoClause, Query, RaiseLevel, RaiseOptionKind, SqlStmt, Stmt, Target, TransactionKind,
+    AliasTarget, Block, Condition, CursorParam, DeclType, DiagnosticItem, ExceptionHandler,
+    FetchDirection, IntoClause, Query, RaiseLevel, RaiseOptionKind, SqlStmt, Stmt, Target,
+    TransactionKind,
 };
 use crate::error::{PlpgsqlError, Result, sqlstate};
 use crate::eval::{EvalContext, eval};
@@ -21,7 +22,8 @@ use crate::parser::parse_program;
 use crate::resolver::{FunctionResolver, FunctionSignature};
 use crate::spi::{Spi, SpiResult};
 use crate::types::{
-    as_bool_or_false, as_i64, as_text_or_empty, coerce, is_array_type, type_oid_for_name,
+    as_bool_or_false, as_i64, as_text_or_empty, coerce, func_error, is_array_type, is_polymorphic,
+    resolve_polymorphic, type_oid_for_name,
 };
 use crate::value::{PlValue, Row};
 
@@ -97,6 +99,17 @@ impl ParamMode {
     }
 }
 
+/// Whether a compiled body is a function or a procedure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoutineKind {
+    /// A function: returns a value and cannot run transaction control.
+    #[default]
+    Function,
+    /// A procedure: invoked with `CALL`, may run `COMMIT`/`ROLLBACK`, and
+    /// returns `OUT` parameters as a result row.
+    Procedure,
+}
+
 /// One declared function parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParamDef {
@@ -106,6 +119,8 @@ pub struct ParamDef {
     pub type_oid: u32,
     /// Whether the parameter is `IN`, `OUT` or `INOUT`.
     pub mode: ParamMode,
+    /// Default value expression, as SQL text.
+    pub default: Option<String>,
 }
 
 impl ParamDef {
@@ -116,6 +131,7 @@ impl ParamDef {
             name: name.into(),
             type_oid,
             mode: ParamMode::In,
+            default: None,
         }
     }
 
@@ -126,6 +142,7 @@ impl ParamDef {
             name: name.into(),
             type_oid,
             mode: ParamMode::Out,
+            default: None,
         }
     }
 
@@ -136,6 +153,7 @@ impl ParamDef {
             name: name.into(),
             type_oid,
             mode: ParamMode::InOut,
+            default: None,
         }
     }
 
@@ -143,6 +161,13 @@ impl ParamDef {
     #[must_use]
     pub fn with_mode(mut self, mode: ParamMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Sets the default value expression, as SQL text.
+    #[must_use]
+    pub fn with_default(mut self, default: impl Into<String>) -> Self {
+        self.default = Some(default.into());
         self
     }
 }
@@ -226,6 +251,7 @@ pub struct PlpgsqlFunction {
     statement_timeout: Option<Duration>,
     source: String,
     name: Option<String>,
+    kind: RoutineKind,
 }
 
 impl PlpgsqlFunction {
@@ -268,7 +294,31 @@ impl PlpgsqlFunction {
             statement_timeout: None,
             source: source.to_owned(),
             name: None,
+            kind: RoutineKind::Function,
         })
+    }
+
+    /// Compiles a procedure body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PlpgsqlError`] with SQLSTATE `42601` when the body cannot be
+    /// parsed.
+    pub fn compile_procedure(source: &str, params: &[ParamDef]) -> Result<Self> {
+        Ok(Self::compile_with_params(source, params, 0)?.with_kind(RoutineKind::Procedure))
+    }
+
+    /// Sets whether the body is a function or a procedure.
+    #[must_use]
+    pub fn with_kind(mut self, kind: RoutineKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Returns whether the body is a function or a procedure.
+    #[must_use]
+    pub fn kind(&self) -> RoutineKind {
+        self.kind
     }
 
     /// Sets the recursion limit.
@@ -354,27 +404,18 @@ impl PlpgsqlFunction {
         resolver: &mut dyn FunctionResolver,
     ) -> Result<CallResult> {
         let _guard = DepthGuard::enter(self.max_depth)?;
-        let input_params: Vec<&ParamDef> = self
+        let input_count = self
             .params
             .iter()
             .filter(|param| param.mode.is_input())
-            .collect();
-        if args.len() != input_params.len() {
-            return Err(PlpgsqlError::new(
-                sqlstate::UNDEFINED_FUNCTION,
-                format!(
-                    "function requires {} arguments, {} supplied",
-                    input_params.len(),
-                    args.len()
-                ),
-            ));
+            .count();
+        if args.len() > input_count {
+            return Err(argument_count_error(input_count, args.len()));
         }
-        let mut coerced = Vec::with_capacity(args.len());
-        for (def, arg) in input_params.iter().zip(args) {
-            coerced.push(coerce(arg, def.type_oid)?);
-        }
-        let input_names: Vec<String> = input_params
+        let input_names: Vec<String> = self
+            .params
             .iter()
+            .filter(|param| param.mode.is_input())
             .map(|param| param.name.clone())
             .collect();
         let mut runtime = Runtime::new(
@@ -383,23 +424,49 @@ impl PlpgsqlFunction {
             self.max_iterations,
             self.statement_timeout,
             resolver,
+            &self.source,
+            self.kind,
         );
-        let mut frame = Frame::new();
+        runtime.frames.push(Frame::new());
         let mut input_index = 0;
         for def in &self.params {
-            let value = if def.mode.is_input() {
-                let value = coerced[input_index].clone();
-                input_index += 1;
-                value
+            let (value, type_oid) = if def.mode.is_input() {
+                match args.get(input_index) {
+                    Some(arg) => {
+                        input_index += 1;
+                        let type_oid = resolve_polymorphic(def.type_oid, arg);
+                        let value = if def.type_oid == crate::OID_ANYARRAY {
+                            arg.clone()
+                        } else {
+                            coerce(arg, type_oid)?
+                        };
+                        (value, type_oid)
+                    }
+                    None => match &def.default {
+                        Some(default) => {
+                            let expr = crate::parser::parse_expression(default)?;
+                            let value = eval(&expr, &mut runtime)?;
+                            let type_oid = resolve_polymorphic(def.type_oid, &value);
+                            let value = if def.type_oid == crate::OID_ANYARRAY {
+                                value
+                            } else {
+                                coerce(&value, type_oid)?
+                            };
+                            (value, type_oid)
+                        }
+                        None => {
+                            return Err(argument_count_error(input_count, args.len()));
+                        }
+                    },
+                }
             } else {
-                Datum::Null
+                (Datum::Null, OID_INVALID)
             };
-            frame.declare(
+            runtime.frames[0].declare(
                 def.name.clone(),
-                VarSlot::new(PlValue::Scalar(value), def.type_oid),
+                VarSlot::new(PlValue::Scalar(value), type_oid),
             );
         }
-        runtime.frames.push(frame);
         let control = match runtime.exec_block(&self.program) {
             Ok(control) => control,
             Err(error) => return Err(self.annotate(error)),
@@ -420,13 +487,20 @@ impl PlpgsqlFunction {
             }
         }
         let out_values = self.out_values(&runtime);
-        let value = if out_values.is_empty() {
+        let return_type = resolve_return_type(self.return_type, &runtime, &self.params);
+        let mut rows = runtime.rows;
+        let value = if self.kind == RoutineKind::Procedure {
+            if !out_values.is_empty() {
+                rows.push(out_values);
+            }
+            Datum::Null
+        } else if out_values.is_empty() {
             let value = runtime
                 .return_value
                 .take()
                 .map(|value| value.as_datum())
                 .unwrap_or(Datum::Null);
-            coerce(&value, self.return_type)?
+            coerce(&value, return_type)?
         } else if out_values.len() == 1 {
             out_values[0].clone()
         } else {
@@ -434,7 +508,7 @@ impl PlpgsqlFunction {
         };
         Ok(CallResult {
             value,
-            rows: runtime.rows,
+            rows,
             notices: runtime.notices,
         })
     }
@@ -580,6 +654,9 @@ struct Runtime<'a> {
     frames: Vec<Frame>,
     param_names: Vec<String>,
     cursors: HashMap<String, Portal>,
+    bound_cursors: HashMap<String, BoundCursor>,
+    source: &'a str,
+    kind: RoutineKind,
     rows: Vec<Vec<Datum>>,
     return_value: Option<PlValue>,
     notices: Vec<Notice>,
@@ -591,6 +668,13 @@ struct Runtime<'a> {
     deadline: Option<Instant>,
 }
 
+/// A cursor declared with parameters.
+#[derive(Clone)]
+struct BoundCursor {
+    params: Vec<CursorParam>,
+    query: Query,
+}
+
 impl<'a> Runtime<'a> {
     fn new(
         spi: &'a mut dyn Spi,
@@ -598,6 +682,8 @@ impl<'a> Runtime<'a> {
         max_iterations: u64,
         timeout: Option<Duration>,
         resolver: &'a mut dyn FunctionResolver,
+        source: &'a str,
+        kind: RoutineKind,
     ) -> Self {
         Self {
             spi,
@@ -606,6 +692,9 @@ impl<'a> Runtime<'a> {
             frames: Vec::new(),
             param_names,
             cursors: HashMap::new(),
+            bound_cursors: HashMap::new(),
+            source,
+            kind,
             rows: Vec::new(),
             return_value: None,
             notices: Vec::new(),
@@ -838,10 +927,11 @@ impl<'a> Runtime<'a> {
         for declaration in &block.declarations {
             let (type_oid, initial) = match &declaration.kind {
                 DeclType::Named(name) => {
-                    if is_array_type(name) {
+                    let oid = type_oid_for_name(name);
+                    if is_array_type(name) || is_polymorphic(oid) {
                         (OID_INVALID, PlValue::Scalar(Datum::Null))
                     } else {
-                        (type_oid_for_name(name), PlValue::Scalar(Datum::Null))
+                        (oid, PlValue::Scalar(Datum::Null))
                     }
                 }
                 DeclType::TypeOf { .. } => (OID_TEXT, PlValue::Scalar(Datum::Null)),
@@ -849,6 +939,19 @@ impl<'a> Runtime<'a> {
                     (OID_INVALID, PlValue::Row(Row::default()))
                 }
                 DeclType::RefCursor => (OID_TEXT, PlValue::Scalar(Datum::Null)),
+                DeclType::Cursor { params, query } => {
+                    self.bound_cursors.insert(
+                        declaration.name.clone(),
+                        BoundCursor {
+                            params: params.clone(),
+                            query: query.clone(),
+                        },
+                    );
+                    (
+                        OID_TEXT,
+                        PlValue::Scalar(Datum::Text(declaration.name.clone())),
+                    )
+                }
             };
             let value = match &declaration.default {
                 Some(expr) => {
@@ -1133,7 +1236,12 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(Control::Normal)
             }
-            Stmt::Open { cursor, query, .. } => self.exec_open(cursor, query.as_ref()),
+            Stmt::Open {
+                cursor,
+                query,
+                args,
+                ..
+            } => self.exec_open(cursor, query.as_ref(), args),
             Stmt::Fetch {
                 cursor,
                 direction,
@@ -1148,15 +1256,34 @@ impl<'a> Runtime<'a> {
                 Ok(Control::Normal)
             }
             Stmt::Null { .. } => Ok(Control::Normal),
-            Stmt::Transaction { kind, .. } => Err(PlpgsqlError::new(
-                sqlstate::INVALID_TRANSACTION_TERMINATION,
+            Stmt::Call { callee, .. } => self.exec_call(callee),
+            Stmt::Assert {
+                condition, message, ..
+            } => self.exec_assert(condition, message.as_ref()),
+            Stmt::Transaction { kind, .. } => {
+                if self.kind != RoutineKind::Procedure {
+                    return Err(PlpgsqlError::new(
+                        sqlstate::INVALID_TRANSACTION_TERMINATION,
+                        match kind {
+                            TransactionKind::Commit => {
+                                "cannot commit while a PL/pgSQL function is running"
+                            }
+                            TransactionKind::Rollback => {
+                                "cannot roll back while a PL/pgSQL function is running"
+                            }
+                        },
+                    ));
+                }
                 match kind {
-                    TransactionKind::Commit => "cannot commit while a PL/pgSQL function is running",
-                    TransactionKind::Rollback => {
-                        "cannot roll back while a PL/pgSQL function is running"
+                    TransactionKind::Commit => {
+                        self.spi.commit().map_err(PlpgsqlError::from)?;
                     }
-                },
-            )),
+                    TransactionKind::Rollback => {
+                        self.spi.rollback().map_err(PlpgsqlError::from)?;
+                    }
+                }
+                Ok(Control::Normal)
+            }
             Stmt::Block(block) => self.exec_block(block),
         }
     }
@@ -1296,16 +1423,27 @@ impl<'a> Runtime<'a> {
         body: &[Stmt],
     ) -> Result<Control> {
         self.ensure_loop_variable(var, PlValue::null(), OID_INVALID);
-        if let Some(slice) = slice {
-            let _ = eval(slice, self)?;
-            return Err(PlpgsqlError::new(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "FOREACH with SLICE is not supported yet",
-            ));
-        }
         let value = eval(array, self)?;
         let items = match value {
-            Datum::Array(items) => items,
+            Datum::Array(items) => match slice {
+                Some(slice) => {
+                    let dimensions = as_i64(&eval(slice, self)?)?;
+                    if dimensions < 0 {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "SLICE value must not be negative",
+                        ));
+                    }
+                    let mut slices = Vec::new();
+                    collect_slices(
+                        &Datum::Array(items),
+                        usize::try_from(dimensions).unwrap_or(usize::MAX),
+                        &mut slices,
+                    );
+                    slices
+                }
+                None => items,
+            },
             Datum::Null => Vec::new(),
             other => {
                 return Err(PlpgsqlError::new(
@@ -1422,29 +1560,117 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn exec_open(&mut self, cursor: &str, query: Option<&Query>) -> Result<Control> {
+    fn exec_open(&mut self, cursor: &str, query: Option<&Query>, args: &[Expr]) -> Result<Control> {
         let key = self.cursor_key(cursor);
-        match query {
-            Some(query) => {
-                let (columns, result) = self.run_query(query)?;
-                self.cursors.insert(
-                    key,
-                    Portal {
-                        rows: result.rows,
-                        columns,
-                        position: 0,
-                    },
+        if let Some(query) = query {
+            let (columns, result) = self.run_query(query)?;
+            self.cursors.insert(
+                key,
+                Portal {
+                    rows: result.rows,
+                    columns,
+                    position: 0,
+                },
+            );
+            return Ok(Control::Normal);
+        }
+        let bound = self.bound_cursors.get(&key).cloned();
+        if let Some(bound) = bound {
+            let mut values = Vec::with_capacity(args.len());
+            for expr in args {
+                values.push(eval(expr, self)?);
+            }
+            if values.len() != bound.params.len() {
+                return Err(PlpgsqlError::new(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    format!(
+                        "cursor \"{key}\" requires {} arguments, {} supplied",
+                        bound.params.len(),
+                        values.len()
+                    ),
+                ));
+            }
+            let mut frame = Frame::new();
+            for (param, value) in bound.params.iter().zip(values) {
+                let type_oid = resolve_polymorphic(param.type_oid, &value);
+                frame.declare(
+                    param.name.clone(),
+                    VarSlot::new(PlValue::Scalar(coerce(&value, type_oid)?), type_oid),
                 );
             }
-            None => {
-                if let Some(portal) = self.cursors.get_mut(&key) {
-                    portal.position = 0;
-                } else {
-                    return Err(cursor_not_found(&key));
-                }
-            }
+            self.frames.push(frame);
+            let outcome = self.run_query(&bound.query);
+            self.frames.pop();
+            let (columns, result) = outcome?;
+            self.cursors.insert(
+                key,
+                Portal {
+                    rows: result.rows,
+                    columns,
+                    position: 0,
+                },
+            );
+            return Ok(Control::Normal);
         }
+        if let Some(portal) = self.cursors.get_mut(&key) {
+            portal.position = 0;
+            Ok(Control::Normal)
+        } else {
+            Err(cursor_not_found(&key))
+        }
+    }
+
+    fn exec_call(&mut self, callee: &rusty_sql::ast::Expr) -> Result<Control> {
+        if self.kind != RoutineKind::Procedure {
+            return Err(PlpgsqlError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "CALL cannot be executed from a function",
+            ));
+        }
+        let (name, args) = match &callee.kind {
+            ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+                (reference.parts[0].value.clone(), Vec::new())
+            }
+            ExprKind::Function(call) => {
+                let name = call
+                    .name
+                    .last()
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_default();
+                let args = crate::eval::eval_call_arguments(&call.args, self)?;
+                (name, args)
+            }
+            _ => {
+                return Err(PlpgsqlError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "CALL requires a routine name",
+                ));
+            }
+        };
+        let arg_types: Vec<u32> = args.iter().map(|(_, value)| value.type_oid()).collect();
+        let values: Vec<Datum> = args.iter().map(|(_, value)| value.clone()).collect();
+        let signature = self
+            .resolver
+            .resolve(&name, &arg_types)
+            .ok_or_else(|| undefined_function(&name, &values))?;
+        let _ = self.invoke_resolved(signature, &args)?;
         Ok(Control::Normal)
+    }
+
+    fn exec_assert(
+        &mut self,
+        condition: &rusty_sql::ast::Expr,
+        message: Option<&rusty_sql::ast::Expr>,
+    ) -> Result<Control> {
+        let value = eval(condition, self)?;
+        if matches!(value, Datum::Bool(true)) {
+            return Ok(Control::Normal);
+        }
+        let message = match message {
+            Some(expr) => as_text_or_empty(&eval(expr, self)?),
+            None => "assertion failed".to_owned(),
+        };
+        Err(PlpgsqlError::new(sqlstate::ASSERT_FAILURE, message))
     }
 
     fn exec_fetch(
@@ -1837,24 +2063,31 @@ impl EvalContext for Runtime<'_> {
         &self.registry
     }
 
-    fn call_function(&mut self, name: &str, args: &[Datum]) -> Option<Result<Datum>> {
-        let arg_types: Vec<u32> = args.iter().map(Datum::type_oid).collect();
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: &[(Option<String>, Datum)],
+    ) -> Option<Result<Datum>> {
+        let arg_types: Vec<u32> = args.iter().map(|(_, value)| value.type_oid()).collect();
         let signature = self.resolver.resolve(name, &arg_types)?;
         Some(self.invoke_resolved(signature, args))
+    }
+
+    fn eval_subquery(&mut self, expr: &Expr) -> Option<Result<Datum>> {
+        Some(self.run_subquery(expr))
     }
 }
 
 impl Runtime<'_> {
-    /// Coerces arguments to a resolved signature and runs it.
-    fn invoke_resolved(&mut self, signature: FunctionSignature, args: &[Datum]) -> Result<Datum> {
-        if args.len() != signature.arg_types.len() {
-            return Err(undefined_function(&signature.name, args));
-        }
-        let mut coerced = Vec::with_capacity(args.len());
-        for (arg, target) in args.iter().zip(&signature.arg_types) {
-            coerced.push(coerce(arg, *target)?);
-        }
-        let outcome = self.resolver.call(signature.clone(), &coerced, self.spi);
+    /// Binds named and positional arguments to a signature, filling defaults,
+    /// then runs it.
+    fn invoke_resolved(
+        &mut self,
+        signature: FunctionSignature,
+        args: &[(Option<String>, Datum)],
+    ) -> Result<Datum> {
+        let values = self.bind_arguments(&signature, args)?;
+        let outcome = self.resolver.call(signature.clone(), &values, self.spi);
         match outcome {
             Ok(result) => {
                 self.rows.extend(result.rows.iter().cloned());
@@ -1870,6 +2103,333 @@ impl Runtime<'_> {
             Err(error) => Err(error),
         }
     }
+
+    /// Reorders arguments, applies parameter defaults and coerces types.
+    fn bind_arguments(
+        &mut self,
+        signature: &FunctionSignature,
+        args: &[(Option<String>, Datum)],
+    ) -> Result<Vec<Datum>> {
+        let count = signature.arg_types.len();
+        let mut bound: Vec<Option<Datum>> = vec![None; count];
+        let mut position = 0;
+        let mut named = false;
+        for (name, value) in args {
+            match name {
+                None => {
+                    if named {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::SYNTAX_ERROR,
+                            "positional argument cannot follow named argument",
+                        ));
+                    }
+                    if position >= count {
+                        return Err(signature_error(signature, args));
+                    }
+                    bound[position] = Some(value.clone());
+                    position += 1;
+                }
+                Some(name) => {
+                    named = true;
+                    let index = signature
+                        .arg_names
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .ok_or_else(|| signature_error(signature, args))?;
+                    if bound[index].is_some() {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::AMBIGUOUS_FUNCTION,
+                            format!("argument name \"{name}\" used more than once"),
+                        ));
+                    }
+                    bound[index] = Some(value.clone());
+                }
+            }
+        }
+        let mut values = Vec::with_capacity(count);
+        for index in 0..count {
+            let value = match bound[index].take() {
+                Some(value) => value,
+                None => match signature
+                    .arg_defaults
+                    .get(index)
+                    .and_then(|value| value.as_ref())
+                {
+                    Some(default) => {
+                        let expr = crate::parser::parse_expression(default)?;
+                        eval(&expr, self)?
+                    }
+                    None => return Err(signature_error(signature, args)),
+                },
+            };
+            let declared = signature.arg_types[index];
+            let target = resolve_polymorphic(declared, &value);
+            let value = if declared == crate::OID_ANYARRAY {
+                value
+            } else {
+                coerce(&value, target)?
+            };
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    /// Evaluates a subquery expression through the SPI.
+    fn run_subquery(&mut self, expr: &Expr) -> Result<Datum> {
+        match &expr.kind {
+            ExprKind::Subquery(select) => {
+                let sql = select.span.text(self.source).to_owned();
+                let rows = self.query_rows(&sql)?;
+                match rows.len() {
+                    0 => Ok(Datum::Null),
+                    1 => {
+                        let row = &rows[0];
+                        if row.len() != 1 {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::SYNTAX_ERROR,
+                                "subquery must return only one column",
+                            ));
+                        }
+                        Ok(row[0].clone())
+                    }
+                    _ => Err(PlpgsqlError::new(
+                        sqlstate::CARDINALITY_VIOLATION,
+                        "more than one row returned by a subquery used as an expression",
+                    )),
+                }
+            }
+            ExprKind::Exists(select) => {
+                let sql = select.span.text(self.source).to_owned();
+                let rows = self.query_rows(&sql)?;
+                Ok(Datum::Bool(!rows.is_empty()))
+            }
+            ExprKind::InSubquery {
+                expr: left,
+                subquery,
+                negated,
+            } => {
+                let left = eval(left.as_ref(), self)?;
+                let sql = subquery.span.text(self.source).to_owned();
+                let rows = self.query_rows(&sql)?;
+                let mut saw_null = left.is_null();
+                let mut found = false;
+                for row in rows {
+                    if row.len() != 1 {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::SYNTAX_ERROR,
+                            "subquery has too many columns",
+                        ));
+                    }
+                    let candidate = &row[0];
+                    if candidate.is_null() {
+                        saw_null = true;
+                    } else if !left.is_null()
+                        && matches!(
+                            self.registry
+                                .call("eq", &[left.clone(), candidate.clone()])
+                                .map_err(func_error)?,
+                            Datum::Bool(true)
+                        )
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(if found {
+                    Datum::Bool(!*negated)
+                } else if saw_null {
+                    Datum::Null
+                } else {
+                    Datum::Bool(*negated)
+                })
+            }
+            ExprKind::AnyAll(any_all) => {
+                let (left_expr, right_items) = match &any_all.right {
+                    rusty_sql::ast::AnyAllRight::Subquery(select) => {
+                        let left =
+                            split_any_all(self.source, expr)?.ok_or_else(unsupported_subquery)?;
+                        let sql = select.span.text(self.source).to_owned();
+                        let rows = self.query_rows(&sql)?;
+                        let mut items = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            if row.len() != 1 {
+                                return Err(PlpgsqlError::new(
+                                    sqlstate::SYNTAX_ERROR,
+                                    "subquery has too many columns",
+                                ));
+                            }
+                            items.push(row[0].clone());
+                        }
+                        (left, items)
+                    }
+                    rusty_sql::ast::AnyAllRight::Array(array) => {
+                        let left =
+                            split_any_all(self.source, expr)?.ok_or_else(unsupported_subquery)?;
+                        let value = eval(array, self)?;
+                        let items = match value {
+                            Datum::Array(items) => items,
+                            Datum::Null => Vec::new(),
+                            other => vec![other],
+                        };
+                        (left, items)
+                    }
+                };
+                let left = eval(&left_expr, self)?;
+                let mut saw_true = false;
+                let mut saw_false = false;
+                let mut saw_null = false;
+                for item in right_items {
+                    let value = self.compare_operator(&any_all.op, &left, &item)?;
+                    match value {
+                        Datum::Bool(true) => saw_true = true,
+                        Datum::Bool(false) => saw_false = true,
+                        Datum::Null => saw_null = true,
+                        other => {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::DATATYPE_MISMATCH,
+                                format!(
+                                    "operator did not return boolean but {}",
+                                    other.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let result = match any_all.quantifier {
+                    rusty_sql::ast::Quantifier::Any | rusty_sql::ast::Quantifier::Some => {
+                        if saw_true {
+                            Some(true)
+                        } else if saw_null {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    }
+                    rusty_sql::ast::Quantifier::All => {
+                        if saw_false {
+                            Some(false)
+                        } else if saw_null {
+                            None
+                        } else {
+                            Some(true)
+                        }
+                    }
+                };
+                Ok(result.map_or(Datum::Null, Datum::Bool))
+            }
+            _ => Err(unsupported_subquery()),
+        }
+    }
+
+    /// Runs a query through the SPI and returns its rows.
+    fn query_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>> {
+        let (sql, params) = self.substitute(sql)?;
+        let result = self.run_sql(&sql, &params)?;
+        self.diagnostics.row_count = result.row_count();
+        Ok(result.rows)
+    }
+
+    /// Applies one comparison operator through the registry.
+    fn compare_operator(
+        &self,
+        op: &rusty_sql::ast::BinaryOp,
+        left: &Datum,
+        right: &Datum,
+    ) -> Result<Datum> {
+        use rusty_sql::ast::BinaryOp;
+
+        let name = match op {
+            BinaryOp::Eq => "eq",
+            BinaryOp::NotEq => "ne",
+            BinaryOp::Lt => "lt",
+            BinaryOp::LtEq => "le",
+            BinaryOp::Gt => "gt",
+            BinaryOp::GtEq => "ge",
+            _ => return Err(unsupported_subquery()),
+        };
+        self.registry
+            .call(name, &[left.clone(), right.clone()])
+            .map_err(func_error)
+    }
+}
+
+/// Returns the `0A000` error for an unsupported subquery form.
+fn unsupported_subquery() -> PlpgsqlError {
+    PlpgsqlError::new(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "this subquery form is not supported in PL/pgSQL expressions",
+    )
+}
+
+/// Splits `left op ANY (query)` into the left expression and the raw text.
+fn split_any_all(source: &str, expr: &Expr) -> Result<Option<Expr>> {
+    let text = expr.span.text(source);
+    let tokens = lex(text).map_err(|error| PlpgsqlError::syntax(error.message, error.position))?;
+    let mut index = 0;
+    while index + 3 < tokens.len() {
+        let operator = match &tokens[index].kind {
+            TokenKind::Operator(operator)
+                if matches!(
+                    operator.as_str(),
+                    "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="
+                ) =>
+            {
+                operator.clone()
+            }
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let _ = operator;
+        let quantifier = tokens.get(index + 1).and_then(token_word_lower);
+        if !matches!(quantifier.as_deref(), Some("any" | "all" | "some")) {
+            index += 1;
+            continue;
+        }
+        if !matches!(
+            tokens.get(index + 2).map(|token| &token.kind),
+            Some(TokenKind::Punct(Punct::LeftParen))
+        ) {
+            index += 1;
+            continue;
+        }
+        let left_text = text[..tokens[index].span.start].trim();
+        let left = crate::parser::parse_expression(left_text)?;
+        return Ok(Some(left));
+    }
+    Ok(None)
+}
+
+/// Returns the lower-cased word of a token.
+fn token_word_lower(token: &Token) -> Option<String> {
+    match &token.kind {
+        TokenKind::Ident(value) => Some(value.to_ascii_lowercase()),
+        TokenKind::Keyword(keyword) => Some(keyword.as_str().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Builds the `42883` error for a call that matches no signature.
+fn signature_error(
+    signature: &FunctionSignature,
+    args: &[(Option<String>, Datum)],
+) -> PlpgsqlError {
+    let rendered: Vec<String> = args
+        .iter()
+        .map(|(name, value)| match name {
+            Some(name) => format!("{name} => {}", value.type_name()),
+            None => value.type_name().to_owned(),
+        })
+        .collect();
+    PlpgsqlError::new(
+        sqlstate::UNDEFINED_FUNCTION,
+        format!(
+            "function {}({}) does not exist",
+            signature.name,
+            rendered.join(", ")
+        ),
+    )
 }
 
 /// Maps a nested call result to the datum an expression sees.
@@ -1899,6 +2459,71 @@ fn undefined_function(name: &str, args: &[Datum]) -> PlpgsqlError {
         sqlstate::UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", types.join(", ")),
     )
+}
+
+/// Builds the `42883` error for a call with the wrong number of arguments.
+fn argument_count_error(expected: usize, actual: usize) -> PlpgsqlError {
+    PlpgsqlError::new(
+        sqlstate::UNDEFINED_FUNCTION,
+        format!("function requires {expected} arguments, {actual} supplied"),
+    )
+}
+
+/// Binds a polymorphic return type to the resolved input parameter type.
+fn resolve_return_type(declared: u32, runtime: &Runtime<'_>, params: &[ParamDef]) -> u32 {
+    if declared == crate::OID_ANYARRAY {
+        return OID_INVALID;
+    }
+    if !is_polymorphic(declared) {
+        return declared;
+    }
+    for param in params.iter().filter(|param| param.mode.is_input()) {
+        if let Some(slot) = runtime
+            .frames
+            .first()
+            .and_then(|frame| frame.vars.get(&param.name))
+        {
+            if slot.type_oid != OID_INVALID {
+                return slot.type_oid;
+            }
+        }
+    }
+    OID_INVALID
+}
+
+/// Collects the slices a `FOREACH ... SLICE n` loop visits.
+fn collect_slices(value: &Datum, dimensions: usize, out: &mut Vec<Datum>) {
+    if dimensions == 0 {
+        match value {
+            Datum::Array(items) => {
+                for item in items {
+                    collect_slices(item, 0, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+        return;
+    }
+    match value {
+        Datum::Array(items) => {
+            if array_dimensions(value) <= dimensions {
+                out.push(value.clone());
+            } else {
+                for item in items {
+                    collect_slices(item, dimensions, out);
+                }
+            }
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+/// Returns the number of nested array dimensions of a value.
+fn array_dimensions(value: &Datum) -> usize {
+    match value {
+        Datum::Array(items) => 1 + items.iter().map(array_dimensions).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Returns `true` when a handler matches `sqlstate`.
@@ -2145,6 +2770,8 @@ fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Open { span, .. }
         | Stmt::Fetch { span, .. }
         | Stmt::Close { span, .. }
+        | Stmt::Call { span, .. }
+        | Stmt::Assert { span, .. }
         | Stmt::Null { span }
         | Stmt::Transaction { span, .. } => *span,
         Stmt::Sql(sql) => sql.span,

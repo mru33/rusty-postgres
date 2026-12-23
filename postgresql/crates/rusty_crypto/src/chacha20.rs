@@ -42,16 +42,7 @@ pub(crate) fn block_with_key(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> 
     }
 
     let mut working = state;
-    for _ in 0..10 {
-        quarter_round(&mut working, 0, 4, 8, 12);
-        quarter_round(&mut working, 1, 5, 9, 13);
-        quarter_round(&mut working, 2, 6, 10, 14);
-        quarter_round(&mut working, 3, 7, 11, 15);
-        quarter_round(&mut working, 0, 5, 10, 15);
-        quarter_round(&mut working, 1, 6, 11, 12);
-        quarter_round(&mut working, 2, 7, 8, 13);
-        quarter_round(&mut working, 3, 4, 9, 14);
-    }
+    run_rounds(&mut working);
 
     let mut out = [0u8; 64];
     for i in 0..16 {
@@ -59,6 +50,56 @@ pub(crate) fn block_with_key(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> 
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
     out
+}
+
+fn run_rounds(state: &mut [u32; 16]) {
+    for _ in 0..10 {
+        quarter_round(state, 0, 4, 8, 12);
+        quarter_round(state, 1, 5, 9, 13);
+        quarter_round(state, 2, 6, 10, 14);
+        quarter_round(state, 3, 7, 11, 15);
+        quarter_round(state, 0, 5, 10, 15);
+        quarter_round(state, 1, 6, 11, 12);
+        quarter_round(state, 2, 7, 8, 13);
+        quarter_round(state, 3, 4, 9, 14);
+    }
+}
+
+/// HChaCha20: derive a 32-byte subkey from a key and a 16-byte nonce.
+///
+/// This is the core of XChaCha20's extended-nonce construction. Returns
+/// [`CryptoError::InvalidLength`] unless `key` is 32 bytes and `nonce` is 16
+/// bytes.
+pub fn hchacha20(key: &[u8], nonce: &[u8]) -> Result<[u8; 32], CryptoError> {
+    let key = key_array(key)?;
+    if nonce.len() != 16 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut state = [0u32; 16];
+    state[0] = 0x6170_7865;
+    state[1] = 0x3320_646e;
+    state[2] = 0x7962_2d32;
+    state[3] = 0x6b20_6574;
+    for i in 0..KEY_WORDS {
+        let j = i * 4;
+        state[4 + i] = u32::from_le_bytes([key[j], key[j + 1], key[j + 2], key[j + 3]]);
+    }
+    for i in 0..4 {
+        let j = i * 4;
+        state[12 + i] = u32::from_le_bytes([nonce[j], nonce[j + 1], nonce[j + 2], nonce[j + 3]]);
+    }
+    run_rounds(&mut state);
+
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.chunks_exact_mut(4).zip(
+        [
+            state[0], state[1], state[2], state[3], state[12], state[13], state[14], state[15],
+        ]
+        .iter(),
+    ) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Compute one 64-byte ChaCha20 keystream block from raw byte inputs.

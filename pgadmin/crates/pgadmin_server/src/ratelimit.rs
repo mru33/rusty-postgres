@@ -67,9 +67,24 @@ impl LoginRateLimiter {
         self.check_at(Instant::now(), ip, username)
     }
 
+    /// Counts one attempt against both the client IP and the user name.
+    pub fn check_login(&self, ip: &str, username: &str) -> Result<()> {
+        let now = Instant::now();
+        self.check_one(now, "ip", ip)?;
+        self.check_one(now, "user", &username.to_ascii_lowercase())
+    }
+
+    /// Clears the windows for a successful login.
+    pub fn record_login_success(&self, ip: &str, username: &str) {
+        let mut guard = self.lock();
+        guard.remove(&("ip".to_owned(), ip.to_owned()));
+        guard.remove(&("user".to_owned(), username.to_ascii_lowercase()));
+        guard.remove(&(ip.to_owned(), username.to_owned()));
+    }
+
     /// Clears the window for a key after a successful login.
     pub fn record_success(&self, ip: &str, username: &str) {
-        self.lock().remove(&(ip.to_owned(), username.to_owned()));
+        self.record_login_success(ip, username);
     }
 
     /// Number of tracked keys.
@@ -78,7 +93,11 @@ impl LoginRateLimiter {
     }
 
     fn check_at(&self, now: Instant, ip: &str, username: &str) -> Result<()> {
-        let key = (ip.to_owned(), username.to_owned());
+        self.check_one(now, ip, username)
+    }
+
+    fn check_one(&self, now: Instant, kind: &str, value: &str) -> Result<()> {
+        let key = (kind.to_owned(), value.to_owned());
         let mut guard = self.lock();
         if !guard.contains_key(&key) && guard.len() >= self.capacity {
             let window = self.window;
@@ -233,6 +252,19 @@ mod tests {
         assert!(limiter.check("ip", "user").is_err());
         limiter.record_success("ip", "user");
         assert!(limiter.check("ip", "user").is_ok());
+    }
+
+    #[test]
+    fn login_limits_apply_per_ip_and_per_user() {
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+        assert!(limiter.check_login("ip1", "alice").is_ok());
+        assert!(limiter.check_login("ip2", "alice").is_ok());
+        assert!(limiter.check_login("ip3", "alice").is_err(), "user limit");
+
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+        assert!(limiter.check_login("ip", "a").is_ok());
+        assert!(limiter.check_login("ip", "b").is_ok());
+        assert!(limiter.check_login("ip", "c").is_err(), "ip limit");
     }
 
     #[test]

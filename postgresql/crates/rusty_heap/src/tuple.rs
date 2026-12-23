@@ -31,8 +31,8 @@ use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ,
+    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ,
 };
 
 use crate::error::HeapError;
@@ -42,7 +42,7 @@ pub const TUPLE_MAGIC: u16 = 0x5254;
 /// Current tuple encoding version.
 pub const TUPLE_VERSION: u8 = 1;
 /// Size of the fixed tuple header, before the null bitmap.
-pub const TUPLE_HEADER_SIZE: usize = 23;
+pub const TUPLE_HEADER_SIZE: usize = 29;
 /// Maximum number of attributes in one tuple.
 pub const MAX_ATTRIBUTES: usize = 1600;
 /// Maximum encoded tuple size in bytes (1 MiB).
@@ -63,7 +63,11 @@ const XMAX_OFFSET: usize = 12;
 const CID_OFFSET: usize = 16;
 const INFOMASK_OFFSET: usize = 20;
 const ATTR_COUNT_OFFSET: usize = 21;
+const CTID_BLOCK_OFFSET: usize = 23;
+const CTID_OFFSET_OFFSET: usize = 27;
 const DESCRIPTOR_SIZE: usize = 8;
+/// Block number marking the end of an update chain.
+pub const INVALID_CTID_BLOCK: u32 = u32::MAX;
 
 /// Stores a value out of line.
 pub trait ToastWriter {
@@ -160,6 +164,7 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         Datum::Int2(value) => Ok((OID_INT2, value.to_le_bytes().to_vec())),
         Datum::Int4(value) => Ok((OID_INT4, value.to_le_bytes().to_vec())),
         Datum::Int8(value) => Ok((OID_INT8, value.to_le_bytes().to_vec())),
+        Datum::Oid(value) => Ok((OID_OID, value.to_le_bytes().to_vec())),
         Datum::Float4(value) => Ok((OID_FLOAT4, value.to_bits().to_le_bytes().to_vec())),
         Datum::Float8(value) => Ok((OID_FLOAT8, value.to_bits().to_le_bytes().to_vec())),
         Datum::Numeric(value) => {
@@ -183,7 +188,17 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         }
         Datum::Json(value) => Ok((OID_JSON, value.as_bytes().to_vec())),
         Datum::Jsonb(value) => Ok((OID_JSONB, value.as_bytes().to_vec())),
-        Datum::Array(_) => Err(HeapError::UnsupportedType(datum.type_oid())),
+        Datum::Array(_)
+        | Datum::Range(_)
+        | Datum::Multirange(_)
+        | Datum::Uuid(_)
+        | Datum::Inet(_)
+        | Datum::Cidr(_)
+        | Datum::MacAddr(_)
+        | Datum::TsVector(_)
+        | Datum::TsQuery(_)
+        | Datum::Money(_)
+        | Datum::Xml(_) => Err(HeapError::UnsupportedType(datum.type_oid())),
     }
 }
 
@@ -219,6 +234,10 @@ fn decode_datum(type_oid: u32, payload: &[u8]) -> Result<Datum, HeapError> {
         OID_INT8 => {
             expect(8)?;
             Ok(Datum::Int8(read_i64(payload, 0)?))
+        }
+        OID_OID => {
+            expect(4)?;
+            Ok(Datum::Oid(read_u32(payload, 0)?))
         }
         OID_FLOAT4 => {
             expect(4)?;
@@ -293,9 +312,11 @@ fn decode_header_fields(bytes: &[u8]) -> Result<HeapTupleHeader, HeapError> {
     let xmin = TransactionId::from_u32(read_u32(bytes, XMIN_OFFSET)?);
     let xmax = TransactionId::from_u32(read_u32(bytes, XMAX_OFFSET)?);
     let cid = CommandId::from_u32(read_u32(bytes, CID_OFFSET)?);
-    let bits = *bytes
-        .get(INFOMASK_OFFSET)
-        .ok_or_else(|| corrupt("tuple is truncated while reading the info mask"))?;
+    let bits = u16::from(
+        *bytes
+            .get(INFOMASK_OFFSET)
+            .ok_or_else(|| corrupt("tuple is truncated while reading the info mask"))?,
+    );
     let known = InfoMask::HAS_XMAX
         .union(InfoMask::UPDATED)
         .union(InfoMask::DELETED)
@@ -462,6 +483,8 @@ pub fn encode_tuple_external(
             .to_le_bytes(),
     );
     overwrite_header(&mut bytes, header)?;
+    bytes[CTID_BLOCK_OFFSET..CTID_BLOCK_OFFSET + 4]
+        .copy_from_slice(&INVALID_CTID_BLOCK.to_le_bytes());
     bytes[ATTR_COUNT_OFFSET..ATTR_COUNT_OFFSET + 2].copy_from_slice(&attr_count.to_le_bytes());
     bytes[TUPLE_HEADER_SIZE..TUPLE_HEADER_SIZE + bitmap_len].copy_from_slice(&bitmap);
     for (index, (type_oid, length)) in descriptors.iter().enumerate() {
@@ -489,7 +512,44 @@ pub fn overwrite_header(bytes: &mut [u8], header: &HeapTupleHeader) -> Result<()
     bytes[XMIN_OFFSET..XMIN_OFFSET + 4].copy_from_slice(&header.xmin().as_u32().to_le_bytes());
     bytes[XMAX_OFFSET..XMAX_OFFSET + 4].copy_from_slice(&header.xmax().as_u32().to_le_bytes());
     bytes[CID_OFFSET..CID_OFFSET + 4].copy_from_slice(&header.cid().as_u32().to_le_bytes());
-    bytes[INFOMASK_OFFSET] = header.infomask().bits();
+    // Hint bits are in-memory only: the on-disk info mask is one byte.
+    bytes[INFOMASK_OFFSET] = (header.infomask().bits() & !header.hints().bits()) as u8;
+    Ok(())
+}
+
+/// Returns the forward link of an update chain.
+///
+/// The link is `None` for the newest version of a chain.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short to hold a header.
+pub fn tuple_ctid(bytes: &[u8]) -> Result<Option<(u32, u16)>, HeapError> {
+    if bytes.len() < TUPLE_HEADER_SIZE {
+        return Err(corrupt("cannot read the ctid of a truncated tuple"));
+    }
+    let block = read_u32(bytes, CTID_BLOCK_OFFSET)?;
+    let offset = read_u16(bytes, CTID_OFFSET_OFFSET)?;
+    if block == INVALID_CTID_BLOCK {
+        Ok(None)
+    } else {
+        Ok(Some((block, offset)))
+    }
+}
+
+/// Overwrites the forward link of an update chain.
+///
+/// A block of [`INVALID_CTID_BLOCK`] marks the newest version.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short to hold a header.
+pub fn overwrite_ctid(bytes: &mut [u8], block: u32, offset: u16) -> Result<(), HeapError> {
+    if bytes.len() < TUPLE_HEADER_SIZE {
+        return Err(corrupt("cannot overwrite the ctid of a truncated tuple"));
+    }
+    bytes[CTID_BLOCK_OFFSET..CTID_BLOCK_OFFSET + 4].copy_from_slice(&block.to_le_bytes());
+    bytes[CTID_OFFSET_OFFSET..CTID_OFFSET_OFFSET + 2].copy_from_slice(&offset.to_le_bytes());
     Ok(())
 }
 
@@ -604,7 +664,8 @@ mod tests {
     use super::{
         EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, MAX_ATTRIBUTES, MAX_TUPLE_SIZE,
         TUPLE_HEADER_SIZE, TUPLE_MAGIC, ToastReader, ToastWriter, decode_header, decode_tuple,
-        decode_tuple_with, encode_tuple, encode_tuple_external, overwrite_header,
+        decode_tuple_with, encode_tuple, encode_tuple_external, overwrite_ctid, overwrite_header,
+        tuple_ctid,
     };
     use crate::error::HeapError;
     use rusty_mvcc::{CommandId, HeapTupleHeader, TransactionId};
@@ -895,7 +956,7 @@ mod tests {
             &mut toast,
         )
         .unwrap();
-        let pointer = TUPLE_HEADER_SIZE;
+        let pointer = super::align_up(TUPLE_HEADER_SIZE + 1 + super::DESCRIPTOR_SIZE).unwrap();
         bytes[pointer + 8..pointer + 12].copy_from_slice(&999u32.to_le_bytes());
         assert!(matches!(
             decode_tuple_with(&bytes, &toast),
@@ -916,5 +977,22 @@ mod tests {
         bytes[20] = 0b0000_0001;
         bytes[12..16].copy_from_slice(&9u32.to_le_bytes());
         assert!(matches!(decode_header(&bytes), Err(HeapError::Corrupt(_))));
+    }
+
+    #[test]
+    fn ctid_roundtrips_without_touching_values() {
+        let values = vec![Datum::Int4(7), Datum::Text("chain".into())];
+        let mut bytes = encode_tuple(&header(), &values).unwrap();
+        assert_eq!(tuple_ctid(&bytes).unwrap(), None);
+        overwrite_ctid(&mut bytes, 3, 9).unwrap();
+        assert_eq!(tuple_ctid(&bytes).unwrap(), Some((3, 9)));
+        overwrite_ctid(&mut bytes, super::INVALID_CTID_BLOCK, 0).unwrap();
+        assert_eq!(tuple_ctid(&bytes).unwrap(), None);
+        let (_, decoded) = decode_tuple(&bytes).unwrap();
+        assert_eq!(decoded, values);
+        assert!(matches!(
+            tuple_ctid(&bytes[..4]),
+            Err(HeapError::Corrupt(_))
+        ));
     }
 }

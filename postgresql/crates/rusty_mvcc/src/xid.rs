@@ -22,9 +22,10 @@ use crate::error::MvccError;
 
 /// A transaction identifier.
 ///
-/// Ordering is intentionally *not* derived via [`Ord`]: use
-/// [`TransactionId::is_older_than`] so wraparound is handled correctly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// Ordering is intentionally *not* the MVCC order: the derived [`Ord`] is the
+/// plain numeric order needed for collection keys. Use
+/// [`TransactionId::is_older_than`] for wraparound-aware comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TransactionId(u32);
 
 impl TransactionId {
@@ -84,6 +85,26 @@ impl TransactionId {
             (self.0.wrapping_sub(other.0) as i32) < 0
         } else {
             self.0 < other.0
+        }
+    }
+
+    /// Returns the older of two ids, using wraparound-aware comparison.
+    #[must_use]
+    pub fn min(self, other: Self) -> Self {
+        if other.is_older_than(self) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Returns the newer of two ids, using wraparound-aware comparison.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        if self.is_older_than(other) {
+            other
+        } else {
+            self
         }
     }
 

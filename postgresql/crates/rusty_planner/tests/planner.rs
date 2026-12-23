@@ -5,7 +5,10 @@ use rusty_planner::{
     CostModel, IndexDescriptor, IndexRegistry, JoinType, Plan, Planner, PlannerError, Query,
     analyze_statement, explain, plan_query,
 };
-use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_NUMERIC, OID_TEXT};
+use rusty_types::oid::{
+    OID_BOOL, OID_BYTEA, OID_DATE, OID_INT2, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+};
 
 fn add_table(catalog: &mut Catalog, name: &str, columns: &[(&str, u32)]) {
     let relation = catalog
@@ -917,10 +920,26 @@ fn inner_join_where_is_pushed_to_the_scan() {
 }
 
 #[test]
-fn any_all_is_rejected_clearly() {
-    let err = error("SELECT id FROM users WHERE id = ANY (SELECT id FROM orders)");
-    assert_eq!(err.code(), "0A000");
-    assert!(err.to_string().contains("ANY/ALL"));
+fn any_all_subquery_becomes_a_semi_join() {
+    let plan = plan("SELECT id FROM users WHERE id = ANY (SELECT user_id FROM orders)");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::HashJoin(join) if join.join_type == JoinType::Semi
+    )));
+}
+
+#[test]
+fn any_array_is_represented_as_an_expression() {
+    let plan = plan("SELECT id FROM users WHERE id = ANY (ARRAY[1, 2])");
+    let text = explain(&plan);
+    assert!(text.contains("ANY"));
+}
+
+#[test]
+fn not_equal_all_subquery_is_a_null_aware_anti_join() {
+    let plan = plan("SELECT id FROM users WHERE id <> ALL (SELECT user_id FROM orders)");
+    let anti = find_hash_join(&plan, JoinType::Anti).expect("anti join");
+    assert!(anti.null_aware);
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,9 +1039,11 @@ fn having_without_group_by_rejects_ungrouped_columns() {
 }
 
 #[test]
-fn grouping_sets_are_rejected_by_the_front_end() {
-    let err = error("SELECT id, count(*) FROM users GROUP BY GROUPING SETS ((id))");
-    assert!(matches!(err.code(), "42601" | "0A000"));
+fn grouping_sets_plan_as_expanded_aggregates() {
+    let text = explain(&plan(
+        "SELECT id, count(*) FROM users GROUP BY GROUPING SETS ((id))",
+    ));
+    assert!(text.contains("Aggregate"), "{text}");
 }
 
 #[test]
@@ -1274,8 +1295,14 @@ Project  (cost=4.00..8.16 rows=5 width=32)
 }
 
 #[test]
-fn lateral_reports_a_precise_feature_error() {
-    let err = error("SELECT * FROM users, LATERAL (SELECT 1) s");
+fn lateral_uncorrelated_is_planned_and_correlated_is_rejected() {
+    let plan = plan("SELECT * FROM users u, LATERAL (SELECT 1 AS x) s");
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::SubqueryScan(_)
+    )));
+
+    let err = error("SELECT * FROM users u, LATERAL (SELECT u.id) s");
     assert_eq!(err.code(), "0A000");
     assert!(err.to_string().contains("LATERAL"));
 }
@@ -1298,4 +1325,120 @@ fn explain_renders_setop_and_subquery_scan() {
 
     let subquery = explain(&plan("SELECT * FROM (SELECT id FROM users) s"));
     assert!(subquery.contains("Subquery Scan on s"));
+}
+
+// ---------------------------------------------------------------------------
+// Extended AST adaptations
+// ---------------------------------------------------------------------------
+
+fn analyze_one(sql: &str) -> Query {
+    let catalog = test_catalog();
+    analyze_statement(&catalog, sql).unwrap()
+}
+
+#[test]
+fn grouping_sets_rollup_and_cube_plan() {
+    for sql in [
+        "SELECT id, count(*) FROM users GROUP BY GROUPING SETS ((id))",
+        "SELECT id, count(*) FROM users GROUP BY ROLLUP (id)",
+        "SELECT id, count(*) FROM users GROUP BY CUBE (id)",
+    ] {
+        let text = explain(&plan(sql));
+        assert!(text.contains("Aggregate"), "{sql}: {text}");
+    }
+}
+
+#[test]
+fn interval_literal_gets_the_interval_oid() {
+    let query = analyze_one("SELECT INTERVAL '1 day'");
+    let Query::Select(select) = query else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(select.target_list[0].type_oid(), OID_INTERVAL);
+}
+
+#[test]
+fn typed_literals_get_their_oids() {
+    for (sql, expected) in [
+        ("SELECT DATE '2020-01-01'", OID_DATE),
+        ("SELECT TIME '12:00:00'", OID_TIME),
+        ("SELECT TIMESTAMP '2020-01-01 12:00:00'", OID_TIMESTAMP),
+        (
+            "SELECT TIMESTAMP WITH TIME ZONE '2020-01-01 12:00:00+00'",
+            OID_TIMESTAMPTZ,
+        ),
+    ] {
+        let query = analyze_one(sql);
+        let Query::Select(select) = query else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.target_list[0].type_oid(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn bit_and_hex_strings_map_to_text_and_bytea() {
+    let bit = analyze_one("SELECT B'1010'");
+    let Query::Select(bit) = bit else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(bit.target_list[0].type_oid(), OID_TEXT);
+
+    let hex = analyze_one("SELECT X'FF'");
+    let Query::Select(hex) = hex else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(hex.target_list[0].type_oid(), OID_BYTEA);
+}
+
+#[test]
+fn window_function_calls_report_0a000() {
+    let err = error("SELECT count(*) OVER () FROM users");
+    assert_eq!(err.code(), "0A000");
+    assert!(err.to_string().contains("window"));
+}
+
+#[test]
+fn create_table_records_the_access_method() {
+    let query = analyze_one(
+        "CREATE TABLE metrics (id int, name text NOT NULL) \
+         USING columnar WITH (fillfactor = 70) TABLESPACE fast",
+    );
+    let Query::CreateTable(create) = query else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(create.relation_name, "metrics");
+    assert_eq!(create.namespace_name, "public");
+    assert_eq!(create.access_method, "columnar");
+    assert_eq!(create.columns.len(), 2);
+    assert!(create.columns[1].not_null);
+    assert_eq!(create.ignored_storage_parameters, ["fillfactor"]);
+    assert_eq!(create.ignored_tablespace.as_deref(), Some("fast"));
+}
+
+#[test]
+fn create_table_defaults_to_heap() {
+    let query = analyze_one("CREATE TABLE plain (id int)");
+    let Query::CreateTable(create) = query else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(create.access_method, "heap");
+    assert!(create.ignored_storage_parameters.is_empty());
+    assert!(create.ignored_tablespace.is_none());
+}
+
+#[test]
+fn create_table_with_partition_by_reports_0a000() {
+    let err = error("CREATE TABLE parted (id int) PARTITION BY RANGE (id)");
+    assert_eq!(err.code(), "0A000");
+    assert!(err.to_string().contains("PARTITION BY"));
+}
+
+#[test]
+fn create_table_plan_renders_in_explain() {
+    let plan = plan("CREATE TABLE metrics (id int) USING columnar");
+    assert_eq!(plan.node_name(), "Create Table");
+    let text = explain(&plan);
+    assert!(text.contains("Create Table on metrics"));
+    assert!(text.contains("Access Method: columnar"));
 }

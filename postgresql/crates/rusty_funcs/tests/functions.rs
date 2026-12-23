@@ -351,7 +351,7 @@ fn numeric_division_and_modulo() {
     );
     assert_eq!(
         call(&registry, "numeric_div", &[numeric("1"), numeric("3")]).to_string(),
-        "0.3333333333333333"
+        "0.33333333333333333333"
     );
     assert_eq!(
         call(&registry, "numeric_mod", &[numeric("10.5"), numeric("3")]).to_string(),
@@ -874,11 +874,15 @@ fn aggregate_string_agg() {
 }
 
 #[test]
-fn aggregate_numeric_overflow() {
+fn aggregate_numeric_sum_is_arbitrary_precision() {
     let mut sum = AggregateState::init(AggregateKind::Sum);
     sum.accumulate(&[Datum::Numeric(Numeric::new(i128::MAX, 0).unwrap())])
         .unwrap();
-    assert_eq!(sum.accumulate(&[numeric("1")]), Err(FuncError::Overflow));
+    sum.accumulate(&[numeric("1")]).unwrap();
+    assert_eq!(
+        sum.finalize().unwrap().to_string(),
+        "170141183460469231731687303715884105728"
+    );
 }
 
 #[test]

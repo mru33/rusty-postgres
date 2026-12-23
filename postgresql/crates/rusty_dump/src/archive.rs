@@ -21,7 +21,7 @@
 //! Catalog entry payload:
 //!
 //! ```text
-//! kind u8, name str, table str, sql str, drop str, drop_if_exists str
+//! kind u8, section u8, name str, table str, sql str, drop str, drop_if_exists str
 //! ```
 //!
 //! An empty `table` means the entry is not attached to a table. Empty drop
@@ -94,6 +94,30 @@ pub enum EntryKind {
     Owner,
     /// An object privilege change.
     Acl,
+    /// A row-level security policy.
+    Policy,
+    /// A publication.
+    Publication,
+    /// A subscription.
+    Subscription,
+    /// A collation.
+    Collation,
+    /// An extended statistics object.
+    Statistics,
+    /// A storage parameter change.
+    StorageParameter,
+    /// A column privilege change.
+    ColumnAcl,
+    /// A security label.
+    SecurityLabel,
+    /// An event trigger.
+    EventTrigger,
+    /// A foreign server.
+    ForeignServer,
+    /// A user mapping.
+    UserMapping,
+    /// An object that belongs to an extension.
+    ExtensionMember,
     /// Anything else.
     #[default]
     Other,
@@ -120,6 +144,18 @@ impl EntryKind {
             Self::Comment => 14,
             Self::Owner => 15,
             Self::Acl => 16,
+            Self::Policy => 19,
+            Self::Publication => 20,
+            Self::Subscription => 21,
+            Self::Collation => 22,
+            Self::Statistics => 23,
+            Self::StorageParameter => 24,
+            Self::ColumnAcl => 25,
+            Self::SecurityLabel => 26,
+            Self::EventTrigger => 27,
+            Self::ForeignServer => 28,
+            Self::UserMapping => 29,
+            Self::ExtensionMember => 30,
             Self::Other => 17,
         }
     }
@@ -148,6 +184,18 @@ impl EntryKind {
             14 => Self::Comment,
             15 => Self::Owner,
             16 => Self::Acl,
+            19 => Self::Policy,
+            20 => Self::Publication,
+            21 => Self::Subscription,
+            22 => Self::Collation,
+            23 => Self::Statistics,
+            24 => Self::StorageParameter,
+            25 => Self::ColumnAcl,
+            26 => Self::SecurityLabel,
+            27 => Self::EventTrigger,
+            28 => Self::ForeignServer,
+            29 => Self::UserMapping,
+            30 => Self::ExtensionMember,
             17 => Self::Other,
             other => return Err(ArchiveError::BadEntryKind(other)),
         })
@@ -173,7 +221,75 @@ impl EntryKind {
             Self::Comment => "COMMENT",
             Self::Owner => "OWNER",
             Self::Acl => "ACL",
+            Self::Policy => "POLICY",
+            Self::Publication => "PUBLICATION",
+            Self::Subscription => "SUBSCRIPTION",
+            Self::Collation => "COLLATION",
+            Self::Statistics => "STATISTICS",
+            Self::StorageParameter => "STORAGE PARAMETER",
+            Self::ColumnAcl => "COLUMN ACL",
+            Self::SecurityLabel => "SECURITY LABEL",
+            Self::EventTrigger => "EVENT TRIGGER",
+            Self::ForeignServer => "FOREIGN SERVER",
+            Self::UserMapping => "USER MAPPING",
+            Self::ExtensionMember => "EXTENSION MEMBER",
             Self::Other => "OTHER",
+        }
+    }
+}
+
+/// Restore section of an archive entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    /// Definitions that must exist before data: types, functions, tables.
+    #[default]
+    PreData,
+    /// Data and things that must follow it, such as sequence values.
+    Data,
+    /// Objects that must follow data: indexes, constraints, triggers.
+    PostData,
+}
+
+impl Section {
+    /// The stable byte stored in the archive.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::PreData => 0,
+            Self::Data => 1,
+            Self::PostData => 2,
+        }
+    }
+
+    /// Decodes a stored byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveError::BadSection`] for an unknown value.
+    pub fn from_u8(value: u8) -> Result<Self, ArchiveError> {
+        match value {
+            0 => Ok(Self::PreData),
+            1 => Ok(Self::Data),
+            2 => Ok(Self::PostData),
+            other => Err(ArchiveError::BadSection(other)),
+        }
+    }
+
+    /// The name used by `pg_restore --section`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PreData => "pre-data",
+            Self::Data => "data",
+            Self::PostData => "post-data",
+        }
+    }
+
+    /// Parses a `--section` value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pre-data" => Some(Self::PreData),
+            "data" => Some(Self::Data),
+            "post-data" => Some(Self::PostData),
+            _ => None,
         }
     }
 }
@@ -200,6 +316,8 @@ pub struct ArchiveMeta {
 pub struct ArchiveEntry {
     /// Entry kind.
     pub kind: EntryKind,
+    /// Restore section this entry belongs to.
+    pub section: Section,
     /// Display name, usually a qualified object name.
     pub name: String,
     /// Qualified table this entry belongs to, when any.
@@ -269,6 +387,15 @@ pub enum ArchiveError {
     BadTag(u8),
     /// An unknown entry kind.
     BadEntryKind(u8),
+    /// An unknown restore section.
+    BadSection(u8),
+    /// A tar header checksum does not match.
+    TarChecksum {
+        /// Member whose header is damaged.
+        member: String,
+    },
+    /// A tar header is malformed.
+    TarHeader(String),
     /// A payload length exceeded [`MAX_PAYLOAD`].
     TooLarge(u32),
     /// Records ran out before the end record.
@@ -302,6 +429,13 @@ impl fmt::Display for ArchiveError {
             Self::BadString => write!(f, "archive contains an invalid UTF-8 string"),
             Self::BadTag(tag) => write!(f, "archive contains an unknown record tag {tag}"),
             Self::BadEntryKind(kind) => write!(f, "archive contains an unknown entry kind {kind}"),
+            Self::BadSection(section) => {
+                write!(f, "archive contains an unknown section {section}")
+            }
+            Self::TarChecksum { member } => {
+                write!(f, "tar member {member:?} has a bad header checksum")
+            }
+            Self::TarHeader(message) => write!(f, "malformed tar header: {message}"),
             Self::TooLarge(length) => write!(f, "archive payload of {length} bytes is too large"),
             Self::MissingEnd => write!(f, "archive has no end record"),
             Self::RecordCountMismatch { expected, actual } => write!(
@@ -332,53 +466,108 @@ pub fn is_archive(bytes: &[u8]) -> bool {
     bytes.starts_with(&MAGIC)
 }
 
+/// Streaming archive writer.
+///
+/// Records are written as they are produced, in restore order. The writer
+/// keeps no record payloads, only the record count needed by the end record.
+pub struct ArchiveWriter<W: Write> {
+    writer: W,
+    records: u64,
+}
+
+impl<W: Write> ArchiveWriter<W> {
+    /// Writes the archive header.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails.
+    pub fn new(mut writer: W) -> Result<Self, ArchiveError> {
+        writer.write_all(&MAGIC)?;
+        writer.write_all(&VERSION.to_le_bytes())?;
+        writer.write_all(&0u16.to_le_bytes())?;
+        Ok(Self { writer, records: 0 })
+    }
+
+    /// Writes the metadata record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails.
+    pub fn write_meta(&mut self, meta: &ArchiveMeta) -> Result<(), ArchiveError> {
+        let mut payload = Vec::new();
+        push_string(&mut payload, &meta.database)?;
+        push_string(&mut payload, &meta.encoding)?;
+        push_string(&mut payload, &meta.header)?;
+        push_string(&mut payload, &meta.owner)?;
+        push_string(&mut payload, &meta.acl.join(" "))?;
+        push_string(&mut payload, &meta.comment)?;
+        write_record(&mut self.writer, TAG_META, &payload)
+    }
+
+    /// Writes one catalog entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails.
+    pub fn write_entry(&mut self, entry: &ArchiveEntry) -> Result<(), ArchiveError> {
+        let mut payload = Vec::new();
+        payload.push(entry.kind.as_u8());
+        payload.push(entry.section.as_u8());
+        push_string(&mut payload, &entry.name)?;
+        push_string(&mut payload, entry.table.as_deref().unwrap_or(""))?;
+        push_string(&mut payload, &entry.sql)?;
+        push_string(&mut payload, entry.drop.as_deref().unwrap_or(""))?;
+        push_string(&mut payload, entry.drop_if_exists.as_deref().unwrap_or(""))?;
+        write_record(&mut self.writer, TAG_ENTRY, &payload)?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// Writes one data block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails or the block is too large.
+    pub fn write_data(&mut self, block: &DataBlock) -> Result<(), ArchiveError> {
+        let mut payload = Vec::new();
+        push_string(&mut payload, &block.table)?;
+        push_string(&mut payload, &block.sql)?;
+        payload.extend_from_slice(&block.rows.to_le_bytes());
+        let length = checked_length(block.data.len())?;
+        payload.extend_from_slice(&length.to_le_bytes());
+        payload.extend_from_slice(&block.data);
+        write_record(&mut self.writer, TAG_DATA, &payload)?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// Writes the end record and flushes the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the writer fails.
+    pub fn finish(mut self) -> Result<W, ArchiveError> {
+        write_record(&mut self.writer, TAG_END, &self.records.to_le_bytes())?;
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
 /// Writes `archive` to `writer`.
 ///
 /// # Errors
 ///
 /// Returns [`ArchiveError::Io`] if the writer fails.
 pub fn write<W: Write>(writer: &mut W, archive: &Archive) -> Result<(), ArchiveError> {
-    writer.write_all(&MAGIC)?;
-    writer.write_all(&VERSION.to_le_bytes())?;
-    writer.write_all(&0u16.to_le_bytes())?;
-
-    let mut payload = Vec::new();
-    push_string(&mut payload, &archive.meta.database)?;
-    push_string(&mut payload, &archive.meta.encoding)?;
-    push_string(&mut payload, &archive.meta.header)?;
-    push_string(&mut payload, &archive.meta.owner)?;
-    push_string(&mut payload, &archive.meta.acl.join(" "))?;
-    push_string(&mut payload, &archive.meta.comment)?;
-    write_record(writer, TAG_META, &payload)?;
-
+    let mut stream = ArchiveWriter::new(writer)?;
+    stream.write_meta(&archive.meta)?;
     for record in &archive.records {
         match record {
-            Record::Entry(entry) => {
-                let mut payload = Vec::new();
-                payload.push(entry.kind.as_u8());
-                push_string(&mut payload, &entry.name)?;
-                push_string(&mut payload, entry.table.as_deref().unwrap_or(""))?;
-                push_string(&mut payload, &entry.sql)?;
-                push_string(&mut payload, entry.drop.as_deref().unwrap_or(""))?;
-                push_string(&mut payload, entry.drop_if_exists.as_deref().unwrap_or(""))?;
-                write_record(writer, TAG_ENTRY, &payload)?;
-            }
-            Record::Data(block) => {
-                let mut payload = Vec::new();
-                push_string(&mut payload, &block.table)?;
-                push_string(&mut payload, &block.sql)?;
-                payload.extend_from_slice(&block.rows.to_le_bytes());
-                let length = checked_length(block.data.len())?;
-                payload.extend_from_slice(&length.to_le_bytes());
-                payload.extend_from_slice(&block.data);
-                write_record(writer, TAG_DATA, &payload)?;
-            }
+            Record::Entry(entry) => stream.write_entry(entry)?,
+            Record::Data(block) => stream.write_data(block)?,
         }
     }
-
-    let count = u64::try_from(archive.records.len()).unwrap_or(u64::MAX);
-    write_record(writer, TAG_END, &count.to_le_bytes())?;
-    writer.flush()?;
+    stream.finish()?;
     Ok(())
 }
 
@@ -466,6 +655,7 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Archive, ArchiveError> {
             TAG_ENTRY => {
                 let mut cursor = Payload::new(&payload);
                 let kind = EntryKind::from_u8(cursor.byte()?)?;
+                let section = Section::from_u8(cursor.byte()?)?;
                 let name = cursor.string()?;
                 let table = cursor.string()?;
                 let sql = cursor.string()?;
@@ -473,6 +663,7 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Archive, ArchiveError> {
                 let drop_if_exists = cursor.string()?;
                 archive.records.push(Record::Entry(ArchiveEntry {
                     kind,
+                    section,
                     name,
                     table: (!table.is_empty()).then_some(table),
                     sql,
@@ -505,6 +696,152 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Archive, ArchiveError> {
             other => return Err(ArchiveError::BadTag(other)),
         }
         index += 1;
+    }
+}
+
+/// Streaming archive reader.
+///
+/// Records are decoded one at a time, so restoring does not hold the whole
+/// archive in memory. Data blocks are still materialized per table, matching
+/// the archive record layout.
+pub struct ArchiveReader<R: Read> {
+    reader: R,
+    index: usize,
+    records: u64,
+    done: bool,
+}
+
+impl<R: Read> ArchiveReader<R> {
+    /// Reads the archive header and metadata record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArchiveError`] for a bad magic or version, a truncated
+    /// stream, a checksum mismatch or an unexpected first record.
+    pub fn new(mut reader: R) -> Result<(ArchiveMeta, Self), ArchiveError> {
+        let mut magic = [0u8; 8];
+        read_exact(&mut reader, &mut magic)?;
+        if magic != MAGIC {
+            return Err(ArchiveError::InvalidMagic);
+        }
+        let mut fixed = [0u8; 4];
+        read_exact(&mut reader, &mut fixed)?;
+        let version = u16::from_le_bytes([fixed[0], fixed[1]]);
+        if version != VERSION {
+            return Err(ArchiveError::UnsupportedVersion(version));
+        }
+        let mut stream = Self {
+            reader,
+            index: 0,
+            records: 0,
+            done: false,
+        };
+        let (tag, payload) = stream.read_record()?;
+        if tag != TAG_META {
+            return Err(ArchiveError::BadTag(tag));
+        }
+        let mut cursor = Payload::new(&payload);
+        let meta = ArchiveMeta {
+            database: cursor.string()?,
+            encoding: cursor.string()?,
+            header: cursor.string()?,
+            owner: cursor.string()?,
+            acl: cursor
+                .string()?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            comment: cursor.string()?,
+        };
+        Ok((meta, stream))
+    }
+
+    /// Reads the next record, or `None` after the end record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArchiveError`] for I/O failures, checksum mismatches, a
+    /// truncated stream, an unknown tag or a record-count mismatch.
+    pub fn next_record(&mut self) -> Result<Option<Record>, ArchiveError> {
+        if self.done {
+            return Ok(None);
+        }
+        let (tag, payload) = self.read_record()?;
+        match tag {
+            TAG_ENTRY => {
+                self.records += 1;
+                let mut cursor = Payload::new(&payload);
+                let kind = EntryKind::from_u8(cursor.byte()?)?;
+                let section = Section::from_u8(cursor.byte()?)?;
+                let name = cursor.string()?;
+                let table = cursor.string()?;
+                let sql = cursor.string()?;
+                let drop = cursor.string()?;
+                let drop_if_exists = cursor.string()?;
+                Ok(Some(Record::Entry(ArchiveEntry {
+                    kind,
+                    section,
+                    name,
+                    table: (!table.is_empty()).then_some(table),
+                    sql,
+                    drop: (!drop.is_empty()).then_some(drop),
+                    drop_if_exists: (!drop_if_exists.is_empty()).then_some(drop_if_exists),
+                })))
+            }
+            TAG_DATA => {
+                self.records += 1;
+                let mut cursor = Payload::new(&payload);
+                let table = cursor.string()?;
+                let sql = cursor.string()?;
+                let rows = cursor.u64()?;
+                let data = cursor.bytes()?.to_vec();
+                Ok(Some(Record::Data(DataBlock {
+                    table,
+                    sql,
+                    rows,
+                    data,
+                })))
+            }
+            TAG_END => {
+                let mut cursor = Payload::new(&payload);
+                let expected = cursor.u64()?;
+                if expected != self.records {
+                    return Err(ArchiveError::RecordCountMismatch {
+                        expected,
+                        actual: self.records,
+                    });
+                }
+                self.done = true;
+                Ok(None)
+            }
+            other => Err(ArchiveError::BadTag(other)),
+        }
+    }
+
+    fn read_record(&mut self) -> Result<(u8, Vec<u8>), ArchiveError> {
+        let mut tag = [0u8; 1];
+        read_exact(&mut self.reader, &mut tag)?;
+        let mut length_bytes = [0u8; 4];
+        read_exact(&mut self.reader, &mut length_bytes)?;
+        let length = u32::from_le_bytes(length_bytes);
+        if length > MAX_PAYLOAD {
+            return Err(ArchiveError::TooLarge(length));
+        }
+        let mut payload = vec![0u8; length as usize];
+        read_exact(&mut self.reader, &mut payload)?;
+        let mut crc_bytes = [0u8; 4];
+        read_exact(&mut self.reader, &mut crc_bytes)?;
+        let stored = u32::from_le_bytes(crc_bytes);
+        let computed = crc32c(&payload);
+        if stored != computed {
+            return Err(ArchiveError::Corrupt {
+                record: self.index,
+                expected: stored,
+                actual: computed,
+            });
+        }
+        self.index += 1;
+        Ok((tag[0], payload))
     }
 }
 
@@ -592,6 +929,7 @@ mod tests {
             records: vec![
                 Record::Entry(ArchiveEntry {
                     kind: EntryKind::Table,
+                    section: Section::PreData,
                     name: "\"public\".\"users\"".to_owned(),
                     table: Some("\"public\".\"users\"".to_owned()),
                     sql: "CREATE TABLE \"public\".\"users\" (\"id\" integer);\n".to_owned(),
@@ -608,6 +946,7 @@ mod tests {
                 }),
                 Record::Entry(ArchiveEntry {
                     kind: EntryKind::Trigger,
+                    section: Section::PostData,
                     name: "\"t\" on \"public\".\"users\"".to_owned(),
                     table: Some("\"public\".\"users\"".to_owned()),
                     sql: "CREATE TRIGGER t BEFORE INSERT ON \"public\".\"users\" EXECUTE FUNCTION f();\n"
@@ -718,6 +1057,18 @@ mod tests {
             EntryKind::Comment,
             EntryKind::Owner,
             EntryKind::Acl,
+            EntryKind::Policy,
+            EntryKind::Publication,
+            EntryKind::Subscription,
+            EntryKind::Collation,
+            EntryKind::Statistics,
+            EntryKind::StorageParameter,
+            EntryKind::ColumnAcl,
+            EntryKind::SecurityLabel,
+            EntryKind::EventTrigger,
+            EntryKind::ForeignServer,
+            EntryKind::UserMapping,
+            EntryKind::ExtensionMember,
             EntryKind::Other,
         ];
         for kind in kinds {
@@ -728,6 +1079,34 @@ mod tests {
             EntryKind::from_u8(200),
             Err(ArchiveError::BadEntryKind(200))
         ));
+    }
+
+    #[test]
+    fn streaming_reader_matches_buffered_read() {
+        let bytes = encoded();
+        let expected = read(&mut bytes.as_slice()).unwrap();
+        let (meta, mut reader) = ArchiveReader::new(bytes.as_slice()).unwrap();
+        assert_eq!(meta, expected.meta);
+        let mut records = Vec::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            records.push(record);
+        }
+        assert_eq!(records, expected.records);
+    }
+
+    #[test]
+    fn streaming_reader_reports_truncation() {
+        let bytes = encoded();
+        let truncated = &bytes[..bytes.len() - 6];
+        let mut reader = ArchiveReader::new(truncated).unwrap().1;
+        loop {
+            match reader.next_record() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("expected truncation"),
+                Err(ArchiveError::Truncated) => break,
+                Err(other) => panic!("unexpected error {other:?}"),
+            }
+        }
     }
 
     #[test]

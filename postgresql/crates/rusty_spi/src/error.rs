@@ -53,6 +53,13 @@ pub enum SpiBridgeError {
     },
     /// The statement or feature is not supported by the bridge.
     Unsupported(String),
+    /// A SQL statement failed with a specific PostgreSQL condition.
+    Sql {
+        /// Five-character SQLSTATE code.
+        sqlstate: String,
+        /// Primary message text.
+        message: String,
+    },
     /// Internal state was inconsistent.
     Internal(String),
     /// PL/pgSQL compilation or execution failed.
@@ -67,19 +74,23 @@ impl SpiBridgeError {
             Self::Parse { .. } => "42601",
             Self::Planner(error) => error.code(),
             Self::Execution(error) => error.sqlstate(),
-            Self::Heap(_) => "58030",
+            Self::Heap(error) => heap_sqlstate(error),
             Self::Catalog(error) => match error {
                 CatalogError::NotFound(_) => "42704",
                 CatalogError::Duplicate(_) => "42710",
                 CatalogError::InvalidName(_) => "42602",
                 CatalogError::PermissionDenied(_) => "42501",
                 CatalogError::OutOfOids => "54000",
+                CatalogError::Corrupt(_) => "XX000",
+                CatalogError::Storage(_) => "58030",
+                CatalogError::InvalidOperation(_) => "0A000",
             },
             Self::Mvcc(_) => "XX000",
             Self::Io(_) => "58030",
             Self::Parameter { .. } => "42804",
             Self::Arity { .. } => "42P02",
             Self::Unsupported(_) => "0A000",
+            Self::Sql { sqlstate, .. } => sqlstate,
             Self::Internal(_) => "XX000",
             Self::Plpgsql(error) => &error.sqlstate,
         }
@@ -103,6 +114,7 @@ impl SpiBridgeError {
                 "wrong number of parameters specified for query: expected {expected}, got {actual}"
             ),
             Self::Unsupported(message) | Self::Internal(message) => message.clone(),
+            Self::Sql { message, .. } => message.clone(),
             Self::Plpgsql(error) => error.message.clone(),
         }
     }
@@ -153,6 +165,16 @@ impl std::error::Error for SpiBridgeError {
             Self::Plpgsql(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+/// Maps a heap error to the SQLSTATE of its underlying condition.
+fn heap_sqlstate(error: &HeapError) -> &'static str {
+    match error {
+        HeapError::Mvcc(_) | HeapError::Corrupt(_) => "XX000",
+        HeapError::TooLarge => "54000",
+        HeapError::UnsupportedType(_) => "0A000",
+        HeapError::Storage(_) | HeapError::Wal(_) | HeapError::Io(_) => "58030",
     }
 }
 

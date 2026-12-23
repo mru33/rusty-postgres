@@ -12,13 +12,17 @@
 //! methods because `rusty_sys` does not expose `pread`/`pwrite` yet.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use rusty_sys::{O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC, fdatasync, fsync, ftruncate, open_path};
+use rusty_sys::{
+    O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC, POSIX_FADV_DONTNEED, POSIX_FADV_WILLNEED, fadvise,
+    fdatasync, fsync, ftruncate, open_path,
+};
 
 use crate::error::StorageError;
 use crate::page::{PAGE_SIZE, Page};
@@ -28,6 +32,56 @@ pub const RELSEG_SIZE: u32 = 128 * 1024;
 
 /// Size of one relation segment in bytes (1 GiB).
 pub const RELSEG_SIZE_BYTES: u64 = RELSEG_SIZE as u64 * PAGE_SIZE as u64;
+
+const POSIX_FADV_NORMAL: i32 = 0;
+const POSIX_FADV_SEQUENTIAL: i32 = 2;
+
+/// Page-cache advice applied to relation reads and writes.
+///
+/// The default is [`CacheAdvice::Normal`], which leaves the kernel's default
+/// caching policy in place. Advice is a hint: a failing `fadvise` call never
+/// fails the relation I/O, but the failure is counted in
+/// [`RelationFile::advice_failures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheAdvice {
+    /// Use the kernel's default policy.
+    #[default]
+    Normal,
+    /// Expect mostly sequential access.
+    Sequential,
+    /// The pages will be needed soon.
+    WillNeed,
+    /// The pages are no longer needed.
+    DontNeed,
+}
+
+impl CacheAdvice {
+    fn as_posix(self) -> i32 {
+        match self {
+            Self::Normal => POSIX_FADV_NORMAL,
+            Self::Sequential => POSIX_FADV_SEQUENTIAL,
+            Self::WillNeed => POSIX_FADV_WILLNEED,
+            Self::DontNeed => POSIX_FADV_DONTNEED,
+        }
+    }
+
+    /// Returns a short stable name for diagnostics.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Sequential => "sequential",
+            Self::WillNeed => "will-need",
+            Self::DontNeed => "dont-need",
+        }
+    }
+}
+
+impl fmt::Display for CacheAdvice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Returns the segment number that stores `block`.
 #[must_use]
@@ -52,6 +106,13 @@ pub fn segment_path(base: &Path, segment: u32) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// A relation stored as one or more segment files.
 ///
 /// Segments are opened lazily and cached; dropping the relation closes every
@@ -60,6 +121,10 @@ pub fn segment_path(base: &Path, segment: u32) -> PathBuf {
 pub struct RelationFile {
     base: PathBuf,
     segments: BTreeMap<u32, File>,
+    advice: CacheAdvice,
+    advice_calls: u64,
+    advice_failures: u64,
+    directory_syncs: u64,
 }
 
 impl RelationFile {
@@ -74,9 +139,17 @@ impl RelationFile {
     pub fn create(base: impl AsRef<Path>) -> Result<Self, StorageError> {
         let base = base.as_ref().to_path_buf();
         let fd = open_path(&base, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)?;
+        fsync_directory(parent_dir(&base))?;
         let mut segments = BTreeMap::new();
         segments.insert(0, File::from(fd));
-        Ok(Self { base, segments })
+        Ok(Self {
+            base,
+            segments,
+            advice: CacheAdvice::Normal,
+            advice_calls: 0,
+            advice_failures: 0,
+            directory_syncs: 1,
+        })
     }
 
     /// Opens an existing relation at `base`.
@@ -109,7 +182,14 @@ impl RelationFile {
                 format!("relation file {} not found", base.display()),
             )));
         }
-        Ok(Self { base, segments })
+        Ok(Self {
+            base,
+            segments,
+            advice: CacheAdvice::Normal,
+            advice_calls: 0,
+            advice_failures: 0,
+            directory_syncs: 0,
+        })
     }
 
     /// Returns the relation's base path.
@@ -124,13 +204,51 @@ impl RelationFile {
         self.segments.len()
     }
 
+    /// Returns the page-cache advice applied to reads and writes.
+    #[must_use]
+    pub fn cache_advice(&self) -> CacheAdvice {
+        self.advice
+    }
+
+    /// Sets the page-cache advice applied to future reads and writes.
+    pub fn set_cache_advice(&mut self, advice: CacheAdvice) {
+        self.advice = advice;
+    }
+
+    /// Returns a relation with `advice` installed.
+    #[must_use]
+    pub fn with_cache_advice(mut self, advice: CacheAdvice) -> Self {
+        self.advice = advice;
+        self
+    }
+
+    /// Returns how many `fadvise` calls have been made.
+    #[must_use]
+    pub fn advice_calls(&self) -> u64 {
+        self.advice_calls
+    }
+
+    /// Returns how many `fadvise` calls failed.
+    #[must_use]
+    pub fn advice_failures(&self) -> u64 {
+        self.advice_failures
+    }
+
+    /// Returns how many directory `fsync` calls this relation performed.
+    #[must_use]
+    pub fn directory_syncs(&self) -> u64 {
+        self.directory_syncs
+    }
+
     fn ensure_segment(&mut self, segment: u32) -> Result<&File, StorageError> {
         use std::collections::btree_map::Entry;
+        let path = segment_path(&self.base, segment);
         match self.segments.entry(segment) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let path = segment_path(&self.base, segment);
                 let fd = open_path(&path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)?;
+                fsync_directory(parent_dir(&path))?;
+                self.directory_syncs += 1;
                 Ok(entry.insert(File::from(fd)))
             }
         }
@@ -143,21 +261,66 @@ impl RelationFile {
     /// Returns [`StorageError::Io`] when the block is past the end of the file
     /// or the read fails.
     pub fn read_block(&mut self, block: u32, page: &mut Page) -> Result<(), StorageError> {
-        let file = self.ensure_segment(segment_number(block))?;
-        let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
-        file.read_exact_at(page.as_bytes_mut(), offset)?;
+        let advice = self.advice;
+        let mut advice_failed = false;
+        {
+            let file = self.ensure_segment(segment_number(block))?;
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            if advice != CacheAdvice::Normal {
+                advice_failed = fadvise(
+                    file.as_raw_fd(),
+                    offset as i64,
+                    PAGE_SIZE as i64,
+                    advice.as_posix(),
+                )
+                .is_err();
+            }
+            file.read_exact_at(page.as_bytes_mut(), offset)?;
+        }
+        if advice != CacheAdvice::Normal {
+            self.advice_calls += 1;
+            if advice_failed {
+                self.advice_failures += 1;
+            }
+        }
         Ok(())
     }
 
     /// Writes `page` to `block`, extending the segment if necessary.
     ///
+    /// Missing space is preallocated with `ftruncate` before the write, and the
+    /// configured [`CacheAdvice`] is applied to the target range.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Io`] when the write fails.
     pub fn write_block(&mut self, block: u32, page: &Page) -> Result<(), StorageError> {
-        let file = self.ensure_segment(segment_number(block))?;
-        let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
-        file.write_all_at(page.as_bytes(), offset)?;
+        let advice = self.advice;
+        let mut advice_failed = false;
+        {
+            let file = self.ensure_segment(segment_number(block))?;
+            let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
+            let needed = offset + PAGE_SIZE as u64;
+            if file.metadata()?.len() < needed {
+                ftruncate(file.as_raw_fd(), needed as i64)?;
+            }
+            if advice != CacheAdvice::Normal {
+                advice_failed = fadvise(
+                    file.as_raw_fd(),
+                    offset as i64,
+                    PAGE_SIZE as i64,
+                    advice.as_posix(),
+                )
+                .is_err();
+            }
+            file.write_all_at(page.as_bytes(), offset)?;
+        }
+        if advice != CacheAdvice::Normal {
+            self.advice_calls += 1;
+            if advice_failed {
+                self.advice_failures += 1;
+            }
+        }
         Ok(())
     }
 
@@ -262,16 +425,300 @@ impl Drop for RelationFile {
     }
 }
 
+/// Flushes a directory's entries (creates, renames, unlinks) to stable storage.
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] when the directory cannot be opened or synced.
+pub fn fsync_directory(path: &Path) -> Result<(), StorageError> {
+    let directory = File::open(path)?;
+    rusty_sys::fsync(directory.as_raw_fd())?;
+    Ok(())
+}
+
+/// Linux `O_DIRECT` flag value.
+pub const O_DIRECT: i32 = 0o40000;
+
+/// Required alignment of a direct-I/O buffer's address.
+pub const DIRECT_IO_MEMORY_ALIGNMENT: usize = 4096;
+
+/// Required alignment of a direct-I/O file offset.
+pub const DIRECT_IO_OFFSET_ALIGNMENT: u64 = 512;
+
+/// Required alignment of a direct-I/O transfer length.
+pub const DIRECT_IO_LENGTH_ALIGNMENT: usize = 512;
+
+/// A page-aligned buffer backed by a read/write `mmap` region.
+///
+/// The region is mapped from `/dev/zero`, so it is anonymous, zero-filled and
+/// page-aligned; no temporary file is created. The mapping lives until the
+/// buffer is dropped.
+#[derive(Debug)]
+pub struct AlignedBuffer {
+    mapping: rusty_sys::Mmap,
+    len: usize,
+}
+
+impl AlignedBuffer {
+    /// Allocates a zero-filled buffer of `len` usable bytes.
+    ///
+    /// The underlying mapping is rounded up to
+    /// [`DIRECT_IO_MEMORY_ALIGNMENT`], so the first byte is page-aligned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when `/dev/zero` cannot be opened or mapped.
+    pub fn new(len: usize) -> io::Result<Self> {
+        let mapped_len = len
+            .max(1)
+            .div_ceil(DIRECT_IO_MEMORY_ALIGNMENT)
+            .checked_mul(DIRECT_IO_MEMORY_ALIGNMENT)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "aligned buffer length overflows",
+                )
+            })?;
+        let fd = rusty_sys::open_path(
+            Path::new("/dev/zero"),
+            rusty_sys::O_RDWR | rusty_sys::O_CLOEXEC,
+            0,
+        )?;
+        let mapping = rusty_sys::Mmap::map(fd.as_raw_fd(), mapped_len, 0, true)?;
+        Ok(Self { mapping, len })
+    }
+
+    /// Returns the usable length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when the buffer has no usable bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the usable bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.mapping.as_slice()[..self.len]
+    }
+
+    /// Returns the usable bytes mutably.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.mapping.as_mut_slice()[..self.len]
+    }
+}
+
+fn validate_direct_io(offset: u64, len: usize, address: usize) -> io::Result<()> {
+    if offset % DIRECT_IO_OFFSET_ALIGNMENT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("direct-I/O offset {offset} is not {DIRECT_IO_OFFSET_ALIGNMENT}-byte aligned"),
+        ));
+    }
+    if len == 0 || len % DIRECT_IO_LENGTH_ALIGNMENT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "direct-I/O length {len} is not a positive multiple of {DIRECT_IO_LENGTH_ALIGNMENT}"
+            ),
+        ));
+    }
+    if address % DIRECT_IO_MEMORY_ALIGNMENT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "direct-I/O buffer address {address:#X} is not {DIRECT_IO_MEMORY_ALIGNMENT}-byte aligned"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads at `offset` into `buffer` using direct-I/O alignment rules.
+///
+/// `file` must have been opened with [`O_DIRECT`] for the kernel to bypass the
+/// page cache; the validation is identical either way.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] when the offset, length or buffer
+/// address is misaligned, or the underlying read error.
+pub fn direct_read(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+    validate_direct_io(offset, buffer.len(), buffer.as_ptr() as usize)?;
+    file.read_at(buffer, offset)
+}
+
+/// Writes `buffer` at `offset` using direct-I/O alignment rules.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] when the offset, length or buffer
+/// address is misaligned, or the underlying write error.
+pub fn direct_write(file: &File, offset: u64, buffer: &[u8]) -> io::Result<()> {
+    validate_direct_io(offset, buffer.len(), buffer.as_ptr() as usize)?;
+    file.write_all_at(buffer, offset)
+}
+
+/// A read-only, mmap-backed view of a relation.
+///
+/// Segments are mapped lazily on first access and unmapped when the value is
+/// dropped. [`block`](Self::block) returns a zero-copy slice straight from the
+/// mapping. If a mapping fails, or the requested block is outside the mapped
+/// range, the same method falls back to [`RelationFile::read_block`] and
+/// returns the bytes of an internal fallback page.
+///
+/// Growth is handled on every access: the segment length is re-read and a
+/// shorter mapping is replaced. [`invalidate`](Self::invalidate) forces every
+/// segment to be mapped again on the next access.
+///
+/// # Concurrency
+///
+/// Mappings are read-only. Several [`MappedRelation`] values (one per thread)
+/// may read the same file while a writer appends new blocks through
+/// [`RelationFile`]; a reader only observes a new block after the writer has
+/// written and synced it and the reader remaps. A single value is not shared
+/// across threads.
+#[derive(Debug)]
+pub struct MappedRelation {
+    relation: RelationFile,
+    mappings: BTreeMap<u32, rusty_sys::Mmap>,
+    fallback: Page,
+    map_attempts: u64,
+    map_failures: u64,
+    fail_next_mapping: bool,
+}
+
+impl MappedRelation {
+    /// Opens an existing relation for read-only mapped access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the relation cannot be opened.
+    pub fn open(base: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Ok(Self {
+            relation: RelationFile::open(base)?,
+            mappings: BTreeMap::new(),
+            fallback: Page::new(),
+            map_attempts: 0,
+            map_failures: 0,
+            fail_next_mapping: false,
+        })
+    }
+
+    /// Returns the relation path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.relation.path()
+    }
+
+    /// Returns the relation size in blocks.
+    ///
+    /// # Errors
+    ///
+    /// Propagates segment metadata errors.
+    pub fn nblocks(&self) -> Result<u64, StorageError> {
+        self.relation.nblocks()
+    }
+
+    /// Returns how many segments are currently mapped.
+    #[must_use]
+    pub fn mapped_segments(&self) -> usize {
+        self.mappings.len()
+    }
+
+    /// Returns how many mapping attempts have been made.
+    #[must_use]
+    pub fn map_attempts(&self) -> u64 {
+        self.map_attempts
+    }
+
+    /// Returns how many mapping attempts failed.
+    #[must_use]
+    pub fn map_failures(&self) -> u64 {
+        self.map_failures
+    }
+
+    /// Drops every mapping; the next access maps again.
+    pub fn invalidate(&mut self) {
+        self.mappings.clear();
+    }
+
+    /// Makes the next mapping attempt fail, exercising the pread fallback.
+    #[cfg(test)]
+    fn fail_next_mapping(&mut self) {
+        self.fail_next_mapping = true;
+    }
+
+    /// Returns the bytes of one block, mapping its segment when possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when neither the mapping nor the
+    /// fallback read can supply the block.
+    pub fn block(&mut self, blockno: u32) -> Result<&[u8], StorageError> {
+        let segment = segment_number(blockno);
+        let offset = u64::from(block_in_segment(blockno)) * PAGE_SIZE as u64;
+        let needed = offset + PAGE_SIZE as u64;
+        let mapped_len = self
+            .mappings
+            .get(&segment)
+            .map_or(0, |mapping| mapping.len() as u64);
+        let file_len = match self.relation.segments.get(&segment) {
+            Some(file) => file.metadata()?.len(),
+            None => 0,
+        };
+        if file_len >= needed && mapped_len < needed {
+            self.map_attempts += 1;
+            let inject = self.fail_next_mapping;
+            self.fail_next_mapping = false;
+            let mapped = if inject {
+                None
+            } else {
+                let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
+                self.relation.segments.get(&segment).and_then(|file| {
+                    rusty_sys::Mmap::map(file.as_raw_fd(), file_len, 0, false).ok()
+                })
+            };
+            match mapped {
+                Some(mapping) => {
+                    self.mappings.insert(segment, mapping);
+                }
+                None => {
+                    self.map_failures += 1;
+                    self.mappings.remove(&segment);
+                }
+            }
+        }
+        if let Some(mapping) = self.mappings.get(&segment) {
+            if needed <= mapping.len() as u64 {
+                let start = offset as usize;
+                return Ok(&mapping.as_slice()[start..start + PAGE_SIZE]);
+            }
+        }
+
+        let mut page = Page::new();
+        self.relation.read_block(blockno, &mut page)?;
+        self.fallback = page;
+        Ok(self.fallback.as_bytes())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile, block_in_segment, segment_number,
-        segment_path,
+        AlignedBuffer, CacheAdvice, DIRECT_IO_MEMORY_ALIGNMENT, MappedRelation, O_DIRECT,
+        RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile, block_in_segment, direct_read, direct_write,
+        fsync_directory, segment_number, segment_path, validate_direct_io,
     };
     use crate::error::StorageError;
     use crate::page::Page;
     use crate::test_support::TempDir;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn segment_mapping_is_one_gib() {
@@ -395,5 +842,340 @@ mod tests {
         let mut read = Page::new();
         rel.read_block(0, &mut read).unwrap();
         assert_eq!(read.lsn(), 77);
+    }
+
+    #[test]
+    fn cache_advice_defaults_to_normal_and_roundtrips() {
+        let dir = TempDir::new("smgr_advice_default");
+        let rel = RelationFile::create(dir.join("rel")).unwrap();
+        assert_eq!(rel.cache_advice(), CacheAdvice::Normal);
+        assert_eq!(rel.advice_calls(), 0);
+        assert_eq!(rel.advice_failures(), 0);
+
+        let rel = rel.with_cache_advice(CacheAdvice::DontNeed);
+        assert_eq!(rel.cache_advice(), CacheAdvice::DontNeed);
+        assert_eq!(CacheAdvice::Sequential.to_string(), "sequential");
+        assert_eq!(CacheAdvice::WillNeed.as_str(), "will-need");
+    }
+
+    #[test]
+    fn cache_advice_is_applied_to_reads_and_writes() {
+        let dir = TempDir::new("smgr_advice_calls");
+        let mut rel = RelationFile::create(dir.join("rel"))
+            .unwrap()
+            .with_cache_advice(CacheAdvice::WillNeed);
+        rel.extend_to(1).unwrap();
+        rel.write_block(0, &Page::new()).unwrap();
+        let mut page = Page::new();
+        rel.read_block(0, &mut page).unwrap();
+
+        assert_eq!(rel.advice_calls(), 2);
+        assert!(rel.advice_failures() <= rel.advice_calls());
+    }
+
+    #[test]
+    fn write_block_preallocates_the_target_segment() {
+        let dir = TempDir::new("smgr_preallocate");
+        let path = dir.join("rel");
+        let mut rel = RelationFile::create(&path).unwrap();
+        rel.write_block(3, &Page::new()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4 * crate::page::PAGE_SIZE as u64
+        );
+        assert_eq!(rel.nblocks().unwrap(), 4);
+    }
+
+    #[test]
+    fn mapped_read_equals_pread() {
+        let dir = TempDir::new("mapped_equals_pread");
+        let path = dir.join("rel");
+        let mut page = Page::new();
+        page.init();
+        page.set_lsn(0x1234);
+        page.insert_item(b"mapped payload").unwrap();
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.extend_to(1).unwrap();
+            rel.write_block(0, &page).unwrap();
+            rel.fsync().unwrap();
+        }
+
+        let mut mapped = MappedRelation::open(&path).unwrap();
+        assert_eq!(mapped.nblocks().unwrap(), 1);
+        let mapped_bytes = mapped.block(0).unwrap().to_vec();
+
+        let mut rel = RelationFile::open(&path).unwrap();
+        let mut pread = Page::new();
+        rel.read_block(0, &mut pread).unwrap();
+
+        assert_eq!(mapped_bytes, page.as_bytes());
+        assert_eq!(mapped_bytes, pread.as_bytes());
+    }
+
+    #[test]
+    fn mapping_is_lazy_and_reused() {
+        let dir = TempDir::new("mapped_lazy");
+        let path = dir.join("rel");
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.write_block(0, &Page::new()).unwrap();
+            rel.fsync().unwrap();
+        }
+        let mut mapped = MappedRelation::open(&path).unwrap();
+        assert_eq!(mapped.mapped_segments(), 0);
+        assert_eq!(mapped.map_attempts(), 0);
+        let _ = mapped.block(0).unwrap();
+        assert_eq!(mapped.mapped_segments(), 1);
+        assert_eq!(mapped.map_attempts(), 1);
+        let _ = mapped.block(0).unwrap();
+        assert_eq!(mapped.map_attempts(), 1);
+    }
+
+    #[test]
+    fn mapping_sees_new_data_after_growth() {
+        let dir = TempDir::new("mapped_growth");
+        let path = dir.join("rel");
+        let mut first = Page::new();
+        first.init();
+        first.set_prune_xid(11);
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.extend_to(1).unwrap();
+            rel.write_block(0, &first).unwrap();
+            rel.fsync().unwrap();
+        }
+
+        let mut mapped = MappedRelation::open(&path).unwrap();
+        {
+            let bytes = mapped.block(0).unwrap();
+            assert_eq!(Page::from_bytes(bytes).unwrap().prune_xid(), 11);
+        }
+
+        let mut second = Page::new();
+        second.init();
+        second.set_prune_xid(22);
+        {
+            let mut writer = RelationFile::open(&path).unwrap();
+            writer.extend_to(2).unwrap();
+            writer.write_block(1, &second).unwrap();
+            writer.fsync().unwrap();
+        }
+
+        {
+            let bytes = mapped.block(1).unwrap();
+            assert_eq!(Page::from_bytes(bytes).unwrap().prune_xid(), 22);
+        }
+        {
+            let bytes = mapped.block(0).unwrap();
+            assert_eq!(Page::from_bytes(bytes).unwrap().prune_xid(), 11);
+        }
+    }
+
+    #[test]
+    fn invalidate_drops_mappings() {
+        let dir = TempDir::new("mapped_invalidate");
+        let path = dir.join("rel");
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.write_block(0, &Page::new()).unwrap();
+            rel.fsync().unwrap();
+        }
+        let mut mapped = MappedRelation::open(&path).unwrap();
+        let _ = mapped.block(0).unwrap();
+        assert_eq!(mapped.mapped_segments(), 1);
+        mapped.invalidate();
+        assert_eq!(mapped.mapped_segments(), 0);
+        let _ = mapped.block(0).unwrap();
+        assert_eq!(mapped.mapped_segments(), 1);
+        assert_eq!(mapped.map_attempts(), 2);
+    }
+
+    #[test]
+    fn mapping_failure_falls_back_to_pread() {
+        let dir = TempDir::new("mapped_fallback");
+        let path = dir.join("rel");
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(77);
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.write_block(0, &page).unwrap();
+            rel.fsync().unwrap();
+        }
+        let mut mapped = MappedRelation::open(&path).unwrap();
+        mapped.fail_next_mapping();
+        let bytes = mapped.block(0).unwrap();
+        assert_eq!(Page::from_bytes(bytes).unwrap().prune_xid(), 77);
+        assert_eq!(mapped.map_failures(), 1);
+        assert_eq!(mapped.mapped_segments(), 0);
+    }
+
+    #[test]
+    fn concurrent_mapped_readers_with_a_writer() {
+        let dir = TempDir::new("mapped_concurrent");
+        let path = dir.join("rel");
+        let mut first = Page::new();
+        first.init();
+        first.set_prune_xid(31);
+        {
+            let mut rel = RelationFile::create(&path).unwrap();
+            rel.extend_to(1).unwrap();
+            rel.write_block(0, &first).unwrap();
+            rel.fsync().unwrap();
+        }
+        let mut second = Page::new();
+        second.init();
+        second.set_prune_xid(32);
+
+        let barrier = Arc::new(Barrier::new(5));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut mapped = MappedRelation::open(&path).unwrap();
+                    barrier.wait();
+                    let bytes = mapped.block(0).unwrap();
+                    assert_eq!(Page::from_bytes(bytes).unwrap().prune_xid(), 31);
+                    let mut seen = false;
+                    for _ in 0..5_000_000 {
+                        if let Ok(bytes) = mapped.block(1) {
+                            if Page::from_bytes(bytes).unwrap().prune_xid() == 32 {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(seen, "reader never saw the newly written block");
+                });
+            }
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let mut writer = RelationFile::open(&path).unwrap();
+                writer.extend_to(2).unwrap();
+                writer.write_block(1, &second).unwrap();
+                writer.fsync().unwrap();
+            });
+        });
+    }
+
+    #[test]
+    fn aligned_buffer_is_page_aligned() {
+        let buffer = AlignedBuffer::new(1).unwrap();
+        assert_eq!(buffer.len(), 1);
+        assert!(!buffer.is_empty());
+        assert_eq!(
+            buffer.as_slice().as_ptr() as usize % DIRECT_IO_MEMORY_ALIGNMENT,
+            0
+        );
+        let empty = AlignedBuffer::new(0).unwrap();
+        assert!(empty.is_empty());
+        assert!(empty.as_slice().is_empty());
+    }
+
+    #[test]
+    fn aligned_buffer_roundtrip() {
+        let mut buffer = AlignedBuffer::new(1024).unwrap();
+        for (index, byte) in buffer.as_mut_slice().iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        for (index, byte) in buffer.as_slice().iter().enumerate() {
+            assert_eq!(*byte, (index % 251) as u8);
+        }
+    }
+
+    #[test]
+    fn direct_io_alignment_validation() {
+        assert!(validate_direct_io(0, 512, 4096).is_ok());
+        assert!(validate_direct_io(1, 512, 4096).is_err());
+        assert!(validate_direct_io(0, 100, 4096).is_err());
+        assert!(validate_direct_io(0, 0, 4096).is_err());
+        assert!(validate_direct_io(0, 512, 1).is_err());
+    }
+
+    #[test]
+    fn direct_io_roundtrip_if_supported() {
+        let dir = TempDir::new("direct_io");
+        let path = dir.join("rel");
+        let fd = match rusty_sys::open_path(
+            &path,
+            O_DIRECT | rusty_sys::O_RDWR | rusty_sys::O_CREAT | rusty_sys::O_CLOEXEC,
+            0o600,
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return,
+        };
+        let file = std::fs::File::from(fd);
+        let mut write = AlignedBuffer::new(4096).unwrap();
+        write.as_mut_slice()[..512].fill(0x5A);
+        if direct_write(&file, 0, &write.as_slice()[..512]).is_err() {
+            return;
+        }
+        if file.sync_all().is_err() {
+            return;
+        }
+        let mut read = AlignedBuffer::new(4096).unwrap();
+        if let Ok(count) = direct_read(&file, 0, &mut read.as_mut_slice()[..512]) {
+            assert_eq!(count, 512);
+            assert!(read.as_slice()[..512].iter().all(|byte| *byte == 0x5A));
+        }
+    }
+
+    #[test]
+    fn direct_write_rejects_misaligned_offset() {
+        let dir = TempDir::new("direct_offset");
+        let path = dir.join("rel");
+        let file = std::fs::File::create(&path).unwrap();
+        let buffer = AlignedBuffer::new(4096).unwrap();
+        let err = direct_write(&file, 1, &buffer.as_slice()[..512]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn direct_read_rejects_misaligned_length() {
+        let dir = TempDir::new("direct_length");
+        let path = dir.join("rel");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut buffer = AlignedBuffer::new(4096).unwrap();
+        let err = direct_read(&file, 0, &mut buffer.as_mut_slice()[..100]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn fsync_directory_succeeds() {
+        let dir = TempDir::new("fsync_dir");
+        fsync_directory(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn creating_and_extending_syncs_directories() {
+        let dir = TempDir::new("dir_syncs");
+        let path = dir.join("rel");
+        let mut rel = RelationFile::create(&path).unwrap();
+        assert_eq!(rel.directory_syncs(), 1);
+        rel.write_block(RELSEG_SIZE, &Page::new()).unwrap();
+        assert_eq!(rel.directory_syncs(), 2);
+        assert!(dir.join("rel.1").exists());
+    }
+
+    #[test]
+    fn extend_to_preallocates_the_exact_size() {
+        let dir = TempDir::new("extend_prealloc");
+        let path = dir.join("rel");
+        let mut rel = RelationFile::create(&path).unwrap();
+        rel.extend_to(3).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            3 * crate::page::PAGE_SIZE as u64
+        );
+        rel.extend_to(5).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            5 * crate::page::PAGE_SIZE as u64
+        );
     }
 }

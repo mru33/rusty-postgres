@@ -21,6 +21,8 @@ pub enum IndexKind {
     Gin,
     /// A generalised search tree.
     Gist,
+    /// A space-partitioned search tree.
+    SpGist,
 }
 
 impl IndexKind {
@@ -33,6 +35,7 @@ impl IndexKind {
             Self::Brin => "brin",
             Self::Gin => "gin",
             Self::Gist => "gist",
+            Self::SpGist => "spgist",
         }
     }
 }

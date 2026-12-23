@@ -10,4 +10,6 @@ description = "psql-compatible interactive terminal for Rusty PostgreSQL."
 rusty_client = { path = "../rusty_client" }
 
 [dev-dependencies]
+rusty_initdb = { path = "../rusty_initdb" }
 rusty_pgwire = { path = "../rusty_pgwire" }
+rusty_server = { path = "../rusty_server" }

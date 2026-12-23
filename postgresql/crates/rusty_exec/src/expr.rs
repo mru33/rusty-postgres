@@ -14,7 +14,8 @@ use std::rc::Rc;
 use rusty_funcs::{AggregateKind, Registry, cast};
 use rusty_planner::plan::PlanColumn;
 use rusty_planner::query::{
-    AggregateExpr, BoolOp, Const, ConstValue, Expr, OpKind, UnaryKind, Var,
+    AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, OpKind, SubPlanKind,
+    UnaryKind, Var,
 };
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
@@ -24,6 +25,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::ExecError;
+use crate::subquery::SubqueryScope;
 use crate::vector::{Batch, Vector};
 
 /// `unknown` pseudo-type OID.
@@ -297,6 +299,33 @@ enum ExprKind {
     },
     Greatest(Vec<CompiledExpr>),
     Least(Vec<CompiledExpr>),
+    Array {
+        elements: Vec<CompiledExpr>,
+        element_type: u32,
+    },
+    QuantifiedArray {
+        op: OpKind,
+        all: bool,
+        left: Box<CompiledExpr>,
+        array: Box<CompiledExpr>,
+    },
+    Subquery {
+        entry: usize,
+        scope: Rc<SubqueryScope>,
+        test: Option<Box<CompiledExpr>>,
+        param_exprs: Vec<CompiledExpr>,
+        negated: bool,
+        compare: Option<OpKind>,
+        all: bool,
+    },
+}
+
+/// Extra semantics of a compiled subquery test.
+#[derive(Clone, Debug, Default)]
+struct SubqueryOptions {
+    negated: bool,
+    compare: Option<OpKind>,
+    all: bool,
 }
 
 /// An expression compiled against a [`Layout`], ready to evaluate over
@@ -629,6 +658,111 @@ impl CompiledExpr {
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
+            ExprKind::Array {
+                elements,
+                element_type,
+            } => {
+                let _ = element_type;
+                let vectors = elements
+                    .iter()
+                    .map(|element| element.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let values: Vec<Datum> = vectors
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    out.push(Some(Datum::Array(values)));
+                }
+                Ok(Vector::Datum(out))
+            }
+            ExprKind::QuantifiedArray {
+                op,
+                all,
+                left,
+                array,
+            } => {
+                let left = left.eval(batch)?;
+                let array = array.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let tested = left.get(row).unwrap_or(Datum::Null);
+                    match array.get(row).unwrap_or(Datum::Null) {
+                        Datum::Null => out.push(Datum::Null),
+                        Datum::Array(elements) => {
+                            let rows: Vec<Vec<Datum>> =
+                                elements.into_iter().map(|element| vec![element]).collect();
+                            out.push(quantifier(&self.registry, tested, *op, &rows, *all)?);
+                        }
+                        other => {
+                            return Err(ExecError::Type(format!(
+                                "ANY/ALL expects an array, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                }
+                Vector::try_from_datums(&out, OID_BOOL)
+            }
+            ExprKind::Subquery {
+                entry,
+                scope,
+                test,
+                param_exprs,
+                negated,
+                compare,
+                all,
+            } => {
+                let test_vector = test.as_ref().map(|test| test.eval(batch)).transpose()?;
+                let param_vectors = param_exprs
+                    .iter()
+                    .map(|param| param.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let kind = scope.entry(*entry).kind;
+                let params = scope.entry(*entry).params.clone();
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let outer: Vec<(Var, Datum)> = params
+                        .iter()
+                        .enumerate()
+                        .map(|(index, var)| {
+                            let value = param_vectors
+                                .get(index)
+                                .and_then(|vector| vector.get(row))
+                                .unwrap_or(Datum::Null);
+                            (var.clone(), value)
+                        })
+                        .collect();
+                    let rows = scope.execute(*entry, &outer)?;
+                    let tested = test_vector
+                        .as_ref()
+                        .and_then(|vector| vector.get(row))
+                        .unwrap_or(Datum::Null);
+                    let value = match kind {
+                        SubPlanKind::Scalar => scalar_value(&rows)?,
+                        SubPlanKind::Exists => Datum::Bool(!rows.is_empty()),
+                        SubPlanKind::In => match compare {
+                            Some(op) => quantifier(&self.registry, tested, *op, &rows, *all)?,
+                            None => {
+                                let result =
+                                    quantifier(&self.registry, tested, OpKind::Eq, &rows, false)?;
+                                if *negated {
+                                    negate_three(result)
+                                } else {
+                                    result
+                                }
+                            }
+                        },
+                        SubPlanKind::Any | SubPlanKind::All => {
+                            let op = compare.unwrap_or(OpKind::Eq);
+                            quantifier(&self.registry, tested, op, &rows, kind == SubPlanKind::All)?
+                        }
+                    };
+                    out.push(value);
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
         }
     }
 
@@ -751,6 +885,85 @@ fn values_equal(registry: &Registry, left: &Datum, right: &Datum) -> Result<bool
         other => Err(ExecError::Type(format!(
             "equality returned {} instead of boolean",
             other.type_name()
+        ))),
+    }
+}
+
+/// Returns the registry name of a comparison operator.
+fn comparison_name(op: OpKind) -> Result<&'static str, ExecError> {
+    Ok(match op {
+        OpKind::Eq => "eq",
+        OpKind::NotEq => "ne",
+        OpKind::Lt => "lt",
+        OpKind::LtEq => "le",
+        OpKind::Gt => "gt",
+        OpKind::GtEq => "ge",
+        other => {
+            return Err(ExecError::Unsupported(format!(
+                "operator {} is not a comparison",
+                other.symbol()
+            )));
+        }
+    })
+}
+
+/// Evaluates `test op ANY/ALL (rows)` with SQL NULL semantics.
+fn quantifier(
+    registry: &Registry,
+    test: Datum,
+    op: OpKind,
+    rows: &[Vec<Datum>],
+    all: bool,
+) -> Result<Datum, ExecError> {
+    let name = comparison_name(op)?;
+    let mut saw_null = false;
+    for row in rows {
+        let value = row.first().cloned().unwrap_or(Datum::Null);
+        match registry
+            .call(name, &[test.clone(), value])
+            .map_err(ExecError::Function)?
+        {
+            Datum::Bool(true) => {
+                if !all {
+                    return Ok(Datum::Bool(true));
+                }
+            }
+            Datum::Bool(false) => {
+                if all {
+                    return Ok(Datum::Bool(false));
+                }
+            }
+            Datum::Null => saw_null = true,
+            other => {
+                return Err(ExecError::Type(format!(
+                    "comparison returned {} instead of boolean",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    Ok(if saw_null {
+        Datum::Null
+    } else {
+        Datum::Bool(all)
+    })
+}
+
+/// Negates a three-valued boolean.
+fn negate_three(value: Datum) -> Datum {
+    match value {
+        Datum::Bool(value) => Datum::Bool(!value),
+        other => other,
+    }
+}
+
+/// Reduces a subquery's rows to one scalar, enforcing the single-row rule.
+fn scalar_value(rows: &[Vec<Datum>]) -> Result<Datum, ExecError> {
+    match rows.len() {
+        0 => Ok(Datum::Null),
+        1 => Ok(rows[0].first().cloned().unwrap_or(Datum::Null)),
+        count => Err(ExecError::Plan(format!(
+            "more than one row returned by a subquery used as an expression ({count} rows)"
         ))),
     }
 }
@@ -904,6 +1117,8 @@ pub(crate) struct ExprCompiler<'a> {
     layout: &'a Layout,
     registry: Rc<Registry>,
     params: &'a [Datum],
+    subqueries: Option<Rc<SubqueryScope>>,
+    outer_bindings: &'a [(Var, Datum)],
 }
 
 impl<'a> ExprCompiler<'a> {
@@ -913,7 +1128,20 @@ impl<'a> ExprCompiler<'a> {
             layout,
             registry,
             params,
+            subqueries: None,
+            outer_bindings: &[],
         }
+    }
+
+    /// Adds subquery scope and outer-parameter bindings.
+    pub fn with_context(
+        mut self,
+        subqueries: Option<Rc<SubqueryScope>>,
+        outer_bindings: &'a [(Var, Datum)],
+    ) -> Self {
+        self.subqueries = subqueries;
+        self.outer_bindings = outer_bindings;
+        self
     }
 
     /// Returns the registry shared with compiled expressions.
@@ -960,6 +1188,25 @@ impl<'a> ExprCompiler<'a> {
     /// does not implement, and [`ExecError::Function`] when a function cannot
     /// be resolved.
     pub fn compile(&self, expr: &Expr) -> Result<CompiledExpr, ExecError> {
+        if let Expr::Var(var) = expr {
+            if var.varlevelsup > 0 {
+                if let Some((_, value)) = self
+                    .outer_bindings
+                    .iter()
+                    .find(|(bound, _)| bound.varno == var.varno && bound.varattno == var.varattno)
+                {
+                    return Ok(CompiledExpr::new(
+                        ExprKind::Literal(value.clone()),
+                        var.var_type,
+                        self.registry(),
+                    ));
+                }
+                return Err(ExecError::Plan(format!(
+                    "unbound outer column {} (varno {}, attno {})",
+                    var.name, var.varno, var.varattno
+                )));
+            }
+        }
         if !matches!(expr, Expr::Const(_) | Expr::Param(_) | Expr::Default) {
             if let Some(index) = self.layout.resolve(expr) {
                 let type_oid = self
@@ -974,6 +1221,12 @@ impl<'a> ExprCompiler<'a> {
             }
         }
         match expr {
+            Expr::WindowFunc(_) => Err(ExecError::Unsupported(
+                "window functions are executed by the WindowAgg operator".to_owned(),
+            )),
+            Expr::Grouping { .. } => Err(ExecError::Unsupported(
+                "GROUPING is computed by the aggregate operator".to_owned(),
+            )),
             Expr::Var(var) => Err(ExecError::Plan(format!(
                 "column {} (varno {}, attno {}) is not available from the input",
                 var.name, var.varno, var.varattno
@@ -1226,15 +1479,68 @@ impl<'a> ExprCompiler<'a> {
             Expr::Row(_) => Err(ExecError::Unsupported(
                 "row constructors are not supported".into(),
             )),
-            Expr::Array { .. } => Err(ExecError::Unsupported(
-                "array constructors are not supported".into(),
+            Expr::Array {
+                elements,
+                element_type,
+            } => Ok(CompiledExpr::new(
+                ExprKind::Array {
+                    elements: elements
+                        .iter()
+                        .map(|element| self.compile(element))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    element_type: *element_type,
+                },
+                *element_type,
+                self.registry(),
             )),
             Expr::Default => Err(ExecError::Unsupported(
                 "DEFAULT is only valid in INSERT and UPDATE assignments".into(),
             )),
-            Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => Err(
-                ExecError::Unsupported("subquery expressions are not executable here".into()),
-            ),
+            Expr::ScalarSubquery(_) => {
+                self.compile_subquery(&[SubPlanKind::Scalar], None, false, None, expr.expr_type())
+            }
+            Expr::Exists(_) => {
+                self.compile_subquery(&[SubPlanKind::Exists], None, false, None, OID_BOOL)
+            }
+            Expr::InSubquery {
+                expr: tested,
+                negated,
+                ..
+            } => {
+                let tested = self.compile(tested)?;
+                self.compile_subquery(&[SubPlanKind::In], Some(tested), *negated, None, OID_BOOL)
+            }
+            Expr::AnyAllSubquery {
+                op,
+                quantifier,
+                left,
+                ..
+            } => {
+                let tested = self.compile(left)?;
+                let all = matches!(quantifier, AnyAllQuantifier::All);
+                let kinds: &[SubPlanKind] = if all {
+                    &[SubPlanKind::All]
+                } else {
+                    &[SubPlanKind::Any]
+                };
+                self.compile_subquery(kinds, Some(tested), false, Some(*op), OID_BOOL)
+            }
+            Expr::AnyAllArray {
+                op,
+                quantifier,
+                left,
+                array,
+                ..
+            } => Ok(CompiledExpr::new(
+                ExprKind::QuantifiedArray {
+                    op: *op,
+                    all: matches!(quantifier, AnyAllQuantifier::All),
+                    left: Box::new(self.compile(left)?),
+                    array: Box::new(self.compile(array)?),
+                },
+                OID_BOOL,
+                self.registry(),
+            )),
         }
     }
 
@@ -1250,6 +1556,69 @@ impl<'a> ExprCompiler<'a> {
     /// Builds `NOT arg`.
     fn not(&self, arg: CompiledExpr) -> CompiledExpr {
         CompiledExpr::new(ExprKind::Not(Box::new(arg)), OID_BOOL, self.registry())
+    }
+
+    /// Compiles a subquery expression, claiming a matching subplan entry.
+    fn compile_subquery(
+        &self,
+        kinds: &[SubPlanKind],
+        test: Option<CompiledExpr>,
+        negated: bool,
+        compare: Option<OpKind>,
+        result_type: u32,
+    ) -> Result<CompiledExpr, ExecError> {
+        let Some(scope) = &self.subqueries else {
+            return Err(ExecError::Plan(
+                "subquery expression has no SubPlan context".into(),
+            ));
+        };
+        let entry = scope.take(kinds).ok_or_else(|| {
+            ExecError::Plan(format!("no subplan available for {kinds:?} expression"))
+        })?;
+        self.build_subquery(
+            entry,
+            Rc::clone(scope),
+            test,
+            SubqueryOptions {
+                negated,
+                compare,
+                all: false,
+            },
+            result_type,
+        )
+    }
+
+    /// Builds a compiled subquery node for one entry.
+    fn build_subquery(
+        &self,
+        entry: usize,
+        scope: Rc<SubqueryScope>,
+        test: Option<CompiledExpr>,
+        options: SubqueryOptions,
+        result_type: u32,
+    ) -> Result<CompiledExpr, ExecError> {
+        let params = scope.entry(entry).params.clone();
+        let param_exprs = params
+            .iter()
+            .map(|param| {
+                let mut bound = param.clone();
+                bound.varlevelsup = 0;
+                self.compile(&Expr::Var(bound))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CompiledExpr::new(
+            ExprKind::Subquery {
+                entry,
+                scope,
+                test: test.map(Box::new),
+                param_exprs,
+                negated: options.negated,
+                compare: options.compare,
+                all: options.all,
+            },
+            result_type,
+            self.registry(),
+        ))
     }
 
     /// Converts a planned constant into a datum of its declared type.

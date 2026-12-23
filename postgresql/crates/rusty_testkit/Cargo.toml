@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+rusty_sql = { path = "../rusty_sql" }
+
 [[bin]]
 name = "rusty_regress"
 path = "src/bin/rusty_regress.rs"

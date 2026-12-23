@@ -27,6 +27,10 @@ pub struct IndexEntry {
     pub expressions: Vec<String>,
     /// Partial-index predicate (`indpred`) as raw SQL, if any.
     pub predicate: Option<String>,
+    /// Whether the index is clustered on (`indisclustered`).
+    pub clustered: bool,
+    /// Whether the index is valid and usable (`indisvalid`).
+    pub valid: bool,
 }
 
 impl IndexEntry {
@@ -54,6 +58,8 @@ impl IndexEntry {
             columns: Vec::new(),
             expressions: Vec::new(),
             predicate: None,
+            clustered: false,
+            valid: true,
         })
     }
 
@@ -84,6 +90,18 @@ impl IndexEntry {
     /// Sets the partial-index predicate.
     pub fn with_predicate(mut self, predicate: impl Into<String>) -> Self {
         self.predicate = Some(predicate.into());
+        self
+    }
+
+    /// Sets the clustered flag.
+    pub fn with_clustered(mut self, clustered: bool) -> Self {
+        self.clustered = clustered;
+        self
+    }
+
+    /// Sets the valid flag.
+    pub fn with_valid(mut self, valid: bool) -> Self {
+        self.valid = valid;
         self
     }
 }

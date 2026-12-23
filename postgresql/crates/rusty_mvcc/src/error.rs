@@ -19,9 +19,11 @@ pub enum MvccError {
     Io(io::Error),
     /// Stored MVCC data is internally inconsistent.
     Corrupt(String),
-    /// A snapshot would hold more subtransaction ids than its limit allows.
+    /// A snapshot or multixact structure exceeded its capacity.
     SubXidOverflow,
-    /// The requested operation is recognised but not implemented yet.
+    /// A prepared transaction with this GID already exists (SQLSTATE 42710).
+    DuplicateGid(String),
+    /// The requested operation is recognised but not supported.
     Unsupported(String),
 }
 
@@ -33,6 +35,12 @@ impl fmt::Display for MvccError {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Corrupt(message) => write!(f, "corrupt MVCC data: {message}"),
             Self::SubXidOverflow => f.write_str("too many subtransaction ids in snapshot"),
+            Self::DuplicateGid(gid) => {
+                write!(
+                    f,
+                    "prepared transaction \"{gid}\" already exists (SQLSTATE 42710)"
+                )
+            }
             Self::Unsupported(message) => write!(f, "unsupported MVCC operation: {message}"),
         }
     }

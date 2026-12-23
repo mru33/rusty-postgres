@@ -1,9 +1,16 @@
 //! Collations and the registry that resolves their names.
+//!
+//! Comparisons operate on code points or on case-folded forms. No Unicode
+//! normalization is applied, so canonically equivalent strings that differ in
+//! composition (for example a precomposed `é` and `e` plus a combining acute
+//! accent) are not treated as equal.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use crate::case::case_fold;
 use crate::encoding::EncodingError;
+use crate::normalization::{NormalizationForm, normalize};
 
 /// A total ordering over strings, together with an optional binary sort key.
 ///
@@ -137,11 +144,124 @@ impl Collation for CaseInsensitive {
     }
 }
 
+/// A case-insensitive collation using full Unicode case folding.
+///
+/// Unlike [`CaseInsensitive`], which folds ASCII only, this maps multi-character
+/// folds such as `ß` to `ss`, so `Straße` and `STRASSE` compare equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FullCaseInsensitive;
+
+impl Collation for FullCaseInsensitive {
+    fn name(&self) -> &str {
+        "unicode_ci"
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        case_fold(a).cmp(&case_fold(b))
+    }
+
+    fn sort_key(&self, text: &str) -> Option<Vec<u8>> {
+        Some(case_fold(text).into_bytes())
+    }
+}
+
+/// A collation backed by a named platform locale.
+///
+/// The platform locale functions (`setlocale`, `strcoll`, `strxfrm`) are not
+/// exposed through a safe wrapper in this workspace, so comparison falls back
+/// to Unicode code point order. That fallback is exact for the `C` and `POSIX`
+/// locales and is deterministic for named locales such as `en_US.UTF-8`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibcCollation {
+    locale: String,
+}
+
+impl LibcCollation {
+    /// Creates a collation for the named locale.
+    pub fn new(locale: impl Into<String>) -> Self {
+        Self {
+            locale: locale.into(),
+        }
+    }
+
+    /// Returns the locale name.
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+}
+
+impl Collation for LibcCollation {
+    fn name(&self) -> &str {
+        &self.locale
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        DefaultCollation.compare(a, b)
+    }
+
+    fn sort_key(&self, text: &str) -> Option<Vec<u8>> {
+        DefaultCollation.sort_key(text)
+    }
+}
+
+/// A collation wrapper that normalizes both operands before delegating.
+///
+/// PostgreSQL does not normalize text implicitly; wrapping a collation in
+/// `Normalized` is an explicit opt-in to canonical or compatibility
+/// equivalence.
+pub struct Normalized<C> {
+    inner: C,
+    form: NormalizationForm,
+}
+
+impl<C> Normalized<C> {
+    /// Wraps `inner`, normalizing operands to `form` first.
+    pub fn new(inner: C, form: NormalizationForm) -> Self {
+        Self { inner, form }
+    }
+
+    /// Returns the wrapped collation.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+
+    /// Returns the normalization form applied before comparison.
+    pub fn form(&self) -> NormalizationForm {
+        self.form
+    }
+}
+
+impl<C: Collation> Collation for Normalized<C> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        self.inner
+            .compare(&normalize(a, self.form), &normalize(b, self.form))
+    }
+
+    fn sort_key(&self, text: &str) -> Option<Vec<u8>> {
+        self.inner.sort_key(&normalize(text, self.form))
+    }
+
+    fn eq(&self, a: &str, b: &str) -> bool {
+        a == b
+            || self
+                .inner
+                .eq(&normalize(a, self.form), &normalize(b, self.form))
+    }
+}
+
 /// A collection of collations addressable by name.
 ///
 /// Names are matched case-insensitively. A fresh registry contains `C`,
-/// `POSIX`, `default` (also `ucs_basic` and `unicode`) and
-/// `case_insensitive` (also `ci`).
+/// `POSIX`, `default` (also `ucs_basic` and `unicode`),
+/// `case_insensitive` (also `ci`), `unicode_ci` (also `casefold` and
+/// `full_case_insensitive`) and `en_US.UTF-8` (also `en_US.utf8`).
 #[derive(Default)]
 pub struct CollationRegistry {
     collations: BTreeMap<String, Box<dyn Collation>>,
@@ -155,9 +275,14 @@ impl CollationRegistry {
         registry.register(Box::new(Posix));
         registry.register(Box::new(DefaultCollation));
         registry.register(Box::new(CaseInsensitive));
+        registry.register(Box::new(FullCaseInsensitive));
+        registry.register(Box::new(LibcCollation::new("en_US.UTF-8")));
         registry.register_alias("ucs_basic", Box::new(DefaultCollation));
         registry.register_alias("unicode", Box::new(DefaultCollation));
         registry.register_alias("ci", Box::new(CaseInsensitive));
+        registry.register_alias("casefold", Box::new(FullCaseInsensitive));
+        registry.register_alias("full_case_insensitive", Box::new(FullCaseInsensitive));
+        registry.register_alias("en_US.utf8", Box::new(LibcCollation::new("en_US.UTF-8")));
         registry
     }
 
@@ -237,6 +362,7 @@ mod tests {
             &Posix,
             &DefaultCollation,
             &CaseInsensitive,
+            &FullCaseInsensitive,
         ] {
             for a in samples {
                 for b in samples {
@@ -266,11 +392,45 @@ mod tests {
     #[test]
     fn registry_reports_unknown_collations() {
         let registry = CollationRegistry::new();
-        let error = registry.resolve("en_US.UTF-8").err().unwrap();
+        let error = registry.resolve("fr_FR.UTF-8").err().unwrap();
         assert_eq!(
             error,
-            EncodingError::UnknownCollation("en_US.UTF-8".to_string())
+            EncodingError::UnknownCollation("fr_FR.UTF-8".to_string())
         );
+    }
+
+    #[test]
+    fn full_case_insensitive_folds_unicode() {
+        assert!(FullCaseInsensitive.eq("Straße", "STRASSE"));
+        assert!(FullCaseInsensitive.eq("ΣΟΦΟΣ", "σοφος"));
+        assert!(FullCaseInsensitive.eq("ﬁle", "FILE"));
+        assert!(FullCaseInsensitive.eq("maße", "masse"));
+        assert!(!FullCaseInsensitive.eq("maske", "masse"));
+    }
+
+    #[test]
+    fn libc_collation_uses_locale_name_and_code_point_order() {
+        let collation = LibcCollation::new("en_US.UTF-8");
+        assert_eq!(collation.name(), "en_US.UTF-8");
+        assert_eq!(collation.locale(), "en_US.UTF-8");
+        assert_eq!(collation.compare("A", "a"), Ordering::Less);
+        assert_eq!(collation.compare("a", "a"), Ordering::Equal);
+        assert_eq!(collation.compare("é", "中"), Ordering::Less);
+        assert_eq!(collation.sort_key("a"), DefaultCollation.sort_key("a"));
+    }
+
+    #[test]
+    fn registry_includes_locale_collations() {
+        let registry = CollationRegistry::new();
+        assert_eq!(
+            registry.resolve("en_US.UTF-8").unwrap().name(),
+            "en_US.UTF-8"
+        );
+        assert_eq!(
+            registry.resolve("EN_us.utf8").unwrap().name(),
+            "en_US.UTF-8"
+        );
+        assert_eq!(registry.resolve("casefold").unwrap().name(), "unicode_ci");
     }
 
     #[test]

@@ -6,8 +6,8 @@ use crate::oid::Oid;
 
 /// A role (user or group) from `pg_authid`.
 ///
-/// Passwords and password expiry are deliberately absent: credentials will be
-/// held by the authentication layer, not by the catalog entry.
+/// Passwords and password expiry are not part of this entry; the
+/// `pg_authid.rolpassword` column is written as NULL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleEntry {
     /// Role OID (`pg_authid.oid`).
@@ -30,6 +30,10 @@ pub struct RoleEntry {
     pub bypass_rls: bool,
     /// Connection limit (`rolconnlimit`), `-1` for unlimited.
     pub connection_limit: i32,
+    /// Hashed password (`rolpassword`), or `None` when no password is set.
+    pub password: Option<String>,
+    /// Roles granted to this role, directly (`pg_auth_members` equivalent).
+    pub memberships: Vec<Oid>,
 }
 
 impl RoleEntry {
@@ -51,6 +55,8 @@ impl RoleEntry {
             replication: false,
             bypass_rls: false,
             connection_limit: -1,
+            password: None,
+            memberships: Vec::new(),
         })
     }
 
@@ -75,6 +81,20 @@ impl RoleEntry {
     /// Sets the connection limit.
     pub fn with_connection_limit(mut self, limit: i32) -> Self {
         self.connection_limit = limit;
+        self
+    }
+
+    /// Sets the hashed password.
+    pub fn with_password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Adds a role membership.
+    pub fn with_membership(mut self, role: Oid) -> Self {
+        if !self.memberships.contains(&role) {
+            self.memberships.push(role);
+        }
         self
     }
 }

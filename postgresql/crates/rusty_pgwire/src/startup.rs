@@ -20,6 +20,9 @@ pub const CANCEL_REQUEST_CODE: i32 = 80_877_102;
 /// Request code for `GSSENCRequest` (`80877104`).
 pub const GSSENC_REQUEST_CODE: i32 = 80_877_104;
 
+/// Reply byte for a `GSSENCRequest` when GSSAPI encryption is declined.
+pub const GSSENC_REPLY_NO: u8 = b'N';
+
 /// Hard upper bound on a startup packet, in bytes.
 ///
 /// Startup packets only carry a handful of key/value parameters, so 10 kB is
@@ -47,6 +50,78 @@ pub enum StartupRequest {
         /// Secret key from the original `BackendKeyData`.
         secret_key: i32,
     },
+}
+
+/// Replication mode requested through the `replication` startup parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicationMode {
+    /// No replication (`replication=false`).
+    False,
+    /// Physical replication (`replication=true`).
+    True,
+    /// Logical replication (`replication=database`).
+    Database,
+}
+
+/// Parses the value of the `replication` startup parameter.
+///
+/// The three accepted values are `false`, `true` and `database`, compared
+/// case-insensitively.
+///
+/// # Errors
+///
+/// Returns [`PgWireError::Protocol`] for any other value.
+pub fn parse_replication_mode(value: &str) -> Result<ReplicationMode, PgWireError> {
+    if value.eq_ignore_ascii_case("false") {
+        Ok(ReplicationMode::False)
+    } else if value.eq_ignore_ascii_case("true") {
+        Ok(ReplicationMode::True)
+    } else if value.eq_ignore_ascii_case("database") {
+        Ok(ReplicationMode::Database)
+    } else {
+        Err(PgWireError::Protocol(
+            "invalid replication startup parameter",
+        ))
+    }
+}
+
+impl StartupRequest {
+    /// Returns the value of the startup parameter `name`, if present.
+    ///
+    /// The last duplicate wins, matching PostgreSQL's parameter handling.
+    pub fn parameter(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Startup { parameters } => parameters
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str()),
+            Self::Ssl | Self::GssEnc | Self::Cancel { .. } => None,
+        }
+    }
+
+    /// Returns the parsed `replication` startup parameter, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PgWireError::Protocol`] when the parameter has an invalid
+    /// value; see [`parse_replication_mode`].
+    pub fn replication_mode(&self) -> Result<Option<ReplicationMode>, PgWireError> {
+        self.parameter("replication")
+            .map(parse_replication_mode)
+            .transpose()
+    }
+}
+
+/// Returns the one-byte reply to `request` when it is a `GSSENCRequest`.
+///
+/// GSSAPI encryption is not offered, so the reply is [`GSSENC_REPLY_NO`].
+/// Returns `None` for every other request.
+pub fn gssenc_reply(request: &StartupRequest) -> Option<u8> {
+    match request {
+        StartupRequest::GssEnc => Some(GSSENC_REPLY_NO),
+        _ => None,
+    }
 }
 
 /// Reads one startup packet using [`MAX_STARTUP_LEN`] as the limit.
@@ -375,5 +450,43 @@ mod tests {
                 parameters: vec![("user".to_owned(), "alice".to_owned())]
             }
         );
+    }
+
+    #[test]
+    fn replication_startup_parameters() {
+        for (value, expected) in [
+            ("false", ReplicationMode::False),
+            ("true", ReplicationMode::True),
+            ("database", ReplicationMode::Database),
+            ("DATABASE", ReplicationMode::Database),
+        ] {
+            let bytes = encode_startup(&[("replication", value)]);
+            let request = read_startup(&mut bytes.as_slice()).unwrap();
+            assert_eq!(request.replication_mode().unwrap(), Some(expected));
+        }
+
+        let bytes = encode_startup(&[("user", "alice")]);
+        let request = read_startup(&mut bytes.as_slice()).unwrap();
+        assert_eq!(request.replication_mode().unwrap(), None);
+        assert_eq!(request.parameter("user"), Some("alice"));
+        assert_eq!(request.parameter("missing"), None);
+
+        let bytes = encode_startup(&[("replication", "maybe")]);
+        let request = read_startup(&mut bytes.as_slice()).unwrap();
+        assert!(matches!(
+            request.replication_mode(),
+            Err(PgWireError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn gssenc_reply_declines() {
+        let bytes = encode_gssenc_request();
+        let request = read_startup(&mut bytes.as_slice()).unwrap();
+        assert_eq!(gssenc_reply(&request), Some(GSSENC_REPLY_NO));
+
+        let bytes = encode_ssl_request();
+        let request = read_startup(&mut bytes.as_slice()).unwrap();
+        assert_eq!(gssenc_reply(&request), None);
     }
 }

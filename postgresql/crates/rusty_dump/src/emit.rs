@@ -3,10 +3,10 @@
 use std::io::Write;
 
 use crate::DumpError;
-use crate::archive::{Archive, ArchiveEntry, ArchiveMeta, DataBlock, EntryKind, Record};
+use crate::archive::{Archive, ArchiveEntry, ArchiveMeta, DataBlock, EntryKind, Record, Section};
 use crate::catalog::{
-    Catalog, Constraint, ConstraintKind, Database, FunctionKind, Identity, Relation, RelationKind,
-    TypeKind,
+    Catalog, Constraint, ConstraintKind, Database, ExtraObject, FunctionKind, Identity, Relation,
+    RelationKind, TypeKind,
 };
 use crate::copy;
 use crate::discover::TableData;
@@ -123,8 +123,98 @@ pub fn entry_selected(entry: &ArchiveEntry, filters: &[String]) -> bool {
     )
 }
 
-/// Builds the ordered record list for a dump.
-pub fn plan(catalog: &Catalog, data: &[TableData], options: &RenderOptions) -> Dump {
+/// One table's data extraction plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataSpec {
+    /// Schema name.
+    pub schema: String,
+    /// Table name.
+    pub table: String,
+    /// Quoted, schema-qualified table name.
+    pub qualified: String,
+    /// Column names in copy order.
+    pub columns: Vec<String>,
+    /// `SELECT` used for `INSERT` modes.
+    pub select_sql: String,
+    /// `COPY (SELECT ...) TO STDOUT` used for COPY mode.
+    pub copy_sql: String,
+    /// `COPY table (columns) FROM stdin;` written before the data.
+    pub copy_header: String,
+}
+
+/// One item in the data section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataItem {
+    /// Rows of one table, produced on demand.
+    Table(DataSpec),
+    /// A data-section SQL entry such as a sequence value or a refresh.
+    Sql(ArchiveEntry),
+}
+
+/// A dump split into restore sections without any table data attached.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DumpPlan {
+    /// Archive metadata.
+    pub meta: ArchiveMeta,
+    /// Definitions that come before data.
+    pub pre_data: Vec<ArchiveEntry>,
+    /// Data and data-section SQL in restore order.
+    pub data: Vec<DataItem>,
+    /// Objects that come after data.
+    pub post_data: Vec<ArchiveEntry>,
+}
+
+impl DumpPlan {
+    /// Entries that can be dropped, in reverse restore order.
+    pub fn drops(&self, if_exists: bool) -> Vec<&ArchiveEntry> {
+        let mut entries: Vec<&ArchiveEntry> = self.pre_data.iter().collect();
+        entries.extend(self.data.iter().filter_map(|item| match item {
+            DataItem::Sql(entry) => Some(entry),
+            DataItem::Table(_) => None,
+        }));
+        entries.extend(self.post_data.iter());
+        entries.reverse();
+        entries
+            .into_iter()
+            .filter(|entry| {
+                if if_exists {
+                    entry.drop_if_exists.is_some()
+                } else {
+                    entry.drop.is_some()
+                }
+            })
+            .collect()
+    }
+
+    /// Converts the plan into an archive with data placeholders.
+    ///
+    /// Data items become empty data blocks that keep the table name, COPY
+    /// statement and restore position. Directory and tar formats fill the
+    /// payloads from separate data files.
+    pub fn to_archive(&self) -> Archive {
+        let mut records = Vec::new();
+        records.extend(self.pre_data.iter().cloned().map(Record::Entry));
+        for item in &self.data {
+            match item {
+                DataItem::Table(spec) => records.push(Record::Data(DataBlock {
+                    table: spec.qualified.clone(),
+                    sql: spec.copy_header.clone(),
+                    rows: 0,
+                    data: Vec::new(),
+                })),
+                DataItem::Sql(entry) => records.push(Record::Entry(entry.clone())),
+            }
+        }
+        records.extend(self.post_data.iter().cloned().map(Record::Entry));
+        Archive {
+            meta: self.meta.clone(),
+            records,
+        }
+    }
+}
+
+/// Builds a sectioned dump plan without reading table data.
+pub fn plan_dump(catalog: &Catalog, options: &RenderOptions) -> DumpPlan {
     let encoding = options
         .encoding
         .clone()
@@ -132,12 +222,14 @@ pub fn plan(catalog: &Catalog, data: &[TableData], options: &RenderOptions) -> D
     let mut builder = Builder {
         options,
         tables: expand_table_filters(catalog, &options.tables),
-        records: Vec::new(),
+        section: Section::PreData,
+        items: Vec::new(),
     };
 
     if !options.data_only {
         plan_schemas(&mut builder, catalog);
         plan_extensions(&mut builder, catalog);
+        builder.extras(&catalog.extras, Section::PreData);
         plan_types(&mut builder, catalog);
         plan_functions(&mut builder, catalog);
         plan_sequences(&mut builder, catalog);
@@ -146,20 +238,69 @@ pub fn plan(catalog: &Catalog, data: &[TableData], options: &RenderOptions) -> D
     }
 
     if !options.schema_only {
-        plan_data(&mut builder, catalog, data);
+        builder.section = Section::Data;
+        plan_data(&mut builder, catalog);
     }
 
     if !options.data_only {
+        builder.section = Section::PostData;
         plan_indexes(&mut builder, catalog);
         plan_constraints(&mut builder, catalog);
         plan_triggers(&mut builder, catalog);
+        builder.extras(&catalog.extras, Section::PostData);
     }
 
+    let mut plan = DumpPlan {
+        meta: ArchiveMeta {
+            database: catalog.database.name.clone(),
+            encoding: encoding.clone(),
+            header: header_sql(&encoding),
+            owner: catalog.database.owner.clone(),
+            acl: catalog.database.acl.clone(),
+            comment: catalog.database.comment.clone().unwrap_or_default(),
+        },
+        ..DumpPlan::default()
+    };
+    for item in builder.items {
+        match item {
+            PlanItem::Entry(entry) => match entry.section {
+                Section::PreData => plan.pre_data.push(entry),
+                Section::Data => plan.data.push(DataItem::Sql(entry)),
+                Section::PostData => plan.post_data.push(entry),
+            },
+            PlanItem::Table(spec) => plan.data.push(DataItem::Table(spec)),
+        }
+    }
+    plan
+}
+
+/// Builds the ordered record list for a dump from already-read table data.
+pub fn plan(catalog: &Catalog, data: &[TableData], options: &RenderOptions) -> Dump {
+    let plan = plan_dump(catalog, options);
+    let mut records = Vec::new();
+    records.extend(plan.pre_data.iter().cloned().map(Record::Entry));
+    for item in &plan.data {
+        match item {
+            DataItem::Table(spec) => {
+                let Some(table_data) = data
+                    .iter()
+                    .find(|entry| entry.schema == spec.schema && entry.table == spec.table)
+                else {
+                    continue;
+                };
+                if let Some(block) = data_block(table_data, options) {
+                    records.push(Record::Data(block));
+                }
+            }
+            DataItem::Sql(entry) => records.push(Record::Entry(entry.clone())),
+        }
+    }
+    records.extend(plan.post_data.iter().cloned().map(Record::Entry));
     Dump {
         database: catalog.database.clone(),
-        encoding: encoding.clone(),
-        header: header_sql(&encoding),
-        records: builder.records,
+        encoding: plan.meta.encoding.clone(),
+        header: plan.meta.header.clone(),
+        records,
     }
 }
 
@@ -362,10 +503,16 @@ fn expand_table_filters(catalog: &Catalog, filters: &[String]) -> Vec<String> {
     }
 }
 
+enum PlanItem {
+    Entry(ArchiveEntry),
+    Table(DataSpec),
+}
+
 struct Builder<'a> {
     options: &'a RenderOptions,
     tables: Vec<String>,
-    records: Vec<Record>,
+    section: Section,
+    items: Vec<PlanItem>,
 }
 
 impl Builder<'_> {
@@ -378,6 +525,7 @@ impl Builder<'_> {
     ) {
         let entry = ArchiveEntry {
             kind,
+            section: self.section,
             name: name.into(),
             table,
             sql,
@@ -385,7 +533,7 @@ impl Builder<'_> {
             drop_if_exists: None,
         };
         if entry_selected(&entry, &self.tables) {
-            self.records.push(Record::Entry(entry));
+            self.items.push(PlanItem::Entry(entry));
         }
     }
 
@@ -399,6 +547,7 @@ impl Builder<'_> {
     ) {
         let entry = ArchiveEntry {
             kind,
+            section: self.section,
             name: name.into(),
             table,
             sql,
@@ -406,7 +555,7 @@ impl Builder<'_> {
             drop_if_exists: Some(drop.1),
         };
         if entry_selected(&entry, &self.tables) {
-            self.records.push(Record::Entry(entry));
+            self.items.push(PlanItem::Entry(entry));
         }
     }
 
@@ -473,8 +622,29 @@ impl Builder<'_> {
         self.entry(EntryKind::Acl, object.to_owned(), table, sql);
     }
 
-    fn data(&mut self, block: DataBlock) {
-        self.records.push(Record::Data(block));
+    fn table(&mut self, spec: DataSpec) {
+        self.items.push(PlanItem::Table(spec));
+    }
+
+    fn extra(&mut self, extra: &ExtraObject) {
+        let entry = ArchiveEntry {
+            kind: extra.kind,
+            section: extra.section,
+            name: extra.name.clone(),
+            table: extra.table.clone(),
+            sql: extra.sql.clone(),
+            drop: extra.drop.clone(),
+            drop_if_exists: extra.drop_if_exists.clone(),
+        };
+        if entry_selected(&entry, &self.tables) {
+            self.items.push(PlanItem::Entry(entry));
+        }
+    }
+
+    fn extras(&mut self, extras: &[ExtraObject], section: Section) {
+        for extra in extras.iter().filter(|extra| extra.section == section) {
+            self.extra(extra);
+        }
     }
 }
 
@@ -545,6 +715,12 @@ const TABLE_PRIVILEGES: &[(char, &str)] = &[
     ('x', "REFERENCES"),
     ('t', "TRIGGER"),
     ('m', "MAINTAIN"),
+];
+const COLUMN_PRIVILEGES: &[(char, &str)] = &[
+    ('r', "SELECT"),
+    ('a', "INSERT"),
+    ('w', "UPDATE"),
+    ('x', "REFERENCES"),
 ];
 const SEQUENCE_PRIVILEGES: &[(char, &str)] = &[('r', "SELECT"), ('w', "UPDATE"), ('U', "USAGE")];
 const SCHEMA_PRIVILEGES: &[(char, &str)] = &[('U', "USAGE"), ('C', "CREATE")];
@@ -775,7 +951,9 @@ fn plan_relations(builder: &mut Builder<'_>, catalog: &Catalog) {
     for relation in relation_order(catalog) {
         match relation.kind {
             RelationKind::Table | RelationKind::PartitionedTable | RelationKind::ForeignTable => {
-                plan_table(builder, relation);
+                if !relation.extension_config {
+                    plan_table(builder, relation);
+                }
             }
             RelationKind::View | RelationKind::MaterializedView => {
                 plan_view(builder, relation);
@@ -827,6 +1005,9 @@ fn plan_table(builder: &mut Builder<'_>, relation: &Relation) {
         TABLE_PRIVILEGES,
     );
     for column in &relation.columns {
+        if !column.acl.is_empty() {
+            plan_column_acl(builder, &quoted, &column.name, &column.acl);
+        }
         builder.comment(
             &format!("COLUMN {quoted}.{}", quote_ident(&column.name)),
             column.comment.as_deref(),
@@ -834,6 +1015,35 @@ fn plan_table(builder: &mut Builder<'_>, relation: &Relation) {
             &format!("{quoted}.{}", quote_ident(&column.name)),
         );
     }
+}
+
+fn plan_column_acl(builder: &mut Builder<'_>, table: &str, column: &str, acl: &[String]) {
+    if builder.options.no_acl {
+        return;
+    }
+    let name = quote_ident(column);
+    let mut sql = format!("REVOKE ALL ({name}) ON TABLE {table} FROM PUBLIC;\n");
+    for item in acl {
+        let Some((grantee, names, grant_option)) = acl_grants(item, COLUMN_PRIVILEGES) else {
+            continue;
+        };
+        sql.push_str(&format!(
+            "GRANT {} ({name}) ON TABLE {table} TO {}{};\n",
+            names.join(", "),
+            quote_grantee(&grantee),
+            if grant_option {
+                " WITH GRANT OPTION"
+            } else {
+                ""
+            }
+        ));
+    }
+    builder.entry(
+        EntryKind::ColumnAcl,
+        format!("{table}.{name}"),
+        Some(table.to_owned()),
+        sql,
+    );
 }
 
 fn table_definition(relation: &Relation) -> String {
@@ -945,6 +1155,9 @@ fn plan_view(builder: &mut Builder<'_>, relation: &Relation) {
         TABLE_PRIVILEGES,
     );
     for column in &relation.columns {
+        if !column.acl.is_empty() {
+            plan_column_acl(builder, &quoted, &column.name, &column.acl);
+        }
         builder.comment(
             &format!("COLUMN {quoted}.{}", quote_ident(&column.name)),
             column.comment.as_deref(),
@@ -974,7 +1187,7 @@ fn plan_sequence_ownership(builder: &mut Builder<'_>, catalog: &Catalog) {
     }
 }
 
-fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog, data: &[TableData]) {
+fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
     for relation in relation_order(catalog) {
         if relation.kind == RelationKind::MaterializedView {
             let quoted = relation.qualified_name();
@@ -992,14 +1205,8 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog, data: &[TableData]) {
         if !matches_table(&builder.tables, &relation.schema, &relation.name) {
             continue;
         }
-        let Some(table_data) = data
-            .iter()
-            .find(|entry| entry.schema == relation.schema && entry.table == relation.name)
-        else {
-            continue;
-        };
-        if let Some(block) = data_block(table_data, builder.options) {
-            builder.data(block);
+        if let Some(spec) = data_spec(relation) {
+            builder.table(spec);
         }
     }
     for sequence in &catalog.sequences {
@@ -1024,6 +1231,42 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog, data: &[TableData]) {
             sql,
         );
     }
+}
+
+fn data_spec(relation: &Relation) -> Option<DataSpec> {
+    let columns: Vec<String> = relation
+        .columns
+        .iter()
+        .filter(|column| column.insertable())
+        .map(|column| column.name.clone())
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let quoted = columns
+        .iter()
+        .map(|column| quote_ident(column))
+        .collect::<Vec<_>>();
+    let qualified = relation.qualified_name();
+    let from = if relation.kind == RelationKind::MaterializedView {
+        qualified.clone()
+    } else {
+        format!("ONLY {qualified}")
+    };
+    let select_sql = format!("SELECT {} FROM {from}", quoted.join(", "));
+    Some(DataSpec {
+        schema: relation.schema.clone(),
+        table: relation.name.clone(),
+        qualified,
+        columns,
+        copy_sql: format!("COPY ({select_sql}) TO STDOUT"),
+        copy_header: format!(
+            "COPY {} ({}) FROM stdin;\n",
+            relation.qualified_name(),
+            quoted.join(", ")
+        ),
+        select_sql,
+    })
 }
 
 fn data_block(table: &TableData, options: &RenderOptions) -> Option<DataBlock> {
@@ -1327,6 +1570,98 @@ mod tests {
             index_definition("CREATE INDEX i ON public.t USING btree (a)"),
             "CREATE INDEX i ON public.t USING btree (a)"
         );
+    }
+
+    #[test]
+    fn extras_are_placed_in_their_sections() {
+        let mut catalog = fixture();
+        catalog.extras = vec![
+            ExtraObject {
+                kind: EntryKind::ForeignServer,
+                section: Section::PreData,
+                name: "\"srv\"".to_owned(),
+                table: None,
+                sql: "CREATE SERVER \"srv\" FOREIGN DATA WRAPPER \"fdw\";\n".to_owned(),
+                drop: Some("DROP SERVER \"srv\";\n".to_owned()),
+                drop_if_exists: Some("DROP SERVER IF EXISTS \"srv\";\n".to_owned()),
+            },
+            ExtraObject {
+                kind: EntryKind::Policy,
+                section: Section::PostData,
+                name: "\"p\" ON \"public\".\"child\"".to_owned(),
+                table: Some("\"public\".\"child\"".to_owned()),
+                sql: "CREATE POLICY \"p\" ON \"public\".\"child\";\n".to_owned(),
+                drop: Some("DROP POLICY \"p\" ON \"public\".\"child\";\n".to_owned()),
+                drop_if_exists: Some(
+                    "DROP POLICY IF EXISTS \"p\" ON \"public\".\"child\";\n".to_owned(),
+                ),
+            },
+        ];
+        let options = RenderOptions::default();
+        let planned = plan_dump(&catalog, &options);
+        assert!(
+            planned
+                .pre_data
+                .iter()
+                .any(|entry| entry.kind == EntryKind::ForeignServer)
+        );
+        assert!(
+            planned
+                .post_data
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Policy)
+        );
+
+        let dump = plan(&catalog, &data(), &options);
+        let mut out = Vec::new();
+        write_plain(&mut out, &dump, &options).unwrap();
+        let sql = String::from_utf8(out).unwrap();
+        let server = sql.find("CREATE SERVER").unwrap();
+        let table = sql.find("CREATE TABLE \"public\".\"parent\"").unwrap();
+        let trigger = sql.find("CREATE TRIGGER child_trigger").unwrap();
+        let policy = sql.find("CREATE POLICY").unwrap();
+        assert!(server < table);
+        assert!(trigger < policy);
+    }
+
+    #[test]
+    fn extension_config_tables_dump_data_only() {
+        let mut catalog = fixture();
+        let mut config = table("public", "ext_config", 7);
+        config.extension_config = true;
+        catalog.relations.push(config);
+        let data = vec![TableData {
+            schema: "public".to_owned(),
+            table: "ext_config".to_owned(),
+            columns: vec!["id".to_owned()],
+            type_oids: vec![23],
+            rows: vec![vec![Some(b"1".to_vec())]],
+        }];
+        let options = RenderOptions::default();
+        let dump = plan(&catalog, &data, &options);
+        let mut out = Vec::new();
+        write_plain(&mut out, &dump, &options).unwrap();
+        let sql = String::from_utf8(out).unwrap();
+        assert!(!sql.contains("CREATE TABLE \"public\".\"ext_config\""));
+        assert!(sql.contains("COPY \"public\".\"ext_config\" (\"id\") FROM stdin;"));
+    }
+
+    #[test]
+    fn column_acls_are_emitted() {
+        let mut catalog = fixture();
+        let child = catalog
+            .relations
+            .iter_mut()
+            .find(|relation| relation.name == "child")
+            .unwrap();
+        child.columns[0].acl = vec!["alice=r/owner".to_owned()];
+        let options = RenderOptions::default();
+        let dump = plan(&catalog, &data(), &options);
+        let mut out = Vec::new();
+        write_plain(&mut out, &dump, &options).unwrap();
+        let sql = String::from_utf8(out).unwrap();
+        assert!(sql.contains("REVOKE ALL (\"id\") ON TABLE \"public\".\"child\" FROM PUBLIC;"));
+        assert!(sql.contains("GRANT SELECT (\"id\") ON TABLE \"public\".\"child\" TO \"alice\";"));
     }
 
     #[test]

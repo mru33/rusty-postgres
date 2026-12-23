@@ -70,6 +70,16 @@ pub struct TypeName {
     pub span: Span,
 }
 
+/// A `MERGE` statement.
+///
+/// The parser fills in the fields as MERGE support grows; only the source span
+/// is consumed today.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeStmt {
+    /// Source span of the statement.
+    pub span: Span,
+}
+
 /// A complete SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -81,6 +91,8 @@ pub enum Statement {
     Update(UpdateStmt),
     /// A `DELETE`.
     Delete(DeleteStmt),
+    /// A `MERGE`.
+    Merge(MergeStmt),
     /// A `CREATE TABLE`.
     CreateTable(CreateTableStmt),
     /// A `CREATE INDEX`.
@@ -126,6 +138,7 @@ impl Statement {
             Self::Insert(stmt) => stmt.span,
             Self::Update(stmt) => stmt.span,
             Self::Delete(stmt) => stmt.span,
+            Self::Merge(stmt) => stmt.span,
             Self::CreateTable(stmt) => stmt.span,
             Self::CreateIndex(stmt) => stmt.span,
             Self::Drop(stmt) => stmt.span,
@@ -154,6 +167,8 @@ impl Statement {
 /// A `SELECT` statement: a query body plus trailing `ORDER BY`/`LIMIT`/`OFFSET`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
+    /// An optional leading `WITH` clause.
+    pub with: Option<WithClause>,
     /// The query body, possibly a set operation.
     pub body: SelectBody,
     /// `ORDER BY` items.
@@ -162,6 +177,10 @@ pub struct SelectStmt {
     pub limit: Option<Expr>,
     /// `OFFSET` expression.
     pub offset: Option<Expr>,
+    /// `FETCH FIRST ... ROWS ONLY` clause.
+    pub fetch: Option<FetchClause>,
+    /// `FOR UPDATE`/`FOR SHARE` row-locking clauses.
+    pub locking: Vec<LockingClause>,
     /// Source span of the whole statement.
     pub span: Span,
 }
@@ -201,9 +220,11 @@ pub struct SimpleSelect {
     /// The `WHERE` predicate.
     pub selection: Option<Expr>,
     /// The `GROUP BY` expressions.
-    pub group_by: Vec<Expr>,
+    pub group_by: Vec<GroupByItem>,
     /// The `HAVING` predicate.
     pub having: Option<Expr>,
+    /// Named windows from a `WINDOW` clause.
+    pub window: Vec<NamedWindow>,
     /// Source span of this part.
     pub span: Span,
 }
@@ -215,6 +236,107 @@ pub struct Distinct {
     pub on: Option<Vec<Expr>>,
     /// Source span.
     pub span: Span,
+}
+
+/// A leading `WITH` clause: one or more common table expressions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithClause {
+    /// Whether `RECURSIVE` was written.
+    pub recursive: bool,
+    /// The common table expressions, in source order.
+    pub ctes: Vec<CommonTableExpr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One `name [(columns)] AS ... (query)` entry of a [`WithClause`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonTableExpr {
+    /// The CTE name.
+    pub name: Ident,
+    /// Optional column alias list.
+    pub columns: Vec<Ident>,
+    /// `Some(true)` for `MATERIALIZED`, `Some(false)` for `NOT MATERIALIZED`,
+    /// `None` when neither was written.
+    pub materialized: Option<bool>,
+    /// The CTE body.
+    pub query: Box<Statement>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One `GROUP BY` element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupByItem {
+    /// What kind of grouping element this is.
+    pub kind: GroupByItemKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kinds of `GROUP BY` elements.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupByItemKind {
+    /// A plain grouping expression.
+    Expr(Expr),
+    /// `GROUPING SETS (...)`.
+    GroupingSets(Vec<GroupByItem>),
+    /// `ROLLUP (...)`.
+    Rollup(Vec<GroupByItem>),
+    /// `CUBE (...)`.
+    Cube(Vec<GroupByItem>),
+    /// An empty grouping set, written `()`.
+    Empty,
+}
+
+/// A `FETCH FIRST ... ROWS ONLY` / `WITH TIES` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchClause {
+    /// The row count; `None` means the default of one row.
+    pub count: Option<Expr>,
+    /// Whether `WITH TIES` was written instead of `ONLY`.
+    pub with_ties: bool,
+    /// Whether `PERCENT` was written.
+    pub percent: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `FOR UPDATE`/`FOR SHARE` row-locking clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockingClause {
+    /// The lock strength.
+    pub strength: LockStrength,
+    /// Relations named by `OF ...`.
+    pub of: Vec<ObjectName>,
+    /// How to react to locked rows.
+    pub wait: LockWait,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The strength of a row lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStrength {
+    /// `FOR UPDATE`
+    Update,
+    /// `FOR NO KEY UPDATE`
+    NoKeyUpdate,
+    /// `FOR SHARE`
+    Share,
+    /// `FOR KEY SHARE`
+    KeyShare,
+}
+
+/// How a locking clause handles rows locked elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// Block until the lock is available.
+    Default,
+    /// `NOWAIT`
+    NoWait,
+    /// `SKIP LOCKED`
+    SkipLocked,
 }
 
 /// A `UNION`, `INTERSECT` or `EXCEPT` combination.
@@ -291,6 +413,8 @@ pub enum FromRelation {
     Subquery {
         /// The subquery.
         query: Box<SelectStmt>,
+        /// Whether `LATERAL` was written.
+        lateral: bool,
         /// Optional alias.
         alias: Option<Alias>,
     },
@@ -312,6 +436,8 @@ impl FromRelation {
 pub struct Join {
     /// The join kind.
     pub kind: JoinKind,
+    /// Whether this is a `NATURAL` join.
+    pub natural: bool,
     /// The joined relation.
     pub relation: FromRelation,
     /// The join condition.
@@ -355,6 +481,8 @@ pub struct OrderByItem {
     pub order: Option<SortOrder>,
     /// Explicit `NULLS FIRST`/`NULLS LAST`, if written.
     pub nulls: Option<NullsOrder>,
+    /// Optional `USING operator` sort operator, kept as source text.
+    pub using: Option<String>,
     /// Source span.
     pub span: Span,
 }
@@ -384,6 +512,8 @@ pub enum NullsOrder {
 /// An `INSERT` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
+    /// An optional leading `WITH` clause.
+    pub with: Option<WithClause>,
     /// Target table.
     pub table: ObjectName,
     /// Optional target column list.
@@ -457,6 +587,8 @@ pub struct Assignment {
 /// An `UPDATE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
+    /// An optional leading `WITH` clause.
+    pub with: Option<WithClause>,
     /// Target table.
     pub table: ObjectName,
     /// Optional alias.
@@ -476,6 +608,8 @@ pub struct UpdateStmt {
 /// A `DELETE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
+    /// An optional leading `WITH` clause.
+    pub with: Option<WithClause>,
     /// Target table.
     pub table: ObjectName,
     /// Optional alias.
@@ -507,8 +641,49 @@ pub struct CreateTableStmt {
     pub columns: Vec<ColumnDef>,
     /// Table-level constraints.
     pub constraints: Vec<TableConstraint>,
+    /// Access method from `USING method`.
+    pub using: Option<Ident>,
+    /// `WITH (name = value, ...)` storage parameters.
+    pub storage_parameters: Vec<StorageParameter>,
+    /// `TABLESPACE name`.
+    pub tablespace: Option<ObjectName>,
+    /// `PARTITION BY ...`.
+    pub partition_by: Option<PartitionBy>,
     /// Source span.
     pub span: Span,
+}
+
+/// One `name = value` storage parameter of `CREATE TABLE ... WITH (...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageParameter {
+    /// Parameter name.
+    pub name: Ident,
+    /// Parameter value.
+    pub value: Expr,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `PARTITION BY` clause of `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionBy {
+    /// The partitioning strategy.
+    pub strategy: PartitionStrategy,
+    /// The partition key expressions.
+    pub columns: Vec<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The strategy of a [`PartitionBy`] clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionStrategy {
+    /// `RANGE`
+    Range,
+    /// `LIST`
+    List,
+    /// `HASH`
+    Hash,
 }
 
 /// A column definition inside `CREATE TABLE`.
@@ -1185,8 +1360,39 @@ pub enum ExprKind {
     AnyAll(AnyAllExpr),
     /// A parenthesized expression, preserving grouping explicitly.
     Nested(Box<Expr>),
+    /// An `INTERVAL` literal.
+    Interval(IntervalLiteral),
+    /// A typed string literal such as `DATE '2020-01-01'`.
+    TypedLiteral(TypedLiteral),
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
+}
+
+/// An `INTERVAL` literal, for example `INTERVAL '1 day'` or
+/// `INTERVAL '1' DAY TO SECOND(3)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntervalLiteral {
+    /// The interval text from the string literal.
+    pub value: String,
+    /// Field words written after the string, upper-cased (for example
+    /// `["DAY", "TO", "SECOND"]`).
+    pub fields: Vec<String>,
+    /// Optional fractional-seconds precision.
+    pub precision: Option<Box<Expr>>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A typed string literal such as `DATE '2020-01-01'` or
+/// `TIMESTAMP WITH TIME ZONE '...'`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedLiteral {
+    /// The type words (for example `["timestamp", "with", "time", "zone"]`).
+    pub type_name: TypeName,
+    /// The literal text.
+    pub value: String,
+    /// Source span.
+    pub span: Span,
 }
 
 /// A column reference with one or more dot-separated parts.
@@ -1207,6 +1413,10 @@ pub enum Literal {
     Boolean(bool),
     /// `NULL`.
     Null,
+    /// A `B'...'` bit-string literal.
+    BitString(String),
+    /// An `X'...'` hexadecimal string literal.
+    HexString(String),
 }
 
 /// A prefix operator.
@@ -1278,6 +1488,97 @@ pub struct FunctionCall {
     pub order_by: Vec<OrderByItem>,
     /// `FILTER (WHERE ...)`.
     pub filter: Option<Box<Expr>>,
+    /// `OVER` window specification or window name.
+    pub over: Option<Box<WindowRef>>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The argument of an `OVER` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowRef {
+    /// `OVER window_name`.
+    Named(Ident),
+    /// `OVER ( ... )`.
+    Spec(WindowSpec),
+}
+
+/// A window specification inside `OVER (...)` or `WINDOW name AS (...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    /// An optional existing window name this specification extends.
+    pub base: Option<Ident>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` items.
+    pub order_by: Vec<OrderByItem>,
+    /// Optional frame clause.
+    pub frame: Option<WindowFrame>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A window frame clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    /// Frame mode.
+    pub mode: FrameMode,
+    /// Frame start.
+    pub start: FrameBound,
+    /// Frame end (present when `BETWEEN ... AND ...` was written).
+    pub end: Option<FrameBound>,
+    /// Optional `EXCLUDE` clause.
+    pub exclusion: Option<FrameExclusion>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The mode of a [`WindowFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMode {
+    /// `ROWS`
+    Rows,
+    /// `RANGE`
+    Range,
+    /// `GROUPS`
+    Groups,
+}
+
+/// One bound of a [`WindowFrame`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    /// `UNBOUNDED PRECEDING`
+    UnboundedPreceding,
+    /// `n PRECEDING`
+    Preceding(Box<Expr>),
+    /// `CURRENT ROW`
+    CurrentRow,
+    /// `n FOLLOWING`
+    Following(Box<Expr>),
+    /// `UNBOUNDED FOLLOWING`
+    UnboundedFollowing,
+}
+
+/// An `EXCLUDE` clause of a [`WindowFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclusion {
+    /// `EXCLUDE CURRENT ROW`
+    CurrentRow,
+    /// `EXCLUDE GROUP`
+    Group,
+    /// `EXCLUDE TIES`
+    Ties,
+    /// `EXCLUDE NO OTHERS`
+    NoOthers,
+}
+
+/// A named window from a `WINDOW` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedWindow {
+    /// The window name.
+    pub name: Ident,
+    /// The window specification.
+    pub spec: WindowSpec,
     /// Source span.
     pub span: Span,
 }
@@ -1314,6 +1615,8 @@ pub struct WhenClause {
 /// An `ANY`/`ALL`/`SOME` comparison.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnyAllExpr {
+    /// The left operand of the comparison.
+    pub left: Box<Expr>,
     /// The comparison operator.
     pub op: BinaryOp,
     /// The quantifier.

@@ -41,6 +41,10 @@ pub enum AggregateKind {
     /// `jsonb_agg(expr)`: builds a JSONB array, keeping SQL `NULL` as JSON
     /// `null`.
     JsonbAgg,
+    /// `array_agg(expr)`: collects values, including `NULL` elements.
+    ArrayAgg,
+    /// `range_agg(range_or_multirange)`: merges ranges into a multirange.
+    RangeAgg,
 }
 
 /// Registers the built-in aggregates.
@@ -253,6 +257,25 @@ enum State {
     },
     /// Collected JSON values.
     Jsonb(Vec<rusty_types::json::JsonValue>),
+    /// Collected array elements.
+    Array(Vec<Datum>),
+    /// Merged ranges, typed by the first input.
+    Range(Option<RangeAccumulator>),
+}
+
+/// The typed multirange being built by `range_agg`.
+#[derive(Clone, Debug)]
+pub(crate) enum RangeAccumulator {
+    /// `int4multirange`.
+    Int4(rusty_types::range::Int4Multirange),
+    /// `int8multirange`.
+    Int8(rusty_types::range::Int8Multirange),
+    /// `nummultirange`.
+    Numeric(rusty_types::range::NumericMultirange),
+    /// `datemultirange`.
+    Date(rusty_types::range::DateMultirange),
+    /// `tsmultirange`.
+    Timestamp(rusty_types::range::TimestampMultirange),
 }
 
 /// A numeric accumulator that widens as needed.
@@ -283,6 +306,8 @@ impl AggregateState {
                 valid: true,
             },
             AggregateKind::JsonbAgg => State::Jsonb(Vec::new()),
+            AggregateKind::ArrayAgg => State::Array(Vec::new()),
+            AggregateKind::RangeAgg => State::Range(None),
         };
         Self { kind, state }
     }
@@ -396,6 +421,16 @@ impl AggregateState {
                 })?;
                 values.push(json.into_value());
             }
+            State::Array(values) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                values.push(value.clone());
+            }
+            State::Range(accumulator) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if !value.is_null() {
+                    crate::range::extend_accumulator(accumulator, value)?;
+                }
+            }
         }
         Ok(())
     }
@@ -448,6 +483,31 @@ impl AggregateState {
                     ))
                 }
             }
+            State::Array(values) => {
+                if values.is_empty() {
+                    Ok(Datum::Null)
+                } else {
+                    Ok(Datum::Array(values))
+                }
+            }
+            State::Range(accumulator) => Ok(match accumulator {
+                None => Datum::Null,
+                Some(RangeAccumulator::Int4(ranges)) => {
+                    Datum::Multirange(Box::new(rusty_types::range::MultirangeDatum::Int4(ranges)))
+                }
+                Some(RangeAccumulator::Int8(ranges)) => {
+                    Datum::Multirange(Box::new(rusty_types::range::MultirangeDatum::Int8(ranges)))
+                }
+                Some(RangeAccumulator::Numeric(ranges)) => Datum::Multirange(Box::new(
+                    rusty_types::range::MultirangeDatum::Numeric(ranges),
+                )),
+                Some(RangeAccumulator::Date(ranges)) => {
+                    Datum::Multirange(Box::new(rusty_types::range::MultirangeDatum::Date(ranges)))
+                }
+                Some(RangeAccumulator::Timestamp(ranges)) => Datum::Multirange(Box::new(
+                    rusty_types::range::MultirangeDatum::Timestamp(ranges),
+                )),
+            }),
         }
     }
 }
@@ -467,10 +527,10 @@ fn finalize_average(accumulator: Option<Accumulator>, count: i64) -> Result<Datu
     }
 }
 
-/// Divides a numeric sum by a count, with PostgreSQL's 16-digit scale.
+/// Divides a numeric sum by a count, using PostgreSQL's division scale.
 fn numeric_average(total: Numeric, count: i64) -> Result<Datum, FuncError> {
     let count = Numeric::from_i64(count);
-    let average = numeric_ops::divide(&total, &count, 16)?;
+    let average = numeric_ops::divide(&total, &count, numeric_ops::division_scale(&total, &count))?;
     Ok(Datum::Numeric(average))
 }
 

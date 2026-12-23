@@ -37,6 +37,7 @@ pub struct ConnectionProfile {
     database: String,
     sealed_password: Option<String>,
     read_only: bool,
+    owner_id: u64,
 }
 
 impl ConnectionProfile {
@@ -50,6 +51,7 @@ impl ConnectionProfile {
         database: String,
         sealed_password: Option<String>,
         read_only: bool,
+        owner_id: u64,
     ) -> Self {
         Self {
             id,
@@ -60,6 +62,7 @@ impl ConnectionProfile {
             database,
             sealed_password,
             read_only,
+            owner_id,
         }
     }
 
@@ -104,6 +107,11 @@ impl ConnectionProfile {
         self.read_only
     }
 
+    /// Id of the user who owns this profile. `0` means unowned legacy data.
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
     /// Returns the sealed (ciphertext) password, if any.
     ///
     /// This is intentionally not the plaintext: callers that need it must hold
@@ -135,6 +143,7 @@ impl ConnectionProfile {
             ("database", Value::from(self.database.as_str())),
             ("has_password", Value::from(self.sealed_password.is_some())),
             ("read_only", Value::from(self.read_only)),
+            ("owner_id", Value::from(self.owner_id)),
         ])
     }
 }
@@ -150,6 +159,7 @@ impl std::fmt::Debug for ConnectionProfile {
             .field("database", &self.database)
             .field("has_password", &self.sealed_password.is_some())
             .field("read_only", &self.read_only)
+            .field("owner_id", &self.owner_id)
             .finish()
     }
 }
@@ -171,6 +181,8 @@ pub struct NewProfile {
     pub password: Option<String>,
     /// Whether to restrict this profile to read-only statements.
     pub read_only: bool,
+    /// Id of the user who owns the profile.
+    pub owner_id: u64,
 }
 
 impl Default for NewProfile {
@@ -183,6 +195,7 @@ impl Default for NewProfile {
             database: String::new(),
             password: None,
             read_only: true,
+            owner_id: 0,
         }
     }
 }
@@ -197,6 +210,7 @@ impl std::fmt::Debug for NewProfile {
             .field("database", &self.database)
             .field("has_password", &self.password.is_some())
             .field("read_only", &self.read_only)
+            .field("owner_id", &self.owner_id)
             .finish()
     }
 }
@@ -322,6 +336,7 @@ impl ProfileStore for InMemoryProfileStore {
             database: profile.database.trim().to_owned(),
             sealed_password,
             read_only: profile.read_only,
+            owner_id: profile.owner_id,
         };
         guard.push(stored.clone());
         Ok(stored)
@@ -345,6 +360,7 @@ impl ProfileStore for InMemoryProfileStore {
             database: profile.database.trim().to_owned(),
             sealed_password,
             read_only: profile.read_only,
+            owner_id: profile.owner_id,
         };
         guard[index] = updated.clone();
         Ok(updated)

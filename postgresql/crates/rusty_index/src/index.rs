@@ -1,7 +1,7 @@
 //! The B-tree access method.
 //!
 //! [`BTreeIndex`] is a single-writer B-tree over byte-encoded keys. See the
-//! crate documentation for the page format and the concurrency plan.
+//! crate documentation for the page format.
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -10,10 +10,16 @@ use std::path::Path;
 use rusty_storage::page::{PAGE_SIZE, Page};
 use rusty_types::oid::{OID_BYTEA, OID_INVALID};
 
+use crate::am::IndexKind;
+use crate::amcheck::CheckReport;
 use crate::error::IndexError;
 use crate::key::{KeyComparator, OrdComparator};
 use crate::layout::{
-    self, INVALID_BLOCK, InternalEntry, LeafEntry, PageHeader, PageKind, Separator,
+    self, INVALID_BLOCK, InternalEntry, LeafEntry, LeafPosting, PageHeader, PageKind, Separator,
+};
+use crate::pageinspect::{
+    FLAG_INTERNAL, FLAG_LEAF, IndexItem, IndexStat, PageClass, PageHeaderInfo, PageInspect,
+    scan_stat,
 };
 use crate::store::Store;
 use crate::tid::Tid;
@@ -27,8 +33,8 @@ pub const MAX_KEY_SIZE: usize = 2700;
 
 const META_BLOCK: u32 = 0;
 const META_MAGIC: u32 = 0x5258_4D50;
-const FORMAT_VERSION: u32 = 1;
-const META_LEN: usize = 28;
+const FORMAT_VERSION: u32 = 2;
+const META_LEN: usize = 32;
 const FLAG_UNIQUE: u32 = 1;
 
 /// The contents of the metapage.
@@ -39,6 +45,7 @@ pub(crate) struct Meta {
     pub(crate) key_type: u32,
     pub(crate) item_type: u32,
     pub(crate) flags: u32,
+    pub(crate) free_head: u32,
 }
 
 impl Meta {
@@ -55,6 +62,7 @@ impl Meta {
         bytes[16..20].copy_from_slice(&self.key_type.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.item_type.to_le_bytes());
         bytes[24..28].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.free_head.to_le_bytes());
         bytes
     }
 
@@ -83,6 +91,7 @@ impl Meta {
             key_type: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
             item_type: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
             flags: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+            free_head: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
         })
     }
 }
@@ -150,6 +159,58 @@ fn last_leaf_separator(entries: &[LeafEntry]) -> Separator {
         .unwrap_or_else(Separator::empty)
 }
 
+fn posting_separator(posting: &LeafPosting) -> Separator {
+    Separator {
+        key: posting.key.clone(),
+        tid: posting.tids.last().copied().unwrap_or(Tid::new(0)),
+    }
+}
+
+fn last_posting_separator(postings: &[LeafPosting]) -> Separator {
+    postings
+        .last()
+        .map(posting_separator)
+        .unwrap_or_else(Separator::empty)
+}
+
+#[allow(dead_code)]
+fn postings_to_entries(postings: &[LeafPosting]) -> Vec<LeafEntry> {
+    let mut entries = Vec::new();
+    for posting in postings {
+        for tid in &posting.tids {
+            entries.push(LeafEntry {
+                key: posting.key.clone(),
+                tid: *tid,
+            });
+        }
+    }
+    entries
+}
+
+fn encode_postings(postings: &[LeafPosting]) -> Vec<Vec<u8>> {
+    postings
+        .iter()
+        .map(|posting| layout::encode_leaf_posting(&posting.key, &posting.tids))
+        .collect()
+}
+
+fn merge_postings<C: KeyComparator>(mut postings: Vec<LeafPosting>) -> Vec<LeafPosting> {
+    postings.sort_by(|left, right| C::compare(&left.key, &right.key));
+    let mut merged: Vec<LeafPosting> = Vec::new();
+    for posting in postings {
+        if let Some(last) = merged.last_mut()
+            && C::compare(&last.key, &posting.key) == std::cmp::Ordering::Equal
+        {
+            last.tids.extend(posting.tids);
+            last.tids.sort_unstable();
+            last.tids.dedup();
+        } else {
+            merged.push(posting);
+        }
+    }
+    merged
+}
+
 fn last_internal_separator(entries: &[InternalEntry]) -> Separator {
     entries
         .last()
@@ -198,6 +259,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
             key_type: OID_BYTEA,
             item_type: OID_INVALID,
             flags: if unique { FLAG_UNIQUE } else { 0 },
+            free_head: INVALID_BLOCK,
         };
         write_meta(&mut store, &meta)?;
         Ok(Self {
@@ -266,6 +328,37 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(())
     }
 
+    fn alloc_block(&mut self) -> Result<u32, IndexError> {
+        if self.meta.free_head == INVALID_BLOCK {
+            return self.store.alloc();
+        }
+        let block = self.meta.free_head;
+        let page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        if header.kind != PageKind::Free {
+            return Err(IndexError::Corrupt(format!(
+                "free-list block {block} is not marked free"
+            )));
+        }
+        self.meta.free_head = header.right;
+        Ok(block)
+    }
+
+    fn free_block(&mut self, block: u32) -> Result<(), IndexError> {
+        let header = PageHeader {
+            kind: PageKind::Free,
+            level: 0,
+            right: self.meta.free_head,
+            left: INVALID_BLOCK,
+            nentries: 0,
+        };
+        let mut page = Page::new();
+        layout::init_empty(&mut page, &header)?;
+        self.store.write(block, &mut page)?;
+        self.meta.free_head = block;
+        Ok(())
+    }
+
     /// Inserts `(key, tid)` and reports whether a new entry was stored.
     ///
     /// For a unique index a second entry with the same key is rejected and
@@ -295,7 +388,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 .checked_add(1)
                 .filter(|level| *level <= u32::from(u16::MAX))
                 .ok_or_else(|| IndexError::Corrupt("B-tree is too deep".into()))?;
-            let new_root = self.store.alloc()?;
+            let new_root = self.alloc_block()?;
             let items = vec![
                 layout::encode_internal(self.meta.root, &left_high),
                 layout::encode_internal(right, &right_high),
@@ -306,8 +399,8 @@ impl<C: KeyComparator> BTreeIndex<C> {
             self.store.write(new_root, &mut page)?;
             self.meta.root = new_root;
             self.meta.level = new_level;
-            write_meta(&mut self.store, &self.meta)?;
         }
+        write_meta(&mut self.store, &self.meta)?;
         Ok(inserted)
     }
 
@@ -331,47 +424,49 @@ impl<C: KeyComparator> BTreeIndex<C> {
         key: &[u8],
         tid: Tid,
     ) -> Result<InsertOutcome, IndexError> {
-        let mut entries = layout::read_leaf_entries(&page)?;
-        let position = entries.partition_point(|entry| match C::compare(&entry.key, key) {
-            std::cmp::Ordering::Equal => entry.tid < tid,
-            other => other == std::cmp::Ordering::Less,
-        });
-        let duplicate = if self.meta.unique() {
-            let key_position = entries
-                .partition_point(|entry| C::compare(&entry.key, key) == std::cmp::Ordering::Less);
-            key_position < entries.len()
-                && C::compare(&entries[key_position].key, key) == std::cmp::Ordering::Equal
+        let mut postings = layout::read_leaf_postings(&page)?;
+        let position = postings
+            .partition_point(|posting| C::compare(&posting.key, key) == std::cmp::Ordering::Less);
+        let existing = position < postings.len()
+            && C::compare(&postings[position].key, key) == std::cmp::Ordering::Equal;
+        let duplicate = if existing {
+            if self.meta.unique() {
+                true
+            } else {
+                postings[position].tids.contains(&tid)
+            }
         } else {
-            position < entries.len()
-                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
-                && entries[position].tid == tid
+            false
         };
         if duplicate {
             return Ok(InsertOutcome::Done {
                 inserted: false,
-                high_key: last_leaf_separator(&entries),
+                high_key: last_posting_separator(&postings),
             });
         }
-        entries.insert(
-            position,
-            LeafEntry {
-                key: key.to_vec(),
-                tid,
-            },
-        );
-        let items: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
-            .collect();
+        if existing {
+            let tids = &mut postings[position].tids;
+            let tid_position = tids.partition_point(|entry| *entry < tid);
+            tids.insert(tid_position, tid);
+        } else {
+            postings.insert(
+                position,
+                LeafPosting {
+                    key: key.to_vec(),
+                    tids: vec![tid],
+                },
+            );
+        }
+        let items = encode_postings(&postings);
         if layout::fits(&items) {
             layout::rebuild(&mut page, &header, &items)?;
             self.store.write(block, &mut page)?;
             Ok(InsertOutcome::Done {
                 inserted: true,
-                high_key: last_leaf_separator(&entries),
+                high_key: last_posting_separator(&postings),
             })
         } else {
-            self.split_leaf(block, &header, entries)
+            self.split_leaf(block, &header, postings)
         }
     }
 
@@ -379,26 +474,35 @@ impl<C: KeyComparator> BTreeIndex<C> {
         &mut self,
         block: u32,
         header: &PageHeader,
-        entries: Vec<LeafEntry>,
+        postings: Vec<LeafPosting>,
     ) -> Result<InsertOutcome, IndexError> {
-        let costs: Vec<usize> = entries
+        let costs: Vec<usize> = postings
             .iter()
-            .map(|entry| layout::item_cost(layout::encode_leaf(&entry.key, entry.tid).len()))
+            .map(|posting| {
+                layout::item_cost(layout::encode_leaf_posting(&posting.key, &posting.tids).len())
+            })
             .collect();
         let split = choose_split(&costs)?;
-        let (left, right) = entries.split_at(split);
-        let left_high = last_leaf_separator(left);
-        let right_high = last_leaf_separator(right);
-        let right_block = self.store.alloc()?;
+        let (left, right) = postings.split_at(split);
+        let left_high = last_posting_separator(left);
+        let mut right_high = last_posting_separator(right);
+        let next_min = if header.right == INVALID_BLOCK {
+            None
+        } else {
+            let next_page = self.store.read(header.right)?;
+            layout::read_leaf_postings(&next_page)?
+                .first()
+                .map(|posting| posting.key.clone())
+        };
+        if let Some(prefix) =
+            C::separator_prefix(&left_high.key, &right_high.key, next_min.as_deref())
+        {
+            right_high.key = prefix;
+        }
+        let right_block = self.alloc_block()?;
 
-        let left_items: Vec<Vec<u8>> = left
-            .iter()
-            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
-            .collect();
-        let right_items: Vec<Vec<u8>> = right
-            .iter()
-            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
-            .collect();
+        let left_items = encode_postings(left);
+        let right_items = encode_postings(right);
 
         let left_header = PageHeader {
             kind: PageKind::Leaf,
@@ -506,7 +610,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         let (left, right) = entries.split_at(split);
         let left_high = last_internal_separator(left);
         let right_high = last_internal_separator(right);
-        let right_block = self.store.alloc()?;
+        let right_block = self.alloc_block()?;
 
         let left_items: Vec<Vec<u8>> = left
             .iter()
@@ -581,12 +685,12 @@ impl<C: KeyComparator> BTreeIndex<C> {
             if header.kind != PageKind::Leaf {
                 return Err(IndexError::Corrupt(format!("block {block} is not a leaf")));
             }
-            let entries = layout::read_leaf_entries(&page)?;
+            let postings = layout::read_leaf_postings(&page)?;
             let mut saw_greater = false;
-            for entry in entries {
-                match C::compare(&entry.key, key) {
+            for posting in postings {
+                match C::compare(&posting.key, key) {
                     std::cmp::Ordering::Less => {}
-                    std::cmp::Ordering::Equal => result.push(entry.tid),
+                    std::cmp::Ordering::Equal => result.extend(posting.tids),
                     std::cmp::Ordering::Greater => {
                         saw_greater = true;
                         break;
@@ -680,15 +784,14 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 break;
             }
             let child = entries[0].child;
-            let mut free = layout::free_page()?;
-            self.store.write(self.meta.root, &mut free)?;
+            let root = self.meta.root;
+            self.free_block(root)?;
             self.meta.root = child;
             self.meta.level -= 1;
             collapsed = true;
         }
-        if collapsed {
-            write_meta(&mut self.store, &self.meta)?;
-        }
+        let _ = collapsed;
+        write_meta(&mut self.store, &self.meta)?;
         Ok(outcome.deleted)
     }
 
@@ -712,39 +815,28 @@ impl<C: KeyComparator> BTreeIndex<C> {
         key: &[u8],
         tid: Tid,
     ) -> Result<DeleteOutcome, IndexError> {
-        let mut entries = layout::read_leaf_entries(&page)?;
-        let position = if self.meta.unique() {
-            let position = entries
-                .partition_point(|entry| C::compare(&entry.key, key) == std::cmp::Ordering::Less);
-            if position < entries.len()
-                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
-            {
-                Some(position)
+        let mut postings = layout::read_leaf_postings(&page)?;
+        let position = postings
+            .partition_point(|posting| C::compare(&posting.key, key) == std::cmp::Ordering::Less);
+        let mut deleted = false;
+        if position < postings.len()
+            && C::compare(&postings[position].key, key) == std::cmp::Ordering::Equal
+        {
+            if self.meta.unique() {
+                postings.remove(position);
+                deleted = true;
             } else {
-                None
+                let tids = &mut postings[position].tids;
+                if let Some(tid_position) = tids.iter().position(|entry| *entry == tid) {
+                    tids.remove(tid_position);
+                    deleted = true;
+                    if tids.is_empty() {
+                        postings.remove(position);
+                    }
+                }
             }
-        } else {
-            let position = entries.partition_point(|entry| match C::compare(&entry.key, key) {
-                std::cmp::Ordering::Equal => entry.tid < tid,
-                other => other == std::cmp::Ordering::Less,
-            });
-            if position < entries.len()
-                && C::compare(&entries[position].key, key) == std::cmp::Ordering::Equal
-                && entries[position].tid == tid
-            {
-                Some(position)
-            } else {
-                None
-            }
-        };
-        let deleted = position.is_some();
-        if let Some(position) = position {
-            entries.remove(position);
         }
-        let items: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
-            .collect();
+        let items = encode_postings(&postings);
         let underflow = underflows(&items);
         if deleted {
             layout::rebuild(&mut page, &header, &items)?;
@@ -752,7 +844,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         }
         Ok(DeleteOutcome {
             deleted,
-            high_key: last_leaf_separator(&entries),
+            high_key: last_posting_separator(&postings),
             underflow,
         })
     }
@@ -822,14 +914,11 @@ impl<C: KeyComparator> BTreeIndex<C> {
 
         let (items, high_key) = match left_header.kind {
             PageKind::Leaf => {
-                let mut merged = layout::read_leaf_entries(&left_page)?;
-                merged.extend(layout::read_leaf_entries(&right_page)?);
-                let high = last_leaf_separator(&merged);
-                let items: Vec<Vec<u8>> = merged
-                    .iter()
-                    .map(|entry| layout::encode_leaf(&entry.key, entry.tid))
-                    .collect();
-                (items, high)
+                let mut merged = layout::read_leaf_postings(&left_page)?;
+                merged.extend(layout::read_leaf_postings(&right_page)?);
+                let merged = merge_postings::<C>(merged);
+                let high = last_posting_separator(&merged);
+                (encode_postings(&merged), high)
             }
             PageKind::Internal => {
                 let mut merged = layout::read_internal_entries(&left_page)?;
@@ -865,8 +954,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         if right_header.right != INVALID_BLOCK {
             self.set_left_link(right_header.right, left_block)?;
         }
-        let mut free = layout::free_page()?;
-        self.store.write(right_block, &mut free)?;
+        self.free_block(right_block)?;
 
         entries.remove(right_position);
         entries[left_position].high = high_key;
@@ -909,6 +997,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         }
 
         self.store.truncate(1)?;
+        self.meta.free_head = INVALID_BLOCK;
 
         if sorted.is_empty() {
             let block = self.store.alloc()?;
@@ -920,9 +1009,24 @@ impl<C: KeyComparator> BTreeIndex<C> {
             return write_meta(&mut self.store, &self.meta);
         }
 
-        let leaf_costs: Vec<usize> = sorted
+        let mut postings: Vec<LeafPosting> = Vec::new();
+        for (key, tid) in sorted {
+            if let Some(last) = postings.last_mut()
+                && C::compare(&last.key, key) == std::cmp::Ordering::Equal
+            {
+                last.tids.push(*tid);
+            } else {
+                postings.push(LeafPosting {
+                    key: key.clone(),
+                    tids: vec![*tid],
+                });
+            }
+        }
+        let leaf_costs: Vec<usize> = postings
             .iter()
-            .map(|(key, tid)| layout::item_cost(layout::encode_leaf(key, *tid).len()))
+            .map(|posting| {
+                layout::item_cost(layout::encode_leaf_posting(&posting.key, &posting.tids).len())
+            })
             .collect();
         let leaf_ranges = partition_costs(&leaf_costs, layout::capacity());
         let mut leaf_blocks = Vec::with_capacity(leaf_ranges.len());
@@ -931,10 +1035,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         }
         let mut nodes: Vec<(u32, Separator)> = Vec::with_capacity(leaf_ranges.len());
         for (page_number, (start, end)) in leaf_ranges.iter().enumerate() {
-            let items: Vec<Vec<u8>> = sorted[*start..*end]
-                .iter()
-                .map(|(key, tid)| layout::encode_leaf(key, *tid))
-                .collect();
+            let items = encode_postings(&postings[*start..*end]);
             let header = PageHeader {
                 kind: PageKind::Leaf,
                 level: 0,
@@ -952,13 +1053,9 @@ impl<C: KeyComparator> BTreeIndex<C> {
             let mut page = Page::new();
             layout::rebuild(&mut page, &header, &items)?;
             self.store.write(leaf_blocks[page_number], &mut page)?;
-            let (last_key, last_tid) = &sorted[end - 1];
             nodes.push((
                 leaf_blocks[page_number],
-                Separator {
-                    key: last_key.clone(),
-                    tid: *last_tid,
-                },
+                last_posting_separator(&postings[*start..*end]),
             ));
         }
 
@@ -1028,7 +1125,10 @@ impl<C: KeyComparator> BTreeIndex<C> {
                     "block {block} on the leaf chain is not a leaf"
                 )));
             }
-            count += layout::read_leaf_entries(&page)?.len() as u64;
+            count += layout::read_leaf_postings(&page)?
+                .iter()
+                .map(|posting| posting.tids.len() as u64)
+                .sum::<u64>();
             if header.right == INVALID_BLOCK {
                 return Ok(count);
             }
@@ -1219,40 +1319,43 @@ impl<C: KeyComparator> BTreeIndex<C> {
         match header.kind {
             PageKind::Leaf => {
                 leaves.push(block);
-                let entries = layout::read_leaf_entries(&page)?;
-                let mut previous: Option<(Vec<u8>, Tid)> = None;
-                for entry in &entries {
-                    if entry.key.len() > MAX_KEY_SIZE {
+                let postings = layout::read_leaf_postings(&page)?;
+                let mut previous: Option<Vec<u8>> = None;
+                for posting in &postings {
+                    if posting.key.len() > MAX_KEY_SIZE {
                         return Err(IndexError::Corrupt(format!(
                             "block {block} holds a {}-byte key",
-                            entry.key.len()
+                            posting.key.len()
                         )));
                     }
-                    if let Some((previous_key, previous_tid)) = &previous {
-                        match C::compare(previous_key, &entry.key) {
+                    if posting.tids.is_empty() {
+                        return Err(IndexError::Corrupt(format!(
+                            "leaf {block} has an empty posting list"
+                        )));
+                    }
+                    if self.meta.unique() && posting.tids.len() > 1 {
+                        return Err(IndexError::Corrupt(format!(
+                            "leaf {block} has several tuple identifiers for one key in a unique index"
+                        )));
+                    }
+                    if let Some(previous_key) = &previous {
+                        match C::compare(previous_key, &posting.key) {
                             std::cmp::Ordering::Greater => {
                                 return Err(IndexError::Corrupt(format!(
                                     "leaf {block} keys are out of order"
                                 )));
                             }
                             std::cmp::Ordering::Equal => {
-                                if self.meta.unique() {
-                                    return Err(IndexError::Corrupt(format!(
-                                        "leaf {block} repeats a key in a unique index"
-                                    )));
-                                }
-                                if previous_tid >= &entry.tid {
-                                    return Err(IndexError::Corrupt(format!(
-                                        "leaf {block} repeats a (key, tid) pair"
-                                    )));
-                                }
+                                return Err(IndexError::Corrupt(format!(
+                                    "leaf {block} stores one key more than once"
+                                )));
                             }
                             std::cmp::Ordering::Less => {}
                         }
                     }
-                    previous = Some((entry.key.clone(), entry.tid));
+                    previous = Some(posting.key.clone());
                 }
-                Ok(last_leaf_separator(&entries))
+                Ok(last_posting_separator(&postings))
             }
             PageKind::Internal => {
                 let entries = layout::read_internal_entries(&page)?;
@@ -1283,10 +1386,10 @@ impl<C: KeyComparator> BTreeIndex<C> {
                     previous = Some(entry.high.clone());
                     let child_high = self.check_node(entry.child, child_level, visited, leaves)?;
                     if compare_separators::<C>(&child_high, &entry.high)
-                        != std::cmp::Ordering::Equal
+                        == std::cmp::Ordering::Greater
                     {
                         return Err(IndexError::Corrupt(format!(
-                            "downlink in {block} does not match child {} high key",
+                            "downlink in {block} is below child {} high key",
                             entry.child
                         )));
                     }
@@ -1297,6 +1400,103 @@ impl<C: KeyComparator> BTreeIndex<C> {
                 "block {block} is marked free but reachable from the root"
             ))),
         }
+    }
+}
+
+impl<C: KeyComparator> BTreeIndex<C> {
+    /// Runs the standard B-tree verification and returns a structured report.
+    #[must_use]
+    pub fn bt_index_check(&mut self) -> CheckReport {
+        self.bt_check(false)
+    }
+
+    /// Runs the parent-aware B-tree verification and returns a structured report.
+    ///
+    /// The parent-aware pass performs the same full traversal as
+    /// [`bt_index_check`](Self::bt_index_check), including the downlink/high-key
+    /// comparison at every internal page.
+    #[must_use]
+    pub fn bt_index_parent_check(&mut self) -> CheckReport {
+        self.bt_check(true)
+    }
+
+    fn bt_check(&mut self, _parent: bool) -> CheckReport {
+        let pages = u64::from(self.store.nblocks());
+        let entries = self.len().unwrap_or(0);
+        let mut report = CheckReport::new(pages, entries);
+        if let Err(error) = self.check() {
+            report.push_error(error);
+        }
+        report
+    }
+}
+
+impl<C: KeyComparator> PageInspect for BTreeIndex<C> {
+    fn page_header(&mut self, block: u32) -> Result<PageHeaderInfo, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            return Ok(PageHeaderInfo::new(
+                block,
+                "meta",
+                page.item_count() as u32,
+                &page,
+            ));
+        }
+        let header = layout::read_header(&page)?;
+        let kind = match header.kind {
+            PageKind::Leaf => "leaf",
+            PageKind::Internal => "internal",
+            PageKind::Free => "free",
+        };
+        let mut info = PageHeaderInfo::new(block, kind, page.item_count() as u32, &page);
+        info.level = Some(header.level);
+        info.left = Some(header.left);
+        info.right = Some(header.right);
+        Ok(info)
+    }
+
+    fn index_items(&mut self, block: u32) -> Result<Vec<IndexItem>, IndexError> {
+        if block == 0 {
+            return Ok(Vec::new());
+        }
+        let page = self.store.read(block)?;
+        let header = layout::read_header(&page)?;
+        let mut items = Vec::new();
+        match header.kind {
+            PageKind::Leaf => {
+                for (item, entry) in layout::read_leaf_entries(&page)?.into_iter().enumerate() {
+                    items.push((item as u32, entry.key, Some(entry.tid), FLAG_LEAF));
+                }
+            }
+            PageKind::Internal => {
+                for (item, entry) in layout::read_internal_entries(&page)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    items.push((
+                        item as u32,
+                        entry.high.key,
+                        Some(entry.high.tid),
+                        FLAG_INTERNAL,
+                    ));
+                }
+            }
+            PageKind::Free => {}
+        }
+        Ok(items)
+    }
+
+    fn stat(&mut self) -> Result<IndexStat, IndexError> {
+        let root = self.meta.root;
+        let level = self.meta.level;
+        scan_stat(&mut self.store, IndexKind::BTree, root, level, |page| {
+            let header = layout::read_header(page)?;
+            Ok(match header.kind {
+                PageKind::Leaf => PageClass::Leaf,
+                PageKind::Internal => PageClass::Internal,
+                PageKind::Free => PageClass::Free,
+            })
+        })
     }
 }
 

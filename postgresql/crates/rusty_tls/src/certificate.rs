@@ -1,8 +1,8 @@
 //! Certificate chain validation and CertificateVerify signatures.
 
 use rusty_crypto::{
-    Certificate, DerReader, KeyAlgorithm, ecdsa_p256_verify, ed25519_verify, oid_to_string,
-    parse_certificate, parse_certificate_pem,
+    Certificate, DerReader, KeyAlgorithm, Rdn, der_sequence, der_tlv, ecdsa_p256_verify,
+    ed25519_verify, oid_to_string, parse_certificate, parse_certificate_pem,
 };
 
 use crate::error::TlsError;
@@ -247,11 +247,32 @@ pub(crate) fn verify_server_certificate(
     server_name: &str,
     now: u64,
 ) -> Result<Certificate, TlsError> {
+    verify_certificate_chain(chain, ca, now, Some(server_name))
+}
+
+/// Verify a client's certificate chain against a CA bundle and a validity
+/// time. No hostname is checked for client certificates.
+pub(crate) fn verify_client_certificate(
+    chain: &[Vec<u8>],
+    ca: &[u8],
+    now: u64,
+) -> Result<Certificate, TlsError> {
+    verify_certificate_chain(chain, ca, now, None)
+}
+
+fn verify_certificate_chain(
+    chain: &[Vec<u8>],
+    ca: &[u8],
+    now: u64,
+    server_name: Option<&str>,
+) -> Result<Certificate, TlsError> {
     let leaf_der = chain.first().ok_or_else(bad_certificate)?;
     let leaf = parse_certificate(leaf_der).map_err(|_| bad_certificate())?;
     check_critical_extensions(leaf_der)?;
     check_validity(&leaf, now)?;
-    check_hostname(&leaf, server_name)?;
+    if let Some(server_name) = server_name {
+        check_hostname(&leaf, server_name)?;
+    }
 
     let anchors = parse_ca_bundle(ca)?;
     let mut intermediates = Vec::new();
@@ -351,6 +372,83 @@ pub(crate) fn verify_certificate_verify(
         }
         _ => Err(TlsError::Alert(47)),
     }
+}
+
+fn encode_oid(dotted: &str) -> Result<Vec<u8>, TlsError> {
+    let parts: Vec<u64> = dotted
+        .split('.')
+        .map(|part| part.parse::<u64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad_certificate())?;
+    if parts.len() < 2 || parts[0] > 2 || (parts[0] < 2 && parts[1] >= 40) {
+        return Err(bad_certificate());
+    }
+    let mut body = Vec::new();
+    push_base128(&mut body, parts[0] * 40 + parts[1]);
+    for part in &parts[2..] {
+        push_base128(&mut body, *part);
+    }
+    Ok(der_tlv(0x06, &body))
+}
+
+fn push_base128(out: &mut Vec<u8>, mut value: u64) {
+    let mut buffer = [0u8; 10];
+    let mut length = 0;
+    loop {
+        buffer[length] = (value & 0x7f) as u8;
+        length += 1;
+        value >>= 7;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..length).rev() {
+        let mut byte = buffer[index];
+        if index != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+    }
+}
+
+/// Encode distinguished name attributes as a DER Name.
+pub(crate) fn encode_distinguished_name(rdns: &[Rdn]) -> Result<Vec<u8>, TlsError> {
+    let mut sets = Vec::new();
+    for rdn in rdns {
+        let oid = encode_oid(&rdn.oid)?;
+        let attribute = der_sequence(&[&oid, &der_tlv(0x0c, rdn.value.as_bytes())]);
+        sets.push(der_tlv(0x31, &attribute));
+    }
+    let refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+    Ok(der_sequence(&refs))
+}
+
+/// Extract the common names from a DER-encoded distinguished name.
+pub(crate) fn distinguished_name_common_names(der: &[u8]) -> Result<Vec<String>, TlsError> {
+    let mut outer = DerReader::new(der);
+    let sequence = outer.expect(0x30).map_err(|_| bad_certificate())?;
+    outer.finish().map_err(|_| bad_certificate())?;
+    let mut reader = DerReader::new(sequence);
+    let mut names = Vec::new();
+    while !reader.is_empty() {
+        let set = reader.expect(0x31).map_err(|_| bad_certificate())?;
+        let mut set_reader = DerReader::new(set);
+        while !set_reader.is_empty() {
+            let attribute = set_reader.expect(0x30).map_err(|_| bad_certificate())?;
+            let mut attribute_reader = DerReader::new(attribute);
+            let oid = oid_to_string(
+                attribute_reader
+                    .expect(0x06)
+                    .map_err(|_| bad_certificate())?,
+            )
+            .map_err(|_| bad_certificate())?;
+            let value = attribute_reader.read().map_err(|_| bad_certificate())?;
+            if oid == "2.5.4.3" {
+                names.push(String::from_utf8_lossy(value.value).into_owned());
+            }
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]

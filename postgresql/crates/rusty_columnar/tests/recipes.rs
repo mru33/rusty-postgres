@@ -45,6 +45,7 @@ fn table(columns: usize, target_rows: usize) -> (TempDir, ColumnarTable) {
     let options = TableOptions {
         target_rows,
         batch_size: 7,
+        sorted_by: Vec::new(),
     };
     let table = ColumnarTable::create(dir.path(), columns, options).expect("create table");
     (dir, table)

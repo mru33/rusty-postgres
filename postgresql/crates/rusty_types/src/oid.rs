@@ -31,11 +31,29 @@ pub const OID_INT4: u32 = 23;
 /// `text`.
 pub const OID_TEXT: u32 = 25;
 
+/// `bpchar` (`character`).
+pub const OID_BPCHAR: u32 = 1042;
+
+/// `varchar` (`character varying`).
+pub const OID_VARCHAR: u32 = 1043;
+
 /// `oid`.
 pub const OID_OID: u32 = 26;
 
 /// `json`.
 pub const OID_JSON: u32 = 114;
+
+/// `xml`.
+pub const OID_XML: u32 = 142;
+
+/// `money`.
+pub const OID_MONEY: u32 = 790;
+
+/// `tsvector`.
+pub const OID_TSVECTOR: u32 = 3614;
+
+/// `tsquery`.
+pub const OID_TSQUERY: u32 = 3615;
 
 /// `float4` (`real`).
 pub const OID_FLOAT4: u32 = 700;
@@ -66,3 +84,132 @@ pub const OID_UUID: u32 = 2950;
 
 /// `jsonb`.
 pub const OID_JSONB: u32 = 3802;
+
+/// `int4range`.
+pub const OID_INT4RANGE: u32 = 3904;
+
+/// `numrange`.
+pub const OID_NUMRANGE: u32 = 3906;
+
+/// `tsrange`.
+pub const OID_TSRANGE: u32 = 3908;
+
+/// `tstzrange`.
+pub const OID_TSTZRANGE: u32 = 3910;
+
+/// `daterange`.
+pub const OID_DATERANGE: u32 = 3912;
+
+/// `int8range`.
+pub const OID_INT8RANGE: u32 = 3926;
+
+/// `int4multirange`.
+pub const OID_INT4MULTIRANGE: u32 = 4451;
+
+/// `nummultirange`.
+pub const OID_NUMMULTIRANGE: u32 = 4532;
+
+/// `tsmultirange`.
+pub const OID_TSMULTIRANGE: u32 = 4533;
+
+/// `tstzmultirange`.
+pub const OID_TSTZMULTIRANGE: u32 = 4534;
+
+/// `datemultirange`.
+pub const OID_DATEMULTIRANGE: u32 = 4535;
+
+/// `int8multirange`.
+pub const OID_INT8MULTIRANGE: u32 = 4536;
+
+/// `cidr`.
+pub const OID_CIDR: u32 = 650;
+
+/// `inet`.
+pub const OID_INET: u32 = 869;
+
+/// `macaddr`.
+pub const OID_MACADDR: u32 = 829;
+
+/// `json[]`.
+pub const OID_JSON_ARRAY: u32 = 199;
+
+/// `cidr[]`.
+pub const OID_CIDR_ARRAY: u32 = 651;
+
+/// `bool[]`.
+pub const OID_BOOL_ARRAY: u32 = 1000;
+
+/// `bytea[]`.
+pub const OID_BYTEA_ARRAY: u32 = 1001;
+
+/// `char[]`.
+pub const OID_CHAR_ARRAY: u32 = 1002;
+
+/// `name[]`.
+pub const OID_NAME_ARRAY: u32 = 1003;
+
+/// `int2[]`.
+pub const OID_INT2_ARRAY: u32 = 1005;
+
+/// `int4[]`.
+pub const OID_INT4_ARRAY: u32 = 1007;
+
+/// `text[]`.
+pub const OID_TEXT_ARRAY: u32 = 1009;
+
+/// `int8[]`.
+pub const OID_INT8_ARRAY: u32 = 1016;
+
+/// `float4[]`.
+pub const OID_FLOAT4_ARRAY: u32 = 1021;
+
+/// `float8[]`.
+pub const OID_FLOAT8_ARRAY: u32 = 1022;
+
+/// `oid[]`.
+pub const OID_OID_ARRAY: u32 = 1028;
+
+/// `macaddr[]`.
+pub const OID_MACADDR_ARRAY: u32 = 1040;
+
+/// `inet[]`.
+pub const OID_INET_ARRAY: u32 = 1041;
+
+/// `timestamp[]`.
+pub const OID_TIMESTAMP_ARRAY: u32 = 1115;
+
+/// `date[]`.
+pub const OID_DATE_ARRAY: u32 = 1182;
+
+/// `time[]`.
+pub const OID_TIME_ARRAY: u32 = 1183;
+
+/// `timestamptz[]`.
+pub const OID_TIMESTAMPTZ_ARRAY: u32 = 1185;
+
+/// `interval[]`.
+pub const OID_INTERVAL_ARRAY: u32 = 1187;
+
+/// `numeric[]`.
+pub const OID_NUMERIC_ARRAY: u32 = 1231;
+
+/// `uuid[]`.
+pub const OID_UUID_ARRAY: u32 = 2951;
+
+/// `jsonb[]`.
+pub const OID_JSONB_ARRAY: u32 = 3807;
+
+/// `int4range[]`.
+pub const OID_INT4RANGE_ARRAY: u32 = 3905;
+
+/// `numrange[]`.
+pub const OID_NUMRANGE_ARRAY: u32 = 3907;
+
+/// `tsrange[]`.
+pub const OID_TSRANGE_ARRAY: u32 = 3909;
+
+/// `daterange[]`.
+pub const OID_DATERANGE_ARRAY: u32 = 3913;
+
+/// `int8range[]`.
+pub const OID_INT8RANGE_ARRAY: u32 = 3927;

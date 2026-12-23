@@ -15,8 +15,13 @@
 //! SCRAM-SHA-256 is the default and recommended method. MD5 is supported only
 //! for compatibility with legacy servers; it offers no protection beyond
 //! answering a challenge and should not be used for new deployments.
-//! `SCRAM-SHA-256-PLUS` channel binding is not implemented yet, so the client
+//! `SCRAM-SHA-256-PLUS` channel binding is not supported, so the client
 //! always uses the plain `SCRAM-SHA-256` mechanism with the `n,,` GS2 header.
+//!
+//! Binary and text parameter/result formats, COPY text/CSV/binary helpers,
+//! pipeline mode, URL and keyword/value DSNs, service-file configuration,
+//! `.pgpass` lookup, asynchronous notification polling and streaming
+//! replication (`physical` and `logical`) are also available.
 //!
 //! ## TLS
 //!
@@ -45,18 +50,32 @@
 #![deny(missing_docs)]
 
 mod client;
+mod config;
+mod copy;
 mod crypto;
 mod error;
 mod options;
 mod protocol;
+mod replication;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod value;
 
 pub use client::{CancelToken, Client, Statement};
+pub use copy::{
+    BINARY_COPY_SIGNATURE, BinaryCopyResult, CopyOptions, decode_binary_copy, decode_copy_csv,
+    decode_copy_text, decode_copy_text_row, encode_binary_copy, encode_copy_csv,
+    encode_copy_csv_row, encode_copy_text, encode_copy_text_row,
+};
 pub use error::ClientError;
 pub use options::{ClientOptions, SslMode};
 pub use protocol::{
-    Column, CopyFormat, CopyResponse, CopyResult, Notice, Notification, QueryResult,
+    Column, CopyFormat, CopyResponse, CopyResult, FunctionCall, Notice, Notification, QueryResult,
     TransactionStatus,
 };
+pub use replication::{
+    IdentifySystem, Lsn, ReplicationClient, ReplicationMessage, ReplicationSlot,
+    StandbyStatusUpdate, StreamControl, TimelineHistory,
+};
+pub use value::{BinaryValue, FormatCode, Interval, Value};

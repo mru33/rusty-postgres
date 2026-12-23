@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use rusty_catalog::{Catalog, CatalogError, RelKind, Relation};
+use rusty_catalog::{Catalog, CatalogError, Oid, RelKind, Relation};
 use rusty_sql::Span;
 use rusty_sql::ast::{
     self as sql, Alias, ColumnRef, Expr as SqlExpr, ExprKind, FromItem, FromRelation, FunctionArg,
@@ -27,16 +27,17 @@ use rusty_sql::ast::{
     SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
 };
 use rusty_types::oid::{
-    OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
-    OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
-    OID_UUID,
+    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_UUID,
 };
 
 use crate::error::PlannerError;
 use crate::query::{
-    AggregateExpr, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
-    InsertSource, JoinNode, JoinTree, JoinType, OpKind, Param, Query, RangeTblEntry,
-    ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UnaryKind, UpdateQuery, Var,
+    AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
+    CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
+    OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
+    UnaryKind, UpdateQuery, Var,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -100,6 +101,9 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
         Statement::Insert(insert) => Query::Insert(analyze_insert(catalog, insert)?),
         Statement::Update(update) => Query::Update(analyze_update(catalog, update)?),
         Statement::Delete(delete) => Query::Delete(analyze_delete(catalog, delete)?),
+        Statement::CreateTable(create) => {
+            Query::CreateTable(analyze_create_table(catalog, create)?)
+        }
         Statement::Explain(explain) => return analyze(catalog, &explain.statement),
         Statement::Empty(span) => {
             return Err(PlannerError::Syntax {
@@ -149,8 +153,8 @@ pub fn analyze_statement(catalog: &Catalog, sql_text: &str) -> Result<Query, Pla
 }
 
 /// Returns `true` when a parse error at `position` is at or next to the
-/// `LATERAL` keyword. The AST has no `LATERAL` representation, so this turns
-/// the parser's generic syntax error into a precise `0A000` feature error.
+/// `LATERAL` keyword. This turns the parser's generic syntax error into a
+/// precise `0A000` feature error.
 fn mentions_lateral(sql_text: &str, position: usize) -> bool {
     let lower = sql_text.to_ascii_lowercase();
     let mut start = 0;
@@ -170,6 +174,7 @@ fn statement_type_name(statement: &Statement) -> &'static str {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Merge(_) => "MERGE",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
@@ -451,20 +456,32 @@ fn analyze_from_relation(
             push_rte(rtable, rte, position)?;
             Ok(JoinTree::RangeTblRef(index))
         }
-        FromRelation::Subquery { query, alias } => {
+        FromRelation::Subquery {
+            query,
+            lateral,
+            alias,
+        } => {
             let Some(alias) = alias else {
                 return Err(PlannerError::Syntax {
                     message: "subquery in FROM must have an alias".to_owned(),
                     position: position(query.span),
                 });
             };
-            let subquery = analyze_select_levels(catalog, query, outer)?;
-            if query_has_outer_refs(&subquery) {
-                return Err(PlannerError::Unsupported {
-                    feature: "LATERAL / correlated subquery in FROM".to_owned(),
-                    position: position(query.span),
-                });
-            }
+            let subquery = if *lateral {
+                let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
+                levels.push(rtable.as_slice());
+                levels.extend_from_slice(outer);
+                let subquery = analyze_select_levels(catalog, query, &levels)?;
+                if query_has_outer_refs(&subquery) {
+                    return Err(PlannerError::Unsupported {
+                        feature: "correlated LATERAL subqueries".to_owned(),
+                        position: position(query.span),
+                    });
+                }
+                subquery
+            } else {
+                analyze_select_levels(catalog, query, outer)?
+            };
             let index = rtable.len() + 1;
             let columns: Vec<ResolvedColumn> = subquery
                 .target_list
@@ -555,6 +572,10 @@ fn hide_column(rtable: &mut [RangeTblEntry], indexes: &[usize], name: &str) {
 struct Ctx<'a> {
     catalog: &'a Catalog,
     levels: Vec<&'a [RangeTblEntry]>,
+    #[allow(dead_code)]
+    windows: Vec<sql::NamedWindow>,
+    #[allow(dead_code)]
+    allow_windows: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -567,7 +588,12 @@ impl<'a> Ctx<'a> {
         let mut levels = Vec::with_capacity(outer.len() + 1);
         levels.push(rtable);
         levels.extend_from_slice(outer);
-        Self { catalog, levels }
+        Self {
+            catalog,
+            levels,
+            windows: Vec::new(),
+            allow_windows: true,
+        }
     }
 
     /// Context with no range table (for example `INSERT ... VALUES`).
@@ -575,6 +601,19 @@ impl<'a> Ctx<'a> {
         Self {
             catalog,
             levels: Vec::new(),
+            windows: Vec::new(),
+            allow_windows: true,
+        }
+    }
+
+    /// A copy of this context that rejects window functions.
+    #[allow(dead_code)]
+    fn without_windows(&self) -> Ctx<'_> {
+        Ctx {
+            catalog: self.catalog,
+            levels: self.levels.clone(),
+            windows: self.windows.clone(),
+            allow_windows: false,
         }
     }
 
@@ -964,6 +1003,17 @@ fn analyze_expr(
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         ExprKind::Nested(inner) => analyze_expr(inner, ctx, allow_aggregates),
+        ExprKind::Interval(interval) => Ok(Expr::Const(Const {
+            value: ConstValue::String(interval.value.clone()),
+            const_type: OID_INTERVAL,
+        })),
+        ExprKind::TypedLiteral(typed) => {
+            let const_type = resolve_type_name(&typed.type_name)?;
+            Ok(Expr::Const(Const {
+                value: ConstValue::String(typed.value.clone()),
+                const_type,
+            }))
+        }
         ExprKind::Default => Ok(Expr::Default),
         ExprKind::InSubquery {
             expr: inner,
@@ -1016,11 +1066,58 @@ fn analyze_expr(
             feature: "ARRAY(subquery)".to_owned(),
             position: position(expr.span),
         }),
-        ExprKind::AnyAll(_) => Err(PlannerError::Unsupported {
-            feature: "ANY/ALL comparisons (the parse tree does not retain the left operand)"
-                .to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::AnyAll(any_all) => {
+            let left = analyze_expr(&any_all.left, ctx, allow_aggregates)?;
+            let op = match &any_all.op {
+                sql::BinaryOp::Eq => OpKind::Eq,
+                sql::BinaryOp::NotEq => OpKind::NotEq,
+                sql::BinaryOp::Lt => OpKind::Lt,
+                sql::BinaryOp::LtEq => OpKind::LtEq,
+                sql::BinaryOp::Gt => OpKind::Gt,
+                sql::BinaryOp::GtEq => OpKind::GtEq,
+                other => {
+                    return Err(PlannerError::TypeMismatch {
+                        message: format!("operator {other:?} is not a comparison"),
+                        position: position(expr.span),
+                    });
+                }
+            };
+            let quantifier = match any_all.quantifier {
+                sql::Quantifier::Any | sql::Quantifier::Some => AnyAllQuantifier::Any,
+                sql::Quantifier::All => AnyAllQuantifier::All,
+            };
+            match &any_all.right {
+                sql::AnyAllRight::Subquery(subquery) => {
+                    let mut sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+                    if sub.target_list.len() != 1 {
+                        return Err(PlannerError::Syntax {
+                            message: "subquery has too many columns".to_owned(),
+                            position: position(subquery.span),
+                        });
+                    }
+                    let entry = sub.target_list[0].expr.clone();
+                    let (left, right, _) = coerce_pair(left, entry, position(expr.span))?;
+                    sub.target_list[0].expr = right;
+                    Ok(Expr::AnyAllSubquery {
+                        op,
+                        quantifier,
+                        left: Box::new(left),
+                        subquery: Box::new(sub),
+                    })
+                }
+                sql::AnyAllRight::Array(array) => {
+                    let array = analyze_expr(array, ctx, allow_aggregates)?;
+                    let (left, array, array_type) = coerce_pair(left, array, position(expr.span))?;
+                    Ok(Expr::AnyAllArray {
+                        op,
+                        quantifier,
+                        left: Box::new(left),
+                        array: Box::new(array),
+                        array_type,
+                    })
+                }
+            }
+        }
         ExprKind::Subscript { .. } => Err(PlannerError::Unsupported {
             feature: "array subscripts".to_owned(),
             position: position(expr.span),
@@ -1032,11 +1129,24 @@ fn analyze_expr(
     }
 }
 
+/// Converts a literal to a typed constant.
+///
+/// The planner's type set has no bit-string type: `B'1010'` is carried as
+/// `text` with its digits preserved, and `X'FF'` as `bytea` with its hex
+/// digits preserved.
 fn literal_expr(literal: &sql::Literal) -> Expr {
     match literal {
         sql::Literal::String(value) => Expr::Const(Const {
             value: ConstValue::String(value.clone()),
             const_type: OID_UNKNOWN,
+        }),
+        sql::Literal::BitString(value) => Expr::Const(Const {
+            value: ConstValue::String(value.clone()),
+            const_type: OID_TEXT,
+        }),
+        sql::Literal::HexString(value) => Expr::Const(Const {
+            value: ConstValue::String(value.clone()),
+            const_type: OID_BYTEA,
         }),
         sql::Literal::Number(value) => {
             let const_type = if value.chars().any(|c| matches!(c, '.' | 'e' | 'E')) {
@@ -1339,6 +1449,32 @@ fn analyze_function(
         });
     }
 
+    if call.over.is_some() {
+        return Err(PlannerError::Unsupported {
+            feature: format!("window function \"{name}\""),
+            position,
+        });
+    }
+
+    if name == "grouping" {
+        if call.star || call.distinct || call.filter.is_some() {
+            return Err(PlannerError::Syntax {
+                message: "GROUPING() takes a plain argument list".to_owned(),
+                position,
+            });
+        }
+        let mut args = Vec::new();
+        for arg in &call.args {
+            match arg {
+                FunctionArg::Expr(arg) => args.push(analyze_expr(arg, ctx, false)?),
+            }
+        }
+        return Ok(Expr::Grouping {
+            args,
+            result_type: OID_INT4,
+        });
+    }
+
     // Aggregates: count/sum/avg/min/max.
     if is_aggregate_name(&name) {
         if !allow_aggregates {
@@ -1530,7 +1666,7 @@ fn analyze_simple_query(
         None => None,
     };
 
-    let group_by = analyze_group_by(&simple.group_by, &ctx, &target_list)?;
+    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &ctx, &target_list)?;
 
     let having = match &simple.having {
         Some(having) => {
@@ -1561,6 +1697,7 @@ fn analyze_simple_query(
         target_list,
         where_clause,
         group_by,
+        grouping_sets,
         having,
         sort_clause: Vec::new(),
         limit: None,
@@ -1649,6 +1786,7 @@ fn analyze_set_operation(
         target_list: target_list.clone(),
         where_clause: None,
         group_by: Vec::new(),
+        grouping_sets: Vec::new(),
         having: None,
         sort_clause: Vec::new(),
         limit: None,
@@ -1801,48 +1939,166 @@ fn output_name(expr: &Expr) -> String {
 }
 
 fn analyze_group_by(
-    group_by: &[SqlExpr],
+    group_by: &[sql::GroupByItem],
     ctx: &Ctx<'_>,
     target_list: &[TargetEntry],
-) -> Result<Vec<Expr>, PlannerError> {
-    let mut result = Vec::with_capacity(group_by.len());
+) -> Result<(Vec<Expr>, Vec<Vec<Expr>>), PlannerError> {
+    let mut all_exprs: Vec<Expr> = Vec::new();
+    let mut per_item: Vec<Vec<Vec<Expr>>> = Vec::with_capacity(group_by.len());
+    let mut has_grouping_sets = false;
     for item in group_by {
-        if let ExprKind::Literal(sql::Literal::Number(number)) = &item.kind {
-            if let Ok(index) = number.parse::<usize>() {
-                if index == 0 || index > target_list.len() {
-                    return Err(PlannerError::InvalidColumnReference {
-                        message: format!("GROUP BY position {index} is not in select list"),
-                        position: position(item.span),
-                    });
-                }
-                result.push(target_list[index - 1].expr.clone());
-                continue;
-            }
+        if !matches!(item.kind, sql::GroupByItemKind::Expr(_)) {
+            has_grouping_sets = true;
         }
-        let analyzed = match analyze_expr(item, ctx, false) {
-            Ok(analyzed) => analyzed,
-            Err(error @ PlannerError::UndefinedColumn { .. }) => {
-                match output_alias(item, target_list) {
-                    Some(expr) => expr,
-                    None => return Err(error),
-                }
-            }
-            Err(other) => return Err(other),
-        };
-        if analyzed.contains_aggregate() {
-            return Err(PlannerError::Grouping {
-                message: "aggregate functions are not allowed in GROUP BY".to_owned(),
-                position: position(item.span),
-            });
-        }
-        result.push(analyzed);
+        per_item.push(expand_grouping_item(
+            item,
+            ctx,
+            target_list,
+            &mut all_exprs,
+        )?);
     }
-    Ok(result)
+    if !has_grouping_sets {
+        return Ok((all_exprs, Vec::new()));
+    }
+    let mut combined: Vec<Vec<Expr>> = vec![Vec::new()];
+    for sets in per_item {
+        let mut next: Vec<Vec<Expr>> = Vec::new();
+        for prefix in &combined {
+            for set in &sets {
+                let mut merged = prefix.clone();
+                for expr in set {
+                    if !merged.contains(expr) {
+                        merged.push(expr.clone());
+                    }
+                }
+                if !next.contains(&merged) {
+                    next.push(merged);
+                }
+            }
+        }
+        combined = next;
+    }
+    Ok((all_exprs, combined))
+}
+
+/// Expands one `GROUP BY` element into the list of grouping sets it denotes.
+fn expand_grouping_item(
+    item: &sql::GroupByItem,
+    ctx: &Ctx<'_>,
+    target_list: &[TargetEntry],
+    all_exprs: &mut Vec<Expr>,
+) -> Result<Vec<Vec<Expr>>, PlannerError> {
+    match &item.kind {
+        sql::GroupByItemKind::Expr(expr) => {
+            let analyzed = analyze_group_expression(expr, ctx, target_list)?;
+            if !all_exprs.contains(&analyzed) {
+                all_exprs.push(analyzed.clone());
+            }
+            Ok(vec![vec![analyzed]])
+        }
+        sql::GroupByItemKind::Empty => Ok(vec![Vec::new()]),
+        sql::GroupByItemKind::GroupingSets(items) => {
+            let mut sets = Vec::new();
+            for child in items {
+                sets.extend(expand_grouping_item(child, ctx, target_list, all_exprs)?);
+            }
+            if sets.is_empty() {
+                sets.push(Vec::new());
+            }
+            Ok(sets)
+        }
+        sql::GroupByItemKind::Rollup(items) => {
+            let exprs = analyze_group_item_list(items, ctx, target_list, all_exprs)?;
+            Ok((0..=exprs.len())
+                .rev()
+                .map(|length| exprs[..length].to_vec())
+                .collect())
+        }
+        sql::GroupByItemKind::Cube(items) => {
+            let exprs = analyze_group_item_list(items, ctx, target_list, all_exprs)?;
+            let count = exprs.len();
+            let mut sets = Vec::with_capacity(1usize << count);
+            for mask in 0..(1usize << count) {
+                let set = exprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, expr)| expr.clone())
+                    .collect();
+                sets.push(set);
+            }
+            Ok(sets)
+        }
+    }
+}
+
+fn analyze_group_item_list(
+    items: &[sql::GroupByItem],
+    ctx: &Ctx<'_>,
+    target_list: &[TargetEntry],
+    all_exprs: &mut Vec<Expr>,
+) -> Result<Vec<Expr>, PlannerError> {
+    let mut exprs = Vec::with_capacity(items.len());
+    for item in items {
+        match &item.kind {
+            sql::GroupByItemKind::Expr(expr) => {
+                let analyzed = analyze_group_expression(expr, ctx, target_list)?;
+                if !all_exprs.contains(&analyzed) {
+                    all_exprs.push(analyzed.clone());
+                }
+                exprs.push(analyzed);
+            }
+            sql::GroupByItemKind::Empty => {}
+            _ => {
+                return Err(PlannerError::Unsupported {
+                    feature: "nested GROUPING SETS/ROLLUP/CUBE inside ROLLUP or CUBE".to_owned(),
+                    position: position(item.span),
+                });
+            }
+        }
+    }
+    Ok(exprs)
+}
+
+fn analyze_group_expression(
+    item: &SqlExpr,
+    ctx: &Ctx<'_>,
+    target_list: &[TargetEntry],
+) -> Result<Expr, PlannerError> {
+    if let ExprKind::Literal(sql::Literal::Number(number)) = &item.kind {
+        if let Ok(index) = number.parse::<usize>() {
+            if index == 0 || index > target_list.len() {
+                return Err(PlannerError::InvalidColumnReference {
+                    message: format!("GROUP BY position {index} is not in select list"),
+                    position: position(item.span),
+                });
+            }
+            return Ok(target_list[index - 1].expr.clone());
+        }
+    }
+    let analyzed = match analyze_expr(item, ctx, false) {
+        Ok(analyzed) => analyzed,
+        Err(error @ PlannerError::UndefinedColumn { .. }) => {
+            match output_alias(item, target_list) {
+                Some(expr) => expr,
+                None => return Err(error),
+            }
+        }
+        Err(other) => return Err(other),
+    };
+    if analyzed.contains_aggregate() {
+        return Err(PlannerError::Grouping {
+            message: "aggregate functions are not allowed in GROUP BY".to_owned(),
+            position: position(item.span),
+        });
+    }
+    Ok(analyzed)
 }
 
 /// Returns `true` when a query's own expressions reference an enclosing
-/// query. Used to reject correlated `FROM` subqueries, which SQL only allows
-/// with `LATERAL`.
+/// query. Used to reject correlated `LATERAL` subqueries; non-`LATERAL` `FROM`
+/// subqueries may still reference an enclosing query and carry the references
+/// as subplan parameters.
 fn query_has_outer_refs(query: &SelectQuery) -> bool {
     let mut vars = Vec::new();
     for entry in &query.target_list {
@@ -2021,6 +2277,98 @@ fn resolve_target_column(
             name: name.value.clone(),
             position,
         })
+}
+
+/// Analyzes `CREATE TABLE`.
+///
+/// The access method from `USING` is recorded (default `heap`). Storage
+/// parameters and a tablespace are accepted but ignored: the catalog's
+/// [`rusty_catalog::RelationOptions`] keeps its default tablespace and no
+/// per-relation storage parameters. `PARTITION BY` is rejected.
+fn analyze_create_table(
+    catalog: &Catalog,
+    stmt: &sql::CreateTableStmt,
+) -> Result<CreateTableQuery, PlannerError> {
+    if let Some(partition) = &stmt.partition_by {
+        return Err(PlannerError::Unsupported {
+            feature: "PARTITION BY in CREATE TABLE".to_owned(),
+            position: position(partition.span),
+        });
+    }
+    let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
+    let relation_name = stmt
+        .name
+        .last()
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for column in &stmt.columns {
+        let type_oid = resolve_type_name(&column.type_name)?;
+        let not_null = column.constraints.iter().any(|constraint| {
+            matches!(
+                constraint.kind,
+                sql::ColumnConstraintKind::NotNull | sql::ColumnConstraintKind::PrimaryKey
+            )
+        });
+        columns.push(CreateColumn {
+            name: column.name.value.clone(),
+            type_oid,
+            not_null,
+        });
+    }
+    Ok(CreateTableQuery {
+        relation_name,
+        namespace,
+        namespace_name,
+        if_not_exists: stmt.if_not_exists,
+        temporary: stmt.temporary,
+        columns,
+        access_method: stmt
+            .using
+            .as_ref()
+            .map_or_else(|| "heap".to_owned(), |method| method.value.clone()),
+        ignored_storage_parameters: stmt
+            .storage_parameters
+            .iter()
+            .map(|parameter| parameter.name.value.clone())
+            .collect(),
+        ignored_tablespace: stmt.tablespace.as_ref().map(object_display),
+    })
+}
+
+/// Resolves the namespace a `CREATE` should place its object in.
+///
+/// A qualified name must name an existing schema. An unqualified name uses the
+/// first existing schema on `search_path`, skipping `pg_catalog` (which is
+/// searched implicitly but is not a creation target), and falls back to
+/// `public`.
+fn creation_namespace(catalog: &Catalog, name: &ObjectName) -> Result<(Oid, String), PlannerError> {
+    match name.parts.len() {
+        1 => {
+            for entry in catalog.search_path() {
+                if entry == "pg_catalog" {
+                    continue;
+                }
+                if let Ok(namespace) = catalog.namespace(entry) {
+                    return Ok((namespace.oid, namespace.name.clone()));
+                }
+            }
+            let namespace = catalog
+                .namespace("public")
+                .map_err(|error| catalog_error(error, position(name.span)))?;
+            Ok((namespace.oid, namespace.name.clone()))
+        }
+        2 => {
+            let namespace = catalog
+                .namespace(&lookup_name(&name.parts[0]))
+                .map_err(|error| catalog_error(error, position(name.parts[0].span)))?;
+            Ok((namespace.oid, namespace.name.clone()))
+        }
+        _ => Err(PlannerError::Syntax {
+            message: "improper qualified name (too many dotted names)".to_owned(),
+            position: position(name.span),
+        }),
+    }
 }
 
 fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQuery, PlannerError> {

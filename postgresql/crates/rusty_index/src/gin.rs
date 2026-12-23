@@ -32,10 +32,15 @@ use std::path::{Path, PathBuf};
 use rusty_storage::page::{ITEM_ID_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
 use crate::am::{IndexAm, IndexKind};
+use crate::amcheck::CheckReport;
 use crate::error::IndexError;
 use crate::gin_opclass::GinOpClass;
 use crate::index::{BTreeIndex, MAX_KEY_SIZE};
 use crate::layout::INVALID_BLOCK;
+use crate::pageinspect::{
+    FLAG_DIRECTORY, FLAG_PENDING, FLAG_POSTING, IndexItem, IndexStat, PageClass, PageHeaderInfo,
+    PageInspect, scan_stat,
+};
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -1095,6 +1100,100 @@ impl GinIndex {
             }
         }
         Ok(())
+    }
+}
+
+impl GinIndex {
+    /// Runs the GIN verification and returns a structured report.
+    #[must_use]
+    pub fn gin_check(&mut self) -> CheckReport {
+        let pages = u64::from(self.store.nblocks());
+        let mut report = CheckReport::new(pages, 0);
+        match self.check() {
+            Ok(()) => {
+                report.entries = self.count_entries().unwrap_or(0);
+            }
+            Err(error) => report.push_error(error),
+        }
+        report
+    }
+
+    fn count_entries(&mut self) -> Result<u64, IndexError> {
+        let mut total = self.meta.pending_count;
+        let end = vec![0xFFu8; MAX_KEY_SIZE];
+        let pairs: Vec<(Vec<u8>, Tid)> = self
+            .entries
+            .range(&[], &end)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (_, head) in pairs {
+            let block = u32::try_from(head.raw()).map_err(|_| {
+                IndexError::Corrupt("GIN posting head is not a block number".into())
+            })?;
+            total += self.read_posting_chain(block)?.0.len() as u64;
+        }
+        Ok(total)
+    }
+}
+
+impl PageInspect for GinIndex {
+    fn page_header(&mut self, block: u32) -> Result<PageHeaderInfo, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            return Ok(PageHeaderInfo::new(
+                block,
+                "meta",
+                page.item_count() as u32,
+                &page,
+            ));
+        }
+        let header = read_header(&page)?;
+        let kind = match header.kind {
+            GinPageKind::Posting => "posting",
+            GinPageKind::Pending => "pending",
+            GinPageKind::Free => "free",
+        };
+        let mut info = PageHeaderInfo::new(block, kind, page.item_count() as u32, &page);
+        info.next = Some(header.next);
+        Ok(info)
+    }
+
+    fn index_items(&mut self, block: u32) -> Result<Vec<IndexItem>, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            let payload = page
+                .get_item(0)
+                .map_err(|err| IndexError::Corrupt(format!("GIN metapage item: {err}")))?;
+            return Ok(vec![(0, payload.to_vec(), None, FLAG_DIRECTORY)]);
+        }
+        let header = read_header(&page)?;
+        let mut items = Vec::new();
+        match header.kind {
+            GinPageKind::Posting => {
+                if let Ok(payload) = page.get_item(0) {
+                    for (position, tid) in decode_posting(payload)?.into_iter().enumerate() {
+                        items.push((position as u32, Vec::new(), Some(tid), FLAG_POSTING));
+                    }
+                }
+            }
+            GinPageKind::Pending => {
+                for (item, payload) in read_items(&page)?.into_iter().enumerate() {
+                    let (key, tid) = decode_pending_entry(&payload)?;
+                    items.push((item as u32, key, Some(tid), FLAG_PENDING));
+                }
+            }
+            GinPageKind::Free => {}
+        }
+        Ok(items)
+    }
+
+    fn stat(&mut self) -> Result<IndexStat, IndexError> {
+        scan_stat(&mut self.store, IndexKind::Gin, 0, 0, |page| {
+            let header = read_header(page)?;
+            Ok(match header.kind {
+                GinPageKind::Posting | GinPageKind::Pending => PageClass::Leaf,
+                GinPageKind::Free => PageClass::Free,
+            })
+        })
     }
 }
 

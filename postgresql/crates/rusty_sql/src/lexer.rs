@@ -100,6 +100,12 @@ macro_rules! define_keywords {
                     _ => None,
                 }
             }
+
+            /// Looks a keyword up from its spelling, ignoring ASCII case.
+            #[must_use]
+            pub fn lookup(text: &str) -> Option<Self> {
+                Self::from_uppercase(&text.to_ascii_uppercase())
+            }
         }
     };
 }
@@ -263,6 +269,32 @@ define_keywords! {
     Work => "WORK",
     Write => "WRITE",
     Zone => "ZONE",
+    Cube => "CUBE",
+    Exclude => "EXCLUDE",
+    Fetch => "FETCH",
+    Following => "FOLLOWING",
+    Grouping => "GROUPING",
+    Groups => "GROUPS",
+    Hash => "HASH",
+    List => "LIST",
+    Locked => "LOCKED",
+    Materialized => "MATERIALIZED",
+    Next => "NEXT",
+    Nowait => "NOWAIT",
+    Of => "OF",
+    Others => "OTHERS",
+    Percent => "PERCENT",
+    Preceding => "PRECEDING",
+    Range => "RANGE",
+    Recursive => "RECURSIVE",
+    Rollup => "ROLLUP",
+    Rows => "ROWS",
+    Sets => "SETS",
+    Share => "SHARE",
+    Skip => "SKIP",
+    Tablespace => "TABLESPACE",
+    Ties => "TIES",
+    Unbounded => "UNBOUNDED",
 }
 
 /// The kind of a lexical token.
@@ -276,6 +308,13 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// A string literal with quote doubling and escapes already decoded.
     String(String),
+    /// A `U&'...'` string: the contents are kept raw so the parser can apply a
+    /// `UESCAPE` clause before decoding.
+    UnicodeString(String),
+    /// A `B'...'` bit-string literal (digits kept as text).
+    BitString(String),
+    /// An `X'...'` hexadecimal string literal (digits kept as text).
+    HexString(String),
     /// A numeric literal, kept as its raw source text.
     Number(String),
     /// A positional parameter such as `$1`.
@@ -297,6 +336,9 @@ impl TokenKind {
             Self::QuotedIdent(value) => format!("\"{value}\""),
             Self::Keyword(keyword) => keyword.as_str().to_string(),
             Self::String(value) => format!("'{value}'"),
+            Self::UnicodeString(value) => format!("U&'{value}'"),
+            Self::BitString(value) => format!("B'{value}'"),
+            Self::HexString(value) => format!("X'{value}'"),
             Self::Number(value) => value.clone(),
             Self::Parameter(index) => format!("${index}"),
             Self::Operator(value) => value.clone(),
@@ -463,6 +505,19 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.lex_string(true, start)
             }
+            _ if (c == 'u' || c == 'U')
+                && self.peek_nth(1) == Some('&')
+                && self.peek_nth(2) == Some('\'') =>
+            {
+                self.bump();
+                self.bump();
+                self.lex_unicode_string(start)
+            }
+            _ if matches!(c, 'b' | 'B' | 'x' | 'X') && self.peek_nth(1) == Some('\'') => {
+                let hexadecimal = c == 'x' || c == 'X';
+                self.bump();
+                self.lex_bit_or_hex_string(hexadecimal, start)
+            }
             _ if is_ident_start(c) => Ok(self.lex_ident()),
             _ if is_operator_char(c) => self.lex_operator(),
             _ => Err(LexError::new(format!("unexpected character {c:?}"), start)),
@@ -621,6 +676,64 @@ impl<'a> Lexer<'a> {
         })
     }
 
+    fn lex_unicode_string(&mut self, start: usize) -> Result<Token, LexError> {
+        let mut raw = String::new();
+        self.bump();
+        loop {
+            match self.peek() {
+                None => {
+                    return Err(LexError::new("unterminated Unicode string literal", start));
+                }
+                Some('\'') => {
+                    self.bump();
+                    if self.peek() == Some('\'') {
+                        self.bump();
+                        raw.push('\'');
+                    } else {
+                        break;
+                    }
+                }
+                Some(c) => {
+                    self.bump();
+                    raw.push(c);
+                }
+            }
+        }
+        Ok(Token {
+            kind: TokenKind::UnicodeString(raw),
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    fn lex_bit_or_hex_string(
+        &mut self,
+        hexadecimal: bool,
+        start: usize,
+    ) -> Result<Token, LexError> {
+        let token = self.lex_string(false, start)?;
+        let span = token.span;
+        let TokenKind::String(value) = token.kind else {
+            return Err(LexError::new("invalid string literal", start));
+        };
+        if hexadecimal {
+            if !value.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(LexError::new("invalid hexadecimal string literal", start));
+            }
+            Ok(Token {
+                kind: TokenKind::HexString(value),
+                span,
+            })
+        } else {
+            if !value.chars().all(|c| c == '0' || c == '1') {
+                return Err(LexError::new("invalid bit-string literal", start));
+            }
+            Ok(Token {
+                kind: TokenKind::BitString(value),
+                span,
+            })
+        }
+    }
+
     fn lex_escape(&mut self, value: &mut String, start: usize) -> Result<(), LexError> {
         let Some(c) = self.bump() else {
             return Err(LexError::new("unterminated string literal", start));
@@ -747,11 +860,7 @@ impl<'a> Lexer<'a> {
                 if let Some(radix) = radix {
                     self.bump();
                     self.bump();
-                    let digits_start = self.pos;
-                    while self.peek().and_then(|c| c.to_digit(radix)).is_some() {
-                        self.bump();
-                    }
-                    if self.pos == digits_start {
+                    if self.bump_digits(radix) == 0 {
                         return Err(LexError::new(
                             "invalid numeric literal: missing digits",
                             start,
@@ -770,18 +879,16 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('.') {
             seen_dot = true;
             self.bump();
-        }
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.bump();
+            self.bump_digits(10);
+        } else {
+            self.bump_digits(10);
         }
         if !seen_dot
             && self.peek() == Some('.')
             && self.peek_nth(1).is_some_and(|c| c.is_ascii_digit())
         {
             self.bump();
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.bump();
-            }
+            self.bump_digits(10);
         }
         if let Some(c) = self.peek() {
             if c == 'e' || c == 'E' {
@@ -795,9 +902,7 @@ impl<'a> Lexer<'a> {
                     if self.peek().is_some_and(|c| c == '+' || c == '-') {
                         self.bump();
                     }
-                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        self.bump();
-                    }
+                    self.bump_digits(10);
                 }
             }
         }
@@ -806,6 +911,30 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::Number(self.input[start..self.pos].to_string()),
             span: Span::new(start, self.pos),
         })
+    }
+
+    fn bump_digits(&mut self, radix: u32) -> usize {
+        let mut digits = 0;
+        let mut last_was_digit = false;
+        while let Some(c) = self.peek() {
+            if c.is_digit(radix) {
+                self.bump();
+                digits += 1;
+                last_was_digit = true;
+            } else if c == '_'
+                && last_was_digit
+                && self
+                    .peek_nth(1)
+                    .and_then(|next| next.to_digit(radix))
+                    .is_some()
+            {
+                self.bump();
+                last_was_digit = false;
+            } else {
+                break;
+            }
+        }
+        digits
     }
 
     fn check_numeric_junk(&self, start: usize) -> Result<(), LexError> {

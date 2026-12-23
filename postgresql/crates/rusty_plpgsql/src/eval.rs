@@ -3,7 +3,10 @@
 use std::cmp::Ordering;
 
 use rusty_funcs::Registry;
-use rusty_sql::ast::{BinaryOp, CaseExpr, Expr, ExprKind, FunctionArg, Literal, UnaryOp};
+use rusty_sql::ast::{
+    BinaryOp, CaseExpr, Expr, ExprKind, FunctionArg, Literal, TypedLiteral, UnaryOp,
+};
+use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
@@ -26,8 +29,20 @@ pub(crate) trait EvalContext {
     /// Resolves and runs a function that the registry does not provide.
     ///
     /// Returns `None` when no resolver handles the call.
-    fn call_function(&mut self, name: &str, args: &[Datum]) -> Option<Result<Datum>> {
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: &[(Option<String>, Datum)],
+    ) -> Option<Result<Datum>> {
         let _ = (name, args);
+        None
+    }
+
+    /// Evaluates a subquery expression such as `(SELECT ...)`.
+    ///
+    /// Returns `None` when the context cannot run queries.
+    fn eval_subquery(&mut self, expr: &Expr) -> Option<Result<Datum>> {
+        let _ = expr;
         None
     }
 }
@@ -49,6 +64,12 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             })
         }
         ExprKind::Literal(literal) => Ok(literal_datum(literal)),
+        ExprKind::Interval(literal) => Ok(literal
+            .value
+            .parse::<Interval>()
+            .map(Datum::Interval)
+            .unwrap_or_else(|_| Datum::Text(literal.value.clone()))),
+        ExprKind::TypedLiteral(literal) => Ok(typed_literal_datum(literal)),
         ExprKind::Parameter(index) => context.parameter(*index).ok_or_else(|| {
             PlpgsqlError::new(
                 sqlstate::UNDEFINED_COLUMN,
@@ -234,22 +255,25 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             if call.star {
                 return Err(unsupported());
             }
-            let mut args = Vec::with_capacity(call.args.len());
-            for arg in &call.args {
-                match arg {
-                    FunctionArg::Expr(expr) => args.push(eval(expr, context)?),
-                }
-            }
-            let outcome = context.registry().call(&name, &args);
-            match outcome {
-                Ok(value) => Ok(value),
-                Err(rusty_funcs::FuncError::UndefinedFunction { .. }) => {
-                    match context.call_function(&name, &args) {
-                        Some(result) => result,
-                        None => Err(undefined_function_error(&name, &args)),
+            let args = eval_call_arguments(&call.args, context)?;
+            let values: Vec<Datum> = args.iter().map(|(_, value)| value.clone()).collect();
+            if args.iter().all(|(name, _)| name.is_none()) {
+                let outcome = context.registry().call(&name, &values);
+                match outcome {
+                    Ok(value) => Ok(value),
+                    Err(rusty_funcs::FuncError::UndefinedFunction { .. }) => {
+                        match context.call_function(&name, &args) {
+                            Some(result) => result,
+                            None => Err(undefined_function_error(&name, &values)),
+                        }
                     }
+                    Err(error) => Err(func_error(error)),
                 }
-                Err(error) => Err(func_error(error)),
+            } else {
+                match context.call_function(&name, &args) {
+                    Some(result) => result,
+                    None => Err(undefined_function_error(&name, &values)),
+                }
             }
         }
         ExprKind::Nested(inner) => eval(inner, context),
@@ -311,11 +335,61 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
         ExprKind::AnyAll(_)
         | ExprKind::Exists(_)
         | ExprKind::Subquery(_)
-        | ExprKind::InSubquery { .. }
-        | ExprKind::ArraySubquery(_)
-        | ExprKind::FieldAccess { .. }
-        | ExprKind::Default => Err(unsupported()),
+        | ExprKind::InSubquery { .. } => match context.eval_subquery(expr) {
+            Some(result) => result,
+            None => Err(unsupported()),
+        },
+        ExprKind::ArraySubquery(_) | ExprKind::FieldAccess { .. } | ExprKind::Default => {
+            Err(unsupported())
+        }
     }
+}
+
+/// Evaluates the arguments of a function call, keeping named-argument labels.
+pub(crate) fn eval_call_arguments(
+    args: &[FunctionArg],
+    context: &mut impl EvalContext,
+) -> Result<Vec<(Option<String>, Datum)>> {
+    let mut evaluated = Vec::with_capacity(args.len());
+    let mut named_seen = false;
+    for arg in args {
+        let FunctionArg::Expr(expr) = arg;
+        if let Some((name, inner)) = named_argument(expr) {
+            named_seen = true;
+            evaluated.push((Some(name), eval(inner, context)?));
+        } else {
+            if named_seen {
+                return Err(PlpgsqlError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "positional argument cannot follow named argument",
+                ));
+            }
+            evaluated.push((None, eval(expr, context)?));
+        }
+    }
+    Ok(evaluated)
+}
+
+/// Recognizes `name => value` as a named argument.
+fn named_argument(expr: &Expr) -> Option<(String, &Expr)> {
+    let ExprKind::Binary {
+        op: BinaryOp::Other(operator),
+        left,
+        right,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if operator != "=>" {
+        return None;
+    }
+    let ExprKind::ColumnRef(reference) = &left.kind else {
+        return None;
+    };
+    if reference.parts.len() != 1 {
+        return None;
+    }
+    Some((reference.parts[0].value.clone(), right))
 }
 
 /// Evaluates a `CASE` expression.
@@ -525,7 +599,46 @@ fn literal_datum(literal: &Literal) -> Datum {
         Literal::Number(text) => number_datum(text),
         Literal::Boolean(flag) => Datum::Bool(*flag),
         Literal::Null => Datum::Null,
+        Literal::BitString(bits) => Datum::Text(bits.clone()),
+        Literal::HexString(hex) => match hex_decode(hex) {
+            Some(bytes) => Datum::Bytea(bytes),
+            None => Datum::Text(hex.clone()),
+        },
     }
+}
+
+/// Converts a typed literal such as `DATE '2024-01-01'` to a datum.
+fn typed_literal_datum(literal: &TypedLiteral) -> Datum {
+    let type_name = literal.type_name.words.join(" ");
+    let value = literal.value.as_str();
+    let parsed = match type_name.as_str() {
+        "date" => value.parse::<Date>().map(Datum::Date),
+        "time" | "time without time zone" => value.parse::<Time>().map(Datum::Time),
+        "timestamp" | "timestamp without time zone" => {
+            value.parse::<Timestamp>().map(Datum::Timestamp)
+        }
+        "timestamp with time zone" | "timestamptz" => {
+            value.parse::<TimestampTz>().map(Datum::TimestampTz)
+        }
+        "interval" => value.parse::<Interval>().map(Datum::Interval),
+        _ => return Datum::Text(literal.value.clone()),
+    };
+    parsed.unwrap_or_else(|_| Datum::Text(literal.value.clone()))
+}
+
+/// Decodes a hexadecimal string into bytes.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
 }
 
 /// Parses a numeric literal, preferring integers.

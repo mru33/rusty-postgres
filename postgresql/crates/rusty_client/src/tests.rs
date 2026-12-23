@@ -9,8 +9,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusty_crypto::{base64_encode, der_sequence, der_tlv, ed25519_public_key, ed25519_sign};
 use rusty_pgwire as pgwire;
@@ -21,7 +22,11 @@ use crate::crypto::{base64, hmac::hmac_sha256, md5, pbkdf2::pbkdf2_hmac_sha256, 
 use crate::protocol::{
     self, copy_data, copy_done, describe, execute, parse, sasl_initial_response,
 };
-use crate::{Client, ClientError, ClientOptions, SslMode, TransactionStatus};
+use crate::{
+    BinaryValue, Client, ClientError, ClientOptions, FormatCode, FunctionCall, Lsn,
+    ReplicationClient, ReplicationMessage, SslMode, StandbyStatusUpdate, StreamControl,
+    TransactionStatus, Value, decode_binary_copy, encode_binary_copy,
+};
 
 fn spawn_server<F>(script: F) -> (u16, JoinHandle<()>)
 where
@@ -620,13 +625,32 @@ fn prepared_statements_with_text_parameters() {
     server.join().unwrap();
 }
 
+struct ParsedBind {
+    portal: String,
+    statement: String,
+    parameter_formats: Vec<i16>,
+    parameters: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+}
+
 fn parse_bind(payload: &[u8]) -> (String, String, Vec<Option<Vec<u8>>>, Vec<i16>) {
+    let parsed = parse_bind_full(payload);
+    (
+        parsed.portal,
+        parsed.statement,
+        parsed.parameters,
+        parsed.result_formats,
+    )
+}
+
+fn parse_bind_full(payload: &[u8]) -> ParsedBind {
     let mut cursor = payload;
     let portal = take_cstr(&mut cursor);
     let statement = take_cstr(&mut cursor);
     let format_count = take_i16(&mut cursor);
+    let mut parameter_formats = Vec::new();
     for _ in 0..format_count {
-        let _ = take_i16(&mut cursor);
+        parameter_formats.push(take_i16(&mut cursor));
     }
     let parameter_count = take_i16(&mut cursor);
     let mut parameters = Vec::new();
@@ -641,12 +665,18 @@ fn parse_bind(payload: &[u8]) -> (String, String, Vec<Option<Vec<u8>>>, Vec<i16>
         }
     }
     let result_format_count = take_i16(&mut cursor);
-    let mut formats = Vec::new();
+    let mut result_formats = Vec::new();
     for _ in 0..result_format_count {
-        formats.push(take_i16(&mut cursor));
+        result_formats.push(take_i16(&mut cursor));
     }
     assert!(cursor.is_empty());
-    (portal, statement, parameters, formats)
+    ParsedBind {
+        portal,
+        statement,
+        parameter_formats,
+        parameters,
+        result_formats,
+    }
 }
 
 fn take_cstr(cursor: &mut &[u8]) -> String {
@@ -1185,6 +1215,577 @@ fn prefer_falls_back_and_runs_query() {
     .unwrap();
     let results = client.simple_query("SELECT 1").unwrap();
     assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn binary_parameter_and_result_formats() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Parse {
+                name: String::new(),
+                query: "SELECT $1::int4".to_owned(),
+                parameter_types: Vec::new(),
+            }
+        );
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Bind { payload } => {
+                let parsed = parse_bind_full(&payload);
+                assert_eq!(parsed.parameter_formats, vec![1]);
+                assert_eq!(parsed.parameters, vec![Some(42i32.to_be_bytes().to_vec())]);
+                assert_eq!(parsed.result_formats, vec![1]);
+            }
+            other => panic!("expected Bind, got {other:?}"),
+        }
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Describe {
+                target: pgwire::StatementTarget::Portal,
+                name: String::new(),
+            }
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            }
+        );
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+
+        write_message(&mut stream, &pgwire::bind_complete());
+        let mut field = pgwire::FieldDescription::new("n");
+        field.type_oid = 23;
+        field.type_size = 4;
+        field.format_code = 1;
+        write_message(&mut stream, &pgwire::row_description(&[field]));
+        let bytes = 42i32.to_be_bytes();
+        write_message(&mut stream, &pgwire::data_row(&[Some(&bytes)]));
+        write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let result = client
+        .execute_typed(
+            "SELECT $1::int4",
+            &[Value::Binary(BinaryValue::Int4(42))],
+            &[FormatCode::Binary],
+        )
+        .unwrap();
+    assert_eq!(result.columns[0].format, 1);
+    assert_eq!(
+        result.typed_rows().unwrap(),
+        vec![vec![Value::Binary(BinaryValue::Int4(42))]]
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_binary_roundtrip_with_mock_server() {
+    let rows = vec![
+        vec![Some(vec![0, 0, 0, 1]), None],
+        vec![Some(b"x".to_vec())],
+    ];
+    let expected = rows.clone();
+    let server_rows = rows.clone();
+    let server_payload = encode_binary_copy(&server_rows);
+    let (port, server) = spawn_server(move |mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t FROM STDIN WITH (FORMAT binary)".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_in_response(pgwire::CopyFormat::Binary, &[1]),
+        );
+        let mut received = Vec::new();
+        loop {
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::CopyData(data) => received.extend(data),
+                pgwire::FrontendMessage::CopyDone => break,
+                other => panic!("unexpected copy-in message {other:?}"),
+            }
+        }
+        assert_eq!(decode_binary_copy(&received).unwrap(), expected);
+        write_message(&mut stream, &pgwire::command_complete("COPY 2"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t TO STDOUT WITH (FORMAT binary)".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Binary, &[1]),
+        );
+        write_message(&mut stream, &copy_data(&server_payload));
+        write_message(&mut stream, &copy_done());
+        write_message(&mut stream, &pgwire::command_complete("COPY 2"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let copied = client
+        .copy_in_binary("COPY t FROM STDIN WITH (FORMAT binary)", &rows)
+        .unwrap();
+    assert_eq!(copied.command_tag.as_deref(), Some("COPY 2"));
+    let copied = client
+        .copy_out_binary("COPY t TO STDOUT WITH (FORMAT binary)")
+        .unwrap();
+    assert_eq!(copied.command_tag.as_deref(), Some("COPY 2"));
+    assert_eq!(copied.rows, rows);
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn pipeline_executes_multiple_batches() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        for _ in 0..2 {
+            assert_eq!(
+                read_frontend(&mut stream),
+                pgwire::FrontendMessage::Parse {
+                    name: String::new(),
+                    query: "SELECT 1".to_owned(),
+                    parameter_types: Vec::new(),
+                }
+            );
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Bind { payload } => {
+                    let parsed = parse_bind_full(&payload);
+                    assert!(parsed.parameter_formats.is_empty());
+                    assert!(parsed.parameters.is_empty());
+                    assert!(parsed.result_formats.is_empty());
+                }
+                other => panic!("expected Bind, got {other:?}"),
+            }
+            assert_eq!(
+                read_frontend(&mut stream),
+                pgwire::FrontendMessage::Describe {
+                    target: pgwire::StatementTarget::Portal,
+                    name: String::new(),
+                }
+            );
+            assert_eq!(
+                read_frontend(&mut stream),
+                pgwire::FrontendMessage::Execute {
+                    portal: String::new(),
+                    max_rows: 0,
+                }
+            );
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+
+        for _ in 0..2 {
+            write_message(&mut stream, &pgwire::bind_complete());
+            let mut field = pgwire::FieldDescription::new("?column?");
+            field.type_oid = 23;
+            field.type_size = 4;
+            write_message(&mut stream, &pgwire::row_description(&[field]));
+            write_message(&mut stream, &pgwire::data_row(&[Some(b"1")]));
+            write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+        }
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    client.enter_pipeline().unwrap();
+    client.send("SELECT 1", &[]).unwrap();
+    client.send("SELECT 1", &[]).unwrap();
+    client.sync().unwrap();
+    let results = client.read_results().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    assert_eq!(results[1].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.exit_pipeline().unwrap();
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn poll_notifications_receives_async_notification() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        write_message(&mut stream, &notification_response(42, "chan", "later"));
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let notifications = client.poll_notifications(Duration::from_secs(2)).unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].channel, "chan");
+    assert_eq!(notifications[0].payload, "later");
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn poll_notifications_times_out_without_data() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let start = Instant::now();
+    let notifications = client
+        .poll_notifications(Duration::from_millis(100))
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(notifications.is_empty());
+    assert!(
+        elapsed >= Duration::from_millis(90),
+        "returned too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "returned too late: {elapsed:?}"
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn notice_handler_receives_notices() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler_seen = Arc::clone(&seen);
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        let fields =
+            pgwire::ErrorFields::new("NOTICE", "01000", "heads up").with_detail("some detail");
+        write_message(&mut stream, &pgwire::notice_response(&fields));
+        write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    client.set_notice_handler(move |notice| {
+        handler_seen.lock().unwrap().push(notice.message.clone());
+    });
+    client.simple_query("SELECT 1").unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec!["heads up".to_owned()]);
+    let notices = client.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, "01000");
+    assert_eq!(notices[0].detail.as_deref(), Some("some detail"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+fn replication_result(columns: &[&str], row: &[Option<&[u8]>], command_tag: &str) -> Vec<u8> {
+    let fields: Vec<pgwire::FieldDescription> = columns
+        .iter()
+        .map(|name| pgwire::FieldDescription::new(*name))
+        .collect();
+    let mut out = pgwire::row_description(&fields);
+    out.extend_from_slice(&pgwire::data_row(row));
+    out.extend_from_slice(&pgwire::command_complete(command_tag));
+    out.extend_from_slice(&pgwire::ready_for_query(pgwire::TransactionStatus::Idle));
+    out
+}
+
+#[test]
+fn replication_identify_system_and_create_slot() {
+    let (port, server) = spawn_server(|mut stream| {
+        let parameters = read_startup(&mut stream);
+        assert_eq!(parameter(&parameters, "replication"), "database");
+        finish_startup(&mut stream);
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("IDENTIFY_SYSTEM".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &replication_result(
+                &["systemid", "timeline", "xlogpos", "dbname"],
+                &[
+                    Some(b"7123456789"),
+                    Some(b"1"),
+                    Some(b"0/16B6C50"),
+                    Some(b"app"),
+                ],
+                "IDENTIFY_SYSTEM",
+            ),
+        );
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("CREATE_REPLICATION_SLOT \"slot1\" PHYSICAL".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &replication_result(
+                &[
+                    "slot_name",
+                    "consistent_point",
+                    "snapshot_name",
+                    "output_plugin",
+                ],
+                &[Some(b"slot1"), Some(b"0/16B6C50"), None, None],
+                "CREATE_REPLICATION_SLOT",
+            ),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = ReplicationClient::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let system = client.identify_system().unwrap();
+    assert_eq!(system.system_id, "7123456789");
+    assert_eq!(system.timeline, 1);
+    assert_eq!(system.xlogpos, Lsn::new(0x16B6C50));
+    assert_eq!(system.database.as_deref(), Some("app"));
+
+    let slot = client.create_physical_slot("slot1", false, false).unwrap();
+    assert_eq!(slot.slot_name, "slot1");
+    assert_eq!(slot.consistent_point, Lsn::new(0x16B6C50));
+    assert_eq!(slot.snapshot_name, None);
+    assert_eq!(slot.output_plugin, None);
+
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn replication_streams_and_sends_status_updates() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query(
+                "START_REPLICATION SLOT \"slot1\" PHYSICAL 0/16B6C50".to_owned()
+            )
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_both_response(pgwire::CopyFormat::Text, &[]),
+        );
+
+        let mut xlog = vec![b'w'];
+        xlog.extend_from_slice(&0x16B6C50u64.to_be_bytes());
+        xlog.extend_from_slice(&0x16B6D00u64.to_be_bytes());
+        xlog.extend_from_slice(&1234i64.to_be_bytes());
+        xlog.extend_from_slice(b"wal-bytes");
+        write_message(&mut stream, &copy_data(&xlog));
+
+        let mut keepalive = vec![b'k'];
+        keepalive.extend_from_slice(&0x16B6D00u64.to_be_bytes());
+        keepalive.extend_from_slice(&5678i64.to_be_bytes());
+        keepalive.push(1);
+        write_message(&mut stream, &copy_data(&keepalive));
+
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::CopyData(payload) => {
+                assert_eq!(payload[0], b'r');
+                assert_eq!(payload.len(), 1 + 8 + 8 + 8 + 8 + 1);
+                assert_eq!(&payload[1..9], &0x16B6C50u64.to_be_bytes());
+                assert_eq!(payload[33], 1);
+            }
+            other => panic!("expected a status update, got {other:?}"),
+        }
+
+        write_message(&mut stream, &copy_done());
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = ReplicationClient::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    client
+        .start_replication_physical(Some("slot1"), Lsn::new(0x16B6C50), None)
+        .unwrap();
+
+    let mut seen = Vec::new();
+    client
+        .stream_until(None, |message| {
+            seen.push(message.clone());
+            match message {
+                ReplicationMessage::KeepAlive {
+                    reply_requested: true,
+                    ..
+                } => StreamControl::SendStatus(
+                    StandbyStatusUpdate::new(
+                        Lsn::new(0x16B6C50),
+                        Lsn::new(0x16B6C50),
+                        Lsn::new(0x16B6C50),
+                    )
+                    .with_reply_requested(true),
+                ),
+                _ => StreamControl::Continue,
+            }
+        })
+        .unwrap();
+    assert!(matches!(
+        seen[0],
+        ReplicationMessage::XLogData { ref data, .. } if data == b"wal-bytes"
+    ));
+    assert!(matches!(
+        seen[1],
+        ReplicationMessage::KeepAlive {
+            reply_requested: true,
+            ..
+        }
+    ));
+
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn replication_timeline_history() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("TIMELINE_HISTORY 2".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Text, &[]),
+        );
+        write_message(&mut stream, &copy_data(b"1\t0/10\n"));
+        write_message(&mut stream, &copy_data(b"2\t0/20\n"));
+        write_message(&mut stream, &copy_done());
+        write_message(&mut stream, &pgwire::command_complete("TIMELINE_HISTORY"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = ReplicationClient::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let history = client.timeline_history(2).unwrap();
+    assert_eq!(history.timeline, 2);
+    assert_eq!(history.contents, "1\t0/10\n2\t0/20\n");
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn function_call_over_the_wire() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::FunctionCall(call) => {
+                assert_eq!(call.function_oid, 42);
+                assert_eq!(call.argument_formats, vec![0, 1]);
+                assert_eq!(call.arguments, vec![Some(b"abc".to_vec()), None]);
+                assert_eq!(call.result_format, 1);
+            }
+            other => panic!("expected FunctionCall, got {other:?}"),
+        }
+        write_message(&mut stream, &pgwire::function_call_response(Some(b"42")));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+    })
+    .unwrap();
+    let call = FunctionCall::new(42)
+        .with_argument(Some(b"abc".to_vec()), 0)
+        .with_argument(None, 1)
+        .with_result_format(1);
+    assert_eq!(client.function_call(&call).unwrap(), Some(b"42".to_vec()));
     client.close().unwrap();
     server.join().unwrap();
 }

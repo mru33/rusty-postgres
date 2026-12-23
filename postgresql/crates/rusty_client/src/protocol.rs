@@ -7,6 +7,7 @@
 use std::io::Read;
 
 use crate::ClientError;
+use crate::value::{FormatCode, Value};
 
 /// Largest backend message accepted, in bytes.
 ///
@@ -59,6 +60,13 @@ pub struct Column {
     pub format: i16,
 }
 
+impl Column {
+    /// The column's wire format.
+    pub fn format_code(&self) -> Result<FormatCode, ClientError> {
+        FormatCode::from_code(self.format)
+    }
+}
+
 /// One statement's worth of results from a query.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryResult {
@@ -80,13 +88,49 @@ impl QueryResult {
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
+
+    /// Decodes every row into typed [`Value`]s using the column metadata.
+    ///
+    /// Binary columns are decoded according to their type OID; text columns
+    /// stay [`Value::Text`]. A row whose width does not match the column
+    /// description is a protocol error.
+    pub fn typed_rows(&self) -> Result<Vec<Vec<Value>>, ClientError> {
+        let formats: Vec<FormatCode> = self
+            .columns
+            .iter()
+            .map(Column::format_code)
+            .collect::<Result<_, _>>()?;
+        self.rows
+            .iter()
+            .map(|row| {
+                if row.len() != formats.len() {
+                    return Err(ClientError::Protocol(format!(
+                        "row has {} values but {} columns were described",
+                        row.len(),
+                        formats.len()
+                    )));
+                }
+                row.iter()
+                    .zip(&formats)
+                    .enumerate()
+                    .map(|(index, (cell, format))| match cell {
+                        None => Ok(Value::Null),
+                        Some(bytes) => Value::decode(self.columns[index].type_oid, *format, bytes),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// Data format used by a COPY operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CopyFormat {
     /// Textual COPY data (`0`).
+    #[default]
     Text,
+    /// CSV COPY data, which also travels as text (`0`).
+    Csv,
     /// Binary COPY data (`1`).
     Binary,
 }
@@ -220,8 +264,10 @@ pub(crate) enum BackendMessage {
     PortalSuspended,
     CopyInResponse(CopyResponse),
     CopyOutResponse(CopyResponse),
+    CopyBothResponse(CopyResponse),
     CopyData(Vec<u8>),
     CopyDone,
+    FunctionCallResponse(Option<Vec<u8>>),
     NotificationResponse(Notification),
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -388,8 +434,23 @@ fn decode_backend(tag: u8, payload: Vec<u8>) -> Result<BackendMessage, ClientErr
             cursor.finish()?;
             BackendMessage::ParameterDescription(oids)
         }
+        b'V' => {
+            let len = cursor.i32()?;
+            let result = match len {
+                -1 => None,
+                len if len < -1 => {
+                    return Err(ClientError::Protocol(format!(
+                        "invalid result length {len} in FunctionCallResponse"
+                    )));
+                }
+                len => Some(cursor.take(len as usize)?.to_vec()),
+            };
+            cursor.finish()?;
+            BackendMessage::FunctionCallResponse(result)
+        }
         b'G' => BackendMessage::CopyInResponse(cursor.copy_response()?),
         b'H' => BackendMessage::CopyOutResponse(cursor.copy_response()?),
+        b'W' => BackendMessage::CopyBothResponse(cursor.copy_response()?),
         b'd' => BackendMessage::CopyData(cursor.rest().to_vec()),
         b'c' => {
             cursor.finish()?;
@@ -610,6 +671,42 @@ pub(crate) fn bind(
     frame(b'B', &payload)
 }
 
+/// Encodes `Bind` with explicit parameter and result format codes.
+pub(crate) fn bind_with_formats(
+    portal: &str,
+    statement: &str,
+    parameter_formats: &[FormatCode],
+    parameters: &[Option<&[u8]>],
+    result_formats: &[FormatCode],
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_cstr(&mut payload, portal);
+    push_cstr(&mut payload, statement);
+    push_format_codes(&mut payload, parameter_formats);
+    let count = i16::try_from(parameters.len()).unwrap_or(i16::MAX);
+    payload.extend_from_slice(&count.to_be_bytes());
+    for parameter in &parameters[..count as usize] {
+        match parameter {
+            Some(bytes) => {
+                let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                payload.extend_from_slice(&len.to_be_bytes());
+                payload.extend_from_slice(&bytes[..len as usize]);
+            }
+            None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+    }
+    push_format_codes(&mut payload, result_formats);
+    frame(b'B', &payload)
+}
+
+fn push_format_codes(out: &mut Vec<u8>, formats: &[FormatCode]) {
+    let count = i16::try_from(formats.len()).unwrap_or(i16::MAX);
+    out.extend_from_slice(&count.to_be_bytes());
+    for format in &formats[..count as usize] {
+        out.extend_from_slice(&format.code().to_be_bytes());
+    }
+}
+
 /// Encodes `Describe`.
 pub(crate) fn describe(target: StatementTarget, name: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(1 + name.len() + 1);
@@ -649,6 +746,100 @@ pub(crate) fn copy_fail(reason: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(reason.len() + 1);
     push_cstr(&mut payload, reason);
     frame(b'f', &payload)
+}
+
+/// A frontend `FunctionCall` (`'F'`) message for the fast-path interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionCall {
+    /// OID of the function to call.
+    pub function_oid: i32,
+    /// Format code for each argument; an empty list means all text.
+    pub argument_formats: Vec<i16>,
+    /// Argument values; `None` is SQL `NULL`.
+    pub arguments: Vec<Option<Vec<u8>>>,
+    /// Requested format code for the result.
+    pub result_format: i16,
+}
+
+impl FunctionCall {
+    /// Creates a call for `function_oid` with a text result format.
+    pub fn new(function_oid: i32) -> Self {
+        Self {
+            function_oid,
+            ..Self::default()
+        }
+    }
+
+    /// Appends an argument with its format code.
+    pub fn with_argument(mut self, value: Option<Vec<u8>>, format: i16) -> Self {
+        self.arguments.push(value);
+        self.argument_formats.push(format);
+        self
+    }
+
+    /// Sets the result format code.
+    pub fn with_result_format(mut self, format: i16) -> Self {
+        self.result_format = format;
+        self
+    }
+
+    /// Encodes the complete `FunctionCall` message.
+    pub fn encode(&self) -> Vec<u8> {
+        let format_count = self.argument_formats.len().min(i16::MAX as usize);
+        let argument_count = self.arguments.len().min(i16::MAX as usize);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&self.function_oid.to_be_bytes());
+        payload.extend_from_slice(&(format_count as i16).to_be_bytes());
+        for format in &self.argument_formats[..format_count] {
+            payload.extend_from_slice(&format.to_be_bytes());
+        }
+        payload.extend_from_slice(&(argument_count as i16).to_be_bytes());
+        for argument in &self.arguments[..argument_count] {
+            match argument {
+                None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                    payload.extend_from_slice(&len.to_be_bytes());
+                    payload.extend_from_slice(&bytes[..len as usize]);
+                }
+            }
+        }
+        payload.extend_from_slice(&self.result_format.to_be_bytes());
+        frame(b'F', &payload)
+    }
+
+    /// Parses the payload of a `FunctionCall` message.
+    pub fn parse(payload: &[u8]) -> Result<Self, ClientError> {
+        let mut cursor = Payload::new(payload);
+        let function_oid = cursor.i32()?;
+        let format_count = cursor.count()?;
+        let mut argument_formats = Vec::with_capacity(format_count);
+        for _ in 0..format_count {
+            argument_formats.push(cursor.i16()?);
+        }
+        let argument_count = cursor.count()?;
+        let mut arguments = Vec::with_capacity(argument_count);
+        for _ in 0..argument_count {
+            let len = cursor.i32()?;
+            match len {
+                -1 => arguments.push(None),
+                len if len < -1 => {
+                    return Err(ClientError::Protocol(format!(
+                        "invalid argument length {len} in FunctionCall"
+                    )));
+                }
+                len => arguments.push(Some(cursor.take(len as usize)?.to_vec())),
+            }
+        }
+        let result_format = cursor.i16()?;
+        cursor.finish()?;
+        Ok(Self {
+            function_oid,
+            argument_formats,
+            arguments,
+            result_format,
+        })
+    }
 }
 
 /// Encodes a SASL initial response (`PasswordMessage` with mechanism and data).
@@ -831,5 +1022,49 @@ mod tests {
                 "expected Protocol error for {bytes:?}"
             );
         }
+    }
+
+    #[test]
+    fn function_call_roundtrip() {
+        let call = FunctionCall::new(1234)
+            .with_argument(Some(b"abc".to_vec()), 0)
+            .with_argument(None, 1)
+            .with_result_format(1);
+        let bytes = call.encode();
+        assert_eq!(bytes[0], b'F');
+        assert_eq!(FunctionCall::parse(&bytes[5..]).unwrap(), call);
+    }
+
+    #[test]
+    fn function_call_rejects_malformed_payloads() {
+        assert!(FunctionCall::parse(&[0, 0, 0, 1]).is_err());
+        assert!(FunctionCall::parse(&[0, 0, 0, 1, 0xff, 0xff]).is_err());
+        assert!(FunctionCall::parse(&[0, 0, 0, 1, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn decodes_copy_both_response() {
+        let bytes = frame(b'W', &[0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(
+            read_backend_message(&mut bytes.as_slice()).unwrap(),
+            BackendMessage::CopyBothResponse(CopyResponse {
+                format: CopyFormat::Text,
+                column_formats: vec![0, 1],
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_function_call_response() {
+        let bytes = rusty_pgwire::function_call_response(Some(b"42"));
+        assert_eq!(
+            read_backend_message(&mut bytes.as_slice()).unwrap(),
+            BackendMessage::FunctionCallResponse(Some(b"42".to_vec()))
+        );
+        let bytes = rusty_pgwire::function_call_response(None);
+        assert_eq!(
+            read_backend_message(&mut bytes.as_slice()).unwrap(),
+            BackendMessage::FunctionCallResponse(None)
+        );
     }
 }

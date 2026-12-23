@@ -1,6 +1,7 @@
 //! The compiled regular expression and its matching API.
 
 use crate::compile;
+use crate::dfa;
 use crate::error::RegexError;
 use crate::nfa::Program;
 use crate::parser;
@@ -103,6 +104,7 @@ pub struct Regex {
     program: Program,
     groups: usize,
     names: Vec<(String, u32)>,
+    max_input: Option<usize>,
 }
 
 impl Regex {
@@ -129,17 +131,49 @@ impl Regex {
             program,
             groups: parsed.groups as usize,
             names: parsed.names,
+            max_input: None,
         })
     }
 
+    /// Set a maximum haystack length in bytes.
+    ///
+    /// Matching methods return no match for longer haystacks. The default is
+    /// no limit. This bounds the work a single query can do.
+    pub fn with_input_limit(mut self, limit: usize) -> Self {
+        self.max_input = Some(limit);
+        self
+    }
+
+    /// The configured haystack length limit, if any.
+    pub fn input_limit(&self) -> Option<usize> {
+        self.max_input
+    }
+
+    fn within_limit(&self, haystack: &str) -> bool {
+        self.max_input.is_none_or(|limit| haystack.len() <= limit)
+    }
+
     /// Whether the pattern matches anywhere in the haystack.
+    ///
+    /// Match-only queries use the lazy DFA fast path when the pattern has no
+    /// backreferences and its state cache does not fill up; otherwise they
+    /// fall back to the Pike VM.
     pub fn is_match(&self, haystack: &str) -> bool {
+        if !self.within_limit(haystack) {
+            return false;
+        }
         let chars: Vec<char> = haystack.chars().collect();
+        if let Some(result) = dfa::is_match(&self.program, &chars, dfa::MAX_DFA_STATES) {
+            return result;
+        }
         self.find_chars(&chars, 0).is_some()
     }
 
     /// The leftmost match in the haystack, if any.
     pub fn find(&self, haystack: &str) -> Option<Match> {
+        if !self.within_limit(haystack) {
+            return None;
+        }
         let chars: Vec<char> = haystack.chars().collect();
         let offsets = byte_offsets(&chars);
         self.find_chars(&chars, 0).map(|caps| Match {
@@ -150,6 +184,9 @@ impl Regex {
 
     /// Capture groups of the leftmost match, if any.
     pub fn captures<'r, 'h>(&'r self, haystack: &'h str) -> Option<Captures<'r, 'h>> {
+        if !self.within_limit(haystack) {
+            return None;
+        }
         let chars: Vec<char> = haystack.chars().collect();
         let offsets = byte_offsets(&chars);
         let caps = self.find_chars(&chars, 0)?;
@@ -174,11 +211,16 @@ impl Regex {
     pub fn find_iter<'r>(&'r self, haystack: &str) -> Matches<'r> {
         let chars: Vec<char> = haystack.chars().collect();
         let offsets = byte_offsets(&chars);
+        let pos = if self.within_limit(haystack) {
+            0
+        } else {
+            chars.len() + 1
+        };
         Matches {
             regex: self,
             chars,
             offsets,
-            pos: 0,
+            pos,
         }
     }
 

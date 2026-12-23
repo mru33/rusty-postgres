@@ -1,10 +1,11 @@
 //! The vacuum driver.
 //!
-//! A run performs three heap passes and an optional index step:
+//! A run performs two heap passes and an optional index step:
 //!
-//! 1. Scan every page, mark dead line pointers `LP_DEAD`, freeze tuples below
-//!    the freeze limit and collect the dead tuple identifiers for the indexes.
-//! 2. Hand the collected identifiers to every [`IndexVacuum`].
+//! 1. Scan every page, mark dead line pointers `LP_DEAD`, freeze eligible
+//!    tuples and collect the dead tuple identifiers for the indexes.
+//! 2. Hand the collected identifiers to every [`IndexVacuum`], optionally on
+//!    several threads.
 //! 3. Prune dead line pointers and orphaned redirect stubs, defragment pages,
 //!    refresh the free-space and visibility maps.
 //!
@@ -24,11 +25,16 @@ use rusty_heap::{
 use rusty_mvcc::{Clog, Snapshot, TransactionId, TransactionStatus};
 use rusty_storage::{ItemId, LP_DEAD, LP_REDIRECT, LP_UNUSED, PAGE_SIZE};
 
+use crate::dead_tids::{DeadTidStats, DeadTidStore};
 use crate::error::VacuumError;
 use crate::horizon::VacuumHorizon;
-use crate::index_vacuum::{IndexTid, IndexVacuum, index_tid, vacuum_indexes};
+use crate::index_vacuum::{
+    IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, index_tid,
+    vacuum_indexes_parallel,
+};
 use crate::liveness::{page_all_visible, tuple_dead, xmin_status};
 use crate::stats::VacuumStats;
+use crate::wraparound::WraparoundGuard;
 
 /// Knobs of one vacuum run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,13 @@ pub struct VacuumOptions {
     pub truncate: bool,
     /// Whether table and column statistics are refreshed afterwards.
     pub analyze: bool,
+    /// Memory budget in bytes for dead tuple identifiers; zero means
+    /// unlimited. Past the budget the identifiers spill to a file beside the
+    /// relation.
+    pub dead_tid_budget: usize,
+    /// Whether every eligible tuple is frozen, regardless of the freeze
+    /// horizon. Emergency wraparound vacuum sets this.
+    pub aggressive_freeze: bool,
 }
 
 impl VacuumOptions {
@@ -79,6 +92,29 @@ impl VacuumOptions {
         self.analyze = analyze;
         self
     }
+
+    /// Sets the dead-TID memory budget in bytes (zero means unlimited).
+    #[must_use]
+    pub fn with_dead_tid_budget(mut self, dead_tid_budget: usize) -> Self {
+        self.dead_tid_budget = dead_tid_budget;
+        self
+    }
+
+    /// Enables or disables aggressive freezing.
+    #[must_use]
+    pub fn with_aggressive_freeze(mut self, aggressive_freeze: bool) -> Self {
+        self.aggressive_freeze = aggressive_freeze;
+        self
+    }
+
+    /// Turns on aggressive freezing when `guard` reports an emergency.
+    #[must_use]
+    pub fn with_wraparound_guard(mut self, guard: &WraparoundGuard) -> Self {
+        if guard.needs_aggressive_freeze() {
+            self.aggressive_freeze = true;
+        }
+        self
+    }
 }
 
 impl Default for VacuumOptions {
@@ -88,6 +124,8 @@ impl Default for VacuumOptions {
             relfrozenxid: TransactionId::FIRST_NORMAL,
             truncate: true,
             analyze: false,
+            dead_tid_budget: 0,
+            aggressive_freeze: false,
         }
     }
 }
@@ -133,20 +171,49 @@ pub struct VacuumOutcome {
     /// Tuple identifiers that were removed from the heap and must be removed
     /// from every index, sorted and deduplicated.
     pub dead_tids: Vec<IndexTid>,
+    /// How the dead tuple identifiers were held in memory or on disk.
+    pub dead_tid_stats: DeadTidStats,
     /// Visibility map after the run.
     pub visibility_map: VisibilityMap,
+    /// Relation blocks left after truncation.
+    pub relation_blocks: u32,
     /// Refreshed statistics when analyze was requested.
     pub table_stats: Option<TableStats>,
     /// Index entries removed by the index step.
     pub indexes_vacuumed: u64,
+    /// Number of worker partitions the index step used.
+    pub index_workers: usize,
+    /// Per-index bloat counters after the index step.
+    pub index_stats: Vec<IndexVacuumStats>,
 }
 
 impl VacuumOutcome {
     /// Returns the dead tuple identifiers as a set, ready for
-    /// [`vacuum_indexes`].
+    /// [`vacuum_indexes`](crate::index_vacuum::vacuum_indexes).
     #[must_use]
     pub fn dead_tid_set(&self) -> BTreeSet<IndexTid> {
         self.dead_tids.iter().copied().collect()
+    }
+
+    /// Returns `true` when `block` is marked all-visible in the visibility map.
+    #[must_use]
+    pub fn is_all_visible(&self, block: u32) -> bool {
+        self.visibility_map.is_visible(block)
+    }
+
+    /// Fraction of the relation's pages marked all-visible after the run.
+    #[must_use]
+    pub fn visible_fraction(&self) -> f64 {
+        crate::visibility::visible_fraction(&self.visibility_map, self.relation_blocks)
+    }
+
+    /// Aggregate bloat counters of the index step.
+    #[must_use]
+    pub fn index_bloat(&self) -> ParallelVacuumStats {
+        ParallelVacuumStats {
+            workers: self.index_workers,
+            indexes: self.index_stats.clone(),
+        }
     }
 }
 
@@ -187,10 +254,10 @@ impl VacuumDriver {
     /// page or tuple is corrupt, or the analyze refresh fails.
     pub fn vacuum(&self, params: &VacuumParams<'_>) -> Result<VacuumOutcome, VacuumError> {
         let mut indexes: [&mut dyn IndexVacuum; 0] = [];
-        self.run(params, &mut indexes, &[])
+        self.run(params, &mut indexes, &[], 1)
     }
 
-    /// Vacuums the heap and then every index in `indexes`.
+    /// Vacuums the heap and then every index in `indexes` on one thread.
     ///
     /// `key_hints` are candidate index keys used by access methods that cannot
     /// enumerate their own entries.
@@ -205,7 +272,28 @@ impl VacuumDriver {
         indexes: &mut [&mut dyn IndexVacuum],
         key_hints: &[Vec<u8>],
     ) -> Result<VacuumOutcome, VacuumError> {
-        self.run(params, indexes, key_hints)
+        self.run(params, indexes, key_hints, 1)
+    }
+
+    /// Vacuums the heap and distributes the index step over `workers`
+    /// threads.
+    ///
+    /// Each worker receives a disjoint chunk of `indexes` and owns them for
+    /// the duration of the index vacuum; the coordinator merges the per-index
+    /// statistics. `workers` is clamped to the number of indexes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the heap or an index fails, a page is
+    /// corrupt, a worker panics, or the analyze refresh fails.
+    pub fn vacuum_with_indexes_parallel(
+        &self,
+        params: &VacuumParams<'_>,
+        indexes: &mut [&mut dyn IndexVacuum],
+        key_hints: &[Vec<u8>],
+        workers: usize,
+    ) -> Result<VacuumOutcome, VacuumError> {
+        self.run(params, indexes, key_hints, workers)
     }
 
     fn run(
@@ -213,6 +301,7 @@ impl VacuumDriver {
         params: &VacuumParams<'_>,
         indexes: &mut [&mut dyn IndexVacuum],
         key_hints: &[Vec<u8>],
+        index_workers: usize,
     ) -> Result<VacuumOutcome, VacuumError> {
         let mut horizon = VacuumHorizon::new(
             params.oldest_xmin,
@@ -220,7 +309,8 @@ impl VacuumDriver {
             self.options.relfrozenxid,
         );
         let mut stats = VacuumStats::new();
-        let mut dead_tids: BTreeSet<IndexTid> = BTreeSet::new();
+        let mut dead_tids =
+            DeadTidStore::new(self.options.dead_tid_budget, fork_path(&self.path, ".dead"));
         let mut visibility = VisibilityMap::new();
         let mut oldest_unfrozen: Option<TransactionId> = None;
 
@@ -240,7 +330,7 @@ impl VacuumDriver {
                 let offset = u16::try_from(index)
                     .map_err(|_| VacuumError::Config("line pointer index exceeds u16".into()))?;
                 if id.flags() == LP_DEAD {
-                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)));
+                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)))?;
                     continue;
                 }
                 if matches!(id.flags(), LP_UNUSED | LP_REDIRECT) {
@@ -260,13 +350,21 @@ impl VacuumDriver {
                     set_item_id(&mut page, index, marker)?;
                     stats.tuples_removed += 1;
                     stats.bytes_reclaimed += u64::from(id.length());
-                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)));
+                    dead_tids.insert(index_tid(rusty_heap::Tid::new(block, offset)))?;
                     continue;
                 }
                 if header.is_frozen() {
                     continue;
                 }
-                if status == TransactionStatus::Committed && horizon.can_freeze(header.xmin()) {
+                let freezable = if self.options.aggressive_freeze {
+                    status == TransactionStatus::Committed
+                        && header.xmin() != params.current_xid
+                        && !params.snapshot.xid_in_progress(header.xmin())
+                        && header.xmin().is_older_than(params.snapshot.xmax())
+                } else {
+                    status == TransactionStatus::Committed && horizon.can_freeze(header.xmin())
+                };
+                if freezable {
                     let mut frozen = header;
                     frozen.mark_frozen();
                     with_item_mut(&mut page, index, |bytes| overwrite_header(bytes, &frozen))?;
@@ -283,7 +381,13 @@ impl VacuumDriver {
         }
 
         // Index step: remove every entry that pointed at a dead heap tuple.
-        let indexes_vacuumed = vacuum_indexes(indexes, &dead_tids, key_hints)?;
+        let dead_tid_stats = dead_tids.stats();
+        let collected = dead_tids.finish()?;
+        let dead_set = collected.to_set();
+        let index_report = vacuum_indexes_parallel(indexes, &dead_set, key_hints, index_workers)?;
+        let index_workers = index_report.workers;
+        let indexes_vacuumed = index_report.removed_entries();
+        let index_stats = index_report.indexes;
 
         // Second pass: prune dead line pointers and redirect stubs, defragment.
         let mut last_nonempty = None;
@@ -318,6 +422,11 @@ impl VacuumDriver {
                     u64::from(removed) * u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
             }
         }
+        let relation_blocks = if self.options.truncate {
+            last_nonempty.map_or(0, |block| block + 1)
+        } else {
+            blocks
+        };
         fsm.flush()?;
 
         if horizon.advance(oldest_unfrozen) {
@@ -335,10 +444,14 @@ impl VacuumDriver {
         Ok(VacuumOutcome {
             stats,
             relfrozenxid,
-            dead_tids: dead_tids.into_iter().collect(),
+            dead_tids: collected.to_vec(),
+            dead_tid_stats,
             visibility_map: visibility,
+            relation_blocks,
             table_stats,
             indexes_vacuumed,
+            index_workers,
+            index_stats,
         })
     }
 }

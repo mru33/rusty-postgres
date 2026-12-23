@@ -14,12 +14,18 @@ pub struct FunctionSignature {
     pub name: String,
     /// Input argument type OIDs, covering `IN` and `INOUT` parameters.
     pub arg_types: Vec<u32>,
+    /// Parameter names aligned with `arg_types`, used for named notation.
+    pub arg_names: Vec<String>,
+    /// Default expressions aligned with `arg_types`, as SQL text.
+    pub arg_defaults: Vec<Option<String>>,
     /// Result type OID, or the element type for a set-returning function.
     pub return_type: u32,
     /// Whether the function returns a set.
     pub returns_set: bool,
     /// `OUT` and `INOUT` parameters, in declaration order.
     pub out_params: Vec<ParamDef>,
+    /// Whether the routine is a procedure invoked with `CALL`.
+    pub is_procedure: bool,
 }
 
 impl FunctionSignature {
@@ -29,9 +35,12 @@ impl FunctionSignature {
         Self {
             name: name.into(),
             arg_types,
+            arg_names: Vec::new(),
+            arg_defaults: Vec::new(),
             return_type,
             returns_set: false,
             out_params: Vec::new(),
+            is_procedure: false,
         }
     }
 
@@ -46,6 +55,27 @@ impl FunctionSignature {
     #[must_use]
     pub fn with_out_params(mut self, out_params: Vec<ParamDef>) -> Self {
         self.out_params = out_params;
+        self
+    }
+
+    /// Sets the parameter names used by named notation.
+    #[must_use]
+    pub fn with_arg_names(mut self, arg_names: Vec<String>) -> Self {
+        self.arg_names = arg_names;
+        self
+    }
+
+    /// Sets the default expressions aligned with the input argument types.
+    #[must_use]
+    pub fn with_arg_defaults(mut self, arg_defaults: Vec<Option<String>>) -> Self {
+        self.arg_defaults = arg_defaults;
+        self
+    }
+
+    /// Marks the signature as a procedure.
+    #[must_use]
+    pub fn with_procedure(mut self) -> Self {
+        self.is_procedure = true;
         self
     }
 

@@ -463,6 +463,10 @@ impl Session {
                 let error = DbError::feature_not_supported("COPY");
                 out.extend(error_response(&error.to_fields()));
             }
+            FrontendMessage::FunctionCall(_) => {
+                let error = DbError::feature_not_supported("the function call protocol");
+                out.extend(error_response(&error.to_fields()));
+            }
             FrontendMessage::Unknown { tag, .. } => {
                 let error = DbError::protocol_violation(format!(
                     "unsupported frontend message type {:?}",
@@ -479,6 +483,23 @@ impl Session {
 
     fn handle_query(&mut self, sql: &str, out: &mut Vec<u8>) {
         self.log_statement(sql);
+        if let Some(target) = parse_reindex(sql) {
+            let outcome = match target {
+                Ok(target) => match &self.engine {
+                    Some(engine) => engine.reindex(&mut self.txn, target.as_deref()),
+                    None => Err(DbError::feature_not_supported(
+                        "REINDEX without a data directory",
+                    )),
+                },
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(result) => encode_result(out, &result, true),
+                Err(error) => self.report_error(out, &error),
+            }
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
         let statements = match parse_sql(sql) {
             Ok(statements) => statements,
             Err(error) => {
@@ -943,6 +964,29 @@ impl Session {
     }
 }
 
+/// Parses a `REINDEX` command, which the SQL parser does not model.
+///
+/// Returns `None` when the text is not a `REINDEX` statement, `Ok(None)` for
+/// `REINDEX` of everything, and `Ok(Some(name))` for one index.
+fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("reindex") {
+        return None;
+    }
+    let mut target = None;
+    for word in words {
+        if word.eq_ignore_ascii_case("concurrently") {
+            return Some(Err(DbError::feature_not_supported("REINDEX CONCURRENTLY")));
+        }
+        if word.eq_ignore_ascii_case("index") || word.eq_ignore_ascii_case("table") {
+            continue;
+        }
+        target = Some(word.trim_matches('"').to_owned());
+    }
+    Some(Ok(target))
+}
+
 /// Whether `Describe` should ask the engine for the statement's row shape.
 fn engine_describes(statement: &Statement) -> bool {
     matches!(
@@ -953,7 +997,8 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::Explain(_)
             | Statement::CreateTable(_)
-    )
+            | Statement::CreateIndex(_)
+    ) || matches!(statement, Statement::Drop(drop) if drop.object_type == rusty_sql::ast::DropObjectType::Index)
 }
 
 /// Whether a statement needs the storage engine instead of the constant
@@ -961,10 +1006,12 @@ fn engine_describes(statement: &Statement) -> bool {
 fn needs_engine(statement: &Statement) -> bool {
     match statement {
         Statement::CreateTable(_)
+        | Statement::CreateIndex(_)
         | Statement::Insert(_)
         | Statement::Update(_)
         | Statement::Delete(_)
         | Statement::Explain(_) => true,
+        Statement::Drop(drop) => drop.object_type == rusty_sql::ast::DropObjectType::Index,
         Statement::Select(select) => select_needs_engine(select),
         _ => false,
     }

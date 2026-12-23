@@ -168,6 +168,10 @@ pub struct SubqueryScan {
     pub subplan: Box<Plan>,
     /// Predicate applied to the subquery output.
     pub filter: Option<Expr>,
+    /// Whether the subquery references an enclosing query.
+    pub correlated: bool,
+    /// Outer variables the subquery needs, when correlated.
+    pub params: Vec<crate::query::Var>,
     /// Output schema.
     pub schema: Vec<PlanColumn>,
     /// Cost and cardinality.
@@ -382,6 +386,39 @@ pub struct ValuesPlan {
     pub stats: NodeStats,
 }
 
+/// A window aggregation node.
+///
+/// The planner rejects window function calls at analysis time, so this node is
+/// a structural stub for the eventual `WindowAgg` execution node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowAggPlan {
+    /// Input plan.
+    pub input: Box<Plan>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` keys inside the window.
+    pub order_by: Vec<SortGroupClause>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `CREATE TABLE` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTablePlan {
+    /// Relation name.
+    pub relation_name: String,
+    /// Target schema name.
+    pub namespace_name: String,
+    /// Access method (`heap` by default).
+    pub access_method: String,
+    /// Column names and types.
+    pub columns: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
 /// An `INSERT` node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertPlan {
@@ -474,6 +511,10 @@ pub enum Plan {
     Result(ResultPlan),
     /// Values scan.
     Values(ValuesPlan),
+    /// Window aggregation.
+    WindowAgg(WindowAggPlan),
+    /// Create table.
+    CreateTable(CreateTablePlan),
     /// Insert.
     Insert(InsertPlan),
     /// Update.
@@ -507,6 +548,8 @@ impl Plan {
             Self::HashAggregate(node) => &node.schema,
             Self::Result(node) => &node.schema,
             Self::Values(node) => &node.schema,
+            Self::WindowAgg(node) => &node.schema,
+            Self::CreateTable(node) => &node.columns,
             Self::Insert(node) => &node.columns,
             Self::Update(node) => node.input.schema(),
             Self::Delete(node) => node.input.schema(),
@@ -567,6 +610,8 @@ impl Plan {
             Self::HashAggregate(node) => node.stats,
             Self::Result(node) => node.stats,
             Self::Values(node) => node.stats,
+            Self::WindowAgg(node) => node.stats,
+            Self::CreateTable(node) => node.stats,
             Self::Insert(node) => node.stats,
             Self::Update(node) => node.stats,
             Self::Delete(node) => node.stats,
@@ -597,6 +642,8 @@ impl Plan {
             Self::HashAggregate(_) => "HashAggregate",
             Self::Result(_) => "Result",
             Self::Values(_) => "Values Scan",
+            Self::WindowAgg(_) => "WindowAgg",
+            Self::CreateTable(_) => "Create Table",
             Self::Insert(_) => "Insert",
             Self::Update(_) => "Update",
             Self::Delete(_) => "Delete",
@@ -613,6 +660,8 @@ impl Plan {
             | Self::BitmapIndexScan(_)
             | Self::Result(_)
             | Self::Values(_) => Vec::new(),
+            Self::WindowAgg(node) => vec![&node.input],
+            Self::CreateTable(_) => Vec::new(),
             Self::BitmapHeapScan(node) => vec![&node.input],
             Self::SubqueryScan(node) => vec![&node.subplan],
             Self::Unique(node) => vec![&node.input],
@@ -718,5 +767,19 @@ mod tests {
         let joined = concat_schema(&left, &right);
         assert_eq!(joined.len(), 2);
         assert!(schema_width(&joined) >= 4);
+    }
+
+    #[test]
+    fn window_agg_stub_exposes_its_schema() {
+        let plan = Plan::WindowAgg(super::WindowAggPlan {
+            input: Box::new(scan(10.0)),
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            schema: vec![PlanColumn::new("count", 20)],
+            stats: NodeStats::new(Cost::new(0.0, 1.0), 10.0, 8),
+        });
+        assert_eq!(plan.node_name(), "WindowAgg");
+        assert_eq!(plan.schema().len(), 1);
+        assert_eq!(plan.children().len(), 1);
     }
 }

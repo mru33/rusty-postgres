@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Physical replication slots, WAL sender and receiver, base backup and synchronous replication policy for Rusty PostgreSQL."
+description = "Physical and logical replication for Rusty PostgreSQL: slots, WAL streaming, decoding, publications and base backups."
 
 [dependencies]
+rusty_client = { path = "../rusty_client" }
+rusty_heap = { path = "../rusty_heap" }
 rusty_pgwire = { path = "../rusty_pgwire" }
 rusty_storage = { path = "../rusty_storage" }
+rusty_types = { path = "../rusty_types" }
 rusty_wal = { path = "../rusty_wal" }
+
+[dev-dependencies]
+rusty_mvcc = { path = "../rusty_mvcc" }

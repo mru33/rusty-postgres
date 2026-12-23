@@ -19,17 +19,39 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod array;
 pub mod datetime;
 pub mod datum;
 pub mod error;
 pub mod json;
 pub mod jsonb;
+pub mod money;
+pub mod network;
 pub mod numeric;
 pub mod oid;
+pub mod range;
+pub mod tsquery;
+pub mod tsvector;
+pub mod typeio;
+pub mod uuid;
+pub mod xml;
 
+pub use array::{ArrayDimension, ParsedArray};
 pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 pub use datum::Datum;
 pub use error::TypeError;
 pub use json::{JsonError, JsonValue};
 pub use jsonb::Jsonb;
+pub use money::Money;
+pub use network::{Cidr, Inet, MacAddr};
 pub use numeric::Numeric;
+pub use range::{
+    Bound, DateMultirange, DateRange, Int4Multirange, Int4Range, Int8Multirange, Int8Range,
+    Multirange, MultirangeDatum, NumericMultirange, NumericRange, Range, RangeDatum,
+    TimestampMultirange, TimestampRange,
+};
+pub use tsquery::{TsQuery, TsQueryLexeme};
+pub use tsvector::{TsLexeme, TsVector, Weight};
+pub use typeio::{TypeIo, TypeIoError};
+pub use uuid::Uuid;
+pub use xml::{Xml, XmlError};

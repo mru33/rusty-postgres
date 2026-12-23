@@ -1,11 +1,12 @@
 //! Reading the custom archive back as SQL, or restoring it through a client.
 
 use std::io::Write;
+use std::path::Path;
 
 use rusty_client::Client;
 
 use crate::DumpError;
-use crate::archive::{Archive, ArchiveEntry, DataBlock, EntryKind, Record};
+use crate::archive::{Archive, ArchiveEntry, DataBlock, EntryKind, Record, Section};
 use crate::emit::{self, entry_selected, qualified_matches};
 use crate::quote::{quote_ident, quote_literal};
 
@@ -14,6 +15,8 @@ use crate::quote::{quote_ident, quote_literal};
 pub struct RestoreSettings {
     /// Restrict to these tables or objects.
     pub tables: Vec<String>,
+    /// Restrict to these restore sections.
+    pub sections: Vec<Section>,
     /// Emit schema objects only.
     pub schema_only: bool,
     /// Emit data and sequence values only.
@@ -157,17 +160,26 @@ fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.no_acl && entry.kind == EntryKind::Acl {
         return false;
     }
-    if settings.data_only {
-        return matches!(entry.kind, EntryKind::SequenceValue | EntryKind::Refresh);
+    if !settings.sections.is_empty() && !settings.sections.contains(&entry.section) {
+        return false;
     }
-    if settings.schema_only && matches!(entry.kind, EntryKind::SequenceValue | EntryKind::Refresh) {
+    if settings.data_only && entry.section != Section::Data {
+        return false;
+    }
+    if settings.schema_only && entry.section == Section::Data {
         return false;
     }
     entry_selected(entry, &settings.tables)
 }
 
 fn block_wanted(block: &DataBlock, settings: &RestoreSettings) -> bool {
-    !settings.schema_only && qualified_matches(&settings.tables, &block.table)
+    if settings.schema_only {
+        return false;
+    }
+    if !settings.sections.is_empty() && !settings.sections.contains(&Section::Data) {
+        return false;
+    }
+    qualified_matches(&settings.tables, &block.table)
 }
 
 /// Writes the archive's table of contents.
@@ -220,9 +232,7 @@ pub fn restore_through_client(
             "--create with a direct connection; emit SQL and run it with psql instead".to_owned(),
         ));
     }
-    client.simple_query("SET standard_conforming_strings = on")?;
-    client.simple_query("SET check_function_bodies = false")?;
-    client.simple_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
+    prepare_client(client)?;
     if settings.clean {
         for record in archive.records.iter().rev() {
             let Record::Entry(entry) = record else {
@@ -268,6 +278,149 @@ pub fn restore_through_client(
     Ok(())
 }
 
+fn prepare_client(client: &mut Client) -> Result<(), DumpError> {
+    client.simple_query("SET standard_conforming_strings = on")?;
+    client.simple_query("SET check_function_bodies = false")?;
+    client.simple_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
+    Ok(())
+}
+
+/// Restores a directory archive through client connections.
+///
+/// The main connection restores catalog entries in order. Data files are
+/// restored by `jobs` worker connections, each created by `connect`, and the
+/// data-section SQL entries run after all data is loaded.
+///
+/// # Errors
+///
+/// Returns an error if a file is missing, a connection fails or the server
+/// rejects a statement.
+pub fn restore_directory<F>(
+    path: &Path,
+    settings: &RestoreSettings,
+    jobs: usize,
+    connect: F,
+) -> Result<(), DumpError>
+where
+    F: Fn() -> Result<Client, DumpError> + Sync,
+{
+    let toc = std::fs::read(path.join(crate::files::TOC_NAME))?;
+    let archive = crate::archive::read(&mut toc.as_slice())?;
+
+    let mut main = connect()?;
+    prepare_client(&mut main)?;
+
+    if settings.clean {
+        for record in archive.records.iter().rev() {
+            let Record::Entry(entry) = record else {
+                continue;
+            };
+            if !entry_wanted(entry, settings) {
+                continue;
+            }
+            let drop = if settings.if_exists {
+                entry.drop_if_exists.as_ref()
+            } else {
+                entry.drop.as_ref()
+            };
+            if let Some(drop) = drop {
+                main.simple_query(drop)?;
+            }
+        }
+    }
+
+    for record in &archive.records {
+        if let Record::Entry(entry) = record {
+            if entry.section == Section::PreData && entry_wanted(entry, settings) {
+                main.simple_query(&entry.sql)?;
+            }
+        }
+    }
+
+    let mut data_blocks = Vec::new();
+    let mut ordinal = 0u32;
+    for record in &archive.records {
+        match record {
+            Record::Data(block) => {
+                ordinal += 1;
+                if block_wanted(block, settings) {
+                    data_blocks.push((ordinal, block.clone()));
+                }
+            }
+            Record::Entry(_) => {}
+        }
+    }
+
+    let jobs = jobs.max(1);
+    if jobs == 1 || data_blocks.len() <= 1 {
+        for (ordinal, block) in &data_blocks {
+            restore_data_file(&mut main, path, *ordinal, block)?;
+        }
+    } else {
+        let chunk = data_blocks.len().div_ceil(jobs).max(1);
+        let chunks: Vec<Vec<(u32, DataBlock)>> = data_blocks
+            .chunks(chunk)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        std::thread::scope(|scope| -> Result<(), DumpError> {
+            let connect = &connect;
+            let mut handles = Vec::new();
+            for chunk in chunks {
+                let path = path.to_path_buf();
+                handles.push(scope.spawn(move || -> Result<(), DumpError> {
+                    let mut client = connect()?;
+                    prepare_client(&mut client)?;
+                    for (ordinal, block) in &chunk {
+                        restore_data_file(&mut client, &path, *ordinal, block)?;
+                    }
+                    client.close()?;
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle.join().map_err(|_| {
+                    DumpError::Unsupported("a restore worker panicked".to_owned())
+                })??;
+            }
+            Ok(())
+        })?;
+    }
+
+    for record in &archive.records {
+        if let Record::Entry(entry) = record {
+            if entry.section == Section::Data && entry_wanted(entry, settings) {
+                main.simple_query(&entry.sql)?;
+            }
+        }
+    }
+    for record in &archive.records {
+        if let Record::Entry(entry) = record {
+            if entry.section == Section::PostData && entry_wanted(entry, settings) {
+                main.simple_query(&entry.sql)?;
+            }
+        }
+    }
+    main.close()?;
+    Ok(())
+}
+
+fn restore_data_file(
+    client: &mut Client,
+    path: &Path,
+    ordinal: u32,
+    block: &DataBlock,
+) -> Result<(), DumpError> {
+    let data = std::fs::read(path.join(format!("{ordinal}.dat")))?;
+    if block.sql.is_empty() {
+        let sql = std::str::from_utf8(&data)
+            .map_err(|_| DumpError::Unsupported("data file is not valid UTF-8".to_owned()))?;
+        client.simple_query(sql)?;
+    } else {
+        client.copy_in(&block.sql, &data)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +439,7 @@ mod tests {
             records: vec![
                 Record::Entry(ArchiveEntry {
                     kind: EntryKind::Table,
+                    section: Section::PreData,
                     name: "\"public\".\"users\"".to_owned(),
                     table: Some("\"public\".\"users\"".to_owned()),
                     sql: "CREATE TABLE \"public\".\"users\" (\"id\" integer);\n".to_owned(),
@@ -294,6 +448,7 @@ mod tests {
                 }),
                 Record::Entry(ArchiveEntry {
                     kind: EntryKind::Owner,
+                    section: Section::PreData,
                     name: "OWNER \"public\".\"users\"".to_owned(),
                     table: Some("\"public\".\"users\"".to_owned()),
                     sql: "ALTER TABLE \"public\".\"users\" OWNER TO \"alice\";\n".to_owned(),
@@ -308,6 +463,7 @@ mod tests {
                 }),
                 Record::Entry(ArchiveEntry {
                     kind: EntryKind::Table,
+                    section: Section::PreData,
                     name: "\"public\".\"orders\"".to_owned(),
                     table: Some("\"public\".\"orders\"".to_owned()),
                     sql: "CREATE TABLE \"public\".\"orders\" (\"id\" integer);\n".to_owned(),
@@ -323,7 +479,19 @@ mod tests {
                     data: b"3\n".to_vec(),
                 }),
                 Record::Entry(ArchiveEntry {
+                    kind: EntryKind::Index,
+                    section: Section::PostData,
+                    name: "\"public\".\"users_id_idx\"".to_owned(),
+                    table: Some("\"public\".\"users\"".to_owned()),
+                    sql: "CREATE INDEX users_id_idx ON \"public\".\"users\" (\"id\");\n".to_owned(),
+                    drop: Some("DROP INDEX \"public\".\"users_id_idx\";\n".to_owned()),
+                    drop_if_exists: Some(
+                        "DROP INDEX IF EXISTS \"public\".\"users_id_idx\";\n".to_owned(),
+                    ),
+                }),
+                Record::Entry(ArchiveEntry {
                     kind: EntryKind::Refresh,
+                    section: Section::Data,
                     name: "\"public\".\"stats\"".to_owned(),
                     table: Some("\"public\".\"stats\"".to_owned()),
                     sql: "REFRESH MATERIALIZED VIEW \"public\".\"stats\";\n".to_owned(),
@@ -381,6 +549,41 @@ mod tests {
         assert!(!sql.contains("CREATE TABLE"));
         assert!(sql.contains("COPY "));
         assert!(sql.contains("REFRESH MATERIALIZED VIEW \"public\".\"stats\";"));
+    }
+
+    #[test]
+    fn section_pre_data_only() {
+        let sql = rendered(&RestoreSettings {
+            sections: vec![Section::PreData],
+            ..RestoreSettings::default()
+        });
+        assert!(sql.contains("CREATE TABLE \"public\".\"users\""));
+        assert!(!sql.contains("COPY "));
+        assert!(!sql.contains("CREATE INDEX"));
+        assert!(!sql.contains("REFRESH MATERIALIZED VIEW"));
+    }
+
+    #[test]
+    fn section_data_only() {
+        let sql = rendered(&RestoreSettings {
+            sections: vec![Section::Data],
+            ..RestoreSettings::default()
+        });
+        assert!(!sql.contains("CREATE TABLE"));
+        assert!(sql.contains("COPY "));
+        assert!(sql.contains("REFRESH MATERIALIZED VIEW"));
+        assert!(!sql.contains("CREATE INDEX"));
+    }
+
+    #[test]
+    fn section_post_data_only() {
+        let sql = rendered(&RestoreSettings {
+            sections: vec![Section::PostData],
+            ..RestoreSettings::default()
+        });
+        assert!(!sql.contains("CREATE TABLE"));
+        assert!(!sql.contains("COPY "));
+        assert!(sql.contains("CREATE INDEX users_id_idx"));
     }
 
     #[test]

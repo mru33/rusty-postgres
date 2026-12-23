@@ -17,10 +17,11 @@ use std::thread::JoinHandle;
 
 use rusty_client::{ClientOptions, SslMode};
 use rusty_pgwire::{
-    CopyFormat, ErrorFields, FieldDescription, FrontendMessage, StartupRequest, TransactionStatus,
-    authentication_ok, backend_key_data, command_complete, copy_in_response, copy_out_response,
-    data_row, error_response, parameter_status, read_frontend_message, read_startup,
-    ready_for_query, row_description,
+    CopyFormat, ErrorFields, FieldDescription, FrontendMessage, StartupRequest, StatementTarget,
+    TransactionStatus, authentication_ok, backend_key_data, close_complete, command_complete,
+    copy_in_response, copy_out_response, data_row, error_response, no_data, parameter_description,
+    parameter_status, parse_complete, read_frontend_message, read_startup, ready_for_query,
+    row_description,
 };
 use rusty_psql::format::PrintSettings;
 use rusty_psql::session::{Session, SessionConfig, connect_client};
@@ -29,6 +30,7 @@ use rusty_psql::session::{Session, SessionConfig, connect_client};
 struct MockState {
     queries: Vec<String>,
     copy_in: Vec<u8>,
+    parsed: Option<String>,
 }
 
 struct MockServer {
@@ -101,6 +103,41 @@ fn serve(listener: TcpListener, state: Arc<Mutex<MockState>>) {
                     return;
                 }
             }
+            Ok(FrontendMessage::Parse { query, .. }) => {
+                state.lock().unwrap().parsed = Some(query);
+                if stream.write_all(&parse_complete()).is_err() {
+                    return;
+                }
+            }
+            Ok(FrontendMessage::Describe { target, .. }) => {
+                let mut out = parameter_description(&[]);
+                if target == StatementTarget::Statement {
+                    let parsed = state.lock().unwrap().parsed.clone().unwrap_or_default();
+                    if parsed.contains("AS answer") {
+                        out.extend(row_description(&[field("answer", 23), field("label", 25)]));
+                    } else {
+                        out.extend(no_data());
+                    }
+                } else {
+                    out.extend(no_data());
+                }
+                if stream.write_all(&out).is_err() {
+                    return;
+                }
+            }
+            Ok(FrontendMessage::Close { .. }) => {
+                if stream.write_all(&close_complete()).is_err() {
+                    return;
+                }
+            }
+            Ok(FrontendMessage::Sync) => {
+                if stream
+                    .write_all(&ready_for_query(TransactionStatus::Idle))
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Ok(FrontendMessage::Terminate) | Err(_) => return,
             Ok(FrontendMessage::CopyData(data)) => {
                 state.lock().unwrap().copy_in.extend(data);
@@ -162,6 +199,30 @@ fn respond(stream: &mut std::net::TcpStream, sql: &str, state: &Arc<Mutex<MockSt
         out.extend(row_description(&[field("n", 23)]));
         out.extend(data_row(&[Some(b"1")]));
         out.extend(data_row(&[Some(b"2")]));
+        out.extend(command_complete("SELECT 2"));
+    } else if sql.contains("AS cmd") {
+        out.extend(row_description(&[field("cmd", 25)]));
+        out.extend(data_row(&[Some(b"SELECT 1 AS one;")]));
+        out.extend(command_complete("SELECT 1"));
+    } else if sql.contains("FROM pg_catalog.pg_class") && sql.contains("relkind") {
+        out.extend(row_description(&[
+            field("Schema", 19),
+            field("Name", 19),
+            field("Type", 25),
+            field("Owner", 19),
+        ]));
+        out.extend(data_row(&[
+            Some(b"public"),
+            Some(b"foo"),
+            Some(b"table"),
+            Some(b"postgres"),
+        ]));
+        out.extend(data_row(&[
+            Some(b"public"),
+            Some(b"bar"),
+            Some(b"table"),
+            Some(b"postgres"),
+        ]));
         out.extend(command_complete("SELECT 2"));
     } else if upper.starts_with("SELECT") {
         out.extend(row_description(&[FieldDescription::new("?column?")]));
@@ -455,7 +516,7 @@ fn catalog_meta_command_sends_catalog_sql() {
         "{}",
         queries[0]
     );
-    assert!(queries[0].contains("c.relkind IN ('r', 'p', 'f')"));
+    assert!(queries[0].contains("c.relkind::text IN ('r', 'p', 'f')"));
 }
 
 #[test]
@@ -466,6 +527,18 @@ fn encoding_sends_a_set_statement() {
         queries(&run),
         vec!["SET client_encoding TO 'UTF8'".to_owned()]
     );
+}
+
+#[test]
+fn encoding_without_argument_shows_the_current_encoding() {
+    let run = run_script("\\encoding\n");
+    assert!(run.out.contains("UTF8"), "{}", run.out);
+}
+
+#[test]
+fn pset_key_without_value_reports_it() {
+    let run = run_script("\\pset format\n");
+    assert!(run.out.contains("Output format is aligned."), "{}", run.out);
 }
 
 #[test]
@@ -526,4 +599,133 @@ fn print_settings_from_configuration_are_used() {
     };
     let run = run_with_config("SELECT 42 AS answer;\n", config);
     assert!(run.out.contains("answer|label"), "{}", run.out);
+}
+
+#[test]
+fn gexec_executes_every_result_cell() {
+    let run = run_script("SELECT 'SELECT 1 AS one;' AS cmd\n\\gexec\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(
+        queries(&run)
+            .iter()
+            .any(|query| query == "SELECT 1 AS one;"),
+        "{:?}",
+        queries(&run)
+    );
+}
+
+#[test]
+fn gdesc_describes_without_executing() {
+    let run = run_script("SELECT 42 AS answer\n\\gdesc\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(queries(&run).is_empty(), "{:?}", queries(&run));
+    assert!(run.out.contains("answer"), "{}", run.out);
+    assert!(run.out.contains("integer"), "{}", run.out);
+}
+
+#[test]
+fn gset_prefix_uses_an_underscore_suffix() {
+    let run =
+        run_script("SELECT 42 AS answer, 'x' AS label\n\\gset p\n\\echo :p_answer :p_label\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(run.out.contains("42 x"), "{}", run.out);
+    assert!(!run.out.contains(":p_answer"), "{}", run.out);
+}
+
+#[test]
+fn g_target_writes_query_output_to_a_file() {
+    let directory = temp_dir("g_target");
+    let file = directory.join("result.txt");
+    let script = format!("SELECT 42 AS answer\n\\g '{}'\n", file.display());
+    let run = run_script(&script);
+    assert!(!run.had_error, "{}", run.err);
+    let written = fs::read_to_string(&file).expect("target output");
+    assert!(written.contains("42"), "{written}");
+    assert!(!run.out.contains("(1 row)"), "{}", run.out);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn gx_target_writes_expanded_output() {
+    let directory = temp_dir("gx_target");
+    let file = directory.join("result.txt");
+    let script = format!("SELECT 42 AS answer\n\\gx '{}'\n", file.display());
+    let run = run_script(&script);
+    assert!(!run.had_error, "{}", run.err);
+    let written = fs::read_to_string(&file).expect("target output");
+    assert!(written.contains("-[ RECORD 1 ]"), "{written}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn copy_from_stdin_stops_at_the_terminator() {
+    let run = run_script("\\copy t from stdin\n1\tone\n2\ttwo\n\\.\n\\echo after\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert_eq!(
+        run.state.lock().unwrap().copy_in,
+        b"1\tone\n2\ttwo\n".to_vec()
+    );
+    assert!(run.out.contains("after"), "{}", run.out);
+}
+
+#[test]
+fn conditionals_skip_inactive_branches() {
+    let script = r"\if true
+SELECT 1 AS yes;
+\elif true
+SELECT 2 AS elif_branch;
+\else
+SELECT 3 AS no;
+\endif
+\if false
+SELECT 4 AS skipped;
+\else
+SELECT 5 AS else_branch;
+\endif
+";
+    let run = run_script(script);
+    assert!(!run.had_error, "{}", run.err);
+    let queries = queries(&run);
+    assert!(
+        queries.iter().any(|query| query.contains("AS yes")),
+        "{queries:?}"
+    );
+    assert!(
+        queries.iter().any(|query| query.contains("AS else_branch")),
+        "{queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|query| query.contains("AS elif_branch")),
+        "{queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|query| query.contains("AS no")),
+        "{queries:?}"
+    );
+    assert!(
+        !queries.iter().any(|query| query.contains("AS skipped")),
+        "{queries:?}"
+    );
+}
+
+#[test]
+fn unbalanced_conditional_is_an_error_at_eof() {
+    let run = run_script("\\if true\n\\if false\nSELECT 1 AS skipped;\n\\endif\n");
+    assert!(run.had_error);
+    assert!(run.err.contains("unterminated"), "{}", run.err);
+    assert!(
+        !queries(&run)
+            .iter()
+            .any(|query| query.contains("AS skipped")),
+        "{:?}",
+        queries(&run)
+    );
+}
+
+#[test]
+fn catalog_pattern_filter_supports_wildcards() {
+    let run = run_script("\\dt *ar\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(run.out.contains("bar"), "{}", run.out);
+    assert!(!run.out.contains("foo"), "{}", run.out);
 }

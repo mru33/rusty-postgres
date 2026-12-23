@@ -30,8 +30,13 @@ use std::path::Path;
 use rusty_storage::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
 use crate::am::{IndexAm, IndexKind};
+use crate::amcheck::CheckReport;
 use crate::error::IndexError;
 use crate::layout::{self, INVALID_BLOCK, InternalEntry, LeafEntry, Separator, item_cost};
+use crate::pageinspect::{
+    FLAG_DIRECTORY, FLAG_INTERNAL, FLAG_LEAF, IndexItem, IndexStat, PageClass, PageHeaderInfo,
+    PageInspect, scan_stat,
+};
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -1350,6 +1355,97 @@ impl<O: OpClass> GistIndex<O> {
                 "GiST block {block} is marked free but reachable from the root"
             ))),
         }
+    }
+}
+
+impl<O: OpClass> GistIndex<O> {
+    /// Runs the GiST verification and returns a structured report.
+    #[must_use]
+    pub fn gist_check(&mut self) -> CheckReport {
+        let pages = u64::from(self.store.nblocks());
+        let entries = self.meta.nentries;
+        let mut report = CheckReport::new(pages, entries);
+        if let Err(error) = self.check() {
+            report.push_error(error);
+        }
+        report
+    }
+}
+
+impl<O: OpClass> PageInspect for GistIndex<O> {
+    fn page_header(&mut self, block: u32) -> Result<PageHeaderInfo, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            return Ok(PageHeaderInfo::new(
+                block,
+                "meta",
+                page.item_count() as u32,
+                &page,
+            ));
+        }
+        let header = read_header(&page)?;
+        let kind = match header.kind {
+            GistPageKind::Leaf => "leaf",
+            GistPageKind::Internal => "internal",
+            GistPageKind::Free => "free",
+        };
+        let mut info = PageHeaderInfo::new(block, kind, page.item_count() as u32, &page);
+        info.level = Some(header.level);
+        info.left = Some(header.left);
+        info.right = Some(header.right);
+        Ok(info)
+    }
+
+    fn index_items(&mut self, block: u32) -> Result<Vec<IndexItem>, IndexError> {
+        let page = self.store.read(block)?;
+        if block == 0 {
+            let payload = page
+                .get_item(0)
+                .map_err(|err| IndexError::Corrupt(format!("GiST metapage item: {err}")))?;
+            return Ok(vec![(0, payload.to_vec(), None, FLAG_DIRECTORY)]);
+        }
+        let header = read_header(&page)?;
+        let mut items = Vec::new();
+        match header.kind {
+            GistPageKind::Leaf => {
+                for item in 0..page.item_count() {
+                    let payload = page.get_item(item).map_err(|err| {
+                        IndexError::Corrupt(format!("GiST leaf item {item}: {err}"))
+                    })?;
+                    let entry = layout::decode_leaf(payload)?;
+                    items.push((item as u32, entry.key, Some(entry.tid), FLAG_LEAF));
+                }
+            }
+            GistPageKind::Internal => {
+                for item in 0..page.item_count() {
+                    let payload = page.get_item(item).map_err(|err| {
+                        IndexError::Corrupt(format!("GiST internal item {item}: {err}"))
+                    })?;
+                    let entry = layout::decode_internal(payload)?;
+                    items.push((
+                        item as u32,
+                        entry.high.key,
+                        Some(entry.high.tid),
+                        FLAG_INTERNAL,
+                    ));
+                }
+            }
+            GistPageKind::Free => {}
+        }
+        Ok(items)
+    }
+
+    fn stat(&mut self) -> Result<IndexStat, IndexError> {
+        let root = self.meta.root;
+        let level = self.meta.level;
+        scan_stat(&mut self.store, IndexKind::Gist, root, level, |page| {
+            let header = read_header(page)?;
+            Ok(match header.kind {
+                GistPageKind::Leaf => PageClass::Leaf,
+                GistPageKind::Internal => PageClass::Internal,
+                GistPageKind::Free => PageClass::Free,
+            })
+        })
     }
 }
 

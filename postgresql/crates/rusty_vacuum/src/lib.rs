@@ -9,7 +9,11 @@
 //! * [`driver`] - the vacuum driver: heap passes, index vacuum hook,
 //!   tail truncation and analyze refresh.
 //! * [`horizon`] - freeze horizons, `relfrozenxid` advancement and xid age.
-//! * [`index_vacuum`] - the [`IndexVacuum`] trait for B-tree and hash indexes.
+//! * [`wraparound`] - emergency thresholds, write admission and recorded state.
+//! * [`index_vacuum`] - the [`IndexVacuum`] trait for B-tree and hash indexes,
+//!   plus parallel index cleanup.
+//! * [`dead_tids`] - bounded dead-TID storage with a spill-to-disk fallback.
+//! * [`visibility`] - visibility-map-driven index-only scan helpers.
 //! * [`bloat`] - pgstattuple-style space accounting and maintenance
 //!   timestamps.
 //! * [`autovacuum`] - thresholds, a queue and a pool of worker threads.
@@ -23,11 +27,14 @@
 
 pub mod autovacuum;
 pub mod bloat;
+pub mod dead_tids;
 pub mod driver;
 pub mod error;
 pub mod horizon;
 pub mod index_vacuum;
 pub mod stats;
+pub mod visibility;
+pub mod wraparound;
 
 mod liveness;
 
@@ -38,10 +45,20 @@ mod tests;
 
 pub use autovacuum::{
     AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumTask, TableActivity,
+    VacuumScheduler,
 };
 pub use bloat::{BloatStats, VacuumRecord, estimate_bloat};
+pub use dead_tids::{DeadTidStats, DeadTidStore, DeadTids};
 pub use driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 pub use error::VacuumError;
 pub use horizon::{VacuumHorizon, xid_age};
-pub use index_vacuum::{IndexTid, IndexVacuum, heap_tid, index_tid, vacuum_indexes};
+pub use index_vacuum::{
+    IndexTid, IndexVacuum, IndexVacuumStats, ParallelVacuumStats, heap_tid, index_tid,
+    vacuum_indexes, vacuum_indexes_parallel,
+};
 pub use stats::VacuumStats;
+pub use visibility::{IndexOnlyScanResult, index_only_scan, visible_fraction};
+pub use wraparound::{
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, WraparoundConfig, WraparoundError, WraparoundGuard,
+    WraparoundState, WraparoundStatus,
+};

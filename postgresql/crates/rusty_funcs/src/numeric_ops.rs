@@ -84,9 +84,44 @@ pub(crate) fn modulo(dividend: &Numeric, divisor: &Numeric) -> Result<Numeric, F
     Numeric::new(left % right, scale).map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
-/// The result scale PostgreSQL uses for `numeric` division of two values
-/// with the given scales.
-pub(crate) const fn division_scale(left: i16, right: i16) -> i16 {
-    let scale = if left > right { left } else { right };
-    if scale < 16 { 16 } else { scale }
+/// The result scale PostgreSQL uses for `numeric` division.
+///
+/// This mirrors `select_div_scale` in PostgreSQL's `numeric.c`: the result
+/// keeps at least 16 significant digits, never less than either operand's
+/// display scale, and is clamped to `0..=1000`.
+pub(crate) fn division_scale(left: &Numeric, right: &Numeric) -> i16 {
+    let (weight1, first1) = weight_and_first_digit(left);
+    let (weight2, first2) = weight_and_first_digit(right);
+    let mut qweight = weight1 - weight2;
+    if first1 <= first2 {
+        qweight -= 1;
+    }
+    let mut rscale = 16 - qweight * 4;
+    rscale = rscale.max(i32::from(left.scale()));
+    rscale = rscale.max(i32::from(right.scale()));
+    rscale = rscale.max(0);
+    rscale = rscale.min(1000);
+    rscale as i16
+}
+
+/// The base-10000 weight and first digit of a numeric, as PostgreSQL computes
+/// them for division-scale selection.
+fn weight_and_first_digit(value: &Numeric) -> (i32, i32) {
+    if value.is_zero() {
+        return (0, 0);
+    }
+    let digits = value.coefficient().unsigned_abs().to_string();
+    let ndigits = digits.len() as i64;
+    let exponent = ndigits - 1 - i64::from(value.scale());
+    let weight = exponent.div_euclid(4);
+    let mut first = 0_i64;
+    for (index, byte) in digits.bytes().enumerate() {
+        let position = exponent - index as i64;
+        if position < weight * 4 {
+            break;
+        }
+        let digit = i64::from(byte - b'0');
+        first += digit * 10_i64.pow((position - weight * 4) as u32);
+    }
+    (weight as i32, first as i32)
 }

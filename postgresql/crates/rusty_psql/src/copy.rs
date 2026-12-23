@@ -6,7 +6,33 @@
 //! both the modern parenthesised option list and the older `WITH CSV HEADER`
 //! spelling.
 
+use std::io::{self, BufRead};
+
 use crate::catalog::quote_literal;
+
+/// Reads `\copy ... FROM stdin` data up to a line containing only `\.`.
+///
+/// The terminator line is not included in the returned data. End of input
+/// also ends the data, so a script that forgets the terminator still
+/// terminates.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error when reading fails.
+pub fn read_copy_data(input: &mut dyn BufRead) -> io::Result<String> {
+    let mut data = String::new();
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim_end_matches(['\r', '\n']) == "\\." {
+            break;
+        }
+        data.push_str(&line);
+    }
+    Ok(data)
+}
 
 /// Whether data flows into the server or out of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +164,7 @@ pub fn parse_copy(arguments: &str) -> Result<CopyCommand, String> {
         .get(index)
         .ok_or_else(|| "missing file name".to_owned())?
         .clone();
+    let file = unquote_file(&file);
     index += 1;
 
     let mut format = CopyFormat::Text;
@@ -210,13 +237,21 @@ pub fn parse_copy(arguments: &str) -> Result<CopyCommand, String> {
 /// Splits `\copy` arguments into words, keeping double-quoted identifiers
 /// quoted and removing the quotes from single-quoted values.
 fn tokenize(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for ch in input.chars() {
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
         match quote {
             Some(open) => {
                 if ch == open {
+                    if open == '"' && chars.get(index + 1) == Some(&'"') {
+                        current.push_str("\"\"");
+                        index += 2;
+                        continue;
+                    }
                     if open == '"' {
                         current.push('"');
                     }
@@ -246,6 +281,7 @@ fn tokenize(input: &str) -> Vec<String> {
                 }
             }
         }
+        index += 1;
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -253,7 +289,19 @@ fn tokenize(input: &str) -> Vec<String> {
     tokens
 }
 
+fn unquote_file(value: &str) -> String {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1].replace("\"\"", "\"")
+    } else {
+        value.to_owned()
+    }
+}
+
 fn unescape_char(value: &str) -> Result<char, String> {
+    let value = value
+        .strip_prefix('E')
+        .or_else(|| value.strip_prefix('e'))
+        .unwrap_or(value);
     let mut chars = value.chars();
     match (chars.next(), chars.next()) {
         (Some('\\'), Some('t')) => Ok('\t'),
@@ -307,12 +355,22 @@ mod tests {
     fn parses_tab_delimiter_escape() {
         let command = parse_copy("t from 'x' delimiter '\\t'").unwrap();
         assert_eq!(command.delimiter, Some('\t'));
+        let command = parse_copy("t from 'x' delimiter E'\\t'").unwrap();
+        assert_eq!(command.delimiter, Some('\t'));
     }
 
     #[test]
     fn keeps_double_quoted_table_names() {
         let command = parse_copy("\"My Table\" from 'x'").unwrap();
         assert_eq!(command.table, "\"My Table\"");
+    }
+
+    #[test]
+    fn unquotes_double_quoted_file_names() {
+        let command = parse_copy("t from \"/tmp/a b.tsv\"").unwrap();
+        assert_eq!(command.file, "/tmp/a b.tsv");
+        let command = parse_copy("t from \"/tmp/a\"\"b.tsv\"").unwrap();
+        assert_eq!(command.file, "/tmp/a\"b.tsv");
     }
 
     #[test]
@@ -354,5 +412,26 @@ mod tests {
     fn text_format_is_not_named_unless_needed() {
         let command = parse_copy("t FROM 'x' DELIMITER '|'").unwrap();
         assert_eq!(command.sql(), "COPY t FROM STDIN WITH (DELIMITER '|')");
+    }
+
+    #[test]
+    fn reads_stdin_data_until_the_terminator() {
+        let mut input = std::io::Cursor::new(b"1\tone\n2\ttwo\n\\.\nSELECT 1;\n".to_vec());
+        assert_eq!(read_copy_data(&mut input).unwrap(), "1\tone\n2\ttwo\n");
+        let mut rest = String::new();
+        input.read_line(&mut rest).unwrap();
+        assert_eq!(rest, "SELECT 1;\n");
+    }
+
+    #[test]
+    fn stdin_data_ends_at_eof_without_a_terminator() {
+        let mut input = std::io::Cursor::new(b"1\tone\n".to_vec());
+        assert_eq!(read_copy_data(&mut input).unwrap(), "1\tone\n");
+    }
+
+    #[test]
+    fn stdin_terminator_accepts_crlf() {
+        let mut input = std::io::Cursor::new(b"a\n\\.\r\nb\n".to_vec());
+        assert_eq!(read_copy_data(&mut input).unwrap(), "a\n");
     }
 }

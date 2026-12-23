@@ -5,8 +5,8 @@ the library behind them.
 
 The crate connects with `rusty_client`, opens a `REPEATABLE READ` transaction,
 reads the catalog through SQL, copies table data inside the same snapshot and
-renders either plain SQL or the Rusty custom archive. It is `std`-only, forbids
-`unsafe` and has no third-party dependencies.
+writes plain SQL, the Rusty custom archive, tar, or a directory archive. It is
+`std`-only, forbids `unsafe` and has no third-party dependencies.
 
 ## Binaries
 
@@ -15,27 +15,41 @@ pg_dump [OPTION]... [DBNAME]
 pg_restore [OPTION]... [FILENAME]
 ```
 
-`pg_dump` supports `--format=plain|custom`, `--schema-only`, `--data-only`,
-`--table` (repeatable), `--inserts`, `--column-inserts`,
-`--on-conflict-do-nothing`, `--no-owner`, `--no-acl`, `--clean`, `--if-exists`,
-`--create`, `--encoding` and `--file`. Connection options are `-h`, `-p`,
-`-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and `PGPASSWORD` fill
-in defaults.
+`pg_dump` supports `--format=plain|custom|tar|directory`, `--jobs`,
+`--schema-only`, `--data-only`, `--table` (repeatable), `--inserts`,
+`--column-inserts`, `--on-conflict-do-nothing`, `--no-owner`, `--no-acl`,
+`--clean`, `--if-exists`, `--create`, `--encoding` and `--file`. Directory
+format requires `--file`, and `--jobs` requires directory format. Connection
+options are `-h`, `-p`, `-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`,
+`PGDATABASE` and `PGPASSWORD` fill in defaults.
 
-`pg_restore` supports `--list`, `--table`, `--schema-only`, `--data-only`,
-`--clean`, `--if-exists`, `--no-owner`, `--no-acl`, `--create`, `--file` and
-`--dbname`. With `--dbname` the archive is restored through a client
-connection; otherwise SQL is written to the output. Plain SQL input is copied
-through so it can be piped into `psql`.
+`pg_restore` reads custom, tar and directory archives (and copies plain SQL
+through). It supports `--list`, `--table`, `--section` (repeatable),
+`--schema-only`, `--data-only`, `--clean`, `--if-exists`, `--no-owner`,
+`--no-acl`, `--create`, `--jobs`, `--file` and `--dbname`. With `--dbname` the
+archive is restored through client connections; directory restores use
+`--jobs` worker connections.
 
 ```sh
 pg_dump -d app -Fc -f app.dump
+pg_dump -d app -Fd -j 4 -f app.dir
 pg_restore -l app.dump
-pg_restore -t users app.dump | psql -d app
-pg_restore -d app app.dump
+pg_restore --section=pre-data -t users app.dump | psql -d app
+pg_restore -d app -j 4 app.dir
 ```
 
-## Archive format
+## Streaming
+
+Plain SQL and custom archives are written incrementally through
+`stream::stream_dump`: catalog entries are emitted as they are planned and
+table rows are streamed from `COPY ... TO STDOUT` into the writer one row at a
+time. Memory is bounded by one table's COPY payload (returned by the client)
+plus the buffer the custom archive needs for a record's length and checksum.
+Catalog entries and the restore-order plan stay in memory; a dump does not
+hold all table data at once. Tar and directory writers store one data member
+per table.
+
+## Archive formats
 
 The custom archive is a header plus length-prefixed records:
 
@@ -46,12 +60,17 @@ record:  tag u8, payload length u32 LE, payload, CRC32C(payload) u32 LE
 
 Record tags are metadata (1), catalog entry (2), data block (3) and end (4).
 Metadata carries the database name, encoding, session header, database owner,
-ACL and comment. Entries carry
-a kind, a name, an optional owning table, the create SQL and optional drop SQL.
-Data blocks carry a table name, a `COPY` statement (or no statement for
-`INSERT` data), a row count and the payload bytes. Every record is checksummed
-with CRC32C, so corruption is detected record by record. `src/archive.rs`
-documents the exact payload layouts.
+ACL and comment. Entries carry a kind, restore section, name, optional owning
+table, create SQL and optional drop SQL. Data blocks carry a table name, a
+`COPY` statement (or no statement for `INSERT` data), a row count and the
+payload. Every record is checksummed with CRC32C. `src/archive.rs` documents
+the payload layouts.
+
+Tar and directory formats keep the same TOC in `toc.dat` and store each data
+block in a numbered file (`1.dat`, `2.dat`, ...). Tar members are POSIX ustar
+regular files and the header checksum is validated on read; a truncated or
+corrupted member is an error. Directory archives are just `toc.dat` plus the
+numbered files.
 
 ## Library
 
@@ -59,40 +78,38 @@ documents the exact payload layouts.
 use rusty_client::ClientOptions;
 use rusty_dump::discover::Snapshot;
 use rusty_dump::emit::{self, RenderOptions};
+use rusty_dump::stream::{self, PlainWriter, DataMode};
 
 let client = rusty_client::Client::connect(
     ClientOptions::new("postgres").with_database("postgres"),
 )?;
 let mut snapshot = Snapshot::begin(client)?;
 let catalog = snapshot.discover()?;
-let mut data = Vec::new();
-for relation in &catalog.relations {
-    if let Some(table) = snapshot.copy_table(relation)? {
-        data.push(table);
-    }
-}
-snapshot.finish()?;
-
 let options = RenderOptions::default();
-let dump = emit::plan(&catalog, &data, &options);
+let plan = emit::plan_dump(&catalog, &options);
+
 let mut sql = Vec::new();
-emit::write_plain(&mut sql, &dump, &options)?;
+let mut writer = PlainWriter::new(&mut sql, options.clone(), Vec::new());
+stream::stream_dump(&plan, &mut snapshot, &mut writer, &DataMode::from(&options))?;
+snapshot.finish()?;
 ```
 
 ## Limitations
 
-- TLS is not negotiated; the connection is plaintext.
+- TLS is not negotiated; connections are plaintext.
 - The tool does not transcode. `--encoding` sets `client_encoding` on the dump
-  connection and in the header, so the server produces text in that encoding;
-  catalog strings are still decoded as UTF-8.
-- `--create` with a direct `pg_restore --dbname` connection is rejected;
-  emit SQL and run it with `psql` instead.
-- Column collations, table storage parameters, security labels, policies and
-  publication membership are not dumped.
-- Foreign tables are dumped as definitions and assume their foreign server
-  already exists; servers and user mappings are not dumped.
-- Materialized views are created `WITH NO DATA` and refreshed after the base
-  table data, because `COPY FROM` rejects materialized views.
+  connection and in the header; catalog strings are decoded as UTF-8.
+- `--create` with a direct `pg_restore --dbname` connection is rejected; emit
+  SQL and run it with `psql` instead.
+- `--jobs` parallelizes directory dumps and restores. Custom and tar restores
+  are sequential.
+- Extension members are not recreated separately: the extension is created and
+  only extension configuration tables have their data dumped.
+- Foreign servers and user mappings are dumped, but FDW-specific options are
+  passed through as stored and may require the extension on restore.
+- Subscriptions are emitted, including their stored connection string; they
+  may connect to a remote server during restore.
+- Column collations are not emitted in column definitions.
 - ACL rendering is a simplified revoke-then-grant form rather than
   `pg_dump`'s exact privilege diff.
-- A table dump reads each table into memory before writing it.
+- A table's COPY payload is buffered by the client before it is streamed.

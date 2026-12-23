@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use rusty_client::{Client, ClientOptions};
 use rusty_dump::archive;
-use rusty_dump::cli::RestoreOptions;
+use rusty_dump::cli::{ConnectionParams, RestoreOptions};
+use rusty_dump::files;
 use rusty_dump::restore::{self, RestoreSettings};
 
 const HELP: &str = "\
@@ -21,6 +22,8 @@ restores it through a client connection.
 Options:
   -l, --list               list the archive contents, then exit
   -t, --table=NAME         restore only matching tables (repeatable)
+      --section=SECTION    restore pre-data, data or post-data (repeatable)
+  -j, --jobs=NUM           parallel restore workers (directory format)
   -s, --schema-only        restore schema objects only
   -a, --data-only          restore data and sequence values only
   -c, --clean              emit drop statements first
@@ -71,9 +74,9 @@ fn main() -> ExitCode {
 }
 
 fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let input = read_input(options)?;
     let settings = RestoreSettings {
         tables: options.tables.clone(),
+        sections: options.sections.clone(),
         schema_only: options.schema_only,
         data_only: options.data_only,
         no_owner: options.no_owner,
@@ -82,13 +85,44 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
         if_exists: options.if_exists,
         create: options.create,
     };
+    let input = read_input(options)?;
 
-    if !archive::is_archive(&input) {
+    if let Input::Directory(path) = &input {
         if options.list {
-            return Err("--list requires a custom archive".into());
+            let archive = files::read_directory_toc(path)?;
+            let mut out = output(options)?;
+            restore::write_listing(&mut out, &archive)?;
+            out.flush()?;
+            return Ok(());
         }
-        if !options.tables.is_empty() {
-            return Err("--table filtering requires a custom archive".into());
+        if options.connection.database.is_some() {
+            if options.create {
+                return Err("--create with --dbname is not supported; emit SQL instead".into());
+            }
+            let params = options.connection.resolve(|name| std::env::var(name).ok());
+            restore::restore_directory(path, &settings, options.jobs.max(1), || {
+                Client::connect(client_options(&params)).map_err(rusty_dump::DumpError::from)
+            })?;
+            return Ok(());
+        }
+        let files = files::read_directory(path)?;
+        let mut out = output(options)?;
+        restore::restore_archive(&mut out, &files.archive, &settings)?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    let Input::Bytes(input) = input else {
+        unreachable!()
+    };
+
+    let plain = !archive::is_archive(&input) && !files::is_tar(&input);
+    if plain {
+        if options.list {
+            return Err("--list requires an archive".into());
+        }
+        if !options.tables.is_empty() || !options.sections.is_empty() {
+            return Err("--table and --section filtering require an archive".into());
         }
         if options.connection.database.is_some() {
             return Err(
@@ -101,7 +135,17 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let archive = archive::read(&mut input.as_slice())?;
+    let files = if files::is_tar(&input) {
+        files::read_tar(input.as_slice())?
+    } else {
+        let archive = archive::read(&mut input.as_slice())?;
+        files::ArchiveFiles {
+            archive,
+            data: Vec::new(),
+        }
+    };
+    let archive = files.archive;
+
     if options.list {
         let mut out = output(options)?;
         restore::write_listing(&mut out, &archive)?;
@@ -111,15 +155,7 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
 
     if options.connection.database.is_some() {
         let params = options.connection.resolve(|name| std::env::var(name).ok());
-        let mut client_options = ClientOptions::new(&params.user)
-            .with_host(&params.host)
-            .with_port(params.port)
-            .with_database(&params.database)
-            .with_application_name("pg_restore");
-        if let Some(password) = &params.password {
-            client_options = client_options.with_password(password);
-        }
-        let mut client = Client::connect(client_options)?;
+        let mut client = Client::connect(client_options(&params))?;
         restore::restore_through_client(&mut client, &archive, &settings)?;
         client.close()?;
     } else {
@@ -130,19 +166,37 @@ fn run(options: &RestoreOptions) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn read_input(options: &RestoreOptions) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn client_options(params: &ConnectionParams) -> ClientOptions {
+    let mut options = ClientOptions::new(&params.user)
+        .with_host(&params.host)
+        .with_port(params.port)
+        .with_database(&params.database)
+        .with_application_name("pg_restore");
+    if let Some(password) = &params.password {
+        options = options.with_password(password);
+    }
+    options
+}
+
+enum Input {
+    Bytes(Vec<u8>),
+    Directory(std::path::PathBuf),
+}
+
+fn read_input(options: &RestoreOptions) -> Result<Input, Box<dyn std::error::Error>> {
     match options.input.as_deref() {
         None => {
             let mut bytes = Vec::new();
             io::stdin().read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Ok(Input::Bytes(bytes))
         }
         Some(path) if path.as_os_str() == "-" => {
             let mut bytes = Vec::new();
             io::stdin().read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Ok(Input::Bytes(bytes))
         }
-        Some(path) => Ok(std::fs::read(path)?),
+        Some(path) if path.is_dir() => Ok(Input::Directory(path.to_path_buf())),
+        Some(path) => Ok(Input::Bytes(std::fs::read(path)?)),
     }
 }
 

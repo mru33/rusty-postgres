@@ -22,6 +22,16 @@
 //!   alternatives.
 //! * [`pg_regress`] - stateful schedule execution against one database, with
 //!   pg_regress-compatible psql invocations.
+//! * [`fuzz`] - a seeded grammar-aware SQL generator over a fixed fixture
+//!   schema.
+//! * [`minimize`] - statement/expression/clause reduction of a failing SQL
+//!   script guided by a predicate.
+//! * [`fuzz_driver`] - differential fuzz driver, failure recording and
+//!   replay.
+//! * [`isolation`] - `pg_isolation_regress` spec parsing, step logs and
+//!   upstream-compatible rendering.
+//! * [`isolation_runner`] - concurrent session execution, blocking detection
+//!   and capture/compare for isolation schedules.
 //! * [`cli`] - the hand-rolled argument parser used by `rusty_regress`.
 //!
 //! # Example
@@ -39,15 +49,22 @@
 //!     Invocation::Run(cli) => {
 //!         assert_eq!(cli.mode, Mode::Regression);
 //!     }
+//!     _ => {}
 //! }
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod cli;
 pub mod command;
 pub mod diff;
 pub mod expected;
+pub mod fuzz;
+pub mod fuzz_driver;
+pub mod isolation;
+pub mod isolation_runner;
+pub mod minimize;
 pub mod normalize;
 pub mod pg_regress;
 pub mod runner;

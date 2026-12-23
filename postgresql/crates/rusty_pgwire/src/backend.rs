@@ -3,6 +3,7 @@
 //! Every builder returns a complete message, including the tag byte and the
 //! length header, ready to be written to the socket.
 
+use crate::format::FormatCode;
 use crate::util::{frame, push_cstr};
 
 /// Description of one result column, used by [`row_description`].
@@ -39,6 +40,30 @@ impl FieldDescription {
             type_modifier: -1,
             format_code: 0,
         }
+    }
+
+    /// Creates a binary-format description for a column named `name`.
+    pub fn binary(name: impl Into<String>) -> Self {
+        Self::new(name).with_format(FormatCode::Binary)
+    }
+
+    /// Sets the column format code.
+    pub fn with_format(mut self, format: FormatCode) -> Self {
+        self.format_code = format.as_i16();
+        self
+    }
+
+    /// Sets the column type OID.
+    pub fn with_type_oid(mut self, type_oid: i32) -> Self {
+        self.type_oid = type_oid;
+        self
+    }
+
+    /// Sets the table OID and column attribute number.
+    pub fn with_table(mut self, table_oid: i32, column_attribute: i16) -> Self {
+        self.table_oid = table_oid;
+        self.column_attribute = column_attribute;
+        self
     }
 }
 
@@ -303,7 +328,7 @@ pub fn parameter_status(name: &str, value: &str) -> Vec<u8> {
     frame(b'S', &payload)
 }
 
-/// Builds `BackendKeyData` (`'K'`), used later for cancellation.
+/// Builds `BackendKeyData` (`'K'`), used for query cancellation.
 pub fn backend_key_data(process_id: i32, secret_key: i32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(8);
     payload.extend_from_slice(&process_id.to_be_bytes());
@@ -439,6 +464,24 @@ pub fn copy_in_response(format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
 /// `column_formats` holds one format code (`0` text, `1` binary) per column.
 pub fn copy_out_response(format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
     copy_response(b'H', format, column_formats)
+}
+
+/// Builds `CopyBothResponse` (`'W'`) for a bidirectional COPY operation such
+/// as WAL streaming.
+///
+/// `column_formats` holds one format code (`0` text, `1` binary) per column.
+pub fn copy_both_response(format: CopyFormat, column_formats: &[i16]) -> Vec<u8> {
+    copy_response(b'W', format, column_formats)
+}
+
+/// Builds a `CopyData` (`'d'`) message carrying one chunk of COPY payload.
+pub fn copy_data(data: &[u8]) -> Vec<u8> {
+    frame(b'd', data)
+}
+
+/// Builds a `CopyDone` (`'c'`) message.
+pub fn copy_done() -> Vec<u8> {
+    frame(b'c', &[])
 }
 
 #[cfg(test)]

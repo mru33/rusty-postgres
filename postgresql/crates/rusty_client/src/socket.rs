@@ -111,6 +111,19 @@ impl Connection {
         }
     }
 
+    /// Sets or clears non-blocking mode.
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> Result<(), ClientError> {
+        match self {
+            Self::Tcp(stream) => stream
+                .set_nonblocking(nonblocking)
+                .map_err(ClientError::from_io),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream
+                .set_nonblocking(nonblocking)
+                .map_err(ClientError::from_io),
+        }
+    }
+
     /// Half-closes the connection, ignoring errors.
     pub(crate) fn shutdown(&self) {
         match self {

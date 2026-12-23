@@ -29,8 +29,29 @@ pub const FSM_ENTRIES_PER_PAGE: usize = (PAGE_SIZE - FSM_HEADER_SIZE) / 2;
 #[derive(Debug)]
 pub struct FreeSpaceMap {
     entries: BTreeMap<u32, u16>,
+    categories: BTreeMap<u8, BTreeSet<u32>>,
     fork: RelationFile,
     dirty: BTreeSet<u32>,
+}
+
+/// Highest free-space category (a page in category `c` has at least `2^c`
+/// free bytes).
+const MAX_CATEGORY: u8 = 15;
+
+fn category(free: u16) -> u8 {
+    if free == 0 {
+        0
+    } else {
+        u8::try_from(15 - free.leading_zeros()).unwrap_or(MAX_CATEGORY)
+    }
+}
+
+fn minimum_category(min_bytes: usize) -> u8 {
+    match u16::try_from(min_bytes) {
+        Ok(min) if min <= 1 => 0,
+        Ok(min) => u8::try_from(16 - (min - 1).leading_zeros()).unwrap_or(MAX_CATEGORY),
+        Err(_) => MAX_CATEGORY,
+    }
 }
 
 impl FreeSpaceMap {
@@ -42,6 +63,7 @@ impl FreeSpaceMap {
     pub fn create(path: impl AsRef<Path>) -> Result<Self, HeapError> {
         Ok(Self {
             entries: BTreeMap::new(),
+            categories: BTreeMap::new(),
             fork: RelationFile::create(path)?,
             dirty: BTreeSet::new(),
         })
@@ -68,6 +90,7 @@ impl FreeSpaceMap {
         };
         let mut map = Self {
             entries: BTreeMap::new(),
+            categories: BTreeMap::new(),
             fork,
             dirty: BTreeSet::new(),
         };
@@ -89,7 +112,7 @@ impl FreeSpaceMap {
                         .and_then(|base| base.checked_add(slot as u32))
                     && block < heap_blocks
                 {
-                    map.entries.insert(block, free);
+                    map.track(block, free);
                 }
             }
         }
@@ -103,14 +126,55 @@ impl FreeSpaceMap {
     }
 
     /// Records the free space of `block`.
+    ///
+    /// A free space of zero removes the block from the searchable map while
+    /// still scheduling its zero entry to be written to the fork.
     pub fn set(&mut self, block: u32, free: u16) {
-        self.entries.insert(block, free);
+        if let Some(old) = self.entries.remove(&block) {
+            if let Some(blocks) = self.categories.get_mut(&category(old)) {
+                blocks.remove(&block);
+                if blocks.is_empty() {
+                    self.categories.remove(&category(old));
+                }
+            }
+        }
+        if free != 0 {
+            self.track(block, free);
+        }
         self.dirty.insert(block);
+    }
+
+    fn track(&mut self, block: u32, free: u16) {
+        self.entries.insert(block, free);
+        self.categories
+            .entry(category(free))
+            .or_default()
+            .insert(block);
     }
 
     /// Forgets `block`, clearing its entry on the next flush.
     pub fn remove(&mut self, block: u32) {
         self.set(block, 0);
+    }
+
+    /// Returns the first block with at least `min_bytes` free space.
+    ///
+    /// The search starts at the smallest free-space category that can satisfy
+    /// the request and falls back on an exact check inside each category.
+    #[must_use]
+    pub fn find_page(&self, min_bytes: usize) -> Option<u32> {
+        let needed = u16::try_from(min_bytes).unwrap_or(u16::MAX);
+        for level in minimum_category(min_bytes)..=MAX_CATEGORY {
+            let Some(blocks) = self.categories.get(&level) else {
+                continue;
+            };
+            for &block in blocks {
+                if self.entries.get(&block).copied().unwrap_or(0) >= needed {
+                    return Some(block);
+                }
+            }
+        }
+        None
     }
 
     /// Returns the first block (in block order) with at least `needed` free
@@ -124,7 +188,7 @@ impl FreeSpaceMap {
             .map(|(&block, _)| block)
     }
 
-    /// Number of tracked blocks, including blocks recorded as full.
+    /// Number of tracked blocks with free space.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -294,5 +358,22 @@ mod tests {
         assert!(fsm.is_empty());
         fsm.flush().unwrap();
         assert_eq!(fsm.fork.nblocks().unwrap(), 0);
+    }
+
+    #[test]
+    fn find_page_searches_categories() {
+        let dir = TempDir::new("fsm_category");
+        let mut fsm = FreeSpaceMap::create(dir.join("rel.fsm")).unwrap();
+        fsm.set(0, 10);
+        fsm.set(1, 100);
+        fsm.set(2, 1000);
+        assert_eq!(fsm.find_page(1), Some(0));
+        assert_eq!(fsm.find_page(50), Some(1));
+        assert_eq!(fsm.find_page(101), Some(2));
+        assert_eq!(fsm.find_page(1001), None);
+        fsm.set(1, 4);
+        assert_eq!(fsm.find_page(50), Some(2));
+        fsm.remove(2);
+        assert_eq!(fsm.find_page(500), None);
     }
 }

@@ -38,6 +38,19 @@ impl ConstraintKind {
     pub const fn has_index(self) -> bool {
         matches!(self, Self::Unique | Self::PrimaryKey | Self::Exclusion)
     }
+
+    /// Parses a `pg_constraint.contype` code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'c' => Some(Self::Check),
+            'n' => Some(Self::NotNull),
+            'u' => Some(Self::Unique),
+            'p' => Some(Self::PrimaryKey),
+            'f' => Some(Self::ForeignKey),
+            'x' => Some(Self::Exclusion),
+            _ => None,
+        }
+    }
 }
 
 /// A table or domain constraint (`pg_constraint`).

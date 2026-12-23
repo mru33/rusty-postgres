@@ -1,5 +1,6 @@
 //! Database entries, the in-memory form of `pg_database` rows.
 
+use crate::acl::Acl;
 use crate::error::CatalogError;
 use crate::name::Ident;
 use crate::oid::Oid;
@@ -23,6 +24,8 @@ pub struct DatabaseEntry {
     /// Whether the database can be used as a `CREATE DATABASE` template
     /// (`datistemplate`).
     pub is_template: bool,
+    /// The database ACL (`pg_database.datacl`); empty means owner-only.
+    pub acl: Acl,
 }
 
 impl DatabaseEntry {
@@ -41,6 +44,7 @@ impl DatabaseEntry {
             encoding: ENCODING_UTF8,
             allow_connections: true,
             is_template: false,
+            acl: Acl::default(),
         })
     }
 
@@ -53,6 +57,12 @@ impl DatabaseEntry {
     /// Disallows new connections, as `template0` does.
     pub fn without_connections(mut self) -> Self {
         self.allow_connections = false;
+        self
+    }
+
+    /// Sets the database ACL.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = acl;
         self
     }
 }

@@ -1,5 +1,28 @@
 //! Abstract syntax tree produced by the parser.
 
+use crate::unicode::Property;
+
+/// Zero-width assertions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssertKind {
+    /// `^` without newline-sensitive matching.
+    Start,
+    /// `$` without newline-sensitive matching.
+    End,
+    /// `^` with newline-sensitive matching.
+    LineStart,
+    /// `$` with newline-sensitive matching.
+    LineEnd,
+    /// `\b` or `\y`.
+    WordBoundary,
+    /// `\B` or `\Y`.
+    NotWordBoundary,
+    /// `\m`: start of a word.
+    WordStart,
+    /// `\M`: end of a word.
+    WordEnd,
+}
+
 /// A parsed regular expression.
 #[derive(Debug, Clone)]
 pub(crate) enum Ast {
@@ -12,8 +35,11 @@ pub(crate) enum Ast {
         /// Whether matching should ignore case.
         case_insensitive: bool,
     },
-    /// `.`: any single character.
-    Any,
+    /// `.`: any single character, optionally excluding newline.
+    Any {
+        /// Whether newline is matched.
+        match_newline: bool,
+    },
     /// A bracket expression.
     Class {
         /// The class to match.
@@ -21,12 +47,8 @@ pub(crate) enum Ast {
         /// Whether matching should ignore case.
         case_insensitive: bool,
     },
-    /// `^`: start of the haystack.
-    Start,
-    /// `$`: end of the haystack.
-    End,
-    /// `\b` (true) or `\B` (false).
-    WordBoundary(bool),
+    /// A zero-width assertion.
+    Assert(AssertKind),
     /// A capturing group (`index` is `Some`) or a plain group.
     Group {
         /// Capture group number, or `None` for a non-capturing group.
@@ -53,18 +75,9 @@ pub(crate) enum Ast {
     Backref(u32),
 }
 
-/// A bracket expression such as `[a-z_]` or `[^[:digit:]]`.
+/// A bracket expression, evaluated as a set expression over code points.
 #[derive(Debug, Clone)]
-pub(crate) struct CharClass {
-    /// Whether the whole set is complemented.
-    pub(crate) negated: bool,
-    /// The members of the set.
-    pub(crate) items: Vec<ClassItem>,
-}
-
-/// One member of a [`CharClass`].
-#[derive(Debug, Clone)]
-pub(crate) enum ClassItem {
+pub(crate) enum CharClass {
     /// An inclusive character range.
     Range(char, char),
     /// A named class, optionally complemented.
@@ -74,6 +87,23 @@ pub(crate) enum ClassItem {
         /// Whether the class is complemented.
         negated: bool,
     },
+    /// A Unicode property, optionally complemented.
+    Property {
+        /// The property.
+        property: Property,
+        /// Whether the property is complemented.
+        negated: bool,
+    },
+    /// The union of several sets.
+    Union(Vec<CharClass>),
+    /// The intersection of two sets.
+    Intersection(Box<CharClass>, Box<CharClass>),
+    /// The difference of two sets.
+    Difference(Box<CharClass>, Box<CharClass>),
+    /// The symmetric difference of two sets.
+    SymmetricDifference(Box<CharClass>, Box<CharClass>),
+    /// The complement of a set.
+    Complement(Box<CharClass>),
 }
 
 /// Named character classes.
@@ -149,34 +179,44 @@ impl PosixClass {
 }
 
 impl CharClass {
-    /// Test a character against the members, ignoring the outer negation.
-    fn matches_positive(&self, c: char) -> bool {
-        self.items.iter().any(|item| match item {
-            ClassItem::Range(start, end) => *start <= c && c <= *end,
-            ClassItem::Posix { class, negated } => class.matches(c) != *negated,
-        })
+    /// Test a character against the set, optionally folding case at the
+    /// leaves so that complements remain correct.
+    pub(crate) fn matches_with(&self, c: char, case_insensitive: bool) -> bool {
+        match self {
+            Self::Range(start, end) => {
+                if case_insensitive {
+                    case_variants(c).any(|variant| *start <= variant && variant <= *end)
+                } else {
+                    *start <= c && c <= *end
+                }
+            }
+            Self::Posix { class, negated } => class.matches(c) != *negated,
+            Self::Property { property, negated } => property.matches(c) != *negated,
+            Self::Union(items) => items
+                .iter()
+                .any(|item| item.matches_with(c, case_insensitive)),
+            Self::Intersection(left, right) => {
+                left.matches_with(c, case_insensitive) && right.matches_with(c, case_insensitive)
+            }
+            Self::Difference(left, right) => {
+                left.matches_with(c, case_insensitive) && !right.matches_with(c, case_insensitive)
+            }
+            Self::SymmetricDifference(left, right) => {
+                left.matches_with(c, case_insensitive) != right.matches_with(c, case_insensitive)
+            }
+            Self::Complement(inner) => !inner.matches_with(c, case_insensitive),
+        }
     }
+}
 
-    /// Test a character against the class, honouring the outer negation.
-    pub(crate) fn matches(&self, c: char) -> bool {
-        self.matches_positive(c) != self.negated
-    }
+/// The character itself plus its simple case mappings.
+fn case_variants(c: char) -> impl Iterator<Item = char> {
+    std::iter::once(c)
+        .chain(c.to_lowercase())
+        .chain(c.to_uppercase())
 }
 
 /// Compare two characters for equality, folding case.
 pub(crate) fn case_eq(a: char, b: char) -> bool {
     a == b || a.to_lowercase().eq(b.to_lowercase())
-}
-
-/// Test a character against a class while ignoring case.
-pub(crate) fn class_matches_ci(class: &CharClass, c: char) -> bool {
-    let mut hit = class.matches_positive(c);
-    if !hit {
-        hit = c
-            .to_lowercase()
-            .any(|lower| lower != c && class.matches_positive(lower))
-            || c.to_uppercase()
-                .any(|upper| upper != c && class.matches_positive(upper));
-    }
-    hit != class.negated
 }

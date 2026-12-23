@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
+use rusty_types::{Money, Xml};
 
 /// A process-unique temporary directory removed on drop.
 #[derive(Debug)]
@@ -203,6 +204,43 @@ fn encode_datum(value: &Datum, out: &mut Vec<u8>) {
                 encode_datum(value, out);
             }
         }
+        Datum::Uuid(value) => {
+            out.push(18);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::Inet(value) => {
+            out.push(19);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::Cidr(value) => {
+            out.push(20);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::MacAddr(value) => {
+            out.push(21);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::Oid(value) => {
+            out.push(23);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Datum::TsVector(value) => {
+            out.push(24);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::TsQuery(value) => {
+            out.push(25);
+            encode_text(&value.to_string(), out);
+        }
+        Datum::Money(value) => {
+            out.push(26);
+            out.extend_from_slice(&value.cents().to_le_bytes());
+        }
+        Datum::Xml(value) => {
+            out.push(27);
+            encode_text(value.as_str(), out);
+        }
+        Datum::Range(_) | Datum::Multirange(_) => out.push(22),
     }
 }
 
@@ -245,6 +283,21 @@ fn decode_datum(cursor: &mut Cursor<&[u8]>) -> io::Result<Datum> {
                 values.push(decode_datum(cursor)?);
             }
             Datum::Array(values)
+        }
+        18 => Datum::Uuid(read_text(cursor)?.parse().map_err(invalid)?),
+        19 => Datum::Inet(read_text(cursor)?.parse().map_err(invalid)?),
+        20 => Datum::Cidr(read_text(cursor)?.parse().map_err(invalid)?),
+        21 => Datum::MacAddr(read_text(cursor)?.parse().map_err(invalid)?),
+        23 => Datum::Oid(u32::from_le_bytes(read_array(cursor)?)),
+        24 => Datum::TsVector(read_text(cursor)?.parse().map_err(invalid)?),
+        25 => Datum::TsQuery(read_text(cursor)?.parse().map_err(invalid)?),
+        26 => Datum::Money(Money::from_cents(i64::from_le_bytes(read_array(cursor)?))),
+        27 => Datum::Xml(Xml::parse(&read_text(cursor)?).map_err(invalid)?),
+        22 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "range and multirange values cannot be spilled",
+            ));
         }
         other => {
             return Err(io::Error::new(

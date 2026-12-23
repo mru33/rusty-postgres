@@ -13,16 +13,29 @@
 //!   command id is older than the snapshot's `curcid`;
 //! * a tuple deleted by the current transaction is invisible only when the
 //!   deleting command is older than `curcid`.
+//!
+//! When `xmax` is a multixact, [`HeapTupleHeader::visibility_with_multixact`]
+//! looks up its members: pure lockers never hide a tuple, while an update or
+//! delete member decides visibility by its commit status.
 
+use std::cell::Cell;
 use std::fmt;
 
 use crate::clog::{Clog, TransactionStatus};
+use crate::multixact::{MultiXactId, MultiXactStore};
 use crate::snapshot::Snapshot;
 use crate::xid::{CommandId, TransactionId};
 
 /// Bit flags describing what a tuple header carries.
+///
+/// The low bits are structural flags. The hint bits
+/// ([`InfoMask::XMIN_COMMITTED`] and friends) are a best-effort cache of commit
+/// log answers: they are set when visibility consults the clog, are not
+/// WAL-logged, and may be lost when the tuple is not written back. Correctness
+/// never depends on them, because a hint is only trusted when the snapshot
+/// proves the transaction already finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct InfoMask(u8);
+pub struct InfoMask(u16);
 
 impl InfoMask {
     /// No flags set.
@@ -31,20 +44,37 @@ impl InfoMask {
     pub const HAS_XMAX: Self = Self(1 << 0);
     /// The tuple was superseded by an update.
     pub const UPDATED: Self = Self(1 << 1);
+    /// The same bit as [`InfoMask::UPDATED`], named after PostgreSQL's
+    /// `HEAP_XMAX_IS_UPDATED` test for multixact members.
+    pub const IS_UPDATED: Self = Self::UPDATED;
     /// The tuple was deleted.
     pub const DELETED: Self = Self(1 << 2);
     /// The inserting transaction is frozen.
     pub const FROZEN: Self = Self(1 << 3);
+    /// `xmax` is a multixact id rather than a transaction id.
+    pub const IS_MULTI: Self = Self(1 << 4);
+    /// The multixact contains at least one shared locker.
+    pub const IS_SHARED: Self = Self(1 << 5);
+    /// The multixact contains at least one key-share locker.
+    pub const IS_KEYSHARE: Self = Self(1 << 6);
+    /// Hint: `xmin` is known to have committed.
+    pub const XMIN_COMMITTED: Self = Self(1 << 7);
+    /// Hint: `xmin` is known to have aborted.
+    pub const XMIN_ABORTED: Self = Self(1 << 8);
+    /// Hint: `xmax` is known to have committed.
+    pub const XMAX_COMMITTED: Self = Self(1 << 9);
+    /// Hint: `xmax` is known to have aborted.
+    pub const XMAX_ABORTED: Self = Self(1 << 10);
 
     /// Builds a mask from raw bits.
     #[must_use]
-    pub const fn from_bits(bits: u8) -> Self {
+    pub const fn from_bits(bits: u16) -> Self {
         Self(bits)
     }
 
     /// Returns the raw bits.
     #[must_use]
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
@@ -97,58 +127,33 @@ pub enum Visibility {
     InProgress,
 }
 
-/// A multi-transaction id.
-///
-/// Multixacts (several transactions locking or updating one tuple) are not
-/// implemented yet; this type only reserves the API. Every operation that
-/// would need real multixact data returns [`crate::MvccError::Unsupported`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct MultiXactId(u32);
-
-impl MultiXactId {
-    /// The invalid multixact id (0).
-    pub const INVALID: Self = Self(0);
-
-    /// Builds a multixact id from its raw representation.
-    #[must_use]
-    pub const fn from_u32(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the raw 32-bit representation.
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the transaction members of this multixact.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`crate::MvccError::Unsupported`]: multixact storage is
-    /// not implemented.
-    pub fn members(self) -> Result<Vec<TransactionId>, crate::MvccError> {
-        Err(crate::MvccError::Unsupported(format!(
-            "multixact {} membership",
-            self.0
-        )))
-    }
-}
-
-impl fmt::Display for MultiXactId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Xmax {
+    None,
+    Xid(TransactionId),
+    Multi(MultiXactId),
 }
 
 /// Header fields of one heap tuple that MVCC cares about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HeapTupleHeader {
     xmin: TransactionId,
-    xmax: TransactionId,
+    xmax: Xmax,
     cid: CommandId,
     infomask: InfoMask,
+    hints: Cell<InfoMask>,
 }
+
+impl PartialEq for HeapTupleHeader {
+    fn eq(&self, other: &Self) -> bool {
+        self.xmin == other.xmin
+            && self.xmax == other.xmax
+            && self.cid == other.cid
+            && self.infomask == other.infomask
+    }
+}
+
+impl Eq for HeapTupleHeader {}
 
 impl HeapTupleHeader {
     /// Creates the header of a freshly inserted tuple.
@@ -156,9 +161,10 @@ impl HeapTupleHeader {
     pub fn new(xmin: TransactionId, cid: CommandId) -> Self {
         Self {
             xmin,
-            xmax: TransactionId::INVALID,
+            xmax: Xmax::None,
             cid,
             infomask: InfoMask::EMPTY,
+            hints: Cell::new(InfoMask::EMPTY),
         }
     }
 
@@ -168,10 +174,23 @@ impl HeapTupleHeader {
         self.xmin
     }
 
-    /// Returns the deleting/updating transaction id.
+    /// Returns the deleting/updating transaction id, or
+    /// [`TransactionId::INVALID`] when `xmax` is absent or a multixact.
     #[must_use]
     pub fn xmax(&self) -> TransactionId {
-        self.xmax
+        match self.xmax {
+            Xmax::Xid(xid) => xid,
+            Xmax::None | Xmax::Multi(_) => TransactionId::INVALID,
+        }
+    }
+
+    /// Returns the multixact id when `xmax` is a multixact.
+    #[must_use]
+    pub fn xmax_multi(&self) -> Option<MultiXactId> {
+        match self.xmax {
+            Xmax::Multi(mxid) => Some(mxid),
+            Xmax::None | Xmax::Xid(_) => None,
+        }
     }
 
     /// Returns the command id of the last change.
@@ -184,6 +203,12 @@ impl HeapTupleHeader {
     #[must_use]
     pub fn infomask(&self) -> InfoMask {
         self.infomask
+    }
+
+    /// Returns the hint bits currently cached on this header.
+    #[must_use]
+    pub fn hints(&self) -> InfoMask {
+        self.hints.get()
     }
 
     /// Returns `true` when `xmax` is valid.
@@ -210,39 +235,85 @@ impl HeapTupleHeader {
         self.infomask.contains(InfoMask::FROZEN)
     }
 
+    /// Returns `true` when `xmax` is a multixact.
+    #[must_use]
+    pub fn is_multi(&self) -> bool {
+        self.infomask.contains(InfoMask::IS_MULTI)
+    }
+
     /// Marks the tuple as updated by `xmax` in command `cid`.
     pub fn mark_updated(&mut self, xmax: TransactionId, cid: CommandId) {
-        self.xmax = xmax;
+        self.xmax = Xmax::Xid(xmax);
         self.cid = cid;
         self.infomask.insert(InfoMask::HAS_XMAX | InfoMask::UPDATED);
+        self.clear_xmax_hints();
     }
 
     /// Marks the tuple as deleted by `xmax` in command `cid`.
     pub fn mark_deleted(&mut self, xmax: TransactionId, cid: CommandId) {
-        self.xmax = xmax;
+        self.xmax = Xmax::Xid(xmax);
         self.cid = cid;
         self.infomask.insert(InfoMask::HAS_XMAX | InfoMask::DELETED);
+        self.clear_xmax_hints();
+    }
+
+    /// Records a multixact in `xmax` with the lock/update flags that describe
+    /// its members.
+    pub fn mark_multixact(&mut self, mxid: MultiXactId, cid: CommandId, flags: InfoMask) {
+        self.xmax = Xmax::Multi(mxid);
+        self.cid = cid;
+        self.infomask
+            .insert(InfoMask::HAS_XMAX | InfoMask::IS_MULTI | flags);
+        self.clear_xmax_hints();
     }
 
     /// Marks the inserting transaction as frozen.
-    ///
-    /// A frozen tuple is visible regardless of the commit log, which is what
-    /// lets vacuum discard the old transaction status.
     pub fn mark_frozen(&mut self) {
         self.infomask.insert(InfoMask::FROZEN);
     }
 
-    /// Computes visibility against `snapshot` and `clog`.
+    fn clear_xmax_hints(&self) {
+        let mut hints = self.hints.get();
+        hints.remove(InfoMask::XMAX_COMMITTED | InfoMask::XMAX_ABORTED);
+        self.hints.set(hints);
+    }
+
+    /// Computes visibility against `snapshot` and `clog` without multixact
+    /// data.
     ///
-    /// `current_xid` is the xid of the transaction doing the lookup (or
-    /// [`TransactionId::INVALID`] outside a transaction); it selects the
-    /// "own transaction" rules. Subtransaction ids should be resolved to the
-    /// caller's own xid set by the caller when needed.
+    /// A tuple whose `xmax` is a multixact reports
+    /// [`Visibility::InProgress`] because its members cannot be resolved.
     #[must_use]
     pub fn visibility(
         &self,
         snapshot: &Snapshot,
         clog: &Clog,
+        current_xid: TransactionId,
+    ) -> Visibility {
+        self.visibility_inner(snapshot, clog, None, current_xid)
+    }
+
+    /// Computes visibility against `snapshot`, `clog` and a multixact store.
+    ///
+    /// `current_xid` is the xid of the transaction doing the lookup (or
+    /// [`TransactionId::INVALID`] outside a transaction); it selects the
+    /// "own transaction" rules.
+    #[must_use]
+    pub fn visibility_with_multixact(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        multixact: &MultiXactStore,
+        current_xid: TransactionId,
+    ) -> Visibility {
+        self.visibility_inner(snapshot, clog, Some(multixact), current_xid)
+    }
+
+    fn visibility_inner(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        multixact: Option<&MultiXactStore>,
         current_xid: TransactionId,
     ) -> Visibility {
         // Check the inserting transaction first.
@@ -253,10 +324,20 @@ impl HeapTupleHeader {
             if snapshot.takes_effect_after(self.cid) {
                 return Visibility::NotVisible;
             }
+        } else if let Some(status) = self.xmin_hint(snapshot) {
+            match status {
+                TransactionStatus::Committed => {}
+                TransactionStatus::Aborted => return Visibility::NotVisible,
+                TransactionStatus::InProgress | TransactionStatus::SubCommitted => {
+                    return Visibility::InProgress;
+                }
+            }
         } else if snapshot.xid_in_progress(self.xmin) {
             return Visibility::InProgress;
         } else {
-            match clog.get_status(self.xmin) {
+            let status = clog.get_status(self.xmin);
+            self.set_xmin_hint(status);
+            match status {
                 TransactionStatus::Committed => {}
                 TransactionStatus::Aborted => return Visibility::NotVisible,
                 TransactionStatus::InProgress | TransactionStatus::SubCommitted => {
@@ -269,7 +350,23 @@ impl HeapTupleHeader {
         if !self.has_xmax() {
             return Visibility::Visible;
         }
-        if self.xmax == current_xid {
+        match self.xmax {
+            Xmax::None => Visibility::Visible,
+            Xmax::Xid(xmax) => self.xmax_visibility(snapshot, clog, xmax, current_xid),
+            Xmax::Multi(mxid) => {
+                self.multixact_visibility(snapshot, clog, multixact, mxid, current_xid)
+            }
+        }
+    }
+
+    fn xmax_visibility(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        xmax: TransactionId,
+        current_xid: TransactionId,
+    ) -> Visibility {
+        if xmax == current_xid {
             // Deleted/updated by this transaction: effective only for earlier
             // commands.
             return if snapshot.takes_effect_after(self.cid) {
@@ -278,24 +375,120 @@ impl HeapTupleHeader {
                 Visibility::NotVisible
             };
         }
-        if snapshot.xid_in_progress(self.xmax) {
+        if let Some(status) = self.xmax_hint(snapshot) {
+            return match status {
+                TransactionStatus::Committed => Visibility::NotVisible,
+                TransactionStatus::Aborted
+                | TransactionStatus::InProgress
+                | TransactionStatus::SubCommitted => Visibility::Visible,
+            };
+        }
+        if snapshot.xid_in_progress(xmax) {
             // The deleting transaction has not finished: the tuple stays
             // visible to this snapshot.
             return Visibility::Visible;
         }
-        match clog.get_status(self.xmax) {
+        let status = clog.get_status(xmax);
+        self.set_xmax_hint(status);
+        match status {
             TransactionStatus::Committed => Visibility::NotVisible,
             TransactionStatus::Aborted
             | TransactionStatus::InProgress
             | TransactionStatus::SubCommitted => Visibility::Visible,
         }
     }
+
+    fn hint_status(&self, committed: InfoMask, aborted: InfoMask) -> Option<TransactionStatus> {
+        let hints = self.hints.get();
+        match (hints.contains(committed), hints.contains(aborted)) {
+            (true, false) => Some(TransactionStatus::Committed),
+            (false, true) => Some(TransactionStatus::Aborted),
+            _ => None,
+        }
+    }
+
+    fn xmin_hint(&self, snapshot: &Snapshot) -> Option<TransactionStatus> {
+        if snapshot.xid_in_progress(self.xmin) {
+            return None;
+        }
+        self.hint_status(InfoMask::XMIN_COMMITTED, InfoMask::XMIN_ABORTED)
+    }
+
+    fn xmax_hint(&self, snapshot: &Snapshot) -> Option<TransactionStatus> {
+        let xmax = self.xmax();
+        if self.is_multi() || snapshot.xid_in_progress(xmax) {
+            return None;
+        }
+        self.hint_status(InfoMask::XMAX_COMMITTED, InfoMask::XMAX_ABORTED)
+    }
+
+    fn set_xmin_hint(&self, status: TransactionStatus) {
+        let bit = match status {
+            TransactionStatus::Committed => InfoMask::XMIN_COMMITTED,
+            TransactionStatus::Aborted => InfoMask::XMIN_ABORTED,
+            _ => return,
+        };
+        self.hints.set(self.hints.get() | bit);
+    }
+
+    fn set_xmax_hint(&self, status: TransactionStatus) {
+        let bit = match status {
+            TransactionStatus::Committed => InfoMask::XMAX_COMMITTED,
+            TransactionStatus::Aborted => InfoMask::XMAX_ABORTED,
+            _ => return,
+        };
+        self.hints.set(self.hints.get() | bit);
+    }
+
+    fn multixact_visibility(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        multixact: Option<&MultiXactStore>,
+        mxid: MultiXactId,
+        current_xid: TransactionId,
+    ) -> Visibility {
+        let Some(store) = multixact else {
+            return Visibility::InProgress;
+        };
+        let Some(members) = store.members(mxid) else {
+            return Visibility::InProgress;
+        };
+
+        // Pure lockers never make a tuple invisible.
+        let updater = members.iter().find(|member| member.status.is_update());
+        if !self.infomask.contains(InfoMask::IS_UPDATED) && updater.is_none() {
+            return Visibility::Visible;
+        }
+        let Some(updater) = updater else {
+            return Visibility::InProgress;
+        };
+
+        if updater.xid == current_xid {
+            return if snapshot.takes_effect_after(self.cid) {
+                Visibility::Visible
+            } else {
+                Visibility::NotVisible
+            };
+        }
+        if snapshot.xid_in_progress(updater.xid) {
+            return Visibility::InProgress;
+        }
+        match clog.get_status(updater.xid) {
+            TransactionStatus::Committed => Visibility::NotVisible,
+            TransactionStatus::Aborted => Visibility::Visible,
+            TransactionStatus::InProgress | TransactionStatus::SubCommitted => {
+                Visibility::InProgress
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HeapTupleHeader, InfoMask, MultiXactId, Visibility};
+    use super::{HeapTupleHeader, InfoMask, Visibility};
     use crate::clog::{Clog, TransactionStatus};
+    use crate::multixact::{MultiXactId, MultiXactMember, MultiXactStatus, MultiXactStore};
     use crate::snapshot::Snapshot;
     use crate::xid::{CommandId, TransactionId};
 
@@ -317,6 +510,12 @@ mod tests {
             clog.set_status(xid(raw), status).unwrap();
         }
         clog
+    }
+
+    fn multi_store(members: &[MultiXactMember]) -> (MultiXactStore, super::MultiXactId) {
+        let mut store = MultiXactStore::in_memory();
+        let id = store.create(members).unwrap();
+        (store, id)
     }
 
     #[test]
@@ -353,7 +552,6 @@ mod tests {
     fn insert_by_future_transaction_is_in_progress() {
         let clog = clog_with(&[(150, TransactionStatus::Committed)]);
         let tuple = HeapTupleHeader::new(xid(150), cid(0));
-        // xmax is 100, so xid 150 is "not started" for this snapshot.
         assert_eq!(
             tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
             Visibility::InProgress
@@ -367,8 +565,7 @@ mod tests {
         let tuple = HeapTupleHeader::new(xid(10), cid(0));
         assert_eq!(
             tuple.visibility(&snap, &clog, TransactionId::INVALID),
-            Visibility::InProgress,
-            "the snapshot remembers it was running even though it committed later"
+            Visibility::InProgress
         );
     }
 
@@ -438,13 +635,11 @@ mod tests {
         tuple.mark_deleted(current, cid(2));
         assert_eq!(
             tuple.visibility(&snapshot(2), &clog, current),
-            Visibility::Visible,
-            "the deletion command is still running"
+            Visibility::Visible
         );
         assert_eq!(
             tuple.visibility(&snapshot(3), &clog, current),
-            Visibility::NotVisible,
-            "the deletion command already ran"
+            Visibility::NotVisible
         );
     }
 
@@ -497,10 +692,102 @@ mod tests {
     }
 
     #[test]
+    fn hint_bits_are_set_and_reused() {
+        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let tuple = HeapTupleHeader::new(xid(10), cid(0));
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::Visible
+        );
+        assert!(tuple.hints().contains(InfoMask::XMIN_COMMITTED));
+
+        // A contradictory clog answer must not override the cached hint.
+        clog.set_status(xid(10), TransactionStatus::Aborted)
+            .unwrap();
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn aborted_hint_is_set_and_reused() {
+        let mut clog = clog_with(&[(10, TransactionStatus::Aborted)]);
+        let tuple = HeapTupleHeader::new(xid(10), cid(0));
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::NotVisible
+        );
+        assert!(tuple.hints().contains(InfoMask::XMIN_ABORTED));
+
+        clog.set_status(xid(10), TransactionStatus::Committed)
+            .unwrap();
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::NotVisible
+        );
+    }
+
+    #[test]
+    fn stale_hint_never_overrides_an_in_progress_snapshot() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let tuple = HeapTupleHeader::new(xid(10), cid(0));
+        let finished = Snapshot::new(xid(5), xid(100), vec![], cid(0));
+        assert_eq!(
+            tuple.visibility(&finished, &clog, TransactionId::INVALID),
+            Visibility::Visible
+        );
+        assert!(tuple.hints().contains(InfoMask::XMIN_COMMITTED));
+
+        let running = Snapshot::new(xid(5), xid(100), vec![xid(10)], cid(0));
+        assert_eq!(
+            tuple.visibility(&running, &clog, TransactionId::INVALID),
+            Visibility::InProgress,
+            "the snapshot remembers xid 10 as running"
+        );
+    }
+
+    #[test]
+    fn hint_is_not_trusted_for_an_xid_at_or_above_xmax() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let tuple = HeapTupleHeader::new(xid(10), cid(0));
+        let started_before = Snapshot::new(xid(5), xid(100), vec![], cid(0));
+        assert_eq!(
+            tuple.visibility(&started_before, &clog, TransactionId::INVALID),
+            Visibility::Visible
+        );
+        let taken_earlier = Snapshot::new(xid(5), xid(10), vec![], cid(0));
+        assert_eq!(
+            tuple.visibility(&taken_earlier, &clog, TransactionId::INVALID),
+            Visibility::InProgress
+        );
+    }
+
+    #[test]
+    fn xmax_hints_are_set_and_cleared_when_xmax_changes() {
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (20, TransactionStatus::Committed),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_deleted(xid(20), cid(1));
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::NotVisible
+        );
+        assert!(tuple.hints().contains(InfoMask::XMAX_COMMITTED));
+
+        tuple.mark_updated(xid(21), cid(2));
+        assert!(!tuple.hints().contains(InfoMask::XMAX_COMMITTED));
+        assert!(!tuple.hints().contains(InfoMask::XMAX_ABORTED));
+    }
+
+    #[test]
     fn infomask_flags_compose() {
         let mask = InfoMask::HAS_XMAX | InfoMask::UPDATED;
         assert!(mask.contains(InfoMask::HAS_XMAX));
         assert!(mask.contains(InfoMask::HAS_XMAX | InfoMask::UPDATED));
+        assert!(mask.contains(InfoMask::IS_UPDATED));
         assert!(!mask.contains(InfoMask::DELETED));
         assert_eq!(mask.bits(), 0b011);
         let mut mask = mask;
@@ -512,14 +799,145 @@ mod tests {
     }
 
     #[test]
-    fn multixact_paths_are_unsupported() {
-        let multi = MultiXactId::from_u32(7);
-        assert_eq!(multi.as_u32(), 7);
-        assert_eq!(MultiXactId::INVALID.as_u32(), 0);
-        assert_eq!(multi.to_string(), "7");
-        assert!(matches!(
-            multi.members(),
-            Err(crate::MvccError::Unsupported(_))
-        ));
+    fn multixact_shared_locks_only_keep_tuple_visible() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::Share),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED);
+        assert!(tuple.is_multi());
+        assert_eq!(tuple.xmax_multi(), Some(mxid));
+        assert_eq!(tuple.xmax(), TransactionId::INVALID);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn multixact_keyshare_locks_only_keep_tuple_visible() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let (store, mxid) =
+            multi_store(&[MultiXactMember::new(xid(20), MultiXactStatus::KeyShare)]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_KEYSHARE);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn multixact_combined_shared_and_keyshare_locks_keep_tuple_visible() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::KeyShare),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED | InfoMask::IS_KEYSHARE);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn multixact_committed_update_hides_tuple() {
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (20, TransactionStatus::Committed),
+            (21, TransactionStatus::Committed),
+        ]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::Update),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED | InfoMask::IS_UPDATED);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::NotVisible
+        );
+    }
+
+    #[test]
+    fn multixact_aborted_update_keeps_tuple_visible() {
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (20, TransactionStatus::Committed),
+            (21, TransactionStatus::Aborted),
+        ]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::Update),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED | InfoMask::IS_UPDATED);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn multixact_in_progress_update_is_in_progress() {
+        let clog = clog_with(&[
+            (10, TransactionStatus::Committed),
+            (20, TransactionStatus::Committed),
+        ]);
+        let (store, mxid) = multi_store(&[
+            MultiXactMember::new(xid(20), MultiXactStatus::Share),
+            MultiXactMember::new(xid(21), MultiXactStatus::Update),
+        ]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED | InfoMask::IS_UPDATED);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::InProgress
+        );
+    }
+
+    #[test]
+    fn multixact_own_update_obeys_command_boundary() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let current = xid(20);
+        let (store, mxid) = multi_store(&[MultiXactMember::new(current, MultiXactStatus::Update)]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(2), InfoMask::IS_UPDATED);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(2), &clog, &store, current),
+            Visibility::Visible
+        );
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(3), &clog, &store, current),
+            Visibility::NotVisible
+        );
+    }
+
+    #[test]
+    fn multixact_without_store_is_in_progress() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let (_, mxid) = multi_store(&[MultiXactMember::new(xid(20), MultiXactStatus::Share)]);
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(mxid, cid(1), InfoMask::IS_SHARED);
+        assert_eq!(
+            tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
+            Visibility::InProgress
+        );
+    }
+
+    #[test]
+    fn multixact_missing_members_is_in_progress() {
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let store = MultiXactStore::in_memory();
+        let mut tuple = HeapTupleHeader::new(xid(10), cid(0));
+        tuple.mark_multixact(MultiXactId::from_u32(99), cid(1), InfoMask::IS_SHARED);
+        assert_eq!(
+            tuple.visibility_with_multixact(&snapshot(0), &clog, &store, TransactionId::INVALID),
+            Visibility::InProgress
+        );
     }
 }

@@ -3,12 +3,18 @@
 use rusty_types::TypeError;
 use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
+use rusty_types::money::Money;
+use rusty_types::network::{Cidr, Inet, MacAddr};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ,
+    OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
+    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_TEXT,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XML,
 };
+use rusty_types::tsquery::TsQuery;
+use rusty_types::tsvector::TsVector;
+use rusty_types::uuid::Uuid;
+use rusty_types::xml::Xml;
 
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
@@ -59,6 +65,14 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_JSON | OID_JSONB => to_json(value, target_oid),
         OID_BYTEA => to_bytea(value),
         OID_TEXT_ARRAY => to_text_array(value),
+        OID_UUID => to_uuid(value),
+        OID_INET => to_inet(value),
+        OID_CIDR => to_cidr(value),
+        OID_MACADDR => to_macaddr(value),
+        OID_MONEY => to_money(value),
+        OID_TSVECTOR => to_tsvector(value),
+        OID_TSQUERY => to_tsquery(value),
+        OID_XML => to_xml(value),
         _ => Err(undefined_cast(value, target_oid)),
     }
 }
@@ -132,6 +146,7 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
         Datum::Float4(value) => round_float(f64::from(*value))?,
         Datum::Float8(value) => round_float(*value)?,
         Datum::Numeric(value) => round_numeric(value)?,
+        Datum::Money(value) => round_numeric(&value.to_numeric())?,
         Datum::Bool(value) => i128::from(*value),
         Datum::Text(text) => parse_integer_text(text, target)?,
         other => return Err(undefined_cast(other, target)),
@@ -199,6 +214,7 @@ fn to_numeric(value: &Datum) -> Result<Datum, FuncError> {
         Datum::Float4(value) => float_to_numeric(f64::from(*value), &value.to_string())?,
         Datum::Float8(value) => float_to_numeric(*value, &value.to_string())?,
         Datum::Numeric(value) => value.clone(),
+        Datum::Money(value) => value.to_numeric(),
         Datum::Text(text) => {
             Numeric::parse(text).map_err(|error| map_type_error(error, "numeric", text))?
         }
@@ -406,6 +422,57 @@ fn to_text_array(value: &Datum) -> Result<Datum, FuncError> {
     }
 }
 
+/// Converts a value to `uuid`.
+fn to_uuid(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Uuid(uuid) => Ok(Datum::Uuid(*uuid)),
+        Datum::Text(text) => Uuid::parse(text)
+            .map(Datum::Uuid)
+            .map_err(|_| invalid_text("uuid", text)),
+        other => Err(undefined_cast(other, OID_UUID)),
+    }
+}
+
+/// Converts a value to `inet`.
+fn to_inet(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Inet(inet) => Ok(Datum::Inet(*inet)),
+        Datum::Cidr(cidr) => Ok(Datum::Inet(Inet::from(*cidr))),
+        Datum::Text(text) => text
+            .parse::<Inet>()
+            .map(Datum::Inet)
+            .map_err(|_| invalid_text("inet", text)),
+        other => Err(undefined_cast(other, OID_INET)),
+    }
+}
+
+/// Converts a value to `cidr`.
+fn to_cidr(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Cidr(cidr) => Ok(Datum::Cidr(*cidr)),
+        Datum::Inet(inet) => Cidr::new(inet.network(), inet.prefix())
+            .map(Datum::Cidr)
+            .map_err(|_| FuncError::InvalidArgument("invalid cidr value".into())),
+        Datum::Text(text) => text
+            .parse::<Cidr>()
+            .map(Datum::Cidr)
+            .map_err(|_| invalid_text("cidr", text)),
+        other => Err(undefined_cast(other, OID_CIDR)),
+    }
+}
+
+/// Converts a value to `macaddr`.
+fn to_macaddr(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::MacAddr(mac) => Ok(Datum::MacAddr(*mac)),
+        Datum::Text(text) => text
+            .parse::<MacAddr>()
+            .map(Datum::MacAddr)
+            .map_err(|_| invalid_text("macaddr", text)),
+        other => Err(undefined_cast(other, OID_MACADDR)),
+    }
+}
+
 /// Converts a value to `bytea`.
 fn to_bytea(value: &Datum) -> Result<Datum, FuncError> {
     match value {
@@ -460,5 +527,76 @@ fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
         }
         TypeError::Scale(message) => FuncError::InvalidArgument(message),
         TypeError::DivisionByZero => FuncError::DivisionByZero,
+    }
+}
+
+/// Converts a value to `money`.
+fn to_money(value: &Datum) -> Result<Datum, FuncError> {
+    let money =
+        match value {
+            Datum::Money(money) => *money,
+            Datum::Text(text) => Money::parse(text).map_err(|error| match error {
+                TypeError::NumericOverflow => FuncError::Overflow,
+                _ => invalid_text("money", text),
+            })?,
+            Datum::Int2(value) => Money::from_numeric(&Numeric::from_i64(i64::from(*value)))
+                .map_err(money_type_error)?,
+            Datum::Int4(value) => Money::from_numeric(&Numeric::from_i64(i64::from(*value)))
+                .map_err(money_type_error)?,
+            Datum::Int8(value) => {
+                Money::from_numeric(&Numeric::from_i64(*value)).map_err(money_type_error)?
+            }
+            Datum::Numeric(value) => Money::from_numeric(value).map_err(money_type_error)?,
+            Datum::Float4(value) => {
+                let numeric = float_to_numeric(f64::from(*value), &value.to_string())?;
+                Money::from_numeric(&numeric).map_err(money_type_error)?
+            }
+            Datum::Float8(value) => {
+                let numeric = float_to_numeric(*value, &value.to_string())?;
+                Money::from_numeric(&numeric).map_err(money_type_error)?
+            }
+            other => return Err(undefined_cast(other, OID_MONEY)),
+        };
+    Ok(Datum::Money(money))
+}
+
+/// Maps a money conversion error.
+fn money_type_error(error: TypeError) -> FuncError {
+    match error {
+        TypeError::NumericOverflow => FuncError::Overflow,
+        other => FuncError::InvalidArgument(other.to_string()),
+    }
+}
+
+/// Converts a value to `tsvector`.
+fn to_tsvector(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::TsVector(vector) => Ok(Datum::TsVector(vector.clone())),
+        Datum::Text(text) => TsVector::parse(text)
+            .map(Datum::TsVector)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        other => Err(undefined_cast(other, OID_TSVECTOR)),
+    }
+}
+
+/// Converts a value to `tsquery`.
+fn to_tsquery(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::TsQuery(query) => Ok(Datum::TsQuery(query.clone())),
+        Datum::Text(text) => TsQuery::parse(text)
+            .map(Datum::TsQuery)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        other => Err(undefined_cast(other, OID_TSQUERY)),
+    }
+}
+
+/// Converts a value to `xml`, validating text input.
+fn to_xml(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Xml(xml) => Ok(Datum::Xml(xml.clone())),
+        Datum::Text(text) => Xml::parse(text)
+            .map(Datum::Xml)
+            .map_err(|error| FuncError::InvalidArgument(format!("invalid XML document: {error}"))),
+        other => Err(undefined_cast(other, OID_XML)),
     }
 }

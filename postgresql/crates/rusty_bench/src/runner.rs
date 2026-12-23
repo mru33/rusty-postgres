@@ -78,6 +78,8 @@ pub struct RunReport {
     pub transactions: u64,
     /// Failed transactions.
     pub errors: u64,
+    /// Rows returned by successful transactions.
+    pub rows: u64,
     /// Wall-clock duration.
     pub elapsed: Duration,
     /// Merged latency histogram, in microseconds.
@@ -97,6 +99,16 @@ impl RunReport {
         }
     }
 
+    /// Rows returned per second.
+    pub fn rows_per_second(&self) -> f64 {
+        let seconds = self.elapsed.as_secs_f64();
+        if seconds > 0.0 {
+            self.rows as f64 / seconds
+        } else {
+            0.0
+        }
+    }
+
     /// The report as a JSON value.
     pub fn to_json(&self) -> Json {
         let histogram = &self.histogram;
@@ -104,6 +116,11 @@ impl RunReport {
             ("clients".to_owned(), Json::u64(self.clients as u64)),
             ("transactions".to_owned(), Json::u64(self.transactions)),
             ("errors".to_owned(), Json::u64(self.errors)),
+            ("rows".to_owned(), Json::u64(self.rows)),
+            (
+                "rows_per_second".to_owned(),
+                Json::f64(self.rows_per_second(), 2),
+            ),
             (
                 "elapsed_ms".to_owned(),
                 Json::f64(self.elapsed.as_secs_f64() * 1000.0, 3),
@@ -157,6 +174,7 @@ impl RunReport {
             vec!["clients".to_owned(), self.clients.to_string()],
             vec!["transactions".to_owned(), self.transactions.to_string()],
             vec!["errors".to_owned(), self.errors.to_string()],
+            vec!["rows".to_owned(), self.rows.to_string()],
             vec![
                 "elapsed".to_owned(),
                 format!(
@@ -207,6 +225,7 @@ struct ClientResult {
     histogram: Histogram,
     transactions: u64,
     errors: u64,
+    rows: u64,
     first_error: Option<String>,
 }
 
@@ -235,7 +254,11 @@ pub fn run(config: &RunConfig) -> Result<RunReport, BenchError> {
                 let mut client = Client::connect(config.dsn.to_client_options())?;
                 let builtin = Builtin::new(*kind, config.scale, config.seed);
                 for statement in builtin.setup_sql() {
-                    client.simple_query(&statement)?;
+                    client.simple_query(&statement).map_err(|error| {
+                        BenchError::Config(format!(
+                            "initialize failed for statement {statement:?}: {error}"
+                        ))
+                    })?;
                 }
                 let _ = client.close();
             }
@@ -268,6 +291,7 @@ pub fn run(config: &RunConfig) -> Result<RunReport, BenchError> {
     let mut histogram = Histogram::with_default_bounds();
     let mut transactions = 0u64;
     let mut errors = 0u64;
+    let mut rows = 0u64;
     let mut first_error = None;
 
     for handle in handles {
@@ -277,6 +301,7 @@ pub fn run(config: &RunConfig) -> Result<RunReport, BenchError> {
         histogram.merge(&result.histogram)?;
         transactions += result.transactions;
         errors += result.errors;
+        rows += result.rows;
         if first_error.is_none() {
             first_error = result.first_error;
         }
@@ -286,6 +311,7 @@ pub fn run(config: &RunConfig) -> Result<RunReport, BenchError> {
         clients: config.clients,
         transactions,
         errors,
+        rows,
         elapsed: start.elapsed(),
         histogram,
         first_error,
@@ -303,6 +329,7 @@ fn run_client(
     let mut histogram = Histogram::with_default_bounds();
     let mut transactions = 0u64;
     let mut errors = 0u64;
+    let mut rows = 0u64;
     let mut first_error = None;
 
     let seed = config.seed.wrapping_add(index.wrapping_mul(0x9E37_79B9));
@@ -334,8 +361,12 @@ fn run_client(
         let result = client.simple_query(&sql);
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match result {
-            Ok(_) => {
+            Ok(results) => {
                 transactions += 1;
+                rows += results
+                    .iter()
+                    .map(|result| result.rows.len() as u64)
+                    .sum::<u64>();
                 histogram.record(micros);
             }
             Err(error) => {
@@ -352,6 +383,7 @@ fn run_client(
         histogram,
         transactions,
         errors,
+        rows,
         first_error,
     })
 }
@@ -412,6 +444,7 @@ mod tests {
             clients: 1,
             transactions: 100,
             errors: 0,
+            rows: 0,
             elapsed: Duration::from_secs(2),
             histogram: Histogram::with_default_bounds(),
             first_error: None,
@@ -429,6 +462,7 @@ mod tests {
             clients: 4,
             transactions: 4,
             errors: 1,
+            rows: 8,
             elapsed: Duration::from_millis(500),
             histogram,
             first_error: Some("boom".to_owned()),
@@ -436,6 +470,7 @@ mod tests {
         let json = report.render_json();
         assert!(json.contains("\"transactions\": 4"));
         assert!(json.contains("\"tps\": 8.00"));
+        assert!(json.contains("\"rows_per_second\": 16.00"));
         assert!(json.contains("\"p99\""));
         assert!(json.contains("\"first_error\": \"boom\""));
 

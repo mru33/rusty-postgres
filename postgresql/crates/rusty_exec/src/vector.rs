@@ -51,6 +51,9 @@ pub enum Vector {
     Text(Vec<Option<String>>),
     /// `bytea` values.
     Bytes(Vec<Option<Vec<u8>>>),
+    /// Values of a type without a dedicated column representation (arrays,
+    /// ranges, network types, ...), carried as datums.
+    Datum(Vec<Option<Datum>>),
     /// Dictionary-encoded values.
     Dictionary {
         /// One code per row; `None` is SQL `NULL`, otherwise an index into
@@ -76,6 +79,7 @@ impl Vector {
             Self::Numeric(values) => values.len(),
             Self::Text(values) => values.len(),
             Self::Bytes(values) => values.len(),
+            Self::Datum(values) => values.len(),
             Self::Dictionary { codes, .. } => codes.len(),
         }
     }
@@ -106,6 +110,7 @@ impl Vector {
             Self::Numeric(values) => values[index].is_none(),
             Self::Text(values) => values[index].is_none(),
             Self::Bytes(values) => values[index].is_none(),
+            Self::Datum(values) => values[index].is_none(),
             Self::Dictionary { codes, values } => match codes[index] {
                 None => true,
                 Some(code) => values.is_null(code as usize),
@@ -132,6 +137,7 @@ impl Vector {
             }
             Self::Text(values) => Some(values[index].clone().map_or(Datum::Null, Datum::Text)),
             Self::Bytes(values) => Some(values[index].clone().map_or(Datum::Null, Datum::Bytea)),
+            Self::Datum(values) => values[index].clone(),
             Self::Dictionary { codes, values } => match codes[index] {
                 None => Some(Datum::Null),
                 Some(code) => values.get(code as usize).or(Some(Datum::Null)),
@@ -156,6 +162,7 @@ impl Vector {
             Self::Numeric(_) => OID_NUMERIC,
             Self::Text(_) => OID_TEXT,
             Self::Bytes(_) => OID_BYTEA,
+            Self::Datum(_) => OID_INVALID,
             Self::Dictionary { values, .. } => values.type_oid(),
         }
     }
@@ -194,6 +201,7 @@ impl Vector {
             Self::Numeric(values) => Self::Numeric(vec![values[0].clone(); len]),
             Self::Text(values) => Self::Text(vec![values[0].clone(); len]),
             Self::Bytes(values) => Self::Bytes(vec![values[0].clone(); len]),
+            Self::Datum(values) => Self::Datum(vec![values[0].clone(); len]),
             Self::Dictionary { codes, values } => Self::Dictionary {
                 codes: vec![codes[0]; len],
                 values: values.clone(),
@@ -246,7 +254,21 @@ impl Vector {
             type_oid
         };
         if effective == OID_INVALID {
-            return Ok(Self::Null(len));
+            if values.iter().all(Datum::is_null) {
+                return Ok(Self::Null(len));
+            }
+            return Ok(Self::Datum(
+                values
+                    .iter()
+                    .map(|value| {
+                        if value.is_null() {
+                            None
+                        } else {
+                            Some(value.clone())
+                        }
+                    })
+                    .collect(),
+            ));
         }
         match effective {
             OID_BOOL => Ok(Self::Bool(collect(values, |value| match value {
@@ -317,6 +339,7 @@ impl Vector {
             Self::Numeric(values) => Self::Numeric(select(values, mask)),
             Self::Text(values) => Self::Text(select(values, mask)),
             Self::Bytes(values) => Self::Bytes(select(values, mask)),
+            Self::Datum(values) => Self::Datum(select(values, mask)),
             Self::Dictionary { codes, values } => Self::Dictionary {
                 codes: select(codes, mask),
                 values: values.clone(),

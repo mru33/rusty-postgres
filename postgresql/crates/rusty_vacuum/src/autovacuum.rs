@@ -113,6 +113,26 @@ impl AutoVacuumTask {
     }
 }
 
+/// Hooks the server implements to drive autovacuum.
+///
+/// The launcher reports every activity snapshot it evaluates, asks the server
+/// whether a worker may be started for a task, and reports cancellations. A
+/// server implementation can map these to its process table, logging and
+/// admission control.
+pub trait VacuumScheduler: Send + Sync {
+    /// Reports that a relation's counters were evaluated.
+    fn report_activity(&self, activity: &TableActivity);
+
+    /// Asks whether a worker may run `task`.
+    ///
+    /// Returning `false` keeps the task out of the queue, which lets the
+    /// server enforce its own worker limits or defer work.
+    fn request_worker(&self, task: &AutoVacuumTask) -> bool;
+
+    /// Reports that queued work for `table_id` was cancelled.
+    fn cancel(&self, table_id: u32);
+}
+
 /// Autovacuum thresholds and worker-pool settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoVacuumConfig {
@@ -301,6 +321,14 @@ impl AutoVacuumQueue {
     pub fn drain(&mut self) -> Vec<AutoVacuumTask> {
         self.tasks.drain(..).collect()
     }
+
+    /// Removes every queued task for `table_id` and returns how many were
+    /// removed.
+    pub fn remove_table(&mut self, table_id: u32) -> usize {
+        let before = self.tasks.len();
+        self.tasks.retain(|task| task.table_id != table_id);
+        before - self.tasks.len()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -316,6 +344,7 @@ pub struct AutoVacuum {
     shared: Arc<Shared>,
     completed: Arc<Mutex<Vec<AutoVacuumTask>>>,
     workers: Vec<JoinHandle<()>>,
+    scheduler: Option<Arc<dyn VacuumScheduler>>,
 }
 
 impl AutoVacuum {
@@ -331,7 +360,33 @@ impl AutoVacuum {
             shared: Arc::new(Shared::default()),
             completed: Arc::new(Mutex::new(Vec::new())),
             workers: Vec::new(),
+            scheduler: None,
         })
+    }
+
+    /// Creates a launcher that reports to `scheduler`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError::Config`] when the configuration is unusable.
+    pub fn with_scheduler(
+        config: AutoVacuumConfig,
+        scheduler: Arc<dyn VacuumScheduler>,
+    ) -> Result<Self, VacuumError> {
+        let mut autovacuum = Self::new(config)?;
+        autovacuum.scheduler = Some(scheduler);
+        Ok(autovacuum)
+    }
+
+    /// Installs or replaces the scheduler hooks.
+    pub fn set_scheduler(&mut self, scheduler: Arc<dyn VacuumScheduler>) {
+        self.scheduler = Some(scheduler);
+    }
+
+    /// Returns the installed scheduler, if any.
+    #[must_use]
+    pub fn scheduler(&self) -> Option<&Arc<dyn VacuumScheduler>> {
+        self.scheduler.as_ref()
     }
 
     /// Returns the configuration.
@@ -349,6 +404,9 @@ impl AutoVacuum {
         activity: &TableActivity,
         now: TransactionId,
     ) -> Option<AutoVacuumTask> {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.report_activity(activity);
+        }
         let actions = self.config.actions_for(activity, now);
         if actions.is_empty() {
             return None;
@@ -358,8 +416,25 @@ impl AutoVacuum {
             actions,
             activity: activity.clone(),
         };
+        if let Some(scheduler) = &self.scheduler
+            && !scheduler.request_worker(&task)
+        {
+            return None;
+        }
         self.enqueue(task.clone());
         Some(task)
+    }
+
+    /// Removes every queued task for `table_id` and reports the cancellation
+    /// to the scheduler.
+    ///
+    /// Returns how many tasks were removed.
+    pub fn cancel_table(&self, table_id: u32) -> usize {
+        let removed = lock(&self.shared.queue).remove_table(table_id);
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.cancel(table_id);
+        }
+        removed
     }
 
     /// Appends a task and wakes one worker.
@@ -461,4 +536,125 @@ fn worker_loop(
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AutoVacuum, AutoVacuumConfig, AutoVacuumTask, TableActivity, VacuumScheduler};
+    use rusty_mvcc::TransactionId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn xid(raw: u32) -> TransactionId {
+        TransactionId::from_u32(raw)
+    }
+
+    #[derive(Default)]
+    struct MockScheduler {
+        activities: Mutex<Vec<TableActivity>>,
+        requested: Mutex<Vec<u32>>,
+        cancelled: Mutex<Vec<u32>>,
+        allow: AtomicBool,
+    }
+
+    impl MockScheduler {
+        fn allowing() -> Self {
+            let mock = Self::default();
+            mock.allow.store(true, Ordering::SeqCst);
+            mock
+        }
+
+        fn denying() -> Self {
+            Self::default()
+        }
+
+        fn activities(&self) -> Vec<TableActivity> {
+            self.activities.lock().unwrap().clone()
+        }
+
+        fn requested(&self) -> Vec<u32> {
+            self.requested.lock().unwrap().clone()
+        }
+
+        fn cancelled(&self) -> Vec<u32> {
+            self.cancelled.lock().unwrap().clone()
+        }
+    }
+
+    impl VacuumScheduler for MockScheduler {
+        fn report_activity(&self, activity: &TableActivity) {
+            self.activities.lock().unwrap().push(activity.clone());
+        }
+
+        fn request_worker(&self, task: &AutoVacuumTask) -> bool {
+            self.requested.lock().unwrap().push(task.table_id);
+            self.allow.load(Ordering::SeqCst)
+        }
+
+        fn cancel(&self, table_id: u32) {
+            self.cancelled.lock().unwrap().push(table_id);
+        }
+    }
+
+    fn busy(table_id: u32) -> TableActivity {
+        TableActivity::new(table_id, xid(900))
+            .with_live_tuples(100)
+            .with_dead_tuples(100)
+    }
+
+    #[test]
+    fn scheduler_receives_activity_and_worker_requests() {
+        let mock = Arc::new(MockScheduler::allowing());
+        let scheduler: Arc<dyn VacuumScheduler> = mock.clone();
+        let autovacuum =
+            AutoVacuum::with_scheduler(AutoVacuumConfig::default(), scheduler).unwrap();
+        let task = autovacuum.queue_table(&busy(2), xid(1000)).expect("queued");
+        assert_eq!(task.table_id, 2);
+        assert_eq!(autovacuum.pending(), 1);
+        assert_eq!(mock.activities().len(), 1);
+        assert_eq!(mock.requested(), vec![2]);
+        assert!(autovacuum.scheduler().is_some());
+    }
+
+    #[test]
+    fn scheduler_can_veto_a_worker() {
+        let mock = Arc::new(MockScheduler::denying());
+        let scheduler: Arc<dyn VacuumScheduler> = mock.clone();
+        let autovacuum =
+            AutoVacuum::with_scheduler(AutoVacuumConfig::default(), scheduler).unwrap();
+        assert!(autovacuum.queue_table(&busy(3), xid(1000)).is_none());
+        assert_eq!(autovacuum.pending(), 0);
+        assert_eq!(mock.requested(), vec![3]);
+    }
+
+    #[test]
+    fn cancelling_a_table_drains_its_tasks_and_reports_it() {
+        let mock = Arc::new(MockScheduler::allowing());
+        let scheduler: Arc<dyn VacuumScheduler> = mock.clone();
+        let autovacuum =
+            AutoVacuum::with_scheduler(AutoVacuumConfig::default(), scheduler).unwrap();
+        autovacuum.queue_table(&busy(1), xid(1000)).unwrap();
+        autovacuum.queue_table(&busy(2), xid(1000)).unwrap();
+        assert_eq!(autovacuum.cancel_table(1), 1);
+        assert_eq!(autovacuum.pending(), 1);
+        assert_eq!(mock.cancelled(), vec![1]);
+        assert_eq!(autovacuum.cancel_table(9), 0);
+    }
+
+    #[test]
+    fn scheduler_workers_honor_shutdown_with_a_long_naptime() {
+        let scheduler: Arc<dyn VacuumScheduler> = Arc::new(MockScheduler::allowing());
+        let config = AutoVacuumConfig {
+            naptime: Duration::from_secs(3_600),
+            max_workers: 2,
+            ..AutoVacuumConfig::default()
+        };
+        let mut autovacuum = AutoVacuum::with_scheduler(config, scheduler).unwrap();
+        autovacuum.start_workers();
+        assert_eq!(autovacuum.worker_count(), 2);
+        let start = Instant::now();
+        autovacuum.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }

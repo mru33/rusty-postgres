@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::random;
+use crate::users::Role;
 
 /// Name of the session cookie.
 pub const SESSION_COOKIE: &str = "pgadmin_session";
@@ -31,8 +32,14 @@ pub struct Session {
     pub token: String,
     /// Per-session CSRF token expected on mutating requests.
     pub csrf: String,
+    /// Id of the authenticated user.
+    pub user_id: u64,
     /// Authenticated user name.
     pub user: String,
+    /// Role captured when the session was created.
+    pub role: Role,
+    /// User session generation captured at creation.
+    pub generation: u64,
     /// Instant at which the session stops being valid regardless of activity.
     pub expires_at: Instant,
     /// Instant at which the session stops being valid without activity.
@@ -42,16 +49,31 @@ pub struct Session {
 impl Session {
     /// Builds the `Set-Cookie` value for this session.
     pub fn cookie_header(&self, ttl: Duration) -> String {
+        self.cookie_header_with(ttl, false)
+    }
+
+    /// Builds the `Set-Cookie` value, adding `Secure` when `secure` is set.
+    pub fn cookie_header_with(&self, ttl: Duration, secure: bool) -> String {
         format!(
-            "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/;{} Max-Age={}",
             self.token,
+            if secure { " Secure;" } else { "" },
             ttl.as_secs()
         )
     }
 
     /// Builds a `Set-Cookie` value that clears the session cookie.
     pub fn clear_cookie_header() -> String {
-        format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+        Self::clear_cookie_header_with(false)
+    }
+
+    /// Builds a `Set-Cookie` value that clears the session cookie, matching
+    /// the `Secure` attribute used when it was set.
+    pub fn clear_cookie_header_with(secure: bool) -> String {
+        format!(
+            "{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/;{} Max-Age=0",
+            if secure { " Secure;" } else { "" }
+        )
     }
 
     /// Returns the remaining lifetime, the shorter of the absolute and idle
@@ -109,12 +131,15 @@ impl SessionStore {
     }
 
     /// Creates, stores and returns a new session for `user`.
-    pub fn create(&self, user: &str) -> Session {
+    pub fn create_for(&self, user_id: u64, user: &str, role: Role, generation: u64) -> Session {
         let now = Instant::now();
         let session = Session {
             token: random::token(32),
             csrf: random::token(32),
+            user_id,
             user: user.to_owned(),
+            role,
+            generation,
             expires_at: now + self.ttl,
             idle_expires_at: now + self.idle_timeout,
         };
@@ -147,6 +172,14 @@ impl SessionStore {
         self.lock().len()
     }
 
+    /// Purges expired sessions and returns the number still active.
+    pub fn active_count(&self) -> usize {
+        let now = Instant::now();
+        let mut guard = self.lock();
+        guard.retain(|_, session| session.expires_at > now && session.idle_expires_at > now);
+        guard.len()
+    }
+
     /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -165,11 +198,12 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::Role;
 
     #[test]
     fn absolute_expiry_is_enforced() {
         let store = SessionStore::with_timeouts(Duration::from_millis(20), Duration::from_secs(10));
-        let session = store.create("alice");
+        let session = store.create_for(1, "alice", Role::Admin, 0);
         assert!(store.get(&session.token).is_some());
         std::thread::sleep(Duration::from_millis(40));
         assert!(store.get(&session.token).is_none());
@@ -179,7 +213,7 @@ mod tests {
     #[test]
     fn idle_timeout_is_enforced_and_refreshed() {
         let store = SessionStore::with_timeouts(Duration::from_secs(10), Duration::from_millis(30));
-        let session = store.create("alice");
+        let session = store.create_for(1, "alice", Role::Admin, 0);
         assert!(store.get(&session.token).is_some());
         std::thread::sleep(Duration::from_millis(50));
         assert!(store.get(&session.token).is_none());

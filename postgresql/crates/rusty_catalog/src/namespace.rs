@@ -1,13 +1,14 @@
 //! Schema (namespace) entries, the in-memory form of `pg_namespace` rows.
 
+use crate::acl::Acl;
 use crate::error::CatalogError;
 use crate::name::Ident;
 use crate::oid::Oid;
 
 /// A schema: a named namespace that owns relations, types and functions.
 ///
-/// Mirrors one row of `pg_namespace` (`oid`, `nspname`, `nspowner`); the ACL
-/// column is represented by the placeholder described in [`crate::acl`].
+/// Mirrors one row of `pg_namespace` (`oid`, `nspname`, `nspowner`,
+/// `nspacl`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Namespace {
     /// The namespace OID (`pg_namespace.oid`).
@@ -16,6 +17,8 @@ pub struct Namespace {
     pub name: String,
     /// The owning role OID (`pg_namespace.nspowner`).
     pub owner: Oid,
+    /// The schema ACL (`pg_namespace.nspacl`); empty means owner-only.
+    pub acl: Acl,
 }
 
 impl Namespace {
@@ -31,6 +34,17 @@ impl Namespace {
     /// a NUL byte.
     pub fn new(oid: Oid, name: impl AsRef<str>, owner: Oid) -> Result<Self, CatalogError> {
         let name = Ident::stored(name.as_ref())?.into_string();
-        Ok(Self { oid, name, owner })
+        Ok(Self {
+            oid,
+            name,
+            owner,
+            acl: Acl::default(),
+        })
+    }
+
+    /// Sets the schema ACL.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = acl;
+        self
     }
 }

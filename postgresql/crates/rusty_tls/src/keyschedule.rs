@@ -2,11 +2,12 @@
 
 use rusty_crypto::{Sha256, ct_eq, hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256};
 
+use crate::crypto_provider::{CryptoProvider, default_provider};
 use crate::error::TlsError;
 
 /// Length of the SHA-256 transcript hash and of every traffic secret.
 pub const HASH_LEN: usize = 32;
-/// Length of a ChaCha20-Poly1305 traffic key.
+/// Length of a default (ChaCha20-Poly1305) traffic key.
 pub const KEY_LEN: usize = 32;
 /// Length of a TLS 1.3 record IV.
 pub const IV_LEN: usize = 12;
@@ -64,22 +65,28 @@ pub fn derive_secret(
 #[derive(Clone)]
 pub struct TrafficSecret {
     secret: [u8; HASH_LEN],
-    key: [u8; KEY_LEN],
-    iv: [u8; IV_LEN],
+    key: Vec<u8>,
+    iv: Vec<u8>,
     finished_key: [u8; HASH_LEN],
 }
 
 impl TrafficSecret {
     fn derive(
+        provider: &'static dyn CryptoProvider,
         base_secret: &[u8; HASH_LEN],
         label: &[u8],
         transcript_hash: &[u8; HASH_LEN],
     ) -> Result<Self, TlsError> {
         let secret = derive_secret(base_secret, label, transcript_hash)?;
-        let mut key = [0u8; KEY_LEN];
-        key.copy_from_slice(&hkdf_expand_label(&secret, b"key", b"", KEY_LEN)?);
-        let mut iv = [0u8; IV_LEN];
-        iv.copy_from_slice(&hkdf_expand_label(&secret, b"iv", b"", IV_LEN)?);
+        Self::from_secret(provider, secret)
+    }
+
+    pub(crate) fn from_secret(
+        provider: &'static dyn CryptoProvider,
+        secret: [u8; HASH_LEN],
+    ) -> Result<Self, TlsError> {
+        let key = hkdf_expand_label(&secret, b"key", b"", provider.key_len())?;
+        let iv = hkdf_expand_label(&secret, b"iv", b"", provider.iv_len())?;
         let mut finished_key = [0u8; HASH_LEN];
         finished_key.copy_from_slice(&hkdf_expand_label(&secret, b"finished", b"", HASH_LEN)?);
         Ok(Self {
@@ -90,18 +97,26 @@ impl TrafficSecret {
         })
     }
 
+    /// The next generation of this secret after a KeyUpdate.
+    pub(crate) fn next(&self, provider: &'static dyn CryptoProvider) -> Result<Self, TlsError> {
+        let expanded = hkdf_expand_label(&self.secret, b"traffic upd", b"", HASH_LEN)?;
+        let mut secret = [0u8; HASH_LEN];
+        secret.copy_from_slice(&expanded);
+        Self::from_secret(provider, secret)
+    }
+
     /// The raw traffic secret.
     pub fn secret(&self) -> &[u8; HASH_LEN] {
         &self.secret
     }
 
-    /// The ChaCha20-Poly1305 record key.
-    pub fn key(&self) -> &[u8; KEY_LEN] {
+    /// The record key for this suite.
+    pub fn key(&self) -> &[u8] {
         &self.key
     }
 
     /// The record IV, XORed with the sequence number for every record.
-    pub fn iv(&self) -> &[u8; IV_LEN] {
+    pub fn iv(&self) -> &[u8] {
         &self.iv
     }
 
@@ -168,13 +183,24 @@ pub struct KeySchedule {
 }
 
 impl KeySchedule {
-    /// Run Extract for the early, handshake and master stages.
+    /// Run Extract for the early, handshake and master stages without a PSK.
     ///
     /// `shared_secret` is the X25519 output. It must not be all zeros; callers
     /// check that before calling.
     pub fn new(shared_secret: &[u8]) -> Result<Self, TlsError> {
+        Self::with_psk(None, shared_secret)
+    }
+
+    /// Run Extract for the early, handshake and master stages.
+    ///
+    /// `psk` is the resumption pre-shared key, or `None` for a full handshake.
+    /// `shared_secret` is the X25519 output, or 32 zero bytes when the
+    /// connection uses `psk_ke` without (EC)DHE.
+    pub fn with_psk(psk: Option<&[u8]>, shared_secret: &[u8]) -> Result<Self, TlsError> {
+        let zero_psk = [0u8; HASH_LEN];
+        let psk = psk.unwrap_or(&zero_psk);
         let empty_hash = Sha256::digest(b"");
-        let early_secret = hkdf_sha256_extract(&[], &[0u8; HASH_LEN]);
+        let early_secret = hkdf_sha256_extract(&[], psk);
         let derived = derive_secret(&early_secret, b"derived", &empty_hash)?;
         let handshake_secret = hkdf_sha256_extract(&derived, shared_secret);
         let derived = derive_secret(&handshake_secret, b"derived", &empty_hash)?;
@@ -186,7 +212,7 @@ impl KeySchedule {
         })
     }
 
-    /// The early secret, `HKDF-Extract(0, PSK)` with a zero PSK.
+    /// The early secret, `HKDF-Extract(0, PSK)`.
     pub fn early_secret(&self) -> &[u8; HASH_LEN] {
         &self.early_secret
     }
@@ -201,19 +227,54 @@ impl KeySchedule {
         &self.master_secret
     }
 
+    /// The resumption binder key (`res binder`) from the early secret.
+    pub fn binder_key(&self) -> Result<[u8; HASH_LEN], TlsError> {
+        let empty_hash = Sha256::digest(b"");
+        derive_secret(&self.early_secret, b"res binder", &empty_hash)
+    }
+
+    /// The Finished key used to authenticate a PSK binder.
+    pub fn binder_finished_key(&self) -> Result<[u8; HASH_LEN], TlsError> {
+        let binder_key = self.binder_key()?;
+        let expanded = hkdf_expand_label(&binder_key, b"finished", b"", HASH_LEN)?;
+        let mut out = [0u8; HASH_LEN];
+        out.copy_from_slice(&expanded);
+        Ok(out)
+    }
+
+    /// The resumption master secret, derived from the transcript through the
+    /// client's Finished.
+    pub fn resumption_master_secret(
+        &self,
+        transcript_hash: &[u8; HASH_LEN],
+    ) -> Result<[u8; HASH_LEN], TlsError> {
+        derive_secret(&self.master_secret, b"res master", transcript_hash)
+    }
+
     /// Derive `c hs traffic` and `s hs traffic` from the transcript hash of
     /// ClientHello through ServerHello.
     pub fn handshake_secrets(
         &self,
         transcript_hash: &[u8; HASH_LEN],
     ) -> Result<HandshakeSecrets, TlsError> {
+        self.handshake_secrets_with(default_provider(), transcript_hash)
+    }
+
+    /// Like [`KeySchedule::handshake_secrets`] for a specific cipher provider.
+    pub fn handshake_secrets_with(
+        &self,
+        provider: &'static dyn CryptoProvider,
+        transcript_hash: &[u8; HASH_LEN],
+    ) -> Result<HandshakeSecrets, TlsError> {
         Ok(HandshakeSecrets {
             client: TrafficSecret::derive(
+                provider,
                 &self.handshake_secret,
                 b"c hs traffic",
                 transcript_hash,
             )?,
             server: TrafficSecret::derive(
+                provider,
                 &self.handshake_secret,
                 b"s hs traffic",
                 transcript_hash,
@@ -227,9 +288,29 @@ impl KeySchedule {
         &self,
         transcript_hash: &[u8; HASH_LEN],
     ) -> Result<ApplicationSecrets, TlsError> {
+        self.application_secrets_with(default_provider(), transcript_hash)
+    }
+
+    /// Like [`KeySchedule::application_secrets`] for a specific cipher
+    /// provider.
+    pub fn application_secrets_with(
+        &self,
+        provider: &'static dyn CryptoProvider,
+        transcript_hash: &[u8; HASH_LEN],
+    ) -> Result<ApplicationSecrets, TlsError> {
         Ok(ApplicationSecrets {
-            client: TrafficSecret::derive(&self.master_secret, b"c ap traffic", transcript_hash)?,
-            server: TrafficSecret::derive(&self.master_secret, b"s ap traffic", transcript_hash)?,
+            client: TrafficSecret::derive(
+                provider,
+                &self.master_secret,
+                b"c ap traffic",
+                transcript_hash,
+            )?,
+            server: TrafficSecret::derive(
+                provider,
+                &self.master_secret,
+                b"s ap traffic",
+                transcript_hash,
+            )?,
             exporter_master_secret: derive_secret(
                 &self.master_secret,
                 b"exp master",

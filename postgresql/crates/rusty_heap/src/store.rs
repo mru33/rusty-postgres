@@ -20,7 +20,7 @@ use rusty_storage::{BufferId, BufferPool, BufferStats, BufferTag, Page, Relation
 use crate::error::HeapError;
 
 /// Default number of buffers in a [`PageStore`].
-pub const DEFAULT_BUFFERS: usize = 64;
+pub const DEFAULT_BUFFERS: usize = 1024;
 
 /// Returns the path of a relation fork: `base` with `suffix` appended.
 ///

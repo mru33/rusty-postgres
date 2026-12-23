@@ -48,6 +48,7 @@
 #![deny(missing_docs)]
 
 mod certificate;
+mod crypto_provider;
 mod error;
 mod field;
 mod handshake;
@@ -55,16 +56,22 @@ mod identity;
 mod keyschedule;
 mod private_key;
 mod record;
+mod session;
 mod stream;
 #[cfg(test)]
 mod test_support;
 mod x25519;
 
+pub use crypto_provider::{
+    AES_128_GCM_PROVIDER, Aes128GcmProvider, CHACHA20_POLY1305_PROVIDER, ChaCha20Poly1305Provider,
+    CryptoProvider, default_provider, provider_for_suite,
+};
 pub use error::TlsError;
 pub use handshake::{
     ALPN_POSTGRESQL, CHACHA20_POLY1305_SHA256, CertificateEntry, CertificateMessage,
-    CertificateVerify, ClientHello, ECDSA_P256_SHA256, ED25519_SIGNATURE, EncryptedExtensions,
-    Finished, KeyShareEntry, ServerHello, TLS13_VERSION, X25519_GROUP,
+    CertificateRequest, CertificateVerify, ClientHello, ECDSA_P256_SHA256, ED25519_SIGNATURE,
+    EncryptedExtensions, Finished, KeyShareEntry, KeyUpdate, NewSessionTicket, PskIdentity,
+    ServerHello, TLS_AES_128_GCM_SHA256, TLS13_VERSION, X25519_GROUP,
 };
 pub use identity::{AnonymousIdentity, CertificateKey, ServerIdentity};
 pub use keyschedule::{
@@ -72,5 +79,6 @@ pub use keyschedule::{
     derive_secret, finished_verify_data, hkdf_expand_label, verify_finished,
 };
 pub use record::{ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN, RecordKeys, TAG_LEN};
-pub use stream::{TlsAcceptor, TlsConnector, TlsStream};
+pub use session::{MemorySessionCache, Session, SessionCache};
+pub use stream::{ClientConfig, PskMode, ServerConfig, TlsAcceptor, TlsConnector, TlsStream};
 pub use x25519::{BASE_POINT, X25519_LEN, is_all_zero, x25519, x25519_base};

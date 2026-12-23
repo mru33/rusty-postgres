@@ -25,7 +25,7 @@ use rusty_wal::{ResourceManager, WalError, WalRecord};
 use crate::error::HeapError;
 use crate::heap::HeapTable;
 use crate::page::{set_redirect, with_item_mut};
-use crate::tuple::{MAX_TUPLE_SIZE, decode_header, overwrite_header};
+use crate::tuple::{MAX_TUPLE_SIZE, decode_header, overwrite_ctid, overwrite_header};
 
 /// Resource-manager id used by heap tuple records.
 pub const HEAP_RMID: u8 = 2;
@@ -407,6 +407,38 @@ pub(crate) fn apply_record_to_page(
                 return Err(HeapError::Corrupt(format!(
                     "redo new version landed at {inserted_new}, expected {new}"
                 )));
+            }
+            with_item_mut(page, history, |bytes| {
+                overwrite_ctid(
+                    bytes,
+                    record.block,
+                    u16::try_from(new).map_err(|_| HeapError::TooLarge)?,
+                )
+            })?;
+            for probe in 0..page.item_count() {
+                if page.item_id(probe)?.flags() != rusty_storage::LP_REDIRECT {
+                    continue;
+                }
+                let Some(existing) = crate::page::redirect_chain(page, probe)? else {
+                    continue;
+                };
+                if existing.final_index != old {
+                    continue;
+                }
+                for &saved in existing.history.iter().rev() {
+                    let saved_id = page.item_id(saved)?;
+                    if saved_id.is_unused() || saved_id.flags() == rusty_storage::LP_REDIRECT {
+                        continue;
+                    }
+                    with_item_mut(page, saved, |bytes| {
+                        overwrite_ctid(
+                            bytes,
+                            record.block,
+                            u16::try_from(history).map_err(|_| HeapError::TooLarge)?,
+                        )
+                    })?;
+                    break;
+                }
             }
             set_redirect(page, old, new, Some(history))
         }

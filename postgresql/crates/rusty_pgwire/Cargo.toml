@@ -7,3 +7,4 @@ rust-version.workspace = true
 description = "Safe, allocation-conscious PostgreSQL v3 wire protocol codec."
 
 [dependencies]
+rusty_types = { path = "../rusty_types" }

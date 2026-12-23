@@ -8,6 +8,8 @@ pub const TLS13_VERSION: u16 = 0x0304;
 const LEGACY_VERSION: u16 = 0x0303;
 /// The `TLS_CHACHA20_POLY1305_SHA256` cipher suite.
 pub const CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+/// The `TLS_AES_128_GCM_SHA256` cipher suite.
+pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 /// The `x25519` named group.
 pub const X25519_GROUP: u16 = 0x001d;
 /// The `ed25519` signature scheme.
@@ -19,16 +21,24 @@ pub const ALPN_POSTGRESQL: &str = "postgresql";
 
 pub(crate) const MESSAGE_CLIENT_HELLO: u8 = 1;
 pub(crate) const MESSAGE_SERVER_HELLO: u8 = 2;
+pub(crate) const MESSAGE_NEW_SESSION_TICKET: u8 = 4;
 pub(crate) const MESSAGE_ENCRYPTED_EXTENSIONS: u8 = 8;
 pub(crate) const MESSAGE_CERTIFICATE: u8 = 11;
+pub(crate) const MESSAGE_CERTIFICATE_REQUEST: u8 = 13;
 pub(crate) const MESSAGE_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const MESSAGE_FINISHED: u8 = 20;
+pub(crate) const MESSAGE_KEY_UPDATE: u8 = 24;
 
 const EXTENSION_SERVER_NAME: u16 = 0;
 const EXTENSION_SUPPORTED_GROUPS: u16 = 10;
 const EXTENSION_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXTENSION_ALPN: u16 = 16;
+const EXTENSION_PRE_SHARED_KEY: u16 = 41;
+const EXTENSION_EARLY_DATA: u16 = 42;
 const EXTENSION_SUPPORTED_VERSIONS: u16 = 43;
+const EXTENSION_COOKIE: u16 = 44;
+const EXTENSION_PSK_KEY_EXCHANGE_MODES: u16 = 45;
+const EXTENSION_CERTIFICATE_AUTHORITIES: u16 = 47;
 const EXTENSION_KEY_SHARE: u16 = 51;
 
 fn decode_error(reason: impl Into<String>) -> TlsError {
@@ -48,6 +58,10 @@ impl<'a> Reader<'a> {
 
     fn remaining(&self) -> usize {
         self.data.len() - self.position
+    }
+
+    fn position(&self) -> usize {
+        self.position
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], TlsError> {
@@ -70,6 +84,11 @@ impl<'a> Reader<'a> {
     fn u16(&mut self) -> Result<u16, TlsError> {
         let bytes = self.take(2)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, TlsError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn u24(&mut self) -> Result<usize, TlsError> {
@@ -120,6 +139,11 @@ impl Writer {
         self
     }
 
+    fn u32(&mut self, value: u32) -> &mut Self {
+        self.0.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
     fn u24(&mut self, value: usize) -> &mut Self {
         self.0.push((value >> 16) as u8);
         self.0.push((value >> 8) as u8);
@@ -165,7 +189,7 @@ fn wrap(message_type: u8, body: &[u8]) -> Vec<u8> {
 
 type Extensions = Vec<(u16, Vec<u8>)>;
 
-fn encode_extensions(extensions: &Extensions) -> Vec<u8> {
+fn encode_extensions(extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut body = Writer::new();
     for (extension_type, data) in extensions {
         body.u16(*extension_type).vec_u16(data);
@@ -346,6 +370,15 @@ fn parse_versions(data: &[u8]) -> Result<Vec<u16>, TlsError> {
     Ok(versions)
 }
 
+/// A pre-shared key identity offered in a ClientHello.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PskIdentity {
+    /// The opaque ticket.
+    pub identity: Vec<u8>,
+    /// Obfuscated ticket age in milliseconds.
+    pub obfuscated_ticket_age: u32,
+}
+
 /// A ClientHello message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -367,6 +400,14 @@ pub struct ClientHello {
     pub supported_versions: Vec<u16>,
     /// Offered key shares.
     pub key_shares: Vec<KeyShareEntry>,
+    /// Offered PSK key exchange modes (0 = `psk_ke`, 1 = `psk_dhe_ke`).
+    pub psk_key_exchange_modes: Vec<u8>,
+    /// Offered pre-shared key identities.
+    pub psk_identities: Vec<PskIdentity>,
+    /// PSK binders, one per identity.
+    pub psk_binders: Vec<Vec<u8>>,
+    /// Cookie from a HelloRetryRequest, echoed in the second ClientHello.
+    pub cookie: Option<Vec<u8>>,
 }
 
 impl ClientHello {
@@ -391,11 +432,38 @@ impl ClientHello {
             EXTENSION_SUPPORTED_VERSIONS,
             encode_versions(&self.supported_versions),
         ));
+        if !self.psk_key_exchange_modes.is_empty() {
+            let mut data = Writer::new();
+            data.vec_u8(&self.psk_key_exchange_modes);
+            extensions.push((EXTENSION_PSK_KEY_EXCHANGE_MODES, data.into_inner()));
+        }
+        if let Some(cookie) = &self.cookie {
+            let mut data = Writer::new();
+            data.vec_u16(cookie);
+            extensions.push((EXTENSION_COOKIE, data.into_inner()));
+        }
         if !self.key_shares.is_empty() {
             extensions.push((
                 EXTENSION_KEY_SHARE,
                 encode_client_key_share(&self.key_shares),
             ));
+        }
+        if !self.psk_identities.is_empty() {
+            let mut identities = Writer::new();
+            for identity in &self.psk_identities {
+                identities
+                    .vec_u16(&identity.identity)
+                    .u32(identity.obfuscated_ticket_age);
+            }
+            let identities = identities.into_inner();
+            let mut binders = Writer::new();
+            for binder in &self.psk_binders {
+                binders.vec_u8(binder);
+            }
+            let binders = binders.into_inner();
+            let mut data = Writer::new();
+            data.vec_u16(&identities).vec_u16(&binders);
+            extensions.push((EXTENSION_PRE_SHARED_KEY, data.into_inner()));
         }
 
         let mut body = Writer::new();
@@ -410,6 +478,15 @@ impl ClientHello {
 
     /// Parse a ClientHello body (the bytes after the handshake header).
     pub fn parse(body: &[u8]) -> Result<Self, TlsError> {
+        Ok(Self::parse_with_binder_offset(body)?.0)
+    }
+
+    /// Parse a ClientHello and locate the PSK binder, if one is present.
+    ///
+    /// The returned offset is measured from the start of the body and points
+    /// at the first binder byte; the binder is computed over the handshake
+    /// message truncated there (including the 4-byte handshake header).
+    pub fn parse_with_binder_offset(body: &[u8]) -> Result<(Self, Option<usize>), TlsError> {
         let mut reader = Reader::new(body);
         let legacy_version = reader.u16()?;
         if legacy_version != LEGACY_VERSION {
@@ -444,8 +521,12 @@ impl ClientHello {
             signature_algorithms: Vec::new(),
             supported_versions: Vec::new(),
             key_shares: Vec::new(),
+            psk_key_exchange_modes: Vec::new(),
+            psk_identities: Vec::new(),
+            psk_binders: Vec::new(),
+            cookie: None,
         };
-        for (extension_type, data) in &extensions {
+        for (index, (extension_type, data)) in extensions.iter().enumerate() {
             match *extension_type {
                 EXTENSION_SERVER_NAME => hello.server_name = parse_server_name(data)?,
                 EXTENSION_SUPPORTED_GROUPS => hello.supported_groups = parse_u16_list(data)?,
@@ -455,11 +536,95 @@ impl ClientHello {
                 EXTENSION_ALPN => hello.alpn_protocols = parse_alpn(data)?,
                 EXTENSION_SUPPORTED_VERSIONS => hello.supported_versions = parse_versions(data)?,
                 EXTENSION_KEY_SHARE => hello.key_shares = parse_client_key_share(data)?,
+                EXTENSION_PSK_KEY_EXCHANGE_MODES => {
+                    let mut modes = Reader::new(data);
+                    hello.psk_key_exchange_modes = modes.vec_u8()?.to_vec();
+                    modes.finish()?;
+                }
+                EXTENSION_COOKIE => {
+                    let mut cookie = Reader::new(data);
+                    hello.cookie = Some(cookie.vec_u16()?.to_vec());
+                    cookie.finish()?;
+                }
+                EXTENSION_PRE_SHARED_KEY => {
+                    if index + 1 != extensions.len() {
+                        return Err(decode_error("pre_shared_key must be the last extension"));
+                    }
+                    let mut psk = Reader::new(data);
+                    hello.psk_identities = parse_psk_identities(&mut psk)?;
+                    hello.psk_binders = parse_psk_binders(&mut psk)?;
+                    psk.finish()?;
+                    if hello.psk_identities.len() != hello.psk_binders.len() {
+                        return Err(decode_error("PSK identity and binder counts differ"));
+                    }
+                }
                 _ => {}
             }
         }
-        Ok(hello)
+        let binder_offset = if hello.psk_binders.is_empty() {
+            None
+        } else {
+            Some(locate_binders(body)?)
+        };
+        Ok((hello, binder_offset))
     }
+}
+
+fn parse_psk_identities(reader: &mut Reader<'_>) -> Result<Vec<PskIdentity>, TlsError> {
+    let raw = reader.vec_u16()?;
+    let mut inner = Reader::new(raw);
+    let mut identities = Vec::new();
+    while inner.remaining() > 0 {
+        identities.push(PskIdentity {
+            identity: inner.vec_u16()?.to_vec(),
+            obfuscated_ticket_age: inner.u32()?,
+        });
+    }
+    inner.finish()?;
+    Ok(identities)
+}
+
+fn parse_psk_binders(reader: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, TlsError> {
+    let raw = reader.vec_u16()?;
+    let mut inner = Reader::new(raw);
+    let mut binders = Vec::new();
+    while inner.remaining() > 0 {
+        binders.push(inner.vec_u8()?.to_vec());
+    }
+    inner.finish()?;
+    Ok(binders)
+}
+
+/// Offset of the first binder byte within a ClientHello body.
+fn locate_binders(body: &[u8]) -> Result<usize, TlsError> {
+    let mut reader = Reader::new(body);
+    reader.u16()?;
+    reader.take(32)?;
+    reader.vec_u8()?;
+    reader.vec_u16()?;
+    reader.vec_u8()?;
+    let extensions_len = reader.u16()? as usize;
+    let extensions_end = reader.position() + extensions_len;
+    if extensions_end > body.len() {
+        return Err(decode_error("truncated extensions"));
+    }
+    while reader.position() < extensions_end {
+        let extension_type = reader.u16()?;
+        let length = reader.u16()? as usize;
+        let data_start = reader.position();
+        if data_start + length > extensions_end {
+            return Err(decode_error("truncated extension"));
+        }
+        if extension_type == EXTENSION_PRE_SHARED_KEY {
+            reader.vec_u16()?;
+            if reader.position() > data_start + length {
+                return Err(decode_error("truncated PSK identities"));
+            }
+            return Ok(reader.position());
+        }
+        reader.take(length)?;
+    }
+    Err(decode_error("pre_shared_key extension not found"))
 }
 
 /// A ServerHello message.
@@ -475,6 +640,8 @@ pub struct ServerHello {
     pub supported_version: Option<u16>,
     /// The server's key share.
     pub key_share: Option<KeyShareEntry>,
+    /// Index of the selected PSK identity, when the server accepted one.
+    pub selected_psk: Option<u16>,
 }
 
 impl ServerHello {
@@ -488,6 +655,11 @@ impl ServerHello {
         }
         if let Some(entry) = &self.key_share {
             extensions.push((EXTENSION_KEY_SHARE, encode_server_key_share(entry)));
+        }
+        if let Some(index) = self.selected_psk {
+            let mut data = Writer::new();
+            data.u16(index);
+            extensions.push((EXTENSION_PRE_SHARED_KEY, data.into_inner()));
         }
 
         let mut body = Writer::new();
@@ -531,12 +703,22 @@ impl ServerHello {
         let key_share = extension(&extensions, EXTENSION_KEY_SHARE)
             .map(parse_server_key_share)
             .transpose()?;
+        let selected_psk = match extension(&extensions, EXTENSION_PRE_SHARED_KEY) {
+            Some(data) => {
+                let mut psk_reader = Reader::new(data);
+                let index = psk_reader.u16()?;
+                psk_reader.finish()?;
+                Some(index)
+            }
+            None => None,
+        };
         Ok(Self {
             random,
             session_id,
             cipher_suite,
             supported_version,
             key_share,
+            selected_psk,
         })
     }
 }
@@ -693,6 +875,165 @@ impl Finished {
     }
 }
 
+/// A CertificateRequest message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateRequest {
+    /// Opaque request context, echoed by the client.
+    pub request_context: Vec<u8>,
+    /// Signature schemes the server accepts.
+    pub signature_algorithms: Vec<u16>,
+    /// DER-encoded distinguished names of acceptable CAs.
+    pub certificate_authorities: Vec<Vec<u8>>,
+}
+
+impl CertificateRequest {
+    /// Encode the message, including its handshake header.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut extensions: Extensions = Vec::new();
+        if !self.signature_algorithms.is_empty() {
+            extensions.push((
+                EXTENSION_SIGNATURE_ALGORITHMS,
+                encode_u16_list(&self.signature_algorithms),
+            ));
+        }
+        if !self.certificate_authorities.is_empty() {
+            let mut authorities = Writer::new();
+            for authority in &self.certificate_authorities {
+                authorities.vec_u16(authority);
+            }
+            let authorities = authorities.into_inner();
+            let mut data = Writer::new();
+            data.vec_u16(&authorities);
+            extensions.push((EXTENSION_CERTIFICATE_AUTHORITIES, data.into_inner()));
+        }
+        let mut body = Writer::new();
+        body.vec_u8(&self.request_context)
+            .bytes(&encode_extensions(&extensions));
+        wrap(MESSAGE_CERTIFICATE_REQUEST, &body.into_inner())
+    }
+
+    /// Parse a CertificateRequest body.
+    pub fn parse(body: &[u8]) -> Result<Self, TlsError> {
+        let mut reader = Reader::new(body);
+        let request_context = reader.vec_u8()?.to_vec();
+        let extensions = parse_extensions(&mut reader)?;
+        reader.finish()?;
+        let mut request = Self {
+            request_context,
+            signature_algorithms: Vec::new(),
+            certificate_authorities: Vec::new(),
+        };
+        for (extension_type, data) in &extensions {
+            match *extension_type {
+                EXTENSION_SIGNATURE_ALGORITHMS => {
+                    request.signature_algorithms = parse_u16_list(data)?;
+                }
+                EXTENSION_CERTIFICATE_AUTHORITIES => {
+                    request.certificate_authorities = parse_u16_prefixed_list(data)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(request)
+    }
+}
+
+fn parse_u16_prefixed_list(data: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+    let mut reader = Reader::new(data);
+    let raw = reader.vec_u16()?;
+    reader.finish()?;
+    let mut inner = Reader::new(raw);
+    let mut values = Vec::new();
+    while inner.remaining() > 0 {
+        values.push(inner.vec_u16()?.to_vec());
+    }
+    inner.finish()?;
+    Ok(values)
+}
+
+/// A KeyUpdate message (RFC 8446 section 4.6.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyUpdate {
+    /// Whether the peer is asked to update its sending keys too.
+    pub request_update: bool,
+}
+
+impl KeyUpdate {
+    /// Encode the message, including its handshake header.
+    pub fn encode(&self) -> Vec<u8> {
+        wrap(MESSAGE_KEY_UPDATE, &[u8::from(self.request_update)])
+    }
+
+    /// Parse a KeyUpdate body.
+    pub fn parse(body: &[u8]) -> Result<Self, TlsError> {
+        match body {
+            [value @ (0 | 1)] => Ok(Self {
+                request_update: *value == 1,
+            }),
+            _ => Err(decode_error("invalid KeyUpdate request value")),
+        }
+    }
+}
+
+/// A NewSessionTicket message (RFC 8446 section 4.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSessionTicket {
+    /// Ticket lifetime in seconds.
+    pub ticket_lifetime: u32,
+    /// Value added to the ticket age before sending it.
+    pub ticket_age_add: u32,
+    /// Per-ticket nonce used to derive the PSK.
+    pub ticket_nonce: Vec<u8>,
+    /// The opaque ticket.
+    pub ticket: Vec<u8>,
+    /// Maximum amount of 0-RTT data, zero when early data is not allowed.
+    pub max_early_data: u32,
+}
+
+impl NewSessionTicket {
+    /// Encode the message, including its handshake header.
+    pub fn encode(&self) -> Vec<u8> {
+        let extensions = encode_extensions(&[(
+            EXTENSION_EARLY_DATA,
+            self.max_early_data.to_be_bytes().to_vec(),
+        )]);
+        let mut body = Writer::new();
+        body.u32(self.ticket_lifetime)
+            .u32(self.ticket_age_add)
+            .vec_u8(&self.ticket_nonce)
+            .vec_u16(&self.ticket)
+            .bytes(&extensions);
+        wrap(MESSAGE_NEW_SESSION_TICKET, &body.into_inner())
+    }
+
+    /// Parse a NewSessionTicket body.
+    pub fn parse(body: &[u8]) -> Result<Self, TlsError> {
+        let mut reader = Reader::new(body);
+        let ticket_lifetime = reader.u32()?;
+        let ticket_age_add = reader.u32()?;
+        let ticket_nonce = reader.vec_u8()?.to_vec();
+        let ticket = reader.vec_u16()?.to_vec();
+        let extensions = parse_extensions(&mut reader)?;
+        reader.finish()?;
+        let max_early_data = match extension(&extensions, EXTENSION_EARLY_DATA) {
+            Some(data) => {
+                let mut early = Reader::new(data);
+                let maximum = early.u32()?;
+                early.finish()?;
+                maximum
+            }
+            None => 0,
+        };
+        Ok(Self {
+            ticket_lifetime,
+            ticket_age_add,
+            ticket_nonce,
+            ticket,
+            max_early_data,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +1052,10 @@ mod tests {
                 group: X25519_GROUP,
                 key_exchange: vec![9; 32],
             }],
+            psk_key_exchange_modes: Vec::new(),
+            psk_identities: Vec::new(),
+            psk_binders: Vec::new(),
+            cookie: None,
         }
     }
 
@@ -776,6 +1121,7 @@ mod tests {
                 group: X25519_GROUP,
                 key_exchange: vec![2; 32],
             }),
+            selected_psk: None,
         };
         let encoded = hello.encode();
         assert_eq!(encoded[0], MESSAGE_SERVER_HELLO);
@@ -855,5 +1201,75 @@ mod tests {
     fn reader_rejects_length_overflow() {
         let mut reader = Reader::new(&[0xff, 0xff, 0xff]);
         assert!(reader.vec_u24().is_err());
+    }
+
+    #[test]
+    fn client_hello_psk_roundtrip() {
+        let mut hello = sample_client_hello();
+        hello.psk_key_exchange_modes = vec![1];
+        hello.psk_identities = vec![PskIdentity {
+            identity: vec![3; 32],
+            obfuscated_ticket_age: 7,
+        }];
+        hello.psk_binders = vec![vec![4; 32]];
+        let encoded = hello.encode();
+        let (parsed, binder_offset) =
+            ClientHello::parse_with_binder_offset(&encoded[4..]).expect("parse");
+        assert_eq!(parsed, hello);
+        assert_eq!(binder_offset, Some(encoded.len() - 4 - 2 - 1 - 32));
+    }
+
+    #[test]
+    fn server_hello_selected_psk_roundtrip() {
+        let hello = ServerHello {
+            random: [1u8; 32],
+            session_id: vec![2; 4],
+            cipher_suite: CHACHA20_POLY1305_SHA256,
+            supported_version: Some(TLS13_VERSION),
+            key_share: None,
+            selected_psk: Some(0),
+        };
+        let encoded = hello.encode();
+        assert_eq!(ServerHello::parse(&encoded[4..]).expect("parse"), hello);
+    }
+
+    #[test]
+    fn certificate_request_roundtrip() {
+        let message = CertificateRequest {
+            request_context: vec![1, 2],
+            signature_algorithms: vec![ED25519_SIGNATURE, ECDSA_P256_SHA256],
+            certificate_authorities: vec![vec![0x30, 0x00], vec![0x30, 0x01, 0x00]],
+        };
+        let encoded = message.encode();
+        assert_eq!(
+            CertificateRequest::parse(&encoded[4..]).expect("parse"),
+            message
+        );
+    }
+
+    #[test]
+    fn key_update_roundtrip() {
+        for request_update in [false, true] {
+            let message = KeyUpdate { request_update };
+            let encoded = message.encode();
+            assert_eq!(KeyUpdate::parse(&encoded[4..]).expect("parse"), message);
+        }
+        assert!(KeyUpdate::parse(&[2]).is_err());
+    }
+
+    #[test]
+    fn new_session_ticket_roundtrip() {
+        let message = NewSessionTicket {
+            ticket_lifetime: 3600,
+            ticket_age_add: 42,
+            ticket_nonce: vec![1, 2],
+            ticket: vec![3; 16],
+            max_early_data: 1024,
+        };
+        let encoded = message.encode();
+        assert_eq!(
+            NewSessionTicket::parse(&encoded[4..]).expect("parse"),
+            message
+        );
     }
 }

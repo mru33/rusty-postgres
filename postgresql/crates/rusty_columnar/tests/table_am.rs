@@ -47,6 +47,7 @@ fn table(columns: usize, target_rows: usize) -> (TempDir, ColumnarTable) {
     let options = TableOptions {
         target_rows,
         batch_size: 2,
+        sorted_by: Vec::new(),
     };
     let table = ColumnarTable::create(dir.path(), columns, options).expect("create table");
     (dir, table)
@@ -142,6 +143,7 @@ fn reopen_reads_flushed_parts() {
     let options = TableOptions {
         target_rows: 3,
         batch_size: 2,
+        sorted_by: Vec::new(),
     };
     {
         let mut table = ColumnarTable::create(dir.path(), 2, options).expect("create table");
@@ -298,6 +300,7 @@ fn delete_vector_hides_rows_and_persists() {
         TableOptions {
             target_rows: 3,
             batch_size: 2,
+            sorted_by: Vec::new(),
         },
     )
     .expect("create");
@@ -430,6 +433,7 @@ fn footer_corruption_is_detected() {
         TableOptions {
             target_rows: 4,
             batch_size: 2,
+            sorted_by: Vec::new(),
         },
     )
     .expect("create");
@@ -656,9 +660,11 @@ fn footer_roundtrip_and_checksum() {
                     min: Some(ZoneValue::Int(-1)),
                     max: Some(ZoneValue::Int(9)),
                 },
+                bloom: None,
             }],
         }],
         delete_vector,
+        statistics: None,
     };
     let bytes = footer.serialize();
     let parsed = PartFooter::parse(&bytes).expect("parse footer");

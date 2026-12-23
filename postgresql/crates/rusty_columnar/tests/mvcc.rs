@@ -57,6 +57,7 @@ impl Env {
             TableOptions {
                 target_rows,
                 batch_size: 16,
+                sorted_by: Vec::new(),
             },
         )
         .expect("create");

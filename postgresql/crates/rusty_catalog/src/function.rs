@@ -1,5 +1,6 @@
 //! Function entries, the in-memory form of `pg_proc` rows.
 
+use crate::acl::Acl;
 use crate::error::CatalogError;
 use crate::name::Ident;
 use crate::oid::Oid;
@@ -28,6 +29,17 @@ impl FunctionKind {
             Self::Procedure => 'p',
         }
     }
+
+    /// Parses a `pg_proc.prokind` code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'f' => Some(Self::Normal),
+            'a' => Some(Self::Aggregate),
+            'w' => Some(Self::Window),
+            'p' => Some(Self::Procedure),
+            _ => None,
+        }
+    }
 }
 
 /// Volatility class of a function (`pg_proc.provolatile`).
@@ -49,6 +61,16 @@ impl Volatility {
             Self::Immutable => 'i',
             Self::Stable => 's',
             Self::Volatile => 'v',
+        }
+    }
+
+    /// Parses a `pg_proc.provolatile` code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'i' => Some(Self::Immutable),
+            's' => Some(Self::Stable),
+            'v' => Some(Self::Volatile),
+            _ => None,
         }
     }
 }
@@ -76,6 +98,8 @@ pub struct FunctionEntry {
     pub volatility: Volatility,
     /// Whether the function returns `NULL` on `NULL` input (`proisstrict`).
     pub strict: bool,
+    /// The function ACL (`pg_proc.proacl`); empty means owner-only.
+    pub acl: Acl,
 }
 
 impl FunctionEntry {
@@ -105,6 +129,7 @@ impl FunctionEntry {
             kind: FunctionKind::Normal,
             volatility: Volatility::Volatile,
             strict: false,
+            acl: Acl::default(),
         })
     }
 
@@ -123,6 +148,12 @@ impl FunctionEntry {
     /// Sets the strictness flag.
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self
+    }
+
+    /// Sets the function ACL.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = acl;
         self
     }
 

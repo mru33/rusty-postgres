@@ -35,11 +35,14 @@
 
 pub mod analytical;
 pub mod cli;
+pub mod compare;
 pub mod dsn;
 pub mod error;
+pub mod generate;
 pub mod histogram;
 pub mod report;
 pub mod runner;
+pub mod selfbench;
 pub mod storage;
 pub mod workload;
 

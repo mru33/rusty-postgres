@@ -43,8 +43,8 @@ pub use index::{IndexColumn, IndexDescriptor, IndexRegistry, PathKey, pathkeys_s
 pub use plan::{Plan, PlanColumn};
 pub use planner::{Planner, plan_query};
 pub use query::{
-    AggregateExpr, Assignment, Const, ConstValue, DeleteQuery, Expr, InsertQuery, InsertSource,
-    JoinNode, JoinTree, JoinType, Query, RangeTblEntry, ResolvedColumn, SelectQuery,
-    SortGroupClause, TargetEntry, UpdateQuery, Var,
+    AggregateExpr, AnyAllQuantifier, Assignment, Const, ConstValue, CreateColumn, CreateTableQuery,
+    DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType, Query,
+    RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery, Var,
 };
 pub use rewrite::{RewriteOutcome, rewrite};

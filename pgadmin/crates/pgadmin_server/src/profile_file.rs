@@ -30,11 +30,11 @@
 //! }
 //! ```
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::atomic_file::write_atomically;
 use crate::error::{Error, Result};
 use crate::json::{self, Value};
 use crate::profiles::{
@@ -119,7 +119,7 @@ impl FileProfileStore {
         let mut guard = self.lock();
         let mut candidate = guard.clone();
         let output = change(&mut candidate)?;
-        write_atomically(&self.path, &serialize(&candidate))?;
+        write_atomically(&self.path, &serialize(&candidate), "profile store")?;
         *guard = candidate;
         Ok(output)
     }
@@ -165,6 +165,7 @@ impl ProfileStore for FileProfileStore {
                 profile.database.trim().to_owned(),
                 sealed_password,
                 profile.read_only,
+                profile.owner_id,
             );
             state.next_id += 1;
             state.profiles.push(stored.clone());
@@ -192,6 +193,7 @@ impl ProfileStore for FileProfileStore {
                 profile.database.trim().to_owned(),
                 sealed_password,
                 profile.read_only,
+                profile.owner_id,
             );
             state.profiles[index] = updated.clone();
             Ok(updated)
@@ -224,6 +226,7 @@ fn serialize(state: &FileState) -> Vec<u8> {
                 },
             ),
             ("read_only", Value::from(profile.read_only())),
+            ("owner_id", Value::from(profile.owner_id())),
         ])
     }));
     let document = Value::object([
@@ -320,6 +323,8 @@ fn parse_profile(
         }
         Some(_) => return Err("password must be a string or null".to_owned()),
     };
+    // Added after the first schema revision; absent means unowned legacy data.
+    let owner_id = value.get("owner_id").and_then(Value::as_u64).unwrap_or(0);
 
     let input = NewProfile {
         name: name.to_owned(),
@@ -329,6 +334,7 @@ fn parse_profile(
         database: database.to_owned(),
         password: None,
         read_only,
+        owner_id,
     };
     input
         .validate()
@@ -342,6 +348,7 @@ fn parse_profile(
         database.to_owned(),
         sealed_password,
         read_only,
+        owner_id,
     ))
 }
 
@@ -351,49 +358,6 @@ fn required_string<'a>(value: &'a Value, key: &str) -> std::result::Result<&'a s
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| format!("{key} must be a non-empty string"))
-}
-
-fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        fs::create_dir_all(parent)
-            .map_err(|error| store_error(path, format!("could not create directory: {error}")))?;
-    }
-    let directory = parent.unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("profiles.json");
-    let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", crate::random::token(8)));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        {
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(())
-    })();
-
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(store_error(path, format!("could not write file: {error}")));
-    }
-    Ok(())
 }
 
 fn store_error(path: &Path, message: impl std::fmt::Display) -> Error {
@@ -439,6 +403,7 @@ mod tests {
             database: "postgres".to_owned(),
             password: password.map(str::to_owned),
             read_only: true,
+            owner_id: 0,
         }
     }
 

@@ -485,6 +485,8 @@ pub fn clamp_selectivity(selectivity: f64) -> f64 {
 #[must_use]
 pub fn selectivity(expr: &Expr) -> f64 {
     let result = match expr {
+        Expr::WindowFunc(_) => 1.0,
+        Expr::Grouping { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Const(constant) => match &constant.value {
             ConstValue::Boolean(true) => 1.0,
             ConstValue::Boolean(false) => 0.0,
@@ -541,6 +543,7 @@ pub fn selectivity(expr: &Expr) -> f64 {
         Expr::Var(_) | Expr::Param(_) => DEFAULT_UNKNOWN_SEL,
         Expr::ScalarSubquery(_) | Expr::Exists(_) => DEFAULT_UNKNOWN_SEL,
         Expr::InSubquery { .. } => DEFAULT_EQ_SEL,
+        Expr::AnyAllSubquery { .. } | Expr::AnyAllArray { .. } => DEFAULT_EQ_SEL,
         Expr::Unary { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Row(_) | Expr::Array { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Default => 1.0,

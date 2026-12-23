@@ -33,6 +33,23 @@ pub enum ReplicationError {
     SlotNotFound(String),
     /// A replication slot with this name already exists.
     SlotExists(String),
+    /// No publication with this name exists.
+    PublicationNotFound(String),
+    /// No subscription with this name exists.
+    SubscriptionNotFound(String),
+    /// A subscription with this name already exists.
+    SubscriptionExists(String),
+    /// A change could not be applied and the policy is to stop.
+    ApplyConflict {
+        /// Relation involved.
+        relation_id: u32,
+        /// Conflict category, such as `unique_violation`.
+        kind: String,
+        /// Details reported by the server or the apply logic.
+        reason: String,
+    },
+    /// The PostgreSQL client reported an error.
+    Client(String),
     /// The slot is reserved by another process.
     SlotActive {
         /// Slot name.
@@ -103,6 +120,18 @@ impl fmt::Display for ReplicationError {
             }
             Self::SlotNotFound(name) => write!(f, "replication slot {name:?} does not exist"),
             Self::SlotExists(name) => write!(f, "replication slot {name:?} already exists"),
+            Self::PublicationNotFound(name) => write!(f, "publication {name:?} does not exist"),
+            Self::SubscriptionNotFound(name) => write!(f, "subscription {name:?} does not exist"),
+            Self::SubscriptionExists(name) => write!(f, "subscription {name:?} already exists"),
+            Self::ApplyConflict {
+                relation_id,
+                kind,
+                reason,
+            } => write!(
+                f,
+                "apply conflict on relation {relation_id} ({kind}): {reason}"
+            ),
+            Self::Client(reason) => write!(f, "client error: {reason}"),
             Self::SlotActive { name, pid } => {
                 write!(f, "replication slot {name:?} is active for process {pid}")
             }
@@ -139,6 +168,11 @@ impl std::error::Error for ReplicationError {
             | Self::InvalidName(_)
             | Self::SlotNotFound(_)
             | Self::SlotExists(_)
+            | Self::PublicationNotFound(_)
+            | Self::SubscriptionNotFound(_)
+            | Self::SubscriptionExists(_)
+            | Self::ApplyConflict { .. }
+            | Self::Client(_)
             | Self::SlotActive { .. }
             | Self::InvalidLsn(_)
             | Self::TimelineOverflow

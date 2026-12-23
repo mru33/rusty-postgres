@@ -26,9 +26,11 @@
 
 mod bitmap;
 mod bits;
+mod bloom;
 mod column;
 mod error;
 mod predicate;
+mod statistics;
 
 pub mod bitpack;
 pub mod delta;
@@ -41,19 +43,27 @@ pub mod part;
 pub mod rle;
 pub mod table;
 pub mod varint;
+pub mod worker;
 
 pub use bitmap::DeleteVector;
+pub use bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
 pub use column::{ColumnKind, Recipe, ZoneMap, ZoneValue};
 pub use error::{CodecError, TableError};
 pub use part::{
     ChunkDescriptor, ColumnStats, MvccChunks, Part, PartFooter, PartStats, RowGroupDirectory,
 };
 pub use predicate::Predicate;
+pub use statistics::{
+    ColumnStatistics, DISTINCT_CAP, HISTOGRAM_BUCKETS, HistogramBucket, MCV_LIMIT, McvEntry,
+    TableStatistics,
+};
 pub use table::{
-    AnalyzeStats, ColumnAnalysis, ColumnarTable, CompactionStats, MvccScan, MvccVacuumStats, Row,
-    RowBatch, RowId, RowVersion, ScanRequest, ScanStats, TableAm, TableOptions, TableScan,
+    AnalyzeStats, BulkStats, BulkWriter, ClogSnapshot, ColumnAnalysis, ColumnarTable,
+    CompactionOptions, CompactionStats, MvccScan, MvccVacuumStats, Row, RowBatch, RowId,
+    RowVersion, ScanRequest, ScanStats, TableAm, TableOptions, TableScan, TransactionStatusSource,
     VacuumStats,
 };
+pub use worker::{CompactionWorker, WorkerStats};
 
 /// Largest number of values a decoder will materialize for one call.
 pub(crate) const MAX_VALUES: usize = 1 << 24;

@@ -5,7 +5,10 @@ use std::process::ExitCode;
 use rusty_bench::BenchError;
 use rusty_bench::analytical::{self, AnalyticalReport};
 use rusty_bench::cli::{self, Command, Invocation, OutputFormat, Parsed};
+use rusty_bench::compare;
+use rusty_bench::generate;
 use rusty_bench::runner;
+use rusty_bench::selfbench;
 use rusty_bench::storage;
 
 fn main() -> ExitCode {
@@ -52,6 +55,42 @@ fn execute(invocation: Invocation) -> Result<(), BenchError> {
         }
         Command::Size(config) => {
             let report = storage::run_size(&config)?;
+            match output {
+                OutputFormat::Json => println!("{}", report.render_json()),
+                OutputFormat::Table => print!("{}", report.render_table()),
+                OutputFormat::Csv => {
+                    return Err(BenchError::Config(
+                        "--csv is only supported for clickbench and tpch query results".to_owned(),
+                    ));
+                }
+            }
+        }
+        Command::Generate(config) => {
+            let report = generate::run_generate(&config)?;
+            match output {
+                OutputFormat::Json => println!("{}", report.render_json()),
+                OutputFormat::Table => print!("{}", report.render_table()),
+                OutputFormat::Csv => {
+                    return Err(BenchError::Config(
+                        "--csv is only supported for clickbench and tpch query results".to_owned(),
+                    ));
+                }
+            }
+        }
+        Command::Compare(config) => {
+            let report = compare::run_compare(&config)?;
+            match output {
+                OutputFormat::Json => println!("{}", report.render_json()),
+                OutputFormat::Table => print!("{}", report.render_table()),
+                OutputFormat::Csv => {
+                    return Err(BenchError::Config(
+                        "--csv is only supported for clickbench and tpch query results".to_owned(),
+                    ));
+                }
+            }
+        }
+        Command::Selfbench(config) => {
+            let report = selfbench::run_selfbench(&config)?;
             match output {
                 OutputFormat::Json => println!("{}", report.render_json()),
                 OutputFormat::Table => print!("{}", report.render_table()),

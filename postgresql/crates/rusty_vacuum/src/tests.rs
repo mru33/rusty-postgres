@@ -22,6 +22,7 @@ use crate::driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexVacuum, index_tid, vacuum_indexes};
 use crate::test_support::TempDir;
+use crate::wraparound::{WraparoundConfig, WraparoundGuard};
 
 fn xid(raw: u32) -> TransactionId {
     TransactionId::from_u32(raw)
@@ -735,4 +736,214 @@ fn empty_relation_vacuums_to_zero() {
     assert!(outcome.dead_tids.is_empty());
     assert!(outcome.visibility_map.is_empty());
     assert!(outcome.table_stats.is_none());
+    assert_eq!(outcome.relation_blocks, 0);
+    assert_eq!(outcome.visible_fraction(), 0.0);
+}
+
+#[test]
+fn aggressive_freeze_ignores_the_freeze_horizon() {
+    let dir = TempDir::new("aggressive");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 1500, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_freeze_min_age(0)
+        .with_relfrozenxid(xid(3));
+    let normal = vacuum(&path, &snap, &clog, 1000, options);
+    assert_eq!(normal.stats.tuples_frozen, 0, "1500 is above the horizon");
+
+    let aggressive = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        options.with_aggressive_freeze(true),
+    );
+    assert_eq!(aggressive.stats.tuples_frozen, 1);
+    let table = HeapTable::open(&path).unwrap();
+    let rows = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    assert!(rows[0].header.is_frozen());
+}
+
+#[test]
+fn aggressive_freeze_skips_in_progress_xids() {
+    let dir = TempDir::new("aggressive_xip");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 1500, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+
+    let snap = snapshot(1, 100_000, &[1500], 100);
+    let options = VacuumOptions::default()
+        .with_freeze_min_age(0)
+        .with_aggressive_freeze(true);
+    let outcome = vacuum(&path, &snap, &clog, 1000, options);
+    assert_eq!(outcome.stats.tuples_frozen, 0);
+}
+
+#[test]
+fn dead_tid_budget_spills_and_the_index_vacuum_still_runs() {
+    let dir = TempDir::new("dead_spill_driver");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let live = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    let also_dead = insert(&mut table, &mut clog, 12, &[Datum::Int4(3)]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    assert!(table.delete(also_dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let mut btree: BTreeIndex = BTreeIndex::create(dir.join("btree"), false).unwrap();
+    btree.insert(b"live", index_tid(live)).unwrap();
+    btree.insert(b"dead", index_tid(dead)).unwrap();
+    btree.insert(b"also_dead", index_tid(also_dead)).unwrap();
+
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_truncate(false)
+        .with_dead_tid_budget(1);
+    let mut indexes: [&mut dyn IndexVacuum; 1] = [&mut btree];
+    let outcome = VacuumDriver::new(&path, options)
+        .vacuum_with_indexes(
+            &VacuumParams::new(&snap, &clog, TransactionId::INVALID, xid(1000)),
+            &mut indexes,
+            &[],
+        )
+        .unwrap();
+    assert!(outcome.dead_tid_stats.spilled > 0);
+    assert!(outcome.dead_tid_stats.spill_batches > 0);
+    assert_eq!(outcome.dead_tids.len(), 2);
+    assert_eq!(outcome.indexes_vacuumed, 2);
+    assert_eq!(outcome.index_stats.len(), 1);
+    assert_eq!(outcome.index_stats[0].dead_entries, 2);
+    assert_eq!(outcome.index_stats[0].live_entries, 1);
+    assert!(btree.search(b"dead").unwrap().is_empty());
+}
+
+#[test]
+fn visibility_map_fraction_is_measured_across_pages() {
+    let dir = TempDir::new("vm_fraction");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let mut clog = Clog::in_memory();
+    for index in 0..800u32 {
+        insert(
+            &mut table,
+            &mut clog,
+            10 + index,
+            &[
+                Datum::Int4(index as i32),
+                Datum::Text(format!("row-{index:05}")),
+            ],
+        );
+    }
+    let blocks = table.nblocks();
+    assert!(blocks >= 3);
+    let snap = visible_snapshot();
+    let tids = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    let last_block = blocks - 1;
+    let doomed = tids
+        .iter()
+        .find(|tuple| tuple.tid.block() == last_block)
+        .unwrap()
+        .tid;
+    assert!(table.delete(doomed, xid(90_000), cid(0)).unwrap());
+    table.flush().unwrap();
+    drop(table);
+
+    let outcome = vacuum(
+        &path,
+        &snap,
+        &clog,
+        1000,
+        VacuumOptions::default().with_truncate(false),
+    );
+    assert_eq!(outcome.relation_blocks, blocks);
+    assert!(outcome.is_all_visible(0));
+    assert!(!outcome.is_all_visible(last_block));
+    let expected = f64::from(blocks - 1) / f64::from(blocks);
+    assert!((outcome.visible_fraction() - expected).abs() < f64::EPSILON);
+}
+
+#[test]
+fn parallel_driver_vacuums_disjoint_indexes() {
+    let dir = TempDir::new("parallel_driver");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    let live = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+    let dead = insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+    assert!(table.delete(dead, xid(20), cid(0)).unwrap());
+    clog.set_status(xid(20), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    drop(table);
+
+    let mut first: BTreeIndex = BTreeIndex::create(dir.join("first"), false).unwrap();
+    let mut second: BTreeIndex = BTreeIndex::create(dir.join("second"), false).unwrap();
+    let mut third: BTreeIndex = BTreeIndex::create(dir.join("third"), false).unwrap();
+    for index in [&mut first, &mut second, &mut third] {
+        index.insert(b"live", index_tid(live)).unwrap();
+        index.insert(b"dead", index_tid(dead)).unwrap();
+    }
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default().with_truncate(false);
+    let mut indexes: [&mut dyn IndexVacuum; 3] = [&mut first, &mut second, &mut third];
+    let outcome = VacuumDriver::new(&path, options)
+        .vacuum_with_indexes_parallel(
+            &VacuumParams::new(&snap, &clog, TransactionId::INVALID, xid(1000)),
+            &mut indexes,
+            &[],
+            3,
+        )
+        .unwrap();
+    assert_eq!(outcome.index_stats.len(), 3);
+    assert_eq!(outcome.index_workers, 3);
+    assert_eq!(outcome.indexes_vacuumed, 3);
+    assert_eq!(outcome.index_bloat().total_entries(), 6);
+    for index in [&mut first, &mut second, &mut third] {
+        assert!(index.search(b"dead").unwrap().is_empty());
+        assert_eq!(index.search(b"live").unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn wraparound_guard_drives_aggressive_freeze() {
+    let config = WraparoundConfig {
+        warn_age: 100,
+        emergency_age: 200,
+        refuse_writes_age: 300,
+        max_age: 400,
+    };
+    let guard = WraparoundGuard::new(config, xid(1000), xid(1250)).unwrap();
+    assert!(guard.needs_aggressive_freeze());
+    assert!(guard.check_write().is_ok());
+    let refusing = WraparoundGuard::new(config, xid(1000), xid(1300)).unwrap();
+    assert!(refusing.check_write().is_err());
+
+    let dir = TempDir::new("wraparound_driver");
+    let path = dir.join("heap");
+    let mut table = HeapTable::create(&path).unwrap();
+    let mut clog = Clog::in_memory();
+    insert(&mut table, &mut clog, 1500, &[Datum::Int4(1)]);
+    table.flush().unwrap();
+    drop(table);
+    let snap = visible_snapshot();
+    let options = VacuumOptions::default()
+        .with_freeze_min_age(0)
+        .with_wraparound_guard(&guard);
+    let outcome = vacuum(&path, &snap, &clog, 1000, options);
+    assert_eq!(outcome.stats.tuples_frozen, 1);
 }

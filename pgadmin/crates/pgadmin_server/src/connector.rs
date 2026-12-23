@@ -33,6 +33,7 @@ use rusty_client::{Client, ClientError, ClientOptions, SslMode};
 use crate::cancel::CancelFlag;
 use crate::error::{Error, Result};
 use crate::json::Value;
+use crate::metrics::Metrics;
 use crate::profiles::{ConnectionProfile, SecretCipher};
 use crate::readonly;
 
@@ -132,12 +133,27 @@ pub trait DatabaseConnector: Send + Sync {
 pub struct PgConnector {
     cipher: Arc<dyn SecretCipher>,
     config: ConnectorConfig,
+    metrics: Arc<Metrics>,
 }
 
 impl PgConnector {
-    /// Creates a connector that opens profile passwords with `cipher`.
+    /// Creates a connector that opens profile passwords with `cipher` and
+    /// records into the process-wide metrics registry.
     pub fn new(cipher: Arc<dyn SecretCipher>, config: ConnectorConfig) -> Self {
-        Self { cipher, config }
+        Self::new_with_metrics(cipher, config, crate::metrics::global_arc())
+    }
+
+    /// Creates a connector that records into `metrics`.
+    pub fn new_with_metrics(
+        cipher: Arc<dyn SecretCipher>,
+        config: ConnectorConfig,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            cipher,
+            config,
+            metrics,
+        }
     }
 
     /// Returns the configured limits.
@@ -188,9 +204,10 @@ impl DatabaseConnector for PgConnector {
         let sql = sql.to_owned();
         let config = self.config;
         let cancel = cancel.clone();
+        let metrics = Arc::clone(&self.metrics);
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = sender.send(run_query(options, &sql, config, &cancel));
+            let _ = sender.send(run_query(options, &sql, config, &cancel, &metrics));
         });
 
         match receiver.recv_timeout(config.query_timeout) {
@@ -210,7 +227,13 @@ impl DatabaseConnector for PgConnector {
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<String> {
         let timeout = self.config.connect_timeout.min(Duration::from_secs(3));
         let options = self.options(profile, timeout)?;
-        let client = Client::connect(options).map_err(map_test_error)?;
+        let client = match Client::connect(options) {
+            Ok(client) => client,
+            Err(error) => {
+                self.metrics.record_connect_failure();
+                return Err(map_test_error(error));
+            }
+        };
         let version = client
             .parameter("server_version")
             .unwrap_or("unknown")
@@ -225,12 +248,20 @@ fn run_query(
     sql: &str,
     config: ConnectorConfig,
     cancel: &CancelFlag,
+    metrics: &Metrics,
 ) -> Result<QueryResult> {
-    let mut client = Client::connect(options).map_err(map_client_error)?;
+    let mut client = match Client::connect(options) {
+        Ok(client) => client,
+        Err(error) => {
+            metrics.record_connect_failure();
+            return Err(map_client_error(error));
+        }
+    };
     let started = Instant::now();
     let results = match client.simple_query(sql) {
         Ok(results) => results,
         Err(error) => {
+            metrics.record_query_error(error.sqlstate());
             let _ = client.close();
             return Err(map_client_error(error));
         }
@@ -243,13 +274,16 @@ fn run_query(
     let mut last = None;
     for result in results {
         if cancel.is_cancelled() {
+            metrics.record_query_error(Some("57014"));
             return Err(query_cancelled());
         }
         if result.command_tag.is_some() || !result.columns.is_empty() || !result.rows.is_empty() {
             last = Some(result);
         }
     }
-    build_result(last.unwrap_or_default(), elapsed, config, cancel)
+    build_result(last.unwrap_or_default(), elapsed, config, cancel, metrics).inspect(|_| {
+        metrics.record_query_success();
+    })
 }
 
 fn build_result(
@@ -257,6 +291,7 @@ fn build_result(
     elapsed: Duration,
     config: ConnectorConfig,
     cancel: &CancelFlag,
+    metrics: &Metrics,
 ) -> Result<QueryResult> {
     if result.rows.len() > config.max_rows {
         return Err(Error::bad_gateway(format!(
@@ -276,6 +311,7 @@ fn build_result(
     let mut rows = Vec::with_capacity(result.rows.len());
     for row in result.rows {
         if cancel.is_cancelled() {
+            metrics.record_query_error(Some("57014"));
             return Err(query_cancelled());
         }
         let mut converted = Vec::with_capacity(row.len());

@@ -6,6 +6,7 @@ pub(crate) mod filter;
 pub(crate) mod index;
 pub(crate) mod join;
 pub(crate) mod limit;
+pub(crate) mod misc;
 pub(crate) mod project;
 pub(crate) mod result;
 pub(crate) mod scan;

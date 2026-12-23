@@ -15,7 +15,12 @@
 //! - [`like`] and [`like_escape`] implement SQL `LIKE`/`ILIKE` matching with a
 //!   linear dynamic program, so no pattern can cause catastrophic
 //!   backtracking.
-//! - [`lower`], [`upper`] and [`initcap`] provide case conversion.
+//! - [`lower`], [`upper`] and [`initcap`] provide case conversion, with
+//!   locale-specific variants and full Unicode case folding.
+//!
+//! Comparisons use Unicode code points or case-folded forms. No Unicode
+//! normalization (NFC/NFD) is performed, so canonically equivalent strings
+//! that differ in composition are not treated as equal.
 //!
 //! ```
 //! use rusty_encoding::{Encoding, convert_from_utf8, convert_to_utf8};
@@ -29,15 +34,26 @@
 #![deny(missing_docs)]
 
 mod case;
+mod case_tables;
 mod collation;
 mod encoding;
 mod like;
+mod normalization;
+mod normalization_tables;
+mod single_byte_tables;
 
-pub use case::{initcap, lower, upper};
-pub use collation::{C, CaseInsensitive, Collation, CollationRegistry, DefaultCollation, Posix};
+pub use case::{
+    CaseLocale, case_fold, case_fold_eq, case_fold_normalized, initcap, lower, lower_in, upper,
+    upper_in,
+};
+pub use collation::{
+    C, CaseInsensitive, Collation, CollationRegistry, DefaultCollation, FullCaseInsensitive,
+    LibcCollation, Normalized, Posix,
+};
 pub use encoding::{
     Encoding, EncodingError, MAX_IDENTIFIER_BYTES, NAMEDATALEN, char_length, char_length_in,
     clip_to_bytes, clip_to_chars, convert_from_utf8, convert_to_utf8, is_valid, octet_length,
     truncate_identifier,
 };
 pub use like::{like, like_escape};
+pub use normalization::{NormalizationForm, Normalizer, is_normalized, normalize, normalize_eq};

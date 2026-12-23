@@ -359,7 +359,10 @@ fn bootstrap_populates_core_relations() {
         assert!(relation.columns.len() > 1);
         assert!(relation.is_system());
     }
-    assert_eq!(catalog.relations_in(PG_CATALOG_NAMESPACE).count(), 11);
+    assert_eq!(
+        catalog.relations_in(PG_CATALOG_NAMESPACE).count(),
+        rusty_catalog::SYSTEM_RELATIONS.len()
+    );
 }
 
 #[test]

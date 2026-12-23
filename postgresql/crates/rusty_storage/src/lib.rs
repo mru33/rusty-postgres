@@ -32,7 +32,10 @@ pub mod page;
 pub mod smgr;
 pub mod wal;
 
-pub use buffer::{BufferId, BufferPool, BufferStats, BufferTag, Checkpoint, USAGE_MAX};
+pub use buffer::{
+    BufferId, BufferPool, BufferPoolConfig, BufferStats, BufferTag, Checkpoint,
+    MemoryAdviceOutcome, MemoryAdviceReport, USAGE_MAX,
+};
 pub use checksum::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
 pub use error::StorageError;
 pub use failpoint::{CrashFailpoint, Failpoint, FailpointKind};
@@ -42,7 +45,11 @@ pub use page::{
     ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, MAXALIGN, PAGE_HEADER_SIZE,
     PAGE_LAYOUT_VERSION, PAGE_SIZE, PAGE_SIZE_VERSION, Page,
 };
-pub use smgr::{RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile};
+pub use smgr::{
+    AlignedBuffer, CacheAdvice, DIRECT_IO_LENGTH_ALIGNMENT, DIRECT_IO_MEMORY_ALIGNMENT,
+    DIRECT_IO_OFFSET_ALIGNMENT, MappedRelation, O_DIRECT, RELSEG_SIZE, RELSEG_SIZE_BYTES,
+    RelationFile, direct_read, direct_write, fsync_directory,
+};
 pub use wal::{WalSink, WalWriterHandle, decode_full_page_image, encode_full_page_image};
 
 #[cfg(test)]

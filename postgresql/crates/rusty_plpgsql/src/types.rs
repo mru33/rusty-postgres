@@ -9,6 +9,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::{PlpgsqlError, Result, sqlstate};
+use crate::{OID_ANYARRAY, OID_ANYELEMENT};
 
 /// Resolves a SQL type name to its type OID.
 ///
@@ -34,8 +35,32 @@ pub(crate) fn type_oid_for_name(name: &str) -> u32 {
         "interval" => OID_INTERVAL,
         "json" => OID_JSON,
         "jsonb" => OID_JSONB,
+        "anyelement" => OID_ANYELEMENT,
+        "anyarray" => OID_ANYARRAY,
         _ => OID_TEXT,
     }
+}
+
+/// Returns `true` for the polymorphic pseudo types.
+pub(crate) fn is_polymorphic(oid: u32) -> bool {
+    oid == OID_ANYELEMENT || oid == OID_ANYARRAY
+}
+
+/// Binds a polymorphic parameter type to the actual argument it receives.
+///
+/// `anyelement` takes the argument's own type, `anyarray` the element type of
+/// an array argument. Non-polymorphic declarations are returned unchanged.
+pub(crate) fn resolve_polymorphic(declared: u32, value: &Datum) -> u32 {
+    if declared == OID_ANYELEMENT {
+        return value.type_oid();
+    }
+    if declared == OID_ANYARRAY {
+        return match value {
+            Datum::Array(items) => items.first().map(Datum::type_oid).unwrap_or(0),
+            other => other.type_oid(),
+        };
+    }
+    declared
 }
 
 /// Lower-cases a type name, drops array brackets and type modifiers, and

@@ -1,0 +1,283 @@
+//! Money functions and arithmetic.
+
+use rusty_types::TypeError;
+use rusty_types::datum::Datum;
+use rusty_types::money::Money;
+use rusty_types::numeric::Numeric;
+use rusty_types::oid::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_MONEY, OID_NUMERIC, OID_TEXT};
+
+use crate::error::FuncError;
+use crate::numeric_ops;
+use crate::registry::{Registry, scalar};
+
+/// Registers money arithmetic, comparisons and the `cash_words` stub.
+pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    let money_pair = &[OID_MONEY, OID_MONEY];
+    let money_int = &[OID_MONEY, OID_INT4];
+    let money_numeric = &[OID_MONEY, OID_NUMERIC];
+    let money_float = &[OID_MONEY, OID_FLOAT8];
+
+    for name in ["cash_pl", "+"] {
+        scalar(registry, name, money_pair, OID_MONEY, true, money_add)?;
+    }
+    for name in ["cash_mi", "-"] {
+        scalar(registry, name, money_pair, OID_MONEY, true, money_sub)?;
+    }
+    for name in ["cash_mul_int4", "*"] {
+        scalar(registry, name, money_int, OID_MONEY, true, money_mul_int)?;
+    }
+    for name in ["cash_div_int4", "/"] {
+        scalar(registry, name, money_int, OID_MONEY, true, money_div_int)?;
+    }
+    for name in ["cash_mul_numeric", "*"] {
+        scalar(
+            registry,
+            name,
+            money_numeric,
+            OID_MONEY,
+            true,
+            money_mul_numeric,
+        )?;
+    }
+    for name in ["cash_div_numeric", "/"] {
+        scalar(
+            registry,
+            name,
+            money_numeric,
+            OID_MONEY,
+            true,
+            money_div_numeric,
+        )?;
+    }
+    for name in ["cash_mul_flt8", "*"] {
+        scalar(
+            registry,
+            name,
+            money_float,
+            OID_MONEY,
+            true,
+            money_mul_float,
+        )?;
+    }
+    for name in ["cash_div_flt8", "/"] {
+        scalar(
+            registry,
+            name,
+            money_float,
+            OID_MONEY,
+            true,
+            money_div_float,
+        )?;
+    }
+
+    for (name, function) in [
+        ("cash_eq", money_eq as crate::function::ScalarFn),
+        ("=", money_eq),
+        ("cash_ne", money_ne),
+        ("<>", money_ne),
+        ("cash_lt", money_lt),
+        ("<", money_lt),
+        ("cash_le", money_le),
+        ("<=", money_le),
+        ("cash_gt", money_gt),
+        (">", money_gt),
+        ("cash_ge", money_ge),
+        (">=", money_ge),
+    ] {
+        registry.register_builtin(
+            name,
+            money_pair,
+            OID_BOOL,
+            crate::function::FunctionKind::Scalar,
+            crate::function::Volatility::Immutable,
+            true,
+            crate::function::Implementation::Scalar(function),
+        )?;
+    }
+    scalar(
+        registry,
+        "cash_words",
+        &[OID_MONEY],
+        OID_TEXT,
+        true,
+        cash_words,
+    )?;
+    Ok(())
+}
+
+/// Extracts a money argument.
+fn money_arg(args: &[Datum], index: usize) -> Result<Money, FuncError> {
+    match args.get(index) {
+        Some(Datum::Money(value)) => Ok(*value),
+        other => Err(wrong_type("money", other)),
+    }
+}
+
+/// Extracts an `int4` argument.
+fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Extracts a numeric argument, accepting integers and floats too.
+fn numeric_arg(args: &[Datum], index: usize) -> Result<Numeric, FuncError> {
+    match args.get(index) {
+        Some(Datum::Numeric(value)) => Ok(value.clone()),
+        Some(Datum::Int2(value)) => Ok(Numeric::from_i64(i64::from(*value))),
+        Some(Datum::Int4(value)) => Ok(Numeric::from_i64(i64::from(*value))),
+        Some(Datum::Int8(value)) => Ok(Numeric::from_i64(*value)),
+        Some(Datum::Float4(value)) => Numeric::parse(&value.to_string())
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        Some(Datum::Float8(value)) => Numeric::parse(&value.to_string())
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        other => Err(wrong_type("numeric", other)),
+    }
+}
+
+/// Extracts a `float8` argument.
+fn float_arg(args: &[Datum], index: usize) -> Result<f64, FuncError> {
+    match args.get(index) {
+        Some(Datum::Float8(value)) => Ok(*value),
+        Some(Datum::Float4(value)) => Ok(f64::from(*value)),
+        Some(Datum::Int4(value)) => Ok(f64::from(*value)),
+        other => Err(wrong_type("double precision", other)),
+    }
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
+}
+
+/// Maps a value error to a function error.
+fn money_error(error: TypeError) -> FuncError {
+    match error {
+        TypeError::NumericOverflow => FuncError::Overflow,
+        other => FuncError::InvalidArgument(other.to_string()),
+    }
+}
+
+/// `money + money`.
+fn money_add(args: &[Datum]) -> Result<Datum, FuncError> {
+    money_arg(args, 0)?
+        .checked_add(money_arg(args, 1)?)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money - money`.
+fn money_sub(args: &[Datum]) -> Result<Datum, FuncError> {
+    money_arg(args, 0)?
+        .checked_sub(money_arg(args, 1)?)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money * integer`.
+fn money_mul_int(args: &[Datum]) -> Result<Datum, FuncError> {
+    money_arg(args, 0)?
+        .checked_mul(i64::from(int_arg(args, 1)?))
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money / integer`, rounding to cents.
+fn money_div_int(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = int_arg(args, 1)?;
+    if divisor == 0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    let divisor = Numeric::from_i64(i64::from(divisor));
+    divide_money(value, &divisor)
+}
+
+/// `money * numeric`.
+fn money_mul_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let factor = numeric_arg(args, 1)?;
+    let product = value
+        .to_numeric()
+        .checked_mul(&factor)
+        .map_err(money_error)?;
+    Money::from_numeric(&product)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money / numeric`, rounding to cents.
+fn money_div_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = numeric_arg(args, 1)?;
+    divide_money(value, &divisor)
+}
+
+/// Divides money by a numeric, rounding to cents.
+fn divide_money(value: Money, divisor: &Numeric) -> Result<Datum, FuncError> {
+    let quotient = numeric_ops::divide(&value.to_numeric(), divisor, 2)?;
+    Money::from_numeric(&quotient)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money * double precision`.
+fn money_mul_float(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let factor = float_arg(args, 1)?;
+    scale_money(value, factor)
+}
+
+/// `money / double precision`.
+fn money_div_float(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = float_arg(args, 1)?;
+    if divisor == 0.0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    scale_money(value, 1.0 / divisor)
+}
+
+/// Multiplies the cents of a money value by a float, rounding half away from
+/// zero.
+fn scale_money(value: Money, factor: f64) -> Result<Datum, FuncError> {
+    let scaled = value.cents() as f64 * factor;
+    if !scaled.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    let rounded = scaled.round();
+    if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+        return Err(FuncError::Overflow);
+    }
+    Ok(Datum::Money(Money::from_cents(rounded as i64)))
+}
+
+/// Defines one boolean money comparison.
+macro_rules! money_compare {
+    ($name:ident, $body:expr) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = money_arg(args, 0)?;
+            let right = money_arg(args, 1)?;
+            let predicate: fn(&Money, &Money) -> bool = $body;
+            Ok(Datum::Bool(predicate(&left, &right)))
+        }
+    };
+}
+
+money_compare!(money_eq, |left, right| left == right);
+money_compare!(money_ne, |left, right| left != right);
+money_compare!(money_lt, |left, right| left < right);
+money_compare!(money_le, |left, right| left <= right);
+money_compare!(money_gt, |left, right| left > right);
+money_compare!(money_ge, |left, right| left >= right);
+
+/// `cash_words(money)`: recognized but not implemented.
+fn cash_words(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported("cash_words is not supported".into()))
+}

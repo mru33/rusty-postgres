@@ -49,6 +49,12 @@ impl FunctionCaller {
         self.session
     }
 
+    /// Registers a compiled function so SQL `SELECT name(...)` inside another
+    /// function can invoke it.
+    pub fn register(&mut self, name: &str, function: PlpgsqlFunction) {
+        self.session.register_function(name, function);
+    }
+
     /// Compiles a function body.
     ///
     /// # Errors

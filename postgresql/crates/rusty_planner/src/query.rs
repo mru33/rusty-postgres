@@ -409,6 +409,39 @@ pub enum Expr {
         /// Whether `NOT` was written.
         negated: bool,
     },
+    /// `left op ANY/ALL (SELECT ...)`.
+    AnyAllSubquery {
+        /// The comparison operator.
+        op: OpKind,
+        /// The quantifier.
+        quantifier: AnyAllQuantifier,
+        /// Left operand.
+        left: Box<Expr>,
+        /// The subquery.
+        subquery: Box<SelectQuery>,
+    },
+    /// `left op ANY/ALL (array)`.
+    AnyAllArray {
+        /// The comparison operator.
+        op: OpKind,
+        /// The quantifier.
+        quantifier: AnyAllQuantifier,
+        /// Left operand.
+        left: Box<Expr>,
+        /// The array expression.
+        array: Box<Expr>,
+        /// Element type of the array.
+        array_type: u32,
+    },
+    /// A window function call.
+    WindowFunc(WindowFuncExpr),
+    /// `GROUPING(expr, ...)`.
+    Grouping {
+        /// Grouping expressions.
+        args: Vec<Expr>,
+        /// Result type OID (`integer`).
+        result_type: u32,
+    },
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
 }
@@ -430,6 +463,8 @@ impl Expr {
             | Self::Greatest { result_type, .. }
             | Self::Least { result_type, .. } => *result_type,
             Self::Aggregate(aggregate) => aggregate.result_type,
+            Self::WindowFunc(window) => window.result_type,
+            Self::Grouping { result_type, .. } => *result_type,
             Self::Cast { target_type, .. } => *target_type,
             Self::Array { element_type, .. } => *element_type,
             Self::Row(_) => OID_RECORD,
@@ -445,7 +480,10 @@ impl Expr {
                 .target_list
                 .first()
                 .map_or(crate::types::OID_UNKNOWN, TargetEntry::type_oid),
-            Self::Exists(_) | Self::InSubquery { .. } => OID_BOOL,
+            Self::Exists(_)
+            | Self::InSubquery { .. }
+            | Self::AnyAllSubquery { .. }
+            | Self::AnyAllArray { .. } => OID_BOOL,
             Self::Default => crate::types::OID_UNKNOWN,
         }
     }
@@ -496,7 +534,16 @@ impl Expr {
             }
             Self::Array { elements, .. } => elements.iter().any(Self::contains_aggregate),
             Self::InSubquery { expr, .. } => expr.contains_aggregate(),
+            Self::AnyAllSubquery { left, .. } => left.contains_aggregate(),
+            Self::AnyAllArray { left, array, .. } => {
+                left.contains_aggregate() || array.contains_aggregate()
+            }
             Self::ScalarSubquery(_) | Self::Exists(_) => false,
+            Self::WindowFunc(window) => window
+                .expressions()
+                .iter()
+                .any(|expr| expr.contains_aggregate()),
+            Self::Grouping { args, .. } => args.iter().any(Self::contains_aggregate),
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => false,
         }
     }
@@ -583,7 +630,22 @@ impl Expr {
                 }
             }
             Self::InSubquery { expr, .. } => expr.collect_vars(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_vars(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_vars(out);
+                array.collect_vars(out);
+            }
             Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_vars(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_vars(out);
+                }
+            }
             Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -659,7 +721,22 @@ impl Expr {
                 }
             }
             Self::InSubquery { expr, .. } => expr.collect_non_aggregate_vars(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_non_aggregate_vars(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_non_aggregate_vars(out);
+                array.collect_non_aggregate_vars(out);
+            }
             Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_non_aggregate_vars(out);
+                }
+            }
             Self::Var(var) => out.push(var.clone()),
             Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
@@ -675,6 +752,25 @@ impl Expr {
             Self::InSubquery { expr, subquery, .. } => {
                 expr.collect_subqueries(out);
                 out.push((subquery, SubPlanKind::In));
+            }
+            Self::AnyAllSubquery {
+                quantifier,
+                left,
+                subquery,
+                ..
+            } => {
+                left.collect_subqueries(out);
+                out.push((
+                    subquery,
+                    match quantifier {
+                        AnyAllQuantifier::Any => SubPlanKind::Any,
+                        AnyAllQuantifier::All => SubPlanKind::All,
+                    },
+                ));
+            }
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_subqueries(out);
+                array.collect_subqueries(out);
             }
             Self::Op { left, right, .. } => {
                 left.collect_subqueries(out);
@@ -748,6 +844,16 @@ impl Expr {
             Self::Array { elements, .. } => {
                 for element in elements {
                     element.collect_subqueries(out);
+                }
+            }
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_subqueries(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_subqueries(out);
                 }
             }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
@@ -848,7 +954,22 @@ impl Expr {
                 }
             }
             Self::InSubquery { expr, .. } => expr.collect_aggregates(out),
+            Self::AnyAllSubquery { left, .. } => left.collect_aggregates(out),
+            Self::AnyAllArray { left, array, .. } => {
+                left.collect_aggregates(out);
+                array.collect_aggregates(out);
+            }
             Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::WindowFunc(window) => {
+                for expr in window.expressions() {
+                    expr.collect_aggregates(out);
+                }
+            }
+            Self::Grouping { args, .. } => {
+                for arg in args {
+                    arg.collect_aggregates(out);
+                }
+            }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -870,6 +991,154 @@ impl TargetEntry {
     #[must_use]
     pub fn type_oid(&self) -> u32 {
         self.expr.expr_type()
+    }
+}
+
+/// A resolved window function call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFuncExpr {
+    /// Function name (`row_number`, `rank`, `sum`, ...).
+    pub name: String,
+    /// Argument expressions.
+    pub args: Vec<Expr>,
+    /// Whether `DISTINCT` was written (window aggregates).
+    pub distinct: bool,
+    /// Whether the argument was `*` (`count(*) OVER ...`).
+    pub star: bool,
+    /// Optional `FILTER (WHERE ...)`.
+    pub filter: Option<Box<Expr>>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` keys inside the window.
+    pub order_by: Vec<SortGroupClause>,
+    /// Frame clause, with defaults applied.
+    pub frame: WindowFrame,
+    /// Result type OID.
+    pub result_type: u32,
+}
+
+impl WindowFuncExpr {
+    /// Appends every expression owned by the window function (arguments,
+    /// filter, partition keys, order keys and frame bounds) to `out`.
+    pub fn expressions(&self) -> Vec<&Expr> {
+        let mut out: Vec<&Expr> = Vec::new();
+        out.extend(&self.args);
+        if let Some(filter) = &self.filter {
+            out.push(filter);
+        }
+        out.extend(&self.partition_by);
+        for clause in &self.order_by {
+            out.push(&clause.expr);
+        }
+        out.extend(self.frame.start.expression());
+        out.extend(self.frame.end.expression());
+        out
+    }
+}
+
+/// A window frame clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    /// `ROWS`, `RANGE` or `GROUPS`.
+    pub mode: WindowFrameMode,
+    /// Frame start bound.
+    pub start: WindowFrameBound,
+    /// Frame end bound.
+    pub end: WindowFrameBound,
+    /// `EXCLUDE` clause.
+    pub exclusion: WindowFrameExclusion,
+}
+
+impl WindowFrame {
+    /// The default frame: `RANGE UNBOUNDED PRECEDING TO CURRENT ROW` when the
+    /// window is ordered, and the whole partition otherwise.
+    #[must_use]
+    pub fn default_for(has_order_by: bool) -> Self {
+        Self {
+            mode: WindowFrameMode::Range,
+            start: WindowFrameBound::UnboundedPreceding,
+            end: if has_order_by {
+                WindowFrameBound::CurrentRow
+            } else {
+                WindowFrameBound::UnboundedFollowing
+            },
+            exclusion: WindowFrameExclusion::NoOthers,
+        }
+    }
+}
+
+/// The mode of a window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameMode {
+    /// `ROWS`
+    Rows,
+    /// `RANGE`
+    Range,
+    /// `GROUPS`
+    Groups,
+}
+
+impl WindowFrameMode {
+    /// Returns the SQL keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rows => "ROWS",
+            Self::Range => "RANGE",
+            Self::Groups => "GROUPS",
+        }
+    }
+}
+
+/// One bound of a window frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBound {
+    /// `UNBOUNDED PRECEDING`
+    UnboundedPreceding,
+    /// `n PRECEDING`
+    Preceding(Box<Expr>),
+    /// `CURRENT ROW`
+    CurrentRow,
+    /// `n FOLLOWING`
+    Following(Box<Expr>),
+    /// `UNBOUNDED FOLLOWING`
+    UnboundedFollowing,
+}
+
+impl WindowFrameBound {
+    /// The bound's offset expression, if any.
+    #[must_use]
+    pub fn expression(&self) -> Option<&Expr> {
+        match self {
+            Self::Preceding(expr) | Self::Following(expr) => Some(expr.as_ref()),
+            Self::UnboundedPreceding | Self::CurrentRow | Self::UnboundedFollowing => None,
+        }
+    }
+}
+
+/// A window frame's `EXCLUDE` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameExclusion {
+    /// `EXCLUDE NO OTHERS` (the default).
+    NoOthers,
+    /// `EXCLUDE CURRENT ROW`
+    CurrentRow,
+    /// `EXCLUDE GROUP`
+    Group,
+    /// `EXCLUDE TIES`
+    Ties,
+}
+
+impl WindowFrameExclusion {
+    /// Returns the SQL keywords.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoOthers => "NO OTHERS",
+            Self::CurrentRow => "CURRENT ROW",
+            Self::Group => "GROUP",
+            Self::Ties => "TIES",
+        }
     }
 }
 
@@ -984,8 +1253,12 @@ pub struct SelectQuery {
     pub target_list: Vec<TargetEntry>,
     /// `WHERE` predicate (conjuncts not flattened here).
     pub where_clause: Option<Expr>,
-    /// Resolved `GROUP BY` items.
+    /// Resolved `GROUP BY` items (the union of all grouping-set expressions).
     pub group_by: Vec<Expr>,
+    /// Expanded grouping sets when `GROUPING SETS`/`ROLLUP`/`CUBE` was used.
+    /// Empty for a plain `GROUP BY`; one entry per set, each listing the
+    /// grouping expressions present in that set.
+    pub grouping_sets: Vec<Vec<Expr>>,
     /// `HAVING` predicate.
     pub having: Option<Expr>,
     /// Resolved `ORDER BY` items.
@@ -1118,6 +1391,60 @@ pub struct DeleteQuery {
     pub returning: Vec<TargetEntry>,
 }
 
+/// The quantifier of an `ANY`/`ALL` comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyAllQuantifier {
+    /// `ANY` (or `SOME`)
+    Any,
+    /// `ALL`
+    All,
+}
+
+impl AnyAllQuantifier {
+    /// Returns the SQL keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::All => "ALL",
+        }
+    }
+}
+
+/// A resolved `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTableQuery {
+    /// Relation name.
+    pub relation_name: String,
+    /// Target namespace OID.
+    pub namespace: Oid,
+    /// Target namespace name.
+    pub namespace_name: String,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Whether the table is temporary.
+    pub temporary: bool,
+    /// Column definitions.
+    pub columns: Vec<CreateColumn>,
+    /// Access method from `USING`, defaulting to `heap`.
+    pub access_method: String,
+    /// Storage parameters that were accepted and ignored.
+    pub ignored_storage_parameters: Vec<String>,
+    /// Tablespace that was accepted and ignored.
+    pub ignored_tablespace: Option<String>,
+}
+
+/// One column of a resolved `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateColumn {
+    /// Column name.
+    pub name: String,
+    /// Column type OID.
+    pub type_oid: u32,
+    /// Whether the column is `NOT NULL`.
+    pub not_null: bool,
+}
+
 /// A fully analyzed statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -1129,10 +1456,13 @@ pub enum Query {
     Update(UpdateQuery),
     /// A `DELETE`.
     Delete(DeleteQuery),
+    /// A `CREATE TABLE`.
+    CreateTable(CreateTableQuery),
 }
 
 impl Query {
-    /// Returns the command tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+    /// Returns the command tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
+    /// `CREATE TABLE`).
     #[must_use]
     pub const fn command_name(&self) -> &'static str {
         match self {
@@ -1140,6 +1470,7 @@ impl Query {
             Self::Insert(_) => "INSERT",
             Self::Update(_) => "UPDATE",
             Self::Delete(_) => "DELETE",
+            Self::CreateTable(_) => "CREATE TABLE",
         }
     }
 
@@ -1151,6 +1482,7 @@ impl Query {
             Self::Insert(query) => std::slice::from_ref(&query.relation),
             Self::Update(query) => &query.rtable,
             Self::Delete(query) => &query.rtable,
+            Self::CreateTable(_) => &[],
         }
     }
 }

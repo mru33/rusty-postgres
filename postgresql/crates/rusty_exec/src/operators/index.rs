@@ -322,7 +322,7 @@ pub(crate) fn compile_index_scan(
         tids: None,
         position: 0,
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("index scan", compiler.work_mem()),
+        memory: compiler.memory_account("index scan", compiler.work_mem()),
     }))
 }
 
@@ -445,7 +445,7 @@ pub(crate) fn compile_index_only_scan(
         tids: None,
         position: 0,
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("index only scan", compiler.work_mem()),
+        memory: compiler.memory_account("index only scan", compiler.work_mem()),
     }))
 }
 
@@ -509,7 +509,7 @@ pub(crate) fn compile_bitmap_index_scan(
         range,
         snapshot: compiler.snapshot().clone(),
         emitted: false,
-        memory: MemoryAccount::new("bitmap index scan", compiler.work_mem()),
+        memory: compiler.memory_account("bitmap index scan", compiler.work_mem()),
     }))
 }
 
@@ -627,6 +627,6 @@ pub(crate) fn compile_bitmap_heap_scan(
         tids: None,
         position: 0,
         batch_size: compiler.batch_size(),
-        memory: MemoryAccount::new("bitmap heap scan", compiler.work_mem()),
+        memory: compiler.memory_account("bitmap heap scan", compiler.work_mem()),
     }))
 }

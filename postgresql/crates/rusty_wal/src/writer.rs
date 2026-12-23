@@ -394,6 +394,21 @@ impl WalWriter {
     pub fn recycle_segment(&self, segment: u64) -> Result<(), WalError> {
         self.naming.recycle(&self.dir, segment)
     }
+
+    /// Recycles a segment only if no replication slot still needs it.
+    ///
+    /// Returns whether the segment was recycled.
+    pub fn recycle_segment_if_unretained(
+        &self,
+        segment: u64,
+        slots: &crate::replication::ReplicationSlots,
+    ) -> Result<bool, WalError> {
+        if !slots.can_recycle(&self.naming, segment) {
+            return Ok(false);
+        }
+        self.recycle_segment(segment)?;
+        Ok(true)
+    }
 }
 
 fn open_segment(naming: &SegmentNaming, dir: &Path, segment: u64) -> Result<File, WalError> {
@@ -531,5 +546,24 @@ mod tests {
         assert!(naming.ready_path(dir.path(), 0).exists());
         writer.recycle_segment(0).unwrap();
         assert!(!naming.ready_path(dir.path(), 0).exists());
+    }
+
+    #[test]
+    fn recycling_stops_at_the_oldest_replication_slot() {
+        let dir = TempDir::new("writer_slots");
+        let writer = writer(&dir, 64);
+        let naming =
+            crate::segment::SegmentNaming::new(crate::timeline::TimelineId::FIRST, 64).unwrap();
+        std::fs::write(naming.path(dir.path(), 2), b"two").unwrap();
+        std::fs::write(naming.path(dir.path(), 5), b"five").unwrap();
+        let mut slots = crate::replication::ReplicationSlots::new();
+        slots.upsert("standby", naming.segment_start(3));
+        assert!(!writer.recycle_segment_if_unretained(5, &slots).unwrap());
+        assert!(naming.path(dir.path(), 5).exists());
+        assert!(writer.recycle_segment_if_unretained(2, &slots).unwrap());
+        assert!(!naming.path(dir.path(), 2).exists());
+        slots.remove("standby");
+        assert!(writer.recycle_segment_if_unretained(5, &slots).unwrap());
+        assert!(!naming.path(dir.path(), 5).exists());
     }
 }

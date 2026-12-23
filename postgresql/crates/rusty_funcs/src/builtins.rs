@@ -4,15 +4,23 @@ use rusty_types::oid::OID_INT8;
 
 use crate::aggregate;
 use crate::arithmetic;
+use crate::array;
 use crate::compare;
 use crate::datetime;
 use crate::encoding;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
 use crate::jsonb;
+use crate::misc;
+use crate::money;
+use crate::network;
 use crate::pattern;
+use crate::range;
 use crate::registry::Registry;
 use crate::text;
+use crate::textsearch;
+use crate::uuid;
+use crate::xml;
 
 /// Registers every built-in scalar, aggregate and window function.
 pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
@@ -22,7 +30,15 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     pattern::register(registry)?;
     compare::register(registry)?;
     datetime::register(registry)?;
+    range::register(registry)?;
+    uuid::register(registry)?;
+    network::register(registry)?;
+    array::register(registry)?;
     jsonb::register(registry)?;
+    textsearch::register(registry)?;
+    money::register(registry)?;
+    xml::register(registry)?;
+    misc::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
     Ok(())

@@ -1,12 +1,14 @@
-//! Cross-access-method tests for the hash, BRIN, GIN and GiST indexes.
+//! Cross-access-method tests for the hash, BRIN, GIN, GiST and SP-GiST indexes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use crate::layout;
 use crate::{
     ArrayOps, BTreeIndex, BrinIndex, GinIndex, GinQuery, GistIndex, HashIndex, IndexAm, IndexError,
-    IndexKind, JsonbOps, MAX_KEY_SIZE, RangeKey, RangeOp, RangeOpClass, TextOps, Tid, range_query,
+    IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey, PointBoxOpClass, RangeKey,
+    RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid, range_query, spgist_query,
 };
 
 struct TempDir {
@@ -569,6 +571,18 @@ fn brin_rejects_unsorted_summarize_input() {
         index.summarize(&entries),
         Err(IndexError::Corrupt(_))
     ));
+}
+
+fn new_index(tag: &str, unique: bool) -> (TempDir, BTreeIndex) {
+    let dir = TempDir::new(tag);
+    let index = BTreeIndex::create(dir.join("btree"), unique).unwrap();
+    (dir, index)
+}
+
+fn large_key(number: u32, length: usize) -> Vec<u8> {
+    let mut value = number.to_be_bytes().to_vec();
+    value.resize(length, 0xA5);
+    value
 }
 
 fn new_gin(tag: &str, fastupdate: bool) -> (TempDir, GinIndex) {
@@ -1140,4 +1154,517 @@ fn gist_check_detects_corrupted_page() {
     page.as_bytes_mut()[special + 4] = 99;
     index.store.write(block, &mut page).unwrap();
     assert!(matches!(index.check(), Err(IndexError::Corrupt(_))));
+}
+
+fn new_spgist(tag: &str) -> (TempDir, SpGistIndex<PointBoxOpClass>) {
+    let dir = TempDir::new(tag);
+    let index: SpGistIndex<PointBoxOpClass> = SpGistIndex::create(dir.join("spgist")).unwrap();
+    (dir, index)
+}
+
+fn descend_to_leftmost_leaf(index: &mut BTreeIndex) -> u32 {
+    let mut block = index.root_block();
+    loop {
+        let page = index.store.read(block).unwrap();
+        let header = layout::read_header(&page).unwrap();
+        match header.kind {
+            layout::PageKind::Leaf => return block,
+            layout::PageKind::Internal => {
+                let entries = layout::read_internal_entries(&page).unwrap();
+                block = entries[0].child;
+            }
+            layout::PageKind::Free => panic!("reached a free page"),
+        }
+    }
+}
+
+#[test]
+fn amcheck_btree_reports_a_clean_index() {
+    let (_dir, mut index) = new_index("amcheck_btree_ok", false);
+    for number in 0..500u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    for report in [index.bt_index_check(), index.bt_index_parent_check()] {
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(report.entries, 500);
+        assert!(report.pages >= 2);
+    }
+}
+
+#[test]
+fn amcheck_btree_detects_a_corrupted_checksum() {
+    let (_dir, mut index) = new_index("amcheck_btree_checksum", false);
+    for number in 0..10u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let block = index.root_block();
+    let mut page = index.store.read(block).unwrap();
+    page.as_bytes_mut()[120] ^= 0xFF;
+    index.store.file.write_block(block, &page).unwrap();
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    assert_eq!(report.errors[0].block, Some(block));
+    assert!(report.errors[0].message.contains("checksum"));
+}
+
+#[test]
+fn amcheck_btree_detects_a_wrong_downlink() {
+    let (_dir, mut index) = new_index("amcheck_btree_downlink", false);
+    for number in 0..40u32 {
+        index
+            .insert(
+                &large_key(number, MAX_KEY_SIZE),
+                Tid::new(u64::from(number)),
+            )
+            .unwrap();
+    }
+    let root = index.root_block();
+    let mut page = index.store.read(root).unwrap();
+    let header = layout::read_header(&page).unwrap();
+    assert_eq!(header.kind, layout::PageKind::Internal);
+    let mut entries = layout::read_internal_entries(&page).unwrap();
+    let first = entries.first_mut().unwrap();
+    assert!(!first.high.key.is_empty());
+    first.high.key.truncate(1);
+    let items: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| layout::encode_internal(entry.child, &entry.high))
+        .collect();
+    layout::rebuild(&mut page, &header, &items).unwrap();
+    index.store.write(root, &mut page).unwrap();
+    let report = index.bt_index_parent_check();
+    assert!(!report.is_ok());
+    assert_eq!(report.errors[0].block, Some(root));
+    assert!(
+        report.errors[0].message.contains("downlink"),
+        "unexpected error: {}",
+        report.errors[0].message
+    );
+}
+
+#[test]
+fn amcheck_btree_detects_a_broken_sibling_link() {
+    let (_dir, mut index) = new_index("amcheck_btree_sibling", false);
+    for number in 0..1000u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let leaf = descend_to_leftmost_leaf(&mut index);
+    let mut page = index.store.read(leaf).unwrap();
+    let mut header = layout::read_header(&page).unwrap();
+    header.left = index.root_block();
+    layout::write_header(&mut page, &header).unwrap();
+    index.store.write(leaf, &mut page).unwrap();
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    assert_eq!(report.errors[0].block, Some(leaf));
+    assert!(report.errors[0].message.contains("left link"));
+}
+
+#[test]
+fn amcheck_btree_detects_an_entry_out_of_order() {
+    let (_dir, mut index) = new_index("amcheck_btree_order", false);
+    for number in 1..=3u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let root = index.root_block();
+    let mut page = index.store.read(root).unwrap();
+    let header = layout::read_header(&page).unwrap();
+    assert_eq!(header.kind, layout::PageKind::Leaf);
+    let mut entries = layout::read_leaf_entries(&page).unwrap();
+    entries.swap(0, 1);
+    let items: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| layout::encode_leaf_posting(&entry.key, std::slice::from_ref(&entry.tid)))
+        .collect();
+    layout::rebuild(&mut page, &header, &items).unwrap();
+    index.store.write(root, &mut page).unwrap();
+    let report = index.bt_index_check();
+    assert!(!report.is_ok());
+    assert_eq!(report.errors[0].block, Some(root));
+    assert!(report.errors[0].message.contains("out of order"));
+}
+
+#[test]
+fn amcheck_every_access_method_reports_a_clean_index() {
+    let (_hash_dir, mut hash) = new_hash("amcheck_hash", false);
+    hash.insert(b"a", Tid::new(1)).unwrap();
+    assert!(hash.hash_check().is_ok());
+
+    let (_brin_dir, mut brin) = new_brin("amcheck_brin", 8);
+    brin.insert_value(0, b"a").unwrap();
+    assert!(brin.brin_check().is_ok());
+
+    let (_gin_dir, mut gin) = new_gin("amcheck_gin", false);
+    gin.insert(b"a", Tid::new(1)).unwrap();
+    assert!(gin.gin_check().is_ok());
+
+    let (_gist_dir, mut gist) = new_gist("amcheck_gist");
+    gist.insert_key(&range_key(1, 2, true), Tid::new(1))
+        .unwrap();
+    assert!(gist.gist_check().is_ok());
+
+    let (_spgist_dir, mut spgist) = new_spgist("amcheck_spgist");
+    spgist
+        .insert_key(&PointBoxKey::point(1, 2), Tid::new(1))
+        .unwrap();
+    assert!(spgist.spgist_check().is_ok());
+}
+
+#[test]
+fn pageinspect_btree_header_items_and_stat() {
+    let (_dir, mut index) = new_index("pageinspect_btree", false);
+    for number in 1..=3u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number) * 10))
+            .unwrap();
+    }
+    let root = index.root_block();
+    let header = index.page_header(root).unwrap();
+    assert_eq!(header.block, root);
+    assert_eq!(header.kind, "leaf");
+    assert_eq!(header.items, 3);
+    assert_eq!(header.level, Some(0));
+    assert_eq!(header.left, Some(u32::MAX));
+    assert_eq!(header.right, Some(u32::MAX));
+    let items = index.index_items(root).unwrap();
+    assert_eq!(
+        items,
+        vec![
+            (0, key(1), Some(Tid::new(10)), crate::FLAG_LEAF),
+            (1, key(2), Some(Tid::new(20)), crate::FLAG_LEAF),
+            (2, key(3), Some(Tid::new(30)), crate::FLAG_LEAF),
+        ]
+    );
+    let stat = index.stat().unwrap();
+    assert_eq!(stat.kind, IndexKind::BTree);
+    assert_eq!(stat.root, root);
+    assert_eq!(stat.level, 0);
+    assert_eq!(stat.leaf_pages, 1);
+    assert_eq!(stat.internal_pages, 0);
+    assert_eq!(stat.free_pages, 0);
+    assert!(stat.pages >= 2);
+    assert!(!stat.fill_factor.is_empty());
+}
+
+#[test]
+fn pageinspect_every_access_method_has_a_metapage_and_stat() {
+    let (_hash_dir, mut hash) = new_hash("pageinspect_hash", false);
+    hash.insert(b"a", Tid::new(1)).unwrap();
+    assert_eq!(hash.page_header(0).unwrap().kind, "meta");
+    assert_eq!(hash.stat().unwrap().kind, IndexKind::Hash);
+
+    let (_brin_dir, mut brin) = new_brin("pageinspect_brin", 8);
+    brin.insert_value(0, b"a").unwrap();
+    assert_eq!(brin.page_header(0).unwrap().kind, "meta");
+    assert_eq!(brin.stat().unwrap().kind, IndexKind::Brin);
+
+    let (_gin_dir, mut gin) = new_gin("pageinspect_gin", false);
+    gin.insert(b"a", Tid::new(1)).unwrap();
+    assert_eq!(gin.page_header(0).unwrap().kind, "meta");
+    assert_eq!(gin.stat().unwrap().kind, IndexKind::Gin);
+
+    let (_gist_dir, mut gist) = new_gist("pageinspect_gist");
+    gist.insert_key(&range_key(1, 2, true), Tid::new(1))
+        .unwrap();
+    assert_eq!(gist.page_header(0).unwrap().kind, "meta");
+    assert_eq!(gist.stat().unwrap().kind, IndexKind::Gist);
+
+    let (_spgist_dir, mut spgist) = new_spgist("pageinspect_spgist");
+    spgist
+        .insert_key(&PointBoxKey::point(1, 2), Tid::new(1))
+        .unwrap();
+    assert_eq!(spgist.page_header(0).unwrap().kind, "meta");
+    assert_eq!(spgist.stat().unwrap().kind, IndexKind::SpGist);
+}
+
+#[test]
+fn spgist_empty_index() {
+    let (_dir, mut index) = new_spgist("spgist_empty");
+    assert_eq!(index.kind(), IndexKind::SpGist);
+    assert!(index.is_empty());
+    assert_eq!(index.level(), 0);
+    let query = spgist_query(SpGistOp::Overlaps, &PointBoxKey::point(0, 0));
+    assert!(index.search_matches(&query).unwrap().is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_point_search_matches_brute_force() {
+    let (_dir, mut index) = new_spgist("spgist_points");
+    let mut rng = Rng::new(0x5150_5150_1234_5678);
+    let mut points = Vec::new();
+    for number in 0..300u64 {
+        let x = rng.below(100) as i32 - 50;
+        let y = rng.below(100) as i32 - 50;
+        index
+            .insert_key(&PointBoxKey::point(x, y), Tid::new(number))
+            .unwrap();
+        points.push((x, y, number));
+    }
+    for _ in 0..40 {
+        let x1 = rng.below(120) as i32 - 60;
+        let y1 = rng.below(120) as i32 - 60;
+        let x2 = x1 + rng.below(50) as i32;
+        let y2 = y1 + rng.below(50) as i32;
+        let query = PointBoxKey::from_corners(x1, y1, x2, y2);
+        let expected: BTreeSet<u64> = points
+            .iter()
+            .filter(|(x, y, _)| {
+                *x >= query.min_x && *x <= query.max_x && *y >= query.min_y && *y <= query.max_y
+            })
+            .map(|(_, _, tid)| *tid)
+            .collect();
+        let got: BTreeSet<u64> = index
+            .search_matches(&spgist_query(SpGistOp::Overlaps, &query))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.tid.raw())
+            .collect();
+        assert_eq!(got, expected);
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_box_queries_match_brute_force() {
+    let (_dir, mut index) = new_spgist("spgist_boxes");
+    let mut rng = Rng::new(0xABCD_EF01_2345_6789);
+    let mut boxes = Vec::new();
+    for number in 0..120u64 {
+        let x1 = rng.below(80) as i32 - 40;
+        let y1 = rng.below(80) as i32 - 40;
+        let x2 = x1 + rng.below(30) as i32;
+        let y2 = y1 + rng.below(30) as i32;
+        let key = PointBoxKey::from_corners(x1, y1, x2, y2);
+        index.insert_key(&key, Tid::new(number)).unwrap();
+        boxes.push((key, number));
+    }
+    for _ in 0..30 {
+        let x1 = rng.below(80) as i32 - 40;
+        let y1 = rng.below(80) as i32 - 40;
+        let x2 = x1 + rng.below(40) as i32;
+        let y2 = y1 + rng.below(40) as i32;
+        let query = PointBoxKey::from_corners(x1, y1, x2, y2);
+        for (op, predicate) in [
+            (
+                SpGistOp::Overlaps,
+                PointBoxKey::overlaps as fn(&PointBoxKey, &PointBoxKey) -> bool,
+            ),
+            (
+                SpGistOp::Contains,
+                PointBoxKey::contains as fn(&PointBoxKey, &PointBoxKey) -> bool,
+            ),
+        ] {
+            let expected: BTreeSet<u64> = boxes
+                .iter()
+                .filter(|(key, _)| predicate(key, &query))
+                .map(|(_, tid)| *tid)
+                .collect();
+            let got: BTreeSet<u64> = index
+                .search_matches(&spgist_query(op, &query))
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.tid.raw())
+                .collect();
+            assert_eq!(got, expected);
+        }
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_splits_with_many_points() {
+    let (_dir, mut index) = new_spgist("spgist_split");
+    for number in 0..300i32 {
+        index
+            .insert_key(
+                &PointBoxKey::point(number % 20, number / 20),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    assert!(index.level() >= 1, "level was {}", index.level());
+    let query = spgist_query(SpGistOp::Overlaps, &PointBoxKey::point(5, 5));
+    assert!(!index.search_matches(&query).unwrap().is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_delete_removes_an_entry() {
+    let (_dir, mut index) = new_spgist("spgist_delete");
+    for number in 0..30i32 {
+        index
+            .insert_key(&PointBoxKey::point(number, number), Tid::new(number as u64))
+            .unwrap();
+    }
+    assert!(
+        index
+            .delete_key(&PointBoxKey::point(10, 10), Tid::new(10))
+            .unwrap()
+    );
+    assert!(
+        !index
+            .delete_key(&PointBoxKey::point(10, 10), Tid::new(10))
+            .unwrap()
+    );
+    let query = spgist_query(SpGistOp::Overlaps, &PointBoxKey::point(10, 10));
+    assert!(index.search_matches(&query).unwrap().is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_duplicate_insert_is_rejected() {
+    let (_dir, mut index) = new_spgist("spgist_dup");
+    let point = PointBoxKey::point(1, 2);
+    assert!(index.insert_key(&point, Tid::new(1)).unwrap());
+    assert!(!index.insert_key(&point, Tid::new(1)).unwrap());
+    assert!(index.insert_key(&point, Tid::new(2)).unwrap());
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_persists_across_reopen() {
+    let dir = TempDir::new("spgist_persist");
+    let path = dir.join("spgist");
+    {
+        let mut index: SpGistIndex<PointBoxOpClass> = SpGistIndex::create(&path).unwrap();
+        for number in 0..100i32 {
+            index
+                .insert_key(
+                    &PointBoxKey::point(number % 10, number / 10),
+                    Tid::new(number as u64),
+                )
+                .unwrap();
+        }
+        index.check().unwrap();
+    }
+    let mut index: SpGistIndex<PointBoxOpClass> = SpGistIndex::open(&path).unwrap();
+    assert_eq!(index.len(), 100);
+    let query = spgist_query(SpGistOp::Overlaps, &PointBoxKey::point(3, 4));
+    assert!(!index.search_matches(&query).unwrap().is_empty());
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_check_detects_corrupted_page() {
+    let (_dir, mut index) = new_spgist("spgist_corrupt");
+    for number in 0..40i32 {
+        index
+            .insert_key(&PointBoxKey::point(number, number), Tid::new(number as u64))
+            .unwrap();
+    }
+    let block = index.root_block();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    let report = index.spgist_check();
+    assert!(!report.is_ok());
+}
+
+#[test]
+fn amcheck_hash_detects_corruption() {
+    let (_dir, mut index) = new_hash("amcheck_hash_bad", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    let block = index.primary_block(0).unwrap();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    assert!(!index.hash_check().is_ok());
+}
+
+#[test]
+fn amcheck_gin_detects_corruption() {
+    let (_dir, mut index) = new_gin("amcheck_gin_bad", false);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    let head = index.entries.search(b"a").unwrap()[0];
+    let block = u32::try_from(head.raw()).unwrap();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    assert!(!index.gin_check().is_ok());
+}
+
+#[test]
+fn amcheck_gin_validates_the_pending_list() {
+    let (_dir, mut index) = new_gin("amcheck_gin_pending", true);
+    index.insert(b"a", Tid::new(1)).unwrap();
+    index.insert(b"b", Tid::new(2)).unwrap();
+    assert!(index.gin_check().is_ok());
+    index.gin_clean_pending_list().unwrap();
+    assert!(index.gin_check().is_ok());
+}
+
+#[test]
+fn amcheck_brin_detects_corruption() {
+    let (_dir, mut index) = new_brin("amcheck_brin_bad", 8);
+    index.insert_value(0, b"a").unwrap();
+    let block = index.summary_block(0).unwrap();
+    let mut page = index.store.read(block).unwrap();
+    let offset = usize::from(page.item_id(0).unwrap().offset());
+    page.as_bytes_mut()[offset] = 2;
+    index.store.write(block, &mut page).unwrap();
+    assert!(!index.brin_check().is_ok());
+}
+
+#[test]
+fn amcheck_gist_detects_corruption() {
+    let (_dir, mut index) = new_gist("amcheck_gist_bad");
+    index
+        .insert_key(&range_key(1, 2, true), Tid::new(1))
+        .unwrap();
+    let block = index.root_block();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    assert!(!index.gist_check().is_ok());
+}
+
+#[test]
+fn pageinspect_btree_decodes_internal_downlinks() {
+    let (_dir, mut index) = new_index("pageinspect_btree_internal", false);
+    for number in 0..40u32 {
+        index
+            .insert(
+                &large_key(number, MAX_KEY_SIZE),
+                Tid::new(u64::from(number)),
+            )
+            .unwrap();
+    }
+    let root = index.root_block();
+    let header = index.page_header(root).unwrap();
+    assert_eq!(header.kind, "internal");
+    assert!(header.level.unwrap() >= 1);
+    let items = index.index_items(root).unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item.3 == crate::FLAG_INTERNAL));
+}
+
+#[test]
+fn pageinspect_spgist_decodes_inner_nodes() {
+    let (_dir, mut index) = new_spgist("pageinspect_spgist_items");
+    for number in 0..300i32 {
+        index
+            .insert_key(
+                &PointBoxKey::point(number % 20, number / 20),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let root = index.root_block();
+    assert_eq!(index.page_header(root).unwrap().kind, "inner");
+    let items = index.index_items(root).unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item.3 == crate::FLAG_INTERNAL));
 }

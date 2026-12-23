@@ -89,13 +89,23 @@ fn valid_request_id(value: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct SecurityHeaders {
     angular: bool,
+    hsts: bool,
 }
 
 impl SecurityHeaders {
     /// Creates the middleware for either the embedded shell or the Angular
     /// build.
     pub fn new(angular: bool) -> Self {
-        Self { angular }
+        Self {
+            angular,
+            hsts: false,
+        }
+    }
+
+    /// Adds `Strict-Transport-Security` when serving over HTTPS.
+    pub fn with_hsts(mut self, hsts: bool) -> Self {
+        self.hsts = hsts;
+        self
     }
 
     /// Whether the tightened Angular policy is used.
@@ -117,8 +127,14 @@ impl Middleware for SecurityHeaders {
                 response.set_header(name, value);
             }
         }
+        if self.hsts && !response.has_header("Strict-Transport-Security") {
+            response.set_header("Strict-Transport-Security", HSTS);
+        }
     }
 }
+
+/// HTTP Strict Transport Security value used when TLS is enabled.
+pub const HSTS: &str = "max-age=31536000; includeSubDomains";
 
 /// Content Security Policy for the embedded shell.
 pub const CSP_EMBEDDED: &str = "default-src 'self'";
@@ -163,8 +179,23 @@ pub struct SessionMiddleware;
 impl Middleware for SessionMiddleware {
     fn request(&self, request: &mut Request, services: &AppServices) -> Result<Option<Response>> {
         if let Some(token) = request.headers.cookie(SESSION_COOKIE) {
-            request.session = services.sessions.get(&token);
+            if let Some(session) = services.sessions.get(&token) {
+                // A session is valid only while the user exists, is enabled and
+                // has not changed password, role or enabled state since login.
+                let valid = services.users.get(session.user_id).is_some_and(|user| {
+                    user.enabled()
+                        && services.users.session_generation(user.id()) == session.generation
+                });
+                if valid {
+                    request.session = Some(session);
+                } else {
+                    services.sessions.remove(&token);
+                }
+            }
         }
+        services.metrics.set_active_sessions(
+            u64::try_from(services.sessions.active_count()).unwrap_or(u64::MAX),
+        );
         Ok(None)
     }
 }

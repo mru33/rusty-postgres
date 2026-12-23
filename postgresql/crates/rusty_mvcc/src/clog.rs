@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use rusty_storage::{PAGE_SIZE, Page, RelationFile, StorageError};
 
 use crate::error::MvccError;
+use crate::watermark::WatermarkFile;
 use crate::xid::TransactionId;
 
 /// Number of transaction statuses stored in one byte.
@@ -119,7 +120,7 @@ pub fn segment_name(segment: u32) -> String {
 ///
 /// Tests use it to count syncs or inject a failure. The default is a real
 /// `fsync`.
-pub type SyncHook = Box<dyn FnMut(&mut RelationFile) -> Result<(), StorageError>>;
+pub type SyncHook = Box<dyn FnMut(&mut RelationFile) -> Result<(), StorageError> + Send>;
 
 fn page_of(raw: u32) -> u32 {
     raw / CLOG_XACTS_PER_PAGE
@@ -154,6 +155,7 @@ pub struct Clog {
     pages: BTreeMap<u32, Box<[u8]>>,
     dirty: BTreeSet<u32>,
     oldest_page: u32,
+    floor: WatermarkFile,
     writes: u64,
     syncs: u64,
     sync_hook: Option<SyncHook>,
@@ -183,6 +185,7 @@ impl Clog {
             pages: BTreeMap::new(),
             dirty: BTreeSet::new(),
             oldest_page: 0,
+            floor: WatermarkFile::in_memory(0),
             writes: 0,
             syncs: 0,
             sync_hook: None,
@@ -198,12 +201,15 @@ impl Clog {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, MvccError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let floor = WatermarkFile::open(dir.join("xact_floor"), 0)?;
+        let oldest_page = floor.value();
         let mut clog = Self {
             dir: Some(dir.clone()),
             segments: BTreeMap::new(),
             pages: BTreeMap::new(),
             dirty: BTreeSet::new(),
-            oldest_page: 0,
+            oldest_page,
+            floor,
             writes: 0,
             syncs: 0,
             sync_hook: None,
@@ -424,6 +430,7 @@ impl Clog {
             return Ok(0);
         }
 
+        self.floor.store(keep_page)?;
         let dropped: Vec<u32> = self
             .pages
             .range(..keep_page)
@@ -488,10 +495,9 @@ mod tests {
     use crate::error::MvccError;
     use crate::xid::TransactionId;
     use rusty_storage::StorageError;
-    use std::cell::Cell;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn xid(raw: u32) -> TransactionId {
@@ -652,11 +658,11 @@ mod tests {
     #[test]
     fn sync_hook_runs_once_per_dirty_segment() {
         let dir = TempDir::new("clog_hook");
-        let calls = Rc::new(Cell::new(0));
-        let counter = Rc::clone(&calls);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
         let mut clog = Clog::open(dir.path()).unwrap();
         clog.set_sync_hook(Some(Box::new(move |_file| {
-            counter.set(counter.get() + 1);
+            counter.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })));
         clog.set_status(xid(5), TransactionStatus::Committed)
@@ -664,7 +670,11 @@ mod tests {
         clog.set_status(xid(1_048_576), TransactionStatus::Aborted)
             .unwrap();
         clog.checkpoint().unwrap();
-        assert_eq!(calls.get(), 2, "one sync per touched segment");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one sync per touched segment"
+        );
         assert_eq!(clog.syncs(), 2);
         assert_eq!(clog.writes(), 2);
     }
@@ -712,6 +722,22 @@ mod tests {
             Err(MvccError::InvalidXid(_))
         ));
         assert_eq!(clog.get_status(xid(1_048_576)), TransactionStatus::Aborted);
+    }
+
+    #[test]
+    fn truncation_floor_survives_reopen() {
+        let dir = TempDir::new("clog_floor");
+        {
+            let mut clog = Clog::open(dir.path()).unwrap();
+            clog.set_status(xid(5), TransactionStatus::Committed)
+                .unwrap();
+            clog.checkpoint().unwrap();
+            assert_eq!(clog.truncate(xid(CLOG_XACTS_PER_PAGE)).unwrap(), 1);
+            assert_eq!(clog.oldest_page(), 1);
+        }
+        let clog = Clog::open(dir.path()).unwrap();
+        assert_eq!(clog.oldest_page(), 1);
+        assert_eq!(clog.get_status(xid(5)), TransactionStatus::Committed);
     }
 
     #[test]

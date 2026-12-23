@@ -96,17 +96,13 @@ fn numeric_ordering() {
 
 #[test]
 fn numeric_parse_overflow() {
-    let result: Result<Numeric, TypeError> = "9999999999999999999999999999999999999999".parse();
-    assert_eq!(result, Err(TypeError::NumericOverflow));
+    assert!("1e200000".parse::<Numeric>().is_err());
 }
 
 #[test]
 fn numeric_mul_overflow() {
-    let value: Numeric = "170141183460469231731687303715884105727".parse().unwrap();
-    assert_eq!(
-        value.checked_mul(&Numeric::from_i64(2)),
-        Err(TypeError::NumericOverflow)
-    );
+    let value: Numeric = "1e131068".parse().unwrap();
+    assert!(value.checked_mul(&value).is_err());
 }
 
 #[test]

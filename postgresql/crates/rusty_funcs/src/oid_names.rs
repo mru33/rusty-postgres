@@ -1,9 +1,12 @@
 //! PostgreSQL type names used in error messages.
 
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID,
+    OID_BOOL, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_DATEMULTIRANGE, OID_DATERANGE,
+    OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE,
+    OID_INT8, OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB,
+    OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC, OID_NUMMULTIRANGE, OID_NUMRANGE, OID_OID,
+    OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE,
+    OID_TSVECTOR, OID_UUID, OID_XML,
 };
 
 /// `text[]`, the array type used by JSON path and key-set arguments.
@@ -38,6 +41,23 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_INTERVAL => "interval",
         OID_NUMERIC => "numeric",
         OID_UUID => "uuid",
+        OID_INET => "inet",
+        OID_CIDR => "cidr",
+        OID_MACADDR => "macaddr",
+        OID_MONEY => "money",
+        OID_XML => "xml",
+        OID_TSVECTOR => "tsvector",
+        OID_TSQUERY => "tsquery",
+        OID_INT4RANGE => "int4range",
+        OID_INT8RANGE => "int8range",
+        OID_NUMRANGE => "numrange",
+        OID_TSRANGE => "tsrange",
+        OID_DATERANGE => "daterange",
+        OID_INT4MULTIRANGE => "int4multirange",
+        OID_INT8MULTIRANGE => "int8multirange",
+        OID_NUMMULTIRANGE => "nummultirange",
+        OID_TSMULTIRANGE => "tsmultirange",
+        OID_DATEMULTIRANGE => "datemultirange",
         OID_TEXT_ARRAY => "text[]",
         OID_JSONB_ARRAY => "jsonb[]",
         OID_INVALID => "unknown",

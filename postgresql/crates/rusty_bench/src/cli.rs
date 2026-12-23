@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use crate::BenchError;
 use crate::analytical::AnalyticalConfig;
+use crate::compare::CompareConfig;
 use crate::dsn::Dsn;
+use crate::generate::{GenerateConfig, GenerateFormat, Skew};
 use crate::runner::{RunConfig, WorkloadSource};
+use crate::selfbench::{SelfbenchConfig, parse_access_methods, parse_clients};
 use crate::storage::SizeConfig;
 use crate::workload::BuiltinKind;
 
@@ -24,7 +27,7 @@ pub enum OutputFormat {
 }
 
 /// A parsed command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// `run`: execute a workload.
     Run(RunConfig),
@@ -34,10 +37,16 @@ pub enum Command {
     Tpch(AnalyticalConfig),
     /// `size`: measure storage.
     Size(SizeConfig),
+    /// `generate`: write benchmark data.
+    Generate(GenerateConfig),
+    /// `compare`: diff two JSON result files.
+    Compare(CompareConfig),
+    /// `selfbench`: start a server and benchmark it.
+    Selfbench(SelfbenchConfig),
 }
 
 /// A fully parsed invocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Invocation {
     /// The command to execute.
     pub command: Command,
@@ -46,7 +55,7 @@ pub struct Invocation {
 }
 
 /// The result of parsing the command line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Parsed {
     /// Help or version text was requested.
     Help(String),
@@ -110,9 +119,12 @@ where
         "clickbench" => Command::Clickbench(parse_analytical(rest, "clickbench")?),
         "tpch" => Command::Tpch(parse_analytical(rest, "tpch")?),
         "size" => Command::Size(parse_size(rest)?),
+        "generate" => Command::Generate(parse_generate(rest)?),
+        "compare" => Command::Compare(parse_compare(rest)?),
+        "selfbench" => Command::Selfbench(parse_selfbench(rest)?),
         other => {
             return Err(BenchError::Config(format!(
-                "unknown command {other:?}; expected run, clickbench, tpch or size"
+                "unknown command {other:?}; expected run, clickbench, tpch, size, generate, compare or selfbench"
             )));
         }
     };
@@ -294,6 +306,189 @@ fn parse_size(items: &[String]) -> Result<SizeConfig, BenchError> {
     })
 }
 
+fn parse_generate(items: &[String]) -> Result<GenerateConfig, BenchError> {
+    let mut args = Args::new(items);
+    let mut format = None;
+    let mut output = None;
+    let mut scale = 1.0f64;
+    let mut seed = 1u64;
+    let mut rows = None;
+    let mut skew = Skew::Uniform;
+
+    while let Some((flag, inline)) = args.next_flag() {
+        match flag.as_str() {
+            "--format" => {
+                let value = args.value(inline, "--format")?;
+                format = Some(GenerateFormat::parse(&value).ok_or_else(|| {
+                    BenchError::Config(format!(
+                        "unknown generate format {value:?}; expected tpch, ssb or hits"
+                    ))
+                })?);
+            }
+            "--out" => output = Some(PathBuf::from(args.value(inline, "--out")?)),
+            "--scale" => scale = parse_number(&args.value(inline, "--scale")?, "--scale")?,
+            "--seed" => seed = parse_number(&args.value(inline, "--seed")?, "--seed")?,
+            "--rows" => rows = Some(parse_number(&args.value(inline, "--rows")?, "--rows")?),
+            "--skew" => {
+                let exponent: f64 = parse_number(&args.value(inline, "--skew")?, "--skew")?;
+                skew = Skew::Zipf { exponent };
+            }
+            "--uniform" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--uniform does not take a value".to_owned(),
+                    ));
+                }
+                skew = Skew::Uniform;
+            }
+            other => {
+                return Err(BenchError::Config(format!(
+                    "unknown option {other} for generate"
+                )));
+            }
+        }
+    }
+
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(BenchError::Config(
+            "--scale must be a positive finite number".to_owned(),
+        ));
+    }
+    let format =
+        format.ok_or_else(|| BenchError::Config("generate requires --format".to_owned()))?;
+    let output = output.ok_or_else(|| BenchError::Config("generate requires --out".to_owned()))?;
+    Ok(GenerateConfig {
+        format,
+        output,
+        scale,
+        seed,
+        rows,
+        skew,
+    })
+}
+
+fn parse_compare(items: &[String]) -> Result<CompareConfig, BenchError> {
+    let mut args = Args::new(items);
+    let mut baseline = None;
+    let mut current = None;
+    let mut threshold = 10.0f64;
+
+    while let Some((flag, inline)) = args.next_flag() {
+        match flag.as_str() {
+            "--baseline" => baseline = Some(PathBuf::from(args.value(inline, "--baseline")?)),
+            "--current" => current = Some(PathBuf::from(args.value(inline, "--current")?)),
+            "--threshold" => {
+                threshold = parse_number(&args.value(inline, "--threshold")?, "--threshold")?;
+            }
+            other => {
+                return Err(BenchError::Config(format!(
+                    "unknown option {other} for compare"
+                )));
+            }
+        }
+    }
+
+    if !threshold.is_finite() || threshold < 0.0 {
+        return Err(BenchError::Config(
+            "--threshold must be a non-negative number".to_owned(),
+        ));
+    }
+    let baseline =
+        baseline.ok_or_else(|| BenchError::Config("compare requires --baseline".to_owned()))?;
+    let current =
+        current.ok_or_else(|| BenchError::Config("compare requires --current".to_owned()))?;
+    Ok(CompareConfig {
+        baseline,
+        current,
+        threshold: threshold / 100.0,
+    })
+}
+
+fn parse_selfbench(items: &[String]) -> Result<SelfbenchConfig, BenchError> {
+    let mut args = Args::new(items);
+    let mut config = SelfbenchConfig::default();
+    let mut duration = None;
+    let mut transactions = None;
+
+    while let Some((flag, inline)) = args.next_flag() {
+        match flag.as_str() {
+            "--server" => {
+                config.server_bin = Some(PathBuf::from(args.value(inline, "--server")?));
+            }
+            "--initdb" => {
+                config.initdb_bin = Some(PathBuf::from(args.value(inline, "--initdb")?));
+            }
+            "--clients" => {
+                config.clients = parse_clients(&args.value(inline, "--clients")?)?;
+            }
+            "--access-methods" => {
+                config.access_methods =
+                    parse_access_methods(&args.value(inline, "--access-methods")?)?;
+            }
+            "--duration" => {
+                let seconds: u64 = parse_number(&args.value(inline, "--duration")?, "--duration")?;
+                duration = Some(Duration::from_secs(seconds));
+            }
+            "--transactions" => {
+                transactions = Some(parse_number(
+                    &args.value(inline, "--transactions")?,
+                    "--transactions",
+                )?);
+            }
+            "--scale" => config.scale = parse_number(&args.value(inline, "--scale")?, "--scale")?,
+            "--seed" => config.seed = parse_number(&args.value(inline, "--seed")?, "--seed")?,
+            "--ready-timeout" => {
+                let seconds: u64 =
+                    parse_number(&args.value(inline, "--ready-timeout")?, "--ready-timeout")?;
+                config.ready_timeout = Duration::from_secs(seconds);
+            }
+            "--query-timeout" => {
+                let seconds: u64 =
+                    parse_number(&args.value(inline, "--query-timeout")?, "--query-timeout")?;
+                config.query_timeout = Duration::from_secs(seconds);
+            }
+            "--json-out" => {
+                config.json_output = PathBuf::from(args.value(inline, "--json-out")?);
+            }
+            "--md-out" => {
+                config.markdown_output = PathBuf::from(args.value(inline, "--md-out")?);
+            }
+            "--keep" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--keep does not take a value".to_owned(),
+                    ));
+                }
+                config.keep_data_dir = true;
+            }
+            other => {
+                return Err(BenchError::Config(format!(
+                    "unknown option {other} for selfbench"
+                )));
+            }
+        }
+    }
+
+    match (duration, transactions) {
+        (Some(_), Some(_)) => {
+            return Err(BenchError::Config(
+                "choose either --duration or --transactions, not both".to_owned(),
+            ));
+        }
+        (Some(duration), None) => {
+            config.duration = Some(duration);
+            config.transactions = None;
+        }
+        (None, Some(transactions)) => {
+            config.duration = None;
+            config.transactions = Some(transactions);
+        }
+        (None, None) => {}
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 fn parse_number<T>(value: &str, flag: &str) -> Result<T, BenchError>
 where
     T: FromStr,
@@ -353,6 +548,9 @@ COMMANDS:
     clickbench  Load a local TSV and run query files
     tpch        Load local TPC-H .tbl files and run query files
     size        Measure database, table and index sizes
+    generate    Write benchmark data to local files
+    compare     Compare two JSON result files
+    selfbench   Start a local server and benchmark it
 
 RUN:
     --dsn DSN               Connection string (required)
@@ -385,6 +583,35 @@ SIZE:
     --compare DSN           Also measure a second server and print ratios
     --database NAME         Database to measure (repeatable)
     --table NAME            Table to measure (repeatable)
+
+GENERATE:
+    --format tpch|ssb|hits  Dataset to generate (required)
+    --out PATH              Output directory or TSV file (required)
+    --scale FACTOR          Scale factor (default 1)
+    --seed N                Deterministic seed (default 1)
+    --rows N                Row count override for hits
+    --skew EXPONENT         Zipf skew for hits
+    --uniform               Uniform distribution for hits (default)
+
+COMPARE:
+    --baseline FILE         Baseline JSON report (required)
+    --current FILE          Current JSON report (required)
+    --threshold PERCENT     Regression threshold (default 10)
+
+SELFBENCH:
+    --server PATH           postgres binary (default: locate or build)
+    --initdb PATH           initdb binary (default: locate or build)
+    --clients LIST          Client counts (default 1,4,8)
+    --access-methods LIST   heap,rustycolumnar (default both)
+    --duration SECONDS      Duration per case (default 2)
+    --transactions N        Transactions per case instead of a duration
+    --scale N               Workload scale (default 1)
+    --seed N                Workload seed (default 1)
+    --ready-timeout SECONDS Server readiness deadline (default 30)
+    --query-timeout SECONDS Per-case timeout (default 60)
+    --json-out FILE         JSON report (default tmp/bench-report.json)
+    --md-out FILE           Markdown report (default tmp/bench-report.md)
+    --keep                  Keep the temporary data directory
 
 OUTPUT:
     --json                  Machine-readable JSON
@@ -672,6 +899,167 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_generate() {
+        let first = invocation(&[
+            "generate",
+            "--format",
+            "tpch",
+            "--out",
+            "data",
+            "--scale=0.01",
+            "--seed",
+            "5",
+        ]);
+        let Command::Generate(config) = first.command else {
+            panic!("expected generate");
+        };
+        assert_eq!(config.format, GenerateFormat::Tpch);
+        assert_eq!(config.output, PathBuf::from("data"));
+        assert_eq!(config.scale, 0.01);
+        assert_eq!(config.seed, 5);
+        assert_eq!(config.skew, Skew::Uniform);
+
+        let second = invocation(&[
+            "generate",
+            "--format=hits",
+            "--out",
+            "hits.tsv",
+            "--rows",
+            "10",
+            "--skew",
+            "1.5",
+        ]);
+        let Command::Generate(config) = second.command else {
+            panic!("expected generate");
+        };
+        assert_eq!(config.format, GenerateFormat::Hits);
+        assert_eq!(config.rows, Some(10));
+        assert_eq!(config.skew, Skew::Zipf { exponent: 1.5 });
+
+        assert!(parse_args(args(&["generate", "--format", "hits"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "generate", "--format", "hits", "--out", "x", "--scale", "0"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_compare() {
+        let first = invocation(&[
+            "compare",
+            "--baseline",
+            "before.json",
+            "--current",
+            "after.json",
+        ]);
+        let Command::Compare(config) = first.command else {
+            panic!("expected compare");
+        };
+        assert_eq!(config.baseline, PathBuf::from("before.json"));
+        assert_eq!(config.current, PathBuf::from("after.json"));
+        assert_eq!(config.threshold, 0.1);
+
+        let second = invocation(&[
+            "compare",
+            "--baseline",
+            "a.json",
+            "--current=b.json",
+            "--threshold",
+            "25",
+        ]);
+        let Command::Compare(config) = second.command else {
+            panic!("expected compare");
+        };
+        assert_eq!(config.threshold, 0.25);
+
+        assert!(parse_args(args(&["compare", "--baseline", "a.json"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "compare",
+                "--baseline",
+                "a.json",
+                "--current",
+                "b.json",
+                "--threshold",
+                "-1"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_selfbench_defaults() {
+        let invocation = invocation(&["selfbench"]);
+        let Command::Selfbench(config) = invocation.command else {
+            panic!("expected selfbench");
+        };
+        assert_eq!(config.clients, vec![1, 4, 8]);
+        assert_eq!(config.access_methods, vec!["heap", "rustycolumnar"]);
+        assert_eq!(config.duration, Some(Duration::from_secs(2)));
+        assert_eq!(config.json_output, PathBuf::from("tmp/bench-report.json"));
+        assert_eq!(config.markdown_output, PathBuf::from("tmp/bench-report.md"));
+    }
+
+    #[test]
+    fn parses_selfbench_options() {
+        let invocation = invocation(&[
+            "selfbench",
+            "--clients",
+            "2,4",
+            "--access-methods=heap",
+            "--transactions",
+            "50",
+            "--scale",
+            "2",
+            "--seed",
+            "9",
+            "--ready-timeout",
+            "5",
+            "--query-timeout=7",
+            "--json-out",
+            "a.json",
+            "--md-out=b.md",
+            "--keep",
+            "--server",
+            "/tmp/postgres",
+        ]);
+        let Command::Selfbench(config) = invocation.command else {
+            panic!("expected selfbench");
+        };
+        assert_eq!(config.clients, vec![2, 4]);
+        assert_eq!(config.access_methods, vec!["heap"]);
+        assert_eq!(config.duration, None);
+        assert_eq!(config.transactions, Some(50));
+        assert_eq!(config.scale, 2);
+        assert_eq!(config.seed, 9);
+        assert_eq!(config.ready_timeout, Duration::from_secs(5));
+        assert_eq!(config.query_timeout, Duration::from_secs(7));
+        assert_eq!(config.json_output, PathBuf::from("a.json"));
+        assert_eq!(config.markdown_output, PathBuf::from("b.md"));
+        assert!(config.keep_data_dir);
+        assert_eq!(config.server_bin, Some(PathBuf::from("/tmp/postgres")));
+    }
+
+    #[test]
+    fn selfbench_rejects_bad_options() {
+        assert!(
+            parse_args(args(&[
+                "selfbench",
+                "--duration",
+                "1",
+                "--transactions",
+                "2"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(args(&["selfbench", "--clients", "0"])).is_err());
+        assert!(parse_args(args(&["selfbench", "--access-methods", "btree"])).is_err());
+        assert!(parse_args(args(&["selfbench", "--duration", "0"])).is_err());
     }
 
     #[test]

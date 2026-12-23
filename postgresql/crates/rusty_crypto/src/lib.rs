@@ -8,10 +8,12 @@
 //!
 //! - Hashes: [`Sha256`], [`Sha512`], and the legacy [`Md5`], all with streaming
 //!   state APIs.
+//! - AEAD: [`ChaCha20Poly1305`], [`XChaCha20Poly1305`] and [`AesGcm`], with
+//!   [`ChaCha20`], [`poly1305`] and [`Aes`] available separately.
+//! - Password hashing: [`argon2id_hash`]/[`argon2id_verify`] (RFC 9106) with
+//!   [`blake2b`] underneath.
 //! - MAC and KDF: [`hmac_sha256`], [`hmac_sha512`], [`pbkdf2_hmac_sha256`],
-//!   [`hkdf_sha256`].
-//! - AEAD: [`ChaCha20Poly1305`], with [`ChaCha20`] and [`poly1305`] available
-//!   separately.
+//!   [`hkdf_sha256`], [`hkdf_sha512`].
 //! - Utilities: [`base64_encode`]/[`base64_decode`], [`hex_encode`]/
 //!   [`hex_decode`], [`ct_eq`], [`random_bytes`], [`zeroize`].
 //! - SCRAM-SHA-256: [`ScramClient`], [`ScramServer`], [`saslprep`],
@@ -41,13 +43,17 @@
 #![deny(missing_docs)]
 
 mod aead;
+mod aes;
+mod argon2;
 mod bigint;
+mod blake2b;
 mod chacha20;
 mod ct;
 mod der;
 mod ed25519;
 mod encoding;
 mod error;
+mod gcm;
 mod hmac;
 mod kdf;
 mod md5;
@@ -60,15 +66,22 @@ mod sha512;
 mod x509;
 mod zeroize;
 
-pub use aead::ChaCha20Poly1305;
-pub use chacha20::{ChaCha20, chacha20_block, chacha20_xor, chacha20_xor_in_place};
+pub use aead::{ChaCha20Poly1305, XChaCha20Poly1305};
+pub use aes::Aes;
+pub use argon2::{Argon2Params, argon2id_hash, argon2id_raw, argon2id_verify};
+pub use blake2b::{blake2b, blake2b512};
+pub use chacha20::{ChaCha20, chacha20_block, chacha20_xor, chacha20_xor_in_place, hchacha20};
 pub use ct::ct_eq;
 pub use der::{DerReader, DerValue, der_sequence, der_tlv};
 pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use encoding::{base64_decode, base64_encode, hex_decode, hex_encode};
 pub use error::CryptoError;
+pub use gcm::AesGcm;
 pub use hmac::{hmac_sha256, hmac_sha512};
-pub use kdf::{hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract, pbkdf2_hmac_sha256};
+pub use kdf::{
+    hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract, hkdf_sha512, hkdf_sha512_expand,
+    hkdf_sha512_extract, pbkdf2_hmac_sha256,
+};
 pub use md5::Md5;
 pub use p256::{ecdsa_p256_public_key, ecdsa_p256_sign, ecdsa_p256_verify};
 pub use poly1305::poly1305;

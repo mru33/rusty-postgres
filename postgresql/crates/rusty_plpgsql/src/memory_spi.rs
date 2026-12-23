@@ -652,6 +652,19 @@ impl Spi for MemorySpi {
         }
         self.snapshots.truncate(index - 1);
     }
+
+    fn commit(&mut self) -> Result<(), SpiError> {
+        self.snapshots.clear();
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), SpiError> {
+        if let Some(tables) = self.snapshots.first() {
+            self.tables = tables.clone();
+        }
+        self.snapshots.clear();
+        Ok(())
+    }
 }
 
 /// A row of a table exposed to expression evaluation.
@@ -784,6 +797,9 @@ fn catalog_error(error: rusty_catalog::CatalogError) -> SpiError {
         CatalogError::InvalidName(_) => "42602",
         CatalogError::PermissionDenied(_) => "42501",
         CatalogError::OutOfOids => "54000",
+        CatalogError::InvalidOperation(_) => "0A000",
+        CatalogError::Corrupt(_) => "XX001",
+        CatalogError::Storage(_) => "58030",
     };
     SpiError::new(code, error.to_string())
 }
@@ -795,6 +811,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Merge(_) => "MERGE",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",

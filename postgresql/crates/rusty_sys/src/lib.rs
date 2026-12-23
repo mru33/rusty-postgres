@@ -21,6 +21,19 @@ mod time;
 #[cfg(unix)]
 mod unix;
 
+#[cfg(target_os = "linux")]
+mod alloc;
+#[cfg(target_os = "linux")]
+mod cpu;
+#[cfg(target_os = "linux")]
+mod dir;
+#[cfg(target_os = "linux")]
+mod io_uring;
+#[cfg(target_os = "linux")]
+mod proc;
+#[cfg(target_os = "linux")]
+mod transfer;
+
 #[cfg(unix)]
 pub use event::*;
 #[cfg(unix)]
@@ -33,6 +46,19 @@ pub use signal::*;
 pub use time::*;
 #[cfg(unix)]
 pub use unix::*;
+
+#[cfg(target_os = "linux")]
+pub use alloc::*;
+#[cfg(target_os = "linux")]
+pub use cpu::*;
+#[cfg(target_os = "linux")]
+pub use dir::*;
+#[cfg(target_os = "linux")]
+pub use io_uring::*;
+#[cfg(target_os = "linux")]
+pub use proc::*;
+#[cfg(target_os = "linux")]
+pub use transfer::*;
 
 pub mod simd;
 

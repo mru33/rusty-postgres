@@ -1,21 +1,25 @@
 //! The columnar table access method.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusty_mvcc::{
-    Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus, Visibility,
+    Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
+    Visibility,
 };
 use rusty_storage::crc32c;
 use rusty_types::Datum;
 
 use crate::bitmap::DeleteVector;
+use crate::bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
 use crate::column::{self, ColumnKind, ZoneMap, check_count, put_u32, put_u64};
 use crate::error::TableError;
 use crate::part::{
     self, ChunkDescriptor, MvccChunks, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
 };
-use crate::predicate::Predicate;
+use crate::predicate::{Key, Predicate};
+use crate::statistics::TableStatistics;
 
 /// A table row: one datum per column.
 pub type Row = Vec<Datum>;
@@ -101,6 +105,59 @@ impl<'a> MvccScan<'a> {
     }
 }
 
+/// A source of transaction outcomes for vacuum and background compaction.
+pub trait TransactionStatusSource {
+    /// Returns the recorded status of `xid`.
+    fn transaction_status(&self, xid: TransactionId) -> TransactionStatus;
+}
+
+impl TransactionStatusSource for Clog {
+    fn transaction_status(&self, xid: TransactionId) -> TransactionStatus {
+        self.get_status(xid)
+    }
+}
+
+/// A thread-safe copy of the transaction statuses a compaction job needs.
+///
+/// The commit log owns non-`Send` sync hooks, so a worker thread receives this
+/// snapshot instead of a reference to the log itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClogSnapshot {
+    statuses: BTreeMap<u32, TransactionStatus>,
+}
+
+impl ClogSnapshot {
+    /// Creates an empty snapshot; unknown ids read as in progress.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one status.
+    pub fn insert(&mut self, xid: TransactionId, status: TransactionStatus) {
+        self.statuses.insert(xid.as_u32(), status);
+    }
+
+    /// Builds a snapshot by querying `clog` for each id.
+    #[must_use]
+    pub fn from_clog(clog: &Clog, xids: impl IntoIterator<Item = TransactionId>) -> Self {
+        let mut snapshot = Self::new();
+        for xid in xids {
+            snapshot.insert(xid, clog.get_status(xid));
+        }
+        snapshot
+    }
+}
+
+impl TransactionStatusSource for ClogSnapshot {
+    fn transaction_status(&self, xid: TransactionId) -> TransactionStatus {
+        self.statuses
+            .get(&xid.as_u32())
+            .copied()
+            .unwrap_or(TransactionStatus::InProgress)
+    }
+}
+
 /// Result of [`ColumnarTable::vacuum_mvcc`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MvccVacuumStats {
@@ -147,12 +204,14 @@ impl RowId {
 }
 
 /// Configuration of a columnar table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableOptions {
     /// Rows per row group and per flushed part.
     pub target_rows: usize,
     /// Default batch size for scans.
     pub batch_size: usize,
+    /// Columns rows are sorted by when parts are written.
+    pub sorted_by: Vec<usize>,
 }
 
 impl Default for TableOptions {
@@ -160,6 +219,7 @@ impl Default for TableOptions {
         Self {
             target_rows: 65_536,
             batch_size: 1_024,
+            sorted_by: Vec::new(),
         }
     }
 }
@@ -339,8 +399,10 @@ pub struct ColumnAnalysis {
 pub struct AnalyzeStats {
     /// Live rows examined.
     pub row_count: u64,
-    /// Per-column statistics.
+    /// Per-column summary.
     pub columns: Vec<ColumnAnalysis>,
+    /// Full planner statistics written to the part footers.
+    pub statistics: TableStatistics,
 }
 
 /// Result of [`ColumnarTable::compact`].
@@ -360,6 +422,117 @@ pub struct CompactionStats {
     pub bytes_before: u64,
     /// Stored bytes after compaction.
     pub bytes_after: u64,
+    /// Parts folded into others by this run.
+    pub parts_merged: u64,
+    /// Parts removed entirely.
+    pub parts_removed: u64,
+    /// Row versions written to fresh parts.
+    pub rows_rewritten: u64,
+}
+
+/// Tuning knobs for background compaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionOptions {
+    /// Minimum number of parts before a merge runs.
+    pub min_parts: usize,
+    /// Dead-row fraction that makes a part worth rewriting.
+    pub dead_fraction: f64,
+}
+
+impl Default for CompactionOptions {
+    fn default() -> Self {
+        Self {
+            min_parts: 2,
+            dead_fraction: 0.2,
+        }
+    }
+}
+
+/// Counters returned by a bulk write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkStats {
+    /// Rows appended.
+    pub rows_written: u64,
+    /// Parts written.
+    pub parts_written: u64,
+}
+
+/// A buffered writer for large row streams.
+///
+/// Rows accumulate in memory and are written as row groups when the buffer
+/// reaches the table's target row count, so a bulk load creates a bounded
+/// number of parts instead of one part per row.
+pub struct BulkWriter<'a> {
+    table: &'a mut ColumnarTable,
+    buffer: Vec<RowVersion>,
+    xid: TransactionId,
+    cid: CommandId,
+    rows_written: u64,
+    parts_written: u64,
+}
+
+impl<'a> BulkWriter<'a> {
+    /// Creates a writer that tags rows with `xid` and `cid`.
+    #[must_use]
+    pub fn new(table: &'a mut ColumnarTable, xid: TransactionId, cid: CommandId) -> Self {
+        Self {
+            table,
+            buffer: Vec::new(),
+            xid,
+            cid,
+            rows_written: 0,
+            parts_written: 0,
+        }
+    }
+
+    /// Buffers one row, flushing when the target size is reached.
+    pub fn append(&mut self, row: &Row) -> Result<(), TableError> {
+        self.table.validate_row(row)?;
+        self.buffer.push(RowVersion::new(
+            row.clone(),
+            self.xid,
+            TransactionId::INVALID,
+            self.cid,
+        ));
+        self.rows_written += 1;
+        if self.buffer.len() >= self.table.options.target_rows.max(1) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Buffers several rows.
+    pub fn append_many(&mut self, rows: &[Row]) -> Result<(), TableError> {
+        for row in rows {
+            self.append(row)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the buffered rows as parts now.
+    pub fn flush(&mut self) -> Result<(), TableError> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        sort_versions(&mut self.buffer, &self.table.options.sorted_by);
+        let target = self.table.options.target_rows.max(1);
+        let versions = std::mem::take(&mut self.buffer);
+        for chunk in versions.chunks(target) {
+            if self.table.write_part_versions(chunk, 0)? > 0 {
+                self.parts_written += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes and returns the counters.
+    pub fn finish(mut self) -> Result<BulkStats, TableError> {
+        self.flush()?;
+        Ok(BulkStats {
+            rows_written: self.rows_written,
+            parts_written: self.parts_written,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -440,7 +613,7 @@ impl ColumnarTable {
         }
         let path = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&path)?;
-        write_meta(&path, column_count, options)?;
+        write_meta(&path, column_count, &options)?;
         Ok(Self {
             path,
             column_count,
@@ -490,7 +663,7 @@ impl ColumnarTable {
     /// Table options.
     #[must_use]
     pub fn options(&self) -> TableOptions {
-        self.options
+        self.options.clone()
     }
 
     /// Table directory.
@@ -521,6 +694,14 @@ impl ColumnarTable {
     #[must_use]
     pub fn part_stats(&self) -> Vec<PartStats> {
         self.parts.iter().map(Part::stats).collect()
+    }
+
+    /// Planner statistics stored in the part footers, if `ANALYZE` has run.
+    #[must_use]
+    pub fn statistics(&self) -> Option<&TableStatistics> {
+        self.parts
+            .iter()
+            .find_map(|part| part.footer().statistics.as_ref())
     }
 
     fn part_path(&self, id: u64) -> PathBuf {
@@ -575,10 +756,12 @@ impl ColumnarTable {
         versions: &[RowVersion],
         vacuum_horizon: u32,
     ) -> Result<(Vec<u8>, PartFooter), TableError> {
+        let mut ordered = versions.to_vec();
+        sort_versions(&mut ordered, &self.options.sorted_by);
         let mut data = Vec::new();
         let mut row_groups = Vec::new();
         let mut first_row = 0u64;
-        for chunk_versions in versions.chunks(self.options.target_rows.max(1)) {
+        for chunk_versions in ordered.chunks(self.options.target_rows.max(1)) {
             let mut chunks = Vec::with_capacity(self.column_count);
             for column in 0..self.column_count {
                 let values: Vec<Datum> = chunk_versions
@@ -586,7 +769,8 @@ impl ColumnarTable {
                     .map(|version| version.row[column].clone())
                     .collect();
                 let encoded = column::encode_chunk(&values)?;
-                chunks.push(append_encoded(&mut data, column as u32, encoded));
+                let bloom = build_bloom(encoded.kind, &values);
+                chunks.push(append_encoded(&mut data, column as u32, encoded, bloom));
             }
             let xmin: Vec<u32> = chunk_versions
                 .iter()
@@ -615,8 +799,8 @@ impl ColumnarTable {
             });
             first_row += row_count;
         }
-        let mut delete_vector = DeleteVector::new(versions.len());
-        for (index, version) in versions.iter().enumerate() {
+        let mut delete_vector = DeleteVector::new(ordered.len());
+        for (index, version) in ordered.iter().enumerate() {
             if version.xmax.is_valid() {
                 delete_vector.mark(index, version.xmax.as_u32());
             }
@@ -624,10 +808,11 @@ impl ColumnarTable {
         let footer = PartFooter {
             version: PART_VERSION,
             column_count: self.column_count as u32,
-            total_rows: versions.len() as u64,
+            total_rows: ordered.len() as u64,
             vacuum_horizon,
             row_groups,
             delete_vector,
+            statistics: None,
         };
         Ok((data, footer))
     }
@@ -673,15 +858,162 @@ impl ColumnarTable {
         self.write_part_versions(&kept, 0)?;
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
+        let parts_after = self.parts.len() as u64;
         Ok(CompactionStats {
             parts_before,
-            parts_after: self.parts.len() as u64,
+            parts_after,
             rows_before,
             rows_after,
             rows_removed: rows_before.saturating_sub(rows_after),
             bytes_before,
             bytes_after,
+            parts_merged: parts_before.saturating_sub(parts_after),
+            parts_removed: 0,
+            rows_rewritten: rows_after,
         })
+    }
+
+    /// Rewrites every part sorted by `columns` and records the new sort key.
+    pub fn cluster(&mut self, columns: &[usize]) -> Result<CompactionStats, TableError> {
+        for &column in columns {
+            if column >= self.column_count {
+                return Err(TableError::invalid_row(format!(
+                    "cluster column {column} is out of range"
+                )));
+            }
+        }
+        self.flush()?;
+        let parts_before = self.parts.len() as u64;
+        let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
+        let mut versions = Vec::new();
+        for part in &self.parts {
+            versions.extend(read_part_versions(part, self.column_count)?);
+        }
+        let kept: Vec<RowVersion> = versions
+            .into_iter()
+            .filter(|version| version.xmax != TransactionId::FROZEN)
+            .collect();
+        for part in &self.parts {
+            std::fs::remove_file(part.path())?;
+        }
+        self.parts.clear();
+        self.options.sorted_by = columns.to_vec();
+        write_meta(&self.path, self.column_count, &self.options)?;
+        self.write_part_versions(&kept, 0)?;
+        let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_after = kept.len() as u64;
+        let parts_after = self.parts.len() as u64;
+        Ok(CompactionStats {
+            parts_before,
+            parts_after,
+            rows_before,
+            rows_after,
+            rows_removed: rows_before.saturating_sub(rows_after),
+            bytes_before,
+            bytes_after,
+            parts_merged: parts_before.saturating_sub(parts_after),
+            parts_removed: 0,
+            rows_rewritten: rows_after,
+        })
+    }
+
+    /// Compacts in the background style: folds the row store, reclaims dead
+    /// rows under `horizon`, and merges parts when enough of them exist.
+    pub fn compact_background(
+        &mut self,
+        horizon: TransactionId,
+        statuses: &dyn TransactionStatusSource,
+        options: &CompactionOptions,
+    ) -> Result<CompactionStats, TableError> {
+        let parts_before = self.parts.len() as u64;
+        let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_before: u64 = self.parts.iter().map(Part::row_count).sum::<u64>()
+            + self.row_store.live_count() as u64;
+        self.flush()?;
+        let parts_after_flush = self.parts.len() as u64;
+
+        let needs_vacuum = self.parts.iter().any(|part| {
+            let rows = part.row_count() as f64;
+            let dead = part.footer().delete_vector.count_ones() as f64;
+            rows > 0.0 && dead / rows > options.dead_fraction
+        });
+        if needs_vacuum {
+            self.vacuum_mvcc_statuses(horizon, statuses)?;
+        }
+        let parts_after_vacuum = self.parts.len() as u64;
+
+        let mut parts_merged = 0;
+        if self.parts.len() >= options.min_parts.max(2) {
+            let mut versions = Vec::new();
+            for part in &self.parts {
+                versions.extend(read_part_versions(part, self.column_count)?);
+            }
+            for part in &self.parts {
+                std::fs::remove_file(part.path())?;
+            }
+            self.parts.clear();
+            self.write_part_versions(&versions, horizon.as_u32())?;
+            parts_merged = parts_after_vacuum.saturating_sub(self.parts.len() as u64);
+        }
+        let parts_after = self.parts.len() as u64;
+        let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        let rows_after = self.parts.iter().map(Part::row_count).sum::<u64>()
+            + self.row_store.live_count() as u64;
+        Ok(CompactionStats {
+            parts_before,
+            parts_after,
+            rows_before,
+            rows_after,
+            rows_removed: rows_before.saturating_sub(rows_after),
+            bytes_before,
+            bytes_after,
+            parts_merged,
+            parts_removed: parts_after_flush.saturating_sub(parts_after_vacuum),
+            rows_rewritten: rows_after,
+        })
+    }
+
+    /// Computes the vacuum horizon from live snapshots.
+    ///
+    /// The oldest bound is the minimum of every snapshot's `xmin` and its
+    /// in-progress ids. With no snapshots the fallback is
+    /// [`TransactionId::FIRST_NORMAL`], which reclaims aborted inserts and
+    /// legacy deletes but no committed deletion.
+    #[must_use]
+    pub fn vacuum_horizon(snapshots: &[Snapshot]) -> FreezeHorizon {
+        let oldest = snapshots
+            .iter()
+            .map(|snapshot| {
+                let mut oldest = snapshot.xmin();
+                for &xid in snapshot.xip() {
+                    if xid.is_older_than(oldest) {
+                        oldest = xid;
+                    }
+                }
+                oldest
+            })
+            .min_by(|left, right| {
+                if left.is_older_than(*right) {
+                    Ordering::Less
+                } else if right.is_older_than(*left) {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .unwrap_or(TransactionId::FIRST_NORMAL);
+        FreezeHorizon::new(oldest, oldest)
+    }
+
+    /// Vacuums using the horizon derived from live snapshots.
+    pub fn vacuum_mvcc_from_snapshots(
+        &mut self,
+        snapshots: &[Snapshot],
+        clog: &Clog,
+    ) -> Result<MvccVacuumStats, TableError> {
+        let horizon = Self::vacuum_horizon(snapshots);
+        self.vacuum_mvcc(horizon.oldest_xmin(), clog)
     }
 
     /// Appends row versions directly to the row store without flushing.
@@ -744,6 +1076,9 @@ impl ColumnarTable {
                             break;
                         }
                     }
+                }
+                if !pruned && bloom_prunes(group, request) {
+                    pruned = true;
                 }
                 if pruned {
                     stats.row_groups_pruned += 1;
@@ -953,6 +1288,15 @@ impl ColumnarTable {
         horizon: TransactionId,
         clog: &Clog,
     ) -> Result<MvccVacuumStats, TableError> {
+        self.vacuum_mvcc_statuses(horizon, clog)
+    }
+
+    /// Vacuums using any transaction status source.
+    pub fn vacuum_mvcc_statuses(
+        &mut self,
+        horizon: TransactionId,
+        statuses: &dyn TransactionStatusSource,
+    ) -> Result<MvccVacuumStats, TableError> {
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let mut stats = MvccVacuumStats {
             bytes_before,
@@ -963,14 +1307,14 @@ impl ColumnarTable {
             let Some(version) = slot else {
                 continue;
             };
-            if clog.get_status(version.xmin) == TransactionStatus::Aborted {
+            if statuses.transaction_status(version.xmin) == TransactionStatus::Aborted {
                 *slot = None;
                 stats.rows_removed += 1;
                 continue;
             }
             if version.xmax.is_valid()
                 && version.xmax != TransactionId::FROZEN
-                && clog.get_status(version.xmax) == TransactionStatus::Aborted
+                && statuses.transaction_status(version.xmax) == TransactionStatus::Aborted
             {
                 version.xmax = TransactionId::INVALID;
                 stats.xmax_cleared += 1;
@@ -988,7 +1332,7 @@ impl ColumnarTable {
                 let xmin_status = if version.xmin == TransactionId::FROZEN {
                     TransactionStatus::Committed
                 } else {
-                    clog.get_status(version.xmin)
+                    statuses.transaction_status(version.xmin)
                 };
                 if xmin_status == TransactionStatus::Aborted {
                     stats.rows_removed += 1;
@@ -999,7 +1343,7 @@ impl ColumnarTable {
                     continue;
                 }
                 if version.xmax.is_valid() {
-                    match clog.get_status(version.xmax) {
+                    match statuses.transaction_status(version.xmax) {
                         TransactionStatus::Aborted => {
                             version.xmax = TransactionId::INVALID;
                             stats.xmax_cleared += 1;
@@ -1167,6 +1511,9 @@ impl TableAm for ColumnarTable {
                             break;
                         }
                     }
+                }
+                if !pruned && bloom_prunes(group, request) {
+                    pruned = true;
                 }
                 if pruned {
                     stats.row_groups_pruned += 1;
@@ -1410,43 +1757,136 @@ impl TableAm for ColumnarTable {
         let request =
             ScanRequest::all(self.column_count).with_batch_size(self.options.batch_size.max(1));
         let mut scan = self.scan(&request)?;
-        let mut row_count = 0u64;
-        let mut nulls = vec![0u64; self.column_count];
-        let mut distinct: Vec<BTreeSet<String>> =
-            (0..self.column_count).map(|_| BTreeSet::new()).collect();
-        let mut min: Vec<Option<String>> = vec![None; self.column_count];
-        let mut max: Vec<Option<String>> = vec![None; self.column_count];
+        let mut column_values: Vec<Vec<Datum>> = vec![Vec::new(); self.column_count];
         while let Some(batch) = scan.next_batch()? {
             for row in &batch.rows {
-                row_count += 1;
                 for (index, value) in row.iter().enumerate() {
-                    let column = batch.columns[index];
-                    if value.is_null() {
-                        nulls[column] += 1;
-                        continue;
-                    }
-                    let text = value.to_string();
-                    distinct[column].insert(text.clone());
-                    if min[column].as_ref().is_none_or(|bound| text < *bound) {
-                        min[column] = Some(text.clone());
-                    }
-                    if max[column].as_ref().is_none_or(|bound| text > *bound) {
-                        max[column] = Some(text);
-                    }
+                    column_values[batch.columns[index]].push(value.clone());
                 }
             }
         }
-        let columns = (0..self.column_count)
+        drop(scan);
+        let statistics = TableStatistics::from_columns(&column_values);
+        let row_count = statistics.row_count;
+        let columns = statistics
+            .columns
+            .iter()
             .map(|column| ColumnAnalysis {
-                column,
-                null_count: nulls[column],
-                distinct: distinct[column].len() as u64,
-                min: min[column].take(),
-                max: max[column].take(),
+                column: column.column,
+                null_count: column_values[column.column]
+                    .iter()
+                    .filter(|value| value.is_null())
+                    .count() as u64,
+                distinct: column.distinct_count,
+                min: column.min.clone(),
+                max: column.max.clone(),
             })
             .collect();
-        Ok(AnalyzeStats { row_count, columns })
+        if !self.parts.is_empty() {
+            for part in &mut self.parts {
+                part.footer_mut().statistics = Some(statistics.clone());
+                part.rewrite_footer()?;
+            }
+        }
+        Ok(AnalyzeStats {
+            row_count,
+            columns,
+            statistics,
+        })
     }
+}
+
+enum BloomKey<'a> {
+    U64(u64),
+    Bytes(&'a [u8]),
+}
+
+fn bloom_key(datum: &Datum) -> Option<BloomKey<'_>> {
+    match datum {
+        Datum::Bool(value) => Some(BloomKey::U64(u64::from(*value))),
+        Datum::Int2(value) => Some(BloomKey::U64(i64::from(*value) as u64)),
+        Datum::Int4(value) => Some(BloomKey::U64(i64::from(*value) as u64)),
+        Datum::Int8(value) => Some(BloomKey::U64(*value as u64)),
+        Datum::Float4(value) => Some(BloomKey::U64(u64::from(value.to_bits()))),
+        Datum::Float8(value) => Some(BloomKey::U64(value.to_bits())),
+        Datum::Text(value) | Datum::Json(value) | Datum::Jsonb(value) => {
+            Some(BloomKey::Bytes(value.as_bytes()))
+        }
+        Datum::Bytea(value) => Some(BloomKey::Bytes(value)),
+        _ => None,
+    }
+}
+
+fn build_bloom(kind: ColumnKind, values: &[Datum]) -> Option<BloomFilter> {
+    let mut bloom = BloomFilter::new(values.len(), DEFAULT_FALSE_POSITIVE_RATE);
+    let mut inserted = false;
+    for value in values {
+        if let Some(key) = bloom_key(value) {
+            match key {
+                BloomKey::U64(code) => bloom.insert_u64(kind.tag(), code),
+                BloomKey::Bytes(bytes) => bloom.insert(kind.tag(), bytes),
+            }
+            inserted = true;
+        }
+    }
+    inserted.then_some(bloom)
+}
+
+fn bloom_prunes(group: &RowGroupDirectory, request: &ScanRequest) -> bool {
+    for &column in &request.columns {
+        let Some(chunk) = group.chunks.get(column) else {
+            continue;
+        };
+        let Some(bloom) = &chunk.bloom else {
+            continue;
+        };
+        for (target, predicate) in &request.predicates {
+            if *target != column {
+                continue;
+            }
+            let Predicate::Eq(literal) = predicate else {
+                continue;
+            };
+            let present = match bloom_key(literal) {
+                Some(BloomKey::U64(code)) => bloom.might_contain_u64(chunk.kind.tag(), code),
+                Some(BloomKey::Bytes(bytes)) => bloom.might_contain(chunk.kind.tag(), bytes),
+                None => true,
+            };
+            if !present {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compare_datum(left: &Datum, right: &Datum) -> Ordering {
+    if let (Some(left_key), Some(right_key)) = (Key::of_datum(left), Key::of_datum(right)) {
+        if let Ok(Some(ordering)) = left_key.compare(&right_key) {
+            return ordering;
+        }
+    }
+    left.to_string().cmp(&right.to_string())
+}
+
+fn sort_versions(versions: &mut [RowVersion], columns: &[usize]) {
+    if columns.is_empty() {
+        return;
+    }
+    versions.sort_by(|left, right| {
+        for &column in columns {
+            let ordering = match (left.row.get(column), right.row.get(column)) {
+                (Some(left), Some(right)) => compare_datum(left, right),
+                (None, None) => Ordering::Equal,
+                (None, _) => Ordering::Less,
+                (_, None) => Ordering::Greater,
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
 }
 
 fn chunk_bytes<'a>(blob: &'a [u8], chunk: &ChunkDescriptor) -> Result<&'a [u8], TableError> {
@@ -1585,6 +2025,7 @@ fn append_encoded(
     data: &mut Vec<u8>,
     column: u32,
     encoded: column::EncodedChunk,
+    bloom: Option<crate::bloom::BloomFilter>,
 ) -> ChunkDescriptor {
     let data_offset = data.len() as u64;
     data.extend_from_slice(&encoded.payload);
@@ -1599,6 +2040,7 @@ fn append_encoded(
         stored_len: encoded.payload.len() as u64,
         null_count: encoded.null_count,
         zone_map: encoded.zone_map,
+        bloom,
     }
 }
 
@@ -1612,7 +2054,7 @@ fn encode_meta(
         .map(|&value| Datum::Int8(i64::from(value)))
         .collect();
     let encoded = column::encode_chunk(&datums)?;
-    Ok(append_encoded(data, column, encoded))
+    Ok(append_encoded(data, column, encoded, None))
 }
 
 fn part_id_from_name(name: &str) -> Option<u64> {
@@ -1620,47 +2062,80 @@ fn part_id_from_name(name: &str) -> Option<u64> {
     rest.parse().ok()
 }
 
-fn write_meta(path: &Path, column_count: usize, options: TableOptions) -> Result<(), TableError> {
+fn write_meta(path: &Path, column_count: usize, options: &TableOptions) -> Result<(), TableError> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&META_MAGIC);
     put_u32(&mut bytes, column_count as u32);
     put_u64(&mut bytes, options.target_rows as u64);
     put_u64(&mut bytes, options.batch_size as u64);
+    put_u64(&mut bytes, options.sorted_by.len() as u64);
+    for &column in &options.sorted_by {
+        put_u32(&mut bytes, column as u32);
+    }
     let checksum = crc32c(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     std::fs::write(path.join("table.meta"), bytes)?;
     Ok(())
 }
 
+fn take_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, TableError> {
+    let end = cursor
+        .checked_add(4)
+        .ok_or_else(|| TableError::corrupt("metadata offset overflow"))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| TableError::corrupt("table metadata is truncated"))?;
+    let array: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| TableError::corrupt("table metadata is truncated"))?;
+    *cursor = end;
+    Ok(u32::from_le_bytes(array))
+}
+
+fn take_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, TableError> {
+    let end = cursor
+        .checked_add(8)
+        .ok_or_else(|| TableError::corrupt("metadata offset overflow"))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| TableError::corrupt("table metadata is truncated"))?;
+    let array: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| TableError::corrupt("table metadata is truncated"))?;
+    *cursor = end;
+    Ok(u64::from_le_bytes(array))
+}
+
 fn read_meta(path: &Path) -> Result<(usize, TableOptions), TableError> {
     let bytes = std::fs::read(path.join("table.meta"))?;
-    if bytes.len() < 8 + 4 + 8 + 8 + 4 {
+    if bytes.len() < 8 + 4 + 8 + 8 + 8 + 4 {
         return Err(TableError::corrupt("table metadata is truncated"));
     }
-    let mut cursor = 0;
     if bytes[..8] != META_MAGIC {
         return Err(TableError::corrupt("bad table metadata magic"));
     }
-    cursor += 8;
-    let column_count = u32::from_le_bytes([
-        bytes[cursor],
-        bytes[cursor + 1],
-        bytes[cursor + 2],
-        bytes[cursor + 3],
-    ]) as usize;
-    cursor += 4;
-    let target_rows = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().expect("8 bytes"));
-    cursor += 8;
-    let batch_size = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().expect("8 bytes"));
-    cursor += 8;
-    let stored = u32::from_le_bytes([
-        bytes[cursor],
-        bytes[cursor + 1],
-        bytes[cursor + 2],
-        bytes[cursor + 3],
-    ]);
-    if crc32c(&bytes[..cursor]) != stored {
+    let mut cursor = 8;
+    let column_count = take_u32(&bytes, &mut cursor)? as usize;
+    let target_rows = take_u64(&bytes, &mut cursor)?;
+    let batch_size = take_u64(&bytes, &mut cursor)?;
+    let sorted_count = take_u64(&bytes, &mut cursor)?;
+    let sorted_count = usize::try_from(sorted_count)
+        .map_err(|_| TableError::corrupt("sorted column count does not fit"))?;
+    check_count(sorted_count)?;
+    let mut sorted_by = Vec::with_capacity(sorted_count);
+    for _ in 0..sorted_count {
+        let column = take_u32(&bytes, &mut cursor)? as usize;
+        if column >= column_count {
+            return Err(TableError::corrupt("sorted column is out of range"));
+        }
+        sorted_by.push(column);
+    }
+    let stored = take_u32(&bytes, &mut cursor)?;
+    if crc32c(&bytes[..cursor - 4]) != stored {
         return Err(TableError::corrupt("table metadata checksum mismatch"));
+    }
+    if cursor != bytes.len() {
+        return Err(TableError::corrupt("trailing bytes in table metadata"));
     }
     check_count(column_count)?;
     if column_count == 0 {
@@ -1671,6 +2146,7 @@ fn read_meta(path: &Path) -> Result<(usize, TableOptions), TableError> {
         TableOptions {
             target_rows: usize::try_from(target_rows).unwrap_or(65_536).max(1),
             batch_size: usize::try_from(batch_size).unwrap_or(1_024).max(1),
+            sorted_by,
         },
     ))
 }

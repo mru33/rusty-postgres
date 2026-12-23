@@ -18,6 +18,8 @@ use std::fmt::Write as _;
 
 use rusty_client::QueryResult;
 
+use crate::pager::PagerMode;
+
 /// How query results are laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -66,9 +68,8 @@ pub struct PrintSettings {
     pub tuples_only: bool,
     /// Suppress command tags and informational messages.
     pub quiet: bool,
-    /// Whether output is sent through a pager (accepted for compatibility;
-    /// this terminal never pages).
-    pub pager: bool,
+    /// When output is sent through a pager.
+    pub pager: PagerMode,
     /// Text used for SQL `NULL`.
     pub null: String,
     /// Whether the row-count footer is shown.
@@ -85,7 +86,7 @@ impl Default for PrintSettings {
             format: OutputFormat::Aligned,
             tuples_only: false,
             quiet: false,
-            pager: false,
+            pager: PagerMode::Off,
             null: String::new(),
             footer: true,
             border: 1,
@@ -107,7 +108,7 @@ impl PrintSettings {
     /// invalid boolean or border.
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "pager" => self.pager = parse_bool(value)?,
+            "pager" => self.pager = PagerMode::parse(value)?,
             "format" => {
                 self.format = OutputFormat::parse(value)
                     .ok_or_else(|| format!("unknown output format \"{value}\""))?;
@@ -146,7 +147,7 @@ impl PrintSettings {
     /// Returns a message for an unknown key.
     pub fn get(&self, key: &str) -> Result<String, String> {
         match key {
-            "pager" => Ok(if self.pager { "on" } else { "off" }.to_owned()),
+            "pager" => Ok(self.pager.name().to_owned()),
             "format" => Ok(self.format.name().to_owned()),
             "null" => Ok(self.null.clone()),
             "footer" => Ok(if self.footer { "on" } else { "off" }.to_owned()),
@@ -180,7 +181,7 @@ impl PrintSettings {
             "Title is {}.",
             self.title.as_deref().unwrap_or("unset")
         );
-        let _ = writeln!(out, "Pager is {}.", if self.pager { "on" } else { "off" });
+        let _ = writeln!(out, "Pager is {}.", self.pager.name());
         out
     }
 }
@@ -680,7 +681,7 @@ mod tests {
     fn apply_known_settings() {
         let mut options = PrintSettings::default();
         options.apply("pager", "off").unwrap();
-        assert!(!options.pager);
+        assert_eq!(options.pager, PagerMode::Off);
         options.apply("format", "csv").unwrap();
         assert_eq!(options.format, OutputFormat::Csv);
         options.apply("null", "NULL").unwrap();

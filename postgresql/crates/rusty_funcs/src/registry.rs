@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
-    OID_NUMERIC, OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_JSON,
+    OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XML,
 };
 
 use crate::aggregate::AggregateKind;
@@ -325,6 +326,18 @@ pub(crate) fn cast_cost(source: u32, target: u32) -> Option<i32> {
         (OID_TEXT, OID_JSON) => 6,
         (OID_TEXT, OID_JSONB) => 6,
         (OID_TEXT, crate::oid_names::OID_TEXT_ARRAY) => 5,
+        (OID_TEXT, OID_UUID) => 6,
+        (OID_TEXT, OID_INET) => 6,
+        (OID_TEXT, OID_CIDR) => 6,
+        (OID_TEXT, OID_MACADDR) => 6,
+        (OID_TEXT, OID_MONEY) => 6,
+        (OID_TEXT, OID_TSVECTOR) => 6,
+        (OID_TEXT, OID_TSQUERY) => 6,
+        (OID_TEXT, OID_XML) => 6,
+        (OID_INT2, OID_MONEY) | (OID_INT4, OID_MONEY) | (OID_INT8, OID_MONEY) => 6,
+        (OID_NUMERIC, OID_MONEY) | (OID_FLOAT8, OID_MONEY) => 6,
+        (OID_INET, OID_CIDR) => 1,
+        (OID_CIDR, OID_INET) => 1,
         (_, OID_TEXT) => 10,
         _ => return None,
     };

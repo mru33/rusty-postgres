@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::acl::Acl;
 use crate::error::CatalogError;
 use crate::name::Ident;
 use crate::oid::Oid;
@@ -186,6 +187,8 @@ pub struct Attribute {
     pub attnum: i16,
     /// Whether the column was dropped (`attisdropped`).
     pub dropped: bool,
+    /// The column ACL (`pg_attribute.attacl`); empty means owner-only.
+    pub acl: Acl,
 }
 
 impl Attribute {
@@ -206,6 +209,7 @@ impl Attribute {
             default_expr: None,
             attnum,
             dropped: false,
+            acl: Acl::default(),
         })
     }
 
@@ -232,6 +236,12 @@ impl Attribute {
         self.dropped = dropped;
         self
     }
+
+    /// Sets the column ACL.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = acl;
+        self
+    }
 }
 
 /// A relation: table, index, sequence, view, or a system catalog.
@@ -256,6 +266,8 @@ pub struct Relation {
     pub options: RelationOptions,
     /// Crash-safety class (`relpersistence`).
     pub persistence: Persistence,
+    /// The relation ACL (`pg_class.relacl`); empty means owner-only.
+    pub acl: Acl,
 }
 
 impl Relation {
@@ -282,7 +294,14 @@ impl Relation {
             columns: Vec::new(),
             options: RelationOptions::heap(),
             persistence: Persistence::Permanent,
+            acl: Acl::default(),
         })
+    }
+
+    /// Sets the relation ACL.
+    pub fn with_acl(mut self, acl: Acl) -> Self {
+        self.acl = acl;
+        self
     }
 
     /// Appends a column.

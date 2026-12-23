@@ -27,14 +27,21 @@ pub enum CatalogQuery {
 pub fn catalog_query(command: &MetaCommand) -> Option<CatalogQuery> {
     let single = match command {
         MetaCommand::ListDatabases { verbose } => list_databases(*verbose),
-        MetaCommand::ListRelations { kind, verbose, .. } => list_relations(*kind, *verbose),
+        MetaCommand::ListRelations {
+            kind,
+            verbose,
+            system,
+            ..
+        } => list_relations(*kind, *verbose, *system),
         MetaCommand::Describe {
             verbose,
+            system,
             name: None,
-        } => all_relations(*verbose),
+        } => all_relations(*verbose, *system),
         MetaCommand::Describe {
             verbose,
             name: Some(name),
+            ..
         } => {
             let (schema, relation) = crate::meta::parse_relation_name(name);
             return Some(CatalogQuery::Describe {
@@ -65,7 +72,7 @@ pub fn quote_literal(value: &str) -> String {
 pub fn list_databases(verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT d.datname AS \"Name\", r.rolname AS \"Owner\", \
-         pg_catalog.pg_encoding_to_char(d.encoding) AS \"Encoding\", \
+         d.encoding AS \"Encoding\", \
          d.datcollate AS \"Collate\", d.datctype AS \"Ctype\"",
     );
     if verbose {
@@ -84,57 +91,59 @@ pub fn list_databases(verbose: bool) -> String {
 
 /// `\d` with no name: every relation kind.
 #[must_use]
-pub fn all_relations(verbose: bool) -> String {
+pub fn all_relations(verbose: bool, system: bool) -> String {
     relations_query(
         "'r', 'p', 'v', 'm', 'S', 'f', 'i', 'I'",
-        "CASE c.relkind \
+        "CASE c.relkind::text \
          WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' \
          WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' \
          WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' \
          WHEN 'i' THEN 'index' WHEN 'I' THEN 'partitioned index' \
          ELSE 'other' END",
         verbose,
+        system,
     )
 }
 
 /// `\dt`, `\di`, `\ds`, `\dv` and `\dm`.
 #[must_use]
-pub fn list_relations(kind: RelationKind, verbose: bool) -> String {
+pub fn list_relations(kind: RelationKind, verbose: bool, system: bool) -> String {
     let type_expression = match kind {
         RelationKind::Table => {
-            "CASE c.relkind WHEN 'r' THEN 'table' \
+            "CASE c.relkind::text WHEN 'r' THEN 'table' \
              WHEN 'p' THEN 'partitioned table' WHEN 'f' THEN 'foreign table' END"
         }
         RelationKind::Index => {
-            "CASE c.relkind WHEN 'i' THEN 'index' WHEN 'I' THEN 'partitioned index' END"
+            "CASE c.relkind::text WHEN 'i' THEN 'index' WHEN 'I' THEN 'partitioned index' END"
         }
         RelationKind::Sequence => "'sequence'",
         RelationKind::View => "'view'",
         RelationKind::MaterializedView => "'materialized view'",
     };
-    relations_query(kind.relkinds(), type_expression, verbose)
+    relations_query(kind.relkinds(), type_expression, verbose, system)
 }
 
-fn relations_query(kinds: &str, type_expression: &str, verbose: bool) -> String {
+fn relations_query(kinds: &str, type_expression: &str, verbose: bool, system: bool) -> String {
     let mut sql = format!(
         "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
-         {type_expression} AS \"Type\", \
-         pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\""
+         {type_expression} AS \"Type\", r.rolname AS \"Owner\""
     );
     if verbose {
-        sql.push_str(
-            ", c.relpersistence AS \"Persistence\", \
-             pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\"",
-        );
+        sql.push_str(", c.relpersistence AS \"Persistence\", c.reltuples AS \"Rows\"");
     }
     sql.push_str(
         " FROM pg_catalog.pg_class c \
-         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_authid r ON r.oid = c.relowner",
     );
+    let visibility = if system {
+        String::new()
+    } else {
+        " AND n.nspname::text NOT IN ('pg_catalog', 'information_schema')".to_owned()
+    };
     sql.push_str(&format!(
-        " WHERE c.relkind IN ({kinds}) \
-         AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-         AND n.nspname !~ '^pg_toast' ORDER BY 1, 2;"
+        " WHERE c.relkind::text IN ({kinds}){visibility} \
+         AND n.nspname::text NOT LIKE 'pg_toast%' ORDER BY 1, 2;"
     ));
     sql
 }
@@ -145,7 +154,7 @@ pub fn describe_check(schema: Option<&str>, relation: &str) -> String {
     format!(
         "SELECT c.oid FROM pg_catalog.pg_class c \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE c.relname = {}{};",
+         WHERE c.relname::text = {}{};",
         quote_literal(relation),
         schema_filter(schema)
     )
@@ -156,21 +165,21 @@ pub fn describe_check(schema: Option<&str>, relation: &str) -> String {
 pub fn describe_columns(schema: Option<&str>, relation: &str, verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT a.attname AS \"Column\", \
-         pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", \
+         t.typname AS \"Type\", \
          CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", \
-         pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS \"Default\"",
+         a.atthasdef AS \"Has default\"",
     );
     if verbose {
-        sql.push_str(", a.attnum AS \"Position\", pg_catalog.col_description(c.oid, a.attnum) AS \"Description\"");
+        sql.push_str(", a.attnum AS \"Position\"");
     }
     sql.push_str(
         " FROM pg_catalog.pg_attribute a \
          LEFT JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum",
+         LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid",
     );
     sql.push_str(&format!(
-        " WHERE c.relname = {}{} AND a.attnum > 0 AND NOT a.attisdropped \
+        " WHERE c.relname::text = {}{} AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY a.attnum;",
         quote_literal(relation),
         schema_filter(schema)
@@ -180,23 +189,21 @@ pub fn describe_columns(schema: Option<&str>, relation: &str, verbose: bool) -> 
 
 fn schema_filter(schema: Option<&str>) -> String {
     schema
-        .map(|schema| format!(" AND n.nspname = {}", quote_literal(schema)))
+        .map(|schema| format!(" AND n.nspname::text = {}", quote_literal(schema)))
         .unwrap_or_default()
 }
 
 /// `\dn` and `\dn+`.
 #[must_use]
 pub fn list_schemas(verbose: bool) -> String {
-    let mut sql = String::from(
-        "SELECT n.nspname AS \"Name\", \
-         pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"",
-    );
+    let mut sql = String::from("SELECT n.nspname AS \"Name\", r.rolname AS \"Owner\"");
     if verbose {
         sql.push_str(", n.nspacl AS \"Access privileges\"");
     }
     sql.push_str(
         " FROM pg_catalog.pg_namespace n \
-         WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+         LEFT JOIN pg_catalog.pg_authid r ON r.oid = n.nspowner \
+         WHERE n.nspname::text NOT LIKE 'pg_%' AND n.nspname::text <> 'information_schema' \
          ORDER BY 1;",
     );
     sql
@@ -223,9 +230,8 @@ pub fn list_roles(verbose: bool) -> String {
 pub fn list_functions(verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
-         pg_catalog.pg_get_function_result(p.oid) AS \"Result data type\", \
-         pg_catalog.pg_get_function_arguments(p.oid) AS \"Argument data types\", \
-         CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' \
+         t.typname AS \"Result type\", p.pronargs AS \"Arguments\", \
+         CASE p.prokind::text WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' \
          WHEN 'p' THEN 'proc' ELSE 'func' END AS \"Type\"",
     );
     if verbose {
@@ -237,7 +243,8 @@ pub fn list_functions(verbose: bool) -> String {
     sql.push_str(
         " FROM pg_catalog.pg_proc p \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2, 4;",
+         LEFT JOIN pg_catalog.pg_type t ON t.oid = p.prorettype \
+         WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     );
     sql
 }
@@ -250,7 +257,7 @@ pub fn list_extensions(verbose: bool) -> String {
          n.nspname AS \"Schema\"",
     );
     if verbose {
-        sql.push_str(", pg_catalog.obj_description(e.oid, 'pg_extension') AS \"Description\"");
+        sql.push_str(", e.extrelocatable AS \"Relocatable\"");
     }
     sql.push_str(
         " FROM pg_catalog.pg_extension e \
@@ -270,7 +277,7 @@ pub fn list_privileges() -> String {
          c.relacl AS \"Access privileges\" \
          FROM pg_catalog.pg_class c \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
+         WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     )
 }
 
@@ -289,7 +296,7 @@ pub fn list_comments() -> String {
 pub fn list_types(verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT n.nspname AS \"Schema\", t.typname AS \"Name\", \
-         pg_catalog.pg_get_userbyid(t.typowner) AS \"Owner\"",
+         r.rolname AS \"Owner\"",
     );
     if verbose {
         sql.push_str(", t.typtype AS \"Type\", t.typcategory AS \"Category\"");
@@ -297,7 +304,8 @@ pub fn list_types(verbose: bool) -> String {
     sql.push_str(
         " FROM pg_catalog.pg_type t \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
+         LEFT JOIN pg_catalog.pg_authid r ON r.oid = t.typowner \
+         WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     );
     sql
 }
@@ -311,7 +319,7 @@ mod tests {
         assert_eq!(
             list_databases(false),
             "SELECT d.datname AS \"Name\", r.rolname AS \"Owner\", \
-             pg_catalog.pg_encoding_to_char(d.encoding) AS \"Encoding\", \
+             d.encoding AS \"Encoding\", \
              d.datcollate AS \"Collate\", d.datctype AS \"Ctype\", \
              d.datacl AS \"Access privileges\" \
              FROM pg_catalog.pg_database d \
@@ -322,16 +330,17 @@ mod tests {
     #[test]
     fn tables_sql() {
         assert_eq!(
-            list_relations(RelationKind::Table, false),
+            list_relations(RelationKind::Table, false, false),
             "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
-             CASE c.relkind WHEN 'r' THEN 'table' \
+             CASE c.relkind::text WHEN 'r' THEN 'table' \
              WHEN 'p' THEN 'partitioned table' WHEN 'f' THEN 'foreign table' END AS \"Type\", \
-             pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
+             r.rolname AS \"Owner\" \
              FROM pg_catalog.pg_class c \
              LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p', 'f') \
-             AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-             AND n.nspname !~ '^pg_toast' ORDER BY 1, 2;"
+             LEFT JOIN pg_catalog.pg_authid r ON r.oid = c.relowner \
+             WHERE c.relkind::text IN ('r', 'p', 'f') \
+             AND n.nspname::text NOT IN ('pg_catalog', 'information_schema') \
+             AND n.nspname::text NOT LIKE 'pg_toast%' ORDER BY 1, 2;"
         );
     }
 
@@ -348,10 +357,10 @@ mod tests {
     fn schemas_sql() {
         assert_eq!(
             list_schemas(false),
-            "SELECT n.nspname AS \"Name\", \
-             pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\" \
+            "SELECT n.nspname AS \"Name\", r.rolname AS \"Owner\" \
              FROM pg_catalog.pg_namespace n \
-             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+             LEFT JOIN pg_catalog.pg_authid r ON r.oid = n.nspowner \
+             WHERE n.nspname::text NOT LIKE 'pg_%' AND n.nspname::text <> 'information_schema' \
              ORDER BY 1;"
         );
         assert!(list_schemas(true).contains("n.nspacl AS \"Access privileges\""));
@@ -369,14 +378,15 @@ mod tests {
     #[test]
     fn functions_sql() {
         let sql = list_functions(false);
-        assert!(sql.contains("pg_catalog.pg_get_function_result(p.oid)"));
-        assert!(sql.contains("CASE p.prokind WHEN 'a' THEN 'agg'"));
-        assert!(sql.ends_with("ORDER BY 1, 2, 4;"));
+        assert!(sql.contains("t.typname AS \"Result type\""));
+        assert!(sql.contains("CASE p.prokind::text WHEN 'a' THEN 'agg'"));
+        assert!(sql.ends_with("ORDER BY 1, 2;"));
     }
 
     #[test]
     fn extensions_privileges_comments_and_types() {
         assert!(list_extensions(false).contains("FROM pg_catalog.pg_extension e"));
+        assert!(list_extensions(true).contains("e.extrelocatable"));
         assert!(list_privileges().contains("c.relacl AS \"Access privileges\""));
         assert!(list_comments().contains("FROM pg_catalog.pg_description d"));
         assert!(list_types(true).contains("t.typcategory AS \"Category\""));
@@ -388,13 +398,13 @@ mod tests {
             describe_check(None, "weird'name"),
             "SELECT c.oid FROM pg_catalog.pg_class c \
              LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = 'weird''name';"
+             WHERE c.relname::text = 'weird''name';"
         );
         assert_eq!(
             describe_check(Some("public"), "t"),
             "SELECT c.oid FROM pg_catalog.pg_class c \
              LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = 't' AND n.nspname = 'public';"
+             WHERE c.relname::text = 't' AND n.nspname::text = 'public';"
         );
     }
 
@@ -402,13 +412,13 @@ mod tests {
     fn describe_columns_sql() {
         let sql = describe_columns(Some("public"), "t", false);
         assert!(sql.starts_with("SELECT a.attname AS \"Column\""));
-        assert!(sql.contains("pg_catalog.format_type(a.atttypid, a.atttypmod)"));
-        assert!(sql.contains("LEFT JOIN pg_catalog.pg_attrdef d"));
+        assert!(sql.contains("t.typname AS \"Type\""));
+        assert!(sql.contains("LEFT JOIN pg_catalog.pg_type t"));
         assert!(sql.ends_with(
-            "WHERE c.relname = 't' AND n.nspname = 'public' \
+            "WHERE c.relname::text = 't' AND n.nspname::text = 'public' \
              AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;"
         ));
-        assert!(describe_columns(None, "t", true).contains("col_description"));
+        assert!(describe_columns(None, "t", true).contains("a.attnum AS \"Position\""));
     }
 
     #[test]
@@ -420,6 +430,7 @@ mod tests {
         assert!(matches!(
             catalog_query(&MetaCommand::Describe {
                 verbose: false,
+                system: false,
                 name: Some("public.t".to_owned())
             }),
             Some(CatalogQuery::Describe { .. })
@@ -427,6 +438,7 @@ mod tests {
         assert!(matches!(
             catalog_query(&MetaCommand::Describe {
                 verbose: false,
+                system: false,
                 name: None
             }),
             Some(CatalogQuery::Single(_))
@@ -442,6 +454,7 @@ mod tests {
             MetaCommand::ListRelations {
                 kind: RelationKind::Index,
                 verbose: false,
+                system: false,
                 pattern: Some("x".to_owned()),
             },
             MetaCommand::ListSchemas {

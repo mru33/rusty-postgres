@@ -16,9 +16,6 @@ pub enum TypeError {
     /// A numeric scale was invalid or not representable.
     Scale(String),
     /// Division by zero.
-    ///
-    /// Reserved for future numeric division support; no current operation
-    /// returns it.
     DivisionByZero,
 }
 

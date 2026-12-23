@@ -117,6 +117,31 @@ impl SegmentNaming {
         format!("{}.tmp", self.file_name(segment))
     }
 
+    /// The `.done` archive-status name for `segment`.
+    pub fn done_file_name(&self, segment: u64) -> String {
+        format!("{}.done", self.file_name(segment))
+    }
+
+    /// Parses a 24-hex-digit segment file name (without suffix).
+    ///
+    /// Returns `None` when the name is malformed or belongs to another
+    /// timeline.
+    pub fn segment_from_file_name(&self, name: &str) -> Option<u64> {
+        if name.len() != 24 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let timeline = u32::from_str_radix(&name[0..8], 16).ok()?;
+        if timeline != self.timeline.as_u32() {
+            return None;
+        }
+        let log = u64::from_str_radix(&name[8..16], 16).ok()?;
+        let seg = u64::from_str_radix(&name[16..24], 16).ok()?;
+        if seg >= self.segments_per_log() {
+            return None;
+        }
+        Some(log * self.segments_per_log() + seg)
+    }
+
     /// Path of the active file for `segment` inside `dir`.
     pub fn path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
         dir.as_ref().join(self.file_name(segment))
@@ -135,6 +160,11 @@ impl SegmentNaming {
     /// Path of the `.tmp` file for `segment` inside `dir`.
     pub fn tmp_path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
         dir.as_ref().join(self.tmp_file_name(segment))
+    }
+
+    /// Path of the `.done` archive-status file for `segment` inside `dir`.
+    pub fn done_path(&self, dir: impl AsRef<Path>, segment: u64) -> PathBuf {
+        dir.as_ref().join(self.done_file_name(segment))
     }
 
     /// Renames an active segment to its `.ready` archival name.

@@ -5,27 +5,33 @@
 //!
 //! * [`xid`] - transaction and command identifiers with PostgreSQL's
 //!   wraparound-aware comparison rules.
-//! * [`snapshot`] - immutable snapshots and the transaction-table view used to
-//!   build them.
+//! * [`xidgen`] - atomic batched transaction-id allocation with a persisted
+//!   high-water mark.
+//! * [`snapshot`] - immutable snapshots, subxid compression and the
+//!   transaction-table view used to build them.
+//! * [`snapshot_registry`] - a registry of live snapshots for the vacuum
+//!   horizon.
 //! * [`clog`] - the commit log (`pg_xact`), an in-memory page cache with
 //!   file-backed persistence through [`rusty_storage`] relation files.
+//! * [`subtrans`] - a `pg_subtrans`-style parent lookup for subtransactions.
+//! * [`multixact`] - multixact ids, members and their SLRU-backed store.
+//! * [`twophase`] - prepared transaction state in a `pg_twophase`-style
+//!   directory.
 //! * [`manager`] - transaction lifecycle: lazy xid assignment, commit, abort,
-//!   subtransactions, snapshot acquisition and the oldest-xmin horizon.
+//!   subtransactions, two-phase commit, snapshot acquisition and the
+//!   oldest-xmin horizon.
 //! * [`tuple`] - our own heap tuple header and the visibility rules that decide
 //!   whether a tuple is visible, invisible or still in progress.
 //! * [`vacuum`] - freeze horizons, xid age and vacuum accounting.
 //! * [`error`] - [`MvccError`], the error type shared by all of the above.
 //!
-//! # Thread-safety plan
+//! # Thread safety
 //!
-//! The current implementation is deliberately **single-writer**: every
-//! mutating operation takes `&mut self`, so a [`manager::TransactionManager`]
-//! (and the [`clog::Clog`] it owns) can be used by one backend at a time. The
-//! commit log is the only shared on-disk state, and this crate assumes the
-//! process that owns it is the only writer. A future shared-buffer version
-//! will split the manager into a shared process table guarded by a lock plus
-//! per-backend transaction state; the [`snapshot::TransactionTable`] trait is
-//! the seam that makes that split possible without changing snapshot code.
+//! [`manager::TransactionManager`] is shared through an [`Arc`] and
+//! synchronises its state internally, so several threads can use one manager.
+//! Its module documentation lists the lock order. The commit log and
+//! subtransaction files assume a single writer process; the manager's mutexes
+//! serialise writers inside one process.
 //!
 //! Everything is safe Rust, std only, and no code in this crate is `unsafe`.
 
@@ -35,10 +41,18 @@
 pub mod clog;
 pub mod error;
 pub mod manager;
+pub mod multixact;
 pub mod snapshot;
+pub mod snapshot_registry;
+pub mod subtrans;
 pub mod tuple;
+pub mod twophase;
 pub mod vacuum;
 pub mod xid;
+pub mod xidgen;
+
+mod slru;
+mod watermark;
 
 pub use clog::{
     CLOG_PAGES_PER_SEGMENT, CLOG_XACTS_PER_BYTE, CLOG_XACTS_PER_PAGE, CLOG_XACTS_PER_SEGMENT, Clog,
@@ -46,7 +60,19 @@ pub use clog::{
 };
 pub use error::MvccError;
 pub use manager::{TransactionHandle, TransactionManager};
-pub use snapshot::{MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
-pub use tuple::{HeapTupleHeader, InfoMask, MultiXactId, Visibility};
-pub use vacuum::{FreezeHorizon, VacuumStats, can_freeze, xid_age};
+pub use multixact::{MultiXactId, MultiXactMember, MultiXactStatus, MultiXactStore};
+pub use snapshot::{MAX_SNAPSHOT_XIP, MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
+pub use snapshot_registry::{SnapshotGuard, SnapshotRegistry};
+pub use subtrans::SubtransStore;
+pub use tuple::{HeapTupleHeader, InfoMask, Visibility};
+pub use twophase::{PreparedTransaction, TwoPhaseStore};
+pub use vacuum::{FreezeHorizon, FreezePlan, RelationFrozenXid, VacuumStats, can_freeze, xid_age};
 pub use xid::{CommandId, TransactionId};
+pub use xidgen::{XID_BATCH_SIZE, XidGen};
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Locks `mutex`, recovering the data if a previous holder panicked.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

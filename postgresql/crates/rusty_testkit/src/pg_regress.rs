@@ -142,7 +142,7 @@ pub fn run_schedule(config: &ScheduleConfig) -> io::Result<Report> {
     if let Some(extension) = &config.load_extension {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("--load-extension is not supported yet (requested \"{extension}\")"),
+            format!("--load-extension is not supported (requested \"{extension}\")"),
         ));
     }
     let schedule_text = fs::read_to_string(&config.schedule)?;

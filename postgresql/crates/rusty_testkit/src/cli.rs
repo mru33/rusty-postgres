@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::command::{CommandSpec, DEFAULT_OUTPUT_LIMIT};
+use crate::isolation_runner::{DEFAULT_BLOCKED_TIMEOUT, DEFAULT_DEADLINE, IsolationConfig};
 use crate::pg_regress::{DEFAULT_DBNAME, ScheduleConfig, default_platform};
 use crate::runner::{DifferentialConfig, RunnerConfig};
 
@@ -25,6 +26,25 @@ pub enum Mode {
     Differential,
     /// Run a pg_regress schedule against one database.
     Schedule,
+    /// Run an isolation schedule.
+    Isolation,
+}
+
+/// Options that only apply to `--isolation` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolationOptions {
+    /// Isolation schedule file.
+    pub schedule: PathBuf,
+    /// Directory containing `specs/` and `expected/`.
+    pub inputdir: PathBuf,
+    /// Maximum spec files run concurrently.
+    pub max_connections: usize,
+    /// Write outputs into the expected directory.
+    pub capture: bool,
+    /// Time a step may run before it is reported as waiting.
+    pub blocked_timeout: Duration,
+    /// Spec names to skip.
+    pub ignores: Vec<String>,
 }
 
 /// Options that only apply to `--schedule` runs.
@@ -75,6 +95,8 @@ pub struct Cli {
     pub output_limit: usize,
     /// Schedule options, present exactly when `mode` is [`Mode::Schedule`].
     pub schedule: Option<ScheduleOptions>,
+    /// Isolation options, present exactly when `mode` is [`Mode::Isolation`].
+    pub isolation: Option<IsolationOptions>,
 }
 
 impl Cli {
@@ -161,6 +183,44 @@ impl Cli {
             platform: schedule.platform.clone(),
         })
     }
+
+    /// Build an isolation runner configuration.
+    pub fn isolation_config(&self) -> Result<IsolationConfig, CliError> {
+        let isolation = self
+            .isolation
+            .as_ref()
+            .ok_or_else(|| CliError::new("--isolation is required"))?;
+        let command = self
+            .command
+            .clone()
+            .ok_or_else(|| CliError::new("--isolation requires --command"))?;
+        let expected = self
+            .expected
+            .clone()
+            .unwrap_or_else(|| isolation.inputdir.join("expected"));
+        let actual = if isolation.capture {
+            self.actual.clone()
+        } else {
+            Some(
+                self.actual
+                    .clone()
+                    .unwrap_or_else(|| isolation.inputdir.join("results")),
+            )
+        };
+        Ok(IsolationConfig {
+            inputdir: isolation.inputdir.clone(),
+            expected,
+            actual,
+            schedule: isolation.schedule.clone(),
+            command,
+            max_connections: isolation.max_connections,
+            capture: isolation.capture,
+            blocked_timeout: isolation.blocked_timeout,
+            deadline: self.timeout.unwrap_or(DEFAULT_DEADLINE),
+            ignores: isolation.ignores.clone(),
+            output_limit: self.output_limit,
+        })
+    }
 }
 
 /// What the binary should do.
@@ -170,6 +230,34 @@ pub enum Invocation {
     Help,
     /// Execute a run.
     Run(Box<Cli>),
+    /// Generate and run differential fuzz iterations.
+    Fuzz(Box<FuzzCli>),
+    /// Replay a saved fuzz failure.
+    Replay(ReplayCli),
+}
+
+/// Options for the `fuzz` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzCli {
+    /// Base seed; iteration `i` uses `seed + i`.
+    pub seed: u64,
+    /// Number of scripts to generate.
+    pub iterations: u64,
+    /// Reference server command.
+    pub reference: CommandSpec,
+    /// Candidate server command.
+    pub candidate: CommandSpec,
+    /// Optional schema file replacing the built-in fixture schema.
+    pub schema: Option<PathBuf>,
+    /// Keep fuzzing after the first divergence.
+    pub keep_going: bool,
+}
+
+/// Options for the `replay` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayCli {
+    /// Saved failure SQL file (with `.expected` and `.actual` siblings).
+    pub file: PathBuf,
 }
 
 /// A command-line error with a human-readable message.
@@ -205,6 +293,7 @@ USAGE:
     rusty_regress --corpus DIR --expected DIR --capture --command 'CMD' [OPTIONS]
     rusty_regress --corpus DIR --diff-command 'CMD1' --diff-command2 'CMD2' [OPTIONS]
     rusty_regress --schedule FILE [--inputdir DIR] [SCHEDULE OPTIONS]
+    rusty_regress --isolation --schedule FILE [--inputdir DIR] --command CMD [OPTIONS]
 
     Command templates are run through `sh -c`. In schedule mode the psql
     arguments are passed as shell positional parameters, so use
@@ -240,7 +329,27 @@ SCHEDULE OPTIONS:
     deterministic. test_setup is hoisted to run first. Without --use-existing
     a uniquely named database is created and dropped afterwards (best effort).
 
+ISOLATION OPTIONS:
+    --isolation           Run an isolation schedule (requires --schedule)
+    --blocked-timeout S   Seconds a step may run before being reported as
+                          waiting [default: 1]
+    --timeout SECS        Deadline for one permutation [default: 30]
+
+    In isolation mode --command is spawned once per session (it must keep
+    reading stdin, e.g. psql) and once for setup/teardown. --max-connections
+    limits how many spec files run concurrently. --capture writes the
+    normalized output to --expected instead of comparing.
+
     -h, --help            Print this help
+
+SUBCOMMANDS:
+    fuzz --seed N --iterations N --reference-cmd CMD --candidate-cmd CMD
+         [--schema FILE] [--keep-going]
+        Generate seeded SQL, run it against both commands, minimize and save
+        divergences under tmp/fuzz-failures/<seed>.sql with .expected/.actual.
+
+    replay FILE
+        Render a saved failure (SQL, outputs and diff).
 "
 }
 
@@ -250,6 +359,15 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    let mut args: Vec<String> = args.into_iter().map(Into::into).collect();
+    if !args.is_empty() {
+        let subcommand = args.remove(0);
+        match subcommand.as_str() {
+            "fuzz" => return parse_fuzz(args),
+            "replay" => return parse_replay(args),
+            _ => args.insert(0, subcommand),
+        }
+    }
     let mut corpus: Option<PathBuf> = None;
     let mut expected: Option<PathBuf> = None;
     let mut actual: Option<PathBuf> = None;
@@ -268,8 +386,10 @@ where
     let mut load_extension: Option<String> = None;
     let mut ignores: Vec<String> = Vec::new();
     let mut platform: Option<String> = None;
+    let mut isolation = false;
+    let mut blocked_timeout: Option<Duration> = None;
 
-    let mut args = args.into_iter().map(Into::into);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
@@ -329,6 +449,19 @@ where
             }
             "--ignore" => ignores.push(next_value(&mut args, "--ignore")?),
             "--platform" => platform = Some(next_value(&mut args, "--platform")?),
+            "--isolation" => isolation = true,
+            "--blocked-timeout" => {
+                let value = next_value(&mut args, "--blocked-timeout")?;
+                let seconds = value.parse::<u64>().map_err(|_| {
+                    CliError::new(format!("invalid value for --blocked-timeout: {value}"))
+                })?;
+                if seconds == 0 {
+                    return Err(CliError::new(
+                        "--blocked-timeout must be a positive number of seconds",
+                    ));
+                }
+                blocked_timeout = Some(Duration::from_secs(seconds));
+            }
             other => {
                 return Err(CliError::new(format!(
                     "unknown argument: {other}\n\n{}",
@@ -347,6 +480,12 @@ where
 
     let has_diff1 = diff_command.is_some();
     let has_diff2 = diff_command2.is_some();
+    if isolation && schedule_path.is_none() {
+        return Err(CliError::new("--isolation requires --schedule"));
+    }
+    if blocked_timeout.is_some() && !isolation {
+        return Err(CliError::new("--blocked-timeout requires --isolation"));
+    }
     let schedule_only_used = inputdir.is_some()
         || max_connections.is_some()
         || use_existing
@@ -360,7 +499,7 @@ where
         ));
     }
 
-    let (mode, corpus, schedule) = if let Some(schedule_path) = schedule_path {
+    let (mode, corpus, schedule, isolation_options) = if let Some(schedule_path) = schedule_path {
         if has_diff1 || has_diff2 {
             return Err(CliError::new(
                 "--schedule cannot be combined with --diff-command",
@@ -379,18 +518,51 @@ where
         if max_connections == 0 {
             return Err(CliError::new("--max-connections must be at least 1"));
         }
-        let schedule = ScheduleOptions {
-            schedule: schedule_path,
-            inputdir,
-            max_connections,
-            use_existing,
-            dbname: dbname.unwrap_or_else(|| DEFAULT_DBNAME.to_string()),
-            load_extension,
-            ignores,
-            platform: platform.unwrap_or_else(default_platform),
-            capture,
-        };
-        (Mode::Schedule, PathBuf::new(), Some(schedule))
+        if isolation {
+            if use_existing {
+                return Err(CliError::new(
+                    "--use-existing is not supported with --isolation",
+                ));
+            }
+            if dbname.is_some() {
+                return Err(CliError::new("--dbname is not supported with --isolation"));
+            }
+            if load_extension.is_some() {
+                return Err(CliError::new(
+                    "--load-extension is not supported with --isolation",
+                ));
+            }
+            if platform.is_some() {
+                return Err(CliError::new(
+                    "--platform is not supported with --isolation",
+                ));
+            }
+            if command.is_none() {
+                return Err(CliError::new("--isolation requires --command"));
+            }
+            let options = IsolationOptions {
+                schedule: schedule_path,
+                inputdir,
+                max_connections,
+                capture,
+                blocked_timeout: blocked_timeout.unwrap_or(DEFAULT_BLOCKED_TIMEOUT),
+                ignores,
+            };
+            (Mode::Isolation, PathBuf::new(), None, Some(options))
+        } else {
+            let schedule = ScheduleOptions {
+                schedule: schedule_path,
+                inputdir,
+                max_connections,
+                use_existing,
+                dbname: dbname.unwrap_or_else(|| DEFAULT_DBNAME.to_string()),
+                load_extension,
+                ignores,
+                platform: platform.unwrap_or_else(default_platform),
+                capture,
+            };
+            (Mode::Schedule, PathBuf::new(), Some(schedule), None)
+        }
     } else {
         let corpus = corpus.ok_or_else(|| CliError::new("--corpus is required"))?;
         if corpus.as_os_str().is_empty() {
@@ -436,10 +608,10 @@ where
                 "--expected is required in regression and capture modes",
             ));
         }
-        (mode, corpus, None)
+        (mode, corpus, None, None)
     };
 
-    let actual = if mode == Mode::Capture || mode == Mode::Schedule {
+    let actual = if matches!(mode, Mode::Capture | Mode::Schedule | Mode::Isolation) {
         actual
     } else {
         Some(actual.unwrap_or_else(|| default_actual(&corpus)))
@@ -457,7 +629,82 @@ where
         timeout,
         output_limit,
         schedule,
+        isolation: isolation_options,
     })))
+}
+
+fn parse_fuzz(args: Vec<String>) -> Result<Invocation, CliError> {
+    let mut seed = 1u64;
+    let mut iterations = 1u64;
+    let mut reference: Option<CommandSpec> = None;
+    let mut candidate: Option<CommandSpec> = None;
+    let mut schema: Option<PathBuf> = None;
+    let mut keep_going = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "--seed" => {
+                let value = next_value(&mut args, "--seed")?;
+                seed = parse_u64(&value, "--seed")?;
+            }
+            "--iterations" => {
+                let value = next_value(&mut args, "--iterations")?;
+                iterations = parse_u64(&value, "--iterations")?;
+            }
+            "--reference-cmd" => {
+                reference = Some(parse_command(&next_value(&mut args, "--reference-cmd")?)?);
+            }
+            "--candidate-cmd" => {
+                candidate = Some(parse_command(&next_value(&mut args, "--candidate-cmd")?)?);
+            }
+            "--schema" => {
+                schema = Some(PathBuf::from(next_value(&mut args, "--schema")?));
+            }
+            "--keep-going" => keep_going = true,
+            other => {
+                return Err(CliError::new(format!("unknown argument for fuzz: {other}")));
+            }
+        }
+    }
+    let reference = reference.ok_or_else(|| CliError::new("fuzz requires --reference-cmd"))?;
+    let candidate = candidate.ok_or_else(|| CliError::new("fuzz requires --candidate-cmd"))?;
+    Ok(Invocation::Fuzz(Box::new(FuzzCli {
+        seed,
+        iterations,
+        reference,
+        candidate,
+        schema,
+        keep_going,
+    })))
+}
+
+fn parse_replay(args: Vec<String>) -> Result<Invocation, CliError> {
+    let mut file: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            other if !other.starts_with('-') => {
+                if file.is_some() {
+                    return Err(CliError::new(format!("unexpected argument: {other}")));
+                }
+                file = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unknown argument for replay: {other}"
+                )));
+            }
+        }
+    }
+    let file = file.ok_or_else(|| CliError::new("replay requires a FILE argument"))?;
+    Ok(Invocation::Replay(ReplayCli { file }))
+}
+
+fn parse_u64(value: &str, option: &str) -> Result<u64, CliError> {
+    value
+        .parse::<u64>()
+        .map_err(|_| CliError::new(format!("invalid value for {option}: {value}")))
 }
 
 /// Default actual-output directory: `results` next to the corpus directory.
@@ -485,6 +732,14 @@ mod tests {
         match parse(args.iter().copied())? {
             Invocation::Run(cli) => Ok(*cli),
             Invocation::Help => Err(CliError::new("unexpected help")),
+            _ => Err(CliError::new("unexpected subcommand")),
+        }
+    }
+
+    fn fuzz(args: &[&str]) -> Result<FuzzCli, CliError> {
+        match parse(args.iter().copied())? {
+            Invocation::Fuzz(options) => Ok(*options),
+            _ => Err(CliError::new("expected fuzz")),
         }
     }
 
@@ -746,5 +1001,148 @@ mod tests {
     fn schedule_max_connections_must_be_positive() {
         let error = run(&["--schedule", "s", "--max-connections", "0"]).expect_err("invalid");
         assert!(error.to_string().contains("--max-connections"), "{error}");
+    }
+
+    #[test]
+    fn isolation_options_are_collected() {
+        let cli = run(&[
+            "--isolation",
+            "--schedule",
+            "sched",
+            "--inputdir",
+            "in",
+            "--command",
+            "cat",
+            "--max-connections",
+            "4",
+            "--blocked-timeout",
+            "2",
+            "--ignore",
+            "skipme",
+        ])
+        .expect("valid");
+        assert_eq!(cli.mode, Mode::Isolation);
+        let isolation = cli.isolation.as_ref().expect("isolation options");
+        assert_eq!(isolation.max_connections, 4);
+        assert_eq!(isolation.blocked_timeout, Duration::from_secs(2));
+        assert_eq!(isolation.ignores, vec!["skipme"]);
+        assert!(!isolation.capture);
+        let config = cli.isolation_config().expect("config");
+        assert_eq!(config.expected, PathBuf::from("in/expected"));
+        assert_eq!(config.actual, Some(PathBuf::from("in/results")));
+
+        let captured = run(&[
+            "--isolation",
+            "--schedule",
+            "sched",
+            "--command",
+            "cat",
+            "--capture",
+        ])
+        .expect("valid");
+        assert!(captured.isolation.as_ref().expect("options").capture);
+        assert_eq!(captured.isolation_config().expect("config").actual, None);
+    }
+
+    #[test]
+    fn isolation_requires_schedule_and_command() {
+        let error = run(&["--isolation"]).expect_err("invalid");
+        assert!(error.to_string().contains("--schedule"), "{error}");
+        let error = run(&["--isolation", "--schedule", "s"]).expect_err("invalid");
+        assert!(error.to_string().contains("--command"), "{error}");
+    }
+
+    #[test]
+    fn blocked_timeout_requires_isolation() {
+        let error = run(&["--schedule", "s", "--blocked-timeout", "1"]).expect_err("invalid");
+        assert!(error.to_string().contains("--isolation"), "{error}");
+    }
+
+    #[test]
+    fn isolation_rejects_schedule_database_options() {
+        let error = run(&[
+            "--isolation",
+            "--schedule",
+            "s",
+            "--command",
+            "cat",
+            "--use-existing",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("--use-existing"), "{error}");
+    }
+
+    #[test]
+    fn fuzz_subcommand_parses() {
+        let options = fuzz(&[
+            "fuzz",
+            "--seed",
+            "5",
+            "--iterations",
+            "3",
+            "--reference-cmd",
+            "cat",
+            "--candidate-cmd",
+            "cat",
+            "--schema",
+            "schema.sql",
+            "--keep-going",
+        ])
+        .expect("valid");
+        assert_eq!(options.seed, 5);
+        assert_eq!(options.iterations, 3);
+        assert_eq!(options.reference.template(), "cat");
+        assert_eq!(options.candidate.template(), "cat");
+        assert_eq!(options.schema, Some(PathBuf::from("schema.sql")));
+        assert!(options.keep_going);
+    }
+
+    #[test]
+    fn fuzz_defaults_are_applied() {
+        let options =
+            fuzz(&["fuzz", "--reference-cmd", "cat", "--candidate-cmd", "cat"]).expect("valid");
+        assert_eq!(options.seed, 1);
+        assert_eq!(options.iterations, 1);
+        assert_eq!(options.schema, None);
+        assert!(!options.keep_going);
+    }
+
+    #[test]
+    fn fuzz_requires_both_commands() {
+        let error = fuzz(&["fuzz", "--reference-cmd", "cat"]).expect_err("invalid");
+        assert!(error.to_string().contains("--candidate-cmd"), "{error}");
+        let error = fuzz(&["fuzz", "--candidate-cmd", "cat"]).expect_err("invalid");
+        assert!(error.to_string().contains("--reference-cmd"), "{error}");
+    }
+
+    #[test]
+    fn fuzz_rejects_non_numeric_seed() {
+        let error = fuzz(&[
+            "fuzz",
+            "--seed",
+            "abc",
+            "--reference-cmd",
+            "cat",
+            "--candidate-cmd",
+            "cat",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("--seed"), "{error}");
+    }
+
+    #[test]
+    fn replay_subcommand_parses() {
+        assert_eq!(
+            parse(["replay", "failure.sql"]),
+            Ok(Invocation::Replay(ReplayCli {
+                file: PathBuf::from("failure.sql")
+            }))
+        );
+    }
+
+    #[test]
+    fn replay_requires_a_file() {
+        let error = parse(["replay"]).expect_err("invalid");
+        assert!(error.to_string().contains("FILE"), "{error}");
     }
 }

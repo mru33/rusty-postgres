@@ -5,8 +5,13 @@
 //!
 //! The crate connects with [`rusty_client`], opens a `REPEATABLE READ`
 //! transaction so the catalog and the table data come from one consistent
-//! snapshot, reads the catalog with SQL, and renders either plain SQL or the
-//! Rusty custom archive format (see [`archive`]).
+//! snapshot, reads the catalog with SQL, and writes plain SQL, the Rusty
+//! custom archive (see [`archive`]), tar, or a directory archive.
+//!
+//! Plain SQL and custom archives are streamed through [`stream`]: entries are
+//! written as they are planned and table rows are written as they arrive, so
+//! a dump never holds every table in memory. The catalog plan itself stays in
+//! memory, and the client buffers one table's COPY payload at a time.
 //!
 //! The two binaries in this crate are `pg_dump` and `pg_restore`. Everything
 //! they do is available from the library:
@@ -36,8 +41,11 @@ pub mod copy;
 mod crc32c;
 pub mod discover;
 pub mod emit;
+pub mod files;
 pub mod quote;
 pub mod restore;
+pub mod stream;
+pub mod tar;
 
 use std::fmt;
 

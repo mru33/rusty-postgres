@@ -47,10 +47,15 @@
 //!
 //! ## Current limits
 //!
-//! Catalog changes made by `CREATE TABLE` are not undone by `ROLLBACK` and
-//! savepoints are rejected. `COPY ... FROM STDIN` and `COPY ... TO STDOUT`
-//! support text and CSV. Index scans, set operations, subqueries and window
-//! functions return `0A000`.
+//! Catalog changes made by `CREATE TABLE`, `CREATE INDEX` and `DROP INDEX`
+//! are not undone by `ROLLBACK`, and savepoints are rejected.
+//! `COPY ... FROM STDIN` and `COPY ... TO STDOUT` support text and CSV.
+//! B-tree indexes back ordinary and bitmap heap scans on both access methods;
+//! index-only scans are rewritten to heap-fetching index scans because the
+//! index adapter does not store covering payloads. `CREATE INDEX
+//! CONCURRENTLY`, non-B-tree index methods, expression indexes and partial
+//! indexes return `0A000`. Set operations, subqueries and window functions
+//! also return `0A000`.
 //!
 //! ## Authentication and TLS
 //!

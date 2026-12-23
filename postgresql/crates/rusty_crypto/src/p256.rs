@@ -6,13 +6,17 @@
 //!
 //! # Constant-time behaviour
 //!
-//! Modular multiplication, inversion and the scalar arithmetic mod `n` are
-//! fixed-loop Montgomery operations. Point addition and doubling branch on
-//! exceptional cases (point at infinity, equal or opposite points), and scalar
-//! multiplication selects between the two accumulator candidates with masks
-//! but still runs those branchy point operations. ECDSA signing is therefore
-//! **best effort**, not a fully constant-time implementation; it should be
-//! hardened further before use against an active local side-channel attacker.
+//! Modular multiplication, inversion and scalar arithmetic mod `n` are
+//! fixed-loop Montgomery operations. Point doubling and addition handle the
+//! exceptional cases (point at infinity, equal or opposite points) by
+//! computing both candidates and selecting with masks, and scalar
+//! multiplication uses a fixed 4-bit window that always scans all 16
+//! precomputed table entries, so scalar bits never influence branches or
+//! memory indices. This is a source-level construction that has not been
+//! validated against a formal side-channel model, and the ordinary integer
+//! arithmetic on field elements is not hardened beyond what the CPU provides.
+//! Signature verification processes public data and makes no constant-time
+//! claim.
 
 use std::sync::OnceLock;
 
@@ -71,6 +75,7 @@ struct Curve {
     a: U256,
     b: U256,
     one: U256,
+    three: U256,
     g: Point,
 }
 
@@ -99,12 +104,14 @@ impl Curve {
             y: gy,
             z: one,
         };
+        let three = field.to_mont(&U256::from_u64(3));
         Self {
             field,
             order,
             a,
             b,
             one,
+            three,
             g,
         }
     }
@@ -122,15 +129,16 @@ impl Curve {
     }
 
     fn double(&self, p: &Point) -> Point {
-        if self.is_infinity(p) || p.y.is_zero() {
-            return self.infinity();
-        }
+        // The formula yields Z = 0 (the point at infinity) when the input is
+        // infinity or has Y = 0, so no branches are needed.
         let f = &self.field;
         let delta = f.mul(&p.z, &p.z);
         let gamma = f.mul(&p.y, &p.y);
         let beta = f.mul(&p.x, &gamma);
-        let three = f.to_mont(&U256::from_u64(3));
-        let alpha = f.mul(&f.mul(&f.sub(&p.x, &delta), &f.add(&p.x, &delta)), &three);
+        let alpha = f.mul(
+            &f.mul(&f.sub(&p.x, &delta), &f.add(&p.x, &delta)),
+            &self.three,
+        );
         let x3 = f.sub(&f.mul(&alpha, &alpha), &times8(f, &beta));
         let z3 = f.sub(
             &f.sub(&f.mul(&f.add(&p.y, &p.z), &f.add(&p.y, &p.z)), &gamma),
@@ -148,12 +156,6 @@ impl Curve {
     }
 
     fn add(&self, p: &Point, q: &Point) -> Point {
-        if self.is_infinity(p) {
-            return *q;
-        }
-        if self.is_infinity(q) {
-            return *p;
-        }
         let f = &self.field;
         let z1z1 = f.mul(&p.z, &p.z);
         let z2z2 = f.mul(&q.z, &q.z);
@@ -163,13 +165,7 @@ impl Curve {
         let s2 = f.mul(&f.mul(&q.y, &p.z), &z1z1);
         let h = f.sub(&u2, &u1);
         let r = f.add(&f.sub(&s2, &s1), &f.sub(&s2, &s1));
-        if h.is_zero() {
-            return if r.is_zero() {
-                self.double(p)
-            } else {
-                self.infinity()
-            };
-        }
+
         let two_h = f.add(&h, &h);
         let i = f.mul(&two_h, &two_h);
         let j = f.mul(&h, &i);
@@ -186,11 +182,20 @@ impl Curve {
             ),
             &h,
         );
-        Point {
+
+        let mut result = Point {
             x: x3,
             y: y3,
             z: z3,
-        }
+        };
+        // P + P degenerates to infinity in the addition formula; double instead.
+        let same_point = is_zero_mask(&h) & is_zero_mask(&r);
+        let doubled = self.double(p);
+        result = Self::select(same_point, &doubled, &result);
+        // P + O = P and O + Q = Q, selected rather than branched.
+        result = Self::select(is_zero_mask(&q.z), p, &result);
+        result = Self::select(is_zero_mask(&p.z), q, &result);
+        result
     }
 
     fn select(mask: u64, a: &Point, b: &Point) -> Point {
@@ -202,12 +207,24 @@ impl Curve {
     }
 
     fn scalar_mul(&self, point: &Point, scalar: &U256) -> Point {
+        // Fixed 4-bit window: all 16 table entries are always scanned, so the
+        // scalar only ever reaches memory through a mask.
+        let mut table = [self.infinity(); 16];
+        table[1] = *point;
+        for i in 2..16 {
+            table[i] = self.add(&table[i - 1], point);
+        }
         let mut acc = self.infinity();
-        for i in (0..256).rev() {
-            acc = self.double(&acc);
-            let sum = self.add(&acc, point);
-            let mask = 0u64.wrapping_sub(u64::from(scalar.bit(i)));
-            acc = Self::select(mask, &sum, &acc);
+        for window in (0..64).rev() {
+            for _ in 0..4 {
+                acc = self.double(&acc);
+            }
+            let nibble = (scalar.0[window / 16] >> (4 * (window % 16))) & 0xf;
+            let mut selected = self.infinity();
+            for (index, entry) in table.iter().enumerate() {
+                selected = Self::select(eq_mask(nibble, index as u64), entry, &selected);
+            }
+            acc = self.add(&acc, &selected);
         }
         acc
     }
@@ -278,6 +295,20 @@ fn times4(field: &Modulus, value: &U256) -> U256 {
 fn times8(field: &Modulus, value: &U256) -> U256 {
     let four = times4(field, value);
     field.add(&four, &four)
+}
+
+/// All-ones mask when `value` is zero, all-zeros otherwise.
+fn is_zero_mask(value: &U256) -> u64 {
+    let or = value.0[0] | value.0[1] | value.0[2] | value.0[3];
+    let nonzero = (or | or.wrapping_neg()) >> 63;
+    nonzero.wrapping_sub(1)
+}
+
+/// All-ones mask when `a == b`, all-zeros otherwise.
+fn eq_mask(a: u64, b: u64) -> u64 {
+    let difference = a ^ b;
+    let nonzero = (difference | difference.wrapping_neg()) >> 63;
+    nonzero.wrapping_sub(1)
 }
 
 fn reduce_scalar(value: &U256, order: &Modulus) -> U256 {
@@ -452,5 +483,62 @@ pub fn ecdsa_p256_verify(
         Ok(())
     } else {
         Err(CryptoError::AuthenticationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_same_point(curve: &Curve, a: &Point, b: &Point) {
+        assert_eq!(curve.to_affine(a), curve.to_affine(b));
+    }
+
+    fn reference_scalar_mul(curve: &Curve, point: &Point, scalar: &U256) -> Point {
+        let mut acc = curve.infinity();
+        for i in (0..256).rev() {
+            acc = curve.double(&acc);
+            if scalar.bit(i) == 1 {
+                acc = curve.add(&acc, point);
+            }
+        }
+        acc
+    }
+
+    #[test]
+    fn windowed_scalar_multiplication_matches_double_and_add() {
+        let curve = curve();
+        let scalars = [
+            U256::ONE,
+            U256::TWO,
+            U256::from_u64(15),
+            U256::from_u64(16),
+            U256::from_u64(17),
+            U256::from_u64(0xdead_beef),
+            U256::from_u64(u64::from(u32::MAX)),
+            U256([u64::MAX; 4]),
+        ];
+        for scalar in scalars {
+            let windowed = curve.scalar_mul(&curve.g, &scalar);
+            let reference = reference_scalar_mul(curve, &curve.g, &scalar);
+            assert_same_point(curve, &windowed, &reference);
+        }
+    }
+
+    #[test]
+    fn point_addition_handles_special_cases() {
+        let curve = curve();
+        let g = curve.g;
+        let infinity = curve.infinity();
+        assert_same_point(curve, &curve.add(&g, &infinity), &g);
+        assert_same_point(curve, &curve.add(&infinity, &g), &g);
+        assert_same_point(curve, &curve.add(&g, &g), &curve.double(&g));
+        let mut minus_g = g;
+        minus_g.y = curve.field.neg(&g.y);
+        assert!(curve.is_infinity(&curve.add(&g, &minus_g)));
+        assert!(curve.is_infinity(&curve.double(&infinity)));
+        let mut y_zero = g;
+        y_zero.y = U256::ZERO;
+        assert!(curve.is_infinity(&curve.double(&y_zero)));
     }
 }

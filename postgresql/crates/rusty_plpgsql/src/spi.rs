@@ -177,4 +177,28 @@ pub trait Spi {
     fn release(&mut self, savepoint: SpiSavepoint) {
         let _ = savepoint;
     }
+
+    /// Commits the current transaction.
+    ///
+    /// PL/pgSQL procedures call this for `COMMIT`; functions never do. The
+    /// default is a no-op so that simple SPI implementations keep working.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SpiError`] when the transaction cannot be committed.
+    fn commit(&mut self) -> Result<(), SpiError> {
+        Ok(())
+    }
+
+    /// Rolls back the current transaction.
+    ///
+    /// PL/pgSQL procedures call this for `ROLLBACK`; functions never do. The
+    /// default is a no-op so that simple SPI implementations keep working.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SpiError`] when the transaction cannot be rolled back.
+    fn rollback(&mut self) -> Result<(), SpiError> {
+        Ok(())
+    }
 }

@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::str;
+use std::time::{Duration, Instant};
 
 use rusty_pgwire::{
     encode_cancel_request, encode_flush, encode_password, encode_query, encode_ssl_request,
@@ -11,17 +12,22 @@ use rusty_pgwire::{
 };
 use rusty_tls::{CertificateKey, TlsConnector, TlsStream};
 
+use crate::copy::{BinaryCopyResult, CopyOptions, decode_binary_copy, encode_binary_copy};
 use crate::crypto::md5;
 use crate::crypto::scram::{self, ScramClient, ScramError};
 use crate::protocol::{
-    self, Authentication, BackendMessage, Column, CopyResult, Notice, Notification, QueryResult,
-    StatementTarget, TransactionStatus,
+    self, Authentication, BackendMessage, Column, CopyResult, FunctionCall, Notice, Notification,
+    QueryResult, StatementTarget, TransactionStatus,
 };
 use crate::socket::{Connection, Target};
+use crate::value::{FormatCode, Value};
 use crate::{ClientError, ClientOptions, SslMode};
 
 /// COPY data is written to the server in chunks of this size.
 const COPY_CHUNK: usize = 64 * 1024;
+
+/// Callback invoked for each server notice.
+type NoticeHandler = Box<dyn FnMut(&Notice) + Send>;
 
 /// The byte stream under a client connection: plaintext or TLS.
 enum Transport {
@@ -104,7 +110,6 @@ pub struct Statement {
 }
 
 /// A connection to a PostgreSQL-compatible server.
-#[derive(Debug)]
 pub struct Client {
     stream: Transport,
     target: Target,
@@ -113,6 +118,26 @@ pub struct Client {
     transaction_status: TransactionStatus,
     notices: Vec<Notice>,
     notifications: Vec<Notification>,
+    notice_handler: Option<NoticeHandler>,
+    in_pipeline: bool,
+    pending_sync: bool,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("stream", &self.stream)
+            .field("target", &self.target)
+            .field("parameters", &self.parameters)
+            .field("cancel_token", &self.cancel_token)
+            .field("transaction_status", &self.transaction_status)
+            .field("notices", &self.notices)
+            .field("notifications", &self.notifications)
+            .field("has_notice_handler", &self.notice_handler.is_some())
+            .field("in_pipeline", &self.in_pipeline)
+            .field("pending_sync", &self.pending_sync)
+            .finish()
+    }
 }
 
 impl Client {
@@ -141,6 +166,12 @@ impl Client {
     /// For Unix sockets the TLS server name is `localhost`; for TCP it is
     /// [`ClientOptions::host`].
     pub fn connect(options: ClientOptions) -> Result<Self, ClientError> {
+        let mut options = options;
+        if options.password.is_none()
+            && let Ok(Some(password)) = options.pgpass_password()
+        {
+            options.password = Some(password);
+        }
         let target = Target::from_options(&options);
         let connection = target.connect()?;
         if options.connect_timeout.is_some() {
@@ -156,6 +187,9 @@ impl Client {
             transaction_status: TransactionStatus::Idle,
             notices: Vec::new(),
             notifications: Vec::new(),
+            notice_handler: None,
+            in_pipeline: false,
+            pending_sync: false,
         };
 
         let startup = client.startup(&options);
@@ -172,7 +206,10 @@ impl Client {
         if let Some(application_name) = options.application_name.as_deref() {
             parameters.push(("application_name", application_name));
         }
-        self.send(&encode_startup(&parameters))?;
+        if let Some(replication) = options.replication.as_deref() {
+            parameters.push(("replication", replication));
+        }
+        self.send_bytes(&encode_startup(&parameters))?;
 
         enum AuthState {
             None,
@@ -192,14 +229,14 @@ impl Client {
                         let password = required_password(options)?;
                         let mut payload = password.as_bytes().to_vec();
                         payload.push(0);
-                        self.send(&encode_password(&payload))?;
+                        self.send_bytes(&encode_password(&payload))?;
                     }
                     Authentication::Md5Password(salt) => {
                         let password = required_password(options)?;
                         let mut payload =
                             md5_password_response(password, &options.user, salt).into_bytes();
                         payload.push(0);
-                        self.send(&encode_password(&payload))?;
+                        self.send_bytes(&encode_password(&payload))?;
                     }
                     Authentication::Sasl(mechanisms) => {
                         if !mechanisms.iter().any(|name| name == scram::MECHANISM) {
@@ -211,7 +248,7 @@ impl Client {
                         let password = required_password(options)?;
                         let scram = ScramClient::new(password);
                         let first = scram.client_first();
-                        self.send(&protocol::sasl_initial_response(
+                        self.send_bytes(&protocol::sasl_initial_response(
                             scram::MECHANISM,
                             first.as_bytes(),
                         ))?;
@@ -227,7 +264,7 @@ impl Client {
                             ClientError::Protocol("SASL challenge is not valid UTF-8".to_owned())
                         })?;
                         let client_final = scram.client_final(server_first).map_err(scram_error)?;
-                        self.send(&encode_password(client_final.as_bytes()))?;
+                        self.send_bytes(&encode_password(client_final.as_bytes()))?;
                     }
                     Authentication::SaslFinal(data) => {
                         let AuthState::Scram(scram) = &auth_state else {
@@ -271,7 +308,7 @@ impl Client {
                     return Err(fields.into_client_error());
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::Unknown { .. } => {}
                 other => {
@@ -292,7 +329,7 @@ impl Client {
     /// [`ClientError::Unsupported`]; use [`Self::copy_in`] or
     /// [`Self::copy_out`] instead.
     pub fn simple_query(&mut self, sql: &str) -> Result<Vec<QueryResult>, ClientError> {
-        self.send(&encode_query(sql))?;
+        self.send_bytes(&encode_query(sql))?;
         self.collect_simple_results()
     }
 
@@ -323,7 +360,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -334,7 +371,7 @@ impl Client {
                             "COPY FROM STDIN in simple_query; use copy_in".to_owned(),
                         ));
                     }
-                    self.send(&protocol::copy_fail(
+                    self.send_bytes(&protocol::copy_fail(
                         "COPY FROM STDIN must be driven by copy_in",
                     ))?;
                 }
@@ -381,7 +418,38 @@ impl Client {
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
-        self.send(&batch)?;
+        self.send_bytes(&batch)?;
+        self.collect_extended_result()
+    }
+
+    /// Runs one statement with typed parameters and explicit result formats.
+    ///
+    /// Each [`Value`] selects its own parameter format code: text values are
+    /// sent as text, typed binary values as binary, and `NULL` as text. Empty
+    /// `result_formats` asks for text results; otherwise the slice supplies a
+    /// format per result column.
+    pub fn execute_typed(
+        &mut self,
+        sql: &str,
+        parameters: &[Value],
+        result_formats: &[FormatCode],
+    ) -> Result<QueryResult, ClientError> {
+        let (formats, values) = encode_values(parameters);
+        let references: Vec<Option<&[u8]>> = values.iter().map(|value| value.as_deref()).collect();
+
+        let mut batch = Vec::new();
+        batch.extend(protocol::parse("", sql, &[]));
+        batch.extend(protocol::bind_with_formats(
+            "",
+            "",
+            &formats,
+            &references,
+            result_formats,
+        ));
+        batch.extend(protocol::describe(StatementTarget::Portal, ""));
+        batch.extend(protocol::execute("", 0));
+        batch.extend(encode_sync());
+        self.send_bytes(&batch)?;
         self.collect_extended_result()
     }
 
@@ -396,7 +464,7 @@ impl Client {
         batch.extend(protocol::parse(name, sql, parameter_oids));
         batch.extend(protocol::describe(StatementTarget::Statement, name));
         batch.extend(encode_sync());
-        self.send(&batch)?;
+        self.send_bytes(&batch)?;
 
         let mut statement = Statement {
             name: name.to_owned(),
@@ -416,7 +484,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -458,7 +526,34 @@ impl Client {
         batch.extend(protocol::describe(StatementTarget::Portal, ""));
         batch.extend(protocol::execute("", 0));
         batch.extend(encode_sync());
-        self.send(&batch)?;
+        self.send_bytes(&batch)?;
+        self.collect_extended_result()
+    }
+
+    /// Executes a prepared statement with typed parameters and result formats.
+    ///
+    /// See [`Self::execute_typed`] for the format rules.
+    pub fn execute_prepared_typed(
+        &mut self,
+        statement: &str,
+        parameters: &[Value],
+        result_formats: &[FormatCode],
+    ) -> Result<QueryResult, ClientError> {
+        let (formats, values) = encode_values(parameters);
+        let references: Vec<Option<&[u8]>> = values.iter().map(|value| value.as_deref()).collect();
+
+        let mut batch = Vec::new();
+        batch.extend(protocol::bind_with_formats(
+            "",
+            statement,
+            &formats,
+            &references,
+            result_formats,
+        ));
+        batch.extend(protocol::describe(StatementTarget::Portal, ""));
+        batch.extend(protocol::execute("", 0));
+        batch.extend(encode_sync());
+        self.send_bytes(&batch)?;
         self.collect_extended_result()
     }
 
@@ -466,7 +561,7 @@ impl Client {
     pub fn close_prepared(&mut self, name: &str) -> Result<(), ClientError> {
         let mut batch = protocol::close(StatementTarget::Statement, name);
         batch.extend(encode_sync());
-        self.send(&batch)?;
+        self.send_bytes(&batch)?;
 
         let mut error: Option<ClientError> = None;
         loop {
@@ -478,7 +573,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -502,6 +597,51 @@ impl Client {
         }
     }
 
+    /// Calls a server function through the fast-path interface.
+    ///
+    /// Sends a [`FunctionCall`] and returns the raw result value, or `None`
+    /// when the function returned SQL `NULL`.
+    pub fn function_call(&mut self, call: &FunctionCall) -> Result<Option<Vec<u8>>, ClientError> {
+        self.send_bytes(&call.encode())?;
+
+        let mut result = None;
+        let mut error: Option<ClientError> = None;
+        loop {
+            match self.read_message()? {
+                BackendMessage::FunctionCallResponse(value) => result = value,
+                BackendMessage::ErrorResponse(fields) => {
+                    if error.is_none() {
+                        error = Some(fields.into_client_error());
+                    }
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
+                }
+                BackendMessage::ParameterStatus(name, value) => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    break;
+                }
+                BackendMessage::Unknown { .. } => {}
+                other => {
+                    if error.is_none() {
+                        error = Some(ClientError::Protocol(format!(
+                            "unexpected message after FunctionCall: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        match error {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
     fn collect_extended_result(&mut self) -> Result<QueryResult, ClientError> {
         let mut result = QueryResult::default();
         let mut error: Option<ClientError> = None;
@@ -518,7 +658,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -529,7 +669,7 @@ impl Client {
                             "COPY FROM STDIN in execute; use copy_in".to_owned(),
                         ));
                     }
-                    self.send(&protocol::copy_fail(
+                    self.send_bytes(&protocol::copy_fail(
                         "COPY FROM STDIN must be driven by copy_in",
                     ))?;
                 }
@@ -560,6 +700,8 @@ impl Client {
                 | BackendMessage::NoData
                 | BackendMessage::ParameterDescription(_)
                 | BackendMessage::PortalSuspended
+                | BackendMessage::CopyBothResponse(_)
+                | BackendMessage::FunctionCallResponse(_)
                 | BackendMessage::Unknown { .. } => {}
                 BackendMessage::Authentication(_) => {
                     return Err(ClientError::Protocol(
@@ -580,7 +722,7 @@ impl Client {
     /// The data is written in chunks followed by `CopyDone`. The returned
     /// [`CopyResult`] carries the command tag and no data.
     pub fn copy_in(&mut self, sql: &str, data: &[u8]) -> Result<CopyResult, ClientError> {
-        self.send(&encode_query(sql))?;
+        self.send_bytes(&encode_query(sql))?;
 
         let mut started = false;
         let mut error: Option<ClientError> = None;
@@ -596,7 +738,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -626,9 +768,9 @@ impl Client {
         }
 
         for chunk in data.chunks(COPY_CHUNK) {
-            self.send(&protocol::copy_data(chunk))?;
+            self.send_bytes(&protocol::copy_data(chunk))?;
         }
-        self.send(&protocol::copy_done())?;
+        self.send_bytes(&protocol::copy_done())?;
 
         let mut result = CopyResult::default();
         let mut error: Option<ClientError> = None;
@@ -641,7 +783,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -670,7 +812,7 @@ impl Client {
 
     /// Runs `sql` and returns the `COPY ... TO STDOUT` data.
     pub fn copy_out(&mut self, sql: &str) -> Result<CopyResult, ClientError> {
-        self.send(&encode_query(sql))?;
+        self.send_bytes(&encode_query(sql))?;
 
         let mut result = CopyResult::default();
         let mut started = false;
@@ -687,7 +829,7 @@ impl Client {
                     }
                 }
                 BackendMessage::NoticeResponse(fields) => {
-                    self.notices.push(fields.into_notice());
+                    self.record_notice(fields);
                 }
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
@@ -698,7 +840,7 @@ impl Client {
                             "COPY FROM STDIN while waiting for COPY TO STDOUT".to_owned(),
                         ));
                     }
-                    self.send(&protocol::copy_fail("expected COPY TO STDOUT"))?;
+                    self.send_bytes(&protocol::copy_fail("expected COPY TO STDOUT"))?;
                 }
                 BackendMessage::ReadyForQuery(status) => {
                     self.transaction_status = status;
@@ -720,9 +862,211 @@ impl Client {
         Ok(result)
     }
 
+    /// Runs `COPY ... FROM STDIN` with an option clause appended to `sql`.
+    ///
+    /// `sql` should name the target and any column list, without its own
+    /// `WITH (...)` clause.
+    pub fn copy_in_with_options(
+        &mut self,
+        sql: &str,
+        options: &CopyOptions,
+        data: &[u8],
+    ) -> Result<CopyResult, ClientError> {
+        let statement = format!("{sql} {}", options.to_sql_clause());
+        self.copy_in(&statement, data)
+    }
+
+    /// Runs `COPY ... TO STDOUT` with an option clause appended to `sql`.
+    pub fn copy_out_with_options(
+        &mut self,
+        sql: &str,
+        options: &CopyOptions,
+    ) -> Result<CopyResult, ClientError> {
+        let statement = format!("{sql} {}", options.to_sql_clause());
+        self.copy_out(&statement)
+    }
+
+    /// Sends rows as a binary COPY stream (`COPY ... FROM STDIN`).
+    ///
+    /// `sql` should request binary format, for example
+    /// `COPY t FROM STDIN WITH (FORMAT binary)`.
+    pub fn copy_in_binary(
+        &mut self,
+        sql: &str,
+        rows: &[Vec<Option<Vec<u8>>>],
+    ) -> Result<CopyResult, ClientError> {
+        let data = encode_binary_copy(rows);
+        self.copy_in(sql, &data)
+    }
+
+    /// Receives and decodes a binary `COPY ... TO STDOUT` stream.
+    pub fn copy_out_binary(&mut self, sql: &str) -> Result<BinaryCopyResult, ClientError> {
+        let result = self.copy_out(sql)?;
+        let rows = decode_binary_copy(&result.data)?;
+        Ok(BinaryCopyResult {
+            command_tag: result.command_tag,
+            rows,
+        })
+    }
+
+    /// Enters pipeline mode.
+    ///
+    /// In pipeline mode, [`Self::send`] queues extended-query batches without
+    /// waiting, [`Self::sync`] marks a synchronization point, and
+    /// [`Self::read_results`] drains everything up to the matching
+    /// `ReadyForQuery`.
+    pub fn enter_pipeline(&mut self) -> Result<(), ClientError> {
+        if self.in_pipeline {
+            return Err(ClientError::Protocol("already in pipeline mode".to_owned()));
+        }
+        self.in_pipeline = true;
+        self.pending_sync = false;
+        Ok(())
+    }
+
+    /// Leaves pipeline mode once no synchronization is pending.
+    pub fn exit_pipeline(&mut self) -> Result<(), ClientError> {
+        if !self.in_pipeline {
+            return Err(ClientError::Protocol("not in pipeline mode".to_owned()));
+        }
+        if self.pending_sync {
+            return Err(ClientError::Protocol(
+                "cannot leave pipeline mode before reading a pending sync".to_owned(),
+            ));
+        }
+        self.in_pipeline = false;
+        Ok(())
+    }
+
+    /// Queues one extended-query batch without sending `Sync`.
+    ///
+    /// Requires [`Self::enter_pipeline`]. Parameters use text format.
+    pub fn send(&mut self, sql: &str, parameters: &[Option<&str>]) -> Result<(), ClientError> {
+        if !self.in_pipeline {
+            return Err(ClientError::Protocol(
+                "send requires pipeline mode; call enter_pipeline first".to_owned(),
+            ));
+        }
+        let encoded: Vec<Option<&[u8]>> = parameters
+            .iter()
+            .map(|parameter| parameter.map(str::as_bytes))
+            .collect();
+        let mut batch = Vec::new();
+        batch.extend(protocol::parse("", sql, &[]));
+        batch.extend(protocol::bind("", "", &encoded, &[]));
+        batch.extend(protocol::describe(StatementTarget::Portal, ""));
+        batch.extend(protocol::execute("", 0));
+        self.send_bytes(&batch)
+    }
+
+    /// Sends `Sync` for the queued pipeline batches.
+    pub fn sync(&mut self) -> Result<(), ClientError> {
+        if !self.in_pipeline {
+            return Err(ClientError::Protocol(
+                "sync requires pipeline mode".to_owned(),
+            ));
+        }
+        if self.pending_sync {
+            return Err(ClientError::Protocol(
+                "a previous sync is still pending".to_owned(),
+            ));
+        }
+        self.send_bytes(&encode_sync())?;
+        self.pending_sync = true;
+        Ok(())
+    }
+
+    /// Drains pipelined results up to the `ReadyForQuery` for the last sync.
+    pub fn read_results(&mut self) -> Result<Vec<QueryResult>, ClientError> {
+        if !self.in_pipeline || !self.pending_sync {
+            return Err(ClientError::Protocol(
+                "read_results requires pipeline mode and a pending sync".to_owned(),
+            ));
+        }
+        let result = self.collect_pipeline_results();
+        self.pending_sync = false;
+        result
+    }
+
+    fn collect_pipeline_results(&mut self) -> Result<Vec<QueryResult>, ClientError> {
+        let mut results = Vec::new();
+        let mut current = QueryResult::default();
+        let mut error: Option<ClientError> = None;
+
+        loop {
+            match self.read_message()? {
+                BackendMessage::RowDescription(columns) => current.columns = columns,
+                BackendMessage::DataRow(row) => current.rows.push(row),
+                BackendMessage::CommandComplete(tag) => {
+                    current.command_tag = Some(tag);
+                    results.push(std::mem::take(&mut current));
+                }
+                BackendMessage::EmptyQueryResponse => results.push(QueryResult::default()),
+                BackendMessage::ErrorResponse(fields) => {
+                    if error.is_none() {
+                        error = Some(fields.into_client_error());
+                    }
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
+                }
+                BackendMessage::ParameterStatus(name, value) => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::BackendKeyData(process_id, secret_key) => {
+                    self.cancel_token = Some(CancelToken {
+                        process_id,
+                        secret_key,
+                    });
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    break;
+                }
+                BackendMessage::ParseComplete
+                | BackendMessage::BindComplete
+                | BackendMessage::CloseComplete
+                | BackendMessage::NoData
+                | BackendMessage::ParameterDescription(_)
+                | BackendMessage::PortalSuspended
+                | BackendMessage::Unknown { .. } => {}
+                BackendMessage::CopyInResponse(_) => {
+                    if error.is_none() {
+                        error = Some(ClientError::Unsupported(
+                            "COPY FROM STDIN in pipeline mode; use copy_in".to_owned(),
+                        ));
+                    }
+                    self.send_bytes(&protocol::copy_fail(
+                        "COPY FROM STDIN must be driven by copy_in",
+                    ))?;
+                }
+                BackendMessage::CopyOutResponse(_) => {
+                    if error.is_none() {
+                        error = Some(ClientError::Unsupported(
+                            "COPY TO STDOUT in pipeline mode; use copy_out".to_owned(),
+                        ));
+                    }
+                }
+                BackendMessage::CopyData(_) | BackendMessage::CopyDone => {}
+                BackendMessage::CopyBothResponse(_) | BackendMessage::FunctionCallResponse(_) => {}
+                BackendMessage::Authentication(_) => {
+                    return Err(ClientError::Protocol(
+                        "unexpected authentication message during a query".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        match error {
+            Some(error) => Err(error),
+            None => Ok(results),
+        }
+    }
+
     /// Queues a `Flush` message, forcing the server to send pending output.
     pub fn flush(&mut self) -> Result<(), ClientError> {
-        self.send(&encode_flush())
+        self.send_bytes(&encode_flush())
     }
 
     /// The `BackendKeyData` needed to cancel this connection's queries.
@@ -755,9 +1099,67 @@ impl Client {
         std::mem::take(&mut self.notifications)
     }
 
+    /// Waits up to `timeout` for asynchronous notifications.
+    ///
+    /// Call this while the connection is idle. Already queued notifications are
+    /// returned first; the socket is then polled until the deadline. The
+    /// plaintext path probes in non-blocking mode, while TLS uses a read
+    /// timeout for the remaining deadline so a record is never interrupted
+    /// mid-frame.
+    pub fn poll_notifications(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<Notification>, ClientError> {
+        let mut received = std::mem::take(&mut self.notifications);
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(timeout)
+            .unwrap_or_else(|| start + Duration::from_secs(86_400));
+        while Instant::now() < deadline {
+            let Some(message) = self.read_message_until(deadline)? else {
+                break;
+            };
+            match message {
+                BackendMessage::NotificationResponse(notification) => {
+                    received.push(notification);
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::ParameterStatus(name, value) => {
+                    self.parameters.insert(name, value);
+                }
+                BackendMessage::BackendKeyData(process_id, secret_key) => {
+                    self.cancel_token = Some(CancelToken {
+                        process_id,
+                        secret_key,
+                    });
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                }
+                BackendMessage::ErrorResponse(fields) => {
+                    return Err(fields.into_client_error());
+                }
+                _ => {}
+            }
+        }
+        Ok(received)
+    }
+
     /// Drains queued server notices.
     pub fn notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// Installs a callback invoked for every server notice as it arrives.
+    ///
+    /// Notices are still queued for [`Self::notices`].
+    pub fn set_notice_handler(&mut self, handler: impl FnMut(&Notice) + Send + 'static) {
+        self.notice_handler = Some(Box::new(handler));
+    }
+
+    /// Removes the notice callback.
+    pub fn clear_notice_handler(&mut self) {
+        self.notice_handler = None;
     }
 
     /// Current transaction status from the last `ReadyForQuery`.
@@ -777,18 +1179,114 @@ impl Client {
 
     /// Sends `Terminate` and shuts the connection down.
     pub fn close(mut self) -> Result<(), ClientError> {
-        let result = self.send(&encode_terminate());
+        let result = self.send_bytes(&encode_terminate());
         self.stream.shutdown();
         result
     }
 
-    fn send(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+    fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
         self.stream.write_all(bytes).map_err(ClientError::from_io)?;
         self.stream.flush().map_err(ClientError::from_io)
     }
 
+    pub(crate) fn send_frontend(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+        self.send_bytes(bytes)
+    }
+
+    pub(crate) fn read_backend(&mut self) -> Result<BackendMessage, ClientError> {
+        self.read_message()
+    }
+
+    pub(crate) fn record_notice_fields(&mut self, fields: protocol::ErrorFields) {
+        self.record_notice(fields);
+    }
+
+    pub(crate) fn push_notification(&mut self, notification: Notification) {
+        self.notifications.push(notification);
+    }
+
+    pub(crate) fn set_parameter(&mut self, name: String, value: String) {
+        self.parameters.insert(name, value);
+    }
+
+    pub(crate) fn set_transaction_status(&mut self, status: TransactionStatus) {
+        self.transaction_status = status;
+    }
+
     fn read_message(&mut self) -> Result<BackendMessage, ClientError> {
         protocol::read_backend_message(&mut self.stream)
+    }
+
+    pub(crate) fn read_message_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<BackendMessage>, ClientError> {
+        match &mut self.stream {
+            Transport::Plain(connection) => {
+                connection.set_nonblocking(true)?;
+                loop {
+                    if Instant::now() >= deadline {
+                        connection.set_nonblocking(false)?;
+                        return Ok(None);
+                    }
+                    let mut first = [0u8; 1];
+                    match connection.read(&mut first) {
+                        Ok(0) => {
+                            connection.set_nonblocking(false)?;
+                            return Err(ClientError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "connection closed",
+                            )));
+                        }
+                        Ok(_) => {
+                            connection.set_nonblocking(false)?;
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            connection
+                                .set_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+                            let result = {
+                                let mut reader = io::Cursor::new(first).chain(&mut *connection);
+                                protocol::read_backend_message(&mut reader)
+                            };
+                            let _ = connection.set_timeout(None);
+                            return result.map(Some);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                connection.set_nonblocking(false)?;
+                                return Ok(None);
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                        }
+                        Err(error) => {
+                            let _ = connection.set_nonblocking(false);
+                            return Err(ClientError::from_io(error));
+                        }
+                    }
+                }
+            }
+            Transport::Tls(stream) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                stream.get_ref().set_timeout(Some(remaining))?;
+                let result = protocol::read_backend_message(stream);
+                let _ = stream.get_ref().set_timeout(None);
+                match result {
+                    Err(ClientError::Timeout) => Ok(None),
+                    other => other.map(Some),
+                }
+            }
+        }
+    }
+
+    fn record_notice(&mut self, fields: protocol::ErrorFields) {
+        let notice = fields.into_notice();
+        if let Some(handler) = self.notice_handler.as_mut() {
+            handler(&notice);
+        }
+        self.notices.push(notice);
     }
 }
 
@@ -894,6 +1392,12 @@ pub(crate) fn load_client_identity(
             "sslcert and sslkey must be set together".to_owned(),
         )),
     }
+}
+
+fn encode_values(parameters: &[Value]) -> (Vec<FormatCode>, Vec<Option<Vec<u8>>>) {
+    let formats = parameters.iter().map(Value::format).collect();
+    let values = parameters.iter().map(Value::to_wire).collect();
+    (formats, values)
 }
 
 fn required_password(options: &ClientOptions) -> Result<&str, ClientError> {
