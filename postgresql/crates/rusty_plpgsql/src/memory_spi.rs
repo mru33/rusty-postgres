@@ -737,7 +737,7 @@ fn single_table_qualifier(from: &[FromItem]) -> Option<String> {
         return None;
     }
     match &item.relation {
-        FromRelation::Table { name, alias } => Some(
+        FromRelation::Table { name, alias, .. } => Some(
             alias
                 .as_ref()
                 .map(|alias| alias.name.value.clone())

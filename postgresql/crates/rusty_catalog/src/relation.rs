@@ -247,6 +247,252 @@ impl Attribute {
     }
 }
 
+/// The partitioning strategy of a partitioned relation
+/// (`pg_partitioned_table.partstrat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PartitionStrategy {
+    /// Range partitioning (`r`).
+    Range,
+    /// List partitioning (`l`).
+    List,
+    /// Hash partitioning (`h`).
+    Hash,
+}
+
+impl PartitionStrategy {
+    /// Returns the one-byte `pg_partitioned_table.partstrat` code.
+    pub const fn code(self) -> char {
+        match self {
+            Self::Range => 'r',
+            Self::List => 'l',
+            Self::Hash => 'h',
+        }
+    }
+
+    /// Parses a `pg_partitioned_table.partstrat` code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'r' => Some(Self::Range),
+            'l' => Some(Self::List),
+            'h' => Some(Self::Hash),
+            _ => None,
+        }
+    }
+
+    /// Returns the SQL keyword of the strategy.
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Range => "RANGE",
+            Self::List => "LIST",
+            Self::Hash => "HASH",
+        }
+    }
+}
+
+/// One key column of a partitioned relation.
+///
+/// A key is either a plain column (`attnum`, no expression) or an expression
+/// over one or more columns, kept as raw SQL text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionKeyColumn {
+    /// Attribute number of the key column, or `0` for an expression.
+    pub attnum: i16,
+    /// Raw SQL text of an expression key, or `None` for a column key.
+    pub expression: Option<String>,
+}
+
+impl PartitionKeyColumn {
+    /// Creates a key on a stored column.
+    pub const fn column(attnum: i16) -> Self {
+        Self {
+            attnum,
+            expression: None,
+        }
+    }
+
+    /// Creates a key on an expression.
+    pub fn expression(expression: impl Into<String>) -> Self {
+        Self {
+            attnum: 0,
+            expression: Some(expression.into()),
+        }
+    }
+}
+
+/// The partition key of a partitioned relation (`pg_partitioned_table`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionKey {
+    /// The partitioning strategy.
+    pub strategy: PartitionStrategy,
+    /// Key columns or expressions, in order.
+    pub columns: Vec<PartitionKeyColumn>,
+}
+
+impl PartitionKey {
+    /// Creates a partition key.
+    pub fn new(strategy: PartitionStrategy, columns: Vec<PartitionKeyColumn>) -> Self {
+        Self { strategy, columns }
+    }
+}
+
+/// One value of a partition bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartitionBoundValue {
+    /// `MINVALUE`.
+    MinValue,
+    /// `MAXVALUE`.
+    MaxValue,
+    /// `NULL`.
+    Null,
+    /// A literal, stored as its unquoted input text.
+    Value(String),
+}
+
+impl PartitionBoundValue {
+    /// Renders the value the way `pg_get_partkeydef`/`psql` display it.
+    ///
+    /// `quote` selects SQL literal quoting, used for string-like key types.
+    pub fn render(&self, quote: bool) -> String {
+        match self {
+            Self::MinValue => "MINVALUE".to_owned(),
+            Self::MaxValue => "MAXVALUE".to_owned(),
+            Self::Null => "NULL".to_owned(),
+            Self::Value(text) if quote => {
+                format!("'{}'", text.replace('\'', "''"))
+            }
+            Self::Value(text) => text.clone(),
+        }
+    }
+}
+
+/// The bound of one partition (`pg_class.relpartbound`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartitionBound {
+    /// `FOR VALUES FROM (...) TO (...)`.
+    Range {
+        /// Lower bound values, one per key column.
+        from: Vec<PartitionBoundValue>,
+        /// Upper bound values, one per key column.
+        to: Vec<PartitionBoundValue>,
+    },
+    /// `FOR VALUES IN (...)`; each entry is one row of key values.
+    List {
+        /// The accepted key rows.
+        values: Vec<Vec<PartitionBoundValue>>,
+    },
+    /// `FOR VALUES WITH (MODULUS m, REMAINDER r)`.
+    Hash {
+        /// Number of hash buckets.
+        modulus: u32,
+        /// Bucket this partition owns.
+        remainder: u32,
+    },
+    /// `DEFAULT`.
+    Default,
+}
+
+impl PartitionBoundValue {
+    /// Renders the value with SQL quoting inferred from its text.
+    ///
+    /// Numbers and booleans are printed bare; everything else is quoted as a
+    /// string literal, which is the common case for display purposes.
+    pub fn render_display(&self) -> String {
+        match self {
+            Self::Value(text) if text.parse::<f64>().is_err() && text != "true" && text != "false" => {
+                self.render(true)
+            }
+            _ => self.render(false),
+        }
+    }
+}
+
+impl PartitionBound {
+    /// Renders the bound for display, quoting values heuristically.
+    pub fn render_display(&self) -> String {
+        match self {
+            Self::Range { from, to } => {
+                let values = |values: &[PartitionBoundValue]| {
+                    values
+                        .iter()
+                        .map(PartitionBoundValue::render_display)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "FOR VALUES FROM ({}) TO ({})",
+                    values(from),
+                    values(to)
+                )
+            }
+            Self::List { values: rows } => {
+                let rendered = rows
+                    .iter()
+                    .map(|row| {
+                        if row.len() == 1 {
+                            row[0].render_display()
+                        } else {
+                            format!(
+                                "({})",
+                                row.iter()
+                                    .map(PartitionBoundValue::render_display)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("FOR VALUES IN ({rendered})")
+            }
+            Self::Hash { modulus, remainder } => format!(
+                "FOR VALUES WITH (MODULUS {modulus}, REMAINDER {remainder})"
+            ),
+            Self::Default => "DEFAULT".to_owned(),
+        }
+    }
+
+    /// Renders the bound as the SQL text PostgreSQL keeps in
+    /// `pg_class.relpartbound`.
+    ///
+    /// `quote` selects SQL literal quoting for string-like key types.
+    pub fn render(&self, quote: bool) -> String {
+        fn values(values: &[PartitionBoundValue], quote: bool) -> String {
+            values
+                .iter()
+                .map(|value| value.render(quote))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+        match self {
+            Self::Range { from, to } => {
+                format!(
+                    "FOR VALUES FROM ({}) TO ({})",
+                    values(from, quote),
+                    values(to, quote)
+                )
+            }
+            Self::List { values: rows } => {
+                let rendered = rows
+                    .iter()
+                    .map(|row| {
+                        if row.len() == 1 {
+                            row[0].render(quote)
+                        } else {
+                            format!("({})", values(row, quote))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("FOR VALUES IN ({rendered})")
+            }
+            Self::Hash { modulus, remainder } => format!(
+                "FOR VALUES WITH (MODULUS {modulus}, REMAINDER {remainder})"
+            ),
+            Self::Default => "DEFAULT".to_owned(),
+        }
+    }
+}
+
 /// A relation: table, index, sequence, view, or a system catalog.
 ///
 /// Mirrors the parts of a `pg_class` row that the in-memory catalog needs,
@@ -271,6 +517,17 @@ pub struct Relation {
     pub persistence: Persistence,
     /// The relation ACL (`pg_class.relacl`); empty means owner-only.
     pub acl: Acl,
+    /// Parent relations (`pg_inherits.inhparent`), in sequence order.
+    ///
+    /// A partition has exactly one parent; a table created with `INHERITS`
+    /// may have several.
+    pub parents: Vec<Oid>,
+    /// Partition bound (`pg_class.relpartbound`); `Some` marks a partition
+    /// (`relispartition`).
+    pub partition_bound: Option<PartitionBound>,
+    /// Partition key (`pg_partitioned_table`); `Some` marks a partitioned
+    /// relation.
+    pub partition_key: Option<PartitionKey>,
 }
 
 impl Relation {
@@ -298,7 +555,27 @@ impl Relation {
             options: RelationOptions::heap(),
             persistence: Persistence::Permanent,
             acl: Acl::default(),
+            parents: Vec::new(),
+            partition_bound: None,
+            partition_key: None,
         })
+    }
+
+    /// Returns `true` when this relation is a partition
+    /// (`pg_class.relispartition`).
+    pub fn is_partition(&self) -> bool {
+        self.partition_bound.is_some()
+    }
+
+    /// Returns `true` when this relation is partitioned
+    /// (`pg_class.relkind = 'p'`).
+    pub fn is_partitioned(&self) -> bool {
+        self.relkind == RelKind::PartitionedTable
+    }
+
+    /// Returns `true` when this relation can have inheritance children.
+    pub fn can_have_children(&self) -> bool {
+        matches!(self.relkind, RelKind::Table | RelKind::PartitionedTable)
     }
 
     /// Sets the relation ACL.

@@ -32,8 +32,9 @@ use crate::oid::{
     Oid, PG_AM_RELATION, PG_ATTRDEF_RELATION, PG_ATTRIBUTE_RELATION, PG_AUTH_MEMBERS_RELATION,
     PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_COLLATION_RELATION, PG_CONSTRAINT_RELATION,
     PG_DATABASE_RELATION, PG_DEPEND_RELATION, PG_DESCRIPTION_RELATION, PG_ENUM_RELATION,
-    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION,
-    PG_POLICY_RELATION, PG_PROC_RELATION, PG_PUBLICATION_RELATION, PG_REWRITE_RELATION,
+    PG_EXTENSION_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION, PG_LANGUAGE_RELATION,
+    PG_NAMESPACE_RELATION, PG_PARTITIONED_TABLE_RELATION, PG_POLICY_RELATION, PG_PROC_RELATION,
+    PG_PUBLICATION_RELATION, PG_REWRITE_RELATION,
     PG_SHDEPEND_RELATION, PG_SHDESCRIPTION_RELATION, PG_STATISTIC_RELATION,
     PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION, PG_TRIGGER_RELATION, PG_TYPE_RELATION,
 };
@@ -167,6 +168,9 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("relpersistence", CHAR, true),
             col("relnatts", INT2, true),
             col("relacl", Oid::new(1034), false),
+            col("relhassubclass", BOOL, true),
+            col("relispartition", BOOL, true),
+            col("relpartbound", TEXT, false),
         ],
     },
     SystemRelation {
@@ -299,6 +303,15 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
         ],
     },
     SystemRelation {
+        oid: PG_INHERITS_RELATION,
+        name: "pg_inherits",
+        columns: &[
+            col("inhrelid", OID, true),
+            col("inhparent", OID, true),
+            col("inhseqno", INT4, true),
+        ],
+    },
+    SystemRelation {
         oid: PG_LANGUAGE_RELATION,
         name: "pg_language",
         columns: &[
@@ -395,6 +408,20 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("polroles", TEXT, true),
             col("polqual", TEXT, false),
             col("polwithcheck", TEXT, false),
+        ],
+    },
+    SystemRelation {
+        oid: PG_PARTITIONED_TABLE_RELATION,
+        name: "pg_partitioned_table",
+        columns: &[
+            col("partrelid", OID, true),
+            col("partstrat", CHAR, true),
+            col("partnatts", INT2, true),
+            col("partdefid", OID, true),
+            col("partattrs", TEXT, true),
+            col("partclass", TEXT, true),
+            col("partcollation", TEXT, true),
+            col("partexprs", TEXT, false),
         ],
     },
     SystemRelation {
@@ -501,6 +528,16 @@ pub const AUX_CATALOGS: &[AuxCatalog] = &[
         oid: PG_STATISTIC_RELATION,
         name: "pg_statistic",
         key_columns: &[0, 1, 2],
+    },
+    AuxCatalog {
+        oid: PG_INHERITS_RELATION,
+        name: "pg_inherits",
+        key_columns: &[0, 1],
+    },
+    AuxCatalog {
+        oid: PG_PARTITIONED_TABLE_RELATION,
+        name: "pg_partitioned_table",
+        key_columns: &[0],
     },
     AuxCatalog {
         oid: PG_COLLATION_RELATION,
@@ -1272,6 +1309,11 @@ impl CatalogRow {
                     char_datum(relation.persistence.code()),
                     Datum::Int2(natts),
                     acl_datum(&relation.acl),
+                    Datum::Bool(false),
+                    Datum::Bool(relation.is_partition()),
+                    relation.partition_bound.as_ref().map_or(Datum::Null, |bound| {
+                        text_datum(bound.render_display())
+                    }),
                 ]
             }
             Self::Attribute {
@@ -1481,6 +1523,12 @@ impl CatalogRow {
                 };
                 entry.persistence = persistence;
                 entry.acl = req_acl(values, 9, relation, "relacl")?;
+                // relhassubclass, relispartition and relpartbound are
+                // validated for shape only; inheritance links are rebuilt from
+                // pg_inherits and the relation metadata file.
+                let _ = req_bool(values, 10, relation, "relhassubclass")?;
+                let _ = req_bool(values, 11, relation, "relispartition")?;
+                let _ = values.get(12);
                 Ok(Self::Relation(entry))
             }
             PG_ATTRIBUTE_RELATION => {

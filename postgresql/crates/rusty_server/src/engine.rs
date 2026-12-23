@@ -78,7 +78,10 @@ const NEXT_XID_FILE: &str = "next_xid";
 /// Magic that starts the relation metadata file.
 const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
-const RELATIONS_VERSION: u32 = 1;
+///
+/// Version 2 adds inheritance and partition records; version 1 files are
+/// still read for compatibility.
+const RELATIONS_VERSION: u32 = 2;
 
 /// Per-session transaction state.
 #[derive(Clone, Debug, Default)]
@@ -290,6 +293,28 @@ impl Engine {
                         .add_attribute(relation.oid, attribute.clone())
                         .map_err(catalog_error)?;
                 }
+            }
+            // The system catalog rows do not carry the inheritance tree;
+            // restore it from the relation metadata file.
+            if !relation.parents.is_empty() {
+                catalog
+                    .set_relation_parents(relation.oid, relation.parents.clone())
+                    .map_err(catalog_error)?;
+            }
+            if relation.partition_bound.is_some() {
+                catalog
+                    .set_partition_bound(relation.oid, relation.partition_bound.clone())
+                    .map_err(catalog_error)?;
+            }
+            if relation.partition_key.is_some() {
+                catalog
+                    .set_partition_key(relation.oid, relation.partition_key.clone())
+                    .map_err(catalog_error)?;
+            }
+            // A partitioned table has no storage of its own; rows live in
+            // its partitions.
+            if relation.relkind == RelKind::PartitionedTable {
+                continue;
             }
             let method = AccessMethod::from_name(&relation.options.access_method);
             let storage = match method {
@@ -1698,51 +1723,168 @@ impl EngineInner {
             Err(_) => {}
         }
 
-        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
-        let mut relation =
-            Relation::new(oid, &name, namespace, RelKind::Table, BOOTSTRAP_SUPERUSER)
-                .map_err(catalog_error)?;
-        relation.options = method.catalog_options();
-        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        let mut parents: Vec<Oid> = Vec::new();
+        for parent_name in &create.inherits {
+            let parent = self.resolve_relation(parent_name)?.clone();
+            if parent.relkind != RelKind::Table && parent.relkind != RelKind::PartitionedTable {
+                return Err(DbError::new(
+                    "42809",
+                    format!("\"{}\" is not a table", parent.name),
+                ));
+            }
+            parents.push(parent.oid);
+        }
+        let partition_parent = match &create.partition_of {
+            Some(partition) => {
+                if !parents.is_empty() {
+                    return Err(DbError::new(
+                        "42601",
+                        "cannot use INHERITS with PARTITION OF",
+                    ));
+                }
+                let parent = self.resolve_relation(&partition.parent)?.clone();
+                if parent.partition_key.is_none() {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not partitioned", parent.name),
+                    ));
+                }
+                if parent.partition_bound.is_some() && parent.partition_key.is_none() {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not partitioned", parent.name),
+                    ));
+                }
+                Some((parent, partition))
+            }
+            None => None,
+        };
 
-        for (index, column) in create.columns.iter().enumerate() {
-            let type_oid = column_type_oid(&column.type_name.words)?;
-            let attnum = i16::try_from(index + 1).map_err(|_| {
-                DbError::new("54000", format!("relation \"{name}\" has too many columns"))
-            })?;
-            let mut attribute = Attribute::new(&column.name.value, Oid::new(type_oid), attnum)
-                .map_err(catalog_error)?;
-            for constraint in &column.constraints {
-                match &constraint.kind {
-                    ColumnConstraintKind::NotNull => attribute.not_null = true,
-                    ColumnConstraintKind::Null => {}
-                    other => {
-                        return Err(DbError::feature_not_supported(&format!(
-                            "column constraint {}",
-                            constraint_name(other)
-                        )));
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let relkind = if create.partition_by.is_some() {
+            RelKind::PartitionedTable
+        } else {
+            RelKind::Table
+        };
+        let mut relation = Relation::new(oid, &name, namespace, relkind, BOOTSTRAP_SUPERUSER)
+            .map_err(catalog_error)?;
+        relation.options = method.catalog_options();
+        let mut attributes: Vec<Attribute> = Vec::new();
+
+        if let Some((parent, _)) = &partition_parent {
+            if !create.columns.is_empty() {
+                return Err(DbError::new(
+                    "42601",
+                    "cannot add columns to a partition",
+                ));
+            }
+            for attribute in &parent.columns {
+                attributes.push(attribute.clone());
+            }
+            parents.push(parent.oid);
+        } else {
+            for parent_oid in &parents {
+                let parent = self
+                    .catalog
+                    .relation_by_oid(*parent_oid)
+                    .map_err(catalog_error)?;
+                for attribute in &parent.columns {
+                    match attributes
+                        .iter_mut()
+                        .find(|existing| existing.name == attribute.name)
+                    {
+                        Some(existing) => {
+                            if existing.type_oid != attribute.type_oid {
+                                return Err(DbError::new(
+                                    "42804",
+                                    format!("column \"{}\" has a type conflict", attribute.name),
+                                ));
+                            }
+                            existing.not_null |= attribute.not_null;
+                        }
+                        None => {
+                            let mut copy = attribute.clone();
+                            copy.attnum = next_attnum(&attributes);
+                            attributes.push(copy);
+                        }
                     }
                 }
             }
+            for column in &create.columns {
+                let type_oid = column_type_oid(&column.type_name.words)?;
+                if attributes
+                    .iter()
+                    .any(|existing| !existing.dropped && existing.name == column.name.value)
+                {
+                    return Err(DbError::new(
+                        "42701",
+                        format!(
+                            "column \"{}\" of relation \"{name}\" already exists",
+                            column.name.value
+                        ),
+                    ));
+                }
+                let attnum = next_attnum(&attributes);
+                let mut attribute =
+                    Attribute::new(&column.name.value, Oid::new(type_oid), attnum)
+                        .map_err(catalog_error)?;
+                for constraint in &column.constraints {
+                    match &constraint.kind {
+                        ColumnConstraintKind::NotNull => attribute.not_null = true,
+                        ColumnConstraintKind::Null => {}
+                        other => {
+                            return Err(DbError::feature_not_supported(&format!(
+                                "column constraint {}",
+                                constraint_name(other)
+                            )));
+                        }
+                    }
+                }
+                attributes.push(attribute);
+            }
+        }
+
+        if let Some((parent, partition)) = &partition_parent {
+            let key = parent
+                .partition_key
+                .clone()
+                .ok_or_else(|| DbError::new("42809", "parent is not partitioned"))?;
+            relation.partition_bound =
+                Some(parse_partition_bound(&partition.bound, &key, &attributes)?);
+            self.check_partition_overlap(parent.oid, oid, &name, relation.partition_bound.as_ref())?;
+        }
+        if let Some(partition_by) = &create.partition_by {
+            relation.partition_key = Some(parse_partition_key(partition_by, &attributes)?);
+        }
+        relation.parents = parents.clone();
+
+        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        for attribute in &attributes {
             self.catalog
-                .add_attribute(oid, attribute)
+                .add_attribute(oid, attribute.clone())
                 .map_err(catalog_error)?;
         }
 
-        let storage = match method {
-            AccessMethod::Heap => {
-                let path = relation_path(&self.data_dir, oid.value());
-                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
-            }
-            AccessMethod::Columnar => {
-                let path = columnar_path(&self.data_dir, oid.value());
-                TableStorage::Columnar(Box::new(
-                    ColumnarTable::create(&path, create.columns.len(), ColumnarOptions::default())
+        if relkind != RelKind::PartitionedTable {
+            let storage = match method {
+                AccessMethod::Heap => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                }
+                AccessMethod::Columnar => {
+                    let path = columnar_path(&self.data_dir, oid.value());
+                    TableStorage::Columnar(Box::new(
+                        ColumnarTable::create(
+                            &path,
+                            attributes.iter().filter(|a| !a.dropped).count(),
+                            ColumnarOptions::default(),
+                        )
                         .map_err(columnar_error)?,
-                ))
-            }
-        };
-        self.relations.insert(oid.value(), storage);
+                    ))
+                }
+            };
+            self.relations.insert(oid.value(), storage);
+        }
         self.persist_relations()?;
         self.write_relation_rows(oid, xid, command_id)?;
         if create.temporary {
@@ -3723,6 +3865,38 @@ impl EngineInner {
                 payload.push(u8::from(attribute.not_null));
                 put_str(&mut payload, &attribute.name);
             }
+            if !relation.parents.is_empty()
+                || relation.partition_bound.is_some()
+                || relation.partition_key.is_some()
+            {
+                payload.push(b'P');
+                put_u32(&mut payload, relation.oid.value());
+                put_u32(&mut payload, relation.parents.len() as u32);
+                for parent in &relation.parents {
+                    put_u32(&mut payload, parent.value());
+                }
+                match &relation.partition_key {
+                    Some(key) => {
+                        payload.push(key.strategy as u8);
+                        put_u32(&mut payload, key.columns.len() as u32);
+                        for column in &key.columns {
+                            payload.extend_from_slice(&column.attnum.to_le_bytes());
+                            match &column.expression {
+                                Some(expression) => {
+                                    payload.push(1);
+                                    put_str(&mut payload, expression);
+                                }
+                                None => payload.push(0),
+                            }
+                        }
+                    }
+                    None => payload.push(u8::MAX),
+                }
+                match &relation.partition_bound {
+                    Some(bound) => encode_partition_bound(&mut payload, bound),
+                    None => payload.push(0),
+                }
+            }
         }
         for index in self.indexes.values() {
             let entry = &index.entry;
@@ -4665,7 +4839,7 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
         return Err(corrupt_relations(path, "magic does not match"));
     }
     let version = u32::from_le_bytes(body[8..12].try_into().expect("four-byte slice"));
-    if version != RELATIONS_VERSION {
+    if version != 1 && version != RELATIONS_VERSION {
         return Err(corrupt_relations(
             path,
             &format!("unsupported version {version}"),
@@ -4752,6 +4926,50 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 }
                 indexes.push(entry);
             }
+            b'P' => {
+                let oid = reader.u32()?;
+                let relation = relations
+                    .get_mut(&oid)
+                    .ok_or_else(|| corrupt_relations(path, "inheritance precedes its relation"))?;
+                let parent_count = reader.u32()?;
+                let mut parents = Vec::with_capacity(parent_count as usize);
+                for _ in 0..parent_count {
+                    parents.push(Oid::new(reader.u32()?));
+                }
+                relation.parents = parents;
+                let strategy = reader.u8()?;
+                relation.partition_key = if strategy == u8::MAX {
+                    None
+                } else {
+                    let count = reader.u32()?;
+                    let mut columns = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        let attnum = reader.i16()?;
+                        let expression = if reader.u8()? != 0 {
+                            Some(reader.string()?)
+                        } else {
+                            None
+                        };
+                        columns.push(rusty_catalog::PartitionKeyColumn {
+                            attnum,
+                            expression,
+                        });
+                    }
+                    let strategy = match strategy {
+                        0 => rusty_catalog::PartitionStrategy::Range,
+                        1 => rusty_catalog::PartitionStrategy::List,
+                        2 => rusty_catalog::PartitionStrategy::Hash,
+                        other => {
+                            return Err(corrupt_relations(
+                                path,
+                                &format!("unknown partition strategy {other}"),
+                            ));
+                        }
+                    };
+                    Some(rusty_catalog::PartitionKey::new(strategy, columns))
+                };
+                relation.partition_bound = decode_partition_bound(&mut reader)?;
+            }
             other => {
                 return Err(corrupt_relations(
                     path,
@@ -4761,6 +4979,103 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
         }
     }
     Ok((relations.into_values().collect(), indexes))
+}
+
+fn encode_partition_bound(payload: &mut Vec<u8>, bound: &rusty_catalog::PartitionBound) {
+    use rusty_catalog::PartitionBound;
+    match bound {
+        PartitionBound::Range { from, to } => {
+            payload.push(1);
+            encode_bound_values(payload, from);
+            encode_bound_values(payload, to);
+        }
+        PartitionBound::List { values } => {
+            payload.push(2);
+            put_u32(payload, values.len() as u32);
+            for row in values {
+                encode_bound_values(payload, row);
+            }
+        }
+        PartitionBound::Hash { modulus, remainder } => {
+            payload.push(3);
+            put_u32(payload, *modulus);
+            put_u32(payload, *remainder);
+        }
+        PartitionBound::Default => payload.push(4),
+    }
+}
+
+fn encode_bound_values(payload: &mut Vec<u8>, values: &[rusty_catalog::PartitionBoundValue]) {
+    use rusty_catalog::PartitionBoundValue;
+    put_u32(payload, values.len() as u32);
+    for value in values {
+        match value {
+            PartitionBoundValue::MinValue => payload.push(0),
+            PartitionBoundValue::MaxValue => payload.push(1),
+            PartitionBoundValue::Null => payload.push(2),
+            PartitionBoundValue::Value(text) => {
+                payload.push(3);
+                put_str(payload, text);
+            }
+        }
+    }
+}
+
+fn decode_partition_bound(
+    reader: &mut RelationReader<'_>,
+) -> Result<Option<rusty_catalog::PartitionBound>, DbError> {
+    use rusty_catalog::PartitionBound;
+    let tag = reader.u8()?;
+    let bound = match tag {
+        0 => return Ok(None),
+        1 => PartitionBound::Range {
+            from: decode_bound_values(reader)?,
+            to: decode_bound_values(reader)?,
+        },
+        2 => {
+            let count = reader.u32()?;
+            let mut values = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                values.push(decode_bound_values(reader)?);
+            }
+            PartitionBound::List { values }
+        }
+        3 => PartitionBound::Hash {
+            modulus: reader.u32()?,
+            remainder: reader.u32()?,
+        },
+        4 => PartitionBound::Default,
+        other => {
+            return Err(DbError::new(
+                sqlstate::INTERNAL_ERROR,
+                format!("unknown partition bound tag {other}"),
+            ));
+        }
+    };
+    Ok(Some(bound))
+}
+
+fn decode_bound_values(
+    reader: &mut RelationReader<'_>,
+) -> Result<Vec<rusty_catalog::PartitionBoundValue>, DbError> {
+    use rusty_catalog::PartitionBoundValue;
+    let count = reader.u32()?;
+    let mut values = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        values.push(match reader.u8()? {
+            0 => PartitionBoundValue::MinValue,
+            1 => PartitionBoundValue::MaxValue,
+            2 => PartitionBoundValue::Null,
+            3 => PartitionBoundValue::Value(reader.string()?),
+            other => {
+                return Err(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    format!("unknown partition bound value tag {other}"),
+                ));
+            }
+        });
+    }
+    Ok(values)
 }
 
 struct RelationReader<'a> {
