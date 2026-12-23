@@ -1079,10 +1079,10 @@ fn error_position_for_missing_operand() {
 
 #[test]
 fn error_position_for_unexpected_keyword() {
-    let error = parse_sql("SELECT FROM t").expect_err("must fail");
+    let error = parse_sql("SELECT WHERE 1").expect_err("must fail");
     assert_eq!(error.position, 7);
-    assert_eq!(error.near, "FROM");
-    assert_eq!(error.to_string(), r#"syntax error at or near "FROM""#);
+    assert_eq!(error.near, "WHERE");
+    assert_eq!(error.to_string(), r#"syntax error at or near "WHERE""#);
 }
 
 #[test]

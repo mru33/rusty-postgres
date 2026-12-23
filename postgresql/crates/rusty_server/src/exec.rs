@@ -82,7 +82,7 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
         ExprKind::Parameter(index) => Err(DbError::feature_not_supported(&format!(
             "query parameter ${index}"
         ))),
-        ExprKind::Unary { op, expr } => eval_unary(*op, eval_expr(state, expr)?),
+        ExprKind::Unary { op, expr } => eval_unary(op.clone(), eval_expr(state, expr)?),
         ExprKind::Binary { op, left, right } => {
             let left = eval_expr(state, left)?;
             let right = eval_expr(state, right)?;
@@ -226,6 +226,7 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value, DbError> {
             Datum::Bool(flag) => Ok(Value::from_datum(Datum::Bool(!flag))),
             _ => Err(operator_error("NOT", &value)),
         },
+        UnaryOp::Other(op) => Err(operator_error(&op, &value)),
     }
 }
 

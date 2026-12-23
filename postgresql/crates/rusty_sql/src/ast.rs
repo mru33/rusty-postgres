@@ -207,6 +207,24 @@ pub enum Statement {
     AlterSystem(AlterSystemStmt),
     /// A `COMMENT ON`.
     Comment(CommentStmt),
+    /// A `GRANT` or `REVOKE`.
+    Grant(GrantStmt),
+    /// A `DECLARE` cursor.
+    Declare(DeclareStmt),
+    /// A `FETCH`, `MOVE` or `CLOSE` cursor command.
+    Cursor(CursorStmt),
+    /// A `DO` anonymous code block.
+    Do(DoStmt),
+    /// A `CREATE DATABASE`.
+    CreateDatabase(CreateDatabaseStmt),
+    /// A `CREATE TABLESPACE`.
+    CreateTablespace(CreateTablespaceStmt),
+    /// A `CREATE FOREIGN DATA WRAPPER`.
+    CreateForeignDataWrapper(CreateForeignDataWrapperStmt),
+    /// A `CALL` of a procedure.
+    Call(CallStmt),
+    /// A utility statement whose payload is not modelled.
+    Utility(UtilityStmt),
     /// An error node produced during recovery, covering the failed statement.
     Error(Span),
     /// An empty statement, produced by a stray `;`.
@@ -285,6 +303,15 @@ impl Statement {
             Self::AlterEventTrigger(stmt) => stmt.span,
             Self::AlterSystem(stmt) => stmt.span,
             Self::Comment(stmt) => stmt.span,
+            Self::Grant(stmt) => stmt.span,
+            Self::Declare(stmt) => stmt.span,
+            Self::Cursor(stmt) => stmt.span,
+            Self::Do(stmt) => stmt.span,
+            Self::CreateDatabase(stmt) => stmt.span,
+            Self::CreateTablespace(stmt) => stmt.span,
+            Self::CreateForeignDataWrapper(stmt) => stmt.span,
+            Self::Call(stmt) => stmt.span,
+            Self::Utility(stmt) => stmt.span,
             Self::Error(span) => *span,
             Self::Empty(span) => *span,
         }
@@ -336,6 +363,13 @@ pub enum SelectBody {
     SetOp(Box<SetOperation>),
     /// A parenthesized query, preserving its own `ORDER BY`/`LIMIT`.
     Nested(Box<SelectStmt>),
+    /// A `VALUES (...), (...)` list.
+    Values {
+        /// One entry per parenthesized row.
+        rows: Vec<Vec<Expr>>,
+        /// Source span.
+        span: Span,
+    },
 }
 
 impl SelectBody {
@@ -346,6 +380,7 @@ impl SelectBody {
             Self::Simple(select) => select.span,
             Self::SetOp(op) => op.span,
             Self::Nested(query) => query.span,
+            Self::Values { span, .. } => *span,
         }
     }
 }
@@ -562,6 +597,17 @@ pub enum FromRelation {
         /// Optional alias.
         alias: Option<Alias>,
     },
+    /// A set-returning function call such as `generate_series(1, 10) AS g(i)`.
+    Function {
+        /// The function call expression.
+        call: Expr,
+        /// Whether `WITH ORDINALITY` was written.
+        with_ordinality: bool,
+        /// Whether `LATERAL` was written.
+        lateral: bool,
+        /// Optional alias.
+        alias: Option<Alias>,
+    },
 }
 
 impl FromRelation {
@@ -571,6 +617,7 @@ impl FromRelation {
         match self {
             Self::Table { name, .. } => name.span,
             Self::Subquery { query, .. } => query.span,
+            Self::Function { call, .. } => call.span,
         }
     }
 }
@@ -865,6 +912,23 @@ pub struct CreateTableStmt {
     pub of_type: Option<TypeName>,
     /// `PARTITION OF parent ...` for a partition.
     pub partition_of: Option<PartitionOf>,
+    /// `INHERITS (parent, ...)`.
+    pub inherits: Vec<ObjectName>,
+    /// `LIKE source [INCLUDING ...]` clauses.
+    pub like: Vec<TableLikeClause>,
+    /// `ON COMMIT` action.
+    pub on_commit: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One `LIKE source [INCLUDING ...]` clause of `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableLikeClause {
+    /// The table copied from.
+    pub source: ObjectName,
+    /// `INCLUDING`/`EXCLUDING` option names, upper-cased.
+    pub options: Vec<String>,
     /// Source span.
     pub span: Span,
 }
@@ -1030,6 +1094,18 @@ pub enum ColumnConstraintKind {
     References(Reference),
     /// `COLLATE name`
     Collate(ObjectName),
+    /// `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`
+    Identity {
+        /// Whether `ALWAYS` was written (otherwise `BY DEFAULT`).
+        always: bool,
+    },
+    /// `GENERATED ALWAYS AS (expression) STORED|VIRTUAL`
+    Generated {
+        /// The generation expression.
+        expr: Expr,
+        /// Whether the value is `STORED` (otherwise `VIRTUAL`).
+        stored: bool,
+    },
 }
 
 /// A foreign-key reference.
@@ -1100,12 +1176,22 @@ pub struct CreateIndexStmt {
     pub if_not_exists: bool,
     /// Optional index name.
     pub name: Option<ObjectName>,
+    /// Whether `ONLY` was written before the table.
+    pub only: bool,
     /// The indexed table.
     pub table: ObjectName,
     /// Optional access method from `USING`.
     pub method: Option<Ident>,
     /// The indexed expressions.
     pub columns: Vec<IndexColumn>,
+    /// `INCLUDE (...)` columns.
+    pub include: Vec<Ident>,
+    /// `WITH (...)` storage parameters.
+    pub storage_parameters: Vec<StorageParameter>,
+    /// Optional `TABLESPACE`.
+    pub tablespace: Option<ObjectName>,
+    /// Whether `NULLS NOT DISTINCT` was written.
+    pub nulls_not_distinct: bool,
     /// Optional partial-index predicate.
     pub where_clause: Option<Expr>,
     /// Source span.
@@ -1119,6 +1205,10 @@ pub struct IndexColumn {
     pub expr: Expr,
     /// Optional `COLLATE`.
     pub collate: Option<ObjectName>,
+    /// Optional operator class.
+    pub opclass: Option<ObjectName>,
+    /// Parenthesized operator-class options.
+    pub opclass_options: Vec<StorageParameter>,
     /// Optional sort direction.
     pub order: Option<SortOrder>,
     /// Optional null ordering.
@@ -1214,6 +1304,8 @@ pub enum DropObjectType {
 /// An `ALTER TABLE` statement (a stub covering common actions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterTableStmt {
+    /// The altered object kind (`TABLE`, `INDEX`, `VIEW`, ...).
+    pub object_kind: String,
     /// Whether `IF EXISTS` was written.
     pub if_exists: bool,
     /// Whether `ONLY` was written.
@@ -1308,6 +1400,78 @@ pub enum AlterTableAction {
         /// Whether `FINALIZE` was written.
         finalize: bool,
     },
+    /// `DROP CONSTRAINT name [CASCADE]`
+    DropConstraint {
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+        /// Constraint name.
+        name: Ident,
+        /// Whether `CASCADE` was written.
+        cascade: bool,
+    },
+    /// `SET (name = value, ...)`
+    SetStorageParameters(Vec<StorageParameter>),
+    /// `CLUSTER ON index`
+    ClusterOn(Ident),
+    /// `SET WITHOUT CLUSTER`
+    SetWithoutCluster,
+    /// `REPLICA IDENTITY kind [USING INDEX index]`
+    ReplicaIdentity {
+        /// `DEFAULT`, `NOTHING`, `FULL` or `USING INDEX`.
+        kind: String,
+        /// Index name for `USING INDEX`.
+        index: Option<ObjectName>,
+    },
+    /// `INHERIT parent`
+    Inherit(ObjectName),
+    /// `NO INHERIT parent`
+    NoInherit(ObjectName),
+    /// `ALTER [COLUMN] name SET STATISTICS value`
+    SetStatistics {
+        /// Column name.
+        column: Ident,
+        /// New statistics target.
+        value: Expr,
+    },
+    /// `ALTER [COLUMN] name SET STORAGE value`
+    SetStorage {
+        /// Column name.
+        column: Ident,
+        /// Storage mode.
+        value: String,
+    },
+    /// `ALTER [COLUMN] name SET COMPRESSION value`
+    SetCompression {
+        /// Column name.
+        column: Ident,
+        /// Compression method.
+        value: String,
+    },
+    /// `ALTER [COLUMN] name ADD GENERATED ... AS IDENTITY`
+    AddIdentity {
+        /// Column name.
+        column: Ident,
+        /// Whether `ALWAYS` was written.
+        always: bool,
+    },
+    /// `ALTER CONSTRAINT name [ENFORCED|DEFERRABLE|...]`
+    AlterConstraint {
+        /// Constraint name.
+        name: Ident,
+        /// The attribute words as written.
+        attributes: String,
+    },
+    /// `RENAME CONSTRAINT old TO new`
+    RenameConstraint {
+        /// Old name.
+        old: Ident,
+        /// New name.
+        new: Ident,
+    },
+    /// `SET LOGGED` / `SET UNLOGGED`
+    SetLogged(bool),
+    /// `SET TABLESPACE name`
+    SetTablespace(ObjectName),
 }
 
 /// A `TRUNCATE` statement.
@@ -1471,6 +1635,10 @@ pub struct CreateTypeStmt {
     pub name: ObjectName,
     /// The enum labels.
     pub labels: Vec<String>,
+    /// Composite attributes from `AS (...)`.
+    pub attributes: Vec<ColumnDef>,
+    /// Raw type options from `AS RANGE (...)` or the base-type form.
+    pub options: Vec<StorageParameter>,
     /// Source span.
     pub span: Span,
 }
@@ -1480,6 +1648,8 @@ pub struct CreateTypeStmt {
 pub struct CreateFunctionStmt {
     /// Whether `OR REPLACE` was written.
     pub or_replace: bool,
+    /// Whether this was `CREATE PROCEDURE`.
+    pub is_procedure: bool,
     /// Function name.
     pub name: ObjectName,
     /// The parameters.
@@ -2094,6 +2264,27 @@ pub enum AlterTypeAction {
         /// New name.
         new: Ident,
     },
+    /// `ADD ATTRIBUTE name type`
+    AddAttribute {
+        /// Attribute name.
+        name: Ident,
+        /// Attribute type.
+        type_name: TypeName,
+    },
+    /// `DROP ATTRIBUTE [IF EXISTS] name`
+    DropAttribute {
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+        /// Attribute name.
+        name: Ident,
+    },
+    /// `RENAME VALUE 'old' TO 'new'`
+    RenameValue {
+        /// Old label.
+        old: String,
+        /// New label.
+        new: String,
+    },
     /// `SET SCHEMA name`
     SetSchema(Ident),
     /// `OWNER TO role`
@@ -2553,6 +2744,8 @@ pub enum SetValue {
     FromCurrent,
     /// One or more expressions.
     Values(Vec<Expr>),
+    /// `RESET name` (the inverse of `SET`).
+    Reset,
 }
 
 /// A `SHOW` statement.
@@ -2771,6 +2964,159 @@ pub struct CommentStmt {
     pub span: Span,
 }
 
+/// A `GRANT` or `REVOKE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantStmt {
+    /// Whether this is `GRANT` (`true`) or `REVOKE` (`false`).
+    pub is_grant: bool,
+    /// Whether `GRANT OPTION FOR` was written on a `REVOKE`.
+    pub grant_option_for: bool,
+    /// The privileges granted or revoked.
+    pub privileges: Vec<Privilege>,
+    /// The object type words (`TABLE`, `SCHEMA`, `FUNCTION`, ...), or `None`
+    /// for a role grant.
+    pub object_type: Option<String>,
+    /// The objects the privileges apply to.
+    pub objects: Vec<GrantObject>,
+    /// Schemas named by `ALL ... IN SCHEMA`.
+    pub all_in_schema: Vec<ObjectName>,
+    /// Roles receiving or losing the privileges.
+    pub grantees: Vec<Ident>,
+    /// Whether `WITH GRANT OPTION` was written.
+    pub with_grant_option: bool,
+    /// Whether `WITH ADMIN OPTION` was written.
+    pub admin_option: bool,
+    /// `GRANTED BY role`.
+    pub granted_by: Option<Ident>,
+    /// `Some(true)` for `CASCADE`, `Some(false)` for `RESTRICT`.
+    pub cascade: Option<bool>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `DECLARE` cursor statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclareStmt {
+    /// Cursor name.
+    pub name: Ident,
+    /// Cursor options in source order (`SCROLL`, `WITH HOLD`, ...).
+    pub options: Vec<String>,
+    /// The query the cursor runs.
+    pub query: Box<SelectStmt>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `FETCH`, `MOVE` or `CLOSE` cursor command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorStmt {
+    /// `FETCH`, `MOVE` or `CLOSE`.
+    pub command: String,
+    /// Optional direction and count, kept as written.
+    pub direction: Option<String>,
+    /// Cursor name; `None` for `CLOSE ALL`.
+    pub name: Option<Ident>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `DO` anonymous code block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoStmt {
+    /// The code body.
+    pub code: String,
+    /// Optional `LANGUAGE`.
+    pub language: Option<Ident>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE DATABASE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateDatabaseStmt {
+    /// Database name.
+    pub name: Ident,
+    /// Raw `name [=] value` options.
+    pub options: Vec<StorageParameter>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE TABLESPACE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTablespaceStmt {
+    /// Tablespace name.
+    pub name: Ident,
+    /// `OWNER role`.
+    pub owner: Option<Ident>,
+    /// `LOCATION 'path'`.
+    pub location: Option<String>,
+    /// `WITH (...)` options.
+    pub options: Vec<StorageParameter>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE FOREIGN DATA WRAPPER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateForeignDataWrapperStmt {
+    /// Wrapper name.
+    pub name: Ident,
+    /// `HANDLER function`.
+    pub handler: Option<ObjectName>,
+    /// `VALIDATOR function`.
+    pub validator: Option<ObjectName>,
+    /// `OPTIONS (...)`.
+    pub options: Vec<StorageParameter>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CALL` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallStmt {
+    /// Procedure name.
+    pub name: ObjectName,
+    /// Arguments.
+    pub args: Vec<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A utility statement kept as source text because its payload is not
+/// modelled by the AST.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UtilityStmt {
+    /// Upper-case statement name, such as `CHECKPOINT` or `REINDEX`.
+    pub kind: String,
+    /// The original statement text.
+    pub text: String,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One privilege in a [`GrantStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Privilege {
+    /// Upper-cased privilege name, possibly multiple words.
+    pub name: String,
+    /// Optional column list.
+    pub columns: Vec<Ident>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One object named by a [`GrantStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantObject {
+    /// Object name.
+    pub name: ObjectName,
+    /// Function-style argument types, when parentheses were written.
+    pub arguments: Option<Vec<TypeName>>,
+    /// Source span.
+    pub span: Span,
+}
+
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
@@ -2904,6 +3250,13 @@ pub enum ExprKind {
         expr: Box<Expr>,
         /// The field name.
         field: Ident,
+    },
+    /// `expr COLLATE name`
+    Collate {
+        /// The collated expression.
+        expr: Box<Expr>,
+        /// The collation name.
+        collation: ObjectName,
     },
     /// A function call.
     Function(FunctionCall),
@@ -3102,7 +3455,7 @@ pub enum Literal {
 }
 
 /// A prefix operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnaryOp {
     /// Unary `+`
     Plus,
@@ -3110,6 +3463,8 @@ pub enum UnaryOp {
     Minus,
     /// `NOT`
     Not,
+    /// Any other prefix operator, such as `@` or `~`.
+    Other(String),
 }
 
 /// An infix operator.

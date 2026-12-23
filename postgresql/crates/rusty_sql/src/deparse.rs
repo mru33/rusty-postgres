@@ -433,6 +433,11 @@ impl Deparser {
                     self.push_char('-');
                     self.expr(expr);
                 }
+                UnaryOp::Other(op) => {
+                    self.push(op);
+                    self.space();
+                    self.expr(expr);
+                }
             },
             ExprKind::Binary { op, left, right } => {
                 self.expr(left);
@@ -600,6 +605,13 @@ impl Deparser {
                     }
                 }
                 self.push_char(']');
+            }
+            ExprKind::Collate { expr, collation } => {
+                self.expr(expr);
+                self.space();
+                self.kw("COLLATE");
+                self.space();
+                self.object_name(collation);
             }
             ExprKind::FieldAccess { expr, field } => {
                 self.expr(expr);
@@ -1225,6 +1237,18 @@ impl Deparser {
                 }
                 self.select_body(&op.right, pretty);
             }
+            SelectBody::Values { rows, .. } => {
+                self.kw("VALUES");
+                self.space();
+                for (index, row) in rows.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.push_char('(');
+                    self.expr_list(row);
+                    self.push_char(')');
+                }
+            }
             SelectBody::Nested(query) => {
                 self.push_char('(');
                 self.select_stmt_inner(query, false);
@@ -1486,6 +1510,28 @@ impl Deparser {
                     self.alias(alias);
                 }
             }
+            FromRelation::Function {
+                call,
+                with_ordinality,
+                lateral,
+                alias,
+            } => {
+                if *lateral {
+                    self.kw("LATERAL");
+                    self.space();
+                }
+                self.expr(call);
+                if *with_ordinality {
+                    self.space();
+                    self.kw("WITH");
+                    self.space();
+                    self.kw("ORDINALITY");
+                }
+                if let Some(alias) = alias {
+                    self.space();
+                    self.alias(alias);
+                }
+            }
         }
     }
 
@@ -1628,6 +1674,17 @@ impl Deparser {
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
+            Statement::Grant(grant) => self.grant_stmt(grant),
+            Statement::Declare(declare) => self.declare_stmt(declare),
+            Statement::Cursor(cursor) => self.cursor_stmt(cursor),
+            Statement::Do(do_stmt) => self.do_stmt(do_stmt),
+            Statement::Call(call) => self.call_stmt(call),
+            Statement::Utility(utility) => self.push(&utility.text),
+            Statement::CreateDatabase(create) => self.create_database_stmt(create),
+            Statement::CreateTablespace(create) => self.create_tablespace_stmt(create),
+            Statement::CreateForeignDataWrapper(create) => {
+                self.create_foreign_data_wrapper_stmt(create);
+            }
             Statement::Merge(merge) => self.merge_stmt(merge),
             Statement::CreateSequence(create) => self.create_sequence_stmt(create),
             Statement::CreateView(create) => self.create_view_stmt(create),
@@ -2068,6 +2125,34 @@ impl Deparser {
                 self.space();
                 self.object_name(name);
             }
+            ColumnConstraintKind::Identity { always } => {
+                self.kw("GENERATED");
+                self.space();
+                if *always {
+                    self.kw("ALWAYS");
+                } else {
+                    self.kw("BY");
+                    self.space();
+                    self.kw("DEFAULT");
+                }
+                self.space();
+                self.kw("AS");
+                self.space();
+                self.kw("IDENTITY");
+            }
+            ColumnConstraintKind::Generated { expr, stored } => {
+                self.kw("GENERATED");
+                self.space();
+                self.kw("ALWAYS");
+                self.space();
+                self.kw("AS");
+                self.space();
+                self.push_char('(');
+                self.expr(expr);
+                self.push_char(')');
+                self.space();
+                self.kw(if *stored { "STORED" } else { "VIRTUAL" });
+            }
         }
     }
 
@@ -2362,19 +2447,47 @@ impl Deparser {
         self.kw("TYPE");
         self.space();
         self.object_name(&create.name);
-        self.space();
-        self.kw("AS");
-        self.space();
-        self.kw("ENUM");
-        self.space();
-        self.push_char('(');
-        for (index, label) in create.labels.iter().enumerate() {
-            if index > 0 {
-                self.push(", ");
+        if !create.labels.is_empty() {
+            self.space();
+            self.kw("AS");
+            self.space();
+            self.kw("ENUM");
+            self.space();
+            self.push_char('(');
+            for (index, label) in create.labels.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.string_literal(label);
             }
-            self.string_literal(label);
+            self.push_char(')');
+        } else if !create.attributes.is_empty() {
+            self.space();
+            self.kw("AS");
+            self.space();
+            self.push_char('(');
+            for (index, attribute) in create.attributes.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.column_def(attribute);
+            }
+            self.push_char(')');
+        } else if !create.options.is_empty() {
+            self.space();
+            self.push_char('(');
+            for (index, option) in create.options.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.ident(&option.name);
+                self.space();
+                self.push_char('=');
+                self.space();
+                self.loose_value(&option.value);
+            }
+            self.push_char(')');
         }
-        self.push_char(')');
     }
 
     fn create_function_stmt(&mut self, create: &CreateFunctionStmt) {
@@ -2386,7 +2499,11 @@ impl Deparser {
             self.kw("REPLACE");
             self.space();
         }
-        self.kw("FUNCTION");
+        self.kw(if create.is_procedure {
+            "PROCEDURE"
+        } else {
+            "FUNCTION"
+        });
         self.space();
         self.word_object_name(&create.name);
         self.push_char('(');
@@ -3418,6 +3535,39 @@ impl Deparser {
                 self.space();
                 self.type_name(type_name);
             }
+            AlterTypeAction::AddAttribute { name, type_name } => {
+                self.kw("ADD");
+                self.space();
+                self.kw("ATTRIBUTE");
+                self.space();
+                self.ident(name);
+                self.space();
+                self.type_name(type_name);
+            }
+            AlterTypeAction::DropAttribute { if_exists, name } => {
+                self.kw("DROP");
+                self.space();
+                self.kw("ATTRIBUTE");
+                self.space();
+                if *if_exists {
+                    self.kw("IF");
+                    self.space();
+                    self.kw("EXISTS");
+                    self.space();
+                }
+                self.ident(name);
+            }
+            AlterTypeAction::RenameValue { old, new } => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("VALUE");
+                self.space();
+                self.string_literal(old);
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.string_literal(new);
+            }
             AlterTypeAction::RenameTo(name) => {
                 self.kw("RENAME");
                 self.space();
@@ -4259,6 +4409,19 @@ impl Deparser {
                 first = false;
                 self.table_constraint(constraint);
             }
+            for like in &create.like {
+                if !first {
+                    self.push(", ");
+                }
+                first = false;
+                self.kw("LIKE");
+                self.space();
+                self.object_name(&like.source);
+                for option in &like.options {
+                    self.space();
+                    self.push(option);
+                }
+            }
             self.push_char(')');
         }
         if let Some(using) = &create.using {
@@ -4305,6 +4468,27 @@ impl Deparser {
             self.push_char('(');
             self.expr_list(&partition.columns);
             self.push_char(')');
+        }
+        if !create.inherits.is_empty() {
+            self.space();
+            self.kw("INHERITS");
+            self.space();
+            self.push_char('(');
+            for (index, parent) in create.inherits.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.object_name(parent);
+            }
+            self.push_char(')');
+        }
+        if let Some(on_commit) = &create.on_commit {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("COMMIT");
+            self.space();
+            self.push(on_commit);
         }
     }
 
@@ -4374,6 +4558,10 @@ impl Deparser {
         }
         self.kw("ON");
         self.space();
+        if create.only {
+            self.kw("ONLY");
+            self.space();
+        }
         self.object_name(&create.table);
         if let Some(method) = &create.method {
             self.space();
@@ -4394,6 +4582,24 @@ impl Deparser {
                 self.space();
                 self.object_name(collate);
             }
+            if let Some(opclass) = &column.opclass {
+                self.space();
+                self.object_name(opclass);
+                if !column.opclass_options.is_empty() {
+                    self.push_char('(');
+                    for (option_index, option) in column.opclass_options.iter().enumerate() {
+                        if option_index > 0 {
+                            self.push(", ");
+                        }
+                        self.ident(&option.name);
+                        self.space();
+                        self.push_char('=');
+                        self.space();
+                        self.loose_value(&option.value);
+                    }
+                    self.push_char(')');
+                }
+            }
             if let Some(order) = column.order {
                 self.space();
                 match order {
@@ -4412,6 +4618,45 @@ impl Deparser {
             }
         }
         self.push_char(')');
+        if !create.include.is_empty() {
+            self.space();
+            self.kw("INCLUDE");
+            self.space();
+            self.push_char('(');
+            self.ident_list(&create.include);
+            self.push_char(')');
+        }
+        if create.nulls_not_distinct {
+            self.space();
+            self.kw("NULLS");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("DISTINCT");
+        }
+        if !create.storage_parameters.is_empty() {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.push_char('(');
+            for (index, parameter) in create.storage_parameters.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.ident(&parameter.name);
+                self.space();
+                self.push_char('=');
+                self.space();
+                self.loose_value(&parameter.value);
+            }
+            self.push_char(')');
+        }
+        if let Some(tablespace) = &create.tablespace {
+            self.space();
+            self.kw("TABLESPACE");
+            self.space();
+            self.object_name(tablespace);
+        }
         if let Some(where_clause) = &create.where_clause {
             self.space();
             self.kw("WHERE");
@@ -4521,7 +4766,7 @@ impl Deparser {
     fn alter_table_stmt(&mut self, alter: &AlterTableStmt) {
         self.kw("ALTER");
         self.space();
-        self.kw("TABLE");
+        self.push(&alter.object_kind);
         self.space();
         if alter.if_exists {
             self.kw("IF");
@@ -4687,7 +4932,9 @@ impl Deparser {
                     self.object_name(partition);
                     self.space();
                     if *bound == PartitionBound::Default {
-                        self.kw("DEFAULT");
+                        if alter.object_kind == "TABLE" {
+                            self.kw("DEFAULT");
+                        }
                     } else {
                         self.kw("FOR");
                         self.space();
@@ -4714,6 +4961,176 @@ impl Deparser {
                         self.space();
                         self.kw("FINALIZE");
                     }
+                }
+                AlterTableAction::DropConstraint {
+                    if_exists,
+                    name,
+                    cascade,
+                } => {
+                    self.kw("DROP");
+                    self.space();
+                    self.kw("CONSTRAINT");
+                    self.space();
+                    if *if_exists {
+                        self.kw("IF");
+                        self.space();
+                        self.kw("EXISTS");
+                        self.space();
+                    }
+                    self.ident(name);
+                    if *cascade {
+                        self.space();
+                        self.kw("CASCADE");
+                    }
+                }
+                AlterTableAction::SetStorageParameters(parameters) => {
+                    self.kw("SET");
+                    self.space();
+                    self.push_char('(');
+                    for (parameter_index, parameter) in parameters.iter().enumerate() {
+                        if parameter_index > 0 {
+                            self.push(", ");
+                        }
+                        self.ident(&parameter.name);
+                        self.space();
+                        self.push_char('=');
+                        self.space();
+                        self.loose_value(&parameter.value);
+                    }
+                    self.push_char(')');
+                }
+                AlterTableAction::ClusterOn(index) => {
+                    self.kw("CLUSTER");
+                    self.space();
+                    self.kw("ON");
+                    self.space();
+                    self.ident(index);
+                }
+                AlterTableAction::SetWithoutCluster => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw("WITHOUT");
+                    self.space();
+                    self.kw("CLUSTER");
+                }
+                AlterTableAction::ReplicaIdentity { kind, index } => {
+                    self.kw("REPLICA");
+                    self.space();
+                    self.kw("IDENTITY");
+                    self.space();
+                    self.push(kind);
+                    if let Some(index) = index {
+                        self.space();
+                        self.object_name(index);
+                    }
+                }
+                AlterTableAction::Inherit(parent) => {
+                    self.kw("INHERIT");
+                    self.space();
+                    self.object_name(parent);
+                }
+                AlterTableAction::NoInherit(parent) => {
+                    self.kw("NO");
+                    self.space();
+                    self.kw("INHERIT");
+                    self.space();
+                    self.object_name(parent);
+                }
+                AlterTableAction::SetStatistics { column, value } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("SET");
+                    self.space();
+                    self.kw("STATISTICS");
+                    self.space();
+                    self.expr(value);
+                }
+                AlterTableAction::SetStorage { column, value } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("SET");
+                    self.space();
+                    self.kw("STORAGE");
+                    self.space();
+                    self.push(value);
+                }
+                AlterTableAction::SetCompression { column, value } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("SET");
+                    self.space();
+                    self.kw("COMPRESSION");
+                    self.space();
+                    self.push(value);
+                }
+                AlterTableAction::AddIdentity { column, always } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("ADD");
+                    self.space();
+                    self.kw("GENERATED");
+                    self.space();
+                    if *always {
+                        self.kw("ALWAYS");
+                    } else {
+                        self.kw("BY");
+                        self.space();
+                        self.kw("DEFAULT");
+                    }
+                    self.space();
+                    self.kw("AS");
+                    self.space();
+                    self.kw("IDENTITY");
+                }
+                AlterTableAction::AlterConstraint { name, attributes } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("CONSTRAINT");
+                    self.space();
+                    self.ident(name);
+                    if !attributes.is_empty() {
+                        self.space();
+                        self.push(attributes);
+                    }
+                }
+                AlterTableAction::RenameConstraint { old, new } => {
+                    self.kw("RENAME");
+                    self.space();
+                    self.kw("CONSTRAINT");
+                    self.space();
+                    self.ident(old);
+                    self.space();
+                    self.kw("TO");
+                    self.space();
+                    self.ident(new);
+                }
+                AlterTableAction::SetLogged(logged) => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw(if *logged { "LOGGED" } else { "UNLOGGED" });
+                }
+                AlterTableAction::SetTablespace(tablespace) => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw("TABLESPACE");
+                    self.space();
+                    self.object_name(tablespace);
                 }
             }
         }
@@ -4833,11 +5250,33 @@ impl Deparser {
     }
 
     fn set_stmt(&mut self, set: &SetStmt) {
+        if set.value == SetValue::Reset {
+            self.kw("RESET");
+            self.space();
+            self.spaced_word_name(&set.name);
+            return;
+        }
         self.kw("SET");
         self.space();
         if set.local {
             self.kw("LOCAL");
             self.space();
+        }
+        let is_role = set.name.parts.len() == 1 && set.name.parts[0].value == "role";
+        let is_session_authorization = set.name.parts.len() == 2
+            && set.name.parts[0].value == "session"
+            && set.name.parts[1].value == "authorization";
+        if is_role || is_session_authorization {
+            if is_role {
+                self.kw("ROLE");
+            } else {
+                self.kw("SESSION");
+                self.space();
+                self.kw("AUTHORIZATION");
+            }
+            self.space();
+            self.set_value(&set.value);
+            return;
         }
         self.spaced_word_name(&set.name);
         self.space();
@@ -4862,6 +5301,7 @@ impl Deparser {
                     self.loose_value(value);
                 }
             }
+            SetValue::Reset => self.kw("DEFAULT"),
         }
     }
 
@@ -5129,6 +5569,249 @@ impl Deparser {
         match &comment.comment {
             Some(text) => self.string_literal(text),
             None => self.kw("NULL"),
+        }
+    }
+
+    fn declare_stmt(&mut self, declare: &DeclareStmt) {
+        self.kw("DECLARE");
+        self.space();
+        self.ident(&declare.name);
+        for option in &declare.options {
+            self.space();
+            self.push(option);
+        }
+        self.space();
+        self.kw("CURSOR");
+        self.space();
+        self.kw("FOR");
+        self.space();
+        self.select_stmt(&declare.query);
+    }
+
+    fn cursor_stmt(&mut self, cursor: &CursorStmt) {
+        self.push(&cursor.command);
+        if let Some(direction) = &cursor.direction {
+            self.space();
+            self.push(direction);
+        }
+        self.space();
+        match &cursor.name {
+            Some(name) => self.ident(name),
+            None => self.kw("ALL"),
+        }
+    }
+
+    fn do_stmt(&mut self, do_stmt: &DoStmt) {
+        self.kw("DO");
+        self.space();
+        self.string_literal(&do_stmt.code);
+        if let Some(language) = &do_stmt.language {
+            self.space();
+            self.kw("LANGUAGE");
+            self.space();
+            self.ident(language);
+        }
+    }
+
+    fn call_stmt(&mut self, call: &CallStmt) {
+        self.kw("CALL");
+        self.space();
+        self.word_object_name(&call.name);
+        self.push_char('(');
+        self.expr_list(&call.args);
+        self.push_char(')');
+    }
+
+    fn create_database_stmt(&mut self, create: &CreateDatabaseStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("DATABASE");
+        self.space();
+        self.ident(&create.name);
+        for option in &create.options {
+            self.space();
+            self.ident(&option.name);
+            if !matches!(option.value.kind, ExprKind::Default) {
+                self.space();
+                self.loose_value(&option.value);
+            }
+        }
+    }
+
+    fn create_tablespace_stmt(&mut self, create: &CreateTablespaceStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("TABLESPACE");
+        self.space();
+        self.ident(&create.name);
+        if let Some(owner) = &create.owner {
+            self.space();
+            self.kw("OWNER");
+            self.space();
+            self.ident(owner);
+        }
+        if let Some(location) = &create.location {
+            self.space();
+            self.kw("LOCATION");
+            self.space();
+            self.string_literal(location);
+        }
+        if !create.options.is_empty() {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.push_char('(');
+            for (index, option) in create.options.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.ident(&option.name);
+                self.space();
+                self.push_char('=');
+                self.space();
+                self.loose_value(&option.value);
+            }
+            self.push_char(')');
+        }
+    }
+
+    fn create_foreign_data_wrapper_stmt(&mut self, create: &CreateForeignDataWrapperStmt) {
+        self.kw("CREATE");
+        self.space();
+        self.kw("FOREIGN");
+        self.space();
+        self.kw("DATA");
+        self.space();
+        self.kw("WRAPPER");
+        self.space();
+        self.ident(&create.name);
+        if let Some(handler) = &create.handler {
+            self.space();
+            self.kw("HANDLER");
+            self.space();
+            self.object_name(handler);
+        }
+        if let Some(validator) = &create.validator {
+            self.space();
+            self.kw("VALIDATOR");
+            self.space();
+            self.object_name(validator);
+        }
+        if !create.options.is_empty() {
+            self.space();
+            self.kw("OPTIONS");
+            self.space();
+            self.push_char('(');
+            for (index, option) in create.options.iter().enumerate() {
+                if index > 0 {
+                    self.push(", ");
+                }
+                self.ident(&option.name);
+                self.space();
+                self.loose_value(&option.value);
+            }
+            self.push_char(')');
+        }
+    }
+
+    fn grant_stmt(&mut self, grant: &GrantStmt) {
+        self.kw(if grant.is_grant { "GRANT" } else { "REVOKE" });
+        self.space();
+        if grant.grant_option_for {
+            self.kw("GRANT");
+            self.space();
+            self.kw("OPTION");
+            self.space();
+            self.kw("FOR");
+            self.space();
+        }
+        for (index, privilege) in grant.privileges.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.push(&privilege.name);
+            if !privilege.columns.is_empty() {
+                self.push_char('(');
+                self.ident_list(&privilege.columns);
+                self.push_char(')');
+            }
+        }
+        if let Some(object_type) = &grant.object_type {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.push(object_type);
+            if !grant.all_in_schema.is_empty() {
+                self.space();
+                for (index, schema) in grant.all_in_schema.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.object_name(schema);
+                }
+            } else {
+                self.space();
+                for (index, object) in grant.objects.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.object_name(&object.name);
+                    if let Some(arguments) = &object.arguments {
+                        self.push_char('(');
+                        for (argument_index, argument) in arguments.iter().enumerate() {
+                            if argument_index > 0 {
+                                self.push(", ");
+                            }
+                            self.type_name(argument);
+                        }
+                        self.push_char(')');
+                    }
+                }
+            }
+        }
+        self.space();
+        self.kw(if grant.is_grant { "TO" } else { "FROM" });
+        self.space();
+        for (index, grantee) in grant.grantees.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.ident(grantee);
+        }
+        if grant.with_grant_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("GRANT");
+            self.space();
+            self.kw("OPTION");
+        }
+        if grant.admin_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("ADMIN");
+            self.space();
+            self.kw("OPTION");
+        }
+        if let Some(granted_by) = &grant.granted_by {
+            self.space();
+            self.kw("GRANTED");
+            self.space();
+            self.kw("BY");
+            self.space();
+            self.ident(granted_by);
+        }
+        match grant.cascade {
+            Some(true) => {
+                self.space();
+                self.kw("CASCADE");
+            }
+            Some(false) => {
+                self.space();
+                self.kw("RESTRICT");
+            }
+            None => {}
         }
     }
 }
