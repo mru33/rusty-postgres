@@ -2018,7 +2018,11 @@ fn analyze_simple_query(
         Some(distinct) => {
             if let Some(exprs) = &distinct.on {
                 for expr in exprs {
-                    distinct_on.push(analyze_expr(expr, &ctx, false)?);
+                    distinct_on.push(analyze_distinct_on_expression(
+                        expr,
+                        &no_window,
+                        &target_list,
+                    )?);
                 }
             }
             true
@@ -2699,6 +2703,46 @@ fn expand_grouping_expression(
     Ok(())
 }
 
+/// Resolves one `DISTINCT ON` expression.
+///
+/// Like `GROUP BY`, `DISTINCT ON` accepts ordinals and output names, and an
+/// input column wins over an output alias of the same name.
+fn analyze_distinct_on_expression(
+    item: &SqlExpr,
+    ctx: &Ctx<'_>,
+    target_list: &[TargetEntry],
+) -> Result<Expr, PlannerError> {
+    match ordinal_of(item) {
+        Ordinal::Position(index) => {
+            let valid = usize::try_from(index)
+                .ok()
+                .filter(|index| *index >= 1 && *index <= target_list.len());
+            let Some(index) = valid else {
+                return Err(PlannerError::InvalidColumnReference {
+                    message: format!("DISTINCT ON position {index} is not in select list"),
+                    position: position(item.span),
+                });
+            };
+            Ok(target_list[index - 1].expr.clone())
+        }
+        Ordinal::NonInteger => Err(PlannerError::Syntax {
+            message: "non-integer constant in DISTINCT ON".to_owned(),
+            position: position(item.span),
+        }),
+        Ordinal::Other => match analyze_expr(item, ctx, false) {
+            Ok(expr) => Ok(expr),
+            Err(error @ PlannerError::UndefinedColumn { .. }) => {
+                match output_alias(item, target_list) {
+                    AliasResolution::Found(expr) => Ok(expr),
+                    AliasResolution::Ambiguous => Err(ambiguous_output_name("DISTINCT ON", item)),
+                    AliasResolution::NotFound => Err(error),
+                }
+            }
+            Err(other) => Err(other),
+        },
+    }
+}
+
 fn analyze_group_expression(
     item: &SqlExpr,
     ctx: &Ctx<'_>,
@@ -3301,6 +3345,7 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                 // Without a column list, PostgreSQL lets a row name fewer
                 // values than the table has columns; the rest are defaulted.
                 analyzed_row.resize(columns.len(), Expr::Default);
+                expand_insert_defaults(catalog, relation, &columns, &mut analyzed_row);
                 analyzed_rows.push(analyzed_row);
             }
             InsertSource::Values(analyzed_rows)
@@ -3327,7 +3372,9 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
             InsertSource::Select(Box::new(analyzed))
         }
         SqlInsertSource::DefaultValues => {
-            InsertSource::Values(vec![columns.iter().map(|_| Expr::Default).collect()])
+            let mut row: Vec<Expr> = columns.iter().map(|_| Expr::Default).collect();
+            expand_insert_defaults(catalog, relation, &columns, &mut row);
+            InsertSource::Values(vec![row])
         }
     };
 
@@ -3347,6 +3394,64 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         source,
         returning,
     })
+}
+
+/// Replaces `DEFAULT` expressions in an `INSERT` row with the target
+/// column's default.
+///
+/// A column without a catalog default gets a typed `NULL`, which is exactly
+/// what PostgreSQL's executor inserts. When a default exists but cannot be
+/// analyzed (for example `nextval(...)` with a type the planner does not
+/// know), the `DEFAULT` is kept so the executor can decide.
+fn expand_insert_defaults(
+    catalog: &Catalog,
+    relation: &Relation,
+    columns: &[ResolvedColumn],
+    row: &mut [Expr],
+) {
+    for (expr, column) in row.iter_mut().zip(columns) {
+        if !matches!(expr, Expr::Default) {
+            continue;
+        }
+        let default_expr = relation
+            .visible_attributes()
+            .find(|attribute| attribute.attnum == column.attnum)
+            .and_then(|attribute| attribute.default_expr.as_deref());
+        match default_expr {
+            Some(text) => {
+                if let Some(analyzed) = analyze_default_expression(catalog, text, column.type_oid) {
+                    *expr = analyzed;
+                }
+            }
+            None => {
+                *expr = Expr::Const(Const {
+                    value: ConstValue::Null,
+                    const_type: column.type_oid,
+                });
+            }
+        }
+    }
+}
+
+/// Parses and analyzes one catalog default expression, coercing it to the
+/// column type. Returns `None` when the text cannot be handled.
+fn analyze_default_expression(catalog: &Catalog, text: &str, target: u32) -> Option<Expr> {
+    let statements = rusty_sql::parse_sql(&format!("SELECT {text}")).ok()?;
+    let Some(Statement::Select(select)) = statements.first() else {
+        return None;
+    };
+    let SelectBody::Simple(simple) = &select.body else {
+        return None;
+    };
+    let Some(SelectItem {
+        kind: SelectItemKind::Expr(expr),
+        ..
+    }) = simple.targets.first()
+    else {
+        return None;
+    };
+    let analyzed = analyze_expr(expr, &Ctx::empty(catalog), false).ok()?;
+    crate::types::coerce_to(analyzed, target, None).ok()
 }
 
 /// Best-effort source position of the `index`-th output expression of an
@@ -3472,7 +3577,7 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
 #[cfg(test)]
 mod tests {
     use super::{analyze_statement, output_name};
-    use crate::query::{Expr, InsertSource, Query};
+    use crate::query::{ConstValue, Expr, InsertSource, Query};
     use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, PUBLIC_NAMESPACE, RelKind};
     use rusty_types::oid::{OID_INT4, OID_TEXT};
 
@@ -3647,7 +3752,51 @@ mod tests {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 2);
-        assert!(matches!(rows[0][1], Expr::Default));
+        // `name` has no catalog default, so the missing value is a typed NULL.
+        assert!(matches!(
+            &rows[0][1],
+            Expr::Const(constant) if constant.value == ConstValue::Null
+        ));
+        assert_eq!(rows[0][1].expr_type(), OID_TEXT);
+    }
+
+    #[test]
+    fn insert_default_uses_the_catalog_default() {
+        let mut catalog = catalog();
+        let relation = catalog
+            .create_relation(
+                PUBLIC_NAMESPACE,
+                "defaults",
+                RelKind::Table,
+                BOOTSTRAP_SUPERUSER,
+            )
+            .unwrap();
+        catalog
+            .add_attribute(
+                relation,
+                rusty_catalog::Attribute::new("a", rusty_catalog::Oid::new(OID_INT4), 1)
+                    .unwrap()
+                    .with_default("42"),
+            )
+            .unwrap();
+        catalog
+            .add_attribute(
+                relation,
+                rusty_catalog::Attribute::new("b", rusty_catalog::Oid::new(OID_TEXT), 2).unwrap(),
+            )
+            .unwrap();
+        let insert = insert_query(&catalog, "INSERT INTO defaults VALUES (DEFAULT, DEFAULT)");
+        let InsertSource::Values(rows) = insert.source else {
+            panic!("expected VALUES");
+        };
+        assert!(matches!(
+            &rows[0][0],
+            Expr::Const(constant) if constant.value == ConstValue::Number("42".to_owned())
+        ));
+        assert!(matches!(
+            &rows[0][1],
+            Expr::Const(constant) if constant.value == ConstValue::Null
+        ));
     }
 
     #[test]
@@ -3843,6 +3992,24 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with("column \"id\" appears more than once in USING clause")
+        );
+    }
+
+    #[test]
+    fn distinct_on_resolves_ordinals_and_aliases() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT DISTINCT ON (1) id FROM users ORDER BY id");
+        assert_eq!(query.distinct_on.len(), 1);
+        let query = select(
+            &catalog,
+            "SELECT DISTINCT ON (x) id AS x FROM users ORDER BY x",
+        );
+        assert_eq!(query.distinct_on[0], query.target_list[0].expr);
+        let err = analyze_statement(&catalog, "SELECT DISTINCT ON (2) id FROM users ORDER BY id")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("DISTINCT ON position 2 is not in select list")
         );
     }
 

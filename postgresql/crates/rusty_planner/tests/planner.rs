@@ -370,7 +370,9 @@ fn short_values_row_without_column_list_is_defaulted() {
         panic!("expected VALUES");
     };
     assert_eq!(rows[0].len(), 3);
-    assert!(matches!(rows[0][2], rusty_planner::Expr::Default));
+    // Missing trailing values become typed NULLs (no catalog default exists).
+    assert!(matches!(rows[0][2], rusty_planner::Expr::Const(_)));
+    assert_eq!(rows[0][2].expr_type(), OID_BOOL);
 }
 
 #[test]
