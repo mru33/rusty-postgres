@@ -33,7 +33,7 @@ use crate::oid::{
     PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TYPE_RELATION,
 };
 use crate::relation::{Attribute, RelKind, Relation};
-use crate::role::{AuthMemberEntry, RoleEntry};
+use crate::role::{AuthMemberEntry, RoleEntry, RoleMembershipOptions};
 use crate::system::{AuxRow, datum_oid, encode_index_key, system_index};
 use crate::type_entry::TypeEntry;
 
@@ -1306,7 +1306,7 @@ impl Catalog {
             for membership in self
                 .auth_members
                 .values()
-                .filter(|membership| membership.member == role)
+                .filter(|membership| membership.member == role && membership.inherit_option)
             {
                 self.collect_roles(membership.role, result);
             }
@@ -1461,6 +1461,23 @@ impl Catalog {
         role: Oid,
         member: Oid,
     ) -> Result<Option<AuthMemberEntry>, CatalogError> {
+        self.grant_role_with(role, member, Oid::INVALID, RoleMembershipOptions::grant())
+    }
+
+    /// Grants role `role` to `member` with explicit membership options.
+    ///
+    /// An existing membership has its options replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Catalog::grant_role`].
+    pub fn grant_role_with(
+        &mut self,
+        role: Oid,
+        member: Oid,
+        grantor: Oid,
+        options: RoleMembershipOptions,
+    ) -> Result<Option<AuthMemberEntry>, CatalogError> {
         if role == member {
             return Err(CatalogError::InvalidOperation(
                 "a role cannot be a member of itself".into(),
@@ -1481,24 +1498,55 @@ impl Catalog {
             ));
         }
         if let Some(oid) = self.auth_member_keys.get(&(role, member)) {
-            return self
-                .auth_members
-                .get(oid)
-                .copied()
-                .map(Some)
-                .ok_or_else(|| {
-                    CatalogError::Corrupt(format!(
-                        "pg_auth_members key ({}, {}) points at missing OID {}",
-                        role.value(),
-                        member.value(),
-                        oid.value()
-                    ))
-                });
+            let entry = self.auth_members.get_mut(oid).ok_or_else(|| {
+                CatalogError::Corrupt(format!(
+                    "pg_auth_members key ({}, {}) points at missing OID {}",
+                    role.value(),
+                    member.value(),
+                    oid.value()
+                ))
+            })?;
+            entry.grantor = grantor;
+            entry.admin_option = options.admin;
+            entry.inherit_option = options.inherit;
+            entry.set_option = options.set;
+            return Ok(Some(*entry));
         }
         let oid = self.allocate_oid()?;
-        let entry = AuthMemberEntry::new(oid, role, member, Oid::INVALID);
+        let entry = AuthMemberEntry::new(oid, role, member, grantor)
+            .with_admin_option(options.admin)
+            .with_inherit_option(options.inherit)
+            .with_set_option(options.set);
         self.add_auth_member(entry)?;
         Ok(Some(entry))
+    }
+
+    /// Returns `true` when `member` may `SET ROLE` to `role`.
+    ///
+    /// A superuser may set any role; otherwise the target must be the member
+    /// itself or reachable through memberships that carry the set option.
+    pub fn can_set_role(&self, member: Oid, role: Oid) -> bool {
+        if member == role || self.is_superuser(member) {
+            return true;
+        }
+        let mut stack = vec![member];
+        let mut seen = BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            for membership in self
+                .auth_members
+                .values()
+                .filter(|membership| membership.member == current && membership.set_option)
+            {
+                if membership.role == role {
+                    return true;
+                }
+                stack.push(membership.role);
+            }
+        }
+        false
     }
 
     /// Revokes role `role` from `member`.

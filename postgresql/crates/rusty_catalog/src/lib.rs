@@ -106,7 +106,7 @@ pub use redo::{
     abort_in_progress_xids,
 };
 pub use relation::{Attribute, Persistence, RelKind, Relation, RelationOptions};
-pub use role::{AuthMemberEntry, RoleEntry};
+pub use role::{AuthMemberEntry, RoleEntry, RoleMembershipOptions};
 pub use store::{
     CatalogCheckpoint, CatalogSnapshotHandle, CatalogStore, CatalogTransaction, DdlKind, DdlPayload,
 };

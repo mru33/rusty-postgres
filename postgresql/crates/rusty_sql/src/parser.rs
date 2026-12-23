@@ -712,10 +712,10 @@ impl<'a> Parser<'a> {
             ));
         }
         if self.check_word("grant") {
-            return Ok(Statement::Grant(self.parse_grant(true)?));
+            return Ok(Statement::Grant(self.parse_grant(start, false)?));
         }
         if self.check_word("revoke") {
-            return Ok(Statement::Grant(self.parse_grant(false)?));
+            return Ok(Statement::Grant(self.parse_grant(start, true)?));
         }
         if self.check_word("declare") {
             return Ok(Statement::Declare(self.parse_declare()?));
@@ -3410,11 +3410,24 @@ impl<'a> Parser<'a> {
             ))
         } else if self.eat_word("role") {
             Ok(Statement::CreateRole(self.parse_create_role(start)?))
-        } else if self.check_word("user") && self.word_at(1).as_deref() != Some("mapping") {
+        } else if (self.check_word("user") && self.word_at(1).as_deref() != Some("mapping"))
+            || self.check_word("group")
+        {
+            let login = self.check_word("user");
             self.advance();
-            Ok(Statement::CreateRole(self.parse_create_role(start)?))
-        } else if self.eat_word("group") {
-            Ok(Statement::CreateRole(self.parse_create_role(start)?))
+            let mut create = self.parse_create_role(start)?;
+            let has_login = create
+                .options
+                .iter()
+                .any(|option| option.name == "LOGIN" || option.name == "NOLOGIN");
+            if !has_login {
+                create.options.push(RoleOption {
+                    name: if login { "LOGIN" } else { "NOLOGIN" }.to_owned(),
+                    value: None,
+                    span: create.span,
+                });
+            }
+            Ok(Statement::CreateRole(create))
         } else if self.eat_word("domain") {
             Ok(Statement::CreateDomain(self.parse_create_domain(start)?))
         } else if self.eat_word("trigger") {
@@ -3775,6 +3788,248 @@ impl<'a> Parser<'a> {
             options,
             span: self.span_from(start),
         })
+    }
+
+    fn parse_grant(&mut self, start: usize, revoke: bool) -> Result<GrantStmt, ParseError> {
+        if revoke {
+            self.expect_word("revoke")?;
+        } else {
+            self.expect_word("grant")?;
+        }
+        let mut grant_option = false;
+        let mut admin_option = false;
+        let mut inherit_option = None;
+        let mut set_option = None;
+        if revoke {
+            loop {
+                if self.check_word("grant") {
+                    self.advance();
+                    self.expect_word("option")?;
+                    self.expect_keyword(Keyword::For)?;
+                    grant_option = true;
+                } else if self.check_word("admin") {
+                    self.advance();
+                    self.expect_word("option")?;
+                    self.expect_keyword(Keyword::For)?;
+                    admin_option = true;
+                } else if self.check_word("inherit") {
+                    self.advance();
+                    self.expect_word("option")?;
+                    self.expect_keyword(Keyword::For)?;
+                    inherit_option = Some(false);
+                } else if self.check_word("set") {
+                    self.advance();
+                    self.expect_word("option")?;
+                    self.expect_keyword(Keyword::For)?;
+                    set_option = Some(false);
+                } else {
+                    break;
+                }
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let target = if self.grant_lists_privileges() {
+            let mut privileges = Vec::new();
+            loop {
+                let name = self.parse_word_ident()?.value.to_ascii_uppercase();
+                if name == "ALL" {
+                    let _ = self.eat_word("privileges");
+                }
+                let columns = if name != "ALL" && self.check_punct(Punct::LeftParen) {
+                    self.advance();
+                    let columns = self.parse_ident_list()?;
+                    self.expect_punct(Punct::RightParen)?;
+                    columns
+                } else {
+                    Vec::new()
+                };
+                privileges.push(GrantPrivilege { name, columns });
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            self.expect_keyword(Keyword::On)?;
+            let objects = self.parse_grant_objects()?;
+            GrantTarget::Privileges {
+                privileges,
+                objects,
+            }
+        } else {
+            GrantTarget::Roles(self.parse_role_spec_list()?)
+        };
+
+        if revoke {
+            self.expect_keyword(Keyword::From)?;
+        } else {
+            self.expect_keyword(Keyword::To)?;
+        }
+        let grantees = self.parse_role_spec_list()?;
+
+        let mut cascade = false;
+        loop {
+            if revoke && self.check_word("cascade") {
+                self.advance();
+                cascade = true;
+            } else if revoke && self.check_word("restrict") {
+                self.advance();
+            } else if !revoke && self.check_word("with") {
+                self.advance();
+                if self.eat_word("grant") {
+                    self.expect_word("option")?;
+                    grant_option = true;
+                } else if self.eat_word("admin") {
+                    self.expect_word("option")?;
+                    admin_option = true;
+                } else if self.eat_word("inherit") {
+                    inherit_option = Some(self.parse_bool_option()?);
+                } else if self.eat_word("set") {
+                    set_option = Some(self.parse_bool_option()?);
+                } else {
+                    return Err(self.syntax_error());
+                }
+            } else if self.check_word("granted") {
+                self.advance();
+                self.expect_keyword(Keyword::By)?;
+                let _ = self.parse_role_spec()?;
+            } else {
+                break;
+            }
+        }
+
+        Ok(GrantStmt {
+            revoke,
+            target,
+            grantees,
+            grant_option,
+            admin_option,
+            inherit_option,
+            set_option,
+            cascade,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_bool_option(&mut self) -> Result<bool, ParseError> {
+        if self.eat_word("true") {
+            Ok(true)
+        } else if self.eat_word("false") {
+            Ok(false)
+        } else {
+            Err(self.syntax_error())
+        }
+    }
+
+    /// Returns `true` when a `GRANT`/`REVOKE` names privileges rather than
+    /// roles, decided by whether `ON` appears before `TO`/`FROM`.
+    fn grant_lists_privileges(&self) -> bool {
+        let mut offset = 0;
+        while let Some(word) = self.word_at(offset) {
+            match word.as_str() {
+                "on" => return true,
+                "to" | "from" => return false,
+                _ => offset += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_grant_objects(&mut self) -> Result<GrantObjects, ParseError> {
+        if self.eat_word("all") {
+            if self.eat_word("tables") {
+                self.expect_word("in")?;
+                self.expect_word("schema")?;
+                return Ok(GrantObjects::AllTablesInSchema(self.parse_name_list()?));
+            }
+            if self.eat_word("sequences") {
+                self.expect_word("in")?;
+                self.expect_word("schema")?;
+                return Ok(GrantObjects::AllSequencesInSchema(self.parse_name_list()?));
+            }
+            if self.eat_word("functions")
+                || self.eat_word("procedures")
+                || self.eat_word("routines")
+            {
+                self.expect_word("in")?;
+                self.expect_word("schema")?;
+                return Ok(GrantObjects::Functions(self.parse_name_list()?));
+            }
+            return Err(self.syntax_error());
+        }
+        if self.eat_word("sequence") {
+            return Ok(GrantObjects::Sequences(self.parse_name_list()?));
+        }
+        if self.eat_word("schema") {
+            return Ok(GrantObjects::Schemas(self.parse_name_list()?));
+        }
+        if self.eat_word("database") {
+            return Ok(GrantObjects::Databases(self.parse_name_list()?));
+        }
+        if self.check_word("function") || self.check_word("procedure") || self.check_word("routine")
+        {
+            self.advance();
+            return Ok(GrantObjects::Functions(self.parse_grant_name_list()?));
+        }
+        if self.eat_word("type") || self.eat_word("domain") {
+            return Ok(GrantObjects::Types(self.parse_name_list()?));
+        }
+        let _ = self.eat_word("table");
+        Ok(GrantObjects::Tables(self.parse_grant_name_list()?))
+    }
+
+    /// Parses object names that may carry a function argument list, which is
+    /// skipped.
+    fn parse_grant_name_list(&mut self) -> Result<Vec<ObjectName>, ParseError> {
+        let mut names = vec![self.parse_grant_object_name()?];
+        while self.eat_punct(Punct::Comma) {
+            names.push(self.parse_grant_object_name()?);
+        }
+        Ok(names)
+    }
+
+    fn parse_grant_object_name(&mut self) -> Result<ObjectName, ParseError> {
+        let name = self.parse_object_name()?;
+        if self.check_punct(Punct::LeftParen) {
+            let mut depth = 0usize;
+            loop {
+                if self.check_punct(Punct::LeftParen) {
+                    depth += 1;
+                } else if self.check_punct(Punct::RightParen) {
+                    depth -= 1;
+                } else if matches!(self.peek().kind, TokenKind::Eof) {
+                    return Err(self.syntax_error());
+                }
+                self.advance();
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(name)
+    }
+
+    fn parse_role_spec_list(&mut self) -> Result<Vec<RoleSpec>, ParseError> {
+        let mut roles = vec![self.parse_role_spec()?];
+        while self.eat_punct(Punct::Comma) {
+            roles.push(self.parse_role_spec()?);
+        }
+        Ok(roles)
+    }
+
+    fn parse_role_spec(&mut self) -> Result<RoleSpec, ParseError> {
+        if self.eat_word("public") {
+            return Ok(RoleSpec::Public);
+        }
+        if self.eat_word("current_user") || self.eat_word("current_role") {
+            return Ok(RoleSpec::CurrentUser);
+        }
+        if self.eat_word("session_user") {
+            return Ok(RoleSpec::SessionUser);
+        }
+        let _ = self.eat_word("group");
+        Ok(RoleSpec::Name(self.parse_word_ident()?))
     }
 
     fn parse_role_options(&mut self) -> Result<Vec<RoleOption>, ParseError> {
@@ -6323,6 +6578,39 @@ impl<'a> Parser<'a> {
             } else if self.eat_word("owner") {
                 self.expect_keyword(Keyword::To)?;
                 AlterTableAction::OwnerTo(self.parse_ident()?)
+            } else if self.eat_word("enable") {
+                self.expect_keyword(Keyword::Row)?;
+                self.expect_keyword(Keyword::Level)?;
+                self.expect_word("security")?;
+                AlterTableAction::RowSecurity(RowSecurityAction {
+                    enable: Some(true),
+                    force: None,
+                })
+            } else if self.eat_word("disable") {
+                self.expect_keyword(Keyword::Row)?;
+                self.expect_keyword(Keyword::Level)?;
+                self.expect_word("security")?;
+                AlterTableAction::RowSecurity(RowSecurityAction {
+                    enable: Some(false),
+                    force: None,
+                })
+            } else if self.eat_word("force") {
+                self.expect_keyword(Keyword::Row)?;
+                self.expect_keyword(Keyword::Level)?;
+                self.expect_word("security")?;
+                AlterTableAction::RowSecurity(RowSecurityAction {
+                    enable: None,
+                    force: Some(true),
+                })
+            } else if self.eat_word("no") {
+                self.expect_word("force")?;
+                self.expect_keyword(Keyword::Row)?;
+                self.expect_keyword(Keyword::Level)?;
+                self.expect_word("security")?;
+                AlterTableAction::RowSecurity(RowSecurityAction {
+                    enable: None,
+                    force: Some(false),
+                })
             } else {
                 return Err(self.syntax_error());
             };
@@ -6787,11 +7075,9 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         self.expect_keyword(Keyword::Set)?;
         let local = self.eat_keyword(Keyword::Local);
-        let session = if local {
-            false
-        } else {
-            self.eat_keyword(Keyword::Session)
-        };
+        if !local {
+            self.eat_keyword(Keyword::Session);
+        }
         if self.check_keyword(Keyword::Transaction) {
             return self.parse_set_transaction_modes(start, local);
         }
@@ -7740,197 +8026,6 @@ impl<'a> Parser<'a> {
             command,
             direction: (!direction.is_empty()).then(|| direction.join(" ")),
             name,
-            span: self.span_from(start),
-        })
-    }
-
-    fn parse_grant(&mut self, is_grant: bool) -> Result<GrantStmt, ParseError> {
-        let start = self.peek().span.start;
-        self.advance(); // GRANT / REVOKE
-        let grant_option_for = if !is_grant && (self.eat_word("grant") || self.eat_word("admin")) {
-            self.expect_word("option")?;
-            self.expect_keyword(Keyword::For)?;
-            true
-        } else {
-            false
-        };
-        let mut privileges = Vec::new();
-        loop {
-            let privilege_start = self.peek().span.start;
-            let mut name = self.parse_word_ident()?.value.to_ascii_uppercase();
-            if name == "ALL" && self.eat_word("privileges") {
-                name = "ALL PRIVILEGES".to_string();
-            } else if name == "ALTER" && self.eat_word("system") {
-                name = "ALTER SYSTEM".to_string();
-            }
-            let columns = if self.eat_punct(Punct::LeftParen) {
-                let columns = self.parse_ident_list()?;
-                self.expect_punct(Punct::RightParen)?;
-                columns
-            } else {
-                Vec::new()
-            };
-            privileges.push(Privilege {
-                name,
-                columns,
-                span: self.span_from(privilege_start),
-            });
-            if !self.eat_punct(Punct::Comma) {
-                break;
-            }
-        }
-
-        let mut object_type = None;
-        let mut objects = Vec::new();
-        let mut all_in_schema = Vec::new();
-        if self.eat_keyword(Keyword::On) {
-            let type_start = self.peek().span.start;
-            if self.eat_word("all") {
-                let kind = self.parse_word_ident()?.value.to_ascii_uppercase();
-                self.expect_keyword(Keyword::In)?;
-                self.expect_word("schema")?;
-                all_in_schema.push(self.parse_word_object_name()?);
-                while self.eat_punct(Punct::Comma) {
-                    all_in_schema.push(self.parse_word_object_name()?);
-                }
-                object_type = Some(format!("ALL {kind} IN SCHEMA"));
-                let _ = type_start;
-            } else {
-                let mut words = Vec::new();
-                loop {
-                    let word = self
-                        .peek_word()
-                        .map(|word| word.to_ascii_uppercase())
-                        .unwrap_or_default();
-                    let multiword = matches!(
-                        word.as_str(),
-                        "TABLE"
-                            | "SEQUENCE"
-                            | "DATABASE"
-                            | "DOMAIN"
-                            | "FUNCTION"
-                            | "PROCEDURE"
-                            | "ROUTINE"
-                            | "LANGUAGE"
-                            | "SCHEMA"
-                            | "TABLESPACE"
-                            | "TYPE"
-                            | "PARAMETER"
-                            | "FOREIGN"
-                            | "LARGE"
-                    );
-                    if !multiword {
-                        break;
-                    }
-                    words.push(self.parse_word_ident()?.value.to_ascii_uppercase());
-                    if word == "FOREIGN" {
-                        if self.eat_word("data") {
-                            self.expect_word("wrapper")?;
-                            words.push("DATA".to_string());
-                            words.push("WRAPPER".to_string());
-                        } else {
-                            self.expect_word("server")?;
-                            words.push("SERVER".to_string());
-                        }
-                        break;
-                    }
-                    if word == "LARGE" {
-                        self.expect_word("object")?;
-                        words.push("OBJECT".to_string());
-                        break;
-                    }
-                    if word == "TABLE"
-                        || word == "SEQUENCE"
-                        || word == "FUNCTION"
-                        || word == "PROCEDURE"
-                        || word == "ROUTINE"
-                    {
-                        // A following type-like word belongs to the object
-                        // list, not to the object kind.
-                        break;
-                    }
-                }
-                if !words.is_empty() {
-                    object_type = Some(words.join(" "));
-                }
-                loop {
-                    let object_start = self.peek().span.start;
-                    let name = self.parse_word_object_name()?;
-                    let arguments = if self.eat_punct(Punct::LeftParen) {
-                        let arguments = if self.check_punct(Punct::RightParen) {
-                            Vec::new()
-                        } else {
-                            self.parse_type_list()?
-                        };
-                        self.expect_punct(Punct::RightParen)?;
-                        Some(arguments)
-                    } else {
-                        None
-                    };
-                    objects.push(GrantObject {
-                        name,
-                        arguments,
-                        span: self.span_from(object_start),
-                    });
-                    if !self.eat_punct(Punct::Comma) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if is_grant {
-            self.expect_keyword(Keyword::To)?;
-        } else {
-            self.expect_keyword(Keyword::From)?;
-        }
-        let mut grantees = Vec::new();
-        loop {
-            let _ = self.eat_word("group");
-            grantees.push(self.parse_word_ident()?);
-            if !self.eat_punct(Punct::Comma) {
-                break;
-            }
-        }
-
-        let mut with_grant_option = false;
-        let mut admin_option = false;
-        if self.eat_keyword(Keyword::With) {
-            if self.eat_word("grant") {
-                self.expect_word("option")?;
-                with_grant_option = true;
-            } else if self.eat_word("admin") {
-                self.expect_word("option")?;
-                admin_option = true;
-            } else {
-                return Err(self.syntax_error());
-            }
-        }
-        let granted_by = if self.eat_word("granted") {
-            self.expect_keyword(Keyword::By)?;
-            Some(self.parse_word_ident()?)
-        } else {
-            None
-        };
-        let cascade = if self.eat_keyword(Keyword::Cascade) {
-            Some(true)
-        } else if self.eat_keyword(Keyword::Restrict) {
-            Some(false)
-        } else {
-            None
-        };
-        Ok(GrantStmt {
-            is_grant,
-            grant_option_for,
-            privileges,
-            object_type,
-            objects,
-            all_in_schema,
-            grantees,
-            with_grant_option,
-            admin_option,
-            granted_by,
-            cascade,
             span: self.span_from(start),
         })
     }

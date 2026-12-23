@@ -2900,7 +2900,7 @@ fn ordinal_of(expr: &SqlExpr) -> Ordinal {
                     Ok(value) => match op {
                         sql::UnaryOp::Minus => Ordinal::Position(-value),
                         sql::UnaryOp::Plus => Ordinal::Position(value),
-                        sql::UnaryOp::Not => Ordinal::Other,
+                        sql::UnaryOp::Not | sql::UnaryOp::Other(_) => Ordinal::Other,
                     },
                     Err(_) => Ordinal::NonInteger,
                 }
@@ -3486,7 +3486,9 @@ fn select_target_position(select: &SelectStmt, index: usize) -> Option<usize> {
             .get(index)
             .map(|item| item.span.start + 1)
             .or_else(|| position(select.span)),
-        SelectBody::SetOp(_) | SelectBody::Nested(_) => position(select.span),
+        SelectBody::SetOp(_) | SelectBody::Nested(_) | SelectBody::Values { .. } => {
+            position(select.span)
+        }
     }
 }
 

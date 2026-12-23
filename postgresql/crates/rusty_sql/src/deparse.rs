@@ -1674,7 +1674,6 @@ impl Deparser {
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
-            Statement::Grant(grant) => self.grant_stmt(grant),
             Statement::Declare(declare) => self.declare_stmt(declare),
             Statement::Cursor(cursor) => self.cursor_stmt(cursor),
             Statement::Do(do_stmt) => self.do_stmt(do_stmt),
@@ -1690,6 +1689,7 @@ impl Deparser {
             Statement::CreateView(create) => self.create_view_stmt(create),
             Statement::CreateSchema(create) => self.create_schema_stmt(create),
             Statement::CreateRole(create) => self.create_role_stmt(create),
+            Statement::Grant(grant) => self.grant_stmt(grant),
             Statement::CreateDomain(create) => self.create_domain_stmt(create),
             Statement::CreateType(create) => self.create_type_stmt(create),
             Statement::CreateFunction(create) => self.create_function_stmt(create),
@@ -2398,6 +2398,163 @@ impl Deparser {
                 self.space();
                 self.raw_role_value(value);
             }
+        }
+    }
+
+    fn grant_stmt(&mut self, grant: &GrantStmt) {
+        self.kw(if grant.revoke { "REVOKE" } else { "GRANT" });
+        self.space();
+        if grant.revoke {
+            if grant.grant_option {
+                self.kw("GRANT");
+                self.space();
+                self.kw("OPTION");
+                self.space();
+                self.kw("FOR");
+                self.space();
+            }
+            if grant.admin_option {
+                self.kw("ADMIN");
+                self.space();
+                self.kw("OPTION");
+                self.space();
+                self.kw("FOR");
+                self.space();
+            }
+        }
+        match &grant.target {
+            GrantTarget::Roles(roles) => {
+                self.role_specs(roles);
+            }
+            GrantTarget::Privileges {
+                privileges,
+                objects,
+            } => {
+                for (index, privilege) in privileges.iter().enumerate() {
+                    if index > 0 {
+                        self.push_char(',');
+                        self.space();
+                    }
+                    self.push(&privilege.name);
+                    if !privilege.columns.is_empty() {
+                        self.push_char('(');
+                        for (column_index, column) in privilege.columns.iter().enumerate() {
+                            if column_index > 0 {
+                                self.push_char(',');
+                                self.space();
+                            }
+                            self.ident(column);
+                        }
+                        self.push_char(')');
+                    }
+                }
+                self.space();
+                self.kw("ON");
+                self.space();
+                match objects {
+                    GrantObjects::Tables(names) => {
+                        self.kw("TABLE");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::Sequences(names) => {
+                        self.kw("SEQUENCE");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::Schemas(names) => {
+                        self.kw("SCHEMA");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::Databases(names) => {
+                        self.kw("DATABASE");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::Functions(names) => {
+                        self.kw("FUNCTION");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::Types(names) => {
+                        self.kw("TYPE");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::AllTablesInSchema(names) => {
+                        self.kw("ALL");
+                        self.space();
+                        self.kw("TABLES");
+                        self.space();
+                        self.kw("IN");
+                        self.space();
+                        self.kw("SCHEMA");
+                        self.space();
+                        self.object_names(names);
+                    }
+                    GrantObjects::AllSequencesInSchema(names) => {
+                        self.kw("ALL");
+                        self.space();
+                        self.kw("SEQUENCES");
+                        self.space();
+                        self.kw("IN");
+                        self.space();
+                        self.kw("SCHEMA");
+                        self.space();
+                        self.object_names(names);
+                    }
+                }
+            }
+        }
+        self.space();
+        self.kw(if grant.revoke { "FROM" } else { "TO" });
+        self.space();
+        self.role_specs(&grant.grantees);
+        if !grant.revoke && grant.grant_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("GRANT");
+            self.space();
+            self.kw("OPTION");
+        }
+        if !grant.revoke && grant.admin_option {
+            self.space();
+            self.kw("WITH");
+            self.space();
+            self.kw("ADMIN");
+            self.space();
+            self.kw("OPTION");
+        }
+        if grant.revoke && grant.cascade {
+            self.space();
+            self.kw("CASCADE");
+        }
+    }
+
+    fn role_specs(&mut self, roles: &[RoleSpec]) {
+        for (index, role) in roles.iter().enumerate() {
+            if index > 0 {
+                self.push_char(',');
+                self.space();
+            }
+            match role {
+                RoleSpec::Public => self.kw("PUBLIC"),
+                RoleSpec::CurrentUser => self.kw("CURRENT_USER"),
+                RoleSpec::SessionUser => self.kw("SESSION_USER"),
+                RoleSpec::Name(name) => self.ident(name),
+            }
+        }
+    }
+
+    fn object_names(&mut self, names: &[ObjectName]) {
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                self.push_char(',');
+                self.space();
+            }
+            self.object_name(name);
         }
     }
 
@@ -4924,6 +5081,58 @@ impl Deparser {
                     self.space();
                     self.ident(role);
                 }
+                AlterTableAction::RowSecurity(action) => {
+                    match action.enable {
+                        Some(true) => {
+                            self.kw("ENABLE");
+                            self.space();
+                            self.kw("ROW");
+                            self.space();
+                            self.kw("LEVEL");
+                            self.space();
+                            self.kw("SECURITY");
+                        }
+                        Some(false) => {
+                            self.kw("DISABLE");
+                            self.space();
+                            self.kw("ROW");
+                            self.space();
+                            self.kw("LEVEL");
+                            self.space();
+                            self.kw("SECURITY");
+                        }
+                        None => {}
+                    }
+                    match action.force {
+                        Some(true) => {
+                            if action.enable.is_some() {
+                                self.push_char(' ');
+                            }
+                            self.kw("FORCE");
+                            self.space();
+                            self.kw("ROW");
+                            self.space();
+                            self.kw("LEVEL");
+                            self.space();
+                            self.kw("SECURITY");
+                        }
+                        Some(false) => {
+                            if action.enable.is_some() {
+                                self.push_char(' ');
+                            }
+                            self.kw("NO");
+                            self.space();
+                            self.kw("FORCE");
+                            self.space();
+                            self.kw("ROW");
+                            self.space();
+                            self.kw("LEVEL");
+                            self.space();
+                            self.kw("SECURITY");
+                        }
+                        None => {}
+                    }
+                }
                 AlterTableAction::AttachPartition { partition, bound } => {
                     self.kw("ATTACH");
                     self.space();
@@ -5711,107 +5920,6 @@ impl Deparser {
                 self.loose_value(&option.value);
             }
             self.push_char(')');
-        }
-    }
-
-    fn grant_stmt(&mut self, grant: &GrantStmt) {
-        self.kw(if grant.is_grant { "GRANT" } else { "REVOKE" });
-        self.space();
-        if grant.grant_option_for {
-            self.kw("GRANT");
-            self.space();
-            self.kw("OPTION");
-            self.space();
-            self.kw("FOR");
-            self.space();
-        }
-        for (index, privilege) in grant.privileges.iter().enumerate() {
-            if index > 0 {
-                self.push(", ");
-            }
-            self.push(&privilege.name);
-            if !privilege.columns.is_empty() {
-                self.push_char('(');
-                self.ident_list(&privilege.columns);
-                self.push_char(')');
-            }
-        }
-        if let Some(object_type) = &grant.object_type {
-            self.space();
-            self.kw("ON");
-            self.space();
-            self.push(object_type);
-            if !grant.all_in_schema.is_empty() {
-                self.space();
-                for (index, schema) in grant.all_in_schema.iter().enumerate() {
-                    if index > 0 {
-                        self.push(", ");
-                    }
-                    self.object_name(schema);
-                }
-            } else {
-                self.space();
-                for (index, object) in grant.objects.iter().enumerate() {
-                    if index > 0 {
-                        self.push(", ");
-                    }
-                    self.object_name(&object.name);
-                    if let Some(arguments) = &object.arguments {
-                        self.push_char('(');
-                        for (argument_index, argument) in arguments.iter().enumerate() {
-                            if argument_index > 0 {
-                                self.push(", ");
-                            }
-                            self.type_name(argument);
-                        }
-                        self.push_char(')');
-                    }
-                }
-            }
-        }
-        self.space();
-        self.kw(if grant.is_grant { "TO" } else { "FROM" });
-        self.space();
-        for (index, grantee) in grant.grantees.iter().enumerate() {
-            if index > 0 {
-                self.push(", ");
-            }
-            self.ident(grantee);
-        }
-        if grant.with_grant_option {
-            self.space();
-            self.kw("WITH");
-            self.space();
-            self.kw("GRANT");
-            self.space();
-            self.kw("OPTION");
-        }
-        if grant.admin_option {
-            self.space();
-            self.kw("WITH");
-            self.space();
-            self.kw("ADMIN");
-            self.space();
-            self.kw("OPTION");
-        }
-        if let Some(granted_by) = &grant.granted_by {
-            self.space();
-            self.kw("GRANTED");
-            self.space();
-            self.kw("BY");
-            self.space();
-            self.ident(granted_by);
-        }
-        match grant.cascade {
-            Some(true) => {
-                self.space();
-                self.kw("CASCADE");
-            }
-            Some(false) => {
-                self.space();
-                self.kw("RESTRICT");
-            }
-            None => {}
         }
     }
 }

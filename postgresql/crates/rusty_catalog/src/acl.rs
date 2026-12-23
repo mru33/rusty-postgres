@@ -229,24 +229,51 @@ impl fmt::Display for Privileges {
 }
 
 /// One `aclitem`: `grantee=privileges/grantor`.
+///
+/// PostgreSQL marks a privilege the grantee may re-grant with a trailing `*`
+/// in the privilege letters (`r*w` is `SELECT` with grant option and `UPDATE`
+/// without).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AclItem {
     /// Role receiving the privileges, or [`PUBLIC`].
     pub grantee: Oid,
     /// The granted privileges.
     pub privileges: Privileges,
+    /// The privileges the grantee may grant onward.
+    pub grant_option: Privileges,
     /// Role that made the grant.
     pub grantor: Oid,
 }
 
 impl AclItem {
-    /// Creates an ACL item.
+    /// Creates an ACL item without grant option.
     pub const fn new(grantee: Oid, privileges: Privileges, grantor: Oid) -> Self {
         Self {
             grantee,
             privileges,
+            grant_option: Privileges::NONE,
             grantor,
         }
+    }
+
+    /// Creates an ACL item that carries a grant option.
+    pub const fn with_grant_option(
+        grantee: Oid,
+        privileges: Privileges,
+        grant_option: Privileges,
+        grantor: Oid,
+    ) -> Self {
+        Self {
+            grantee,
+            privileges,
+            grant_option: grant_option.intersection(privileges),
+            grantor,
+        }
+    }
+
+    /// Returns the privileges the grantee may grant onward.
+    pub const fn grant_option(self) -> Privileges {
+        self.grant_option
     }
 
     /// Renders the item in `aclitem` text form.
@@ -258,11 +285,16 @@ impl AclItem {
         } else {
             self.grantee.value().to_string()
         };
-        format!(
-            "{grantee}={}/{}",
-            self.privileges.letters(),
-            self.grantor.value()
-        )
+        let mut letters = String::new();
+        for privilege in ALL_PRIVILEGES {
+            if self.privileges.contains(*privilege) {
+                letters.push(privilege.letter());
+                if self.grant_option.contains(*privilege) {
+                    letters.push('*');
+                }
+            }
+        }
+        format!("{grantee}={letters}/{}", self.grantor.value())
     }
 
     /// Parses one `aclitem`.
@@ -283,12 +315,34 @@ impl AclItem {
             parse_oid(grantee, "ACL grantee")?
         };
         let grantor = parse_oid(grantor, "ACL grantor")?;
+        let (privileges, grant_option) = parse_letters_with_option(letters)?;
         Ok(Self {
             grantee,
-            privileges: Privileges::parse_letters(letters)?,
+            privileges,
+            grant_option,
             grantor,
         })
     }
+}
+
+fn parse_letters_with_option(letters: &str) -> Result<(Privileges, Privileges), CatalogError> {
+    let mut privileges = Privileges::NONE;
+    let mut grant_option = Privileges::NONE;
+    let mut pending: Option<Privilege> = None;
+    for letter in letters.chars() {
+        if letter == '*' {
+            let privilege = pending.take().ok_or_else(|| {
+                CatalogError::InvalidName("ACL grant option marker without a privilege".into())
+            })?;
+            grant_option.insert(privilege);
+            continue;
+        }
+        pending = Some(Privilege::from_letter(letter).ok_or_else(|| {
+            CatalogError::InvalidName(format!("unknown ACL privilege letter {letter:?}"))
+        })?);
+        privileges.insert(pending.expect("just assigned"));
+    }
+    Ok((privileges, grant_option))
 }
 
 impl fmt::Display for AclItem {
@@ -339,24 +393,59 @@ impl Acl {
         result
     }
 
+    /// Returns the union of grant options held by `grantee`.
+    pub fn grant_option_of(&self, grantee: Oid) -> Privileges {
+        let mut result = Privileges::NONE;
+        for item in &self.items {
+            if item.grantee == grantee {
+                result = result.union(item.grant_option);
+            }
+        }
+        result
+    }
+
     /// Returns `true` when `grantee` holds `privilege`.
     pub fn has_privilege(&self, grantee: Oid, privilege: Privilege) -> bool {
         self.privileges_of(grantee).contains(privilege)
+    }
+
+    /// Returns `true` when `grantee` may grant `privilege` onward.
+    pub fn has_grant_option(&self, grantee: Oid, privilege: Privilege) -> bool {
+        self.grant_option_of(grantee).contains(privilege)
     }
 
     /// Grants `privileges` to `grantee`, recording `grantor`.
     ///
     /// An existing item for the grantee is extended.
     pub fn grant(&mut self, grantor: Oid, grantee: Oid, privileges: Privileges) {
+        self.grant_with_option(grantor, grantee, privileges, Privileges::NONE);
+    }
+
+    /// Grants `privileges` to `grantee`, additionally recording which of them
+    /// the grantee may grant onward.
+    pub fn grant_with_option(
+        &mut self,
+        grantor: Oid,
+        grantee: Oid,
+        privileges: Privileges,
+        grant_option: Privileges,
+    ) {
         if privileges.is_empty() {
             return;
         }
+        let grant_option = grant_option.intersection(privileges);
         if let Some(item) = self.items.iter_mut().find(|item| item.grantee == grantee) {
             item.privileges = item.privileges.union(privileges);
+            item.grant_option = item.grant_option.union(grant_option);
             item.grantor = grantor;
             return;
         }
-        self.items.push(AclItem::new(grantee, privileges, grantor));
+        self.items.push(AclItem::with_grant_option(
+            grantee,
+            privileges,
+            grant_option,
+            grantor,
+        ));
     }
 
     /// Revokes `privileges` from `grantee`, dropping the item when it becomes
@@ -366,10 +455,23 @@ impl Acl {
             for privilege in ALL_PRIVILEGES {
                 if privileges.contains(*privilege) {
                     item.privileges.remove(*privilege);
+                    item.grant_option.remove(*privilege);
                 }
             }
             if item.privileges.is_empty() {
                 self.items.retain(|entry| entry.grantee != grantee);
+            }
+        }
+    }
+
+    /// Revokes only the grant option for `privileges` from `grantee`,
+    /// keeping the privileges themselves.
+    pub fn revoke_grant_option(&mut self, grantee: Oid, privileges: Privileges) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.grantee == grantee) {
+            for privilege in ALL_PRIVILEGES {
+                if privileges.contains(*privilege) {
+                    item.grant_option.remove(*privilege);
+                }
             }
         }
     }
@@ -458,5 +560,42 @@ mod tests {
         assert_eq!(item.grantee, PUBLIC);
         assert!(item.privileges.contains(Privilege::Select));
         assert_eq!(item.grantor, Oid::new(10));
+    }
+
+    #[test]
+    fn grant_option_roundtrips_through_aclitem_text() {
+        let mut privileges = Privileges::NONE;
+        privileges.insert(Privilege::Select);
+        privileges.insert(Privilege::Update);
+        let mut acl = Acl::default();
+        acl.grant_with_option(
+            Oid::new(10),
+            Oid::new(20),
+            privileges,
+            Privileges::from_bits(Privilege::Select.bit()),
+        );
+        let text = acl.to_text();
+        assert_eq!(text, "{20=r*w/10}");
+        let parsed = Acl::parse(&text).unwrap();
+        assert_eq!(parsed, acl);
+        assert!(parsed.has_privilege(Oid::new(20), Privilege::Update));
+        assert!(parsed.has_grant_option(Oid::new(20), Privilege::Select));
+        assert!(!parsed.has_grant_option(Oid::new(20), Privilege::Update));
+    }
+
+    #[test]
+    fn revoking_grant_option_keeps_the_privilege() {
+        let mut acl = Acl::default();
+        acl.grant_with_option(
+            Oid::new(1),
+            Oid::new(2),
+            Privileges::from_bits(Privilege::Insert.bit()),
+            Privileges::from_bits(Privilege::Insert.bit()),
+        );
+        acl.revoke_grant_option(Oid::new(2), Privileges::from_bits(Privilege::Insert.bit()));
+        assert!(acl.has_privilege(Oid::new(2), Privilege::Insert));
+        assert!(!acl.has_grant_option(Oid::new(2), Privilege::Insert));
+        acl.revoke(Oid::new(2), Privileges::from_bits(Privilege::Insert.bit()));
+        assert!(acl.is_empty());
     }
 }
