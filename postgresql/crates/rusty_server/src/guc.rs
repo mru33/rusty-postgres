@@ -5,10 +5,15 @@
 //! `SET` statements. Values are validated against their declared
 //! [`GucKind`], so a boolean parameter never holds `"banana"`.
 //!
-//! Only parameters known to [`GUC_DEFINITIONS`] can be used. Unknown names are
-//! rejected with SQLSTATE `42704`, matching PostgreSQL's behaviour for
-//! unrecognised parameters. Placeholder/custom parameters (`myapp.setting`) and
-//! `pg_settings`-style introspection is not implemented yet.
+//! Parameters in [`GUC_DEFINITIONS`] are typed and validated. Two-part
+//! user-defined names such as `plpgsql.extra_warnings` are also accepted and
+//! stored per session. Any other unknown name is rejected with SQLSTATE
+//! `42704`, matching PostgreSQL's behaviour for unrecognised parameters.
+//!
+//! `SET LOCAL` values live in a savepoint-like scope: [`GucMap::set_local`]
+//! remembers the previous value and [`GucMap::end_local_scope`] restores it at
+//! the end of the transaction, matching PostgreSQL. Integer parameters accept
+//! PostgreSQL's memory and time units (`64MB`, `1s`, `500ms`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -176,9 +181,26 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
     GucDef {
         name: "log_statement",
         default_value: "all",
-        kind: GucKind::Enum(&["none", "all"]),
+        kind: GucKind::Enum(&["none", "ddl", "mod", "all"]),
         context: GucContext::Backend,
-        description: "Log every statement (all) or none.",
+        description: "Which statements are logged.",
+    },
+    GucDef {
+        name: "log_min_messages",
+        default_value: "warning",
+        kind: GucKind::Enum(&[
+            "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error",
+            "log", "fatal", "panic",
+        ]),
+        context: GucContext::Superuser,
+        description: "Minimum severity of messages written to the server log.",
+    },
+    GucDef {
+        name: "log_duration",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Superuser,
+        description: "Log the duration of every completed statement.",
     },
     GucDef {
         name: "max_connections",
@@ -383,6 +405,510 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         context: GucContext::User,
         description: "Rows per batch produced by the vectorized executor.",
     },
+    GucDef {
+        name: "role",
+        default_value: "none",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Current role name, or none when not set.",
+    },
+    GucDef {
+        name: "work_mem",
+        default_value: "4096",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Memory available to each sort or hash operation, in kB.",
+    },
+    GucDef {
+        name: "maintenance_work_mem",
+        default_value: "65536",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Memory available to maintenance operations, in kB.",
+    },
+    GucDef {
+        name: "effective_cache_size",
+        default_value: "524288",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Planner estimate of the disk cache, in 8 kB pages.",
+    },
+    GucDef {
+        name: "hash_mem_multiplier",
+        default_value: "2",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Multiple of work_mem usable by hash-based operations.",
+    },
+    GucDef {
+        name: "max_parallel_workers_per_gather",
+        default_value: "2",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Workers a single Gather node may launch.",
+    },
+    GucDef {
+        name: "max_parallel_workers",
+        default_value: "8",
+        kind: GucKind::Integer,
+        context: GucContext::Superuser,
+        description: "Maximum number of parallel workers.",
+    },
+    GucDef {
+        name: "max_parallel_maintenance_workers",
+        default_value: "2",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Workers a maintenance command may launch.",
+    },
+    GucDef {
+        name: "parallel_setup_cost",
+        default_value: "1000",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of launching a parallel worker.",
+    },
+    GucDef {
+        name: "parallel_tuple_cost",
+        default_value: "0.1",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of transferring a tuple between workers.",
+    },
+    GucDef {
+        name: "min_parallel_table_scan_size",
+        default_value: "8192",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Minimum table size for parallel scan, in 8 kB pages.",
+    },
+    GucDef {
+        name: "min_parallel_index_scan_size",
+        default_value: "64",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Minimum index size for parallel scan, in 8 kB pages.",
+    },
+    GucDef {
+        name: "random_page_cost",
+        default_value: "4",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of a nonsequential page fetch.",
+    },
+    GucDef {
+        name: "seq_page_cost",
+        default_value: "1",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of a sequential page fetch.",
+    },
+    GucDef {
+        name: "cpu_tuple_cost",
+        default_value: "0.01",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of processing one tuple.",
+    },
+    GucDef {
+        name: "cpu_index_tuple_cost",
+        default_value: "0.005",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of processing one index tuple.",
+    },
+    GucDef {
+        name: "cpu_operator_cost",
+        default_value: "0.0025",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Planner cost of evaluating one operator.",
+    },
+    GucDef {
+        name: "effective_io_concurrency",
+        default_value: "1",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Number of concurrent disk I/O operations.",
+    },
+    GucDef {
+        name: "plan_cache_mode",
+        default_value: "auto",
+        kind: GucKind::Enum(&["auto", "force_generic_plan", "force_custom_plan"]),
+        context: GucContext::User,
+        description: "How cached plans are chosen for prepared statements.",
+    },
+    GucDef {
+        name: "default_tablespace",
+        default_value: "",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Tablespace used when CREATE TABLE does not name one.",
+    },
+    GucDef {
+        name: "debug_parallel_query",
+        default_value: "off",
+        kind: GucKind::Enum(&["off", "on", "regress"]),
+        context: GucContext::User,
+        description: "Force plans to use parallel query where possible.",
+    },
+    GucDef {
+        name: "constraint_exclusion",
+        default_value: "partition",
+        kind: GucKind::Enum(&["on", "off", "partition"]),
+        context: GucContext::User,
+        description: "Whether the planner uses constraints to skip scans.",
+    },
+    GucDef {
+        name: "row_security",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether row-level security policies are applied.",
+    },
+    GucDef {
+        name: "check_function_bodies",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether function bodies are checked at creation time.",
+    },
+    GucDef {
+        name: "bytea_output",
+        default_value: "hex",
+        kind: GucKind::Enum(&["hex", "escape"]),
+        context: GucContext::User,
+        description: "Output format for bytea values.",
+    },
+    GucDef {
+        name: "escape_string_warning",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Warn about backslashes in ordinary strings.",
+    },
+    GucDef {
+        name: "quote_all_identifiers",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Always quote identifiers in output.",
+    },
+    GucDef {
+        name: "array_nulls",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether NULL array elements are recognized in input.",
+    },
+    GucDef {
+        name: "backslash_quote",
+        default_value: "safe_encoding",
+        kind: GucKind::Enum(&["safe_encoding", "on", "off"]),
+        context: GucContext::User,
+        description: "Whether a backslash may quote a quote in strings.",
+    },
+    GucDef {
+        name: "transform_null_equals",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Treat expr = NULL as IS NULL.",
+    },
+    GucDef {
+        name: "xmloption",
+        default_value: "content",
+        kind: GucKind::Enum(&["content", "document"]),
+        context: GucContext::User,
+        description: "Default XML parse option.",
+    },
+    GucDef {
+        name: "session_replication_role",
+        default_value: "origin",
+        kind: GucKind::Enum(&["origin", "replica", "local"]),
+        context: GucContext::Superuser,
+        description: "Replication role of the current session.",
+    },
+    GucDef {
+        name: "default_text_search_config",
+        default_value: "pg_catalog.simple",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Text search configuration for unqualified calls.",
+    },
+    GucDef {
+        name: "default_toast_compression",
+        default_value: "pglz",
+        kind: GucKind::Enum(&["pglz", "lz4"]),
+        context: GucContext::User,
+        description: "TOAST compression method for new values.",
+    },
+    GucDef {
+        name: "password_encryption",
+        default_value: "scram-sha-256",
+        kind: GucKind::Enum(&["scram-sha-256", "md5"]),
+        context: GucContext::Superuser,
+        description: "Algorithm used when hashing passwords.",
+    },
+    GucDef {
+        name: "stats_fetch_consistency",
+        default_value: "cache",
+        kind: GucKind::Enum(&["none", "cache", "snapshot"]),
+        context: GucContext::User,
+        description: "Consistency of statistics fetches within a transaction.",
+    },
+    GucDef {
+        name: "track_io_timing",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Superuser,
+        description: "Time block I/O operations for statistics.",
+    },
+    GucDef {
+        name: "from_collapse_limit",
+        default_value: "8",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Maximum FROM items before subquery flattening stops.",
+    },
+    GucDef {
+        name: "join_collapse_limit",
+        default_value: "8",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Maximum joined relations before join order search stops.",
+    },
+    GucDef {
+        name: "jit",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Allow just-in-time compilation of expressions.",
+    },
+    GucDef {
+        name: "jit_above_cost",
+        default_value: "100000",
+        kind: GucKind::Real,
+        context: GucContext::User,
+        description: "Cost above which JIT compilation is considered.",
+    },
+    GucDef {
+        name: "vacuum_cost_delay",
+        default_value: "0",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Sleep between vacuum cost accounting periods, in ms.",
+    },
+    GucDef {
+        name: "vacuum_cost_limit",
+        default_value: "200",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Cost limit before a vacuum throttles.",
+    },
+    GucDef {
+        name: "deadlock_timeout",
+        default_value: "1000",
+        kind: GucKind::Integer,
+        context: GucContext::Superuser,
+        description: "Time before deadlock detection, in ms.",
+    },
+    GucDef {
+        name: "lock_timeout",
+        default_value: "0",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Maximum wait for a lock, in ms (0 disables).",
+    },
+    GucDef {
+        name: "idle_in_transaction_session_timeout",
+        default_value: "0",
+        kind: GucKind::Integer,
+        context: GucContext::User,
+        description: "Maximum idle time inside a transaction, in ms.",
+    },
+    GucDef {
+        name: "default_transaction_read_only",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether new transactions are read-only by default.",
+    },
+    GucDef {
+        name: "transaction_read_only",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether the current transaction is read-only.",
+    },
+    GucDef {
+        name: "default_transaction_deferrable",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether new serializable transactions are deferrable.",
+    },
+    GucDef {
+        name: "transaction_deferrable",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether the current transaction is deferrable.",
+    },
+    GucDef {
+        name: "lc_messages",
+        default_value: "C",
+        kind: GucKind::String,
+        context: GucContext::Superuser,
+        description: "Locale used for message text.",
+    },
+    GucDef {
+        name: "lc_monetary",
+        default_value: "C",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Locale used for money formatting.",
+    },
+    GucDef {
+        name: "lc_numeric",
+        default_value: "C",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Locale used for number formatting.",
+    },
+    GucDef {
+        name: "lc_time",
+        default_value: "C",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Locale used for date/time formatting.",
+    },
+    GucDef {
+        name: "timezone_abbreviations",
+        default_value: "Default",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Time zone abbreviation file.",
+    },
+    GucDef {
+        name: "block_size",
+        default_value: "8192",
+        kind: GucKind::Integer,
+        context: GucContext::Internal,
+        description: "Size of a disk block, in bytes.",
+    },
+    GucDef {
+        name: "segment_size",
+        default_value: "1048576",
+        kind: GucKind::Integer,
+        context: GucContext::Internal,
+        description: "Number of blocks per relation segment.",
+    },
+    GucDef {
+        name: "wal_block_size",
+        default_value: "8192",
+        kind: GucKind::Integer,
+        context: GucContext::Internal,
+        description: "Size of a WAL block, in bytes.",
+    },
+    GucDef {
+        name: "wal_segment_size",
+        default_value: "16777216",
+        kind: GucKind::Integer,
+        context: GucContext::Internal,
+        description: "Size of a WAL segment, in bytes.",
+    },
+    GucDef {
+        name: "max_index_keys",
+        default_value: "32",
+        kind: GucKind::Integer,
+        context: GucContext::Internal,
+        description: "Maximum number of columns in an index.",
+    },
+    GucDef {
+        name: "data_checksums",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Internal,
+        description: "Whether data page checksums are enabled.",
+    },
+    GucDef {
+        name: "in_hot_standby",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Internal,
+        description: "Whether the server is a hot standby.",
+    },
+    GucDef {
+        name: "enable_indexonlyscan",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_memoize",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_incremental_sort",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_parallel_hash",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_partitionwise_join",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_partitionwise_aggregate",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_tidscan",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_gathermerge",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "enable_parallel_append",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Accepted planner toggle (the planner chooses its own path).",
+    },
+    GucDef {
+        name: "parallel_leader_participation",
+        default_value: "on",
+        kind: GucKind::Bool,
+        context: GucContext::User,
+        description: "Whether the leader runs the plan alongside workers.",
+    },
 ];
 
 /// Looks up a parameter definition by canonical name.
@@ -469,6 +995,13 @@ struct GucEntry {
 #[derive(Clone, Debug)]
 pub struct GucMap {
     entries: BTreeMap<&'static str, GucEntry>,
+    /// User-defined parameters such as `plpgsql.extra_warnings`.
+    custom: BTreeMap<String, GucEntry>,
+    /// Values saved by `SET LOCAL`, restored at the end of the transaction.
+    local: BTreeMap<&'static str, GucEntry>,
+    /// Originals of custom parameters touched by `SET LOCAL`; `None` means
+    /// the parameter did not exist before.
+    custom_local: BTreeMap<String, Option<GucEntry>>,
 }
 
 impl GucMap {
@@ -487,7 +1020,47 @@ impl GucMap {
                 )
             })
             .collect();
-        Self { entries }
+        Self {
+            entries,
+            custom: BTreeMap::new(),
+            local: BTreeMap::new(),
+            custom_local: BTreeMap::new(),
+        }
+    }
+
+    /// Normalizes a user-defined parameter name (`class.name`).
+    ///
+    /// PostgreSQL allows any two-part name containing a dot. The parser
+    /// reports dotted names as space-separated parts, so spaces are folded to
+    /// dots after known parameters have been ruled out.
+    #[must_use]
+    pub fn custom_name(raw: &str) -> Option<String> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let dotted = if lower.contains('.') {
+            lower
+        } else {
+            let words: Vec<&str> = lower.split_whitespace().collect();
+            if words.len() < 2 {
+                return None;
+            }
+            words.join(".")
+        };
+        let mut parts = dotted.split('.');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        if first.is_empty() || second.is_empty() {
+            return None;
+        }
+        Some(dotted)
+    }
+
+    /// Whether a `SET LOCAL` value is waiting to be restored.
+    #[must_use]
+    pub fn has_local_scope(&self) -> bool {
+        !self.local.is_empty()
     }
 
     /// Resolves a user-written name to its canonical form.
@@ -524,17 +1097,24 @@ impl GucMap {
     /// Returns the current value of a parameter, if it is known.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
-        let canonical = Self::canonical_name(name)?;
-        self.entries
-            .get(canonical)
-            .map(|entry| entry.value.as_str())
+        if let Some(canonical) = Self::canonical_name(name) {
+            return self
+                .entries
+                .get(canonical)
+                .map(|entry| entry.value.as_str());
+        }
+        let custom = Self::custom_name(name)?;
+        self.custom.get(&custom).map(|entry| entry.value.as_str())
     }
 
     /// Returns the source of a parameter's current value.
     #[must_use]
     pub fn source(&self, name: &str) -> Option<GucSource> {
-        let canonical = Self::canonical_name(name)?;
-        self.entries.get(canonical).map(|entry| entry.source)
+        if let Some(canonical) = Self::canonical_name(name) {
+            return self.entries.get(canonical).map(|entry| entry.source);
+        }
+        let custom = Self::custom_name(name)?;
+        self.custom.get(&custom).map(|entry| entry.source)
     }
 
     /// Sets a parameter, validating its value.
@@ -546,18 +1126,104 @@ impl GucMap {
     /// `source`, and [`GucError::InvalidValue`] when the value does not match
     /// the parameter's type.
     pub fn set(&mut self, name: &str, value: &str, source: GucSource) -> Result<(), GucError> {
-        let def = definition_of(name)?;
+        let def = match definition_of(name) {
+            Ok(def) => def,
+            Err(error) => {
+                if let Some(custom) = Self::custom_name(name) {
+                    self.custom_local.remove(&custom);
+                    self.custom.insert(
+                        custom,
+                        GucEntry {
+                            value: value.to_owned(),
+                            source,
+                        },
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         if !can_set(def, source) {
             return Err(GucError::ReadOnly {
                 name: def.name.to_owned(),
             });
         }
         let value = validate(def, value)?;
+        if source == GucSource::Session {
+            // A plain SET after SET LOCAL keeps its value past the transaction.
+            self.local.remove(def.name);
+        }
         if let Some(entry) = self.entries.get_mut(def.name) {
             entry.value = value;
             entry.source = source;
         }
         Ok(())
+    }
+
+    /// Sets a parameter for the rest of the current transaction.
+    ///
+    /// The previous value is remembered once per parameter and restored by
+    /// [`end_local_scope`](Self::end_local_scope), matching `SET LOCAL`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`set`](Self::set).
+    pub fn set_local(&mut self, name: &str, value: &str) -> Result<(), GucError> {
+        let def = match definition_of(name) {
+            Ok(def) => def,
+            Err(error) => {
+                if let Some(custom) = Self::custom_name(name) {
+                    let previous = self.custom.get(&custom).cloned();
+                    self.custom_local.entry(custom.clone()).or_insert(previous);
+                    self.custom.insert(
+                        custom,
+                        GucEntry {
+                            value: value.to_owned(),
+                            source: GucSource::Session,
+                        },
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        if !can_set(def, GucSource::Session) {
+            return Err(GucError::ReadOnly {
+                name: def.name.to_owned(),
+            });
+        }
+        let value = validate(def, value)?;
+        if let Some(current) = self.entries.get(def.name)
+            && !self.local.contains_key(def.name)
+        {
+            self.local.insert(def.name, current.clone());
+        }
+        if let Some(entry) = self.entries.get_mut(def.name) {
+            entry.value = value;
+            entry.source = GucSource::Session;
+        }
+        Ok(())
+    }
+
+    /// Restores every value saved by `SET LOCAL` and clears the local scope.
+    ///
+    /// Called when a transaction block ends, whether it commits or rolls back.
+    pub fn end_local_scope(&mut self) {
+        for (name, saved) in std::mem::take(&mut self.local) {
+            if let Some(entry) = self.entries.get_mut(name) {
+                *entry = saved;
+            }
+        }
+        for (name, saved) in std::mem::take(&mut self.custom_local) {
+            match saved {
+                Some(entry) => {
+                    self.custom.insert(name, entry);
+                }
+                None => {
+                    self.custom.remove(&name);
+                }
+            }
+        }
     }
 
     /// Restores a parameter's compiled-in default.
@@ -566,11 +1232,24 @@ impl GucMap {
     ///
     /// Same as [`set`](Self::set), except that the default always validates.
     pub fn reset(&mut self, name: &str, source: GucSource) -> Result<(), GucError> {
-        let def = definition_of(name)?;
+        let def = match definition_of(name) {
+            Ok(def) => def,
+            Err(error) => {
+                if let Some(custom) = Self::custom_name(name) {
+                    self.custom_local.remove(&custom);
+                    self.custom.remove(&custom);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         if !can_set(def, source) {
             return Err(GucError::ReadOnly {
                 name: def.name.to_owned(),
             });
+        }
+        if source == GucSource::Session {
+            self.local.remove(def.name);
         }
         if let Some(entry) = self.entries.get_mut(def.name) {
             entry.value = def.default_value.to_owned();
@@ -579,11 +1258,20 @@ impl GucMap {
         Ok(())
     }
 
-    /// Iterates over all parameters in canonical name order.
-    pub fn settings(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.entries
+    /// Iterates over all parameters (known and custom) in name order.
+    pub fn settings(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut all: Vec<(&str, &str)> = self
+            .entries
             .iter()
             .map(|(name, entry)| (*name, entry.value.as_str()))
+            .collect();
+        all.extend(
+            self.custom
+                .iter()
+                .map(|(name, entry)| (name.as_str(), entry.value.as_str())),
+        );
+        all.sort_by(|left, right| left.0.cmp(right.0));
+        all.into_iter()
     }
 }
 
@@ -628,10 +1316,11 @@ fn validate(def: &GucDef, value: &str) -> Result<String, GucError> {
             ))),
         },
         GucKind::Integer => {
-            let parsed = value
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| invalid(Some("Value must be an integer.".to_owned())))?;
+            let parsed = parse_integer(def.name, value)
+                .ok_or_else(|| invalid(Some("Value must be an integer.".to_owned())))?;
+            if parsed < 0 && !matches!(def.name, "extra_float_digits") {
+                return Err(invalid(Some("Value must not be negative.".to_owned())));
+            }
             if def.name == "port" && !(0..=65_535).contains(&parsed) {
                 return Err(invalid(Some(
                     "Port must be between 0 and 65535.".to_owned(),
@@ -671,8 +1360,87 @@ fn validate(def: &GucDef, value: &str) -> Result<String, GucError> {
                     .join(", ")
             ))))
         }
-        GucKind::String => Ok(value.to_owned()),
+        GucKind::String => {
+            if def.name == "search_path" {
+                Ok(normalize_search_path(value))
+            } else {
+                Ok(value.to_owned())
+            }
+        }
     }
+}
+
+/// Parses an integer, accepting PostgreSQL's memory (`kB`, `MB`, ...) and time
+/// (`ms`, `s`, `min`, ...) suffixes for the parameters that take them.
+///
+/// Memory values are stored in kB and time values in milliseconds.
+fn parse_integer(name: &str, value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(parsed) = value.parse::<i64>() {
+        return Some(parsed);
+    }
+    let split = value
+        .find(|character: char| {
+            !(character.is_ascii_digit() || character == '-' || character == '+')
+        })
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: i64 = number.parse().ok()?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let multiplier = if is_time_parameter(name) {
+        match unit.as_str() {
+            "us" => return Some(number / 1000),
+            "ms" => 1,
+            "s" => 1_000,
+            "min" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return None,
+        }
+    } else {
+        match unit.as_str() {
+            "b" => return Some(number / 1024),
+            "kb" => 1,
+            "mb" => 1_024,
+            "gb" => 1_048_576,
+            "tb" => 1_073_741_824,
+            _ => return None,
+        }
+    };
+    number.checked_mul(multiplier)
+}
+
+/// Whether a parameter is measured in milliseconds.
+fn is_time_parameter(name: &str) -> bool {
+    name.ends_with("_timeout")
+        || matches!(
+            name,
+            "deadlock_timeout" | "vacuum_cost_delay" | "log_min_duration_statement"
+        )
+}
+
+/// Canonicalizes a `search_path` value: comma-separated elements with single
+/// spaces after commas and no surrounding whitespace.
+fn normalize_search_path(value: &str) -> String {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for character in value.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            ',' if !quoted => {
+                parts.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    parts.push(current.trim().to_owned());
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
 }
 
 /// Lower-cases and folds separators so `UTF-8`, `utf_8` and `UTF8` compare
@@ -804,6 +1572,94 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(names, sorted);
         assert!(names.contains(&"server_version"));
+    }
+
+    #[test]
+    fn integer_values_accept_units() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set("statement_timeout", "1s", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("statement_timeout"), Some("1000"));
+        gucs.set("statement_timeout", "500ms", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("statement_timeout"), Some("500"));
+        gucs.set("statement_timeout", "2min", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("statement_timeout"), Some("120000"));
+        gucs.set("work_mem", "64MB", GucSource::Session).unwrap();
+        assert_eq!(gucs.get("work_mem"), Some("65536"));
+        gucs.set("work_mem", "1GB", GucSource::Session).unwrap();
+        assert_eq!(gucs.get("work_mem"), Some("1048576"));
+        assert!(matches!(
+            gucs.set("work_mem", "12parsecs", GucSource::Session),
+            Err(GucError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            gucs.set("statement_timeout", "-1s", GucSource::Session),
+            Err(GucError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn search_path_is_canonicalized() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set(
+            "search_path",
+            " public ,  pg_catalog , \"$user\" ",
+            GucSource::Session,
+        )
+        .unwrap();
+        assert_eq!(
+            gucs.get("search_path"),
+            Some("public, pg_catalog, \"$user\"")
+        );
+        gucs.set("search_path", "", GucSource::Session).unwrap();
+        assert_eq!(gucs.get("search_path"), Some(""));
+    }
+
+    #[test]
+    fn set_local_is_restored_at_transaction_end() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set("application_name", "before", GucSource::Session)
+            .unwrap();
+        gucs.set_local("application_name", "inside").unwrap();
+        assert_eq!(gucs.get("application_name"), Some("inside"));
+        assert!(gucs.has_local_scope());
+        gucs.end_local_scope();
+        assert_eq!(gucs.get("application_name"), Some("before"));
+        assert!(!gucs.has_local_scope());
+    }
+
+    #[test]
+    fn plain_set_after_set_local_survives() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set_local("application_name", "local").unwrap();
+        gucs.set("application_name", "session", GucSource::Session)
+            .unwrap();
+        gucs.end_local_scope();
+        assert_eq!(gucs.get("application_name"), Some("session"));
+    }
+
+    #[test]
+    fn custom_parameters_round_trip() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set("plpgsql.extra_warnings", "all", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("plpgsql.extra_warnings"), Some("all"));
+        assert_eq!(gucs.get("plpgsql extra_warnings"), Some("all"));
+        assert!(
+            gucs.settings()
+                .any(|(name, _)| name == "plpgsql.extra_warnings")
+        );
+        gucs.set_local("plpgsql.extra_warnings", "none").unwrap();
+        assert_eq!(gucs.get("plpgsql.extra_warnings"), Some("none"));
+        gucs.end_local_scope();
+        assert_eq!(gucs.get("plpgsql.extra_warnings"), Some("all"));
+        gucs.reset("plpgsql.extra_warnings", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("plpgsql.extra_warnings"), None);
+        // A single unknown word is not a valid custom parameter.
+        assert!(gucs.set("nope", "1", GucSource::Session).is_err());
     }
 
     #[test]

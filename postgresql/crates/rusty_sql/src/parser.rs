@@ -5834,6 +5834,30 @@ impl<'a> Parser<'a> {
             let _ = self.eat_keyword(Keyword::Session);
             false
         };
+        if self.check_keyword(Keyword::Transaction) {
+            return self.parse_set_transaction_modes(start, local);
+        }
+        if matches!(&self.peek().kind, TokenKind::Ident(word) if word.eq_ignore_ascii_case("characteristics"))
+        {
+            self.advance();
+            self.expect_keyword(Keyword::As)?;
+            self.expect_keyword(Keyword::Transaction)?;
+            return self.parse_transaction_modes(start, local);
+        }
+        if let Some(name) = self.parse_set_special_name() {
+            let _ = self.eat_keyword(Keyword::To) || self.eat_operator("=");
+            let value = if self.eat_keyword(Keyword::Default) {
+                SetValue::Default
+            } else {
+                SetValue::Values(vec![self.parse_loose_value()?])
+            };
+            return Ok(SetStmt {
+                local,
+                name,
+                value,
+                span: self.span_from(start),
+            });
+        }
         let name = self.parse_setting_name()?;
         let is_time_zone =
             name.parts.len() == 2 && name.parts[0].value == "time" && name.parts[1].value == "zone";
@@ -5849,6 +5873,126 @@ impl<'a> Parser<'a> {
             name,
             value,
             span: self.span_from(start),
+        })
+    }
+
+    fn parse_set_transaction_modes(
+        &mut self,
+        start: usize,
+        local: bool,
+    ) -> Result<SetStmt, ParseError> {
+        self.expect_keyword(Keyword::Transaction)?;
+        self.parse_transaction_modes(start, local)
+    }
+
+    /// Parses the mode list of `SET TRANSACTION` / `SET SESSION
+    /// CHARACTERISTICS AS TRANSACTION` into ordinary parameter assignments.
+    fn parse_transaction_modes(
+        &mut self,
+        start: usize,
+        local: bool,
+    ) -> Result<SetStmt, ParseError> {
+        let mut last: Option<(String, String)> = None;
+        loop {
+            if self.eat_keyword(Keyword::Isolation) {
+                self.expect_keyword(Keyword::Level)?;
+                let mut words = Vec::new();
+                while let Some(word) = self.peek_lower_word() {
+                    if !matches!(
+                        word.as_str(),
+                        "read" | "uncommitted" | "committed" | "repeatable" | "serializable"
+                    ) {
+                        break;
+                    }
+                    self.advance();
+                    words.push(word);
+                }
+                if words.is_empty() {
+                    return Err(self.syntax_error());
+                }
+                last.get_or_insert(("transaction_isolation".to_owned(), words.join(" ")));
+            } else if self.eat_keyword(Keyword::Read) {
+                let only = if self.eat_keyword(Keyword::Only) {
+                    true
+                } else {
+                    self.expect_keyword(Keyword::Write)?;
+                    false
+                };
+                last.get_or_insert((
+                    "transaction_read_only".to_owned(),
+                    if only { "on" } else { "off" }.to_owned(),
+                ));
+            } else if self.eat_keyword(Keyword::Deferrable) {
+                last.get_or_insert(("transaction_deferrable".to_owned(), "on".to_owned()));
+            } else if self.eat_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Deferrable)?;
+                last.get_or_insert(("transaction_deferrable".to_owned(), "off".to_owned()));
+            } else {
+                break;
+            }
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        let Some((name, value)) = last else {
+            return Err(self.syntax_error());
+        };
+        let span = self.peek().span;
+        Ok(SetStmt {
+            local,
+            name: ObjectName {
+                parts: vec![Ident {
+                    value: name,
+                    quoted: false,
+                    span,
+                }],
+                span,
+            },
+            value: SetValue::Values(vec![Expr {
+                kind: ExprKind::ColumnRef(ColumnRef {
+                    parts: vec![Ident {
+                        value,
+                        quoted: false,
+                        span,
+                    }],
+                }),
+                span,
+            }]),
+            span: self.span_from(start),
+        })
+    }
+
+    /// The current token as a lower-case word, when it is an identifier or a
+    /// keyword.
+    fn peek_lower_word(&self) -> Option<String> {
+        match &self.peek().kind {
+            TokenKind::Ident(word) => Some(word.to_ascii_lowercase()),
+            TokenKind::Keyword(keyword) => Some(keyword.as_str().to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    /// Recognizes the `SET [SESSION] AUTHORIZATION` and `SET ROLE` forms, which
+    /// name their target before the value instead of using `TO`/`=`.
+    fn parse_set_special_name(&mut self) -> Option<ObjectName> {
+        let word = match self.peek().kind {
+            TokenKind::Ident(ref word) => word.to_ascii_lowercase(),
+            TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
+            _ => return None,
+        };
+        let canonical = match word.as_str() {
+            "authorization" => "session_authorization",
+            "role" => "role",
+            _ => return None,
+        };
+        let token = self.advance();
+        Some(ObjectName {
+            parts: vec![Ident {
+                value: canonical.to_owned(),
+                quoted: false,
+                span: token.span,
+            }],
+            span: token.span,
         })
     }
 
@@ -5903,12 +6047,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_loose_value(&mut self) -> Result<Expr, ParseError> {
-        if self.check_keyword(Keyword::On) {
+        // Bare boolean words are accepted where a value is expected, so
+        // `SET enable_seqscan = no` works like PostgreSQL.
+        let word = match &self.peek().kind {
+            TokenKind::Keyword(keyword @ (Keyword::On | Keyword::No)) => {
+                Some(keyword.as_str().to_ascii_lowercase())
+            }
+            TokenKind::Ident(word) => {
+                let lower = word.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "off" | "yes" | "true" | "false" | "on" | "no"
+                )
+                .then_some(lower)
+            }
+            _ => None,
+        };
+        if let Some(word) = word {
             let token = self.advance();
             return Ok(Expr {
                 kind: ExprKind::ColumnRef(ColumnRef {
                     parts: vec![Ident {
-                        value: "on".to_string(),
+                        value: word,
                         quoted: false,
                         span: token.span,
                     }],

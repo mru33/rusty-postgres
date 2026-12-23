@@ -107,7 +107,7 @@ pub fn describe(
 ) -> Result<Option<Vec<FieldDescription>>, DbError> {
     match statement {
         Statement::Select(select) => Ok(Some(describe_select(state, select)?)),
-        Statement::Show(show) => Ok(Some(show_fields(show)?)),
+        Statement::Show(show) => Ok(Some(show_fields(state, show)?)),
         Statement::Set(_) | Statement::Transaction(_) | Statement::Empty(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
@@ -216,7 +216,7 @@ pub fn default_column_name(expr: &Expr) -> String {
 // SHOW / SET
 // ---------------------------------------------------------------------------
 
-fn show_fields(show: &ShowStmt) -> Result<Vec<FieldDescription>, DbError> {
+fn show_fields(state: &SessionState, show: &ShowStmt) -> Result<Vec<FieldDescription>, DbError> {
     match &show.target {
         ShowTarget::All => Ok(vec![
             field_description("name", oid::OID_TEXT),
@@ -225,15 +225,17 @@ fn show_fields(show: &ShowStmt) -> Result<Vec<FieldDescription>, DbError> {
         ]),
         ShowTarget::Name(name) => {
             let raw = object_name_text(name);
-            let canonical = GucMap::canonical_name(&raw)
+            let display = GucMap::canonical_name(&raw)
+                .map(str::to_owned)
+                .or_else(|| state.gucs.get(&raw).and_then(|_| GucMap::custom_name(&raw)))
                 .ok_or_else(|| DbError::unrecognized_parameter(&raw))?;
-            Ok(vec![field_description(canonical, oid::OID_TEXT)])
+            Ok(vec![field_description(display, oid::OID_TEXT)])
         }
     }
 }
 
 fn execute_show(state: &SessionState, show: &ShowStmt) -> Result<QueryResult, DbError> {
-    let fields = show_fields(show)?;
+    let fields = show_fields(state, show)?;
     let rows = match &show.target {
         ShowTarget::All => state
             .gucs
@@ -251,9 +253,11 @@ fn execute_show(state: &SessionState, show: &ShowStmt) -> Result<QueryResult, Db
             .collect(),
         ShowTarget::Name(name) => {
             let raw = object_name_text(name);
-            let canonical = GucMap::canonical_name(&raw)
-                .ok_or_else(|| DbError::unrecognized_parameter(&raw))?;
-            let value = state.gucs.get(canonical).unwrap_or("").to_owned();
+            let value = state
+                .gucs
+                .get(&raw)
+                .ok_or_else(|| DbError::unrecognized_parameter(&raw))?
+                .to_owned();
             vec![vec![Datum::Text(value)]]
         }
     };
@@ -262,6 +266,7 @@ fn execute_show(state: &SessionState, show: &ShowStmt) -> Result<QueryResult, Db
 
 fn execute_set(state: &mut SessionState, set: &SetStmt) -> Result<QueryResult, DbError> {
     let name = object_name_text(&set.name);
+    let canonical = GucMap::canonical_name(&name);
     let value = match &set.value {
         SetValue::Default => None,
         SetValue::FromCurrent => {
@@ -294,9 +299,31 @@ fn execute_set(state: &mut SessionState, set: &SetStmt) -> Result<QueryResult, D
         }
     };
 
-    match value {
-        Some(value) => state.gucs.set(&name, &value, GucSource::Session)?,
-        None => state.gucs.reset(&name, GucSource::Session)?,
+    // `SET SESSION AUTHORIZATION` and `SET ROLE` also change the effective
+    // role. The authenticated user is the fallback for DEFAULT.
+    let mut value = value;
+    if canonical == Some("session_authorization") {
+        if value.is_none() {
+            value = Some(state.user.clone());
+        }
+        state.gucs.set("role", "none", GucSource::Session)?;
+    }
+
+    if set.local {
+        match value {
+            Some(value) => state.gucs.set_local(&name, &value)?,
+            None => {
+                let default = crate::guc::definition(canonical.unwrap_or(""))
+                    .map(|def| def.default_value)
+                    .unwrap_or("");
+                state.gucs.set_local(&name, default)?;
+            }
+        }
+    } else {
+        match value {
+            Some(value) => state.gucs.set(&name, &value, GucSource::Session)?,
+            None => state.gucs.reset(&name, GucSource::Session)?,
+        }
     }
     Ok(QueryResult::command("SET"))
 }
@@ -331,10 +358,12 @@ fn execute_transaction(
         TransactionKind::Commit => {
             let failed = state.failed();
             state.tx_status = TransactionStatus::Idle;
+            state.gucs.end_local_scope();
             if failed { "ROLLBACK" } else { "COMMIT" }
         }
         TransactionKind::Rollback => {
             state.tx_status = TransactionStatus::Idle;
+            state.gucs.end_local_scope();
             "ROLLBACK"
         }
         TransactionKind::Savepoint => "SAVEPOINT",
