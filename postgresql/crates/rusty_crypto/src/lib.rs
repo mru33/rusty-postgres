@@ -110,7 +110,7 @@ pub use random::{random_array, random_bytes};
 pub use scram::{
     ScramClient, ScramKeys, ScramServer, parse_scram_sha256_verifier, prepared_password, saslprep,
     scram_sha256_client, scram_sha256_keys, scram_sha256_server, scram_sha256_verifier,
-    validate_nonce,
+    tls_server_end_point, validate_nonce,
 };
 pub use scrypt::{scrypt, scrypt_hash, scrypt_verify};
 pub use sha1::Sha1;

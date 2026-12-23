@@ -1,6 +1,6 @@
 //! The TLS 1.3 key schedule (RFC 8446 section 7.1) built on HKDF-SHA-256.
 
-use rusty_crypto::ct_eq;
+use rusty_crypto::{ct_eq, zeroize};
 
 use crate::crypto_provider::{CryptoProvider, default_provider};
 use crate::error::TlsError;
@@ -87,6 +87,15 @@ pub struct TrafficSecret {
     key: Vec<u8>,
     iv: Vec<u8>,
     finished_key: Vec<u8>,
+}
+
+impl Drop for TrafficSecret {
+    fn drop(&mut self) {
+        zeroize(&mut self.secret);
+        zeroize(&mut self.key);
+        zeroize(&mut self.iv);
+        zeroize(&mut self.finished_key);
+    }
 }
 
 impl TrafficSecret {
@@ -178,6 +187,12 @@ pub struct ApplicationSecrets {
     exporter_master_secret: Vec<u8>,
 }
 
+impl Drop for ApplicationSecrets {
+    fn drop(&mut self) {
+        zeroize(&mut self.exporter_master_secret);
+    }
+}
+
 impl ApplicationSecrets {
     /// `client_application_traffic_secret_0` and its derived key material.
     pub fn client(&self) -> &TrafficSecret {
@@ -207,6 +222,14 @@ pub struct KeySchedule {
     early_secret: Vec<u8>,
     handshake_secret: Vec<u8>,
     master_secret: Vec<u8>,
+}
+
+impl Drop for KeySchedule {
+    fn drop(&mut self) {
+        zeroize(&mut self.early_secret);
+        zeroize(&mut self.handshake_secret);
+        zeroize(&mut self.master_secret);
+    }
 }
 
 impl KeySchedule {

@@ -1,6 +1,6 @@
 //! ChaCha20 stream cipher (RFC 8439).
 
-use crate::CryptoError;
+use crate::{CryptoError, zeroize};
 
 const KEY_WORDS: usize = 8;
 const NONCE_WORDS: usize = 3;
@@ -149,6 +149,14 @@ pub struct ChaCha20 {
     state: [u32; 16],
     keystream: [u8; 64],
     offset: usize,
+}
+
+impl Drop for ChaCha20 {
+    fn drop(&mut self) {
+        zeroize(&mut self.keystream);
+        self.state = [0u32; 16];
+        std::hint::black_box(&mut self.state);
+    }
 }
 
 impl ChaCha20 {

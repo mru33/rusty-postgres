@@ -1,5 +1,7 @@
 //! TLS 1.3 record protection (RFC 8446 section 5).
 
+use rusty_crypto::zeroize;
+
 use crate::crypto_provider::{CryptoProvider, default_provider};
 use crate::error::TlsError;
 use crate::keyschedule::{IV_LEN, KEY_LEN, TrafficSecret};
@@ -103,6 +105,13 @@ pub struct RecordKeys {
     key: Vec<u8>,
     iv: Vec<u8>,
     sequence: u64,
+}
+
+impl Drop for RecordKeys {
+    fn drop(&mut self) {
+        zeroize(&mut self.key);
+        zeroize(&mut self.iv);
+    }
 }
 
 impl RecordKeys {

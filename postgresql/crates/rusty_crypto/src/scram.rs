@@ -15,7 +15,8 @@
 //! what PostgreSQL's libpq does, so non-ASCII passwords still interoperate.
 
 use crate::{
-    CryptoError, Sha256, base64_decode, base64_encode, ct_eq, hmac_sha256, pbkdf2_hmac_sha256,
+    CryptoError, Sha256, Sha384, Sha512, base64_decode, base64_encode, ct_eq, hmac_sha256,
+    parse_certificate, pbkdf2_hmac_sha256, zeroize,
 };
 
 /// Smallest iteration count accepted by this module.
@@ -88,6 +89,24 @@ pub fn validate_nonce(nonce: &str) -> Result<(), CryptoError> {
     Ok(())
 }
 
+/// Compute the `tls-server-end-point` channel-binding data for a certificate.
+///
+/// RFC 5929 defines this as a hash of the DER certificate using the hash of
+/// the certificate's signature algorithm, except that MD5 and SHA-1 are
+/// upgraded to SHA-256. Algorithms this crate does not recognize fall back to
+/// SHA-256. The result is what [`ScramClient::new_with_channel_binding`] and
+/// [`ScramServer::new_with_channel_binding`] expect.
+pub fn tls_server_end_point(certificate_der: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let certificate = parse_certificate(certificate_der)?;
+    let digest = match certificate.signature_algorithm.as_str() {
+        // MD5 and SHA-1 are deliberately not allowed by RFC 5929.
+        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Sha384::digest(certificate_der).to_vec(),
+        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Sha512::digest(certificate_der).to_vec(),
+        _ => Sha256::digest(certificate_der).to_vec(),
+    };
+    Ok(digest)
+}
+
 fn escape_username(username: &str) -> String {
     username.replace('=', "=3D").replace(',', "=2C")
 }
@@ -141,7 +160,10 @@ fn fixed_32(bytes: Vec<u8>) -> Result<[u8; 32], CryptoError> {
 }
 
 /// SCRAM-SHA-256 keys derived from a password.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The stored and server keys are zeroized when the value is dropped, and the
+/// `Debug` representation redacts them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScramKeys {
     /// Salt used for key derivation.
     pub salt: Vec<u8>,
@@ -151,6 +173,25 @@ pub struct ScramKeys {
     pub stored_key: [u8; 32],
     /// `HMAC(SaltedPassword, "Server Key")`.
     pub server_key: [u8; 32],
+}
+
+impl std::fmt::Debug for ScramKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScramKeys")
+            .field("salt", &self.salt)
+            .field("iterations", &self.iterations)
+            .field("stored_key", &"<redacted>")
+            .field("server_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ScramKeys {
+    fn drop(&mut self) {
+        zeroize(&mut self.salt);
+        zeroize(&mut self.stored_key);
+        zeroize(&mut self.server_key);
+    }
 }
 
 /// Derive the SCRAM-SHA-256 client/server keys from a password.
@@ -168,10 +209,14 @@ pub fn scram_sha256_keys(
     }
     validate_iterations(iterations)?;
     let prepared = prepared_password(password);
-    let salted_password = pbkdf2_hmac_sha256(prepared.as_bytes(), salt, iterations, 32)?;
-    let client_key = hmac_sha256(&salted_password, b"Client Key");
+    let mut salted_password = pbkdf2_hmac_sha256(prepared.as_bytes(), salt, iterations, 32)?;
+    let mut prepared_bytes = prepared.into_bytes();
+    zeroize(&mut prepared_bytes);
+    let mut client_key = hmac_sha256(&salted_password, b"Client Key");
     let stored_key = Sha256::digest(&client_key);
     let server_key = hmac_sha256(&salted_password, b"Server Key");
+    zeroize(&mut salted_password);
+    zeroize(&mut client_key);
     Ok(ScramKeys {
         salt: salt.to_vec(),
         iterations,
@@ -249,10 +294,18 @@ struct ClientStep {
     server_signature: [u8; 32],
 }
 
+impl Drop for ClientStep {
+    fn drop(&mut self) {
+        zeroize(&mut self.proof);
+        zeroize(&mut self.server_signature);
+    }
+}
+
 fn compute_client(
     password: &str,
     client_first_bare: &str,
     server_first: &str,
+    cbind_input: &[u8],
 ) -> Result<ClientStep, CryptoError> {
     let first_attrs = attributes(client_first_bare)?;
     let client_nonce = require_attribute(&first_attrs, 'r')?;
@@ -276,12 +329,15 @@ fn compute_client(
     validate_iterations(iterations)?;
 
     let prepared = prepared_password(password);
-    let salted_password = pbkdf2_hmac_sha256(prepared.as_bytes(), &salt, iterations, 32)?;
-    let client_key = hmac_sha256(&salted_password, b"Client Key");
+    let mut salted_password = pbkdf2_hmac_sha256(prepared.as_bytes(), &salt, iterations, 32)?;
+    let mut prepared_bytes = prepared.into_bytes();
+    zeroize(&mut prepared_bytes);
+    let mut client_key = hmac_sha256(&salted_password, b"Client Key");
     let stored_key = Sha256::digest(&client_key);
     let server_key = hmac_sha256(&salted_password, b"Server Key");
+    zeroize(&mut salted_password);
 
-    let client_final_without_proof = format!("c=biws,r={nonce}");
+    let client_final_without_proof = format!("c={},r={nonce}", base64_encode(cbind_input));
     let auth_message = format!("{client_first_bare},{server_first},{client_final_without_proof}");
     let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
     let mut proof = [0u8; 32];
@@ -293,6 +349,7 @@ fn compute_client(
         *proof_byte = key_byte ^ signature_byte;
     }
     let server_signature = hmac_sha256(&server_key, auth_message.as_bytes());
+    zeroize(&mut client_key);
 
     Ok(ClientStep {
         client_final_without_proof,
@@ -315,30 +372,63 @@ fn compute_client(
 pub struct ScramClient {
     password: String,
     client_first_bare: String,
+    gs2_header: String,
+    channel_binding: Option<Vec<u8>>,
     step: Option<ClientStep>,
 }
 
+impl Drop for ScramClient {
+    fn drop(&mut self) {
+        let mut password = std::mem::take(&mut self.password).into_bytes();
+        zeroize(&mut password);
+    }
+}
+
 impl ScramClient {
-    /// Start a client exchange.
+    /// Start a client exchange without channel binding.
     ///
     /// `client_nonce` must be unique per connection, printable ASCII without
     /// commas (see [`validate_nonce`]). It should contain randomness; use
     /// [`random_bytes`](crate::random_bytes) and base64 for that.
     pub fn new(username: &str, password: &str, client_nonce: &str) -> Result<Self, CryptoError> {
+        Self::new_with_channel_binding(username, password, client_nonce, None)
+    }
+
+    /// Start a client exchange, optionally using `tls-server-end-point`
+    /// channel binding (RFC 5929).
+    ///
+    /// `channel_binding` is the hash of the server certificate, as returned by
+    /// [`tls_server_end_point`]. When it is `Some`, the GS2 header is
+    /// `p=tls-server-end-point,,` and the binding data is mixed into the
+    /// client-final `c=` attribute, which ties the authentication exchange to
+    /// the TLS connection the client actually sees.
+    pub fn new_with_channel_binding(
+        username: &str,
+        password: &str,
+        client_nonce: &str,
+        channel_binding: Option<&[u8]>,
+    ) -> Result<Self, CryptoError> {
         validate_nonce(client_nonce)?;
         if username.contains('\0') {
             return Err(invalid("SCRAM username must not contain NUL"));
         }
+        let gs2_header = if channel_binding.is_some() {
+            "p=tls-server-end-point,,"
+        } else {
+            "n,,"
+        };
         Ok(Self {
             password: password.to_string(),
             client_first_bare: format!("n={},r={}", escape_username(username), client_nonce),
+            gs2_header: gs2_header.to_string(),
+            channel_binding: channel_binding.map(<[u8]>::to_vec),
             step: None,
         })
     }
 
-    /// The full client-first message, including the `n,,` GS2 header.
+    /// The full client-first message, including the GS2 header.
     pub fn client_first(&self) -> String {
-        format!("n,,{}", self.client_first_bare)
+        format!("{}{}", self.gs2_header, self.client_first_bare)
     }
 
     /// The client-first message without the GS2 header.
@@ -351,10 +441,15 @@ impl ScramClient {
     /// Returns [`CryptoError::InvalidInput`] for a malformed message or a
     /// nonce that does not extend the client nonce.
     pub fn handle_server_first(&mut self, server_first: &str) -> Result<(), CryptoError> {
+        let mut cbind_input = self.gs2_header.as_bytes().to_vec();
+        if let Some(binding) = &self.channel_binding {
+            cbind_input.extend_from_slice(binding);
+        }
         self.step = Some(compute_client(
             &self.password,
             &self.client_first_bare,
             server_first,
+            &cbind_input,
         )?);
         Ok(())
     }
@@ -412,7 +507,8 @@ pub struct ScramServer {
     client_first_bare: Option<String>,
     server_first: Option<String>,
     full_nonce: Option<String>,
-    channel_binding: Option<String>,
+    channel_binding: Option<Vec<u8>>,
+    cbind_input: Option<Vec<u8>>,
 }
 
 impl ScramServer {
@@ -421,11 +517,41 @@ impl ScramServer {
     /// `server_nonce` follows the same rules as the client nonce. Returns
     /// [`CryptoError::InvalidInput`] for a malformed verifier or nonce.
     pub fn new(verifier: &str, server_nonce: &str) -> Result<Self, CryptoError> {
-        Self::from_keys(parse_scram_sha256_verifier(verifier)?, server_nonce)
+        Self::new_with_channel_binding(verifier, server_nonce, None)
+    }
+
+    /// Start a server exchange that can accept `tls-server-end-point`
+    /// channel binding.
+    ///
+    /// `channel_binding` is the hash of this server's certificate, as returned
+    /// by [`tls_server_end_point`]. When it is `Some`, a client that supports
+    /// channel binding must send the matching `p=tls-server-end-point` GS2
+    /// header, and a client that sends `y` (claiming the server does not
+    /// support it) is rejected as a downgrade.
+    pub fn new_with_channel_binding(
+        verifier: &str,
+        server_nonce: &str,
+        channel_binding: Option<&[u8]>,
+    ) -> Result<Self, CryptoError> {
+        Self::from_keys_with_channel_binding(
+            parse_scram_sha256_verifier(verifier)?,
+            server_nonce,
+            channel_binding,
+        )
     }
 
     /// Start a server exchange from already-derived [`ScramKeys`].
     pub fn from_keys(keys: ScramKeys, server_nonce: &str) -> Result<Self, CryptoError> {
+        Self::from_keys_with_channel_binding(keys, server_nonce, None)
+    }
+
+    /// Start a server exchange from [`ScramKeys`] with optional channel
+    /// binding data; see [`Self::new_with_channel_binding`].
+    pub fn from_keys_with_channel_binding(
+        keys: ScramKeys,
+        server_nonce: &str,
+        channel_binding: Option<&[u8]>,
+    ) -> Result<Self, CryptoError> {
         validate_nonce(server_nonce)?;
         Ok(Self {
             keys,
@@ -433,15 +559,17 @@ impl ScramServer {
             client_first_bare: None,
             server_first: None,
             full_nonce: None,
-            channel_binding: None,
+            channel_binding: channel_binding.map(<[u8]>::to_vec),
+            cbind_input: None,
         })
     }
 
     /// Process the client-first message and return the server-first message.
     ///
-    /// Only the `n` and `y` GS2 channel-binding flags without an
-    /// authorization identity are supported; channel binding (`p=`) and
-    /// `a=` authzid return [`CryptoError::InvalidInput`].
+    /// The `n`, `y` and `p=tls-server-end-point` GS2 channel-binding flags
+    /// are accepted when no authorization identity is present. A `p=` flag
+    /// requires that this server was created with channel binding data, and
+    /// `y` is rejected in that case because it signals a downgrade.
     pub fn handle_client_first(&mut self, client_first: &str) -> Result<String, CryptoError> {
         let mut parts = client_first.splitn(3, ',');
         let flag = parts
@@ -453,14 +581,30 @@ impl ScramServer {
         let bare = parts
             .next()
             .ok_or_else(|| invalid("malformed SCRAM client-first message"))?;
-        if flag.starts_with("p=") {
-            return Err(invalid("SCRAM channel binding is not supported"));
-        }
-        if flag != "n" && flag != "y" {
-            return Err(invalid("unsupported SCRAM GS2 channel-binding flag"));
-        }
         if !authzid.is_empty() {
             return Err(invalid("SCRAM authorization identity is not supported"));
+        }
+
+        let mut cbind_input = format!("{flag},{authzid},").into_bytes();
+        match flag {
+            "n" => {}
+            "y" => {
+                if self.channel_binding.is_some() {
+                    return Err(invalid(
+                        "SCRAM client claims the server has no channel binding",
+                    ));
+                }
+            }
+            "p=tls-server-end-point" => {
+                let binding = self.channel_binding.as_ref().ok_or_else(|| {
+                    invalid("SCRAM channel binding is not available on this server")
+                })?;
+                cbind_input.extend_from_slice(binding);
+            }
+            _ if flag.starts_with("p=") => {
+                return Err(invalid("unsupported SCRAM channel-binding type"));
+            }
+            _ => return Err(invalid("unsupported SCRAM GS2 channel-binding flag")),
         }
 
         let attrs = attributes(bare)?;
@@ -480,7 +624,7 @@ impl ScramServer {
         self.client_first_bare = Some(bare.to_string());
         self.server_first = Some(server_first.clone());
         self.full_nonce = Some(full_nonce);
-        self.channel_binding = Some(format!("{flag},{authzid},"));
+        self.cbind_input = Some(cbind_input);
         Ok(server_first)
     }
 
@@ -504,10 +648,9 @@ impl ScramServer {
         }
         let channel = require_attribute(&attrs, 'c')?;
         let expected_channel = base64_encode(
-            self.channel_binding
+            self.cbind_input
                 .as_ref()
-                .ok_or_else(|| invalid("client-first message not handled yet"))?
-                .as_bytes(),
+                .ok_or_else(|| invalid("client-first message not handled yet"))?,
         );
         if channel != expected_channel {
             return Err(invalid("SCRAM channel-binding data mismatch"));
@@ -533,6 +676,7 @@ impl ScramServer {
             *key_byte = proof_byte ^ signature_byte;
         }
         let stored_key = Sha256::digest(&client_key);
+        zeroize(&mut client_key);
         if !ct_eq(&stored_key, &self.keys.stored_key) {
             return Err(CryptoError::AuthenticationFailed);
         }
@@ -556,7 +700,7 @@ pub fn scram_sha256_client(
     server_first: &str,
     server_final: &str,
 ) -> Result<String, CryptoError> {
-    let step = compute_client(password, client_first_bare, server_first)?;
+    let step = compute_client(password, client_first_bare, server_first, b"n,,")?;
     let attrs = attributes(server_final)?;
     if let Some(error) = attribute(&attrs, 'e') {
         return Err(invalid(format!("server reported SCRAM error: {error}")));
