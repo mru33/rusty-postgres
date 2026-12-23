@@ -20,7 +20,8 @@ use crate::handshake::{
     KeyShareEntry, KeyUpdate, MESSAGE_CERTIFICATE, MESSAGE_CERTIFICATE_REQUEST,
     MESSAGE_CERTIFICATE_VERIFY, MESSAGE_CLIENT_HELLO, MESSAGE_ENCRYPTED_EXTENSIONS,
     MESSAGE_FINISHED, MESSAGE_KEY_UPDATE, MESSAGE_NEW_SESSION_TICKET, MESSAGE_SERVER_HELLO,
-    NewSessionTicket, PskIdentity, ServerHello, TLS13_VERSION, X25519_GROUP,
+    NewSessionTicket, PskIdentity, RSA_PKCS1_SHA256, RSA_PSS_RSAE_SHA256, ServerHello,
+    TLS13_VERSION, X25519_GROUP,
 };
 use crate::hash::HashProvider;
 use crate::identity::{CertificateKey, ServerIdentity};
@@ -184,6 +185,10 @@ pub struct ClientConfig<'a> {
     pub session_cache: Option<Arc<dyn SessionCache>>,
     /// DER certificate revocation list checked against the server chain.
     pub crl: Option<&'a [u8]>,
+    /// Whether the server certificate's subjectAltName must match the
+    /// requested server name. Set this to false to validate the chain only
+    /// (`sslmode=verify-ca`); the name is still sent as SNI.
+    pub verify_hostname: bool,
     /// Whether to offer `psk_dhe_ke` or `psk_ke` when resuming.
     pub psk_mode: PskMode,
     /// Whether the first ClientHello carries an X25519 key share. Sending no
@@ -200,6 +205,7 @@ impl Default for ClientConfig<'_> {
             client_identity: None,
             session_cache: None,
             crl: None,
+            verify_hostname: true,
             psk_mode: PskMode::PskDheKe,
             send_initial_key_share: true,
             provider: default_provider(),
@@ -967,7 +973,12 @@ impl<S: Read + Write> TlsStream<S> {
             server_name: Some(server_name.to_string()),
             alpn_protocols: vec![ALPN_POSTGRESQL.to_string()],
             supported_groups: vec![X25519_GROUP],
-            signature_algorithms: vec![ED25519_SIGNATURE, ECDSA_P256_SHA256],
+            signature_algorithms: vec![
+                ED25519_SIGNATURE,
+                ECDSA_P256_SHA256,
+                RSA_PSS_RSAE_SHA256,
+                RSA_PKCS1_SHA256,
+            ],
             supported_versions: vec![TLS13_VERSION],
             key_shares: if include_key_share {
                 vec![KeyShareEntry {
@@ -1278,8 +1289,17 @@ impl<S: Read + Write> TlsStream<S> {
             let ca = config.ca.ok_or_else(|| {
                 TlsError::Unsupported("server certificate received without a CA bundle".into())
             })?;
-            let validated =
-                verify_server_certificate_full(&chain, ca, server_name, now, config.crl)?;
+            let validated = verify_server_certificate_full(
+                &chain,
+                ca,
+                if config.verify_hostname {
+                    Some(server_name)
+                } else {
+                    None
+                },
+                now,
+                config.crl,
+            )?;
             self.peer_policies = validated.policies;
             leaf_certificate = Some(validated.leaf);
 
@@ -1535,6 +1555,16 @@ impl TlsConnector {
 
     /// Run the client handshake with client authentication, resumption and
     /// cipher-suite settings from `config`.
+    pub fn connect_with_config<S: Read + Write>(
+        stream: S,
+        server_name: &str,
+        config: &ClientConfig<'_>,
+    ) -> Result<TlsStream<S>, TlsError> {
+        Self::connect_with_config_at(stream, server_name, config, SystemTime::now())
+    }
+
+    /// Like [`TlsConnector::connect_with_config`], with an explicit clock for
+    /// certificate validity checks.
     pub fn connect_with_config_at<S: Read + Write>(
         stream: S,
         server_name: &str,

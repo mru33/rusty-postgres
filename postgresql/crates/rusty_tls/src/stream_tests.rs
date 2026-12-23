@@ -50,6 +50,7 @@ fn client_config<'a>(
         client_identity,
         session_cache,
         crl: None,
+        verify_hostname: true,
         psk_mode,
         send_initial_key_share: true,
         provider: default_provider(),
@@ -178,6 +179,33 @@ fn handshake_rejects_wrong_hostname() {
     );
     assert!(matches!(result, Err(TlsError::Alert(42))));
     assert!(server_thread.join().expect("server thread").is_err());
+}
+
+#[test]
+fn verify_ca_accepts_hostname_mismatch() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, ca_pem) = certificate_identity(server, ca, "localhost");
+    let (client_end, server_end) = memory_pair();
+
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.write_all(b"ok").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let mut config = client_config(Some(ca_pem.as_bytes()), None, None, PskMode::PskDheKe);
+    config.verify_hostname = false;
+    let mut client =
+        TlsConnector::connect_with_config_at(client_end, "other.example", &config, clock())
+            .expect("chain-only handshake");
+    let mut ready = [0u8; 2];
+    client.read_exact(&mut ready).expect("read");
+    assert_eq!(&ready, b"ok");
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
 }
 
 #[test]

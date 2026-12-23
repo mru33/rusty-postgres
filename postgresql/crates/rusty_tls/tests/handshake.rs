@@ -302,3 +302,87 @@ fn alpn_is_negotiated_on_both_sides() {
         Some(ALPN_POSTGRESQL.to_string())
     );
 }
+
+// ---------------------------------------------------------------------------
+// RSA-signed certificate chain
+//
+// The leaf key is Ed25519, but the leaf certificate is signed by an RSA CA, so
+// chain validation exercises RSA PKCS#1 v1.5 verification.
+
+const RSA_CA_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIDKTCCAhGgAwIBAgIUIHsYfSKmf8sjwG6kDWhupq3Ci6QwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRUnVzdHkgUlNBIFRlc3QgQ0EwHhcNMjYxMjIzMjE1MjI2
+WhcNMzYxMjIwMjE1MjI2WjAcMRowGAYDVQQDDBFSdXN0eSBSU0EgVGVzdCBDQTCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAMyUJ2TqVVF7heNx/QNfgCow
+qQ1G5JJ6JPYhURHJIhJpWv182hjPSeljW8mMWCXyk5iad1nwm0YSqGmemzPmishd
+ujIilrBZ2n2cu8rmdYRbpPf3C2t2kefXnyAmntQmR/LXooqelG0mqPqRpBQGZa9k
+TWu8bzxkiwqWy7ozlrdYVEG73Po6Uc/IHBVgiLjCS16cHMcGCRx3L4Hrjfg2IqAQ
+uGy84TT3e11dvZCLx5KEwu44WEKhXwwrboPPrzDLx4cMzXKZj9TdH4FhXtNix2De
+1WDUdZTRG6QGPGqmyzk9mW/JF4Nvg9Bqo9KSys7sR4Y7UkOP+Yl0cjgcm3o2vrsC
+AwEAAaNjMGEwHQYDVR0OBBYEFOnkSmimSrvDzwkynf0iQGvH2RhDMB8GA1UdIwQY
+MBaAFOnkSmimSrvDzwkynf0iQGvH2RhDMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P
+AQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQCWVfMFm2aONB0AAjT69pnEZVSF
+W9NSX7XaoFL8Vt3x3U4+zacA18QFBqNVccRJm7Sven2IE+BFgiEI2Tz5q7bl5je3
+sjnNIlHWYZQeUBcz3ZuvlUbhIU6MZt0OHctsGfH+ZDeSWqJyTGYiQ6VHWNN2156F
+wqoh7UgNIosnFHcKlVkET7ZkU7JEtLuLeII4XykJ4Rl37VDFNOBNF8elQ3r3tQis
+11LfUIdAievKf727b2M6oAONFtIKK8VYsZRGHmS+TXoz0RkZ3VGyRtZ84Mvc1WLi
+10fi6Wyt40JYl0/DcOECppUcpRjJLMVDOfwWln7n8NdorrxcZFUeM2lsEL6E
+-----END CERTIFICATE-----";
+
+const RSA_LEAF_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIICUTCCATmgAwIBAgIUTcMWrzQdQCtJ67us1dDS35cghdMwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRUnVzdHkgUlNBIFRlc3QgQ0EwHhcNMjYxMjIzMjE1MjI2
+WhcNMzYxMjIwMjE1MjI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwKjAFBgMrZXAD
+IQBDDtGgpgwCbcC+qpXA4PE8L5vej86LmPf1k3kDVh7CSKOBjDCBiTAUBgNVHREE
+DTALgglsb2NhbGhvc3QwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYD
+VR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFCnCkuxju4rLDPXwf/8R/h5TpRKO
+MB8GA1UdIwQYMBaAFOnkSmimSrvDzwkynf0iQGvH2RhDMA0GCSqGSIb3DQEBCwUA
+A4IBAQDKZ50sYcVHpdFnUpRjY0slEGfzdu5NZLCWWvoRms8+4rUvDz6MQ/MQIzdN
+ec6HWxL4MqIXOiGT73mPXrnBDxiLcN6i3EtBR//N/9v6T48WlKB0ddC1xuHgsdTb
+d9kJYEQxAQiEkkns/9ggzmPpkrUhaoWOZ9xH/gDpSbf/bl1kpwUMyDc4lW7vzMG8
+Ft3NFWYEVEKVG/af+GjNsjHiu4UH/tY1NHvMgmyLnHEWOrVQisYv6STkCobLzwcI
+U+oeU8JO/oLh4Qnh7jDX4ntQsizECN6kH31mF1Eks/3wlVR9BdsRfD78tV77m9Me
+pY8/OPXrrb5OoVTJ5R10WOzcf2/e
+-----END CERTIFICATE-----";
+
+const RSA_LEAF_KEY_PEM: &str = r"-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIHn6ibf+R0xPTaMbN7xfXSKGzANd7EiFJZScGU3EGxik
+-----END PRIVATE KEY-----";
+
+fn rsa_chain_identity() -> ServerIdentity {
+    let leaf = rusty_crypto::pem_decode(RSA_LEAF_PEM).expect("leaf certificate");
+    let ca = rusty_crypto::pem_decode(RSA_CA_PEM).expect("CA certificate");
+    let key = rusty_crypto::pem_decode(RSA_LEAF_KEY_PEM).expect("leaf key");
+    ServerIdentity::Certificate(CertificateKey::new(vec![leaf, ca], key))
+}
+
+#[test]
+fn rsa_signed_certificate_chain_handshake() {
+    let (client_end, server_end) = pair();
+    let identity = rsa_chain_identity();
+    let server = thread::spawn(move || -> Result<(), String> {
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.write_all(b"rsa-chain-ok").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let mut stream = TlsConnector::connect(client_end, "localhost", Some(RSA_CA_PEM.as_bytes()))
+        .expect("client handshake with an RSA-signed chain");
+    let mut reply = [0u8; 12];
+    stream.read_exact(&mut reply).expect("read reply");
+    assert_eq!(&reply, b"rsa-chain-ok");
+    stream.close().expect("close");
+    server.join().expect("server thread").expect("server");
+}
+
+#[test]
+fn rsa_signed_chain_rejects_wrong_hostname() {
+    let (client_end, server_end) = pair();
+    let identity = rsa_chain_identity();
+    let server = thread::spawn(move || {
+        let _ = TlsAcceptor::accept(server_end, &identity);
+    });
+    let result = TlsConnector::connect(client_end, "wrong.example", Some(RSA_CA_PEM.as_bytes()));
+    assert!(result.is_err());
+    server.join().expect("server thread");
+}

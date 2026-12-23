@@ -70,6 +70,7 @@ mod p256;
 mod password;
 mod poly1305;
 mod random;
+mod rsa;
 mod scram;
 mod scrypt;
 mod sha1;
@@ -107,6 +108,7 @@ pub use p256::{ecdsa_p256_public_key, ecdsa_p256_sign, ecdsa_p256_verify};
 pub use password::PasswordHash;
 pub use poly1305::poly1305;
 pub use random::{random_array, random_bytes};
+pub use rsa::{RsaHash, RsaPublicKey};
 pub use scram::{
     ScramClient, ScramKeys, ScramServer, parse_scram_sha256_verifier, prepared_password, saslprep,
     scram_sha256_client, scram_sha256_keys, scram_sha256_server, scram_sha256_verifier,

@@ -18,6 +18,10 @@ pub const X25519_GROUP: u16 = 0x001d;
 pub const ED25519_SIGNATURE: u16 = 0x0807;
 /// The `ecdsa_secp256r1_sha256` signature scheme.
 pub const ECDSA_P256_SHA256: u16 = 0x0403;
+/// The `rsa_pkcs1_sha256` signature scheme.
+pub const RSA_PKCS1_SHA256: u16 = 0x0401;
+/// The `rsa_pss_rsae_sha256` signature scheme.
+pub const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 /// The ALPN protocol identifier used by PostgreSQL.
 pub const ALPN_POSTGRESQL: &str = "postgresql";
 
