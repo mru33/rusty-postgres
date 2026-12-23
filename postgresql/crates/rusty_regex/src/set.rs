@@ -52,6 +52,7 @@ fn relocate(inst: &Inst, base: usize) -> Inst {
         Inst::Grapheme { next } => Inst::Grapheme { next: next + base },
         Inst::Look {
             positive,
+            behind,
             body,
             end,
             next,
@@ -59,6 +60,7 @@ fn relocate(inst: &Inst, base: usize) -> Inst {
             captures,
         } => Inst::Look {
             positive: *positive,
+            behind: *behind,
             body: body + base,
             end: end + base,
             next: next + base,

@@ -71,10 +71,12 @@ pub(crate) enum Ast {
         /// Whether the greedy alternative is preferred.
         greedy: bool,
     },
-    /// A zero-width lookahead constraint.
+    /// A zero-width lookahead or lookbehind constraint.
     Look {
         /// Whether the constraint must match (positive) or must not match.
         positive: bool,
+        /// Whether the constraint inspects the text before the position.
+        behind: bool,
         /// The constraint expression.
         node: Box<Ast>,
     },

@@ -680,17 +680,35 @@ fn error_display_mentions_problem() {
 }
 
 #[test]
-fn error_unsupported_lookbehind() {
-    assert!(Regex::new("a(?=b)").is_ok());
-    assert!(Regex::new("a(?!b)").is_ok());
-    assert!(matches!(
-        Regex::new("a(?<=b)"),
-        Err(RegexError::Unsupported(_))
-    ));
-    assert!(matches!(
-        Regex::new("a(?<!b)"),
-        Err(RegexError::Unsupported(_))
-    ));
+fn lookbehind_constraints() {
+    assert!(matched("(?<=ab)c", "abc"));
+    assert!(!matched("(?<=ab)c", "xbc"));
+    assert!(matched("(?<!ab)c", "xbc"));
+    assert!(!matched("(?<!ab)c", "abc"));
+
+    // Variable-length lookbehind, like PostgreSQL.
+    assert!(matched("(?<=ab+)cd", "abbbcd"));
+    assert!(matched("(?<=ab+)cd", "xabbbcd"));
+    assert!(!matched("(?<=ab+)cd", "acd"));
+    assert!(matched("(?<!ab+)cd", "acd"));
+    assert!(!matched("(?<!ab+)cd", "abbbcd"));
+
+    // Anchors and word boundaries keep their meaning relative to the whole
+    // subject string inside the constraint.
+    assert!(matched("(?<=^abc)def", "abcdef"));
+    assert!(!matched("(?<=^abc)def", "xabcdef"));
+    assert!(matched(r"(?<=\bfoo)bar", "foobar"));
+    assert!(!matched(r"(?<=\bfoo)bar", "xfoobar"));
+
+    assert_eq!(span("(?<=ab)c", "zabc"), Some((3, 4)));
+
+    // Groups inside a lookbehind are not capture groups, as in PostgreSQL.
+    let regex = re("(?<=(a))(b)c");
+    let caps = regex.captures("abc").expect("should match");
+    assert_eq!(caps.len(), 2);
+    assert_eq!(caps.get(1), Some("b"));
+    let only = re("(?<=(a))bc");
+    assert_eq!(only.captures("abc").expect("should match").len(), 1);
 }
 
 // ---------------------------------------------------------------------------

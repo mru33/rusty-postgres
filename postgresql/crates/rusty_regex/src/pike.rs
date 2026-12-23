@@ -90,6 +90,7 @@ enum Op {
     Grapheme(usize),
     Look {
         positive: bool,
+        behind: bool,
         body: usize,
         end: usize,
         next: usize,
@@ -113,6 +114,7 @@ fn op(inst: &Inst) -> Op {
         Inst::Grapheme { next } => Op::Grapheme(*next),
         Inst::Look {
             positive,
+            behind,
             body,
             end,
             next,
@@ -120,6 +122,7 @@ fn op(inst: &Inst) -> Op {
             captures,
         } => Op::Look {
             positive: *positive,
+            behind: *behind,
             body: *body,
             end: *end,
             next: *next,
@@ -243,6 +246,10 @@ struct Vm<'a> {
     next_prio: u64,
     slots: usize,
     memo: HashMap<(u32, usize), bool>,
+    /// Upper bound on the position a nested sub-run may reach. `Some` while
+    /// evaluating a lookbehind body, which must end exactly at the current
+    /// position.
+    sub_stop: Option<usize>,
 }
 
 impl<'a> Vm<'a> {
@@ -261,6 +268,7 @@ impl<'a> Vm<'a> {
             next_prio: 0,
             slots,
             memo: HashMap::new(),
+            sub_stop: None,
         }
     }
 
@@ -285,6 +293,11 @@ impl<'a> Vm<'a> {
                 !atomics.is_empty() && atomics.iter().any(|group| list.committed.contains(group));
             if !committed {
                 if Some(pc) == stop {
+                    // A lookbehind body only succeeds when it ends exactly at
+                    // the position being asserted.
+                    if self.sub_stop.is_some_and(|limit| pos != limit) {
+                        return false;
+                    }
                     if self
                         .matched
                         .as_ref()
@@ -360,13 +373,18 @@ impl<'a> Vm<'a> {
                         }
                         Op::Look {
                             positive,
+                            behind,
                             body,
                             end,
                             next,
                             id,
                             captures,
                         } => {
-                            let result = self.run_look(id, body, end, pos, &caps, captures);
+                            let result = if behind {
+                                self.run_look_behind(id, body, end, pos, &caps, captures)
+                            } else {
+                                self.run_look(id, body, end, pos, &caps, captures)
+                            };
                             match result {
                                 Some(after) => {
                                     if positive {
@@ -463,15 +481,62 @@ impl<'a> Vm<'a> {
         caps: &Rc<Vec<usize>>,
         captures: bool,
     ) -> Option<Rc<Vec<usize>>> {
-        if !captures && !self.program.has_backref {
+        // A lookahead nested inside a lookbehind may inspect text past the
+        // lookbehind's end position.
+        let saved_stop = self.sub_stop.take();
+        let result = if !captures && !self.program.has_backref {
             if let Some(&hit) = self.memo.get(&(id, pos)) {
+                self.sub_stop = saved_stop;
                 return hit.then(|| caps.clone());
             }
             let result = self.run_sub(body, end, pos, caps.clone());
             self.memo.insert((id, pos), result.is_some());
-            return result.map(|_| caps.clone());
+            result.map(|_| caps.clone())
+        } else {
+            self.run_sub(body, end, pos, caps.clone())
+        };
+        self.sub_stop = saved_stop;
+        result
+    }
+
+    /// Evaluate a lookbehind body ending at `pos`. Every possible start is
+    /// tried from nearest to farthest, with the sub-run bounded so it can only
+    /// succeed exactly at `pos`. Results are memoized per position when the
+    /// body has no capture groups, which keeps a scan linear in the number of
+    /// asserted positions rather than quadratic in the haystack length.
+    fn run_look_behind(
+        &mut self,
+        id: u32,
+        body: usize,
+        end: usize,
+        pos: usize,
+        caps: &Rc<Vec<usize>>,
+        captures: bool,
+    ) -> Option<Rc<Vec<usize>>> {
+        let memoizable = !captures && !self.program.has_backref;
+        if memoizable {
+            if let Some(&hit) = self.memo.get(&(id, pos)) {
+                return hit.then(|| caps.clone());
+            }
         }
-        self.run_sub(body, end, pos, caps.clone())
+        let saved_stop = self.sub_stop;
+        self.sub_stop = Some(pos);
+        let mut result = None;
+        for start in (0..=pos).rev() {
+            if let Some(found) = self.run_sub(body, end, start, caps.clone()) {
+                result = Some(found);
+                break;
+            }
+        }
+        self.sub_stop = saved_stop;
+        if memoizable {
+            self.memo.insert((id, pos), result.is_some());
+        }
+        if captures {
+            result
+        } else {
+            result.map(|_| caps.clone())
+        }
     }
 
     /// Run a nested anchored search and restore the outer machine state.
@@ -484,7 +549,9 @@ impl<'a> Vm<'a> {
     ) -> Option<Rc<Vec<usize>>> {
         let saved_pending = std::mem::take(&mut self.pending);
         let saved_matched = self.matched.take();
+        let saved_stop = self.sub_stop;
         let result = self.run_at(body, Some(end), pos, false, caps);
+        self.sub_stop = saved_stop;
         self.pending = saved_pending;
         self.matched = saved_matched;
         result
@@ -508,6 +575,9 @@ impl<'a> Vm<'a> {
         let mut pos = start_pos;
         let mut seeded = false;
         loop {
+            if self.sub_stop.is_some_and(|limit| pos > limit) {
+                return self.matched.take().map(|(caps, _)| caps);
+            }
             // A commit applies to the threads at one input position; a later
             // iteration may enter the same atomic group again.
             clist.committed.clear();

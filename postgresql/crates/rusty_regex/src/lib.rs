@@ -30,7 +30,8 @@
 //!   cluster, and `\R` for one line break (`\r\n` counts as one).
 //! - Alternation `|`, groups `(...)`, non-capturing groups `(?:...)`, named
 //!   groups `(?<name>...)` and `(?P<name>...)`, comments `(?#...)`, atomic
-//!   groups `(?>...)`, and lookahead constraints `(?=...)` and `(?!...)`.
+//!   groups `(?>...)`, and lookahead `(?=...)`/`(?!...)` and lookbehind
+//!   `(?<=...)`/`(?<!...)` constraints.
 //! - Quantifiers `* + ? {m} {m,} {m,n}`, greedy, lazy (`*?`, `+?`, `??`,
 //!   `{m,n}?`) and possessive (`*+`, `++`, `?+`, `{m,n}+`).
 //! - Embedded options `(?i)`, `(?c)`, `(?n)`, `(?m)`, `(?s)`, `(?x)`, `(?q)`
@@ -62,8 +63,8 @@
 //! combining marks, emoji modifiers, ZWJ sequences and regional indicator
 //! pairs; `\R` matches CRLF as one unit or any single line-break character.
 //!
-//! Not implemented: lookbehind, collating elements and equivalence classes,
-//! BRE mode, and the partial newline-sensitive modes.
+//! Not implemented: collating elements and equivalence classes, BRE mode,
+//! and the partial newline-sensitive modes.
 //!
 //! # Unicode data
 //!

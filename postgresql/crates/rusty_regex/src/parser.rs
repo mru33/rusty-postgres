@@ -29,6 +29,7 @@ pub(crate) fn parse(pattern: &str, case_insensitive: bool) -> Result<Parsed, Reg
         groups: 0,
         names: Vec::new(),
         flags: Flags::new(case_insensitive),
+        lookbehind: 0,
     };
     let ast = parser.parse_alt(0)?;
     if parser.pos < parser.chars.len() {
@@ -100,6 +101,9 @@ struct Parser {
     groups: u32,
     names: Vec<(String, u32)>,
     flags: Flags,
+    /// Nesting depth of lookbehind constraints. Groups inside them are not
+    /// capture groups, matching PostgreSQL's numbering.
+    lookbehind: u32,
 }
 
 impl Parser {
@@ -391,10 +395,24 @@ impl Parser {
                 Some('<') => {
                     self.pos += 1;
                     if matches!(self.peek(), Some('=') | Some('!')) {
-                        return Err(RegexError::Unsupported("lookbehind assertions".to_string()));
+                        let positive = self.peek() == Some('=');
+                        self.pos += 1;
+                        self.lookbehind += 1;
+                        let inner = self.parse_alt(depth + 1);
+                        self.lookbehind -= 1;
+                        let inner = inner?;
+                        self.expect_close()?;
+                        self.flags = saved;
+                        return Ok(Ast::Look {
+                            positive,
+                            behind: true,
+                            node: Box::new(inner),
+                        });
                     }
                     let name = self.parse_group_name('>')?;
-                    capture_index = Some(self.new_group(Some(name))?);
+                    if self.lookbehind == 0 {
+                        capture_index = Some(self.new_group(Some(name))?);
+                    }
                 }
                 Some('P') => {
                     self.pos += 1;
@@ -402,7 +420,9 @@ impl Parser {
                         return Err(self.error("expected '<' after '(?P'"));
                     }
                     let name = self.parse_group_name('>')?;
-                    capture_index = Some(self.new_group(Some(name))?);
+                    if self.lookbehind == 0 {
+                        capture_index = Some(self.new_group(Some(name))?);
+                    }
                 }
                 Some('=') | Some('!') => {
                     let positive = self.peek() == Some('=');
@@ -412,6 +432,7 @@ impl Parser {
                     self.flags = saved;
                     return Ok(Ast::Look {
                         positive,
+                        behind: false,
                         node: Box::new(inner),
                     });
                 }
@@ -427,7 +448,7 @@ impl Parser {
                 }
                 _ => return Err(self.error("unsupported group syntax")),
             }
-        } else {
+        } else if self.lookbehind == 0 {
             capture_index = Some(self.new_group(None)?);
         }
         let inner = self.parse_alt(depth + 1)?;

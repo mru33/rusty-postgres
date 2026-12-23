@@ -99,10 +99,12 @@ pub(crate) enum Inst {
         /// Successor instruction.
         next: usize,
     },
-    /// Evaluate a lookahead constraint.
+    /// Evaluate a lookahead or lookbehind constraint.
     Look {
         /// Whether the constraint must match (positive) or must not match.
         positive: bool,
+        /// Whether the constraint inspects the text before the position.
+        behind: bool,
         /// First instruction of the constraint body.
         body: usize,
         /// Marker instruction that ends the constraint body.

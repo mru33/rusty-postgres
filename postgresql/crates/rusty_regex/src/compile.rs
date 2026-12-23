@@ -225,11 +225,16 @@ impl Compiler {
                 max,
                 greedy,
             } => self.repeat(node, *min, *max, *greedy, depth),
-            Ast::Look { positive, node } => {
+            Ast::Look {
+                positive,
+                behind,
+                node,
+            } => {
                 let id = self.next_id;
                 self.next_id += 1;
                 let enter = self.emit(Inst::Look {
                     positive: *positive,
+                    behind: *behind,
                     body: usize::MAX,
                     end: usize::MAX,
                     next: usize::MAX,
