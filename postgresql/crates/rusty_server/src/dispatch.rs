@@ -272,6 +272,7 @@ fn execute_set(state: &mut SessionState, set: &SetStmt) -> Result<QueryResult, D
         SetValue::FromCurrent => {
             return Err(DbError::feature_not_supported("SET ... FROM CURRENT"));
         }
+        SetValue::Reset => None,
         SetValue::Values(expressions) => {
             if expressions.is_empty() {
                 return Err(DbError::new(

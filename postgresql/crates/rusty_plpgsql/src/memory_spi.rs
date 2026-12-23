@@ -213,10 +213,10 @@ impl MemorySpi {
     fn run_select(&mut self, select: &SelectStmt, params: &[Datum]) -> Result<SpiResult, SpiError> {
         let simple = match &select.body {
             SelectBody::Simple(simple) => simple,
-            SelectBody::SetOp(_) | SelectBody::Nested(_) => {
+            SelectBody::SetOp(_) | SelectBody::Nested(_) | SelectBody::Values { .. } => {
                 return Err(SpiError::new(
                     sqlstate::FEATURE_NOT_SUPPORTED,
-                    "set operations and nested queries are not supported by the in-memory SPI",
+                    "set operations, VALUES and nested queries are not supported by the in-memory SPI",
                 ));
             }
         };
@@ -378,10 +378,10 @@ impl MemorySpi {
                         .last()
                         .map(|ident| ident.value.clone())
                         .unwrap_or_default(),
-                    FromRelation::Subquery { .. } => {
+                    FromRelation::Subquery { .. } | FromRelation::Function { .. } => {
                         return Err(SpiError::new(
                             sqlstate::FEATURE_NOT_SUPPORTED,
-                            "subqueries in FROM are not supported by the in-memory SPI",
+                            "subqueries and functions in FROM are not supported by the in-memory SPI",
                         ));
                     }
                 };
@@ -744,7 +744,7 @@ fn single_table_qualifier(from: &[FromItem]) -> Option<String> {
                 .or_else(|| name.last().map(|ident| ident.value.clone()))
                 .unwrap_or_default(),
         ),
-        FromRelation::Subquery { .. } => None,
+        FromRelation::Subquery { .. } | FromRelation::Function { .. } => None,
     }
 }
 

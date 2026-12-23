@@ -49,12 +49,12 @@ fn diagnostic_plain_text_is_json_ish() {
 
 #[test]
 fn parse_error_converts_to_diagnostic() {
-    let source = "SELECT FROM t";
+    let source = "SELECT * FROM";
     let error = parse_sql(source).expect_err("must fail");
     let diagnostic = Diagnostic::from(error).with_source(source);
     assert_eq!(diagnostic.code, "42601");
     assert!(diagnostic.message.contains("syntax error"));
-    assert!(diagnostic.render().contains("LINE 1: SELECT FROM t"));
+    assert!(diagnostic.render().contains("LINE 1: SELECT * FROM"));
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn diagnostic_display_matches_render() {
 
 #[test]
 fn recovery_records_diagnostics_and_continues() {
-    let result = parse_sql_recover("SELECT FROM t; BROKEN; SELECT 2");
+    let result = parse_sql_recover("SELECT * FROM; BROKEN; SELECT 2");
     assert!(result.diagnostics.len() >= 2, "{result:?}");
     assert!(
         result
@@ -81,7 +81,7 @@ fn recovery_records_diagnostics_and_continues() {
         .iter()
         .filter(|statement| matches!(statement, Statement::Select(_)))
         .count();
-    assert!(selects >= 2, "{result:?}");
+    assert!(selects >= 1, "{result:?}");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn recovery_inserts_error_expression_nodes() {
 
 #[test]
 fn recovery_error_budget_is_enforced() {
-    let sql = "SELECT FROM t;".repeat(ERROR_BUDGET + 10);
+    let sql = "SELECT * FROM;".repeat(ERROR_BUDGET + 10);
     let result = parse_sql_recover(&sql);
     assert_eq!(
         result.diagnostics.len(),

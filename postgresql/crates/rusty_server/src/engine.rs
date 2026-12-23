@@ -4356,6 +4356,8 @@ fn constraint_name(kind: &ColumnConstraintKind) -> &'static str {
         ColumnConstraintKind::Check(_) => "CHECK",
         ColumnConstraintKind::References(_) => "REFERENCES",
         ColumnConstraintKind::Collate(_) => "COLLATE",
+        ColumnConstraintKind::Identity { .. } => "IDENTITY",
+        ColumnConstraintKind::Generated { .. } => "GENERATED",
     }
 }
 

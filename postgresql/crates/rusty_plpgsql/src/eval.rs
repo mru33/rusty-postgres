@@ -64,6 +64,7 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             })
         }
         ExprKind::Literal(literal) => Ok(literal_datum(literal)),
+        ExprKind::Collate { expr: inner, .. } => eval(inner, context),
         ExprKind::Interval(literal) => Ok(literal
             .value
             .parse::<Interval>()
@@ -78,7 +79,7 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
         }),
         ExprKind::Unary { op, expr } => {
             let value = eval(expr, context)?;
-            unary_op(*op, &value, context.registry())
+            unary_op(op.clone(), &value, context.registry())
         }
         ExprKind::Binary { op, left, right } => binary_expr(op, left, right, context),
         ExprKind::IsNull { expr, negated } => {
@@ -544,6 +545,10 @@ fn unary_op(op: UnaryOp, value: &Datum, registry: &Registry) -> Result<Datum> {
         UnaryOp::Not => registry
             .call("not", std::slice::from_ref(value))
             .map_err(func_error),
+        UnaryOp::Other(op) => Err(PlpgsqlError::new(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            format!("prefix operator {op} is not supported"),
+        )),
     }
 }
 

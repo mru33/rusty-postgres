@@ -563,6 +563,10 @@ fn analyze_from_relation(
             push_rte(rtable, rte, position)?;
             Ok(JoinTree::RangeTblRef(index))
         }
+        FromRelation::Function { call, .. } => Err(PlannerError::Unsupported {
+            feature: "set-returning functions in FROM".to_owned(),
+            position: position(call.span),
+        }),
     }
 }
 
@@ -827,6 +831,7 @@ fn analyze_expr(
 ) -> Result<Expr, PlannerError> {
     match &expr.kind {
         ExprKind::ColumnRef(column_ref) => Ok(Expr::Var(resolve_column_ref(ctx, column_ref)?)),
+        ExprKind::Collate { expr: inner, .. } => analyze_expr(inner, ctx, allow_aggregates),
         ExprKind::Literal(literal) => Ok(literal_expr(literal)),
         ExprKind::Parameter(number) => Ok(Expr::Param(Param {
             number: *number,
@@ -852,6 +857,10 @@ fn analyze_expr(
                     let operand = analyze_boolean(analyzed, inner.span, "NOT")?;
                     Ok(Expr::Not(Box::new(operand)))
                 }
+                sql::UnaryOp::Other(op) => Err(PlannerError::Unsupported {
+                    feature: format!("prefix operator {op}"),
+                    position: position(inner.span),
+                }),
             }
         }
         ExprKind::Binary { op, left, right } => {
@@ -1969,6 +1978,12 @@ fn analyze_select_levels(
         SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, &visible)?,
         SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer, &visible)?,
         SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer, &visible)?,
+        SelectBody::Values { span, .. } => {
+            return Err(PlannerError::Unsupported {
+                feature: "VALUES queries".to_owned(),
+                position: position(*span),
+            });
+        }
     };
     apply_select_tail(catalog, stmt, &mut query, outer, &visible)?;
     finalize_ctes(local_ctes, &mut query);
@@ -2261,6 +2276,10 @@ fn analyze_select_body(
         sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, ctes),
         sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer, ctes),
         sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer, ctes),
+        sql::SelectBody::Values { span, .. } => Err(PlannerError::Unsupported {
+            feature: "VALUES queries".to_owned(),
+            position: position(*span),
+        }),
     }
 }
 

@@ -821,9 +821,10 @@ impl<'a> Analyzer<'a> {
                         self.require_bool(ty, operand.span.start);
                         Ty::Known(OID_BOOL)
                     }
-                    UnaryOp::Plus | UnaryOp::Minus => ty,
+                    UnaryOp::Plus | UnaryOp::Minus | UnaryOp::Other(_) => ty,
                 }
             }
+            ExprKind::Collate { expr: inner, .. } => self.analyze_expr(inner),
             ExprKind::Binary { op, left, right } => self.analyze_binary(op, left, right),
             ExprKind::IsNull { expr: inner, .. } | ExprKind::Nested(inner) => {
                 let ty = self.analyze_expr(inner);
