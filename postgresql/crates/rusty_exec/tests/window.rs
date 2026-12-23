@@ -321,6 +321,39 @@ fn lag_and_lead_stay_inside_partitions() {
 }
 
 #[test]
+fn null_offsets_make_lag_lead_ntile_and_nth_value_null() {
+    let executor = executor();
+    let null_int = Expr::Const(Const {
+        value: ConstValue::Null,
+        const_type: OID_INT4,
+    });
+    let ordered = || spec(Vec::new(), vec![order(id(), true, false)]);
+    for function in [
+        WindowFunction::Lag {
+            expr: value(),
+            offset: Some(null_int.clone()),
+            default: Some(int4_const(99)),
+        },
+        WindowFunction::Lead {
+            expr: value(),
+            offset: Some(null_int.clone()),
+            default: Some(int4_const(99)),
+        },
+        WindowFunction::NthValue {
+            expr: value(),
+            n: null_int.clone(),
+        },
+        WindowFunction::Ntile(null_int.clone()),
+    ] {
+        let result = run_one(&executor, function, ordered());
+        assert!(
+            values(&result).iter().all(Datum::is_null),
+            "NULL argument must produce NULL results"
+        );
+    }
+}
+
+#[test]
 fn first_value_and_default_last_value() {
     let executor = executor();
     let first = run_one(

@@ -545,70 +545,104 @@ impl CompiledExpr {
                 whens,
                 else_result,
             } => {
-                let operand = operand
-                    .as_ref()
-                    .map(|operand| operand.eval(batch))
-                    .transpose()?;
-                let whens = whens
-                    .iter()
-                    .map(|(when, then)| Ok((when.eval(batch)?, then.eval(batch)?)))
-                    .collect::<Result<Vec<(Vector, Vector)>, ExecError>>()?;
-                let else_result = else_result
-                    .as_ref()
-                    .map(|value| value.eval(batch))
-                    .transpose()?;
-                let mut out = Vec::with_capacity(batch.len());
-                for row in 0..batch.len() {
-                    let mut chosen = None;
-                    for (when, then) in &whens {
+                let len = batch.len();
+                let mut out = vec![Datum::Null; len];
+                let mut remaining: Vec<usize> = (0..len).collect();
+                let operand = match operand {
+                    Some(operand) if !whens.is_empty() => Some(operand.eval(batch)?),
+                    _ => None,
+                };
+                for (when, then) in whens {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let mut mask = vec![false; len];
+                    for &row in &remaining {
+                        mask[row] = true;
+                    }
+                    let filtered = batch.filter(&mask);
+                    let condition_vector = when.eval(&filtered)?;
+                    let mut matched = vec![false; len];
+                    let mut next = Vec::with_capacity(remaining.len());
+                    for (position, &row) in remaining.iter().enumerate() {
                         let condition = match &operand {
                             Some(operand) => {
                                 let left = operand.get(row).unwrap_or(Datum::Null);
-                                let right = when.get(row).unwrap_or(Datum::Null);
-                                if left.is_null() || right.is_null() {
-                                    false
-                                } else {
-                                    compare_values(&self.registry, &left, &right)?
+                                let right = condition_vector.get(position).unwrap_or(Datum::Null);
+                                !left.is_null()
+                                    && !right.is_null()
+                                    && compare_values(&self.registry, &left, &right)?
                                         == Ordering::Equal
+                            }
+                            None => match condition_vector.get(position).unwrap_or(Datum::Null) {
+                                Datum::Bool(value) => value,
+                                Datum::Null => false,
+                                other => {
+                                    return Err(ExecError::Type(format!(
+                                        "CASE/WHEN condition must be boolean, got {}",
+                                        other.type_name()
+                                    )));
                                 }
-                            }
-                            None => {
-                                matches!(when.get(row).unwrap_or(Datum::Null), Datum::Bool(true))
-                            }
+                            },
                         };
                         if condition {
-                            chosen = Some(then.get(row).unwrap_or(Datum::Null));
-                            break;
+                            matched[row] = true;
+                        } else {
+                            next.push(row);
                         }
                     }
-                    out.push(
-                        chosen
-                            .or_else(|| {
-                                else_result
-                                    .as_ref()
-                                    .map(|value| value.get(row).unwrap_or(Datum::Null))
-                            })
-                            .unwrap_or(Datum::Null),
-                    );
+                    if matched.iter().any(|value| *value) {
+                        let then_batch = batch.filter(&matched);
+                        let then_vector = then.eval(&then_batch)?;
+                        let mut position = 0;
+                        for row in 0..len {
+                            if matched[row] {
+                                out[row] = then_vector.get(position).unwrap_or(Datum::Null);
+                                position += 1;
+                            }
+                        }
+                    }
+                    remaining = next;
+                }
+                if !remaining.is_empty() {
+                    if let Some(else_result) = else_result {
+                        let mut mask = vec![false; len];
+                        for &row in &remaining {
+                            mask[row] = true;
+                        }
+                        let else_batch = batch.filter(&mask);
+                        let else_vector = else_result.eval(&else_batch)?;
+                        for (position, &row) in remaining.iter().enumerate() {
+                            out[row] = else_vector.get(position).unwrap_or(Datum::Null);
+                        }
+                    }
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
             ExprKind::Coalesce(args) => {
-                let vectors = args
-                    .iter()
-                    .map(|arg| arg.eval(batch))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut out = Vec::with_capacity(batch.len());
-                for row in 0..batch.len() {
-                    let mut value = Datum::Null;
-                    for vector in &vectors {
-                        let candidate = vector.get(row).unwrap_or(Datum::Null);
-                        if !candidate.is_null() {
-                            value = candidate;
-                            break;
+                let len = batch.len();
+                let mut out = vec![Datum::Null; len];
+                let mut remaining: Vec<usize> = (0..len).collect();
+                for arg in args {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let mut mask = vec![false; len];
+                    for &row in &remaining {
+                        mask[row] = true;
+                    }
+                    let filtered = batch.filter(&mask);
+                    let vector = arg.eval(&filtered)?;
+                    let mut next = Vec::with_capacity(remaining.len());
+                    for (position, &row) in remaining.iter().enumerate() {
+                        let value = vector.get(position).unwrap_or(Datum::Null);
+                        if value.is_null() {
+                            next.push(row);
+                        } else {
+                            out[row] = value;
                         }
                     }
-                    out.push(value);
+                    remaining = next;
                 }
                 Vector::try_from_datums(&out, self.type_oid)
             }
@@ -766,32 +800,40 @@ impl CompiledExpr {
         }
     }
 
-    /// Evaluates `AND`/`OR` over argument vectors with three-valued logic.
+    /// Evaluates `AND`/`OR` with three-valued logic, evaluating later arguments
+    /// only for rows whose result is still undecided.
     fn eval_bool(
         &self,
         args: &[CompiledExpr],
         batch: &Batch,
         conjunction: bool,
     ) -> Result<Vector, ExecError> {
-        let vectors = args
-            .iter()
-            .map(|arg| arg.eval(batch))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut values = Vec::with_capacity(batch.len());
-        for row in 0..batch.len() {
-            let mut result = Some(conjunction);
-            for vector in &vectors {
-                let value = bool_at(vector, row)?;
-                result = if conjunction {
-                    and_three(result, value)
+        let len = batch.len();
+        let mut values: Vec<Option<bool>> = vec![Some(conjunction); len];
+        let mut remaining: Vec<usize> = (0..len).collect();
+        for arg in args {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut mask = vec![false; len];
+            for &row in &remaining {
+                mask[row] = true;
+            }
+            let filtered = batch.filter(&mask);
+            let vector = arg.eval(&filtered)?;
+            let mut next = Vec::with_capacity(remaining.len());
+            for (position, &row) in remaining.iter().enumerate() {
+                let value = bool_at(&vector, position)?;
+                values[row] = if conjunction {
+                    and_three(values[row], value)
                 } else {
-                    or_three(result, value)
+                    or_three(values[row], value)
                 };
-                if result == Some(!conjunction) {
-                    break;
+                if values[row] != Some(!conjunction) {
+                    next.push(row);
                 }
             }
-            values.push(result);
+            remaining = next;
         }
         Ok(Vector::Bool(values))
     }
@@ -1092,13 +1134,28 @@ impl HashKey {
     }
 }
 
-/// Turns a numeric into an integer key when exact, otherwise a text key.
+/// Turns a numeric into a canonical key.
+///
+/// Numeric equality ignores the display scale (`1.0 = 1.00 = 1`), so the key
+/// strips trailing fractional zeros before deciding on the integer form. Values
+/// that do not fit an `i128` keep their exact rendered text instead of
+/// saturating into a shared key.
 fn numeric_key(value: &Numeric) -> HashKey {
-    if value.scale() == 0 {
-        HashKey::Int(value.coefficient())
-    } else {
-        HashKey::Text(value.to_string())
+    let mut text = value.to_string();
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
     }
+    if !text.contains('.') {
+        if let Ok(integer) = text.parse::<i128>() {
+            return HashKey::Int(integer);
+        }
+    }
+    HashKey::Text(text)
 }
 
 /// Normalizes `NaN` and signed zero so equal floats hash equally.
@@ -1779,6 +1836,47 @@ mod tests {
         })
     }
 
+    fn int_const(value: i32) -> Expr {
+        Expr::Const(Const {
+            value: ConstValue::Number(value.to_string()),
+            const_type: OID_INT4,
+        })
+    }
+
+    fn bool_const(value: bool) -> Expr {
+        Expr::Const(Const {
+            value: ConstValue::Boolean(value),
+            const_type: OID_BOOL,
+        })
+    }
+
+    fn null_const(ty: u32) -> Expr {
+        Expr::Const(Const {
+            value: ConstValue::Null,
+            const_type: ty,
+        })
+    }
+
+    /// `1 / 0`, which raises when actually evaluated.
+    fn division_by_zero() -> Expr {
+        Expr::Op {
+            op: OpKind::Div,
+            left: Box::new(int_const(1)),
+            right: Box::new(int_const(0)),
+            result_type: OID_INT4,
+        }
+    }
+
+    /// `1 / 0 = 0`, which raises when actually evaluated.
+    fn equals_zero() -> Expr {
+        Expr::Op {
+            op: OpKind::Eq,
+            left: Box::new(division_by_zero()),
+            right: Box::new(int_const(0)),
+            result_type: OID_BOOL,
+        }
+    }
+
     #[test]
     fn compiles_column_references() {
         let layout = scan_layout();
@@ -1941,6 +2039,108 @@ mod tests {
     }
 
     #[test]
+    fn case_and_coalesce_are_lazy() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+
+        let case = Expr::Case {
+            operand: None,
+            whens: vec![
+                (bool_const(true), int_const(1)),
+                (equals_zero(), int_const(2)),
+            ],
+            else_result: Some(Box::new(division_by_zero())),
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&case).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Int4(1); 3]
+        );
+
+        let case = Expr::Case {
+            operand: None,
+            whens: vec![(bool_const(false), division_by_zero())],
+            else_result: Some(Box::new(int_const(2))),
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&case).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Int4(2); 3]
+        );
+
+        let coalesce = Expr::Coalesce {
+            args: vec![null_const(OID_INT4), int_const(1), division_by_zero()],
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&coalesce).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Int4(1); 3]
+        );
+    }
+
+    #[test]
+    fn case_still_evaluates_a_selected_branch() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let case = Expr::Case {
+            operand: None,
+            whens: vec![(bool_const(true), division_by_zero())],
+            else_result: Some(Box::new(int_const(2))),
+            result_type: OID_INT4,
+        };
+        let compiled = compiler(&layout, &registry).compile(&case).unwrap();
+        assert!(compiled.eval(&batch()).is_err());
+    }
+
+    #[test]
+    fn boolean_operators_are_lazy() {
+        let layout = scan_layout();
+        let registry = Rc::new(Registry::bootstrap());
+        let and = Expr::Bool {
+            op: BoolOp::And,
+            args: vec![bool_const(false), equals_zero()],
+        };
+        let compiled = compiler(&layout, &registry).compile(&and).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(false); 3]
+        );
+
+        let or = Expr::Bool {
+            op: BoolOp::Or,
+            args: vec![bool_const(true), equals_zero()],
+        };
+        let compiled = compiler(&layout, &registry).compile(&or).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(true); 3]
+        );
+
+        let and = Expr::Bool {
+            op: BoolOp::And,
+            args: vec![null_const(OID_BOOL), bool_const(false), equals_zero()],
+        };
+        let compiled = compiler(&layout, &registry).compile(&and).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(false); 3]
+        );
+
+        let or = Expr::Bool {
+            op: BoolOp::Or,
+            args: vec![null_const(OID_BOOL), bool_const(true), equals_zero()],
+        };
+        let compiled = compiler(&layout, &registry).compile(&or).unwrap();
+        assert_eq!(
+            compiled.eval(&batch()).unwrap().to_datums(),
+            vec![Datum::Bool(true); 3]
+        );
+    }
+
+    #[test]
     fn case_coalesce_and_nullif() {
         let layout = scan_layout();
         let registry = Rc::new(Registry::bootstrap());
@@ -2027,6 +2227,24 @@ mod tests {
         assert_ne!(
             HashKey::from_datum(&Datum::Text("1".into())),
             HashKey::from_datum(&Datum::Int4(1))
+        );
+        // Numeric equality ignores the display scale.
+        let one = rusty_types::numeric::Numeric::parse("1").unwrap();
+        let one_point_zero = rusty_types::numeric::Numeric::parse("1.0").unwrap();
+        let one_point_oh_oh = rusty_types::numeric::Numeric::parse("1.00").unwrap();
+        assert_eq!(
+            HashKey::from_datum(&Datum::Numeric(one_point_zero)),
+            HashKey::from_datum(&Datum::Numeric(one_point_oh_oh))
+        );
+        assert_eq!(
+            HashKey::from_datum(&Datum::Numeric(one)),
+            HashKey::from_datum(&Datum::Int4(1))
+        );
+        let half = rusty_types::numeric::Numeric::parse("0.5").unwrap();
+        let half_trailing = rusty_types::numeric::Numeric::parse("0.50").unwrap();
+        assert_eq!(
+            HashKey::from_datum(&Datum::Numeric(half)),
+            HashKey::from_datum(&Datum::Numeric(half_trailing))
         );
     }
 
