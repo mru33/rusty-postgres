@@ -82,16 +82,84 @@ fn circle_parse_display() {
 }
 
 #[test]
+fn postgres_input_forms_and_float_output() {
+    let cases: &[(u32, &str, &str)] = &[
+        (OID_POINT, "1,2", "(1,2)"),
+        (OID_POINT, "(1e20,0)", "(1e+20,0)"),
+        (OID_POINT, "(0.000001,0)", "(1e-06,0)"),
+        (OID_POINT, "(0.0001,0)", "(0.0001,0)"),
+        (
+            OID_POINT,
+            "(1.23456789012345678,0)",
+            "(1.2345678901234567,0)",
+        ),
+        (OID_BOX, "(1,2,3,4)", "(3,4),(1,2)"),
+        (OID_BOX, "((1,2),(3,4))", "(3,4),(1,2)"),
+        (OID_LINE, "((1,2),(3,4))", "{1,-1,1}"),
+        (OID_LINE, "[1,2,3,4]", "{1,-1,1}"),
+        (OID_LSEG, "(0,0),(6,6)", "[(0,0),(6,6)]"),
+        (OID_LSEG, "10,-10 ,-3,-4", "[(10,-10),(-3,-4)]"),
+        (OID_PATH, "1,2,3,4", "((1,2),(3,4))"),
+        (OID_PATH, "[1,2,3,4]", "[(1,2),(3,4)]"),
+        (OID_PATH, "((10,20))", "((10,20))"),
+        (OID_POLYGON, "(1,2),(3,4)", "((1,2),(3,4))"),
+        (OID_CIRCLE, "1,3,5", "<(1,3),5>"),
+        (OID_CIRCLE, " ( ( 1 , 2 ) , 3 ) ", "<(1,2),3>"),
+    ];
+    for (oid, input, expected) in cases {
+        let datum = TypeIo::from_text(*oid, input).unwrap();
+        assert_eq!(TypeIo::to_text(&datum).unwrap(), *expected, "{input}");
+    }
+}
+
+#[test]
 fn invalid_text_inputs() {
-    assert!("1,2".parse::<Point>().is_err());
+    assert_eq!("1,2".parse::<Point>().unwrap(), point(1.0, 2.0));
     assert!("{1,2}".parse::<Line>().is_err());
     assert!("[(0,0)]".parse::<LineSegment>().is_err());
     assert!("(0,0)".parse::<GeoBox>().is_err());
     assert!("{1,2}".parse::<Path>().is_err());
     assert!("((0,0)".parse::<Polygon>().is_err());
     assert!("<(0,0),-1>".parse::<Circle>().is_err());
-    assert!("<(0,0),NaN>".parse::<Circle>().is_err());
+    assert!("<(0,0),NaN>".parse::<Circle>().is_ok());
+    assert!("{0,0,1}".parse::<Line>().is_err());
     assert!(TypeIo::from_text(OID_POINT, "bad").is_err());
+}
+
+#[test]
+fn postgres_error_messages() {
+    let error = TypeIo::from_text(OID_POINT, "bad").unwrap_err();
+    assert_eq!(error.sqlstate(), "22P02");
+    assert_eq!(
+        error.message(),
+        "invalid input syntax for type point: \"bad\""
+    );
+
+    let error = TypeIo::from_text(OID_LINE, "{0,0,1}").unwrap_err();
+    assert_eq!(error.sqlstate(), "22P02");
+    assert_eq!(
+        error.message(),
+        "invalid line specification: A and B cannot both be zero"
+    );
+
+    let error = TypeIo::from_text(OID_LINE, "((1,2),(1,2))").unwrap_err();
+    assert_eq!(
+        error.message(),
+        "invalid line specification: must be two distinct points"
+    );
+
+    let error = TypeIo::from_text(OID_POINT, "(1e+500,0)").unwrap_err();
+    assert_eq!(error.sqlstate(), "22003");
+    assert_eq!(
+        error.message(),
+        "\"1e+500\" is out of range for type double precision"
+    );
+
+    let error = TypeIo::from_text(OID_CIRCLE, "<(1,2),-1>").unwrap_err();
+    assert_eq!(
+        error.message(),
+        "invalid input syntax for type circle: \"<(1,2),-1>\""
+    );
 }
 
 #[test]

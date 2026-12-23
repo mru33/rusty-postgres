@@ -280,7 +280,7 @@ impl TypeIo {
                 .map_err(|error| convert_type_error(oid, error)),
             OID_LINE => Line::from_str(text)
                 .map(Datum::Line)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_geometry_error(oid, error)),
             OID_LSEG => LineSegment::from_str(text)
                 .map(Datum::LineSegment)
                 .map_err(|error| convert_type_error(oid, error)),
@@ -1249,6 +1249,19 @@ fn convert_type_error(oid: u32, error: TypeError) -> TypeIoError {
     }
 }
 
+/// Maps a geometric parser error.
+///
+/// Line construction reports its own `invalid line specification` message,
+/// which PostgreSQL does not wrap in the generic type-input prefix.
+fn convert_geometry_error(oid: u32, error: TypeError) -> TypeIoError {
+    match error {
+        TypeError::InvalidInput(message) if message.starts_with("invalid line specification") => {
+            TypeIoError::invalid_input(message)
+        }
+        other => convert_type_error(oid, other),
+    }
+}
+
 /// Maps an array parser error.
 fn type_error(error: TypeError) -> TypeIoError {
     match error {
@@ -1315,6 +1328,13 @@ fn type_label(oid: u32) -> &'static str {
         OID_INET => "inet",
         OID_CIDR => "cidr",
         OID_MACADDR => "macaddr",
+        OID_POINT => "point",
+        OID_LSEG => "lseg",
+        OID_PATH => "path",
+        OID_BOX => "box",
+        OID_POLYGON => "polygon",
+        OID_LINE => "line",
+        OID_CIRCLE => "circle",
         _ => "unknown",
     }
 }

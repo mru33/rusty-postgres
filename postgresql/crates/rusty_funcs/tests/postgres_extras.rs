@@ -236,6 +236,131 @@ fn bit_length_for_text_and_bytea() {
 }
 
 #[test]
+fn bytea_functions() {
+    let registry = Registry::bootstrap();
+    let value = Datum::Bytea(vec![0x12, 0x34, 0x56]);
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[value.clone(), Datum::Int4(2), Datum::Int4(2)]
+        ),
+        Datum::Bytea(vec![0x34, 0x56])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[value.clone(), Datum::Int4(0), Datum::Int4(2)]
+        ),
+        Datum::Bytea(vec![0x12])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[value.clone(), Datum::Int4(-2), Datum::Int4(2)]
+        ),
+        Datum::Bytea(Vec::new())
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "substring",
+            &[value.clone(), Datum::Int4(10), Datum::Int4(2)]
+        ),
+        Datum::Bytea(Vec::new())
+    );
+    assert_eq!(
+        call(&registry, "substring", &[value.clone(), Datum::Int4(2)]),
+        Datum::Bytea(vec![0x34, 0x56])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "position",
+            &[Datum::Bytea(vec![0x34]), value.clone()]
+        ),
+        Datum::Int4(2)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "position",
+            &[Datum::Bytea(vec![0x99]), value.clone()]
+        ),
+        Datum::Int4(0)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "position",
+            &[Datum::Bytea(Vec::new()), value.clone()]
+        ),
+        Datum::Int4(1)
+    );
+
+    let pair = Datum::Bytea(vec![0x12, 0x34]);
+    assert_eq!(
+        call(&registry, "get_byte", &[pair.clone(), Datum::Int4(1)]),
+        Datum::Int4(0x34)
+    );
+    assert_eq!(
+        call_err(&registry, "get_byte", &[pair.clone(), Datum::Int4(5)]).to_string(),
+        "index 5 out of valid range, 0..1"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "set_byte",
+            &[pair.clone(), Datum::Int4(1), Datum::Int4(255)]
+        ),
+        Datum::Bytea(vec![0x12, 0xff])
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "set_byte",
+            &[pair.clone(), Datum::Int4(1), Datum::Int4(256)]
+        ),
+        Datum::Bytea(vec![0x12, 0x00])
+    );
+
+    let byte = Datum::Bytea(vec![0x12]);
+    assert_eq!(
+        call(&registry, "get_bit", &[byte.clone(), Datum::Int4(0)]),
+        Datum::Int4(0)
+    );
+    assert_eq!(
+        call_err(&registry, "get_bit", &[byte.clone(), Datum::Int4(9)]).to_string(),
+        "index 9 out of valid range, 0..7"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "set_bit",
+            &[byte.clone(), Datum::Int4(3), Datum::Int4(1)]
+        ),
+        Datum::Bytea(vec![0x1a])
+    );
+    assert_eq!(
+        call_err(
+            &registry,
+            "set_bit",
+            &[byte, Datum::Int4(3), Datum::Int4(2)]
+        )
+        .to_string(),
+        "new bit must be 0 or 1"
+    );
+    assert_eq!(
+        call(&registry, "length", std::slice::from_ref(&pair)),
+        Datum::Int4(2)
+    );
+    assert_eq!(call(&registry, "octet_length", &[pair]), Datum::Int4(2));
+    assert_eq!(call(&registry, "getdatabaseencoding", &[]), text("UTF8"));
+}
+
+#[test]
 fn quote_ident_edge_cases() {
     let registry = Registry::bootstrap();
     assert_eq!(call(&registry, "quote_ident", &[text("foo")]), text("foo"));
