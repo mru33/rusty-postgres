@@ -141,6 +141,21 @@ impl MultiXactId {
     pub const fn is_valid(self) -> bool {
         self.0 != 0
     }
+
+    /// Returns `true` when this id precedes `other` in multixact order.
+    ///
+    /// Valid ids are compared as their signed 32-bit difference, which stays
+    /// correct across the wrap point as long as they are less than 2^31 apart.
+    /// The invalid id keeps its numeric meaning so a fresh `relminmxid` (0)
+    /// compares below every real multixact.
+    #[must_use]
+    pub fn is_older_than(self, other: Self) -> bool {
+        if self.is_valid() && other.is_valid() {
+            (self.0.wrapping_sub(other.0) as i32) < 0
+        } else {
+            self.0 < other.0
+        }
+    }
 }
 
 impl fmt::Display for MultiXactId {
@@ -862,6 +877,19 @@ mod tests {
         for join in joins {
             join.join().unwrap();
         }
+    }
+
+    #[test]
+    fn multixact_order_is_wraparound_safe() {
+        let before_wrap = MultiXactId::from_u32(u32::MAX - 2);
+        let after_wrap = MultiXactId::from_u32(5);
+        assert!(before_wrap.is_older_than(after_wrap));
+        assert!(!after_wrap.is_older_than(before_wrap));
+        assert!(!after_wrap.is_older_than(after_wrap));
+        // The invalid id stays numerically below every real multixact.
+        assert!(MultiXactId::INVALID.is_older_than(after_wrap));
+        assert!(MultiXactId::INVALID.is_older_than(before_wrap));
+        assert!(!after_wrap.is_older_than(MultiXactId::INVALID));
     }
 
     #[test]

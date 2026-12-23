@@ -534,6 +534,87 @@ fn vacuum_freezes_old_committed_rows() {
 }
 
 #[test]
+fn vacuum_at_the_horizon_keeps_a_committed_delete() {
+    let mut env = Env::new(4);
+    let inserter = env.xid();
+    env.insert(inserter, 0, 1);
+    env.commit(inserter);
+    env.table.flush().expect("flush");
+    let id = env.ids(&env.snapshot(1), TransactionId::INVALID)[0];
+    let deleter = env.xid();
+    env.delete(deleter, 0, id);
+    env.commit(deleter);
+    // A snapshot taken while the deleter was running still sees the row and
+    // sits exactly at the horizon.
+    let old_snapshot = env.snapshot_at(env.next_xid, &[deleter], 1);
+    assert_eq!(env.values(&old_snapshot, TransactionId::INVALID), vec![1]);
+    let stats = env
+        .table
+        .vacuum_mvcc(deleter, &env.clog)
+        .expect("vacuum at horizon");
+    assert_eq!(
+        stats.rows_removed, 0,
+        "deleter={deleter} horizon={deleter} stats={stats:?}"
+    );
+    assert_eq!(env.values(&old_snapshot, TransactionId::INVALID), vec![1]);
+    // One past the deleter proves no snapshot can need the version.
+    let horizon = TransactionId::from_u32(deleter.as_u32() + 1);
+    let stats = env.table.vacuum_mvcc(horizon, &env.clog).expect("vacuum");
+    assert!(stats.rows_removed >= 1);
+}
+
+#[test]
+fn vacuum_at_the_horizon_does_not_freeze() {
+    let mut env = Env::new(4);
+    let inserter = env.xid();
+    env.insert(inserter, 0, 1);
+    env.commit(inserter);
+    env.table.flush().expect("flush");
+    // A snapshot taken while the inserter was running keeps it at the horizon,
+    // so its rows must stay unfrozen.
+    let stats = env
+        .table
+        .vacuum_mvcc(inserter, &env.clog)
+        .expect("vacuum at horizon");
+    assert_eq!(stats.rows_frozen, 0);
+    let horizon = TransactionId::from_u32(inserter.as_u32() + 1);
+    let stats = env.table.vacuum_mvcc(horizon, &env.clog).expect("vacuum");
+    assert!(stats.rows_frozen >= 1);
+}
+
+#[test]
+fn vacuum_reclaims_deleted_row_store_versions() {
+    let mut env = Env::new(4);
+    let inserter = env.xid();
+    let id = env.insert(inserter, 0, 1);
+    env.commit(inserter);
+    let deleter = env.xid();
+    env.delete(deleter, 0, id);
+    env.commit(deleter);
+    let horizon = TransactionId::from_u32(deleter.as_u32() + 1);
+    let stats = env.table.vacuum_mvcc(horizon, &env.clog).expect("vacuum");
+    assert!(stats.rows_removed >= 1);
+    assert_eq!(env.table.row_store_rows(), 0);
+    assert_eq!(env.table.row_id_map().len(), 0);
+}
+
+#[test]
+fn vacuum_freezes_old_row_store_versions() {
+    let mut env = Env::new(4);
+    let inserter = env.xid();
+    env.insert(inserter, 0, 1);
+    env.commit(inserter);
+    let horizon = TransactionId::from_u32(inserter.as_u32() + 1);
+    let stats = env.table.vacuum_mvcc(horizon, &env.clog).expect("vacuum");
+    assert!(stats.rows_frozen >= 1);
+    assert_eq!(env.table.row_store_rows(), 1);
+    assert_eq!(
+        env.values(&env.snapshot(1), TransactionId::INVALID),
+        vec![1]
+    );
+}
+
+#[test]
 fn metadata_overhead_is_measured() {
     let mut env = Env::new(1000);
     let inserter = env.xid();

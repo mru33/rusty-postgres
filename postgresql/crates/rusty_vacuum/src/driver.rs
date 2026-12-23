@@ -485,7 +485,7 @@ impl VacuumDriver {
             if page.item_count() > 0 {
                 last_nonempty = Some(block);
             }
-            if page_all_visible(&page, params.clog)? {
+            if page_all_visible(&page, params.clog, params.oldest_xmin)? {
                 visibility.set_visible(block);
             } else {
                 visibility.clear(block);
