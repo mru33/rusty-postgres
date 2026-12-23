@@ -1,0 +1,27 @@
+<div class="picker">
+  <label [for]="'connection-' + label()">{{ label() }}</label>
+  <div class="row">
+    <select
+      #select
+      [id]="'connection-' + label()"
+      [value]="store.activeProfileId() ?? ''"
+      (change)="connect(select.value)"
+    >
+      <option value="">Select a profile…</option>
+      @for (server of store.servers(); track server.id) {
+        <option [value]="server.id">{{ server.name }} ({{ server.database }})</option>
+      }
+    </select>
+
+    @if (store.connected()) {
+      <span class="status" title="Connected profile">
+        <span class="dot" aria-hidden="true"></span>
+        {{ store.activeProfile()?.name }}
+      </span>
+      <button type="button" (click)="store.disconnect()">Disconnect</button>
+    }
+  </div>
+  @if (store.error(); as error) {
+    <p class="error" role="alert">{{ error.message }}</p>
+  }
+</div>

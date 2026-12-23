@@ -1,0 +1,161 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>ER diagram</h1>
+      <p class="subtitle">
+        Tables and foreign keys from <code>pg_catalog</code>. Drag nodes, scroll to zoom, drag the
+        canvas to pan.
+      </p>
+    </div>
+    <app-connection-picker label="Database" />
+  </header>
+
+  @if (!profiles.connected()) {
+    <p class="empty">Connect a profile to derive its schema graph.</p>
+  } @else {
+    <div class="erd-layout">
+      <section class="canvas-panel" aria-label="ER diagram canvas">
+        <div class="toolbar">
+          <span class="legend">
+            <span class="line-sample" aria-hidden="true"></span>
+            foreign key
+          </span>
+          <div class="zoom-controls">
+            <button type="button" (click)="store.zoomBy(0.9)" aria-label="Zoom out">−</button>
+            <span class="zoom-label">{{ zoomPercent() }}%</span>
+            <button type="button" (click)="store.zoomBy(1.1)" aria-label="Zoom in">+</button>
+            <button type="button" (click)="store.resetView()">Reset</button>
+          </div>
+        </div>
+
+        @if (store.loading()) {
+          <p class="overlay" role="status">Loading schema…</p>
+        }
+
+        @if (store.error(); as error) {
+          <div class="overlay error" role="alert">
+            {{ error.message }}
+            @if (error.sqlstate) {
+              <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+            }
+          </div>
+        }
+
+        <svg
+          class="canvas"
+          role="application"
+          aria-label="Entity relationship diagram"
+          (pointerdown)="startPan($event)"
+          (pointermove)="onPointerMove($event)"
+          (pointerup)="endPointer()"
+          (pointerleave)="endPointer()"
+          (wheel)="onWheel($event)"
+        >
+          <g
+            [attr.transform]="
+              'translate(' + store.panX() + ' ' + store.panY() + ') scale(' + store.zoom() + ')'
+            "
+          >
+            @for (relation of relationPaths(); track relation.id) {
+              <path
+                class="relation"
+                [attr.d]="relation.path"
+                [class.active]="
+                  relation.sourceId === store.selectedId() ||
+                  relation.targetId === store.selectedId()
+                "
+              />
+              <text class="relation-label" [attr.x]="relation.labelX" [attr.y]="relation.labelY">
+                {{ relation.name }}
+              </text>
+            }
+
+            @for (table of store.tables(); track table.id) {
+              <g
+                class="node"
+                [class.selected]="table.id === store.selectedId()"
+                [attr.transform]="'translate(' + table.x + ' ' + table.y + ')'"
+                [attr.tabindex]="0"
+                role="button"
+                [attr.aria-label]="table.schema + '.' + table.name + ' table'"
+                (pointerdown)="startDrag($event, table)"
+                (click)="select(table.id)"
+                (keydown.enter)="select(table.id)"
+              >
+                <rect class="node-bg" [attr.width]="table.width" [attr.height]="table.height" rx="6" />
+                <rect class="node-header" [attr.width]="table.width" height="30" rx="6" />
+                <text class="node-title" x="8" y="19">
+                  {{ table.schema }}.{{ table.name }}
+                </text>
+                @for (column of table.columns; track column.name; let i = $index) {
+                  <text class="column" x="8" [attr.y]="46 + i * 18">{{ column.name }}</text>
+                  <text
+                    class="type"
+                    [attr.x]="table.width - 8"
+                    [attr.y]="46 + i * 18"
+                    text-anchor="end"
+                  >
+                    {{ column.type }}
+                  </text>
+                }
+              </g>
+            }
+          </g>
+        </svg>
+
+        @if (!store.loading() && store.tables().length === 0 && !store.error()) {
+          <p class="overlay">No user tables found in this database.</p>
+        }
+      </section>
+
+      <aside class="inspector" aria-label="ERD inspector">
+        @if (store.selectedTable(); as table) {
+          <section class="panel">
+            <header class="panel-head">
+              <h2>{{ table.schema }}.{{ table.name }}</h2>
+              <button type="button" class="close" (click)="store.select(null)" aria-label="Clear selection">
+                ×
+              </button>
+            </header>
+            <p class="meta">{{ table.columns.length }} columns · {{ selectedRelations().length }} relationships</p>
+            <ul class="columns">
+              @for (column of table.columns; track column.name) {
+                <li>
+                  <span class="column-name">{{ column.name }}</span>
+                  <span class="column-type">{{ column.type }}</span>
+                </li>
+              }
+            </ul>
+            @if (selectedRelations().length > 0) {
+              <h3>Relations</h3>
+              <ul class="relations">
+                @for (relation of selectedRelations(); track relation.id) {
+                  <li>
+                    <code>{{ relation.sourceId }}.{{ relation.sourceColumn }}</code>
+                    →
+                    <code>{{ relation.targetId }}.{{ relation.targetColumn }}</code>
+                  </li>
+                }
+              </ul>
+            }
+          </section>
+        } @else {
+          <section class="panel">
+            <h2>Tables</h2>
+            <p class="meta">Select a node to inspect columns and relationships.</p>
+            <ul class="table-list">
+              @for (table of store.tables(); track table.id) {
+                <li>
+                  <button type="button" (click)="select(table.id)">
+                    <span>{{ table.schema }}.{{ table.name }}</span>
+                    <span class="count">{{ table.columns.length }}</span>
+                  </button>
+                </li>
+              }
+            </ul>
+          </section>
+        }
+      </aside>
+    </div>
+  }
+</section>

@@ -1,0 +1,109 @@
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+h2 {
+  font-size: 0.9rem;
+}
+
+.count {
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.save-row {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.save-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.3rem 0.45rem;
+  font-size: 0.78rem;
+}
+
+.save-row button,
+.mini {
+  padding: 0.2rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  background: #fff;
+  color: var(--ink);
+  font-size: 0.72rem;
+}
+
+.save-row button:hover,
+.mini:hover {
+  background: #f4f6f9;
+}
+
+.empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 11rem;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+li {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.open {
+  flex: 1;
+  min-width: 0;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid transparent;
+  border-radius: 0.3rem;
+  background: transparent;
+  text-align: left;
+  color: var(--ink);
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.open:hover {
+  background: #f8fafc;
+  border-color: var(--line);
+}
+
+.rename {
+  flex: 1;
+  min-width: 0;
+  padding: 0.2rem 0.35rem;
+  font-size: 0.76rem;
+}
+
+.mini.danger {
+  color: var(--danger);
+}
+
+.mini.danger:hover {
+  background: #fef3f2;
+}

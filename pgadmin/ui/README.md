@@ -47,9 +47,17 @@ header so they can be cancelled individually.
 - `/login` - session form
 - `/dashboard` - connections, running queries, sessions, last error, service,
   database, uptime and version cards; auto-refresh with a configurable interval
-- `/workbench` - object browser, multi-tab SQL editor, history and results grid
+- `/workbench` - object browser, multi-tab SQL editor, history, saved queries and
+  results grid
+- `/erd` - SVG ER diagram: tables from `pg_catalog`, foreign-key lines, draggable
+  nodes, zoom/pan and an inspector
+- `/backup` - client-side SQL backup generation plus a restore runner with
+  statement preview, progress and SQLSTATE errors
+- `/activity` - `pg_stat_activity` dashboard with states, wait events, refresh
+  interval and `pg_terminate_backend` action
 - `/profiles` - connection profiles: create, edit, delete (confirmation),
   test connection, connect/disconnect
+- `/settings` - theme, page size, editor font size and refresh interval
 - `/**` - 404 page
 
 ## State design
@@ -66,6 +74,15 @@ All state is signals-based:
   object browser.
 - `ProfilesStore` - server list, active (connected) profile, loading/saving/error,
   test results and testing id. Mutations are driven by server responses.
+- `ErdStore` - tables, relations, selection, zoom and pan; schema/FK rows are
+  derived into a graph and laid out by a deterministic grid + force relaxation.
+- `BackupStore` - backup progress/generated SQL, restore statement list, index,
+  running/done flags and failures; restore is driven statement by statement.
+- `ActivityStore` - parsed sessions, derived running queries, state/wait-event
+  counts, refresh metadata and terminate result signals.
+- `SettingsStore` - theme, result page size, editor font size and refresh
+  interval, persisted to `localStorage` and applied through CSS variables.
+- `SavedQueriesStore` - named snippets persisted to `localStorage`.
 - `ToastService` - notification queue with a signal-held timer registry.
 - Components use `input()`/`output()`/`model()` signals; `ResultGrid` derives
   filtered, sorted and paginated rows with `computed`.
@@ -80,6 +97,19 @@ All state is signals-based:
   current session, last query/refresh error).
 - A cancelled query stays in the "cancelling" state until the server ends it
   (normally with SQLSTATE 57014).
+- Backup covers tables and their data (up to 100 tables, 1000 rows per table);
+  it does not dump indexes, sequences, functions or constraints beyond inline
+  NOT NULL/defaults.
+- Restore sends each statement as a separate `/api/query` request, so
+  session-scoped statements such as `BEGIN` or `SET` do not carry over between
+  statements. Failures stop the run and keep the SQLSTATE.
+- ERD queries are capped (1000 columns, 500 foreign keys); very large schemas are
+  truncated. Node dragging/panning is pointer-based, with keyboard selection in
+  the inspector.
+- `pg_terminate_backend` requires a superuser or `pg_signal_backend`; permission
+  errors are shown in the activity page.
+- Settings and saved queries are per-browser; the dark theme swaps the core CSS
+  variables, while a few accent controls keep light surface colors.
 
 ## Development
 
@@ -113,10 +143,13 @@ available.
 
 ```
 src/app/
-  core/          API client, stores, guard, models, query/CSV utilities, toasts
-  components/    object browser, SQL editor, result grid, query error,
-                 query history, profile list/form, status bar, toast host
-  pages/         login, dashboard, workbench, profiles, not-found
-  app.ts         shell: sidebar, breadcrumbs, session controls
+  core/          API client, stores (catalog/query/profiles/erd/backup/activity/
+                 settings/saved queries/toasts), guard, models, utilities
+  components/    object browser, SQL editor, result grid, query error/history,
+                 saved queries, profile list/form, connection picker, status bar,
+                 toast host
+  pages/         login, dashboard, workbench, erd, backup, activity, profiles,
+                 settings, not-found
+  app.ts         shell: sidebar, breadcrumbs, theme toggle, session controls
   app.routes.ts  guarded routes and 404
 ```

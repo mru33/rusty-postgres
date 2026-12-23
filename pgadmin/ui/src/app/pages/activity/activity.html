@@ -1,0 +1,144 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Server activity</h1>
+      <p class="subtitle">Sessions from <code>pg_stat_activity</code>, refreshed automatically.</p>
+    </div>
+
+    <div class="controls">
+      <app-connection-picker label="Target" />
+      <label class="interval">
+        <span>Refresh</span>
+        <select
+          #intervalSelect
+          [value]="intervalSeconds()"
+          (change)="setIntervalSeconds(intervalSelect.value)"
+          aria-label="Activity refresh interval"
+        >
+          <option value="5">5s</option>
+          <option value="15">15s</option>
+          <option value="30">30s</option>
+          <option value="60">60s</option>
+        </select>
+      </label>
+      <button type="button" (click)="refresh()" [disabled]="store.loading()">
+        {{ store.loading() ? 'Refreshing…' : 'Refresh' }}
+      </button>
+    </div>
+  </header>
+
+  @if (store.error(); as error) {
+    <div class="banner error" role="alert">
+      {{ error.message }}
+      @if (error.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+      }
+    </div>
+  }
+
+  @if (store.terminateError(); as error) {
+    <div class="banner error" role="alert">
+      {{ error.message }}
+      @if (error.sqlstate) {
+        <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+      }
+    </div>
+  }
+
+  @if (store.terminateMessage(); as message) {
+    <div class="banner ok" role="status">{{ message }}</div>
+  }
+
+  <div class="summary">
+    <article class="card">
+      <h2>Sessions</h2>
+      <p class="value">{{ store.sessions().length }}</p>
+    </article>
+    <article class="card">
+      <h2>Running queries</h2>
+      <p class="value">{{ store.runningQueries().length }}</p>
+    </article>
+    <article class="card wide">
+      <h2>States</h2>
+      <p class="chips">
+        @for (state of store.states(); track state.label) {
+          <span class="chip">{{ state.label }} <strong>{{ state.count }}</strong></span>
+        } @empty {
+          <span class="muted">no sessions</span>
+        }
+      </p>
+    </article>
+    <article class="card wide">
+      <h2>Wait events</h2>
+      <p class="chips">
+        @for (event of store.waitEvents(); track event.label) {
+          <span class="chip wait">{{ event.label }} <strong>{{ event.count }}</strong></span>
+        } @empty {
+          <span class="muted">none</span>
+        }
+      </p>
+    </article>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <caption class="sr-only">Server sessions</caption>
+      <thead>
+        <tr>
+          <th scope="col">PID</th>
+          <th scope="col">User</th>
+          <th scope="col">Database</th>
+          <th scope="col">State</th>
+          <th scope="col">Wait event</th>
+          <th scope="col">Duration</th>
+          <th scope="col">Query</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (session of store.sessions(); track session.pid) {
+          <tr>
+            <td class="mono">{{ session.pid }}</td>
+            <td>{{ session.user }}</td>
+            <td>{{ session.database }}</td>
+            <td>
+              <span class="state" [attr.data-state]="session.state">
+                {{ session.state || 'unknown' }}
+              </span>
+            </td>
+            <td class="mono">{{ session.waitEvent || '—' }}</td>
+            <td>{{ duration(session.durationMs) }}</td>
+            <td class="query" [title]="session.query">{{ session.query || '—' }}</td>
+            <td>
+              <button
+                type="button"
+                class="terminate"
+                (click)="terminate(session.pid)"
+                [disabled]="store.terminatingPid() === session.pid"
+                [attr.aria-label]="'Terminate session ' + session.pid"
+              >
+                {{ store.terminatingPid() === session.pid ? 'Terminating…' : 'Terminate' }}
+              </button>
+            </td>
+          </tr>
+        } @empty {
+          <tr>
+            <td colspan="8" class="empty">
+              @if (profiles.connected()) {
+                No sessions reported.
+              } @else {
+                Connect a profile to inspect server activity.
+              }
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <p class="footnote">
+    Terminate uses <code>pg_terminate_backend</code> and requires a superuser (or
+    <code>pg_signal_backend</code>); errors are shown above.
+    Last refresh: {{ store.lastUpdated()?.toLocaleTimeString() ?? 'never' }}.
+  </p>
+</section>

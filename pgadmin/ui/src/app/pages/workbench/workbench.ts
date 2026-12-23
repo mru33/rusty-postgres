@@ -10,11 +10,20 @@ import { SqlEditor } from '../../components/sql-editor/sql-editor';
 import { ResultGrid } from '../../components/result-grid/result-grid';
 import { QueryErrorPanel } from '../../components/query-error/query-error';
 import { QueryHistory } from '../../components/query-history/query-history';
+import { SavedQueries } from '../../components/saved-queries/saved-queries';
 import { StatusBar } from '../../components/status-bar/status-bar';
 
 @Component({
   selector: 'app-workbench',
-  imports: [ObjectBrowser, SqlEditor, ResultGrid, QueryErrorPanel, QueryHistory, StatusBar],
+  imports: [
+    ObjectBrowser,
+    SqlEditor,
+    ResultGrid,
+    QueryErrorPanel,
+    QueryHistory,
+    SavedQueries,
+    StatusBar,
+  ],
   templateUrl: './workbench.html',
   styleUrl: './workbench.css',
 })

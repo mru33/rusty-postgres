@@ -23,6 +23,33 @@
           Query tool
         </a>
         <a
+          routerLink="/erd"
+          routerLinkActive="active"
+          #erdLink="routerLinkActive"
+          [attr.aria-current]="erdLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">⌗</span>
+          ER diagram
+        </a>
+        <a
+          routerLink="/backup"
+          routerLinkActive="active"
+          #backupLink="routerLinkActive"
+          [attr.aria-current]="backupLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">⇩</span>
+          Backup &amp; restore
+        </a>
+        <a
+          routerLink="/activity"
+          routerLinkActive="active"
+          #activityLink="routerLinkActive"
+          [attr.aria-current]="activityLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">≋</span>
+          Server activity
+        </a>
+        <a
           routerLink="/profiles"
           routerLinkActive="active"
           #profilesLink="routerLinkActive"
@@ -30,6 +57,15 @@
         >
           <span class="nav-icon" aria-hidden="true">⛁</span>
           Connections
+        </a>
+        <a
+          routerLink="/settings"
+          routerLinkActive="active"
+          #settingsLink="routerLinkActive"
+          [attr.aria-current]="settingsLink.isActive ? 'page' : null"
+        >
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          Settings
         </a>
       </nav>
 
@@ -77,6 +113,15 @@
 
         <div class="session">
           <span class="user">{{ session.username() }}</span>
+          <button
+            type="button"
+            class="ghost theme-toggle"
+            (click)="toggleTheme()"
+            [attr.aria-label]="settings.theme() === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'"
+            [attr.aria-pressed]="settings.theme() === 'dark'"
+          >
+            {{ settings.theme() === 'dark' ? '☾' : '☀' }}
+          </button>
           <button type="button" class="ghost" (click)="signOut()">Sign out</button>
         </div>
       }

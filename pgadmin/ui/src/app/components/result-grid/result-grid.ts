@@ -2,8 +2,7 @@ import { Component, computed, inject, input, signal } from '@angular/core';
 import { QueryResult } from '../../core/models';
 import { toCsv, toJson, typeLabel } from '../../core/query-utils';
 import { ToastService } from '../../core/toast.service';
-
-const PAGE_SIZE = 50;
+import { SettingsStore } from '../../core/settings.store';
 
 @Component({
   selector: 'app-result-grid',
@@ -12,8 +11,11 @@ const PAGE_SIZE = 50;
 })
 export class ResultGrid {
   private readonly toast = inject(ToastService);
+  private readonly settings = inject(SettingsStore);
 
   readonly result = input<QueryResult | null>(null);
+
+  protected readonly pageSize = computed(() => this.settings.resultPageSize());
 
   protected readonly filter = signal('');
   protected readonly sortColumn = signal<number | null>(null);
@@ -55,22 +57,22 @@ export class ResultGrid {
   });
 
   protected readonly pageCount = computed(() =>
-    Math.max(1, Math.ceil(this.filteredRows().length / PAGE_SIZE)),
+    Math.max(1, Math.ceil(this.filteredRows().length / this.pageSize())),
   );
 
   protected readonly currentPage = computed(() => Math.min(this.page(), this.pageCount() - 1));
 
   protected readonly pageRows = computed(() => {
-    const start = this.currentPage() * PAGE_SIZE;
-    return this.filteredRows().slice(start, start + PAGE_SIZE);
+    const start = this.currentPage() * this.pageSize();
+    return this.filteredRows().slice(start, start + this.pageSize());
   });
 
   protected readonly rangeStart = computed(() =>
-    this.filteredRows().length === 0 ? 0 : this.currentPage() * PAGE_SIZE + 1,
+    this.filteredRows().length === 0 ? 0 : this.currentPage() * this.pageSize() + 1,
   );
 
   protected readonly rangeEnd = computed(() =>
-    Math.min((this.currentPage() + 1) * PAGE_SIZE, this.filteredRows().length),
+    Math.min((this.currentPage() + 1) * this.pageSize(), this.filteredRows().length),
   );
 
   protected typeLabel(oid: number): string {

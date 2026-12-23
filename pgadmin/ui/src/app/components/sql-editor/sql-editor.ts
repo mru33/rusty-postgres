@@ -1,5 +1,6 @@
-import { Component, input, output } from '@angular/core';
+import { Component, inject, input, output } from '@angular/core';
 import { QueryContext } from '../../core/models';
+import { SettingsStore } from '../../core/settings.store';
 
 @Component({
   selector: 'app-sql-editor',
@@ -7,6 +8,8 @@ import { QueryContext } from '../../core/models';
   styleUrl: './sql-editor.css',
 })
 export class SqlEditor {
+  protected readonly settings = inject(SettingsStore);
+
   readonly sql = input.required<string>();
   readonly running = input(false);
   readonly cancelling = input(false);

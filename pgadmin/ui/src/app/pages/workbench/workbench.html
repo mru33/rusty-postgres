@@ -28,6 +28,11 @@
 
     <app-object-browser (queryTable)="queryTable($event)" />
 
+    <app-saved-queries
+      [sql]="activeTab()?.sql ?? ''"
+      (open)="queries.addTab($event)"
+    />
+
     <div class="history-head">
       <button
         type="button"

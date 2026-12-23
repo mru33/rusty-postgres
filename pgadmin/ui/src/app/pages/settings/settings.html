@@ -1,0 +1,85 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Settings</h1>
+      <p class="subtitle">Preferences are stored in this browser's localStorage.</p>
+    </div>
+    <button type="button" class="reset" (click)="reset()">Reset to defaults</button>
+  </header>
+
+  <div class="grid">
+    <section class="card" aria-labelledby="appearance-title">
+      <h2 id="appearance-title">Appearance</h2>
+
+      <fieldset class="field">
+        <legend>Theme</legend>
+        <div class="theme-options">
+          <label>
+            <input
+              type="radio"
+              name="theme"
+              value="light"
+              [checked]="store.theme() === 'light'"
+              (change)="setTheme(themeValue('light'))"
+            />
+            <span>Light</span>
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="theme"
+              value="dark"
+              [checked]="store.theme() === 'dark'"
+              (change)="setTheme(themeValue('dark'))"
+            />
+            <span>Dark</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <label class="field">
+        <span>Editor font size</span>
+        <input
+          #fontInput
+          type="number"
+          min="10"
+          max="24"
+          [value]="store.editorFontSize()"
+          (change)="setEditorFontSize(fontInput.value)"
+        />
+        <small>10–24 px, applied to the SQL editor.</small>
+      </label>
+    </section>
+
+    <section class="card" aria-labelledby="results-title">
+      <h2 id="results-title">Results and refresh</h2>
+
+      <label class="field">
+        <span>Default result page size</span>
+        <input
+          #pageInput
+          type="number"
+          min="10"
+          max="500"
+          step="10"
+          [value]="store.resultPageSize()"
+          (change)="setPageSize(pageInput.value)"
+        />
+        <small>Rows rendered per page in the result grid.</small>
+      </label>
+
+      <label class="field">
+        <span>Auto-refresh interval (seconds)</span>
+        <input
+          #refreshInput
+          type="number"
+          min="2"
+          max="600"
+          [value]="store.autoRefreshSeconds()"
+          (change)="setAutoRefresh(refreshInput.value)"
+        />
+        <small>Used by the dashboard and activity pages.</small>
+      </label>
+    </section>
+  </div>
+</section>

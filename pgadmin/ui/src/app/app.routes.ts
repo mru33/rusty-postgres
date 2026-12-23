@@ -23,6 +23,26 @@ export const routes: Routes = [
     loadComponent: () => import('./pages/profiles/profiles').then((m) => m.Profiles),
   },
   {
+    path: 'erd',
+    canActivate: [authGuard],
+    loadComponent: () => import('./pages/erd/erd').then((m) => m.Erd),
+  },
+  {
+    path: 'backup',
+    canActivate: [authGuard],
+    loadComponent: () => import('./pages/backup/backup').then((m) => m.Backup),
+  },
+  {
+    path: 'activity',
+    canActivate: [authGuard],
+    loadComponent: () => import('./pages/activity/activity').then((m) => m.Activity),
+  },
+  {
+    path: 'settings',
+    canActivate: [authGuard],
+    loadComponent: () => import('./pages/settings/settings').then((m) => m.Settings),
+  },
+  {
     path: '**',
     loadComponent: () => import('./pages/not-found/not-found').then((m) => m.NotFound),
   },

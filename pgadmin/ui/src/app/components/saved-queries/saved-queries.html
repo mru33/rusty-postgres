@@ -1,0 +1,54 @@
+<section class="panel">
+  <header class="panel-head">
+    <h2>Saved queries</h2>
+    <span class="count">{{ store.queries().length }}</span>
+  </header>
+
+  <div class="save-row">
+    <input #nameInput type="text" placeholder="Name this query" aria-label="Saved query name" />
+    <button type="button" (click)="save(nameInput)">Save</button>
+  </div>
+
+  @if (store.queries().length === 0) {
+    <p class="empty">Saved snippets stay in this browser.</p>
+  } @else {
+    <ul>
+      @for (query of store.queries(); track query.id) {
+        <li>
+          @if (editingId() === query.id) {
+            <input
+              #renameInput
+              class="rename"
+              [value]="draftName()"
+              (input)="draftName.set(renameInput.value)"
+              (keydown.enter)="commitRename()"
+              (keydown.escape)="editingId.set(null)"
+              aria-label="New snippet name"
+            />
+            <button type="button" class="mini" (click)="commitRename()">OK</button>
+          } @else {
+            <button type="button" class="open" (click)="open.emit(query.sql)">
+              {{ query.name }}
+            </button>
+            <button
+              type="button"
+              class="mini"
+              (click)="startRename(query)"
+              [attr.aria-label]="'Rename ' + query.name"
+            >
+              ✎
+            </button>
+          }
+          <button
+            type="button"
+            class="mini danger"
+            (click)="store.remove(query.id)"
+            [attr.aria-label]="'Delete ' + query.name"
+          >
+            ×
+          </button>
+        </li>
+      }
+    </ul>
+  }
+</section>

@@ -74,3 +74,33 @@ textarea:focus {
 a {
   color: var(--accent);
 }
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0e131a;
+  --panel: #151c26;
+  --ink: #e6edf5;
+  --muted: #93a1b4;
+  --line: #2a3543;
+  --accent: #e07a4f;
+  --accent-strong: #f08a5f;
+  --ok: #3ddc84;
+  --danger: #f97066;
+}
+
+:root[data-theme='dark'] input,
+:root[data-theme='dark'] textarea,
+:root[data-theme='dark'] select {
+  background: #0f1720;
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] th {
+  background: #1b2431;
+}
+
+:root[data-theme='dark'] .table-wrap,
+:root[data-theme='dark'] table {
+  border-color: var(--line);
+}

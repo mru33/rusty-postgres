@@ -10,6 +10,7 @@ import {
 import { filter } from 'rxjs';
 import { SessionService } from './core/session.service';
 import { ToastService } from './core/toast.service';
+import { SettingsStore } from './core/settings.store';
 import { ToastHost } from './components/toast-host/toast-host';
 
 interface Crumb {
@@ -20,7 +21,11 @@ interface Crumb {
 const ROUTE_LABELS: Readonly<Record<string, string>> = {
   dashboard: 'Dashboard',
   workbench: 'Query tool',
+  erd: 'ER diagram',
+  backup: 'Backup & restore',
+  activity: 'Server activity',
   profiles: 'Connections',
+  settings: 'Settings',
   login: 'Sign in',
 };
 
@@ -32,6 +37,7 @@ const ROUTE_LABELS: Readonly<Record<string, string>> = {
 })
 export class App {
   protected readonly session = inject(SessionService);
+  protected readonly settings = inject(SettingsStore);
   private readonly router = inject(Router);
   private readonly toast = inject(ToastService);
 
@@ -53,6 +59,10 @@ export class App {
 
   protected toggleSidebar(): void {
     this.sidebarOpen.update((open) => !open);
+  }
+
+  protected toggleTheme(): void {
+    this.settings.setTheme(this.settings.theme() === 'dark' ? 'light' : 'dark');
   }
 
   protected signOut(): void {

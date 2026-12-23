@@ -4,6 +4,7 @@ import { ApiService } from '../../core/api.service';
 import { toQueryError } from '../../core/api-error';
 import { Health, QueryError, Status } from '../../core/models';
 import { QueryStore } from '../../core/query.store';
+import { SettingsStore } from '../../core/settings.store';
 
 interface Card {
   label: string;
@@ -20,13 +21,14 @@ interface Card {
 export class Dashboard {
   private readonly api = inject(ApiService);
   private readonly queries = inject(QueryStore);
+  private readonly settings = inject(SettingsStore);
 
   protected readonly status = signal<Status | null>(null);
   protected readonly health = signal<Health | null>(null);
   protected readonly error = signal<QueryError | null>(null);
   protected readonly loading = signal(false);
   protected readonly lastUpdated = signal<Date | null>(null);
-  protected readonly intervalSeconds = signal(15);
+  protected readonly intervalSeconds = this.settings.autoRefreshSeconds;
 
   protected readonly healthy = computed(
     () =>
@@ -129,7 +131,7 @@ export class Dashboard {
   protected setIntervalSeconds(value: string): void {
     const seconds = Number.parseInt(value, 10);
     if (!Number.isNaN(seconds) && seconds > 0) {
-      this.intervalSeconds.set(seconds);
+      this.settings.update({ autoRefreshSeconds: seconds });
     }
   }
 }

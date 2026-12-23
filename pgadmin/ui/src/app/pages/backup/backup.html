@@ -1,0 +1,128 @@
+<section class="page">
+  <header class="page-head">
+    <div>
+      <h1>Backup &amp; restore</h1>
+      <p class="subtitle">
+        Schema and data are read through <code>/api/query</code>; restore statements run one by one.
+      </p>
+    </div>
+    <app-connection-picker label="Target" />
+  </header>
+
+  <div class="layout">
+    <section class="panel" aria-labelledby="backup-title">
+      <header class="panel-head">
+        <h2 id="backup-title">Backup</h2>
+        <button type="button" (click)="generate()" [disabled]="store.generating()">
+          {{ store.generating() ? 'Generating…' : 'Generate SQL' }}
+        </button>
+      </header>
+
+      <p class="hint">
+        Creates <code>CREATE TABLE</code> and <code>INSERT</code> statements for up to 100
+        tables, 1000 data rows per table.
+      </p>
+
+      @if (store.generating()) {
+        <p class="progress-text" role="status">
+          Reading tables: {{ store.progress().done }} / {{ store.progress().total }}
+        </p>
+      }
+
+      @if (store.error(); as error) {
+        <div class="banner error" role="alert">
+          {{ error.message }}
+          @if (error.sqlstate) {
+            <span class="sqlstate">SQLSTATE {{ error.sqlstate }}</span>
+          }
+        </div>
+      }
+
+      @if (store.generatedSql(); as sql) {
+        <div class="preview-head">
+          <span>{{ sql.split('\n').length }} lines</span>
+          <button type="button" class="secondary" (click)="download()">Download .sql</button>
+        </div>
+        <pre class="preview" aria-label="Generated backup SQL">{{ sql }}</pre>
+      } @else if (!store.generating()) {
+        <p class="empty">No backup generated yet.</p>
+      }
+    </section>
+
+    <section class="panel" aria-labelledby="restore-title">
+      <header class="panel-head">
+        <h2 id="restore-title">Restore</h2>
+        <div class="restore-actions">
+          @if (store.restoreRunning()) {
+            <button type="button" class="secondary" (click)="stop()">Stop</button>
+          }
+          <button
+            type="button"
+            (click)="execute()"
+            [disabled]="store.restoreRunning() || store.restoreStatements().length === 0"
+          >
+            {{ store.restoreRunning() ? 'Running…' : 'Execute' }}
+          </button>
+        </div>
+      </header>
+
+      <label class="file-field">
+        <span>SQL file</span>
+        <input type="file" accept=".sql,text/plain" (change)="onFile($event)" />
+      </label>
+
+      @if (restoreFileName(); as name) {
+        <p class="hint">
+          {{ name }} · {{ store.restoreStatements().length }} statements
+        </p>
+      }
+
+      @if (store.restoreStatements().length > 0) {
+        <div
+          class="progress"
+          role="progressbar"
+          aria-label="Restore progress"
+          [attr.aria-valuemin]="0"
+          [attr.aria-valuemax]="store.restoreProgress().total"
+          [attr.aria-valuenow]="store.restoreProgress().done"
+        >
+          <div class="bar" [style.width.%]="store.restoreProgress().percent"></div>
+        </div>
+        <p class="progress-text">
+          {{ store.restoreProgress().done }} / {{ store.restoreProgress().total }} statements
+          ({{ store.restoreProgress().percent }}%)
+          @if (store.restoreDone()) {
+            <strong>· finished</strong>
+          }
+        </p>
+
+        @if (store.currentStatement(); as statement) {
+          <p class="current" aria-live="polite">
+            Current: <code>{{ statement }}</code>
+          </p>
+        }
+
+        @for (failure of store.restoreErrors(); track failure.index) {
+          <div class="banner error" role="alert">
+            <strong>Statement {{ failure.index + 1 }} failed:</strong>
+            {{ failure.message }}
+            @if (failure.sqlstate) {
+              <span class="sqlstate">SQLSTATE {{ failure.sqlstate }}</span>
+            }
+          </div>
+        }
+
+        <ol class="statements">
+          @for (statement of store.restoreStatements(); track $index; let i = $index) {
+            <li [class.done]="i < store.restoreIndex()" [class.current]="i === store.restoreIndex()">
+              <span class="index">{{ i + 1 }}</span>
+              <code>{{ statement }}</code>
+            </li>
+          }
+        </ol>
+      } @else {
+        <p class="empty">Choose a .sql file to preview its statements.</p>
+      }
+    </section>
+  </div>
+</section>
