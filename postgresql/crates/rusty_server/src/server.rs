@@ -26,6 +26,8 @@ use std::time::Duration;
 
 use rusty_tls::{AnonymousIdentity, CertificateKey, ServerIdentity};
 
+use rusty_txn::{PreparedTransactions, SharedTransactions};
+
 use crate::auth::{self, AuthConfig};
 use crate::config::Config;
 use crate::engine::Engine;
@@ -40,6 +42,8 @@ pub(crate) struct ServerState {
     pub(crate) config: Config,
     /// Shared engine, present when the server runs over a data directory.
     engine: Option<Arc<Engine>>,
+    /// Locks, serializable conflict tracking and prepared transactions.
+    transactions: Arc<SharedTransactions>,
     /// Authentication rules and stored verifiers.
     auth: AuthConfig,
     /// Whether TLS is enabled.
@@ -59,6 +63,7 @@ impl ServerState {
         config: Config,
         shutdown: Arc<AtomicBool>,
         engine: Option<Arc<Engine>>,
+        transactions: Arc<SharedTransactions>,
         auth: AuthConfig,
         ssl: bool,
         tls_identity: ServerIdentity,
@@ -66,6 +71,7 @@ impl ServerState {
         Self {
             config,
             engine,
+            transactions,
             auth,
             ssl,
             tls_identity,
@@ -78,6 +84,11 @@ impl ServerState {
     /// Returns the shared engine, if this server has a data directory.
     pub(crate) fn engine(&self) -> Option<Arc<Engine>> {
         self.engine.clone()
+    }
+
+    /// Returns the shared transaction services.
+    pub(crate) fn transactions(&self) -> Arc<SharedTransactions> {
+        Arc::clone(&self.transactions)
     }
 
     /// Returns the authentication configuration.
@@ -232,13 +243,20 @@ impl Server {
     /// address cannot be bound, or an address cannot be parsed. Unix socket
     /// failures are logged and ignored (best effort).
     pub fn start(config: Config) -> io::Result<ServerHandle> {
-        let engine = match config.data_dir() {
+        let prepared = match config.data_dir() {
             Some(directory) => {
                 std::fs::create_dir_all(&directory)?;
-                Some(Arc::new(
-                    Engine::open(directory).map_err(|error| io::Error::other(error.to_string()))?,
-                ))
+                PreparedTransactions::open(directory.join("pg_twophase"))
+                    .map_err(|error| io::Error::other(error.to_string()))?
             }
+            None => PreparedTransactions::in_memory(),
+        };
+        let transactions = Arc::new(SharedTransactions::new(prepared));
+        let engine = match config.data_dir() {
+            Some(directory) => Some(Arc::new(
+                Engine::open(directory, Arc::clone(&transactions))
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+            )),
             None => None,
         };
 
@@ -250,6 +268,7 @@ impl Server {
             config,
             Arc::clone(&shutdown),
             engine,
+            transactions,
             auth,
             ssl,
             tls_identity,

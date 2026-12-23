@@ -210,6 +210,7 @@ dependencies = [
  "rusty_sql",
  "rusty_storage",
  "rusty_tls",
+ "rusty_txn",
  "rusty_types",
  "rusty_vacuum",
  "rusty_wal",
@@ -259,6 +260,13 @@ name = "rusty_tls"
 version = "0.1.0"
 dependencies = [
  "rusty_crypto",
+]
+
+[[package]]
+name = "rusty_txn"
+version = "0.1.0"
+dependencies = [
+ "rusty_mvcc",
 ]
 
 [[package]]

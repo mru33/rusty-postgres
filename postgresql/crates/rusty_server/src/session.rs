@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rusty_tls::TlsAcceptor;
 
@@ -37,6 +39,9 @@ use rusty_pgwire::{
 };
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
+use rusty_txn::{
+    IsolationLevel, LockOwner, LockRequest, LockTag, SharedTransactions, WaitPolicy,
+};
 use rusty_types::Datum;
 
 use crate::auth;
@@ -189,20 +194,25 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     transport.write_all(&out)?;
     transport.flush()?;
 
-    let repeatable_read = matches!(
+    let isolation = IsolationLevel::parse(
         state
             .gucs
             .get("default_transaction_isolation")
             .unwrap_or("read committed"),
-        "repeatable read" | "serializable"
-    );
+    )
+    .unwrap_or_default();
+    let transactions = shared.transactions();
+    let cancel = transactions.register_backend(backend_pid);
     let mut session = Session {
         engine: shared.engine(),
         txn: TxnContext {
-            repeatable_read,
+            isolation,
             backend_pid,
             ..TxnContext::default()
         },
+        transactions,
+        cancel,
+        statement_started: Instant::now(),
         state,
         copy_in: None,
         prepared: BTreeMap::new(),
@@ -266,6 +276,9 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         let _ = engine.rollback(&mut session.txn);
         let _ = engine.drop_temporary(session.state.backend_pid);
     }
+    session
+        .transactions
+        .unregister_backend(session.state.backend_pid);
 
     if session.state.gucs.get("log_connections") == Some("on") {
         eprintln!(
@@ -494,6 +507,9 @@ struct Session {
     state: SessionState,
     engine: Option<Arc<Engine>>,
     txn: TxnContext,
+    transactions: Arc<SharedTransactions>,
+    cancel: Arc<AtomicBool>,
+    statement_started: Instant,
     copy_in: Option<CopyInState>,
     prepared: BTreeMap<String, PreparedStatement>,
     portals: BTreeMap<String, Portal>,
@@ -1069,8 +1085,15 @@ impl Session {
                     .state
                     .gucs
                     .get("default_table_access_method")
-                    .unwrap_or("rustycolumnar");
-                return engine.execute(&mut self.txn, statement, batch_size, access_method);
+                    .unwrap_or("rustycolumnar")
+                    .to_owned();
+                self.statement_started = Instant::now();
+                return self.execute_with_locks(
+                    &engine,
+                    statement,
+                    batch_size,
+                    &access_method,
+                );
             }
         }
         let result = dispatch::execute(&mut self.state, statement);
@@ -1083,56 +1106,286 @@ impl Session {
         result
     }
 
+    /// Executes a statement, waiting and retrying when the engine reports a
+    /// pending lock. A retry is safe because the engine takes table locks
+    /// before doing any work and row locks only for `SELECT ... FOR ...`.
+    fn execute_with_locks(
+        &mut self,
+        engine: &Engine,
+        statement: &Statement,
+        batch_size: usize,
+        access_method: &str,
+    ) -> Result<QueryResult, DbError> {
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                let error = DbError::new("57014", "canceling statement due to user request");
+                self.abort_after_lock_failure(engine);
+                return Err(error);
+            }
+            match engine.execute(&mut self.txn, statement, batch_size, access_method) {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    let Some(wait) = error.wait.clone() else {
+                        return Err(error);
+                    };
+                    if let Err(wait_error) = self.wait_for_lock(&wait) {
+                        self.abort_after_lock_failure(engine);
+                        return Err(wait_error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blocks until a lock request is satisfied, honoring `lock_timeout`,
+    /// `statement_timeout` and cancellation.
+    fn wait_for_lock(&self, wait: &crate::error::LockWait) -> Result<(), DbError> {
+        let timeout = self.lock_wait_timeout();
+        self.transactions
+            .locks
+            .acquire(wait.request, wait.policy, timeout, Some(&self.cancel))
+            .map_err(DbError::from)
+    }
+
+    /// Returns the shorter of `lock_timeout` and the remaining
+    /// `statement_timeout`, or `None` when both are disabled.
+    fn lock_wait_timeout(&self) -> Option<Duration> {
+        let lock = self.timeout_guc("lock_timeout");
+        let statement = self.timeout_guc("statement_timeout").map(|limit| {
+            limit.saturating_sub(self.statement_started.elapsed())
+        });
+        match (lock, statement) {
+            (Some(lock), Some(statement)) => Some(lock.min(statement)),
+            (lock, statement) => lock.or(statement),
+        }
+    }
+
+    fn timeout_guc(&self, name: &str) -> Option<Duration> {
+        let milliseconds = self.state.gucs.get(name)?.parse::<u64>().ok()?;
+        (milliseconds > 0).then(|| Duration::from_millis(milliseconds))
+    }
+
+    /// Ends an implicit transaction after a lock failure; an explicit block
+    /// stays open in the failed state until the client rolls back.
+    fn abort_after_lock_failure(&mut self, engine: &Engine) {
+        if !self.txn.explicit {
+            let _ = engine.rollback(&mut self.txn);
+        }
+    }
+
     fn execute_transaction(
         &mut self,
         engine: &Engine,
         transaction: &rusty_sql::ast::TransactionStmt,
     ) -> Result<QueryResult, DbError> {
         use rusty_pgwire::TransactionStatus;
-        use rusty_sql::ast::TransactionKind;
+        use rusty_sql::ast::{TransactionKind, TransactionMode};
 
-        let tag = match transaction.kind {
+        match transaction.kind {
             TransactionKind::Begin => {
-                if matches!(self.state.tx_status, TransactionStatus::Idle) {
-                    let mut repeatable_read = matches!(
-                        self.state
-                            .gucs
-                            .get("default_transaction_isolation")
-                            .unwrap_or("read committed"),
-                        "repeatable read" | "serializable"
-                    );
-                    for mode in &transaction.modes {
-                        if let rusty_sql::ast::TransactionMode::IsolationLevel(level) = mode {
-                            repeatable_read = matches!(
-                                level,
-                                rusty_sql::ast::IsolationLevel::RepeatableRead
-                                    | rusty_sql::ast::IsolationLevel::Serializable
-                            );
-                        }
-                    }
-                    engine.begin(&mut self.txn, repeatable_read);
-                    self.state.tx_status = TransactionStatus::InTransaction;
+                if self.txn.open {
+                    return Ok(QueryResult::command("BEGIN"));
                 }
-                "BEGIN".to_owned()
+                let mut isolation = IsolationLevel::parse(
+                    self.state
+                        .gucs
+                        .get("default_transaction_isolation")
+                        .unwrap_or("read committed"),
+                )
+                .unwrap_or_default();
+                let mut read_only =
+                    self.state.gucs.get("default_transaction_read_only") == Some("on");
+                let mut deferrable =
+                    self.state.gucs.get("default_transaction_deferrable") == Some("on");
+                for mode in &transaction.modes {
+                    match mode {
+                        TransactionMode::IsolationLevel(level) => {
+                            isolation = match level {
+                                rusty_sql::ast::IsolationLevel::ReadUncommitted => {
+                                    IsolationLevel::ReadUncommitted
+                                }
+                                rusty_sql::ast::IsolationLevel::ReadCommitted => {
+                                    IsolationLevel::ReadCommitted
+                                }
+                                rusty_sql::ast::IsolationLevel::RepeatableRead => {
+                                    IsolationLevel::RepeatableRead
+                                }
+                                rusty_sql::ast::IsolationLevel::Serializable => {
+                                    IsolationLevel::Serializable
+                                }
+                            };
+                        }
+                        TransactionMode::ReadOnly => read_only = true,
+                        TransactionMode::ReadWrite => read_only = false,
+                        TransactionMode::Deferrable => deferrable = true,
+                        TransactionMode::NotDeferrable => deferrable = false,
+                    }
+                }
+                self.txn.isolation = isolation;
+                self.txn.read_only = read_only;
+                self.txn.deferrable = deferrable;
+                let _ = self
+                    .state
+                    .gucs
+                    .set("transaction_isolation", isolation.name(), GucSource::Session);
+                let _ = self.state.gucs.set(
+                    "transaction_read_only",
+                    if read_only { "on" } else { "off" },
+                    GucSource::Session,
+                );
+                let _ = self.state.gucs.set(
+                    "transaction_deferrable",
+                    if deferrable { "on" } else { "off" },
+                    GucSource::Session,
+                );
+                engine.begin(&mut self.txn, isolation);
+                self.state.tx_status = TransactionStatus::InTransaction;
+                Ok(QueryResult::command("BEGIN"))
             }
-            TransactionKind::Commit => {
-                let failed = self.state.failed();
-                let tag = engine.commit(&mut self.txn, failed)?;
-                self.state.tx_status = TransactionStatus::Idle;
-                self.state.gucs.end_local_scope();
-                tag
+            TransactionKind::Commit => self.end_transaction(engine, true),
+            TransactionKind::Rollback => self.end_transaction(engine, false),
+            TransactionKind::Savepoint => self.create_savepoint(transaction),
+            TransactionKind::Release => self.release_savepoint(transaction),
+            TransactionKind::RollbackTo => self.rollback_to_savepoint(transaction),
+        }
+    }
+
+    /// Commits or rolls back the session's transaction, releasing its locks
+    /// and clearing savepoints.
+    fn end_transaction(
+        &mut self,
+        engine: &Engine,
+        commit: bool,
+    ) -> Result<QueryResult, DbError> {
+        use rusty_pgwire::TransactionStatus;
+
+        if !self.txn.open {
+            self.txn.clear();
+            self.state.tx_status = TransactionStatus::Idle;
+            return Ok(QueryResult::command(if commit {
+                "COMMIT"
+            } else {
+                "ROLLBACK"
+            }));
+        }
+        let xid = self.txn.xid;
+        let tag = if commit {
+            let failed = self.state.failed();
+            match engine.commit(&mut self.txn, failed) {
+                Ok(tag) => tag,
+                Err(error) => {
+                    let _ = engine.rollback(&mut self.txn);
+                    self.release_transaction_locks(xid);
+                    self.state.tx_status = TransactionStatus::Idle;
+                    self.state.gucs.end_local_scope();
+                    return Err(error);
+                }
             }
-            TransactionKind::Rollback => {
-                engine.rollback(&mut self.txn)?;
-                self.state.tx_status = TransactionStatus::Idle;
-                self.state.gucs.end_local_scope();
-                "ROLLBACK".to_owned()
+        } else {
+            engine.rollback(&mut self.txn)?;
+            if let Some(xid) = xid {
+                self.transactions
+                    .ssi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abort(rusty_mvcc::TransactionId::from_u32(xid.as_u32()));
             }
-            TransactionKind::Savepoint | TransactionKind::Release | TransactionKind::RollbackTo => {
-                return Err(DbError::feature_not_supported("savepoints"));
-            }
+            "ROLLBACK".to_owned()
         };
+        self.release_transaction_locks(xid);
+        self.state.tx_status = TransactionStatus::Idle;
+        self.state.gucs.end_local_scope();
         Ok(QueryResult::command(tag))
+    }
+
+    /// Releases the transaction-scoped heavyweight locks of one xid.
+    fn release_transaction_locks(&self, xid: Option<rusty_mvcc::TransactionId>) {
+        if let Some(xid) = xid {
+            self.transactions.locks.release_owner(LockOwner::transaction(
+                self.state.backend_pid,
+                xid.as_u32(),
+            ));
+        }
+    }
+
+    fn require_transaction(&self, command: &'static str) -> Result<(), DbError> {
+        if self.txn.open {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "25P01",
+                format!("{command} can only be used in transaction blocks"),
+            ))
+        }
+    }
+
+    fn create_savepoint(
+        &mut self,
+        transaction: &rusty_sql::ast::TransactionStmt,
+    ) -> Result<QueryResult, DbError> {
+        self.require_transaction("SAVEPOINT")?;
+        let name = transaction
+            .savepoint
+            .as_ref()
+            .map(|ident| ident.value.clone())
+            .ok_or_else(|| {
+                DbError::new(sqlstate::SYNTAX_ERROR, "SAVEPOINT requires a name")
+            })?;
+        self.txn.savepoints.begin(
+            name,
+            self.txn.command_id,
+            self.txn.snapshot.clone(),
+            self.txn.xid,
+        );
+        Ok(QueryResult::command("SAVEPOINT"))
+    }
+
+    fn release_savepoint(
+        &mut self,
+        transaction: &rusty_sql::ast::TransactionStmt,
+    ) -> Result<QueryResult, DbError> {
+        self.require_transaction("RELEASE SAVEPOINT")?;
+        let name = transaction
+            .savepoint
+            .as_ref()
+            .map(|ident| ident.value.clone())
+            .ok_or_else(|| {
+                DbError::new(sqlstate::SYNTAX_ERROR, "RELEASE requires a savepoint name")
+            })?;
+        self.txn.savepoints.release(&name)?;
+        Ok(QueryResult::command("RELEASE"))
+    }
+
+    fn rollback_to_savepoint(
+        &mut self,
+        transaction: &rusty_sql::ast::TransactionStmt,
+    ) -> Result<QueryResult, DbError> {
+        use rusty_pgwire::TransactionStatus;
+
+        self.require_transaction("ROLLBACK TO SAVEPOINT")?;
+        let name = transaction
+            .savepoint
+            .as_ref()
+            .map(|ident| ident.value.clone())
+            .ok_or_else(|| {
+                DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "ROLLBACK TO requires a savepoint name",
+                )
+            })?;
+        let target = self.txn.savepoints.rollback_to(&name)?;
+        self.txn.command_id = target.command_id();
+        if let Some(snapshot) = target.snapshot() {
+            self.txn.snapshot = Some(snapshot.clone());
+        }
+        if let Some(xid) = self.txn.xid {
+            self.transactions.locks.release_above(
+                LockOwner::transaction(self.state.backend_pid, xid.as_u32()),
+                target.level(),
+            );
+        }
+        self.state.tx_status = TransactionStatus::InTransaction;
+        Ok(QueryResult::command("ROLLBACK"))
     }
 
     fn report_error(&mut self, out: &mut Vec<u8>, error: &DbError) {
