@@ -32,7 +32,7 @@ use rusty_types::oid::{
     OID_TIMESTAMPTZ, OID_UUID,
 };
 
-use crate::error::PlannerError;
+use crate::error::{PlannerError, SqlState};
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
     CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
@@ -98,7 +98,11 @@ pub fn analyze_index_expression(
 /// type mismatches, grouping violations or unsupported constructs.
 pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, PlannerError> {
     let query = match statement {
-        Statement::Select(select) => Query::Select(analyze_select(catalog, select)?),
+        Statement::Select(select) => {
+            let mut query = analyze_select(catalog, select)?;
+            resolve_unknown_outputs(&mut query);
+            Query::Select(query)
+        }
         Statement::Insert(insert) => Query::Insert(analyze_insert(catalog, insert)?),
         Statement::Update(update) => Query::Update(analyze_update(catalog, update)?),
         Statement::Delete(delete) => Query::Delete(analyze_delete(catalog, delete)?),
@@ -323,7 +327,7 @@ fn push_rte(
     position: Option<usize>,
 ) -> Result<(), PlannerError> {
     if rtable.iter().any(|existing| existing.alias == rte.alias) {
-        return Err(PlannerError::AmbiguousAlias {
+        return Err(PlannerError::DuplicateAlias {
             name: rte.alias,
             position,
         });
@@ -410,7 +414,19 @@ fn analyze_from_item(
                     JoinTree::RangeTblRef(index) => vec![*index],
                     _ => right.rtes(),
                 };
+                let mut seen: Vec<String> = Vec::new();
                 for ident in idents {
+                    if seen.contains(&ident.value) {
+                        return Err(PlannerError::Message {
+                            sqlstate: SqlState::DuplicateColumn,
+                            message: format!(
+                                "column \"{}\" appears more than once in USING clause",
+                                ident.value
+                            ),
+                            position: position(ident.span),
+                        });
+                    }
+                    seen.push(ident.value.clone());
                     let left_var =
                         resolve_in_rtes(rtable, &left_indexes, &ident.value, position(ident.span))?;
                     let right_var = resolve_in_rtes(
@@ -1654,7 +1670,7 @@ fn analyze_window_function(
         .iter()
         .map(|expr| analyze_expr(expr, &no_window, false))
         .collect::<Result<Vec<_>, _>>()?;
-    let order_by = analyze_order_by(&order_by_items, &no_window, &[])?;
+    let order_by = analyze_order_by(&order_by_items, &no_window, &[], false)?;
     let frame = analyze_window_frame(frame_clause.as_ref(), !order_by.is_empty(), &no_window)?;
 
     if call.filter.is_some() {
@@ -1919,6 +1935,23 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
 // SELECT
 // ---------------------------------------------------------------------------
 
+/// Resolves `unknown`-typed output columns of a top-level `SELECT` to `text`.
+///
+/// PostgreSQL does this at the end of parse analysis unless the query feeds an
+/// `INSERT`, where the target column type decides instead. Our executor treats
+/// `unknown` as `text` already; resolving here keeps the reported row
+/// description identical to PostgreSQL.
+fn resolve_unknown_outputs(query: &mut SelectQuery) {
+    for entry in &mut query.target_list {
+        if entry.expr.expr_type() == OID_UNKNOWN {
+            // Coercing from `unknown` never fails.
+            if let Ok(resolved) = coerce_to(entry.expr.clone(), OID_TEXT, None) {
+                entry.expr = resolved;
+            }
+        }
+    }
+}
+
 fn analyze_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<SelectQuery, PlannerError> {
     analyze_select_levels(catalog, stmt, &[], &[])
 }
@@ -2021,7 +2054,55 @@ fn apply_select_tail(
 ) -> Result<(), PlannerError> {
     let mut ctx = Ctx::new(catalog, &query.rtable, outer);
     ctx.ctes = ctes.to_vec();
-    let sort_clause = analyze_order_by(&stmt.order_by, &ctx, &query.target_list)?;
+    let sort_clause = if query.set_op.is_some() {
+        analyze_setop_order_by(catalog, outer, &stmt.order_by, &query.target_list)?
+    } else {
+        analyze_order_by(&stmt.order_by, &ctx, &query.target_list, true)?
+    };
+    let sort_has_aggregate = sort_clause
+        .iter()
+        .any(|clause| clause.expr.contains_aggregate());
+    if query.group_by.is_empty()
+        && query.having.is_none()
+        && sort_has_aggregate
+        && !query
+            .target_list
+            .iter()
+            .any(|entry| entry.expr.contains_aggregate())
+    {
+        // An aggregate in ORDER BY alone still makes the query grouped, so
+        // the target list has to satisfy the grouping rules as well.
+        let mut used = Vec::new();
+        for entry in &query.target_list {
+            entry.expr.collect_non_aggregate_vars(&mut used);
+        }
+        check_grouped_columns(&used, &query.group_by, &query.rtable)?;
+    }
+    if !query.group_by.is_empty()
+        || query.having.is_some()
+        || sort_has_aggregate
+        || query
+            .target_list
+            .iter()
+            .any(|entry| entry.expr.contains_aggregate())
+    {
+        validate_sort_grouping(&sort_clause, &query.group_by, &query.rtable)?;
+    }
+    if query.distinct && query.distinct_on.is_empty() {
+        for (clause, item) in sort_clause.iter().zip(&stmt.order_by) {
+            if !query
+                .target_list
+                .iter()
+                .any(|entry| entry.expr == clause.expr)
+            {
+                return Err(PlannerError::InvalidColumnReference {
+                    message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                        .to_owned(),
+                    position: position(item.span),
+                });
+            }
+        }
+    }
     if !query.distinct_on.is_empty() {
         let matches_prefix = sort_clause.len() >= query.distinct_on.len()
             && query
@@ -2041,6 +2122,56 @@ fn apply_select_tail(
     query.limit = stmt.limit.as_ref().map(analyze_limit).transpose()?;
     query.offset = stmt.offset.as_ref().map(analyze_limit).transpose()?;
     Ok(())
+}
+
+/// Analyzes the `ORDER BY` of a set operation.
+///
+/// PostgreSQL resolves names against the set operation's output columns only:
+/// ordinals and bare output-column names are allowed, while any other
+/// expression is rejected with `0A000`.
+fn analyze_setop_order_by(
+    catalog: &Catalog,
+    outer: &[&[RangeTblEntry]],
+    items: &[sql::OrderByItem],
+    target_list: &[TargetEntry],
+) -> Result<Vec<SortGroupClause>, PlannerError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = target_list
+        .iter()
+        .enumerate()
+        .map(|(offset, entry)| ResolvedColumn {
+            name: entry.name.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: entry.type_oid(),
+            not_null: false,
+            hidden_from_star: false,
+        })
+        .collect();
+    let rtable = vec![RangeTblEntry {
+        rte_index: 1,
+        alias: String::new(),
+        relation_name: String::new(),
+        namespace_name: String::new(),
+        relation_oid: Oid::INVALID,
+        relkind: RelKind::Table,
+        columns,
+        subquery: None,
+        cte: None,
+    }];
+    let ctx = Ctx::new(catalog, &rtable, outer);
+    let sort_clause = analyze_order_by(items, &ctx, target_list, true)?;
+    for (clause, item) in sort_clause.iter().zip(items) {
+        if !target_list.iter().any(|entry| entry.expr == clause.expr) {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::FeatureNotSupported,
+                message: "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_owned(),
+                position: position(item.span),
+            });
+        }
+    }
+    Ok(sort_clause)
 }
 
 /// Analyzes a `UNION`/`INTERSECT`/`EXCEPT` body.
@@ -2075,6 +2206,13 @@ fn analyze_set_operation(
                     position: position(operation.span),
                 }
             })?;
+        // Every column of a set operation starts out as `unknown` when both
+        // sides are untyped literals; PostgreSQL resolves those to `text`.
+        let common = if common == OID_UNKNOWN {
+            OID_TEXT
+        } else {
+            common
+        };
         left_entry.expr = coerce_to(left_entry.expr.clone(), common, None)?;
         right_entry.expr = coerce_to(right_entry.expr.clone(), common, None)?;
     }
@@ -2137,6 +2275,19 @@ fn analyze_with_clause(
     };
     let mut result: Vec<crate::query::CteQuery> = Vec::new();
     for cte in &with.ctes {
+        if result
+            .iter()
+            .any(|existing| existing.name == cte.name.value)
+        {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::DuplicateAlias,
+                message: format!(
+                    "WITH query name \"{}\" specified more than once",
+                    cte.name.value
+                ),
+                position: position(cte.name.span),
+            });
+        }
         let index = outer_ctes.len() + result.len();
         let mut visible = outer_ctes.to_vec();
         visible.extend(result.iter().cloned());
@@ -2553,26 +2704,38 @@ fn analyze_group_expression(
     ctx: &Ctx<'_>,
     target_list: &[TargetEntry],
 ) -> Result<Expr, PlannerError> {
-    if let ExprKind::Literal(sql::Literal::Number(number)) = &item.kind {
-        if let Ok(index) = number.parse::<usize>() {
-            if index == 0 || index > target_list.len() {
+    let analyzed = match ordinal_of(item) {
+        Ordinal::Position(index) => {
+            let valid = usize::try_from(index)
+                .ok()
+                .filter(|index| *index >= 1 && *index <= target_list.len());
+            let Some(index) = valid else {
                 return Err(PlannerError::InvalidColumnReference {
                     message: format!("GROUP BY position {index} is not in select list"),
                     position: position(item.span),
                 });
-            }
-            return Ok(target_list[index - 1].expr.clone());
+            };
+            target_list[index - 1].expr.clone()
         }
-    }
-    let analyzed = match analyze_expr(item, ctx, false) {
-        Ok(analyzed) => analyzed,
-        Err(error @ PlannerError::UndefinedColumn { .. }) => {
-            match output_alias(item, target_list) {
-                Some(expr) => expr,
-                None => return Err(error),
-            }
+        Ordinal::NonInteger => {
+            return Err(PlannerError::Syntax {
+                message: "non-integer constant in GROUP BY".to_owned(),
+                position: position(item.span),
+            });
         }
-        Err(other) => return Err(other),
+        Ordinal::Other => match analyze_expr(item, ctx, false) {
+            Ok(analyzed) => analyzed,
+            Err(error @ PlannerError::UndefinedColumn { .. }) => {
+                match output_alias(item, target_list) {
+                    AliasResolution::Found(expr) => expr,
+                    AliasResolution::Ambiguous => {
+                        return Err(ambiguous_output_name("GROUP BY", item));
+                    }
+                    AliasResolution::NotFound => return Err(error),
+                }
+            }
+            Err(other) => return Err(other),
+        },
     };
     if analyzed.contains_aggregate() {
         return Err(PlannerError::Grouping {
@@ -2610,20 +2773,80 @@ fn query_has_outer_refs(query: &SelectQuery) -> bool {
     vars.iter().any(|var| var.varlevelsup > 0)
 }
 
-fn output_alias(expr: &SqlExpr, target_list: &[TargetEntry]) -> Option<Expr> {
-    if let ExprKind::ColumnRef(column_ref) = &expr.kind {
-        if column_ref.parts.len() == 1 {
-            let name = &column_ref.parts[0].value;
-            let matching: Vec<&TargetEntry> = target_list
-                .iter()
-                .filter(|entry| entry.name == *name)
-                .collect();
-            if matching.len() == 1 {
-                return Some(matching[0].expr.clone());
+/// How a bare name in `ORDER BY` / `GROUP BY` resolves against the output
+/// target list.
+enum AliasResolution {
+    /// No target entry has that name.
+    NotFound,
+    /// Exactly one target entry has that name.
+    Found(Expr),
+    /// Several target entries share that name.
+    Ambiguous,
+}
+
+fn output_alias(expr: &SqlExpr, target_list: &[TargetEntry]) -> AliasResolution {
+    let ExprKind::ColumnRef(column_ref) = &expr.kind else {
+        return AliasResolution::NotFound;
+    };
+    if column_ref.parts.len() != 1 {
+        return AliasResolution::NotFound;
+    }
+    let name = &column_ref.parts[0].value;
+    let mut matching = target_list.iter().filter(|entry| entry.name == *name);
+    match (matching.next(), matching.next()) {
+        (None, _) => AliasResolution::NotFound,
+        (Some(entry), None) => AliasResolution::Found(entry.expr.clone()),
+        (Some(_), Some(_)) => AliasResolution::Ambiguous,
+    }
+}
+
+fn ambiguous_output_name(clause: &str, expr: &SqlExpr) -> PlannerError {
+    let name = match &expr.kind {
+        ExprKind::ColumnRef(column_ref) => column_ref
+            .parts
+            .first()
+            .map_or("?column?", |part| part.value.as_str()),
+        _ => "?column?",
+    };
+    PlannerError::Message {
+        sqlstate: SqlState::AmbiguousColumn,
+        message: format!("{clause} \"{name}\" is ambiguous"),
+        position: position(expr.span),
+    }
+}
+
+/// A numeric constant in `ORDER BY` / `GROUP BY`, which PostgreSQL treats as
+/// a 1-based output-column ordinal.
+enum Ordinal {
+    /// An integer constant (possibly negated).
+    Position(i64),
+    /// A numeric constant that is not an integer, which PostgreSQL rejects.
+    NonInteger,
+    /// Not a numeric constant.
+    Other,
+}
+
+fn ordinal_of(expr: &SqlExpr) -> Ordinal {
+    match &expr.kind {
+        ExprKind::Literal(sql::Literal::Number(number)) => number
+            .parse::<i64>()
+            .map_or(Ordinal::NonInteger, Ordinal::Position),
+        ExprKind::Unary { op, expr: inner } => {
+            if let ExprKind::Literal(sql::Literal::Number(number)) = &inner.kind {
+                match number.parse::<i64>() {
+                    Ok(value) => match op {
+                        sql::UnaryOp::Minus => Ordinal::Position(-value),
+                        sql::UnaryOp::Plus => Ordinal::Position(value),
+                        sql::UnaryOp::Not => Ordinal::Other,
+                    },
+                    Err(_) => Ordinal::NonInteger,
+                }
+            } else {
+                Ordinal::Other
             }
         }
+        _ => Ordinal::Other,
     }
-    None
 }
 
 fn validate_grouping(
@@ -2640,18 +2863,40 @@ fn validate_grouping(
     if !has_grouping {
         return Ok(());
     }
-    let mut grouped: HashSet<(usize, i16)> = HashSet::new();
-    for expr in group_by {
-        let mut vars = Vec::new();
-        expr.collect_vars(&mut vars);
-        grouped.extend(vars.into_iter().map(|var| (var.varno, var.varattno)));
-    }
     let mut used = Vec::new();
     for entry in target_list {
         entry.expr.collect_non_aggregate_vars(&mut used);
     }
     if let Some(having) = having {
         having.collect_non_aggregate_vars(&mut used);
+    }
+    check_grouped_columns(&used, group_by, rtable)
+}
+
+/// Validates that `ORDER BY` expressions of a grouped query only use grouped
+/// columns or aggregates, like PostgreSQL's `parseCheckAggregates`.
+fn validate_sort_grouping(
+    sort_clause: &[SortGroupClause],
+    group_by: &[Expr],
+    rtable: &[RangeTblEntry],
+) -> Result<(), PlannerError> {
+    let mut used = Vec::new();
+    for clause in sort_clause {
+        clause.expr.collect_non_aggregate_vars(&mut used);
+    }
+    check_grouped_columns(&used, group_by, rtable)
+}
+
+fn check_grouped_columns(
+    used: &[Var],
+    group_by: &[Expr],
+    rtable: &[RangeTblEntry],
+) -> Result<(), PlannerError> {
+    let mut grouped: HashSet<(usize, i16)> = HashSet::new();
+    for expr in group_by {
+        let mut vars = Vec::new();
+        expr.collect_vars(&mut vars);
+        grouped.extend(vars.into_iter().map(|var| (var.varno, var.varattno)));
     }
     for var in used {
         if !grouped.contains(&(var.varno, var.varattno)) {
@@ -2675,25 +2920,36 @@ fn analyze_order_by(
     items: &[sql::OrderByItem],
     ctx: &Ctx<'_>,
     target_list: &[TargetEntry],
+    resolve_output_names: bool,
 ) -> Result<Vec<SortGroupClause>, PlannerError> {
     let mut result = Vec::with_capacity(items.len());
     for item in items {
-        let expr = if let ExprKind::Literal(sql::Literal::Number(number)) = &item.expr.kind {
-            let index = number.parse::<usize>().map_err(|_| PlannerError::Syntax {
-                message: "non-integer ORDER BY position".to_owned(),
-                position: position(item.span),
-            })?;
-            if index == 0 || index > target_list.len() {
-                return Err(PlannerError::InvalidColumnReference {
-                    message: format!("ORDER BY position {index} is not in select list"),
+        let expr = match ordinal_of(&item.expr) {
+            Ordinal::Position(index) if resolve_output_names => {
+                let valid = usize::try_from(index)
+                    .ok()
+                    .filter(|index| *index >= 1 && *index <= target_list.len());
+                let Some(index) = valid else {
+                    return Err(PlannerError::InvalidColumnReference {
+                        message: format!("ORDER BY position {index} is not in select list"),
+                        position: position(item.span),
+                    });
+                };
+                target_list[index - 1].expr.clone()
+            }
+            Ordinal::NonInteger if resolve_output_names => {
+                return Err(PlannerError::Syntax {
+                    message: "non-integer constant in ORDER BY".to_owned(),
                     position: position(item.span),
                 });
             }
-            target_list[index - 1].expr.clone()
-        } else if let Some(expr) = output_alias(&item.expr, target_list) {
-            expr
-        } else {
-            analyze_expr(&item.expr, ctx, true)?
+            _ => match output_alias(&item.expr, target_list) {
+                AliasResolution::Found(expr) => expr,
+                AliasResolution::Ambiguous => {
+                    return Err(ambiguous_output_name("ORDER BY", &item.expr));
+                }
+                AliasResolution::NotFound => analyze_expr(&item.expr, ctx, true)?,
+            },
         };
         let ascending = !matches!(item.order, Some(sql::SortOrder::Desc));
         let nulls_first = match item.nulls {
@@ -2740,31 +2996,28 @@ fn resolve_target_column(
     relation: &RangeTblEntry,
     target: &[SqlIdent],
 ) -> Result<ResolvedColumn, PlannerError> {
-    let (name, position) = match target.len() {
-        1 => (&target[0], position(target[0].span)),
-        2 => {
-            if target[0].value != relation.alias {
-                return Err(PlannerError::UndefinedTable {
-                    name: target[0].value.clone(),
-                    position: position(target[0].span),
-                });
-            }
-            (&target[1], position(target[1].span))
-        }
-        _ => {
-            return Err(PlannerError::Syntax {
-                message: "improper qualified name (too many dotted names)".to_owned(),
-                position: target.first().and_then(|ident| position(ident.span)),
-            });
-        }
-    };
-    relation
-        .column(&name.value)
-        .cloned()
-        .ok_or_else(|| PlannerError::UndefinedColumn {
+    let name = &target[0];
+    let column = relation.column(&name.value).cloned().ok_or_else(|| {
+        PlannerError::UndefinedColumnOfRelation {
             name: name.value.clone(),
-            position,
-        })
+            relation: relation.relation_name.clone(),
+            position: position(name.span),
+        }
+    })?;
+    if let Some(field) = target.get(1) {
+        // PostgreSQL reads everything after the first name as assignment
+        // indirection; a plain (non-composite) column has no fields.
+        return Err(PlannerError::TypeMismatch {
+            message: format!(
+                "cannot assign to field \"{}\" of column \"{}\" because its type {} is not a composite type",
+                field.value,
+                column.name,
+                type_name(column.type_oid)
+            ),
+            position: position(field.span),
+        });
+    }
+    Ok(column)
 }
 
 /// Analyzes `CREATE TABLE`.
@@ -2893,6 +3146,18 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
                 let mut resolved = Vec::with_capacity(assignments.len());
                 for assignment in assignments {
                     let column = resolve_target_column(&target_column, &assignment.target)?;
+                    if resolved
+                        .iter()
+                        .any(|existing: &Assignment| existing.column.attnum == column.attnum)
+                    {
+                        return Err(PlannerError::Syntax {
+                            message: format!(
+                                "multiple assignments to same column \"{}\"",
+                                column.name
+                            ),
+                            position: position(assignment.target[0].span),
+                        });
+                    }
                     let value = analyze_expr(&assignment.value, &ctx, false)?;
                     let value = if matches!(value, Expr::Default) {
                         value
@@ -2974,13 +3239,13 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         columns.extend(rte.columns.iter().cloned());
     } else {
         for ident in &stmt.columns {
-            let column =
-                rte.column(&ident.value)
-                    .cloned()
-                    .ok_or_else(|| PlannerError::UndefinedColumn {
-                        name: ident.value.clone(),
-                        position: position(ident.span),
-                    })?;
+            let column = rte.column(&ident.value).cloned().ok_or_else(|| {
+                PlannerError::UndefinedColumnOfRelation {
+                    name: ident.value.clone(),
+                    relation: rte.relation_name.clone(),
+                    position: position(ident.span),
+                }
+            })?;
             if columns
                 .iter()
                 .any(|existing| existing.attnum == column.attnum)
@@ -2993,25 +3258,37 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
             columns.push(column);
         }
     }
+    let has_column_list = !stmt.columns.is_empty();
 
     let source = match &stmt.source {
         SqlInsertSource::Values(rows) => {
+            if rows.len() > 1 {
+                let expected = rows[0].len();
+                for row in &rows[1..] {
+                    if row.len() != expected {
+                        return Err(PlannerError::Syntax {
+                            message: "VALUES lists must all be the same length".to_owned(),
+                            position: row.first().and_then(|expr| position(expr.span)),
+                        });
+                    }
+                }
+            }
             let mut analyzed_rows = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.len() > columns.len() {
                     return Err(PlannerError::Syntax {
                         message: "INSERT has more expressions than target columns".to_owned(),
-                        position: row.first().and_then(|expr| position(expr.span)),
+                        position: position(row[columns.len()].span),
                     });
                 }
-                if row.len() < columns.len() {
+                if has_column_list && row.len() < columns.len() {
                     return Err(PlannerError::Syntax {
                         message: "INSERT has more target columns than expressions".to_owned(),
-                        position: row.first().and_then(|expr| position(expr.span)),
+                        position: position(stmt.columns[row.len()].span),
                     });
                 }
-                let mut analyzed_row = Vec::with_capacity(row.len());
                 let ctx = Ctx::empty(catalog);
+                let mut analyzed_row = Vec::with_capacity(columns.len());
                 for (expr, column) in row.iter().zip(&columns) {
                     let analyzed = analyze_expr(expr, &ctx, false)?;
                     let analyzed = if matches!(analyzed, Expr::Default) {
@@ -3021,20 +3298,26 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                     };
                     analyzed_row.push(analyzed);
                 }
+                // Without a column list, PostgreSQL lets a row name fewer
+                // values than the table has columns; the rest are defaulted.
+                analyzed_row.resize(columns.len(), Expr::Default);
                 analyzed_rows.push(analyzed_row);
             }
             InsertSource::Values(analyzed_rows)
         }
         SqlInsertSource::Select(select) => {
             let mut analyzed = analyze_select(catalog, select)?;
-            if analyzed.target_list.len() != columns.len() {
+            let count = analyzed.target_list.len();
+            if count > columns.len() {
                 return Err(PlannerError::Syntax {
-                    message: format!(
-                        "INSERT has {} target columns but {} expressions",
-                        columns.len(),
-                        analyzed.target_list.len()
-                    ),
-                    position: position(select.span),
+                    message: "INSERT has more expressions than target columns".to_owned(),
+                    position: select_target_position(select, columns.len()),
+                });
+            }
+            if has_column_list && count < columns.len() {
+                return Err(PlannerError::Syntax {
+                    message: "INSERT has more target columns than expressions".to_owned(),
+                    position: position(stmt.columns[count].span),
                 });
             }
             for (entry, column) in analyzed.target_list.iter_mut().zip(&columns) {
@@ -3066,6 +3349,23 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
     })
 }
 
+/// Best-effort source position of the `index`-th output expression of an
+/// `INSERT ... SELECT` source.
+fn select_target_position(select: &SelectStmt, index: usize) -> Option<usize> {
+    let mut body = &select.body;
+    while let SelectBody::Nested(inner) = body {
+        body = &inner.body;
+    }
+    match body {
+        SelectBody::Simple(simple) => simple
+            .targets
+            .get(index)
+            .map(|item| item.span.start + 1)
+            .or_else(|| position(select.span)),
+        SelectBody::SetOp(_) | SelectBody::Nested(_) => position(select.span),
+    }
+}
+
 fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQuery, PlannerError> {
     let relation = resolve_relation(catalog, &stmt.table)?;
     let mut target = base_rte(catalog, relation, 1)?;
@@ -3091,6 +3391,15 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
     let mut assignments = Vec::with_capacity(stmt.assignments.len());
     for assignment in &stmt.assignments {
         let column = resolve_target_column(&target_column, &assignment.target)?;
+        if assignments
+            .iter()
+            .any(|existing: &Assignment| existing.column.attnum == column.attnum)
+        {
+            return Err(PlannerError::Syntax {
+                message: format!("multiple assignments to same column \"{}\"", column.name),
+                position: position(assignment.target[0].span),
+            });
+        }
         let value = analyze_expr(&assignment.value, &ctx, false)?;
         let value = if matches!(value, Expr::Default) {
             value
@@ -3163,7 +3472,7 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
 #[cfg(test)]
 mod tests {
     use super::{analyze_statement, output_name};
-    use crate::query::{Expr, Query};
+    use crate::query::{Expr, InsertSource, Query};
     use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, PUBLIC_NAMESPACE, RelKind};
     use rusty_types::oid::{OID_INT4, OID_TEXT};
 
@@ -3253,10 +3562,14 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_alias_is_ambiguous() {
+    fn duplicate_alias_is_42712() {
         let catalog = catalog();
         let err = analyze_statement(&catalog, "SELECT * FROM users u, users u").unwrap_err();
-        assert_eq!(err.code(), "42P09");
+        assert_eq!(err.code(), "42712");
+        assert!(
+            err.to_string()
+                .starts_with("table name \"u\" specified more than once")
+        );
     }
 
     #[test]
@@ -3315,5 +3628,262 @@ mod tests {
         assert_eq!(query.target_list[0].name, "?column?");
         assert_eq!(query.target_list[1].name, "count");
         assert_eq!(output_name(&Expr::Default), "?column?");
+    }
+
+    fn insert_query(catalog: &Catalog, sql: &str) -> crate::query::InsertQuery {
+        match analyze_statement(catalog, sql).unwrap() {
+            Query::Insert(insert) => insert,
+            other => panic!("expected INSERT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insert_without_column_list_defaults_missing_values() {
+        let catalog = catalog();
+        let insert = insert_query(&catalog, "INSERT INTO users VALUES (1)");
+        assert_eq!(insert.columns.len(), 2);
+        let InsertSource::Values(rows) = insert.source else {
+            panic!("expected VALUES");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 2);
+        assert!(matches!(rows[0][1], Expr::Default));
+    }
+
+    #[test]
+    fn insert_with_column_list_requires_equal_counts() {
+        let catalog = catalog();
+        let err =
+            analyze_statement(&catalog, "INSERT INTO users (id, name) VALUES (1)").unwrap_err();
+        assert_eq!(err.code(), "42601");
+        assert!(
+            err.to_string()
+                .starts_with("INSERT has more target columns than expressions")
+        );
+        // The position points at the first column without an expression.
+        assert_eq!(err.position(), Some(24));
+        let err = analyze_statement(&catalog, "INSERT INTO users (id) VALUES (1, 2)").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("INSERT has more expressions than target columns")
+        );
+    }
+
+    #[test]
+    fn insert_select_checks_column_counts() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "INSERT INTO users (id, name) SELECT 1").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("INSERT has more target columns than expressions")
+        );
+        let err = analyze_statement(&catalog, "INSERT INTO users (id) SELECT 1, 2").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("INSERT has more expressions than target columns")
+        );
+        // Without a column list a shorter select is allowed.
+        analyze_statement(&catalog, "INSERT INTO users SELECT 1").unwrap();
+    }
+
+    #[test]
+    fn insert_unknown_target_column_names_the_relation() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "INSERT INTO users (nope) VALUES (1)").unwrap_err();
+        assert_eq!(err.code(), "42703");
+        assert!(
+            err.to_string()
+                .starts_with("column \"nope\" of relation \"users\" does not exist")
+        );
+    }
+
+    #[test]
+    fn insert_values_lists_must_have_the_same_length() {
+        let catalog = catalog();
+        let err =
+            analyze_statement(&catalog, "INSERT INTO users VALUES (1, 'a'), (2)").unwrap_err();
+        assert_eq!(err.code(), "42601");
+        assert!(
+            err.to_string()
+                .starts_with("VALUES lists must all be the same length")
+        );
+    }
+
+    #[test]
+    fn update_set_targets_are_plain_columns() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "UPDATE users SET nope = 1").unwrap_err();
+        assert_eq!(err.code(), "42703");
+        assert!(
+            err.to_string()
+                .starts_with("column \"nope\" of relation \"users\" does not exist")
+        );
+        let err = analyze_statement(&catalog, "UPDATE users SET users.id = 1").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("column \"users\" of relation \"users\" does not exist")
+        );
+        let err = analyze_statement(&catalog, "UPDATE users SET id.field = 1").unwrap_err();
+        assert_eq!(err.code(), "42804");
+        assert!(err.to_string().contains("is not a composite type"));
+    }
+
+    #[test]
+    fn order_by_and_group_by_ordinals() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "SELECT id FROM users ORDER BY 1.5").unwrap_err();
+        assert_eq!(err.code(), "42601");
+        assert!(
+            err.to_string()
+                .starts_with("non-integer constant in ORDER BY")
+        );
+        let err = analyze_statement(&catalog, "SELECT id FROM users ORDER BY 0").unwrap_err();
+        assert_eq!(err.code(), "42P10");
+        assert!(
+            err.to_string()
+                .starts_with("ORDER BY position 0 is not in select list")
+        );
+        let err = analyze_statement(&catalog, "SELECT id FROM users ORDER BY -1").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("ORDER BY position -1 is not in select list")
+        );
+        let err = analyze_statement(&catalog, "SELECT id FROM users GROUP BY 2").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("GROUP BY position 2 is not in select list")
+        );
+    }
+
+    #[test]
+    fn order_by_ambiguous_output_name() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "SELECT id AS x, name AS x FROM users ORDER BY x")
+            .unwrap_err();
+        assert_eq!(err.code(), "42702");
+        assert!(err.to_string().starts_with("ORDER BY \"x\" is ambiguous"));
+        let err = analyze_statement(&catalog, "SELECT id AS x, name AS x FROM users GROUP BY x")
+            .unwrap_err();
+        assert_eq!(err.code(), "42702");
+        assert!(err.to_string().starts_with("GROUP BY \"x\" is ambiguous"));
+    }
+
+    #[test]
+    fn distinct_order_by_must_appear_in_select_list() {
+        let catalog = catalog();
+        let err =
+            analyze_statement(&catalog, "SELECT DISTINCT id FROM users ORDER BY name").unwrap_err();
+        assert_eq!(err.code(), "42P10");
+        assert!(
+            err.to_string().starts_with(
+                "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+            )
+        );
+        analyze_statement(
+            &catalog,
+            "SELECT DISTINCT id, name FROM users ORDER BY name",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn set_operations_resolve_unknown_to_text() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT 'a' UNION SELECT 'b'");
+        assert_eq!(query.target_list[0].type_oid(), OID_TEXT);
+        let query = select(&catalog, "SELECT NULL INTERSECT SELECT NULL");
+        assert_eq!(query.target_list[0].type_oid(), OID_TEXT);
+    }
+
+    #[test]
+    fn order_by_in_grouped_query_must_be_grouped() {
+        let catalog = catalog();
+        let err =
+            analyze_statement(&catalog, "SELECT count(*) FROM users ORDER BY name").unwrap_err();
+        assert_eq!(err.code(), "42803");
+        assert!(
+            err.to_string()
+                .starts_with("column \"users.name\" must appear in the GROUP BY clause")
+        );
+        let err =
+            analyze_statement(&catalog, "SELECT id FROM users ORDER BY count(*)").unwrap_err();
+        assert_eq!(err.code(), "42803");
+        // An aggregate's output alias is a valid sort key.
+        analyze_statement(&catalog, "SELECT count(*) AS c FROM users ORDER BY c").unwrap();
+    }
+
+    #[test]
+    fn unknown_outputs_resolve_to_text() {
+        let catalog = catalog();
+        let query = select(&catalog, "SELECT 'a', NULL");
+        assert_eq!(query.target_list[0].type_oid(), OID_TEXT);
+        assert_eq!(query.target_list[1].type_oid(), OID_TEXT);
+    }
+
+    #[test]
+    fn update_rejects_multiple_assignments_to_one_column() {
+        let catalog = catalog();
+        let err = analyze_statement(&catalog, "UPDATE users SET id = 1, id = 2").unwrap_err();
+        assert_eq!(err.code(), "42601");
+        assert!(
+            err.to_string()
+                .starts_with("multiple assignments to same column \"id\"")
+        );
+    }
+
+    #[test]
+    fn join_using_rejects_repeated_columns() {
+        let catalog = catalog();
+        let err = analyze_statement(
+            &catalog,
+            "SELECT * FROM users u JOIN users v USING (id, id)",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "42701");
+        assert!(
+            err.to_string()
+                .starts_with("column \"id\" appears more than once in USING clause")
+        );
+    }
+
+    #[test]
+    fn duplicate_cte_names_are_42712() {
+        let catalog = catalog();
+        let err = analyze_statement(
+            &catalog,
+            "WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "42712");
+        assert!(
+            err.to_string()
+                .starts_with("WITH query name \"x\" specified more than once")
+        );
+    }
+
+    #[test]
+    fn set_operation_order_by_only_uses_output_columns() {
+        let catalog = catalog();
+        let query = select(
+            &catalog,
+            "SELECT id FROM users UNION SELECT id FROM users ORDER BY id",
+        );
+        assert_eq!(query.sort_clause.len(), 1);
+        let err = analyze_statement(
+            &catalog,
+            "SELECT id FROM users UNION SELECT id FROM users ORDER BY name",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "42703");
+        let err = analyze_statement(
+            &catalog,
+            "SELECT id FROM users UNION SELECT id FROM users ORDER BY id + 1",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "0A000");
+        assert!(
+            err.to_string()
+                .starts_with("invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+        );
     }
 }
