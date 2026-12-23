@@ -111,6 +111,10 @@ fn grp() -> Expr {
     var(2, "grp", OID_TEXT)
 }
 
+fn value() -> Expr {
+    var(3, "value", OID_INT4)
+}
+
 fn int4_const(value: i32) -> Expr {
     Expr::Const(Const {
         value: ConstValue::Number(value.to_string()),
@@ -272,6 +276,27 @@ fn in_list_index_scan_matches_seq_scan() {
 }
 
 #[test]
+fn index_scan_ignores_conditions_on_later_index_columns() {
+    let executor = executor(index_on(0, false));
+    let equality = vec![
+        compare(OpKind::Eq, id(), int4_const(2)),
+        compare(OpKind::Eq, value(), int4_const(20)),
+    ];
+    let plan = index_scan_plan(equality.clone(), None);
+    let result = run(&executor, &plan);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0][2], Datum::Int4(20));
+    assert_matches_seq(&executor, &plan, &equality, None);
+
+    let range = vec![
+        compare(OpKind::GtEq, id(), int4_const(2)),
+        compare(OpKind::Gt, value(), int4_const(25)),
+    ];
+    let plan = index_scan_plan(range.clone(), None);
+    assert_matches_seq(&executor, &plan, &range, None);
+}
+
+#[test]
 fn index_scan_returns_duplicate_keys() {
     let executor = executor(index_on(0, false));
     let plan = index_scan_plan(vec![compare(OpKind::Eq, id(), int4_const(2))], None);
@@ -381,6 +406,20 @@ fn index_only_scan_applies_residual_filter() {
     let result = run(&executor, &plan);
     assert_eq!(result.len(), 2);
     assert!(result.iter().all(|row| row[1] == Datum::Text("a".into())));
+}
+
+#[test]
+fn index_only_scan_rechecks_conditions_beyond_the_leading_column() {
+    let executor = executor(index_on(0, true));
+    let conditions = vec![
+        compare(OpKind::Eq, id(), int4_const(2)),
+        compare(OpKind::Eq, value(), int4_const(20)),
+    ];
+    let plan = index_only_plan(conditions.clone(), None);
+    let result = run(&executor, &plan);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0][2], Datum::Int4(20));
+    assert_matches_seq(&executor, &plan, &conditions, None);
 }
 
 #[test]

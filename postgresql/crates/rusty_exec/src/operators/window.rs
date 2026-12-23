@@ -1599,7 +1599,10 @@ fn evaluate_function(
         CompiledFunction::Ntile(buckets) => {
             let buckets = buckets.eval(sorted)?;
             for (position, entry) in meta.iter().enumerate() {
-                let requested = int_at(&buckets, position)?;
+                let Some(requested) = optional_int_at(&buckets, position)? else {
+                    out.push(Datum::Null);
+                    continue;
+                };
                 if requested <= 0 {
                     return Err(ExecError::Function(
                         rusty_funcs::FuncError::InvalidArgument(
@@ -1645,7 +1648,13 @@ fn evaluate_function(
                 .transpose()?;
             for (position, entry) in meta.iter().enumerate() {
                 let step = match &offsets {
-                    Some(vector) => int_at(vector, position)?,
+                    Some(vector) => match optional_int_at(vector, position)? {
+                        Some(step) => step,
+                        None => {
+                            out.push(Datum::Null);
+                            continue;
+                        }
+                    },
                     None => 1,
                 };
                 let target = if lead {
@@ -1700,7 +1709,10 @@ fn evaluate_function(
             let positions = n.eval(sorted)?;
             let exclusion = effective_frame(&window.spec).exclusion;
             for (position, _) in meta.iter().enumerate() {
-                let wanted = int_at(&positions, position)?;
+                let Some(wanted) = optional_int_at(&positions, position)? else {
+                    out.push(Datum::Null);
+                    continue;
+                };
                 if wanted <= 0 {
                     return Err(ExecError::Function(
                         rusty_funcs::FuncError::InvalidArgument(
@@ -1733,13 +1745,13 @@ fn evaluate_function(
     Ok(out)
 }
 
-/// Extracts an integer from a vector row.
-fn int_at(vector: &Vector, row: usize) -> Result<i64, ExecError> {
+/// Extracts an optional integer from a vector row.
+fn optional_int_at(vector: &Vector, row: usize) -> Result<Option<i64>, ExecError> {
     match vector.get(row).unwrap_or(Datum::Null) {
-        Datum::Null => Ok(0),
-        Datum::Int2(value) => Ok(i64::from(value)),
-        Datum::Int4(value) => Ok(i64::from(value)),
-        Datum::Int8(value) => Ok(value),
+        Datum::Null => Ok(None),
+        Datum::Int2(value) => Ok(Some(i64::from(value))),
+        Datum::Int4(value) => Ok(Some(i64::from(value))),
+        Datum::Int8(value) => Ok(Some(value)),
         other => Err(ExecError::Type(format!(
             "expected integer, got {}",
             other.type_name()
@@ -1844,7 +1856,8 @@ fn offset_value(compiler: &Compiler, expr: &Expr) -> Result<i64, ExecError> {
     let compiled = compiler.expr(&crate::expr::Layout::empty(), expr)?;
     let batch = Batch::try_new_with_len(Vec::new(), 1)?;
     let vector = compiled.eval(&batch)?;
-    let offset = int_at(&vector, 0)?;
+    let offset = optional_int_at(&vector, 0)?
+        .ok_or_else(|| ExecError::Plan("window frame offset must not be null".into()))?;
     if offset < 0 {
         return Err(ExecError::Plan(format!(
             "window frame offset must not be negative: {offset}"

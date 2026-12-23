@@ -96,6 +96,13 @@ fn text_const(value: &str) -> Expr {
     })
 }
 
+fn numeric_const(value: &str) -> Expr {
+    Expr::Const(Const {
+        value: ConstValue::Number(value.to_owned()),
+        const_type: OID_NUMERIC,
+    })
+}
+
 fn var(varno: usize, attno: i16, name: &str, type_oid: u32) -> Expr {
     Expr::Var(rusty_planner::query::Var {
         varno,
@@ -896,6 +903,62 @@ fn hash_aggregate_count_distinct() {
         vec![column("count", OID_INT8)],
     );
     assert_eq!(run(&executor, &plan), vec![vec![Datum::Int8(4)]]);
+}
+
+#[test]
+fn hash_aggregate_treats_equal_numerics_as_one_group() {
+    let executor = Executor::new();
+    let schema = vec![column("n", OID_NUMERIC)];
+    let input = values(
+        vec![
+            vec![numeric_const("1.0")],
+            vec![numeric_const("1.00")],
+            vec![numeric_const("2")],
+        ],
+        schema,
+    );
+    let grouped = aggregate(
+        input.clone(),
+        vec![var(1, 1, "n", OID_NUMERIC)],
+        vec![agg("count", Vec::new(), false, None, true, OID_INT8)],
+        vec![column("n", OID_NUMERIC), column("count", OID_INT8)],
+    );
+    let rows = run(&executor, &grouped);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][1], Datum::Int8(2));
+    assert_eq!(rows[1][1], Datum::Int8(1));
+
+    let distinct = aggregate(
+        input,
+        Vec::new(),
+        vec![
+            agg(
+                "count",
+                vec![var(1, 1, "n", OID_NUMERIC)],
+                true,
+                None,
+                false,
+                OID_INT8,
+            ),
+            agg(
+                "sum",
+                vec![var(1, 1, "n", OID_NUMERIC)],
+                true,
+                None,
+                false,
+                OID_NUMERIC,
+            ),
+        ],
+        vec![column("count", OID_INT8), column("sum", OID_NUMERIC)],
+    );
+    let rows = run(&executor, &distinct);
+    assert_eq!(rows[0][0], Datum::Int8(2));
+    match &rows[0][1] {
+        Datum::Numeric(value) => {
+            assert_eq!(value, &rusty_types::numeric::Numeric::parse("3").unwrap())
+        }
+        other => panic!("expected numeric sum, got {other:?}"),
+    }
 }
 
 #[test]

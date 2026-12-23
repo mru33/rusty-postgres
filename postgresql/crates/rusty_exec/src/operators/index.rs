@@ -141,11 +141,41 @@ fn tighten_upper(
     Ok(())
 }
 
+/// Returns the indexed column side of a condition, if it has one.
+fn condition_column(condition: &Expr) -> Option<&Expr> {
+    match condition {
+        Expr::Op { left, right, .. } => {
+            if is_constant(right) && !is_constant(left) {
+                Some(left)
+            } else if is_constant(left) && !is_constant(right) {
+                Some(right)
+            } else {
+                None
+            }
+        }
+        Expr::InList { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
 /// Translates index conditions into a key range.
+///
+/// Conditions arrive in index column order, but a [`KeyRange`] describes only
+/// the leading column: conditions on later columns are left to the recheck.
+/// Applying them here would intersect unrelated values into the equality set
+/// (or impose one column's bounds on another).
 fn key_range(compiler: &Compiler, conditions: &[Expr]) -> Result<KeyRange, ExecError> {
     let registry = compiler.registry();
     let mut range = KeyRange::unbounded();
+    let mut leading: Option<Expr> = None;
     for condition in conditions {
+        if let Some(column) = condition_column(condition) {
+            match &leading {
+                None => leading = Some(column.clone()),
+                Some(first) if first == column => {}
+                Some(_) => break,
+            }
+        }
         match condition {
             Expr::Op {
                 op, left, right, ..
@@ -335,7 +365,7 @@ struct IndexOnlyScanNode {
     index_id: u32,
     range: KeyRange,
     snapshot: Snapshot,
-    filter: Option<CompiledExpr>,
+    rechecks: Vec<CompiledExpr>,
     tids: Option<Vec<Tid>>,
     position: usize,
     batch_size: usize,
@@ -399,18 +429,9 @@ impl ExecNode for IndexOnlyScanNode {
                 Ok(batch) => batch,
                 Err(error) => return Some(Err(error)),
             };
-            let batch = match &self.filter {
-                Some(filter) => {
-                    let predicate = match filter.eval(&batch) {
-                        Ok(predicate) => predicate,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    match predicate_mask(&predicate) {
-                        Ok(mask) => batch.filter(&mask),
-                        Err(error) => return Some(Err(error)),
-                    }
-                }
-                None => batch,
+            let batch = match apply_rechecks(batch, &self.rechecks) {
+                Ok(batch) => batch,
+                Err(error) => return Some(Err(error)),
             };
             if !batch.is_empty() {
                 return Some(Ok(batch));
@@ -428,11 +449,12 @@ pub(crate) fn compile_index_only_scan(
     let index = compiler.index(node.index_oid)?;
     let layout = Layout::from_scan(node.rte_index, &node.schema);
     let range = key_range(compiler, &node.index_cond)?;
-    let filter = node
-        .filter
-        .as_ref()
+    let rechecks = node
+        .index_cond
+        .iter()
+        .chain(node.filter.iter())
         .map(|expr| compiler.expr(&layout, expr))
-        .transpose()?;
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Box::new(IndexOnlyScanNode {
         schema: node.schema.clone(),
         types: node.schema.iter().map(|column| column.type_oid).collect(),
@@ -441,7 +463,7 @@ pub(crate) fn compile_index_only_scan(
         index_id: node.index_oid.value(),
         range,
         snapshot: compiler.snapshot().clone(),
-        filter,
+        rechecks,
         tids: None,
         position: 0,
         batch_size: compiler.batch_size(),
