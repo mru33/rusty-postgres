@@ -353,6 +353,9 @@ impl Snapshot {
     }
 
     fn types(&mut self) -> Result<Vec<Type>, DumpError> {
+        if self.flavor == Flavor::Rusty {
+            return self.rusty_types();
+        }
         let mut types = Vec::new();
 
         let rows = Rows::fetch(&mut self.client, ENUM_TYPES_SQL)?;
@@ -1720,7 +1723,9 @@ struct Rows {
 
 impl Rows {
     fn fetch(client: &mut Client, sql: &str) -> Result<Self, DumpError> {
-        let result = query_result(client, sql)?;
+        let result = query_result(client, sql).map_err(|error| {
+            DumpError::Catalog(format!("{error}\nwhile running catalog query:\n{sql}"))
+        })?;
         let index = result
             .columns
             .iter()
@@ -2042,7 +2047,7 @@ WHERE t.typtype = 'e'
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype::text = 'e')
 ORDER BY t.oid
 "#;
 
@@ -2078,7 +2083,7 @@ WHERE t.typtype = 'c'
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype::text = 'e')
 ORDER BY t.oid
 "#;
 
@@ -2112,7 +2117,7 @@ WHERE t.typtype = 'd'
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype::text = 'e')
 ORDER BY t.oid
 "#;
 
@@ -2129,7 +2134,7 @@ WHERE con.contype = 'c'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, t.typname, con.conname
 "#;
 
@@ -2150,17 +2155,17 @@ SELECT c.oid::bigint AS "oid",
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
-                   AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+                   AND d.refclassid = 'pg_class'::regclass AND d.deptype::text IN ('a', 'i')
                  LIMIT 1), '') AS "owned_by_schema",
        coalesce((SELECT pc.relname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
-                   AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+                   AND d.refclassid = 'pg_class'::regclass AND d.deptype::text IN ('a', 'i')
                  LIMIT 1), '') AS "owned_by_table",
        coalesce((SELECT pa.attname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
-                   AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+                   AND d.refclassid = 'pg_class'::regclass AND d.deptype::text IN ('a', 'i')
                  LIMIT 1), '') AS "owned_by_column",
        coalesce((SELECT ps.last_value::text FROM pg_catalog.pg_sequences ps
                  WHERE ps.schemaname = n.nspname AND ps.sequencename = c.relname), '') AS "last_value"
@@ -2172,7 +2177,7 @@ WHERE c.relkind::text = 'S'
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('i', 'e'))
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text IN ('i', 'e'))
 ORDER BY n.nspname, c.relname
 "#;
 
@@ -2197,10 +2202,10 @@ SELECT c.oid::text AS "oid",
        coalesce((SELECT pc.relnamespace::text FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_namespace_oid,
-       coalesce((SELECT pc.relname FROM pg_catalog.pg_depend d
+       coalesce((SELECT pc.relname::text FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_table",
-       coalesce((SELECT pa.attname FROM pg_catalog.pg_depend d
+       coalesce((SELECT pa.attname::text FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
                  WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_column",
        '' AS "last_value"
@@ -2244,7 +2249,7 @@ WHERE c.relkind::text IN ('r', 'p', 'f', 'v', 'm')
   AND n.nspname NOT LIKE 'pg_temp_%'
   AND (NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
     OR c.oid IN (SELECT unnest(e.extconfig) FROM pg_catalog.pg_extension e))
 ORDER BY n.nspname, c.relname
 "#;
@@ -2275,7 +2280,7 @@ WHERE c.relkind::text IN ('r', 'p', 'f', 'v', 'm')
   AND coalesce(n.nspname::text, '') NOT LIKE 'pg_temp_%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY coalesce(n.nspname::text, ''), c.relname
 "#;
 
@@ -2364,10 +2369,10 @@ WHERE con.contype::text IN ('p', 'u', 'f', 'c', 'x')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_constraint'::regclass AND d.objid = con.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_constraint'::regclass AND d.objid = con.oid AND d.deptype::text = 'e')
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname, con.conname
 "#;
 
@@ -2417,10 +2422,10 @@ WHERE i.indisvalid
       SELECT 1 FROM pg_catalog.pg_inherits inh WHERE inh.inhrelid = i.indexrelid)
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid AND d.deptype::text = 'e')
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname, ic.relname
 "#;
 
@@ -2470,7 +2475,7 @@ WHERE p.prokind::text IN ('f', 'p')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype::text = 'e')
 ORDER BY p.oid
 "#;
 
@@ -2520,10 +2525,10 @@ WHERE NOT t.tgisinternal
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_trigger'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_trigger'::regclass AND d.objid = t.oid AND d.deptype::text = 'e')
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname, t.tgname
 "#;
 
@@ -2568,7 +2573,7 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname, p.polname
 "#;
 
@@ -2622,7 +2627,7 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_collation'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_collation'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.collname
 "#;
 
@@ -2640,7 +2645,7 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_statistic_ext'::regclass AND d.objid = s.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_statistic_ext'::regclass AND d.objid = s.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, s.stxname
 "#;
 
@@ -2661,7 +2666,7 @@ WHERE c.reloptions IS NOT NULL
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname
 "#;
 
@@ -2723,7 +2728,7 @@ JOIN pg_catalog.pg_proc p ON p.oid = e.evtfoid
 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
 WHERE NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid AND d.deptype = 'e')
+      WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid AND d.deptype::text = 'e')
 ORDER BY e.evtname
 "#;
 

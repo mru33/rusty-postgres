@@ -240,7 +240,6 @@ fn output_modes_match_their_formats() {
 }
 
 #[test]
-#[ignore = "requires queryable system catalogs in the server"]
 fn catalog_commands_work_against_the_server() {
     let server = TestServer::start();
     assert_success(&server.run(&["-c", "CREATE TABLE people (id int, name text)"]));
