@@ -481,6 +481,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn libc_mirror_layouts_match_the_declarations() {
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<TimeVal>(), 16);
+        assert_eq!(size_of::<RawRLimit>(), 16);
+        // Two timevals plus fourteen 64-bit counters.
+        assert_eq!(size_of::<RawRusage>(), 144);
+        // Six 65-byte NUL-terminated fields.
+        assert_eq!(size_of::<UtsName>(), 390);
+    }
+
+    #[test]
     fn rusage_self_reports_time_and_faults() {
         let usage = getrusage(RusageWho::SelfProcess).unwrap();
         assert!(usage.user_time + usage.system_time >= Duration::ZERO);

@@ -59,8 +59,8 @@ pub use collation::{
 };
 pub use encoding::{
     Encoding, EncodingError, MAX_IDENTIFIER_BYTES, NAMEDATALEN, char_length, char_length_in,
-    clip_to_bytes, clip_to_chars, convert_from_utf8, convert_to_utf8, is_valid, octet_length,
-    truncate_identifier,
+    client_to_server, clip_to_bytes, clip_to_chars, convert, convert_from_utf8, convert_to_utf8,
+    is_valid, negotiate_client_encoding, octet_length, server_to_client, truncate_identifier,
 };
 pub use like::{like, like_escape};
 pub use normalization::{NormalizationForm, Normalizer, is_normalized, normalize, normalize_eq};

@@ -894,6 +894,34 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::path::PathBuf;
 
+    #[test]
+    fn repr_c_socket_layouts_match_the_kernel_abi() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        assert_eq!(size_of::<SockAddrIn>(), 16);
+        assert_eq!(offset_of!(SockAddrIn, sin_family), 0);
+        assert_eq!(offset_of!(SockAddrIn, sin_port), 2);
+        assert_eq!(offset_of!(SockAddrIn, sin_addr), 4);
+
+        assert_eq!(size_of::<SockAddrIn6>(), 28);
+        assert_eq!(offset_of!(SockAddrIn6, sin6_family), 0);
+        assert_eq!(offset_of!(SockAddrIn6, sin6_port), 2);
+        assert_eq!(offset_of!(SockAddrIn6, sin6_flowinfo), 4);
+        assert_eq!(offset_of!(SockAddrIn6, sin6_addr), 8);
+        assert_eq!(offset_of!(SockAddrIn6, sin6_scope_id), 24);
+
+        assert_eq!(size_of::<SockAddrUn>(), 110);
+        assert_eq!(offset_of!(SockAddrUn, sun_family), 0);
+        assert_eq!(offset_of!(SockAddrUn, sun_path), 2);
+
+        assert_eq!(size_of::<SockAddrStorage>(), 128);
+        assert_eq!(align_of::<SockAddrStorage>(), 8);
+
+        assert_eq!(size_of::<TimeVal>(), 16);
+        assert_eq!(offset_of!(TimeVal, tv_sec), 0);
+        assert_eq!(offset_of!(TimeVal, tv_usec), 8);
+    }
+
     fn temp_socket_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "rusty_sys_{tag}_{}_{}.sock",

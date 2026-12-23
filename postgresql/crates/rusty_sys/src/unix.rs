@@ -56,6 +56,13 @@ pub const POSIX_FADV_DONTNEED: CInt = 4;
 /// `POSIX_FADV_WILLNEED`
 pub const POSIX_FADV_WILLNEED: CInt = 3;
 
+/// `F_GETFD`
+const F_GETFD: CInt = 1;
+/// `F_SETFD`
+const F_SETFD: CInt = 2;
+/// `FD_CLOEXEC`
+const FD_CLOEXEC: CInt = 1;
+
 const MAP_FAILED: *mut CVoid = usize::MAX as *mut CVoid;
 
 /// Raw C declarations live in their own module so that wrapper names such as
@@ -81,6 +88,7 @@ mod ffi {
         pub(super) fn munmap(addr: *mut CVoid, len: CSize) -> CInt;
         pub(super) fn posix_fadvise(fd: CInt, off: COff, len: COff, advice: CInt) -> CInt;
         pub(super) fn ftruncate(fd: CInt, length: COff) -> CInt;
+        pub(super) fn fcntl(fd: CInt, cmd: CInt, ...) -> CInt;
     }
 }
 
@@ -152,6 +160,40 @@ pub fn fdatasync(fd: RawFd) -> io::Result<()> {
 pub fn ftruncate(fd: RawFd, len: COff) -> io::Result<()> {
     // SAFETY: ftruncate has no memory-safety preconditions beyond a valid fd.
     if unsafe { ffi::ftruncate(fd, len) } < 0 {
+        Err(last_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `fd` is close-on-exec.
+pub fn is_cloexec(fd: RawFd) -> io::Result<bool> {
+    // SAFETY: F_GETFD takes no extra argument and only reads descriptor flags.
+    let flags = unsafe { ffi::fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        Err(last_error())
+    } else {
+        Ok(flags & FD_CLOEXEC != 0)
+    }
+}
+
+/// Sets or clears the close-on-exec flag of `fd`.
+///
+/// New descriptors should be created with `O_CLOEXEC` instead; this is for
+/// descriptors inherited from elsewhere.
+pub fn set_cloexec(fd: RawFd, cloexec: bool) -> io::Result<()> {
+    // SAFETY: F_GETFD takes no extra argument and only reads descriptor flags.
+    let flags = unsafe { ffi::fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        return Err(last_error());
+    }
+    let flags = if cloexec {
+        flags | FD_CLOEXEC
+    } else {
+        flags & !FD_CLOEXEC
+    };
+    // SAFETY: F_SETFD takes the new descriptor flags as an integer argument.
+    if unsafe { ffi::fcntl(fd, F_SETFD, flags) } < 0 {
         Err(last_error())
     } else {
         Ok(())
@@ -273,6 +315,17 @@ mod tests {
         drop(fd);
         assert_eq!(std::fs::read(&path).unwrap()[0], b'H');
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cloexec_flag_roundtrips() {
+        let fd = open_path(Path::new("/dev/null"), O_RDONLY | O_CLOEXEC, 0).unwrap();
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+        assert!(is_cloexec(raw).unwrap());
+        set_cloexec(raw, false).unwrap();
+        assert!(!is_cloexec(raw).unwrap());
+        set_cloexec(raw, true).unwrap();
+        assert!(is_cloexec(raw).unwrap());
     }
 
     #[test]

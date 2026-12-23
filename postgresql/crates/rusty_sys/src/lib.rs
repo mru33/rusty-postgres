@@ -17,6 +17,8 @@ mod net;
 #[cfg(unix)]
 mod signal;
 #[cfg(unix)]
+mod thread;
+#[cfg(unix)]
 mod time;
 #[cfg(unix)]
 mod unix;
@@ -50,6 +52,8 @@ pub use mem::*;
 pub use net::*;
 #[cfg(unix)]
 pub use signal::*;
+#[cfg(unix)]
+pub use thread::*;
 #[cfg(unix)]
 pub use time::*;
 #[cfg(unix)]
