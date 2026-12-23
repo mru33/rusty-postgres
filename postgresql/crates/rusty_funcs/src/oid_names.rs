@@ -10,6 +10,12 @@ use rusty_types::oid::{
     OID_VARCHAR, OID_XID8, OID_XML,
 };
 
+use rusty_types::oid::{
+    OID_BIT, OID_BOX, OID_CID, OID_CIRCLE, OID_INT2VECTOR, OID_LINE, OID_LSEG, OID_MACADDR8,
+    OID_OIDVECTOR, OID_PATH, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC,
+    OID_REGROLE, OID_REGTYPE, OID_TID, OID_VARBIT, OID_XID,
+};
+
 /// `text[]`, the array type used by JSON path and key-set arguments.
 pub const OID_TEXT_ARRAY: u32 = 1009;
 
@@ -66,7 +72,26 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_DATEMULTIRANGE => "datemultirange",
         OID_TEXT_ARRAY => "text[]",
         OID_JSONB_ARRAY => "jsonb[]",
-        2206 => "regtype",
+        OID_POINT => "point",
+        OID_LSEG => "lseg",
+        OID_PATH => "path",
+        OID_BOX => "box",
+        OID_POLYGON => "polygon",
+        OID_LINE => "line",
+        OID_CIRCLE => "circle",
+        OID_REGPROC => "regproc",
+        OID_REGCLASS => "regclass",
+        OID_REGTYPE => "regtype",
+        OID_REGNAMESPACE => "regnamespace",
+        OID_REGROLE => "regrole",
+        OID_BIT => "bit",
+        OID_VARBIT => "bit varying",
+        OID_MACADDR8 => "macaddr8",
+        OID_TID => "tid",
+        OID_XID => "xid",
+        OID_CID => "cid",
+        OID_OIDVECTOR => "oidvector",
+        OID_INT2VECTOR => "int2vector",
         2278 => "void",
         OID_INVALID => "unknown",
         _ => "unknown",

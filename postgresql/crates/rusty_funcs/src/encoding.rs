@@ -26,6 +26,102 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "bit_length", text, OID_INT4, true, bit_length)?;
     scalar(
         registry,
+        "length",
+        &[OID_BYTEA],
+        OID_INT4,
+        true,
+        bytea_length,
+    )?;
+    scalar(
+        registry,
+        "octet_length",
+        &[OID_BYTEA],
+        OID_INT4,
+        true,
+        bytea_length,
+    )?;
+    scalar(
+        registry,
+        "substring",
+        &[OID_BYTEA, OID_INT4, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_substring,
+    )?;
+    scalar(
+        registry,
+        "substring",
+        &[OID_BYTEA, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_substring_from,
+    )?;
+    scalar(
+        registry,
+        "substr",
+        &[OID_BYTEA, OID_INT4, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_substring,
+    )?;
+    scalar(
+        registry,
+        "substr",
+        &[OID_BYTEA, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_substring_from,
+    )?;
+    scalar(
+        registry,
+        "position",
+        &[OID_BYTEA, OID_BYTEA],
+        OID_INT4,
+        true,
+        bytea_position,
+    )?;
+    scalar(
+        registry,
+        "get_byte",
+        &[OID_BYTEA, OID_INT4],
+        OID_INT4,
+        true,
+        bytea_get_byte,
+    )?;
+    scalar(
+        registry,
+        "set_byte",
+        &[OID_BYTEA, OID_INT4, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_set_byte,
+    )?;
+    scalar(
+        registry,
+        "get_bit",
+        &[OID_BYTEA, OID_INT4],
+        OID_INT4,
+        true,
+        bytea_get_bit,
+    )?;
+    scalar(
+        registry,
+        "set_bit",
+        &[OID_BYTEA, OID_INT4, OID_INT4],
+        OID_BYTEA,
+        true,
+        bytea_set_bit,
+    )?;
+    scalar(
+        registry,
+        "getdatabaseencoding",
+        &[],
+        OID_TEXT,
+        true,
+        getdatabaseencoding,
+    )?;
+    scalar(
+        registry,
         "bit_length",
         &[OID_BYTEA],
         OID_INT4,
@@ -178,6 +274,148 @@ fn bit_length_bytea(args: &[Datum]) -> Result<Datum, FuncError> {
     i32::try_from(bits)
         .map(Datum::Int4)
         .map_err(|_| FuncError::Overflow)
+}
+
+/// Extracts an `int4` argument.
+fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// `length(bytea)` and `octet_length(bytea)`.
+fn bytea_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    count(bytea_arg(args, 0)?.len())
+}
+
+/// `substring(bytea, start, length)`.
+fn bytea_substring(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let start = int_arg(args, 1)?;
+    let length = int_arg(args, 2)?;
+    bytea_substring_impl(bytes, start, Some(length))
+}
+
+/// `substring(bytea, start)`.
+fn bytea_substring_from(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let start = int_arg(args, 1)?;
+    bytea_substring_impl(bytes, start, None)
+}
+
+/// Shared substring logic for `bytea`, matching `bytea_substring`.
+fn bytea_substring_impl(bytes: &[u8], start: i32, length: Option<i32>) -> Result<Datum, FuncError> {
+    let adjusted_start = start.max(1);
+    let adjusted_length = match length {
+        None => None,
+        Some(length) if length < 0 => {
+            return Err(FuncError::InvalidArgument(
+                "negative substring length not allowed".to_owned(),
+            ));
+        }
+        Some(length) => match start.checked_add(length) {
+            None => None,
+            Some(end) if end < 1 => return Ok(Datum::Bytea(Vec::new())),
+            Some(end) => Some(end - adjusted_start),
+        },
+    };
+    let offset = (adjusted_start - 1) as usize;
+    if offset >= bytes.len() {
+        return Ok(Datum::Bytea(Vec::new()));
+    }
+    let end = match adjusted_length {
+        Some(length) if length >= 0 => offset.saturating_add(length as usize).min(bytes.len()),
+        _ => bytes.len(),
+    };
+    Ok(Datum::Bytea(bytes[offset..end].to_vec()))
+}
+
+/// `position(needle in haystack)` for `bytea`.
+fn bytea_position(args: &[Datum]) -> Result<Datum, FuncError> {
+    let needle = bytea_arg(args, 0)?;
+    let haystack = bytea_arg(args, 1)?;
+    if needle.is_empty() {
+        return Ok(Datum::Int4(1));
+    }
+    let position = haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    count(position)
+}
+
+/// Validates a byte index and reports PostgreSQL's range error.
+fn bytea_index(bytes: &[u8], index: i32) -> Result<usize, FuncError> {
+    let maximum = bytes.len() as i64 - 1;
+    if index < 0 || i64::from(index) > maximum {
+        return Err(FuncError::InvalidArgument(format!(
+            "index {index} out of valid range, 0..{maximum}"
+        )));
+    }
+    Ok(index as usize)
+}
+
+/// `get_byte(bytea, index)`.
+fn bytea_get_byte(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let index = bytea_index(bytes, int_arg(args, 1)?)?;
+    Ok(Datum::Int4(i32::from(bytes[index])))
+}
+
+/// `set_byte(bytea, index, value)`.
+fn bytea_set_byte(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut bytes = bytea_arg(args, 0)?.to_vec();
+    let index = bytea_index(&bytes, int_arg(args, 1)?)?;
+    bytes[index] = int_arg(args, 2)? as u8;
+    Ok(Datum::Bytea(bytes))
+}
+
+/// Validates a bit index and reports PostgreSQL's range error.
+fn bytea_bit_index(bytes: &[u8], index: i32) -> Result<usize, FuncError> {
+    let maximum = bytes.len() as i64 * 8 - 1;
+    if index < 0 || i64::from(index) > maximum {
+        return Err(FuncError::InvalidArgument(format!(
+            "index {index} out of valid range, 0..{maximum}"
+        )));
+    }
+    Ok(index as usize)
+}
+
+/// `get_bit(bytea, index)`.
+fn bytea_get_bit(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let index = bytea_bit_index(bytes, int_arg(args, 1)?)?;
+    let value = (bytes[index / 8] >> (index % 8)) & 1;
+    Ok(Datum::Int4(i32::from(value)))
+}
+
+/// `set_bit(bytea, index, value)`.
+fn bytea_set_bit(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut bytes = bytea_arg(args, 0)?.to_vec();
+    let index = bytea_bit_index(&bytes, int_arg(args, 1)?)?;
+    let value = int_arg(args, 2)?;
+    if value != 0 && value != 1 {
+        return Err(FuncError::InvalidArgument(
+            "new bit must be 0 or 1".to_owned(),
+        ));
+    }
+    let mask = 1u8 << (index % 8);
+    if value == 1 {
+        bytes[index / 8] |= mask;
+    } else {
+        bytes[index / 8] &= !mask;
+    }
+    Ok(Datum::Bytea(bytes))
+}
+
+/// `getdatabaseencoding()`.
+///
+/// The server currently creates UTF-8 databases only, so the answer is
+/// constant; a per-database encoding setting would live in the server.
+fn getdatabaseencoding(_args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("UTF8".to_owned()))
 }
 
 /// Parses a normalization form name, defaulting to NFC.

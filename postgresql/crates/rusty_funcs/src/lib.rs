@@ -113,6 +113,7 @@ mod datetime;
 mod encoding;
 mod error;
 mod function;
+mod geometry;
 mod hooks;
 mod jsonb;
 mod jsonpath;
