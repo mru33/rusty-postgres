@@ -407,7 +407,7 @@ impl MultiXactStore {
     ///
     /// Returns [`MvccError::Wrap`] when the id or offset space is exhausted,
     /// [`MvccError::Corrupt`] for an empty member list, and any SLRU error.
-    pub fn create(&mut self, members: &[MultiXactMember]) -> Result<MultiXactId, MvccError> {
+    pub fn create(&self, members: &[MultiXactMember]) -> Result<MultiXactId, MvccError> {
         if members.is_empty() {
             return Err(MvccError::Corrupt(
                 "multixact requires at least one member".into(),
@@ -555,7 +555,7 @@ impl MultiXactStore {
     /// # Errors
     ///
     /// Returns any I/O error from the underlying SLRUs.
-    pub fn checkpoint(&mut self) -> Result<(), MvccError> {
+    pub fn checkpoint(&self) -> Result<(), MvccError> {
         let mut inner = crate::lock(&self.inner);
         inner.members.checkpoint()?;
         inner.offsets.checkpoint()
@@ -571,7 +571,7 @@ impl MultiXactStore {
     /// # Errors
     ///
     /// Returns [`MvccError`] when an SLRU write fails.
-    pub fn truncate(&mut self, before: MultiXactId) -> Result<u64, MvccError> {
+    pub fn truncate(&self, before: MultiXactId) -> Result<u64, MvccError> {
         let mut inner = crate::lock(&self.inner);
         let mut doomed = Vec::new();
         for page in inner.offsets.stored_pages()? {
@@ -626,6 +626,7 @@ mod tests {
     use crate::error::MvccError;
     use crate::xid::TransactionId;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -689,7 +690,7 @@ mod tests {
 
     #[test]
     fn creates_and_looks_up_members() {
-        let mut store = MultiXactStore::in_memory();
+        let store = MultiXactStore::in_memory();
         assert!(store.is_empty());
         let members = [
             member(10, MultiXactStatus::Share),
@@ -705,13 +706,13 @@ mod tests {
 
     #[test]
     fn empty_multixact_is_rejected() {
-        let mut store = MultiXactStore::in_memory();
+        let store = MultiXactStore::in_memory();
         assert!(matches!(store.create(&[]), Err(MvccError::Corrupt(_))));
     }
 
     #[test]
     fn offsets_are_allocated_sequentially() {
-        let mut store = MultiXactStore::in_memory();
+        let store = MultiXactStore::in_memory();
         let first = store.create(&[member(10, MultiXactStatus::Share)]).unwrap();
         let second = store
             .create(&[
@@ -728,7 +729,7 @@ mod tests {
 
     #[test]
     fn members_span_page_boundaries() {
-        let mut store = MultiXactStore::in_memory();
+        let store = MultiXactStore::in_memory();
         let count = super::MULTIXACT_SLOTS_PER_PAGE as usize + 5;
         let members: Vec<MultiXactMember> = (0..count)
             .map(|index| member(100 + index as u32, MultiXactStatus::Share))
@@ -743,7 +744,7 @@ mod tests {
         let dir = TempDir::new("multixact_reopen");
         let first;
         {
-            let mut store = MultiXactStore::open(dir.path()).unwrap();
+            let store = MultiXactStore::open(dir.path()).unwrap();
             first = store
                 .create(&[
                     member(10, MultiXactStatus::Share),
@@ -755,7 +756,7 @@ mod tests {
                 .unwrap();
             store.checkpoint().unwrap();
         }
-        let mut store = MultiXactStore::open(dir.path()).unwrap();
+        let store = MultiXactStore::open(dir.path()).unwrap();
         assert_eq!(
             store.members(first),
             Some(
@@ -778,7 +779,7 @@ mod tests {
         let first;
         let second;
         {
-            let mut store = MultiXactStore::open(dir.path()).unwrap();
+            let store = MultiXactStore::open(dir.path()).unwrap();
             first = store.create(&[member(10, MultiXactStatus::Share)]).unwrap();
             second = store
                 .create(&[member(11, MultiXactStatus::Update)])
@@ -804,7 +805,7 @@ mod tests {
         let dir = TempDir::new("multixact_offsets");
         let id;
         {
-            let mut store = MultiXactStore::open(dir.path()).unwrap();
+            let store = MultiXactStore::open(dir.path()).unwrap();
             id = store.create(&[member(10, MultiXactStatus::Share)]).unwrap();
             store.checkpoint().unwrap();
         }
@@ -834,6 +835,36 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_member_lookups() {
+        let store = Arc::new(MultiXactStore::in_memory());
+        let ids: Vec<_> = (0..100u32)
+            .map(|index| {
+                store
+                    .create(&[
+                        member(index, MultiXactStatus::Share),
+                        member(index + 1000, MultiXactStatus::Update),
+                    ])
+                    .unwrap()
+            })
+            .collect();
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let ids = ids.clone();
+            joins.push(std::thread::spawn(move || {
+                for id in ids {
+                    assert_eq!(store.members(id).unwrap().len(), 2);
+                    assert!(store.offset(id).is_some());
+                    assert!(store.contains(id));
+                }
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+    }
+
+    #[test]
     fn empty_store_reports_next_id_as_horizon() {
         let store = MultiXactStore::in_memory();
         assert_eq!(store.oldest_multixact(), MultiXactId::from_u32(1));
@@ -846,7 +877,7 @@ mod tests {
     fn corrupt_header_is_reported_on_reopen() {
         let dir = TempDir::new("multixact_corrupt");
         {
-            let mut store = MultiXactStore::open(dir.path()).unwrap();
+            let store = MultiXactStore::open(dir.path()).unwrap();
             store.create(&[member(10, MultiXactStatus::Share)]).unwrap();
             store.checkpoint().unwrap();
         }
@@ -862,7 +893,7 @@ mod tests {
     fn inconsistent_offset_and_member_slrus_are_reported() {
         let dir = TempDir::new("multixact_inconsistent");
         {
-            let mut store = MultiXactStore::open(dir.path()).unwrap();
+            let store = MultiXactStore::open(dir.path()).unwrap();
             store.create(&[member(10, MultiXactStatus::Share)]).unwrap();
             store.checkpoint().unwrap();
         }

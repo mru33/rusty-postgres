@@ -30,6 +30,8 @@ pub enum OutputFormat {
     Unaligned,
     /// Comma-separated values with RFC 4180 quoting.
     Csv,
+    /// An HTML table.
+    Html,
     /// One field per line, grouped by record (`\x`).
     Expanded,
 }
@@ -42,6 +44,7 @@ impl OutputFormat {
             "aligned" => Some(Self::Aligned),
             "unaligned" => Some(Self::Unaligned),
             "csv" => Some(Self::Csv),
+            "html" => Some(Self::Html),
             "expanded" => Some(Self::Expanded),
             _ => None,
         }
@@ -54,6 +57,7 @@ impl OutputFormat {
             Self::Aligned => "aligned",
             Self::Unaligned => "unaligned",
             Self::Csv => "csv",
+            Self::Html => "html",
             Self::Expanded => "expanded",
         }
     }
@@ -78,6 +82,10 @@ pub struct PrintSettings {
     pub border: i32,
     /// Optional title printed above a table.
     pub title: Option<String>,
+    /// Field separator for unaligned output; `None` means `|`.
+    pub field_separator: Option<String>,
+    /// Record separator for unaligned output; `None` means a newline.
+    pub record_separator: Option<String>,
 }
 
 impl Default for PrintSettings {
@@ -91,6 +99,8 @@ impl Default for PrintSettings {
             footer: true,
             border: 1,
             title: None,
+            field_separator: None,
+            record_separator: None,
         }
     }
 }
@@ -225,6 +235,7 @@ pub fn render(result: &QueryResult, settings: &PrintSettings) -> String {
         OutputFormat::Aligned => render_aligned(result, &headers, &rows, settings),
         OutputFormat::Unaligned => render_unaligned(&headers, &rows, settings),
         OutputFormat::Csv => render_csv(&headers, &rows, settings),
+        OutputFormat::Html => render_html(&headers, &rows, settings),
         OutputFormat::Expanded => render_expanded(&headers, &rows, settings),
     }
 }
@@ -374,17 +385,19 @@ fn box_rule(widths: &[usize]) -> String {
 }
 
 fn render_unaligned(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings) -> String {
+    let field = settings.field_separator.as_deref().unwrap_or("|");
+    let record = settings.record_separator.as_deref().unwrap_or("\n");
     let mut out = String::new();
     if let Some(title) = &settings.title {
         let _ = writeln!(out, "{title}");
     }
     if !settings.tuples_only {
-        out.push_str(&headers.join("|"));
-        out.push('\n');
+        out.push_str(&headers.join(field));
+        out.push_str(record);
     }
     for row in rows {
-        out.push_str(&row.join("|"));
-        out.push('\n');
+        out.push_str(&row.join(field));
+        out.push_str(record);
     }
     push_footer(&mut out, rows.len(), settings);
     out
@@ -397,6 +410,43 @@ fn render_csv(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings
     }
     for row in rows {
         out.push_str(&csv_line(row));
+    }
+    out
+}
+
+fn render_html(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings) -> String {
+    let mut out = String::from("<table border=\"1\">\n");
+    if let Some(title) = &settings.title {
+        let _ = writeln!(out, "  <caption>{}</caption>", html_escape(title));
+    }
+    if !settings.tuples_only {
+        out.push_str("  <tr>\n");
+        for header in headers {
+            let _ = writeln!(out, "    <th>{}</th>", html_escape(header));
+        }
+        out.push_str("  </tr>\n");
+    }
+    for row in rows {
+        out.push_str("  <tr>\n");
+        for value in row {
+            let _ = writeln!(out, "    <td>{}</td>", html_escape(value));
+        }
+        out.push_str("  </tr>\n");
+    }
+    out.push_str("</table>\n");
+    out
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
     }
     out
 }
@@ -665,6 +715,43 @@ mod tests {
         options.title = Some("T".to_owned());
         let text = render(&result, &options);
         assert!(text.starts_with("   T   \n abcde \n"), "{text}");
+    }
+
+    #[test]
+    fn html_output_is_a_table() {
+        let result = result(
+            vec![column("a", 25), column("b", 23)],
+            &[&[Some("<x>"), Some("1")]],
+        );
+        assert_eq!(
+            render(&result, &settings(OutputFormat::Html)),
+            "<table border=\"1\">\n  <tr>\n    <th>a</th>\n    <th>b</th>\n  </tr>\n  \
+             <tr>\n    <td>&lt;x&gt;</td>\n    <td>1</td>\n  </tr>\n</table>\n"
+        );
+    }
+
+    #[test]
+    fn html_title_and_tuples_only() {
+        let result = result(vec![column("a", 25)], &[&[Some("&")]]);
+        let mut options = settings(OutputFormat::Html);
+        options.title = Some("T".to_owned());
+        options.tuples_only = true;
+        assert_eq!(
+            render(&result, &options),
+            "<table border=\"1\">\n  <caption>T</caption>\n  <tr>\n    <td>&amp;</td>\n  </tr>\n</table>\n"
+        );
+    }
+
+    #[test]
+    fn unaligned_separators_are_configurable() {
+        let result = result(
+            vec![column("a", 25), column("b", 25)],
+            &[&[Some("x"), Some("y")]],
+        );
+        let mut options = settings(OutputFormat::Unaligned);
+        options.field_separator = Some("\0".to_owned());
+        options.record_separator = Some("\0".to_owned());
+        assert_eq!(render(&result, &options), "a\0b\0x\0y\0(1 row)\n");
     }
 
     #[test]

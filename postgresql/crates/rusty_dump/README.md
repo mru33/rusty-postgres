@@ -17,32 +17,48 @@ pg_dumpall [OPTION]...
 ```
 
 `pg_dump` supports `--format=plain|custom|tar|directory`, `--jobs`,
-`--schema-only`, `--data-only`, `--table` and `--schema` (repeatable),
+`--schema-only`, `--data-only`, `--table`, `--schema`, `--exclude-table`,
+`--exclude-table-data` and `--exclude-schema` (all repeatable),
 `--strict-names`, `--inserts`, `--column-inserts`,
-`--on-conflict-do-nothing`, `--no-owner`, `--no-acl`, `--clean`, `--if-exists`,
-`--create`, `--encoding`, `--compress` and `--file`. Directory format requires
-`--file`, and `--jobs` requires directory format. Connection options are `-h`,
-`-p`, `-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and `PGPASSWORD`
-fill in defaults.
+`--on-conflict-do-nothing`, `--no-owner`, `--no-acl`, `--no-tablespaces`,
+`--no-table-access-method`, `--no-security-labels`, `--role`,
+`--serializable-deferrable`, `--clean`, `--if-exists`, `--create`,
+`--encoding`, `--compress` and `--file`. Directory format requires `--file`,
+and `--jobs` requires directory format. Connection options are `-h`, `-p`,
+`-U` and `-d`; `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and `PGPASSWORD` fill
+in defaults. `--role` runs `SET ROLE` after connecting, and
+`--serializable-deferrable` opens the snapshot with
+`BEGIN ISOLATION LEVEL SERIALIZABLE DEFERRABLE`.
 
 `pg_restore` reads custom, tar and directory archives (and copies plain SQL
-through). It supports `--list`, `--table` and `--schema` (repeatable),
+through). It supports `--list`, `--use-list`, `--table`, `--schema`,
+`--exclude-table`, `--exclude-table-data` and `--exclude-schema` (repeatable),
 `--strict-names`, `--section` (repeatable), `--schema-only`, `--data-only`,
 `--clean`, `--if-exists`, `--no-owner`, `--no-acl`/`--no-privileges`,
-`--no-comments`, `--no-publications`, `--no-subscriptions`, `--create`,
-`--single-transaction`, `--exit-on-error`, `--jobs`, `--file` and `--dbname`.
-With `--dbname` the archive is restored through client connections and errors
-report the server's SQLSTATE; directory and custom data blocks use `--jobs`
-worker connections. `--single-transaction` wraps a client restore in one
-transaction and cannot be combined with `--jobs`; with `--clean` the drops are
-part of that transaction and roll back with it.
+`--no-comments`, `--no-publications`, `--no-subscriptions`, `--no-tablespaces`,
+`--no-table-access-method`, `--no-security-labels`, `--role`,
+`--serializable-deferrable`, `--create`, `--single-transaction`,
+`--exit-on-error`, `--jobs`, `--file` and `--dbname`. With `--dbname` the
+archive is restored through client connections and errors report the server's
+SQLSTATE; directory and custom data blocks use `--jobs` worker connections.
+`--single-transaction` wraps a client restore in one transaction (serializable
+and deferrable when `--serializable-deferrable` is given, which has no effect
+without `--single-transaction`) and cannot be combined with `--jobs`; with
+`--clean` the drops are part of that transaction and roll back with it.
+
+`--use-list=FILE` accepts the output of `--list`: comment lines are ignored and
+the `id;` numbers select TOC records. `--use-list` and `--section` are
+intersected, so a record must be selected by id and belong to a requested
+section. Exclusion patterns use the same matching as `-t`/`-n`, and
+`--strict-names` reports every include or exclude pattern that matched nothing
+with a `42P01`-style error.
 
 `pg_dumpall` dumps a whole cluster. `--globals-only` emits roles, memberships,
 tablespaces and database-level ownership, ACLs and settings; `--roles-only` and
 `--tablespaces-only` narrow that. It also supports `--clean`, `--if-exists`,
-`--no-role-passwords`, `--no-owner`, `--no-acl`, `--no-comments`,
-`--no-publications`, `--no-subscriptions`, `--file` and the usual connection
-options. Every non-template database is dumped in turn after a
+`--no-role-passwords`, `--no-owner`, `--no-acl`, `--no-tablespaces`,
+`--no-comments`, `--no-publications`, `--no-subscriptions`, `--role`, `--file`
+and the usual connection options. Every non-template database is dumped in turn after a
 `CREATE DATABASE` and `\connect` line. Role passwords are only emitted when the
 catalog stores a SCRAM verifier; plaintext or other hashes are dropped, and
 `--no-role-passwords` drops all of them.
@@ -139,6 +155,10 @@ snapshot.finish()?;
   blocks. Tar restores are sequential.
 - Compression applies to custom archives only; tar and directory data files
   are uncompressed.
+- Generated identifiers are always quoted, so `--quote-all-identifiers` only
+  makes that intent explicit; fragments returned by the server's deparse
+  functions are not rewritten. `--no-sync` is accepted but the writer never
+  fsyncs output.
 - `pg_dumpall` skips predefined `pg_` roles and tablespaces with no filesystem
   location, and its per-database `--clean` recreates databases rather than
   dropping individual objects except in the maintenance database.

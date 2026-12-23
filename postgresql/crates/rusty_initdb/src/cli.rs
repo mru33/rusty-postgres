@@ -72,6 +72,36 @@ impl Encoding {
     }
 }
 
+/// How writes are flushed to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMethod {
+    /// Flush each file with `fsync`.
+    Fsync,
+    /// Flush the whole data directory once at the end.
+    Syncfs,
+}
+
+impl SyncMethod {
+    /// Parses `fsync` or `syncfs`.
+    pub fn parse(value: &str) -> Result<Self, InitdbError> {
+        match value.to_ascii_lowercase().as_str() {
+            "fsync" => Ok(Self::Fsync),
+            "syncfs" => Ok(Self::Syncfs),
+            other => Err(InitdbError::InvalidOption(format!(
+                "sync method \"{other}\" is not supported; use fsync or syncfs"
+            ))),
+        }
+    }
+
+    /// The spelling used on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fsync => "fsync",
+            Self::Syncfs => "syncfs",
+        }
+    }
+}
+
 /// Parsed `initdb` options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -91,6 +121,16 @@ pub struct Options {
     pub locale: Option<String>,
     /// Whether heap pages carry data checksums.
     pub data_checksums: bool,
+    /// WAL segment size in bytes.
+    pub wal_segment_size: u64,
+    /// Whether the data directory grants read access to its group.
+    pub allow_group_access: bool,
+    /// Whether to skip flushing writes to disk.
+    pub no_sync: bool,
+    /// How writes are flushed when [`Options::no_sync`] is false.
+    pub sync_method: SyncMethod,
+    /// Extra `postgresql.conf` settings from `--set NAME=VALUE`.
+    pub settings: Vec<(String, String)>,
     /// Whether to read a superuser password from standard input.
     pub pwprompt: bool,
     /// Whether to proceed when the data directory is not empty.
@@ -109,10 +149,81 @@ impl Options {
             no_locale: false,
             locale: None,
             data_checksums: true,
+            wal_segment_size: rusty_wal::DEFAULT_SEGMENT_SIZE,
+            allow_group_access: false,
+            no_sync: false,
+            sync_method: SyncMethod::Fsync,
+            settings: Vec::new(),
             pwprompt: false,
             force: false,
         }
     }
+
+    /// Whether writes should be fsynced as they happen.
+    pub fn sync_writes(&self) -> bool {
+        !self.no_sync && self.sync_method == SyncMethod::Fsync
+    }
+
+    /// Whether the whole data directory should be synced at the end.
+    pub fn sync_at_end(&self) -> bool {
+        !self.no_sync && self.sync_method == SyncMethod::Syncfs
+    }
+}
+
+/// Splits and validates a `--set NAME=VALUE` argument.
+///
+/// The name must be non-empty and contain only ASCII letters, digits,
+/// underscores, dots and hyphens. The value may be empty but must not contain
+/// a NUL byte or a line break, because it is written verbatim to
+/// `postgresql.conf`.
+pub fn parse_setting(value: &str) -> Result<(String, String), InitdbError> {
+    let (name, setting) = value.split_once('=').ok_or_else(|| {
+        InitdbError::InvalidOption(format!("--set expects NAME=VALUE, got \"{value}\""))
+    })?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err(InitdbError::InvalidOption(format!(
+            "invalid setting name \"{name}\""
+        )));
+    }
+    if setting.contains(['\0', '\n', '\r']) {
+        return Err(InitdbError::InvalidOption(
+            "a setting value must not contain NUL or line breaks".to_owned(),
+        ));
+    }
+    Ok((name.to_owned(), setting.to_owned()))
+}
+
+/// Smallest WAL segment size accepted by `--wal-segsize`, in MiB.
+pub const MIN_WAL_SEGMENT_MIB: u64 = 1;
+/// Largest WAL segment size accepted by `--wal-segsize`, in MiB.
+pub const MAX_WAL_SEGMENT_MIB: u64 = 1024;
+
+/// Parses a `--wal-segsize` value given in MiB.
+///
+/// The value must be a power of two between [`MIN_WAL_SEGMENT_MIB`] and
+/// [`MAX_WAL_SEGMENT_MIB`], which is PostgreSQL's rule. The result is in
+/// bytes.
+pub fn parse_wal_segment_size(value: &str) -> Result<u64, InitdbError> {
+    let mib: u64 = value.parse().map_err(|_| {
+        InitdbError::InvalidOption(format!(
+            "WAL segment size \"{value}\" is not a whole number of megabytes"
+        ))
+    })?;
+    if !(MIN_WAL_SEGMENT_MIB..=MAX_WAL_SEGMENT_MIB).contains(&mib) {
+        return Err(InitdbError::InvalidOption(format!(
+            "WAL segment size must be between {MIN_WAL_SEGMENT_MIB} and {MAX_WAL_SEGMENT_MIB} MiB"
+        )));
+    }
+    if !mib.is_power_of_two() {
+        return Err(InitdbError::InvalidOption(format!(
+            "WAL segment size {mib} MiB is not a power of two"
+        )));
+    }
+    Ok(mib * 1024 * 1024)
 }
 
 /// What the command line asked the tool to do.
@@ -147,6 +258,12 @@ Options:
       --no-locale          use the C locale
   -k, --data-checksums     enable data page checksums (default: on)
       --no-data-checksums  disable data page checksums
+      --wal-segsize=SIZE   WAL segment size in MiB (1..=1024, power of two;
+                           default: 16)
+      --allow-group-access allow the data directory's group to read it
+      --no-sync            do not flush writes to disk
+      --sync-method=METHOD how to flush writes: fsync or syncfs (default: fsync)
+      --set=NAME=VALUE     append a setting to postgresql.conf (repeatable)
   -W, --pwprompt           prompt for the superuser password
       --force              proceed even if DIRECTORY is not empty
   -h, --help               show this help, then exit
@@ -212,10 +329,26 @@ where
                 let value = next_value(&args, &mut index, "--locale")?;
                 options.locale = Some(locale(utf8(value, "--locale")?)?);
             }
+            Some("--wal-segsize") => {
+                let value = next_value(&args, &mut index, "--wal-segsize")?;
+                options.wal_segment_size = parse_wal_segment_size(&utf8(value, "--wal-segsize")?)?;
+            }
             Some("-W" | "--pwprompt") => options.pwprompt = true,
             Some("--no-locale") => options.no_locale = true,
             Some("-k" | "--data-checksums") => options.data_checksums = true,
             Some("--no-data-checksums") => options.data_checksums = false,
+            Some("--allow-group-access") => options.allow_group_access = true,
+            Some("--no-sync") => options.no_sync = true,
+            Some("--sync-method") => {
+                let value = next_value(&args, &mut index, "--sync-method")?;
+                options.sync_method = SyncMethod::parse(&utf8(value, "--sync-method")?)?;
+            }
+            Some("--set") => {
+                let value = next_value(&args, &mut index, "--set")?;
+                options
+                    .settings
+                    .push(parse_setting(&utf8(value, "--set")?)?);
+            }
             Some("--force") => options.force = true,
             Some("-h" | "--help" | "-?") => return Ok(Command::Help),
             Some("-V" | "--version") => return Ok(Command::Version),
@@ -236,6 +369,12 @@ where
                     options.encoding = Encoding::parse(value)?;
                 } else if let Some(value) = other.strip_prefix("--locale=") {
                     options.locale = Some(locale(value.to_owned())?);
+                } else if let Some(value) = other.strip_prefix("--wal-segsize=") {
+                    options.wal_segment_size = parse_wal_segment_size(value)?;
+                } else if let Some(value) = other.strip_prefix("--sync-method=") {
+                    options.sync_method = SyncMethod::parse(value)?;
+                } else if let Some(value) = other.strip_prefix("--set=") {
+                    options.settings.push(parse_setting(value)?);
                 } else {
                     return Err(InitdbError::InvalidOption(format!(
                         "unrecognized option \"{other}\""
@@ -283,7 +422,10 @@ fn locale(value: String) -> Result<String, InitdbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthMethod, Command, Encoding, Options, parse};
+    use super::{
+        AuthMethod, Command, Encoding, Options, SyncMethod, parse, parse_setting,
+        parse_wal_segment_size,
+    };
     use crate::error::InitdbError;
     use std::ffi::OsString;
 
@@ -406,6 +548,90 @@ mod tests {
             panic!("expected a run command");
         };
         assert!(enabled.data_checksums);
+    }
+
+    #[test]
+    fn wal_segment_size_is_parsed_and_validated() {
+        let Command::Run(options) = parse(args(&["-D", "/tmp/a", "--wal-segsize=64"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(options.wal_segment_size, 64 * 1024 * 1024);
+        let Command::Run(separate) = parse(args(&["-D", "/tmp/a", "--wal-segsize", "1"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(separate.wal_segment_size, 1024 * 1024);
+        for bad in ["0", "3", "2048", "abc"] {
+            assert!(
+                matches!(
+                    parse(args(&["-D", "/tmp/a", "--wal-segsize", bad])),
+                    Err(InitdbError::InvalidOption(_))
+                ),
+                "{bad} should be rejected"
+            );
+        }
+        assert_eq!(parse_wal_segment_size("1024").unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn group_access_flag_is_recorded() {
+        let Command::Run(options) = parse(args(&["-D", "/tmp/a", "--allow-group-access"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert!(options.allow_group_access);
+        assert!(!Options::with_pgdata("/tmp/a").allow_group_access);
+    }
+
+    #[test]
+    fn sync_options_are_parsed() {
+        let Command::Run(options) = parse(args(&["-D", "/tmp/a", "--no-sync"])).unwrap() else {
+            panic!("expected a run command");
+        };
+        assert!(options.no_sync);
+        assert!(!options.sync_writes());
+        assert!(!options.sync_at_end());
+        let Command::Run(syncfs) = parse(args(&["-D", "/tmp/a", "--sync-method=syncfs"])).unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(syncfs.sync_method, SyncMethod::Syncfs);
+        assert!(syncfs.sync_at_end());
+        assert!(!syncfs.sync_writes());
+        assert!(parse(args(&["-D", "/tmp/a", "--sync-method=fsync"])).is_ok());
+        assert!(matches!(
+            parse(args(&["-D", "/tmp/a", "--sync-method=writeback"])),
+            Err(InitdbError::InvalidOption(_))
+        ));
+    }
+
+    #[test]
+    fn set_settings_are_collected_and_validated() {
+        let Command::Run(options) = parse(args(&[
+            "-D",
+            "/tmp/a",
+            "--set",
+            "shared_buffers=256MB",
+            "--set=work_mem=8MB",
+        ]))
+        .unwrap() else {
+            panic!("expected a run command");
+        };
+        assert_eq!(
+            options.settings,
+            vec![
+                ("shared_buffers".to_owned(), "256MB".to_owned()),
+                ("work_mem".to_owned(), "8MB".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_setting("wal_level=replica").unwrap(),
+            ("wal_level".to_owned(), "replica".to_owned())
+        );
+        for bad in ["novalue", "=x", "bad name=x", "x=a\nb"] {
+            assert!(parse_setting(bad).is_err(), "{bad} should be rejected");
+        }
     }
 
     #[test]

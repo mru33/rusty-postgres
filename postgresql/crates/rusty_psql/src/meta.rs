@@ -177,6 +177,10 @@ pub enum MetaCommand {
     EditFunction(Option<String>),
     /// `\ev [name]`: edit a view definition.
     EditView(Option<String>),
+    /// `\sf [name]`: show a function definition.
+    ShowFunction(Option<String>),
+    /// `\sv [name]`: show a view definition.
+    ShowView(Option<String>),
     /// `\if expression`: open a conditional block.
     If(String),
     /// `\elif expression`: try another branch.
@@ -325,6 +329,8 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
         "e" => parse_edit(argument),
         "ef" => MetaCommand::EditFunction(optional()),
         "ev" => MetaCommand::EditView(optional()),
+        "sf" => MetaCommand::ShowFunction(optional()),
+        "sv" => MetaCommand::ShowView(optional()),
         "if" => MetaCommand::If(argument.to_owned()),
         "elif" => MetaCommand::Elif(argument.to_owned()),
         "else" => MetaCommand::Else,
@@ -740,6 +746,14 @@ mod tests {
         assert_eq!(
             parse_meta_command("\\ev my_view"),
             Some(MetaCommand::EditView(Some("my_view".to_owned())))
+        );
+        assert_eq!(
+            parse_meta_command("\\sf my_func"),
+            Some(MetaCommand::ShowFunction(Some("my_func".to_owned())))
+        );
+        assert_eq!(
+            parse_meta_command("\\sv my_view"),
+            Some(MetaCommand::ShowView(Some("my_view".to_owned())))
         );
     }
 

@@ -788,10 +788,10 @@ fn write_hits_to<W: Write>(config: &HitsConfig, writer: &mut W) -> Result<(), Be
             url % 100,
             [640, 800, 1024, 1280, 1920][(row as usize) % 5],
             [480, 600, 768, 1024, 1080][(row as usize) % 5],
-            row % 3 == 0,
+            u64::from(row % 3 == 0),
             rng.range(0, 100_000),
-            rng.next_u64(),
-            rng.next_u64(),
+            rng.next_u64() & i64::MAX as u64,
+            rng.next_u64() & i64::MAX as u64,
         )?;
     }
     Ok(())

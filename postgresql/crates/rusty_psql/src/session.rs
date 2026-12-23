@@ -8,14 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use rusty_client::{Client, ClientError, ClientOptions, Column, QueryResult};
 
-use crate::catalog::{CatalogQuery, catalog_query, quote_literal};
+use crate::catalog::{CatalogQuery, DetailQuery, catalog_query, quote_literal};
 use crate::completion;
 use crate::conditional::{ConditionalStack, evaluate_condition};
 use crate::copy::{CopyDirection, parse_copy, read_copy_data};
@@ -24,10 +24,13 @@ use crate::error::{render_client_error, render_connection_error, render_notice};
 use crate::format::{OutputFormat, PrintSettings, format_timing, render};
 use crate::history::{DEFAULT_HISTORY_MAX, History};
 use crate::interrupt;
-use crate::lineedit::{Action as EditorAction, LineEditor};
+use crate::lineedit::{Action as EditorAction, Key, LineEditor};
 use crate::meta::{MetaCommand, parse_meta_command};
 use crate::pager::{pager_command, run_filter, run_pager, should_page};
-use crate::password::{PasswordAction, SttyEcho, next_password_action, prompt_password};
+use crate::password::{
+    PasswordAction, SttyEcho, alter_role_password_sql, next_password_action, prompt_password,
+    prompt_password_labeled, validate_password_pair,
+};
 use crate::pattern::matches as pattern_matches;
 use crate::prompt::{continuation_prompt, primary_prompt};
 use crate::split::StatementSplitter;
@@ -62,6 +65,8 @@ const META_HELP: &str = r"General
   \e [FILE] [LINE]       edit the query buffer or a file and execute it
   \ef [NAME]             edit a function definition
   \ev [NAME]             edit a view definition
+  \sf [NAME]             show a function definition
+  \sv [NAME]             show a view definition
   \if EXPR               begin a conditional block
   \elif EXPR             alternative branch
   \else                  fallback branch
@@ -115,6 +120,18 @@ pub struct SessionConfig {
     pub stdout_is_terminal: bool,
     /// Maximum number of history entries; `0` uses the default.
     pub history_max: usize,
+    /// Editor command overriding `PSQL_EDITOR`, `EDITOR` and `VISUAL`.
+    pub editor: Option<String>,
+    /// Echo every input line (`-a`).
+    pub echo_all: bool,
+    /// Echo SQL sent to the server (`-e`).
+    pub echo_queries: bool,
+    /// Echo SQL issued by meta-commands (`-E`).
+    pub echo_hidden: bool,
+    /// Confirm each input line (`-s`).
+    pub single_step: bool,
+    /// Treat every input line as a complete statement (`-S`).
+    pub single_line: bool,
 }
 
 /// What happened while executing one statement.
@@ -164,6 +181,12 @@ pub struct Session {
     stdout_is_terminal: bool,
     statement_counter: u64,
     history: History,
+    editor_override: Option<String>,
+    echo_all: bool,
+    echo_queries: bool,
+    echo_hidden: bool,
+    single_step: bool,
+    single_line: bool,
 }
 
 /// Connects, prompting for a password when `force_prompt` is set or when the
@@ -177,11 +200,26 @@ pub struct Session {
 /// Returns the client's connection or authentication error. A password is
 /// requested at most once.
 pub fn connect_client(
-    mut options: ClientOptions,
+    options: ClientOptions,
     force_prompt: bool,
 ) -> Result<(Client, ClientOptions), ClientError> {
+    connect_client_mode(options, force_prompt, true)
+}
+
+/// Like [`connect_client`], but `allow_prompt` controls whether a password may
+/// be requested. With `allow_prompt` false (`-w`/`--no-password`) a server that
+/// requires one produces the authentication error instead.
+///
+/// # Errors
+///
+/// Returns the client's connection or authentication error.
+pub fn connect_client_mode(
+    mut options: ClientOptions,
+    force_prompt: bool,
+    allow_prompt: bool,
+) -> Result<(Client, ClientOptions), ClientError> {
     let mut prompted = false;
-    if force_prompt && options.password.is_none() {
+    if force_prompt && allow_prompt && options.password.is_none() {
         options.password = Some(read_password().map_err(password_error)?);
         prompted = true;
     }
@@ -189,6 +227,9 @@ pub fn connect_client(
         match Client::connect(options.clone()) {
             Ok(client) => return Ok((client, options)),
             Err(error) => {
+                if !allow_prompt {
+                    return Err(error);
+                }
                 let auth_failed = matches!(error, ClientError::Auth(_));
                 match next_password_action(prompted, auth_failed) {
                     PasswordAction::Prompt => {
@@ -260,7 +301,24 @@ impl Session {
             stdout_is_terminal: config.stdout_is_terminal,
             statement_counter: 0,
             history,
+            editor_override: config.editor,
+            echo_all: config.echo_all,
+            echo_queries: config.echo_queries,
+            echo_hidden: config.echo_hidden,
+            single_step: config.single_step,
+            single_line: config.single_line,
         }
+    }
+
+    /// Whether `ON_ERROR_STOP` is enabled.
+    #[must_use]
+    pub fn on_error_stop(&self) -> bool {
+        self.variables.get("ON_ERROR_STOP").is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "1"
+            )
+        })
     }
 
     /// The database this session is connected to.
@@ -346,6 +404,7 @@ impl Session {
         let mut splitter = StatementSplitter::new();
         let mut cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut editor = LineEditor::new(self.history.entries().to_vec());
+        editor.set_single_line(self.single_line);
         self.update_editor_prompt(&mut editor);
         loop {
             terminal.write(&editor.ansi_redraw())?;
@@ -374,10 +433,31 @@ impl Session {
                     }
                     let mut quit = false;
                     for line in text.split_inclusive('\n') {
-                        let mut terminal_input = io::BufReader::new(TerminalInput::new(terminal));
-                        if self.step(line, &mut splitter, &mut terminal_input, out, err)?
-                            == StepOutcome::Quit
-                        {
+                        let command = parse_meta_command(line.trim());
+                        if let Some(MetaCommand::Password(user)) = command.clone() {
+                            self.change_password_terminal(user, terminal, err)?;
+                            continue;
+                        }
+                        let needs_terminal = matches!(
+                            command,
+                            Some(
+                                MetaCommand::Edit { .. }
+                                    | MetaCommand::EditFunction(_)
+                                    | MetaCommand::EditView(_)
+                            )
+                        );
+                        if needs_terminal {
+                            terminal.suspend()?;
+                        }
+                        let outcome = {
+                            let mut terminal_input =
+                                io::BufReader::new(TerminalInput::new(terminal));
+                            self.step(line, &mut splitter, &mut terminal_input, out, err)
+                        };
+                        if needs_terminal {
+                            terminal.resume()?;
+                        }
+                        if outcome? == StepOutcome::Quit {
                             quit = true;
                             break;
                         }
@@ -488,6 +568,9 @@ impl Session {
                 StepOutcome::Error => had_error = true,
                 StepOutcome::Continue => {}
             }
+            if had_error && self.on_error_stop() {
+                return Ok(true);
+            }
         }
         if self.conditions.is_active() {
             if let Some(rest) = splitter.finish() {
@@ -515,6 +598,15 @@ impl Session {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<StepOutcome> {
+        if self.echo_all {
+            write!(out, "{line}")?;
+            if !line.ends_with('\n') {
+                writeln!(out)?;
+            }
+        }
+        if self.single_step && !self.confirm(input, out)? {
+            return Ok(StepOutcome::Continue);
+        }
         if line.trim_start().starts_with('\\') {
             let command = parse_meta_command(line);
             let conditional = matches!(
@@ -543,7 +635,13 @@ impl Session {
             return Ok(StepOutcome::Continue);
         }
         let mut had_error = false;
-        for statement in splitter.feed(line) {
+        let mut statements = splitter.feed(line);
+        if self.single_line
+            && let Some(rest) = splitter.finish()
+        {
+            statements.push(rest);
+        }
+        for statement in statements {
             match self.execute_sql(&statement, out, err)? {
                 ExecOutcome::Error => had_error = true,
                 ExecOutcome::ConnectionLost => return Ok(StepOutcome::Error),
@@ -555,6 +653,19 @@ impl Session {
         } else {
             StepOutcome::Continue
         })
+    }
+
+    fn confirm(&self, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<bool> {
+        write!(out, "Execute? (y/n) ")?;
+        out.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            return Ok(false);
+        }
+        Ok(matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
     }
 
     /// Reports a conditional block left open by the current input source.
@@ -651,6 +762,9 @@ impl Session {
         let sql = substitute(sql, &self.variables);
         if sql.trim().is_empty() {
             return Ok((ExecOutcome::Ok, Vec::new()));
+        }
+        if self.echo_queries {
+            writeln!(out, "{}", sql.trim_end())?;
         }
         let start = Instant::now();
         let result = self.client.simple_query(&sql);
@@ -887,20 +1001,16 @@ impl Session {
             MetaCommand::Copy(arguments) => self.run_copy(&arguments, input, out, err),
             MetaCommand::Edit { file, line } => self.edit(file, line, splitter, out, err),
             MetaCommand::EditFunction(name) => {
-                let name = name.unwrap_or_else(|| "(unnamed)".to_owned());
-                writeln!(
-                    err,
-                    "editing function definitions is not supported: \"{name}\"."
-                )?;
-                Ok(MetaOutcome::Error)
+                self.edit_definition(DefinitionKind::Function, name, out, err)
             }
             MetaCommand::EditView(name) => {
-                let name = name.unwrap_or_else(|| "(unnamed)".to_owned());
-                writeln!(
-                    err,
-                    "editing view definitions is not supported: \"{name}\"."
-                )?;
-                Ok(MetaOutcome::Error)
+                self.edit_definition(DefinitionKind::View, name, out, err)
+            }
+            MetaCommand::ShowFunction(name) => {
+                self.show_definition(DefinitionKind::Function, name, out, err)
+            }
+            MetaCommand::ShowView(name) => {
+                self.show_definition(DefinitionKind::View, name, out, err)
             }
             MetaCommand::If(expression) => self.conditional_if(&expression, err),
             MetaCommand::Elif(expression) => self.conditional_elif(&expression, err),
@@ -918,21 +1028,19 @@ impl Session {
                     Ok(MetaOutcome::Error)
                 }
             },
-            MetaCommand::Password(user) => {
-                let user = user.unwrap_or_else(|| self.options.user.clone());
-                writeln!(
-                    err,
-                    "\\password is not supported: cannot change the password of \"{user}\"."
-                )?;
-                Ok(MetaOutcome::Continue)
-            }
+            MetaCommand::Password(user) => self.change_password(user, err),
             MetaCommand::Help => {
                 write!(out, "{}", META_HELP)?;
                 Ok(MetaOutcome::Continue)
             }
             MetaCommand::HelpSql(name) => {
                 if name.is_empty() {
-                    writeln!(out, "No SQL help is available in this build.")?;
+                    writeln!(out, "Available help:")?;
+                    for topic in crate::help::topics() {
+                        writeln!(out, "  {topic}")?;
+                    }
+                } else if let Some(text) = crate::help::sql_help(&name) {
+                    write!(out, "{text}")?;
                 } else {
                     writeln!(out, "No help available for \"{name}\".")?;
                 }
@@ -969,11 +1077,34 @@ impl Session {
             | MetaCommand::ListTypes { pattern, .. } => pattern.as_deref(),
             _ => None,
         };
+        if let MetaCommand::Describe {
+            name: Some(name),
+            verbose,
+            system,
+        } = command
+            && is_name_pattern(name)
+        {
+            let sql = crate::catalog::all_relations(*verbose, *system);
+            return self.query_meta(&sql, Some(name), out, err);
+        }
         match catalog_query(command) {
             Some(CatalogQuery::Single(sql)) => self.query_meta(&sql, pattern, out, err),
-            Some(CatalogQuery::Describe { check, columns }) => {
-                self.describe(check, columns, pattern, out, err)
-            }
+            Some(CatalogQuery::Describe {
+                check,
+                columns,
+                schema,
+                name,
+            }) => self.describe(
+                DescribeRequest {
+                    check,
+                    columns,
+                    schema,
+                    name,
+                    pattern: pattern.map(str::to_owned),
+                },
+                out,
+                err,
+            ),
             None => Ok(MetaOutcome::Continue),
         }
     }
@@ -985,6 +1116,9 @@ impl Session {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<MetaOutcome> {
+        if self.echo_hidden {
+            writeln!(out, "{sql}")?;
+        }
         let result = self.client.simple_query(sql);
         self.update_special_variables(&result);
         self.print_pending(err)?;
@@ -1010,21 +1144,43 @@ impl Session {
 
     fn describe(
         &mut self,
-        check: String,
-        columns: String,
-        pattern: Option<&str>,
+        request: DescribeRequest,
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<MetaOutcome> {
+        let DescribeRequest {
+            check,
+            columns,
+            schema,
+            name,
+            pattern,
+        } = request;
+        if self.echo_hidden {
+            writeln!(out, "{check}")?;
+        }
         let check_result = self.client.simple_query(&check);
         self.update_special_variables(&check_result);
+        self.print_pending(err)?;
         match check_result {
-            Ok(results) if results.iter().any(|result| !result.rows.is_empty()) => {
-                self.query_meta(&columns, pattern, out, err)
-            }
-            Ok(_) => {
-                writeln!(err, "Did not find any relation.")?;
-                Ok(MetaOutcome::Error)
+            Ok(results) => {
+                let row = results.iter().flat_map(|result| result.rows.iter()).next();
+                let Some(row) = row else {
+                    writeln!(err, "Did not find any relation named \"{name}\".")?;
+                    return Ok(MetaOutcome::Error);
+                };
+                let cell = |index: usize| {
+                    row.get(index)
+                        .and_then(|value| value.as_ref())
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                };
+                let kind = cell(1).unwrap_or_default();
+                let schema = cell(2).or(schema).unwrap_or_else(|| "public".to_owned());
+                let relation = cell(3).unwrap_or_else(|| name.to_owned());
+                if !self.settings.quiet {
+                    writeln!(out, "{} \"{}.{}\"", relation_title(&kind), schema, relation)?;
+                }
+                self.query_meta(&columns, pattern.as_deref(), out, err)?;
+                self.describe_details(&kind, Some(&schema), &relation, out, err)
             }
             Err(error) => {
                 writeln!(err, "{}", render_client_error(&error))?;
@@ -1034,6 +1190,61 @@ impl Session {
                 Ok(MetaOutcome::Error)
             }
         }
+    }
+
+    fn describe_details(
+        &mut self,
+        kind: &str,
+        schema: Option<&str>,
+        name: &str,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let mut had_error = false;
+        for DetailQuery {
+            title,
+            sql,
+            optional,
+        } in crate::catalog::describe_details(kind, schema, name)
+        {
+            if self.echo_hidden {
+                writeln!(out, "{sql}")?;
+            }
+            let result = self.client.simple_query(&sql);
+            self.update_special_variables(&result);
+            self.print_pending(err)?;
+            match result {
+                Ok(results) => {
+                    let nonempty: Vec<QueryResult> = results
+                        .into_iter()
+                        .filter(|result| !result.rows.is_empty())
+                        .collect();
+                    if !nonempty.is_empty() {
+                        writeln!(out)?;
+                        writeln!(out, "{title}:")?;
+                        for result in nonempty {
+                            self.print_result(&result, out)?;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if optional {
+                        continue;
+                    }
+                    writeln!(err, "{}", render_client_error(&error))?;
+                    had_error = true;
+                    if is_connection_loss(&error) {
+                        self.lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(if had_error {
+            MetaOutcome::Error
+        } else {
+            MetaOutcome::Continue
+        })
     }
 
     fn reconnect(
@@ -1603,31 +1814,62 @@ impl Session {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<MetaOutcome> {
-        let (path, temporary) = match file {
-            Some(raw) => (PathBuf::from(unquote_path(&raw)), false),
-            None => {
-                let path = edit::temp_path();
-                let pending = splitter.finish().unwrap_or_default();
-                if let Err(error) = fs::write(&path, pending) {
-                    writeln!(
-                        err,
-                        "psql: error: could not write file \"{}\": {error}",
-                        path.display()
-                    )?;
-                    return Ok(MetaOutcome::Error);
-                }
-                (path, true)
+        match file {
+            Some(raw) => {
+                let path = PathBuf::from(unquote_path(&raw));
+                self.edit_file(&path, line, false, out, err)
             }
-        };
-        let command = edit::editor_command(|name| std::env::var(name).ok(), &path, line);
+            None => {
+                let pending = splitter.finish().unwrap_or_default();
+                self.edit_text(&pending, line, out, err)
+            }
+        }
+    }
+
+    fn edit_text(
+        &mut self,
+        text: &str,
+        line: Option<u32>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let path = edit::temp_path();
+        if let Err(error) = fs::write(&path, text) {
+            writeln!(
+                err,
+                "psql: error: could not write file \"{}\": {error}",
+                path.display()
+            )?;
+            return Ok(MetaOutcome::Error);
+        }
+        self.edit_file(&path, line, true, out, err)
+    }
+
+    fn edit_file(
+        &mut self,
+        path: &Path,
+        line: Option<u32>,
+        temporary: bool,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let override_editor = self.editor_override.clone();
+        let command = edit::editor_command(
+            |name| match &override_editor {
+                Some(editor) => Some(editor.clone()),
+                None => std::env::var(name).ok(),
+            },
+            path,
+            line,
+        );
         let status = if cfg!(windows) {
             Command::new("cmd").arg("/C").arg(&command).status()
         } else {
             Command::new("sh").arg("-c").arg(&command).status()
         };
-        let contents = fs::read_to_string(&path).unwrap_or_default();
+        let contents = fs::read_to_string(path).unwrap_or_default();
         if temporary {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
         }
         match status {
             Ok(status) if status.success() => match self.execute_sql(&contents, out, err)? {
@@ -1642,6 +1884,154 @@ impl Session {
                 writeln!(err, "psql: error: could not run editor: {error}")?;
                 Ok(MetaOutcome::Error)
             }
+        }
+    }
+
+    fn definition_text(&mut self, kind: DefinitionKind, name: &str) -> io::Result<Option<String>> {
+        let (schema, relation) = crate::meta::parse_relation_name(name);
+        let (primary, fallback) = definition_queries(kind, schema.as_deref(), &relation);
+        if let Some(definition) = self.fetch_definition(&primary)? {
+            return Ok(Some(definition));
+        }
+        match fallback {
+            Some(fallback) => self.fetch_definition(&fallback),
+            None => Ok(None),
+        }
+    }
+
+    fn fetch_definition(&mut self, sql: &str) -> io::Result<Option<String>> {
+        match self.client.simple_query(sql) {
+            Ok(results) => Ok(results
+                .iter()
+                .flat_map(|result| result.rows.iter())
+                .filter_map(|row| row.first())
+                .filter_map(|value| value.as_ref())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .next()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn show_definition(
+        &mut self,
+        kind: DefinitionKind,
+        name: Option<String>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
+            writeln!(err, "missing object name")?;
+            return Ok(MetaOutcome::Error);
+        };
+        match self.definition_text(kind, &name)? {
+            Some(definition) => {
+                out.write_all(definition.as_bytes())?;
+                if !definition.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                Ok(MetaOutcome::Continue)
+            }
+            None => {
+                writeln!(err, "Could not find a definition for \"{name}\".")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
+    }
+
+    fn edit_definition(
+        &mut self,
+        kind: DefinitionKind,
+        name: Option<String>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
+            writeln!(err, "missing object name")?;
+            return Ok(MetaOutcome::Error);
+        };
+        match self.definition_text(kind, &name)? {
+            Some(definition) => self.edit_text(&definition, None, out, err),
+            None => {
+                writeln!(err, "Could not find a definition for \"{name}\".")?;
+                Ok(MetaOutcome::Error)
+            }
+        }
+    }
+
+    fn change_password(
+        &mut self,
+        user: Option<String>,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        if !io::stdin().is_terminal() {
+            writeln!(err, "\\password: cannot prompt without a terminal")?;
+            return Ok(MetaOutcome::Error);
+        }
+        let user = user
+            .map(|user| unquote_path(&user))
+            .filter(|user| !user.is_empty())
+            .unwrap_or_else(|| self.options.user.clone());
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut echo = SttyEcho;
+        let first = match prompt_password_labeled(
+            &mut reader,
+            err,
+            Some(&mut echo),
+            "Enter new password",
+        ) {
+            Ok(password) => password,
+            Err(error) => {
+                writeln!(err, "psql: error: {error}")?;
+                return Ok(MetaOutcome::Error);
+            }
+        };
+        let second =
+            match prompt_password_labeled(&mut reader, err, Some(&mut echo), "Enter it again") {
+                Ok(password) => password,
+                Err(error) => {
+                    writeln!(err, "psql: error: {error}")?;
+                    return Ok(MetaOutcome::Error);
+                }
+            };
+        self.submit_password(&user, &first, &second, err)
+    }
+
+    fn change_password_terminal(
+        &mut self,
+        user: Option<String>,
+        terminal: &mut dyn Terminal,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        let user = user
+            .map(|user| unquote_path(&user))
+            .filter(|user| !user.is_empty())
+            .unwrap_or_else(|| self.options.user.clone());
+        let Some(first) = read_secret(terminal, err, "Enter new password")? else {
+            return Ok(MetaOutcome::Error);
+        };
+        let Some(second) = read_secret(terminal, err, "Enter it again")? else {
+            return Ok(MetaOutcome::Error);
+        };
+        self.submit_password(&user, &first, &second, err)
+    }
+
+    fn submit_password(
+        &mut self,
+        user: &str,
+        first: &str,
+        second: &str,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        if let Err(message) = validate_password_pair(first, second) {
+            writeln!(err, "{message}")?;
+            return Ok(MetaOutcome::Error);
+        }
+        let sql = alter_role_password_sql(user, first);
+        let mut sink = io::sink();
+        match self.execute_sql(&sql, &mut sink, err)? {
+            ExecOutcome::Ok => Ok(MetaOutcome::Continue),
+            ExecOutcome::Error | ExecOutcome::ConnectionLost => Ok(MetaOutcome::Error),
         }
     }
 
@@ -1735,6 +2125,15 @@ fn relation_after_keyword(line: &str) -> Option<String> {
     found
 }
 
+/// Inputs for describing one relation.
+struct DescribeRequest {
+    check: String,
+    columns: String,
+    schema: Option<String>,
+    name: String,
+    pattern: Option<String>,
+}
+
 /// How `\g`-family commands treat the query buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BufferMode {
@@ -1745,6 +2144,101 @@ enum BufferMode {
     Set(Option<String>),
     Exec,
     Describe,
+}
+
+/// Object kinds whose definitions `\ef`, `\ev`, `\sf` and `\sv` handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefinitionKind {
+    Function,
+    View,
+}
+
+fn definition_queries(
+    kind: DefinitionKind,
+    schema: Option<&str>,
+    name: &str,
+) -> (String, Option<String>) {
+    let schema_clause = schema
+        .map(|schema| format!(" AND n.nspname::text = {}", quote_literal(schema)))
+        .unwrap_or_default();
+    match kind {
+        DefinitionKind::Function => (
+            format!(
+                "SELECT pg_catalog.pg_get_functiondef(p.oid) AS \"Definition\" \
+                 FROM pg_catalog.pg_proc p \
+                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.proname::text = {}{} ORDER BY 1;",
+                quote_literal(name),
+                schema_clause
+            ),
+            Some(format!(
+                "SELECT p.prosrc AS \"Definition\" FROM pg_catalog.pg_proc p \
+                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.proname::text = {}{} ORDER BY 1;",
+                quote_literal(name),
+                schema_clause
+            )),
+        ),
+        DefinitionKind::View => (
+            format!(
+                "SELECT pg_catalog.pg_get_viewdef(c.oid) AS \"Definition\" \
+                 FROM pg_catalog.pg_class c \
+                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relname::text = {}{} ORDER BY 1;",
+                quote_literal(name),
+                schema_clause
+            ),
+            None,
+        ),
+    }
+}
+
+fn read_secret(
+    terminal: &mut dyn Terminal,
+    err: &mut dyn Write,
+    label: &str,
+) -> io::Result<Option<String>> {
+    write!(err, "{label}: ")?;
+    err.flush()?;
+    let mut value = String::new();
+    loop {
+        match terminal.read_key()? {
+            None => return Ok(None),
+            Some(Key::Enter) => {
+                writeln!(err)?;
+                return Ok(Some(value));
+            }
+            Some(Key::Backspace) => {
+                value.pop();
+            }
+            Some(Key::Ctrl('c')) => {
+                writeln!(err, "^C")?;
+                return Ok(None);
+            }
+            Some(Key::Char(ch)) => value.push(ch),
+            Some(_) => {}
+        }
+    }
+}
+
+fn is_name_pattern(name: &str) -> bool {
+    let name = name.trim();
+    if name.len() >= 2 && name.starts_with('"') && name.ends_with('"') {
+        return false;
+    }
+    name.contains(['*', '?']) || name.starts_with('~')
+}
+
+fn relation_title(kind: &str) -> &'static str {
+    match kind {
+        "r" | "p" => "Table",
+        "v" => "View",
+        "m" => "Materialized view",
+        "S" => "Sequence",
+        "i" | "I" => "Index",
+        "f" => "Foreign table",
+        _ => "Relation",
+    }
 }
 
 fn describe_setting(key: &str, value: &str) -> String {
@@ -2002,5 +2496,38 @@ mod tests {
             "Null display is \"NULL\"."
         );
         assert_eq!(describe_setting("pager", "off"), "Pager is off.");
+    }
+
+    #[test]
+    fn name_patterns_are_recognised() {
+        assert!(is_name_pattern("foo*"));
+        assert!(is_name_pattern("f?o"));
+        assert!(is_name_pattern("~^foo"));
+        assert!(!is_name_pattern("foo"));
+        assert!(!is_name_pattern("\"a*b\""));
+    }
+
+    #[test]
+    fn relation_titles_map_kinds() {
+        assert_eq!(relation_title("r"), "Table");
+        assert_eq!(relation_title("p"), "Table");
+        assert_eq!(relation_title("v"), "View");
+        assert_eq!(relation_title("m"), "Materialized view");
+        assert_eq!(relation_title("S"), "Sequence");
+        assert_eq!(relation_title("i"), "Index");
+        assert_eq!(relation_title("f"), "Foreign table");
+        assert_eq!(relation_title("c"), "Relation");
+    }
+
+    #[test]
+    fn definition_queries_include_schema_and_fallback() {
+        let (primary, fallback) = definition_queries(DefinitionKind::Function, Some("public"), "f");
+        assert!(primary.contains("pg_get_functiondef"));
+        assert!(primary.contains("n.nspname::text = 'public'"));
+        assert!(fallback.as_deref().unwrap().contains("p.prosrc"));
+
+        let (primary, fallback) = definition_queries(DefinitionKind::View, None, "v");
+        assert!(primary.contains("pg_get_viewdef"));
+        assert!(fallback.is_none());
     }
 }

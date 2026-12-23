@@ -89,6 +89,8 @@ impl SpiBridgeError {
                 CatalogError::PermissionDenied(_) => "42501",
                 CatalogError::OutOfOids => "54000",
                 CatalogError::Corrupt(_) => "XX000",
+                CatalogError::Blocked { .. } => "2BP01",
+                CatalogError::DependencyCycle(_) => "2BP01",
                 CatalogError::Storage(_) => "58030",
                 CatalogError::InvalidOperation(_) => "0A000",
             },

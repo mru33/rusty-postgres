@@ -1,8 +1,8 @@
 //! Integration tests for catalog and utility types.
 
 use rusty_types::catalog::{
-    Cid, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind, RegNamespace, RegProc,
-    RegRole, RegType, Tid, Xid, Xid8,
+    Cid, DomainType, EnumType, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind,
+    RegNamespace, RegProc, RegRole, RegType, Tid, Xid, Xid8,
 };
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
@@ -300,6 +300,79 @@ fn invalid_inputs() {
     assert!("1/".parse::<PgLsn>().is_err());
     assert!("1 a".parse::<OidVector>().is_err());
     assert!("1 40000".parse::<Int2Vector>().is_err());
+}
+
+#[test]
+fn enum_sort_order_roundtrip() {
+    let value = EnumType::new(16_384, vec!["red".to_owned(), "green".to_owned()]).unwrap();
+    assert_eq!(value.sort_order("green"), Some(1));
+    assert_eq!(value.label(1), Some("green"));
+    assert_eq!(value.validate_label("red"), Ok(0));
+}
+
+#[test]
+fn enum_rejects_duplicate_labels() {
+    let error = EnumType::new(16_384, vec!["red".to_owned(), "red".to_owned()]).unwrap_err();
+    assert!(matches!(error, rusty_types::TypeError::InvalidInput(_)));
+}
+
+#[test]
+fn enum_rejects_unknown_label() {
+    let value = EnumType::new(16_384, vec!["red".to_owned()]).unwrap();
+    assert!(value.validate_label("blue").is_err());
+}
+
+#[test]
+fn datum_enum_display_and_jsonb() {
+    let datum = Datum::Enum {
+        oid: 16_384,
+        label: "red".to_owned(),
+    };
+    assert_eq!(datum.to_string(), "red");
+    assert_eq!(datum.type_oid(), 16_384);
+    assert_eq!(datum.type_name(), "enum");
+    assert_eq!(datum.to_jsonb().unwrap().to_string(), "\"red\"");
+}
+
+#[test]
+fn domain_not_null_validation() {
+    let domain = DomainType::new(Datum::Int4(1).type_oid()).with_not_null(true);
+    assert!(domain.validate(&Datum::Null, |_, _| Ok(true)).is_err());
+    let domain = domain.with_not_null(false);
+    assert!(domain.validate(&Datum::Null, |_, _| Ok(true)).is_ok());
+}
+
+#[test]
+fn domain_base_type_validation() {
+    let domain = DomainType::new(Datum::Int4(1).type_oid());
+    assert!(domain.validate(&Datum::Int4(1), |_, _| Ok(true)).is_ok());
+    assert!(
+        domain
+            .validate(&Datum::Text("x".to_owned()), |_, _| Ok(true))
+            .is_err()
+    );
+}
+
+#[test]
+fn domain_check_hooks() {
+    let mut domain = DomainType::new(Datum::Int4(1).type_oid());
+    domain.add_check("positive");
+    assert!(
+        domain
+            .validate(&Datum::Int4(1), |check, value| {
+                assert_eq!(check, "positive");
+                Ok(matches!(value, Datum::Int4(value) if *value > 0))
+            })
+            .is_ok()
+    );
+    assert!(domain.validate(&Datum::Int4(-1), |_, _| Ok(false)).is_err());
+}
+
+#[test]
+fn domain_stores_default() {
+    let domain = DomainType::new(Datum::Int4(1).type_oid()).with_default("42");
+    assert_eq!(domain.default.as_deref(), Some("42"));
+    assert!(domain.checks.is_empty());
 }
 
 #[test]

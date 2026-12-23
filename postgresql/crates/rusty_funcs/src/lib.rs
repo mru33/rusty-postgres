@@ -35,7 +35,8 @@
 //! type-input validation, type-name introspection, series generation and a
 //! seeded pseudo-random generator complete the built-in set, together with
 //! JSON constructors, human-readable size formatting and `pg_lsn`/`xid8`
-//! support.
+//! support. SQL/JSON constructor and JSONPath query functions, including the
+//! `jsonb_*` forms, are registered as well.
 //!
 //! ## Example
 //!
@@ -88,7 +89,14 @@
 //! because no record type carries field names, and the `json_object` forms
 //! accept text arrays. `pg_lsn` arithmetic is limited to the unsigned 64-bit
 //! log sequence range, and `pg_current_xact_id` returns `NULL` because
-//! transaction IDs are server-owned.
+//! transaction IDs are server-owned. SQL/JSON options are encoded in function
+//! names rather than a clause parser: `json_array` uses `NULL ON NULL`,
+//! `json_array_absent_on_null` uses `ABSENT ON NULL`,
+//! `json_object` enforces unique keys, and the `jsonb_*` variants select
+//! `RETURNING jsonb`. The `_tz` JSONPath variants are timezone-agnostic, JSON
+//! path queries return arrays instead of rows, and duplicate-key errors use
+//! SQLSTATE `22023`. `jsonb_populate_record` and `jsonb_to_record` report
+//! [`FuncError::Unsupported`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -105,6 +113,7 @@ mod datetime;
 mod encoding;
 mod error;
 mod function;
+mod hooks;
 mod jsonb;
 mod jsonpath;
 mod math;
@@ -127,5 +136,9 @@ pub use aggregate::{AggregateKind, AggregateState};
 pub use cast::cast;
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
+pub use hooks::{
+    DomainTypeResolver, EnumTypeResolver, cast_to_domain, set_domain_type_resolver,
+    set_enum_type_resolver,
+};
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};

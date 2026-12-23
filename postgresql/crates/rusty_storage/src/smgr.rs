@@ -15,16 +15,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use rusty_sys::{
     O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC, POSIX_FADV_DONTNEED, POSIX_FADV_WILLNEED, fadvise,
-    fdatasync, fsync, ftruncate, open_path,
+    open_path,
 };
 
 use crate::async_io::AsyncIo;
+use crate::disk::{Disk, FileDisk};
 use crate::error::StorageError;
 use crate::page::{PAGE_SIZE, Page};
 
@@ -133,14 +134,15 @@ fn open_relation_segment(
     flags: i32,
     mode: DataFileMode,
     fallback: &mut bool,
-) -> io::Result<OwnedFd> {
+) -> io::Result<Box<dyn Disk>> {
     if mode == DataFileMode::Direct && !*fallback {
         match open_path(path, flags | O_DIRECT, 0o600) {
-            Ok(fd) => return Ok(fd),
+            Ok(fd) => return Ok(Box::new(FileDisk::from_file(File::from(fd)))),
             Err(_) => *fallback = true,
         }
     }
-    open_path(path, flags, 0o600)
+    let fd = open_path(path, flags, 0o600)?;
+    Ok(Box::new(FileDisk::from_file(File::from(fd))))
 }
 
 fn is_direct_io_unsupported(err: &io::Error) -> bool {
@@ -151,6 +153,38 @@ fn is_direct_io_unsupported(err: &io::Error) -> bool {
         )
 }
 
+fn read_exact_disk(disk: &mut dyn Disk, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match disk.read_at(buf, offset)? {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short disk read",
+                ));
+            }
+            read => {
+                offset += read as u64;
+                let (_, rest) = buf.split_at_mut(read);
+                buf = rest;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_all_disk(disk: &mut dyn Disk, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match disk.write_at(buf, offset)? {
+            0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "short disk write")),
+            written => {
+                offset += written as u64;
+                buf = &buf[written..];
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A relation stored as one or more segment files.
 ///
 /// Segments are opened lazily and cached; dropping the relation closes every
@@ -158,7 +192,7 @@ fn is_direct_io_unsupported(err: &io::Error) -> bool {
 #[derive(Debug)]
 pub struct RelationFile {
     base: PathBuf,
-    segments: BTreeMap<u32, File>,
+    segments: BTreeMap<u32, Box<dyn Disk>>,
     advice: CacheAdvice,
     advice_calls: u64,
     advice_failures: u64,
@@ -203,7 +237,7 @@ impl RelationFile {
         )?;
         fsync_directory(parent_dir(&base))?;
         let mut segments = BTreeMap::new();
-        segments.insert(0, File::from(fd));
+        segments.insert(0, fd);
         Ok(Self {
             base,
             segments,
@@ -247,7 +281,7 @@ impl RelationFile {
             let path = segment_path(&base, segment);
             match open_relation_segment(&path, O_RDWR | O_CLOEXEC, mode, &mut fallback) {
                 Ok(fd) => {
-                    segments.insert(segment, File::from(fd));
+                    segments.insert(segment, fd);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => break,
                 Err(err) => return Err(StorageError::Io(err)),
@@ -286,6 +320,33 @@ impl RelationFile {
 
     fn direct_active(&self) -> bool {
         self.mode == DataFileMode::Direct && !self.direct_fallback
+    }
+
+    /// Builds a relation around a caller-supplied segment-0 disk.
+    ///
+    /// This keeps the default constructors on [`FileDisk`] while letting tests
+    /// place a [`crate::disk::MemoryDisk`] or [`crate::disk::FaultyDisk`]
+    /// underneath the same relation code.
+    #[must_use]
+    pub fn with_disk(base: impl AsRef<Path>, disk: Box<dyn Disk>) -> Self {
+        let mut segments = BTreeMap::new();
+        segments.insert(0, disk);
+        Self {
+            base: base.as_ref().to_path_buf(),
+            segments,
+            advice: CacheAdvice::Normal,
+            advice_calls: 0,
+            advice_failures: 0,
+            directory_syncs: 0,
+            mode: DataFileMode::Buffered,
+            direct_fallback: false,
+        }
+    }
+
+    /// Returns one segment's disk, if it is open.
+    #[must_use]
+    pub fn segment_disk(&self, segment: u32) -> Option<&dyn Disk> {
+        self.segments.get(&segment).map(|disk| disk.as_ref())
     }
 
     /// Returns the relation's base path.
@@ -336,7 +397,7 @@ impl RelationFile {
         self.directory_syncs
     }
 
-    fn ensure_segment(&mut self, segment: u32) -> Result<&File, StorageError> {
+    fn ensure_segment(&mut self, segment: u32) -> Result<&mut Box<dyn Disk>, StorageError> {
         use std::collections::btree_map::Entry;
         let path = segment_path(&self.base, segment);
         let mode = self.mode;
@@ -345,7 +406,7 @@ impl RelationFile {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let mut fallback = previous_fallback;
-                let fd = open_relation_segment(
+                let disk = open_relation_segment(
                     &path,
                     O_RDWR | O_CREAT | O_CLOEXEC,
                     mode,
@@ -356,7 +417,7 @@ impl RelationFile {
                 }
                 fsync_directory(parent_dir(&path))?;
                 self.directory_syncs += 1;
-                Ok(entry.insert(File::from(fd)))
+                Ok(entry.insert(disk))
             }
         }
     }
@@ -364,7 +425,8 @@ impl RelationFile {
     fn reopen_segment_buffered(&mut self, segment: u32) -> Result<(), StorageError> {
         let path = segment_path(&self.base, segment);
         let fd = open_path(&path, O_RDWR | O_CLOEXEC, 0o600)?;
-        self.segments.insert(segment, File::from(fd));
+        self.segments
+            .insert(segment, Box::new(FileDisk::from_file(File::from(fd))));
         self.direct_fallback = true;
         Ok(())
     }
@@ -384,17 +446,15 @@ impl RelationFile {
         let mut fallback = false;
         let mut short = false;
         {
-            let file = self.ensure_segment(segment)?;
+            let disk = self.ensure_segment(segment)?;
             if advice != CacheAdvice::Normal {
-                advice_failed = fadvise(
-                    file.as_raw_fd(),
-                    offset as i64,
-                    PAGE_SIZE as i64,
-                    advice.as_posix(),
-                )
-                .is_err();
+                if let Some(fd) = disk.raw_fd() {
+                    advice_failed =
+                        fadvise(fd, offset as i64, PAGE_SIZE as i64, advice.as_posix()).is_err();
+                }
             }
-            if direct {
+            if direct && disk.as_file().is_some() {
+                let file = disk.as_file().expect("checked above");
                 let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
                 match direct_read(file, offset, buffer.as_mut_slice()) {
                     Ok(read) if read == PAGE_SIZE => {
@@ -405,13 +465,16 @@ impl RelationFile {
                     Err(err) => return Err(err.into()),
                 }
             } else {
-                file.read_exact_at(page.as_bytes_mut(), offset)?;
+                read_exact_disk(disk.as_mut(), page.as_bytes_mut(), offset)?;
             }
         }
         if fallback {
             self.reopen_segment_buffered(segment)?;
-            self.ensure_segment(segment)?
-                .read_exact_at(page.as_bytes_mut(), offset)?;
+            read_exact_disk(
+                self.ensure_segment(segment)?.as_mut(),
+                page.as_bytes_mut(),
+                offset,
+            )?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -444,21 +507,19 @@ impl RelationFile {
         let mut advice_failed = false;
         let mut fallback = false;
         {
-            let file = self.ensure_segment(segment)?;
+            let disk = self.ensure_segment(segment)?;
             let needed = offset + PAGE_SIZE as u64;
-            if file.metadata()?.len() < needed {
-                ftruncate(file.as_raw_fd(), needed as i64)?;
+            if disk.size()? < needed {
+                disk.truncate(needed)?;
             }
             if advice != CacheAdvice::Normal {
-                advice_failed = fadvise(
-                    file.as_raw_fd(),
-                    offset as i64,
-                    PAGE_SIZE as i64,
-                    advice.as_posix(),
-                )
-                .is_err();
+                if let Some(fd) = disk.raw_fd() {
+                    advice_failed =
+                        fadvise(fd, offset as i64, PAGE_SIZE as i64, advice.as_posix()).is_err();
+                }
             }
-            if direct {
+            if direct && disk.as_file().is_some() {
+                let file = disk.as_file().expect("checked above");
                 let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
                 buffer.as_mut_slice().copy_from_slice(page.as_bytes());
                 match direct_write(file, offset, buffer.as_slice()) {
@@ -467,13 +528,16 @@ impl RelationFile {
                     Err(err) => return Err(err.into()),
                 }
             } else {
-                file.write_all_at(page.as_bytes(), offset)?;
+                write_all_disk(disk.as_mut(), page.as_bytes(), offset)?;
             }
         }
         if fallback {
             self.reopen_segment_buffered(segment)?;
-            self.ensure_segment(segment)?
-                .write_all_at(page.as_bytes(), offset)?;
+            write_all_disk(
+                self.ensure_segment(segment)?.as_mut(),
+                page.as_bytes(),
+                offset,
+            )?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -505,18 +569,16 @@ impl RelationFile {
         let mut fallback = false;
         let mut read = 0;
         {
-            let file = self.ensure_segment(segment_number(block))?;
+            let disk = self.ensure_segment(segment_number(block))?;
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
             if advice != CacheAdvice::Normal {
-                advice_failed = fadvise(
-                    file.as_raw_fd(),
-                    offset as i64,
-                    PAGE_SIZE as i64,
-                    advice.as_posix(),
-                )
-                .is_err();
+                if let Some(fd) = disk.raw_fd() {
+                    advice_failed =
+                        fadvise(fd, offset as i64, PAGE_SIZE as i64, advice.as_posix()).is_err();
+                }
             }
-            if direct {
+            if direct && disk.as_file().is_some() {
+                let file = disk.as_file().expect("checked above");
                 let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
                 match io.read(file, buffer.as_mut_slice(), offset) {
                     Ok(count) => {
@@ -530,16 +592,22 @@ impl RelationFile {
                     }
                     Err(err) => return Err(err),
                 }
-            } else {
+            } else if let Some(file) = disk.as_file() {
                 read = io.read(file, page.as_bytes_mut(), offset)?;
+            } else {
+                read_exact_disk(disk.as_mut(), page.as_bytes_mut(), offset)?;
+                read = PAGE_SIZE;
             }
         }
         if fallback {
             let segment = segment_number(block);
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
             self.reopen_segment_buffered(segment)?;
-            self.ensure_segment(segment)?
-                .read_exact_at(page.as_bytes_mut(), offset)?;
+            read_exact_disk(
+                self.ensure_segment(segment)?.as_mut(),
+                page.as_bytes_mut(),
+                offset,
+            )?;
             read = PAGE_SIZE;
         }
         if advice != CacheAdvice::Normal {
@@ -576,22 +644,20 @@ impl RelationFile {
         let mut advice_failed = false;
         let mut fallback = false;
         {
-            let file = self.ensure_segment(segment_number(block))?;
+            let disk = self.ensure_segment(segment_number(block))?;
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
             let needed = offset + PAGE_SIZE as u64;
-            if file.metadata()?.len() < needed {
-                ftruncate(file.as_raw_fd(), needed as i64)?;
+            if disk.size()? < needed {
+                disk.truncate(needed)?;
             }
             if advice != CacheAdvice::Normal {
-                advice_failed = fadvise(
-                    file.as_raw_fd(),
-                    offset as i64,
-                    PAGE_SIZE as i64,
-                    advice.as_posix(),
-                )
-                .is_err();
+                if let Some(fd) = disk.raw_fd() {
+                    advice_failed =
+                        fadvise(fd, offset as i64, PAGE_SIZE as i64, advice.as_posix()).is_err();
+                }
             }
-            if direct {
+            if direct && disk.as_file().is_some() {
+                let file = disk.as_file().expect("checked above");
                 let mut buffer = AlignedBuffer::new(PAGE_SIZE)?;
                 buffer.as_mut_slice().copy_from_slice(page.as_bytes());
                 match io.write(file, buffer.as_slice(), offset) {
@@ -601,16 +667,21 @@ impl RelationFile {
                     }
                     Err(err) => return Err(err),
                 }
-            } else {
+            } else if let Some(file) = disk.as_file() {
                 io.write(file, page.as_bytes(), offset)?;
+            } else {
+                write_all_disk(disk.as_mut(), page.as_bytes(), offset)?;
             }
         }
         if fallback {
             let segment = segment_number(block);
             let offset = u64::from(block_in_segment(block)) * PAGE_SIZE as u64;
             self.reopen_segment_buffered(segment)?;
-            self.ensure_segment(segment)?
-                .write_all_at(page.as_bytes(), offset)?;
+            write_all_disk(
+                self.ensure_segment(segment)?.as_mut(),
+                page.as_bytes(),
+                offset,
+            )?;
         }
         if advice != CacheAdvice::Normal {
             self.advice_calls += 1;
@@ -634,8 +705,8 @@ impl RelationFile {
             let start = u64::from(segment) * u64::from(RELSEG_SIZE);
             let blocks_in_segment = (nblocks - start).min(u64::from(RELSEG_SIZE));
             let length = blocks_in_segment * PAGE_SIZE as u64;
-            let file = self.ensure_segment(segment)?;
-            ftruncate(file.as_raw_fd(), length as i64)?;
+            let disk = self.ensure_segment(segment)?;
+            disk.truncate(length)?;
         }
         Ok(())
     }
@@ -670,8 +741,8 @@ impl RelationFile {
     /// pages.
     pub fn nblocks(&self) -> Result<u64, StorageError> {
         let mut end = 0u64;
-        for (&segment, file) in &self.segments {
-            let length = file.metadata()?.len();
+        for (&segment, disk) in &self.segments {
+            let length = disk.size()?;
             if length == 0 {
                 continue;
             }
@@ -692,8 +763,8 @@ impl RelationFile {
     ///
     /// Returns [`StorageError::Io`] when a sync fails.
     pub fn fsync(&mut self) -> Result<(), StorageError> {
-        for file in self.segments.values() {
-            fsync(file.as_raw_fd())?;
+        for disk in self.segments.values_mut() {
+            disk.sync()?;
         }
         Ok(())
     }
@@ -701,12 +772,15 @@ impl RelationFile {
     /// Flushes every segment's data (but not necessarily metadata) to stable
     /// storage.
     ///
+    /// The [`Disk`] interface has one durability barrier, so this performs the
+    /// same operation as [`fsync`](Self::fsync).
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Io`] when a sync fails.
     pub fn fdatasync(&mut self) -> Result<(), StorageError> {
-        for file in self.segments.values() {
-            fdatasync(file.as_raw_fd())?;
+        for disk in self.segments.values_mut() {
+            disk.sync()?;
         }
         Ok(())
     }
@@ -714,8 +788,8 @@ impl RelationFile {
 
 impl Drop for RelationFile {
     fn drop(&mut self) {
-        // Each `File` owns its descriptor through an `OwnedFd`; clearing the
-        // map closes every segment exactly once.
+        // Each boxed disk owns its resources; clearing the map releases every
+        // segment exactly once.
         self.segments.clear();
     }
 }
@@ -962,8 +1036,8 @@ impl MappedRelation {
             .mappings
             .get(&segment)
             .map_or(0, |mapping| mapping.len() as u64);
-        let file_len = match self.relation.segments.get(&segment) {
-            Some(file) => file.metadata()?.len(),
+        let file_len = match self.relation.segments.get_mut(&segment) {
+            Some(disk) => disk.size()?,
             None => 0,
         };
         if file_len >= needed && mapped_len < needed {
@@ -974,9 +1048,11 @@ impl MappedRelation {
                 None
             } else {
                 let file_len = usize::try_from(file_len).unwrap_or(usize::MAX);
-                self.relation.segments.get(&segment).and_then(|file| {
-                    rusty_sys::Mmap::map(file.as_raw_fd(), file_len, 0, false).ok()
-                })
+                self.relation
+                    .segments
+                    .get(&segment)
+                    .and_then(|disk| disk.raw_fd())
+                    .and_then(|fd| rusty_sys::Mmap::map(fd, file_len, 0, false).ok())
             };
             match mapped {
                 Some(mapping) => {
@@ -1009,6 +1085,7 @@ mod tests {
         O_DIRECT, RELSEG_SIZE, RELSEG_SIZE_BYTES, RelationFile, block_in_segment, direct_read,
         direct_write, fsync_directory, segment_number, segment_path, validate_direct_io,
     };
+    use crate::disk::{Fault, FaultyDisk, MemoryDisk};
     use crate::error::StorageError;
     use crate::page::Page;
     use crate::test_support::TempDir;
@@ -1537,5 +1614,56 @@ mod tests {
         let mut read = Page::new();
         rel.read_block_async(0, &mut read, &mut io).unwrap();
         assert_eq!(read.prune_xid(), 77);
+    }
+
+    #[test]
+    fn relation_runs_on_a_memory_disk() {
+        let memory = MemoryDisk::new();
+        let mut rel = RelationFile::with_disk("memory-relation", Box::new(memory.clone()));
+        rel.extend_to(2).unwrap();
+        let mut page = Page::new();
+        page.init();
+        page.set_prune_xid(123);
+        rel.write_block(0, &page).unwrap();
+        let mut read = Page::new();
+        rel.read_block(0, &mut read).unwrap();
+        assert_eq!(read.prune_xid(), 123);
+        assert_eq!(rel.nblocks().unwrap(), 2);
+        rel.fsync().unwrap();
+        assert!(!memory.snapshot().is_empty());
+    }
+
+    #[test]
+    fn memory_disk_relation_survives_reopen() {
+        let memory = MemoryDisk::new();
+        {
+            let mut rel = RelationFile::with_disk("memory-reopen", Box::new(memory.clone()));
+            rel.extend_to(1).unwrap();
+            let mut page = Page::new();
+            page.init();
+            page.set_prune_xid(321);
+            rel.write_block(0, &page).unwrap();
+        }
+        let mut rel = RelationFile::with_disk("memory-reopen", Box::new(memory));
+        let mut page = Page::new();
+        rel.read_block(0, &mut page).unwrap();
+        assert_eq!(page.prune_xid(), 321);
+    }
+
+    #[test]
+    fn default_relation_uses_a_file_disk() {
+        let dir = TempDir::new("default_file_disk");
+        let rel = RelationFile::create(dir.join("rel")).unwrap();
+        let disk = rel.segment_disk(0).unwrap();
+        assert!(disk.raw_fd().is_some());
+        assert!(disk.as_file().is_some());
+    }
+
+    #[test]
+    fn faulty_disk_errors_surface_through_the_relation() {
+        let memory = MemoryDisk::new();
+        let faulty = FaultyDisk::new(Box::new(memory), vec![Fault::CrashAfter(0)]);
+        let mut rel = RelationFile::with_disk("faulty-relation", Box::new(faulty));
+        assert!(rel.write_block(0, &Page::new()).is_err());
     }
 }

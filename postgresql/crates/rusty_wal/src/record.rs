@@ -433,6 +433,23 @@ mod tests {
     }
 
     #[test]
+    fn lz4_compressed_record_roundtrips() {
+        use crate::compression::Lz4Codec;
+
+        let payload = b"rusty postgresql wal record ".repeat(50);
+        let record = WalRecord::new(Lsn::new(1), 5, 9, 2, payload.clone());
+        let encoded = record.encode_with(&Lz4Codec).unwrap();
+        assert!(encoded.compressed);
+        assert!(encoded.stored_payload_len < encoded.raw_payload_len);
+        let decoded = WalRecord::decode_with(&encoded.bytes, Lsn::new(77), &Lz4Codec).unwrap();
+        assert_eq!(decoded.payload, payload);
+        assert_eq!(decoded.lsn, Lsn::new(77));
+        assert_eq!(decoded.xid, 5);
+        assert_eq!(decoded.rmid, 9);
+        assert_eq!(decoded.info, 2);
+    }
+
+    #[test]
     fn incompressible_payload_stays_raw() {
         use crate::compression::RleCodec;
 

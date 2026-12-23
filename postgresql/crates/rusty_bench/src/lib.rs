@@ -41,6 +41,7 @@ pub mod error;
 pub mod generate;
 pub mod histogram;
 pub mod queries;
+pub mod query_bench;
 pub mod query_runner;
 pub mod report;
 pub mod runner;

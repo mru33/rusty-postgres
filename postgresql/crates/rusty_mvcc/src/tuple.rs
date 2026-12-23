@@ -505,7 +505,7 @@ mod tests {
     }
 
     fn clog_with(entries: &[(u32, TransactionStatus)]) -> Clog {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         for &(raw, status) in entries {
             clog.set_status(xid(raw), status).unwrap();
         }
@@ -513,7 +513,7 @@ mod tests {
     }
 
     fn multi_store(members: &[MultiXactMember]) -> (MultiXactStore, super::MultiXactId) {
-        let mut store = MultiXactStore::in_memory();
+        let store = MultiXactStore::in_memory();
         let id = store.create(members).unwrap();
         (store, id)
     }
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn hint_bits_are_set_and_reused() {
-        let mut clog = clog_with(&[(10, TransactionStatus::Committed)]);
+        let clog = clog_with(&[(10, TransactionStatus::Committed)]);
         let tuple = HeapTupleHeader::new(xid(10), cid(0));
         assert_eq!(
             tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn aborted_hint_is_set_and_reused() {
-        let mut clog = clog_with(&[(10, TransactionStatus::Aborted)]);
+        let clog = clog_with(&[(10, TransactionStatus::Aborted)]);
         let tuple = HeapTupleHeader::new(xid(10), cid(0));
         assert_eq!(
             tuple.visibility(&snapshot(0), &clog, TransactionId::INVALID),

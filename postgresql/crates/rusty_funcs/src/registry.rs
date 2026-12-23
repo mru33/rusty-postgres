@@ -242,6 +242,10 @@ impl Registry {
             if !assignable {
                 continue;
             }
+            // Prefer an exact argument count over a variadic match.
+            if def.args.last() == Some(&OID_ANY) && args.len() > def.args.len() {
+                cost += i32::try_from(args.len() - def.args.len()).unwrap_or(i32::MAX);
+            }
             if best
                 .as_ref()
                 .is_none_or(|(_, _, best_cost)| cost < *best_cost)

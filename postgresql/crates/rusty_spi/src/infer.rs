@@ -39,6 +39,7 @@ pub(crate) fn infer_param_types(query: &mut Query, declared: &[u32]) {
     let context = Context { declared };
     match query {
         Query::Select(select) => infer_select(select, &context),
+        Query::Merge(_) => {}
         Query::Insert(insert) => infer_insert(insert, &context),
         Query::Update(update) => {
             for assignment in &mut update.assignments {

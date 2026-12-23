@@ -33,6 +33,7 @@ impl StableRowId {
 pub struct RowIdMap {
     next: u64,
     entries: BTreeMap<u64, RowId>,
+    reverse: BTreeMap<RowId, u64>,
 }
 
 impl Default for RowIdMap {
@@ -48,6 +49,7 @@ impl RowIdMap {
         Self {
             next: 1,
             entries: BTreeMap::new(),
+            reverse: BTreeMap::new(),
         }
     }
 
@@ -80,12 +82,22 @@ impl RowIdMap {
     pub fn allocate(&mut self, row: RowId) -> StableRowId {
         let id = self.reserve();
         self.entries.insert(id.0, row);
+        self.reverse.insert(row, id.0);
         id
     }
 
     /// Points `stable` at `row`.
     pub fn set(&mut self, stable: StableRowId, row: RowId) {
-        self.entries.insert(stable.0, row);
+        if let Some(previous) = self.entries.insert(stable.0, row) {
+            self.reverse.remove(&previous);
+        }
+        self.reverse.insert(row, stable.0);
+    }
+
+    /// Returns the stable id currently mapped to a physical row.
+    #[must_use]
+    pub fn stable_for(&self, row: RowId) -> Option<StableRowId> {
+        self.reverse.get(&row).copied().map(StableRowId)
     }
 
     /// Resolves a stable identifier.
@@ -96,12 +108,19 @@ impl RowIdMap {
 
     /// Removes a mapping.
     pub fn remove(&mut self, stable: StableRowId) -> Option<RowId> {
-        self.entries.remove(&stable.0)
+        let row = self.entries.remove(&stable.0)?;
+        self.reverse.remove(&row);
+        Some(row)
     }
 
     /// Drops every mapping whose stable id fails `keep`.
     pub fn retain(&mut self, mut keep: impl FnMut(StableRowId) -> bool) {
         self.entries.retain(|&id, _| keep(StableRowId(id)));
+        self.reverse = self
+            .entries
+            .iter()
+            .map(|(&stable, &row)| (row, stable))
+            .collect();
     }
 
     /// Iterates over `(stable id, physical row)` pairs in stable-id order.
@@ -114,14 +133,20 @@ impl RowIdMap {
     /// A copy with row-store entries removed, for persistence.
     #[must_use]
     pub fn without_row_store(&self) -> Self {
+        let entries: BTreeMap<u64, RowId> = self
+            .entries
+            .iter()
+            .filter(|(_, row)| row.part != RowId::ROW_STORE)
+            .map(|(&stable, &row)| (stable, row))
+            .collect();
+        let reverse = entries
+            .iter()
+            .map(|(&stable, &row)| (row, stable))
+            .collect();
         Self {
             next: self.next,
-            entries: self
-                .entries
-                .iter()
-                .filter(|(_, row)| row.part != RowId::ROW_STORE)
-                .map(|(&stable, &row)| (stable, row))
-                .collect(),
+            entries,
+            reverse,
         }
     }
 
@@ -189,7 +214,15 @@ impl RowIdMap {
         if position != checksum_offset {
             return Err(TableError::corrupt("trailing bytes in row id map"));
         }
-        Ok(Self { next, entries })
+        let reverse = entries
+            .iter()
+            .map(|(&stable, &row)| (row, stable))
+            .collect();
+        Ok(Self {
+            next,
+            entries,
+            reverse,
+        })
     }
 }
 

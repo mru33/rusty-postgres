@@ -27,7 +27,15 @@ pub(crate) fn parse_program(source: &str) -> Result<Block> {
         tokens,
         index: 0,
     };
-    let block = parser.parse_block(None)?;
+    let label = if parser.check_operator("<<") {
+        parser.advance();
+        let label = parser.take_name()?;
+        parser.expect_operator(">>")?;
+        Some(label)
+    } else {
+        None
+    };
+    let block = parser.parse_block(label)?;
     while parser.eat_semicolon() {}
     if !parser.at_eof() {
         return Err(parser.error("expected end of function body"));
@@ -959,6 +967,7 @@ impl Parser<'_> {
                 "row_count" => DiagnosticItem::RowCount,
                 "result_oid" => DiagnosticItem::ResultOid,
                 "pg_routine_oid" => DiagnosticItem::PgRoutineOid,
+                "pg_node_oid" => DiagnosticItem::PgNodeOid,
                 "returned_sqlstate" => DiagnosticItem::ReturnedSqlstate,
                 "column_name" => DiagnosticItem::ColumnName,
                 "constraint_name" => DiagnosticItem::ConstraintName,

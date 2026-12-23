@@ -85,6 +85,14 @@ pub enum Statement {
     Merge(MergeStmt),
     /// A `CREATE TABLE`.
     CreateTable(CreateTableStmt),
+    /// A `CREATE TABLE ... AS SELECT`.
+    CreateTableAs(CreateTableAsStmt),
+    /// A `CREATE MATERIALIZED VIEW`.
+    CreateMaterializedView(CreateMaterializedViewStmt),
+    /// A `CREATE EXTENSION`.
+    CreateExtension(CreateExtensionStmt),
+    /// An `ALTER EXTENSION`.
+    AlterExtension(AlterExtensionStmt),
     /// A `CREATE INDEX`.
     CreateIndex(CreateIndexStmt),
     /// A `DROP` of one or more objects.
@@ -173,6 +181,30 @@ pub enum Statement {
     AlterDatabase(AlterDatabaseStmt),
     /// An `ALTER SCHEMA`.
     AlterSchema(AlterSchemaStmt),
+    /// A `CREATE SERVER`.
+    CreateServer(CreateServerStmt),
+    /// An `ALTER SERVER`.
+    AlterServer(AlterServerStmt),
+    /// A `CREATE USER MAPPING`.
+    CreateUserMapping(CreateUserMappingStmt),
+    /// An `ALTER USER MAPPING`.
+    AlterUserMapping(AlterUserMappingStmt),
+    /// A `CREATE ACCESS METHOD`.
+    CreateAccessMethod(CreateAccessMethodStmt),
+    /// A `CREATE COLLATION`.
+    CreateCollation(CreateCollationStmt),
+    /// A `CREATE CONVERSION`.
+    CreateConversion(CreateConversionStmt),
+    /// A `CREATE LANGUAGE`.
+    CreateLanguage(CreateLanguageStmt),
+    /// A `CREATE TRANSFORM`.
+    CreateTransform(CreateTransformStmt),
+    /// A `CREATE EVENT TRIGGER`.
+    CreateEventTrigger(CreateEventTriggerStmt),
+    /// An `ALTER EVENT TRIGGER`.
+    AlterEventTrigger(AlterEventTriggerStmt),
+    /// An `ALTER SYSTEM`.
+    AlterSystem(AlterSystemStmt),
     /// A `COMMENT ON`.
     Comment(CommentStmt),
     /// An error node produced during recovery, covering the failed statement.
@@ -192,6 +224,10 @@ impl Statement {
             Self::Delete(stmt) => stmt.span,
             Self::Merge(stmt) => stmt.span,
             Self::CreateTable(stmt) => stmt.span,
+            Self::CreateTableAs(stmt) => stmt.span,
+            Self::CreateMaterializedView(stmt) => stmt.span,
+            Self::CreateExtension(stmt) => stmt.span,
+            Self::AlterExtension(stmt) => stmt.span,
             Self::CreateIndex(stmt) => stmt.span,
             Self::Drop(stmt) => stmt.span,
             Self::AlterTable(stmt) => stmt.span,
@@ -236,6 +272,18 @@ impl Statement {
             Self::AlterRole(stmt) => stmt.span,
             Self::AlterDatabase(stmt) => stmt.span,
             Self::AlterSchema(stmt) => stmt.span,
+            Self::CreateServer(stmt) => stmt.span,
+            Self::AlterServer(stmt) => stmt.span,
+            Self::CreateUserMapping(stmt) => stmt.span,
+            Self::AlterUserMapping(stmt) => stmt.span,
+            Self::CreateAccessMethod(stmt) => stmt.span,
+            Self::CreateCollation(stmt) => stmt.span,
+            Self::CreateConversion(stmt) => stmt.span,
+            Self::CreateLanguage(stmt) => stmt.span,
+            Self::CreateTransform(stmt) => stmt.span,
+            Self::CreateEventTrigger(stmt) => stmt.span,
+            Self::AlterEventTrigger(stmt) => stmt.span,
+            Self::AlterSystem(stmt) => stmt.span,
             Self::Comment(stmt) => stmt.span,
             Self::Error(span) => *span,
             Self::Empty(span) => *span,
@@ -265,6 +313,17 @@ pub struct SelectStmt {
     /// `FOR UPDATE`/`FOR SHARE` row-locking clauses.
     pub locking: Vec<LockingClause>,
     /// Source span of the whole statement.
+    pub span: Span,
+}
+
+/// The `SELECT ... INTO table` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntoClause {
+    /// Whether `TEMP`/`TEMPORARY` was written.
+    pub temporary: bool,
+    /// The destination table.
+    pub table: ObjectName,
+    /// Source span.
     pub span: Span,
 }
 
@@ -298,6 +357,8 @@ pub struct SimpleSelect {
     pub distinct: Option<Distinct>,
     /// The target list.
     pub targets: Vec<SelectItem>,
+    /// `SELECT ... INTO table`.
+    pub into: Option<IntoClause>,
     /// The `FROM` items.
     pub from: Vec<FromItem>,
     /// The `WHERE` predicate.
@@ -800,8 +861,97 @@ pub struct CreateTableStmt {
     pub tablespace: Option<ObjectName>,
     /// `PARTITION BY ...`.
     pub partition_by: Option<PartitionBy>,
+    /// `OF type` for a typed table.
+    pub of_type: Option<TypeName>,
+    /// `PARTITION OF parent ...` for a partition.
+    pub partition_of: Option<PartitionOf>,
     /// Source span.
     pub span: Span,
+}
+
+/// A `CREATE TABLE ... AS SELECT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTableAsStmt {
+    /// New table name.
+    pub name: ObjectName,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Whether the table is temporary.
+    pub temporary: bool,
+    /// Optional column aliases.
+    pub columns: Vec<Ident>,
+    /// Optional `USING` access method.
+    pub using: Option<Ident>,
+    /// `WITH (...)` storage parameters.
+    pub storage_parameters: Vec<StorageParameter>,
+    /// Optional `TABLESPACE`.
+    pub tablespace: Option<ObjectName>,
+    /// The query that fills the table.
+    pub query: Box<SelectStmt>,
+    /// `Some(true)` for `WITH DATA`, `Some(false)` for `WITH NO DATA`.
+    pub with_data: Option<bool>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE MATERIALIZED VIEW` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateMaterializedViewStmt {
+    /// View name.
+    pub name: ObjectName,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional column aliases.
+    pub columns: Vec<Ident>,
+    /// Optional `USING` access method.
+    pub using: Option<Ident>,
+    /// `WITH (...)` storage parameters.
+    pub storage_parameters: Vec<StorageParameter>,
+    /// Optional `TABLESPACE`.
+    pub tablespace: Option<ObjectName>,
+    /// The view query.
+    pub query: Box<SelectStmt>,
+    /// `Some(true)` for `WITH DATA`, `Some(false)` for `WITH NO DATA`.
+    pub with_data: Option<bool>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE EXTENSION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateExtensionStmt {
+    /// Extension name.
+    pub name: Ident,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional target schema.
+    pub schema: Option<Ident>,
+    /// Optional version.
+    pub version: Option<String>,
+    /// Whether `CASCADE` was written.
+    pub cascade: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER EXTENSION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterExtensionStmt {
+    /// Extension name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterExtensionAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterExtensionStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterExtensionAction {
+    /// `UPDATE [TO version]`
+    Update(Option<String>),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
 }
 
 /// One `name = value` storage parameter of `CREATE TABLE ... WITH (...)`.
@@ -988,6 +1138,14 @@ pub struct DropStmt {
     pub names: Vec<ObjectName>,
     /// Whether `CASCADE` was written (otherwise `RESTRICT`/default).
     pub cascade: bool,
+    /// User of a `DROP USER MAPPING`.
+    pub user: Option<Ident>,
+    /// Server of a `DROP USER MAPPING`.
+    pub server: Option<Ident>,
+    /// Type of a `DROP TRANSFORM`.
+    pub transform_type: Option<TypeName>,
+    /// Language of a `DROP TRANSFORM`.
+    pub transform_language: Option<Ident>,
     /// Source span.
     pub span: Span,
 }
@@ -1033,6 +1191,24 @@ pub enum DropObjectType {
     OperatorClass,
     /// `OPERATOR FAMILY`
     OperatorFamily,
+    /// `EXTENSION`
+    Extension,
+    /// `SERVER`
+    Server,
+    /// `USER MAPPING`
+    UserMapping,
+    /// `ACCESS METHOD`
+    AccessMethod,
+    /// `COLLATION`
+    Collation,
+    /// `CONVERSION`
+    Conversion,
+    /// `LANGUAGE`
+    Language,
+    /// `TRANSFORM`
+    Transform,
+    /// `EVENT TRIGGER`
+    EventTrigger,
 }
 
 /// An `ALTER TABLE` statement (a stub covering common actions).
@@ -1075,6 +1251,62 @@ pub enum AlterTableAction {
         old: Ident,
         /// New name.
         new: Ident,
+    },
+    /// `ALTER [COLUMN] name SET DEFAULT expression`
+    SetDefault {
+        /// Column name.
+        column: Ident,
+        /// New default.
+        value: Expr,
+    },
+    /// `ALTER [COLUMN] name DROP DEFAULT`
+    DropDefault {
+        /// Column name.
+        column: Ident,
+    },
+    /// `ALTER [COLUMN] name SET NOT NULL`
+    SetNotNull {
+        /// Column name.
+        column: Ident,
+    },
+    /// `ALTER [COLUMN] name DROP NOT NULL`
+    DropNotNull {
+        /// Column name.
+        column: Ident,
+    },
+    /// `ALTER [COLUMN] name TYPE type [USING expression]`
+    AlterColumnType {
+        /// Column name.
+        column: Ident,
+        /// New type.
+        type_name: TypeName,
+        /// Optional conversion expression.
+        using: Option<Expr>,
+    },
+    /// `ADD table_constraint`
+    AddConstraint(TableConstraint),
+    /// `VALIDATE CONSTRAINT name`
+    ValidateConstraint {
+        /// Constraint name.
+        name: Ident,
+    },
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `ATTACH PARTITION child FOR VALUES ...`
+    AttachPartition {
+        /// The partition being attached.
+        partition: ObjectName,
+        /// Its bound.
+        bound: PartitionBound,
+    },
+    /// `DETACH PARTITION child [CONCURRENTLY] [FINALIZE]`
+    DetachPartition {
+        /// The partition being detached.
+        partition: ObjectName,
+        /// Whether `CONCURRENTLY` was written.
+        concurrently: bool,
+        /// Whether `FINALIZE` was written.
+        finalize: bool,
     },
 }
 
@@ -1950,6 +2182,293 @@ pub enum AlterSchemaAction {
     OwnerTo(Ident),
 }
 
+/// The action of an `OPTIONS (...)` entry in `ALTER` statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterOptionAction {
+    /// `ADD`
+    Add,
+    /// `SET`
+    Set,
+    /// `DROP`
+    Drop,
+}
+
+/// One `[action] name ['value']` option of an `ALTER ... OPTIONS (...)` list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterOption {
+    /// Optional action word.
+    pub action: Option<AlterOptionAction>,
+    /// Option name, upper-cased.
+    pub name: String,
+    /// Option value, if written.
+    pub value: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE SERVER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateServerStmt {
+    /// Server name.
+    pub name: Ident,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional `TYPE '...'`.
+    pub server_type: Option<String>,
+    /// Optional `VERSION '...'`.
+    pub version: Option<String>,
+    /// Optional foreign-data wrapper name.
+    pub foreign_data_wrapper: Option<ObjectName>,
+    /// `OPTIONS (...)`.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER SERVER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterServerStmt {
+    /// Server name.
+    pub name: Ident,
+    /// Optional new `VERSION`.
+    pub version: Option<String>,
+    /// `OPTIONS (...)` changes.
+    pub options: Vec<AlterOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE USER MAPPING` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateUserMappingStmt {
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Local user name.
+    pub user: Ident,
+    /// Foreign server name.
+    pub server: Ident,
+    /// `OPTIONS (...)`.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER USER MAPPING` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterUserMappingStmt {
+    /// Local user name.
+    pub user: Ident,
+    /// Foreign server name.
+    pub server: Ident,
+    /// `OPTIONS (...)` changes.
+    pub options: Vec<AlterOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kind of an access method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMethodType {
+    /// `TYPE INDEX`
+    Index,
+    /// `TYPE TABLE`
+    Table,
+}
+
+/// A `CREATE ACCESS METHOD` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateAccessMethodStmt {
+    /// Access method name.
+    pub name: Ident,
+    /// The access method kind.
+    pub method_type: AccessMethodType,
+    /// The handler function.
+    pub handler: ObjectName,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE COLLATION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateCollationStmt {
+    /// Collation name.
+    pub name: ObjectName,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional `FROM existing` source.
+    pub from: Option<ObjectName>,
+    /// Parenthesized options.
+    pub options: Vec<RawOption>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE CONVERSION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateConversionStmt {
+    /// Conversion name.
+    pub name: ObjectName,
+    /// Whether `DEFAULT` was written.
+    pub default: bool,
+    /// Source encoding.
+    pub for_encoding: String,
+    /// Target encoding.
+    pub to_encoding: String,
+    /// Conversion function.
+    pub function: ObjectName,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE LANGUAGE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateLanguageStmt {
+    /// Language name.
+    pub name: Ident,
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// Whether `TRUSTED` was written.
+    pub trusted: bool,
+    /// Optional `HANDLER` function.
+    pub handler: Option<ObjectName>,
+    /// Optional `INLINE` function.
+    pub inline: Option<ObjectName>,
+    /// Optional `VALIDATOR` function.
+    pub validator: Option<ObjectName>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A function used by a `CREATE TRANSFORM` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformFunction {
+    /// Function name.
+    pub function: ObjectName,
+    /// Optional argument types.
+    pub args: Vec<TypeName>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE TRANSFORM` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTransformStmt {
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// The transformed type.
+    pub type_name: TypeName,
+    /// The language name.
+    pub language: Ident,
+    /// Optional `FROM SQL WITH FUNCTION ...`.
+    pub from_sql: Option<TransformFunction>,
+    /// Optional `TO SQL WITH FUNCTION ...`.
+    pub to_sql: Option<TransformFunction>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CREATE EVENT TRIGGER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateEventTriggerStmt {
+    /// Trigger name.
+    pub name: Ident,
+    /// The event name.
+    pub event: Ident,
+    /// Tags from `WHEN TAG IN (...)`.
+    pub when_tags: Vec<String>,
+    /// The function to run.
+    pub function: ObjectName,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `ALTER EVENT TRIGGER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterEventTriggerStmt {
+    /// Trigger name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterEventTriggerAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterEventTriggerStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterEventTriggerAction {
+    /// `ENABLE`
+    Enable,
+    /// `DISABLE`
+    Disable,
+    /// `ENABLE REPLICA`
+    EnableReplica,
+    /// `ENABLE ALWAYS`
+    EnableAlways,
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+}
+
+/// An `ALTER SYSTEM` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterSystemStmt {
+    /// The requested change.
+    pub action: AlterSystemAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterSystemStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterSystemAction {
+    /// `SET parameter TO value`
+    Set {
+        /// Parameter name.
+        name: ObjectName,
+        /// New value.
+        value: SetValue,
+    },
+    /// `RESET parameter`
+    Reset(ObjectName),
+    /// `RESET ALL`
+    ResetAll,
+}
+
+/// A `PARTITION OF` clause of `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionOf {
+    /// The parent table.
+    pub parent: ObjectName,
+    /// The partition bound.
+    pub bound: PartitionBound,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The bound of a partition.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionBound {
+    /// `FOR VALUES IN (...)`
+    In(Vec<Expr>),
+    /// `FOR VALUES FROM (...) TO (...)`
+    FromTo {
+        /// Lower bound values.
+        from: Vec<Expr>,
+        /// Upper bound values.
+        to: Vec<Expr>,
+    },
+    /// `FOR VALUES WITH (MODULUS n, REMAINDER m)`
+    With {
+        /// Modulus expression.
+        modulus: Box<Expr>,
+        /// Remainder expression.
+        remainder: Box<Expr>,
+    },
+    /// `DEFAULT`
+    Default,
+}
+
 // ---------------------------------------------------------------------------
 // Transactions and parameters
 // ---------------------------------------------------------------------------
@@ -2099,6 +2618,8 @@ pub struct CopyStmt {
     pub target: CopyTarget,
     /// Raw copy options.
     pub options: Vec<CopyOption>,
+    /// Inline data for `COPY ... FROM STDIN`, terminated in the source by `\.`.
+    pub data: Option<String>,
     /// Source span.
     pub span: Span,
 }
@@ -2397,6 +2918,8 @@ pub enum ExprKind {
     },
     /// `GREATEST(...)`
     Greatest(Vec<Expr>),
+    /// `GROUPING(...)`
+    Grouping(Vec<Expr>),
     /// `LEAST(...)`
     Least(Vec<Expr>),
     /// An `ARRAY[...]` constructor.

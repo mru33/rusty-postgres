@@ -42,8 +42,9 @@ mod test_support;
 pub use error::HeapError;
 pub use fsm::FreeSpaceMap;
 pub use heap::{
-    ColumnStats, HeapStats, HeapTable, IndexMaintenance, IndexStats, IndexStatsSource,
-    NoIndexMaintenance, PAGE_FLAG_ALL_VISIBLE, PageCompressionRatio, PageStats, RelationSizes,
+    ChainProblem, ChainReport, ColumnStats, FreezeStats, HeapPageItem, HeapStats, HeapTable,
+    IndexHandle, IndexMaintenance, IndexSet, IndexStats, IndexStatsSource, NoIndexMaintenance,
+    PAGE_FLAG_ALL_VISIBLE, PageCompressionRatio, PageStats, RelationSizes, ScanCounters,
     ScanOptions, ScanTuple, TableStats, Tid, render_space_report,
 };
 pub use rusty_mvcc::VacuumStats;
@@ -52,11 +53,13 @@ pub use store::{
 };
 pub use toast::{Compression, ToastRelation, ToastStats, ToastVacuumStats};
 pub use tuple::{
-    COMPRESSED_LENGTH_FLAG, EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, INVALID_CTID_BLOCK,
-    LENGTH_MASK, MAX_ATTRIBUTES, MAX_TUPLE_SIZE, TUPLE_HEADER_SIZE, TUPLE_MAGIC, TUPLE_VERSION,
-    ToastReader, ToastWriter, TupleSizes, attribute_size, decode_header, decode_tuple,
-    decode_tuple_with, encode_tuple, encode_tuple_external, external_ids, overwrite_ctid,
-    overwrite_header, tuple_ctid, tuple_sizes,
+    COMPRESSED_LENGTH_FLAG, EXTERNAL_LENGTH_FLAG, EXTERNAL_POINTER_SIZE, HINT_XMAX_ABORTED,
+    HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED, INVALID_CTID_BLOCK, LENGTH_MASK,
+    MAX_ATTRIBUTES, MAX_TUPLE_SIZE, TUPLE_FLAG_ATTRIBUTE_CHECKSUMS, TUPLE_HEADER_SIZE,
+    TUPLE_HINT_MASK, TUPLE_MAGIC, TUPLE_VERSION, ToastReader, ToastWriter, TupleSizes,
+    attribute_size, decode_header, decode_tuple, decode_tuple_with, encode_tuple,
+    encode_tuple_external, encode_tuple_with_checksums, external_ids, hint_bits, overwrite_ctid,
+    overwrite_header, set_hint_bits, tuple_ctid, tuple_flags, tuple_sizes,
 };
 pub use vm::{VisibilityMap, VisibilitySnapshot};
-pub use wal::{HEAP_RMID, HeapRecord, HeapRecordKind, HeapRedo};
+pub use wal::{HEAP_RMID, HeapPageImageRedo, HeapRecord, HeapRecordKind, HeapRedo};

@@ -490,6 +490,146 @@ impl Catalog {
         Ok(())
     }
 
+    /// Removes a namespace and the relations, types and functions it contains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no namespace has that OID.
+    pub fn drop_namespace(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let namespace = self
+            .namespaces
+            .get(&oid)
+            .cloned()
+            .ok_or_else(|| CatalogError::NotFound(format!("namespace OID {}", oid.value())))?;
+        let relations: Vec<Oid> = self.relations_in(oid).map(|entry| entry.oid).collect();
+        for relation in relations {
+            self.drop_relation(relation)?;
+        }
+        let types: Vec<Oid> = self
+            .types
+            .iter()
+            .filter(|(_, entry)| entry.namespace == oid)
+            .map(|(type_oid, _)| *type_oid)
+            .collect();
+        for type_oid in types {
+            self.drop_type(type_oid)?;
+        }
+        let functions: Vec<Oid> = self
+            .functions
+            .iter()
+            .filter(|(_, entry)| entry.namespace == oid)
+            .map(|(function_oid, _)| *function_oid)
+            .collect();
+        for function in functions {
+            self.drop_function(function)?;
+        }
+        self.namespace_names.remove(&namespace.name);
+        self.namespaces.remove(&oid);
+        Ok(())
+    }
+
+    /// Removes a type entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no type has that OID.
+    pub fn drop_type(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let entry = self
+            .types
+            .remove(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("type OID {}", oid.value())))?;
+        if let Some(by_name) = self.type_names.get_mut(&entry.namespace) {
+            by_name.remove(&entry.name);
+        }
+        Ok(())
+    }
+
+    /// Removes a function entry and its overload index entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no function has that OID.
+    pub fn drop_function(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let entry = self
+            .functions
+            .remove(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("function OID {}", oid.value())))?;
+        if let Some(by_name) = self.function_names.get_mut(&entry.namespace)
+            && let Some(overloads) = by_name.get_mut(&entry.name)
+        {
+            overloads.retain(|candidate| *candidate != oid);
+            if overloads.is_empty() {
+                by_name.remove(&entry.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an index entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no index has that OID.
+    pub fn drop_index(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        self.indexes
+            .remove(&oid)
+            .map(|_| ())
+            .ok_or_else(|| CatalogError::NotFound(format!("index OID {}", oid.value())))
+    }
+
+    /// Removes a constraint entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no constraint has that OID.
+    pub fn drop_constraint(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        self.constraints
+            .remove(&oid)
+            .map(|_| ())
+            .ok_or_else(|| CatalogError::NotFound(format!("constraint OID {}", oid.value())))
+    }
+
+    /// Removes a role and every membership row that mentions it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no role has that OID.
+    pub fn drop_role(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let role = self
+            .roles
+            .remove(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("role OID {}", oid.value())))?;
+        self.role_names.remove(&role.name);
+        self.auth_member_keys
+            .retain(|(role, member), _| *role != oid && *member != oid);
+        self.auth_members
+            .retain(|_, entry| entry.role != oid && entry.member != oid);
+        Ok(())
+    }
+
+    /// Removes a database entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if no database has that OID.
+    pub fn drop_database(&mut self, oid: Oid) -> Result<(), CatalogError> {
+        let database = self
+            .databases
+            .remove(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("database OID {}", oid.value())))?;
+        self.database_names.remove(&database.name);
+        Ok(())
+    }
+
+    /// Removes every dependency row whose dependent or referenced address is
+    /// in `addresses`.
+    pub fn remove_dependencies_for(&mut self, addresses: &BTreeSet<ObjectAddress>) {
+        self.dependencies.retain(|dependency| {
+            !addresses.contains(&dependency.dependent)
+                && !addresses.contains(&dependency.referenced)
+        });
+    }
+
     /// Appends an attribute to a relation.
     ///
     /// # Errors
@@ -1089,7 +1229,7 @@ impl Catalog {
     }
 
     /// Iterates over every recorded dependency row.
-    pub fn dependencies(&self) -> impl Iterator<Item = &Dependency> {
+    pub fn dependency_rows(&self) -> impl Iterator<Item = &Dependency> {
         self.dependencies.iter()
     }
 

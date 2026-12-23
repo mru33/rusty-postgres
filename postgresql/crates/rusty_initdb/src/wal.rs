@@ -12,9 +12,9 @@ use rusty_wal::{
     ControlFile, ControlFileState, DEFAULT_SEGMENT_SIZE, Lsn, SegmentNaming, TimelineId,
 };
 
+use crate::control::ClusterControl;
 use crate::error::InitdbError;
 use crate::layout::{FILE_MODE, set_mode};
-use crate::metadata::write_control_file;
 
 /// Name of the control file inside `global/`.
 pub const CONTROL_FILE_NAME: &str = "pg_control";
@@ -32,20 +32,24 @@ pub struct WalBootstrap {
 
 /// Writes `pg_control`, creates the first WAL segment and records the
 /// data-checksum flag in the control file.
+///
+/// `wal_segment_size` must be a power of two that evenly divides the 4 GiB WAL
+/// log space; [`rusty_wal::SegmentNaming`] enforces that.
 pub fn initialize(
     pgdata: &Path,
     system_identifier: u64,
     data_checksums: bool,
+    wal_segment_size: u64,
+    sync: bool,
 ) -> Result<WalBootstrap, InitdbError> {
-    let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE)?;
+    let naming = SegmentNaming::new(TimelineId::FIRST, wal_segment_size)?;
     let checkpoint_lsn = naming.segment_start(0);
-    let control = ControlFile::new(system_identifier, DEFAULT_SEGMENT_SIZE, TimelineId::FIRST)
+    let control = ControlFile::new(system_identifier, wal_segment_size, TimelineId::FIRST)
         .with_lsns(checkpoint_lsn, checkpoint_lsn)
         .with_state(ControlFileState::ShutDown);
-    let control_path = pgdata.join("global").join(CONTROL_FILE_NAME);
-    write_control_file(&control_path, &control, data_checksums)?;
+    ClusterControl::new(control.clone(), data_checksums).write(pgdata, sync)?;
     let first_segment = naming.path(pgdata.join("pg_wal"), 0);
-    create_segment(&first_segment)?;
+    create_segment(&first_segment, wal_segment_size, sync)?;
     Ok(WalBootstrap {
         control,
         checkpoint_lsn,
@@ -57,7 +61,7 @@ pub fn initialize(
 ///
 /// The file is extended to the segment size rather than written, so a fresh
 /// segment is cheap to create and its tail reads as zeroes.
-fn create_segment(path: &Path) -> Result<(), InitdbError> {
+fn create_segment(path: &Path, segment_size: u64, sync: bool) -> Result<(), InitdbError> {
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -68,17 +72,24 @@ fn create_segment(path: &Path) -> Result<(), InitdbError> {
         .metadata()
         .map_err(|error| InitdbError::io(path, error))?
         .len();
-    if len < DEFAULT_SEGMENT_SIZE {
-        file.set_len(DEFAULT_SEGMENT_SIZE)
+    if len < segment_size {
+        file.set_len(segment_size)
             .map_err(|error| InitdbError::io(path, error))?;
     }
-    file.sync_all()
-        .map_err(|error| InitdbError::io(path, error))?;
+    if sync {
+        file.sync_all()
+            .map_err(|error| InitdbError::io(path, error))?;
+    }
     set_mode(path, FILE_MODE).map_err(|error| InitdbError::io(path, error))
 }
 
 /// Returns the first segment's file name for the default segment size.
 pub fn first_segment_name() -> Result<String, InitdbError> {
-    let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE)?;
+    first_segment_name_for(DEFAULT_SEGMENT_SIZE)
+}
+
+/// Returns the first segment's file name for `wal_segment_size`.
+pub fn first_segment_name_for(wal_segment_size: u64) -> Result<String, InitdbError> {
+    let naming = SegmentNaming::new(TimelineId::FIRST, wal_segment_size)?;
     Ok(naming.file_name(0))
 }

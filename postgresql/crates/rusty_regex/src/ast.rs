@@ -81,6 +81,8 @@ pub(crate) enum Ast {
     /// An atomic group: match the inner expression and never backtrack into
     /// it.
     Atomic(Box<Ast>),
+    /// `\X`: one extended grapheme cluster.
+    Grapheme,
     /// A backreference to a capture group.
     Backref(u32),
 }
@@ -219,14 +221,44 @@ impl CharClass {
     }
 }
 
-/// The character itself plus its simple case mappings.
+/// The character itself plus its simple case mappings and single-character
+/// full fold.
 fn case_variants(c: char) -> impl Iterator<Item = char> {
     std::iter::once(c)
         .chain(c.to_lowercase())
         .chain(c.to_uppercase())
+        .chain(fold_char(c))
+}
+
+/// Full case fold of a character when the fold is a single character.
+///
+/// Returns `None` for multi-character folds such as `ß` -> `ss`; those are not
+/// supported by single-character matching.
+pub(crate) fn fold_char(c: char) -> Option<char> {
+    match c {
+        // Full folds that are not the simple lowercase mapping.
+        '\u{017F}' => Some('s'),
+        '\u{03C2}' => Some('\u{03C3}'),
+        '\u{00B5}' => Some('\u{03BC}'),
+        _ => {
+            let mut lower = c.to_lowercase();
+            let first = lower.next()?;
+            if lower.next().is_none() {
+                Some(first)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Compare two characters for equality, folding case.
 pub(crate) fn case_eq(a: char, b: char) -> bool {
-    a == b || a.to_lowercase().eq(b.to_lowercase())
+    if a == b {
+        return true;
+    }
+    match (fold_char(a), fold_char(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a.to_lowercase().eq(b.to_lowercase()),
+    }
 }

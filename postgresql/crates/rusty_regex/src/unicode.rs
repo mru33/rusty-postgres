@@ -1,7 +1,9 @@
 //! Unicode property names and lookup over the generated tables.
 
 use crate::ast::PosixClass;
-use crate::unicode_data::{GENERAL_CATEGORIES, GENERAL_CATEGORY_RANGES, SCRIPT_RANGES, SCRIPTS};
+use crate::unicode_data::{
+    BLOCK_RANGES, BLOCKS, GENERAL_CATEGORIES, GENERAL_CATEGORY_RANGES, SCRIPT_RANGES, SCRIPTS,
+};
 
 /// A Unicode property usable inside `\p{...}`.
 #[derive(Debug, Clone, Copy)]
@@ -12,7 +14,9 @@ pub(crate) enum Property {
     /// A general-category group such as `L`, stored as its leading byte.
     CategoryGroup(u8),
     /// One script, stored as an index into `SCRIPTS`.
-    Script(u8),
+    Script(u16),
+    /// One block, stored as an index into `BLOCKS`.
+    Block(u16),
     /// A POSIX-style class that has a `char` predicate.
     Posix(PosixClass),
 }
@@ -29,10 +33,18 @@ impl Property {
             if key == "generalcategory" || key == "gc" {
                 return category(value);
             }
+            if key == "block" || key == "blk" {
+                return block_id(value).map(Self::Block);
+            }
             return None;
         }
         if let Some(category) = category(name) {
             return Some(category);
+        }
+        if let Some(rest) = name.strip_prefix("In")
+            && let Some(id) = block_id(rest)
+        {
+            return Some(Self::Block(id));
         }
         if let Some(id) = script_id(name) {
             return Some(Self::Script(id));
@@ -48,6 +60,7 @@ impl Property {
                 GENERAL_CATEGORIES[general_category(c) as usize].as_bytes()[0] == group
             }
             Self::Script(id) => script_of(c) == Some(id),
+            Self::Block(id) => block_of(c) == Some(id),
             Self::Posix(class) => class.matches(c),
         }
     }
@@ -134,12 +147,21 @@ fn category_id(normalized: &str) -> Option<u8> {
 }
 
 /// Resolve a script name.
-fn script_id(name: &str) -> Option<u8> {
+fn script_id(name: &str) -> Option<u16> {
     let normalized = normalize(name);
     SCRIPTS
         .iter()
         .position(|script| normalize(script) == normalized)
-        .map(|index| index as u8)
+        .map(|index| index as u16)
+}
+
+/// Resolve a block name.
+fn block_id(name: &str) -> Option<u16> {
+    let normalized = normalize(name);
+    BLOCKS
+        .iter()
+        .position(|block| normalize(block) == normalized)
+        .map(|index| index as u16)
 }
 
 /// Resolve POSIX-style property names.
@@ -164,7 +186,7 @@ fn posix(name: &str) -> Option<PosixClass> {
 }
 
 /// Binary-search a sorted range table.
-fn lookup(table: &[(u32, u32, u8)], code: u32) -> Option<u8> {
+fn lookup(table: &[(u32, u32, u16)], code: u32) -> Option<u16> {
     let index = table.partition_point(|&(start, _, _)| start <= code);
     if index == 0 {
         return None;
@@ -175,15 +197,32 @@ fn lookup(table: &[(u32, u32, u8)], code: u32) -> Option<u8> {
 
 /// General category of a character as an index into `GENERAL_CATEGORIES`.
 pub(crate) fn general_category(c: char) -> u8 {
-    lookup(GENERAL_CATEGORY_RANGES, c as u32).unwrap_or_else(|| {
-        GENERAL_CATEGORIES
-            .iter()
-            .position(|name| *name == "Cn")
-            .unwrap_or(0) as u8
-    })
+    lookup(GENERAL_CATEGORY_RANGES, c as u32)
+        .map(|id| id as u8)
+        .unwrap_or_else(|| {
+            GENERAL_CATEGORIES
+                .iter()
+                .position(|name| *name == "Cn")
+                .unwrap_or(0) as u8
+        })
+}
+
+/// Whether a character is a combining mark (`M*` general categories).
+pub(crate) fn is_mark(c: char) -> bool {
+    GENERAL_CATEGORIES[general_category(c) as usize].starts_with('M')
+}
+
+/// Whether a character is a control character (`Cc`).
+pub(crate) fn is_control(c: char) -> bool {
+    GENERAL_CATEGORIES[general_category(c) as usize] == "Cc"
 }
 
 /// Script of a character as an index into `SCRIPTS`, when covered.
-pub(crate) fn script_of(c: char) -> Option<u8> {
+pub(crate) fn script_of(c: char) -> Option<u16> {
     lookup(SCRIPT_RANGES, c as u32)
+}
+
+/// Block of a character as an index into `BLOCKS`, when covered.
+pub(crate) fn block_of(c: char) -> Option<u16> {
+    lookup(BLOCK_RANGES, c as u32)
 }

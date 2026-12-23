@@ -62,8 +62,10 @@ mod function;
 mod messages;
 mod pg_error;
 mod startup;
+mod startup_machine;
 #[cfg(test)]
 mod tests;
+mod tracer;
 mod util;
 mod value;
 
@@ -77,4 +79,6 @@ pub use function::*;
 pub use messages::*;
 pub use pg_error::*;
 pub use startup::*;
+pub use startup_machine::*;
+pub use tracer::*;
 pub use value::*;

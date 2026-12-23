@@ -41,6 +41,11 @@ impl JsonPath {
         Parser::new(input).parse_path()
     }
 
+    /// Builds a path from an evaluation mode and steps.
+    pub fn from_steps(mode: JsonPathMode, steps: Vec<JsonPathStep>) -> Self {
+        Self { mode, steps }
+    }
+
     /// Returns the declared evaluation mode.
     pub const fn mode(&self) -> JsonPathMode {
         self.mode

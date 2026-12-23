@@ -37,11 +37,11 @@ struct LazyDfa<'a> {
     cache: HashMap<StateKey, usize>,
 }
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn assertion_holds(
+pub(crate) fn assertion_holds(
     kind: AssertKind,
     at_start: bool,
     prev_word: bool,
@@ -93,6 +93,7 @@ impl<'a> LazyDfa<'a> {
                 Inst::Char { .. }
                 | Inst::Assert { .. }
                 | Inst::Backref { .. }
+                | Inst::Grapheme { .. }
                 | Inst::Look { .. }
                 | Inst::LookEnd
                 | Inst::AtomicEnter { .. }
@@ -178,6 +179,7 @@ impl<'a> LazyDfa<'a> {
                 }
                 Inst::Match => matched = true,
                 Inst::Backref { .. }
+                | Inst::Grapheme { .. }
                 | Inst::Look { .. }
                 | Inst::LookEnd
                 | Inst::AtomicEnter { .. }
@@ -249,6 +251,7 @@ pub(crate) fn is_match(program: &Program, haystack: &[char], max_states: usize) 
         matches!(
             inst,
             Inst::Backref { .. }
+                | Inst::Grapheme { .. }
                 | Inst::Look { .. }
                 | Inst::LookEnd
                 | Inst::AtomicEnter { .. }

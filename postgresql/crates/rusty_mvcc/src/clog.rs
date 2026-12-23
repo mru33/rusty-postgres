@@ -234,7 +234,7 @@ impl Clog {
     }
 
     /// Installs a hook used instead of `fsync` by [`Clog::checkpoint`].
-    pub fn set_sync_hook(&mut self, hook: Option<SyncHook>) {
+    pub fn set_sync_hook(&self, hook: Option<SyncHook>) {
         crate::lock(&self.buffer).set_sync_hook(hook);
     }
 
@@ -267,7 +267,7 @@ impl Clog {
     /// Returns [`MvccError::InvalidXid`] when `xid` is below the truncation
     /// floor.
     pub fn set_status(
-        &mut self,
+        &self,
         xid: TransactionId,
         status: TransactionStatus,
     ) -> Result<(), MvccError> {
@@ -290,7 +290,7 @@ impl Clog {
     ///
     /// Returns [`MvccError::Io`] when a write or sync fails and
     /// [`MvccError::Corrupt`] when internal bookkeeping is inconsistent.
-    pub fn checkpoint(&mut self) -> Result<(), MvccError> {
+    pub fn checkpoint(&self) -> Result<(), MvccError> {
         crate::lock(&self.buffer).checkpoint()
     }
 
@@ -300,7 +300,7 @@ impl Clog {
     /// # Errors
     ///
     /// Returns the same errors as [`Clog::checkpoint`].
-    pub fn flush(&mut self, lsn: u64) -> Result<(), MvccError> {
+    pub fn flush(&self, lsn: u64) -> Result<(), MvccError> {
         crate::lock(&self.buffer).flush(lsn)
     }
 
@@ -322,7 +322,7 @@ impl Clog {
     ///
     /// Returns [`MvccError::Unsupported`] while any buffer page is pinned and
     /// [`MvccError::Io`] when a segment file cannot be removed.
-    pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
+    pub fn truncate(&self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = page_of(before.as_u32());
         crate::lock(&self.buffer).truncate(keep_page)
     }
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn statuses_roundtrip_in_memory() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         let statuses = [
             TransactionStatus::Committed,
             TransactionStatus::Aborted,
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn statuses_survive_buffer_eviction() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         let mut expected = Vec::new();
         for page in 0..40u32 {
             let xid = xid(page * CLOG_XACTS_PER_PAGE + 7);
@@ -414,6 +414,35 @@ mod tests {
             assert_eq!(clog.get_status(xid), status);
         }
         assert!(clog.stats().evictions > 0);
+    }
+
+    #[test]
+    fn sync_hook_runs_under_concurrency() {
+        let dir = TempDir::new("clog_concurrent_hook");
+        let clog = Clog::open(dir.path()).unwrap();
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&syncs);
+        clog.set_sync_hook(Some(Box::new(move |_file| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })));
+        let clog = Arc::new(clog);
+        let mut joins = Vec::new();
+        for thread in 0..8u32 {
+            let clog = Arc::clone(&clog);
+            joins.push(std::thread::spawn(move || {
+                for index in 0..50u32 {
+                    let xid = xid(thread * 1000 + index);
+                    clog.set_status(xid, TransactionStatus::Committed).unwrap();
+                    assert_eq!(clog.get_status(xid), TransactionStatus::Committed);
+                }
+                clog.checkpoint().unwrap();
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert!(syncs.load(Ordering::SeqCst) > 0);
     }
 
     #[test]
@@ -456,7 +485,7 @@ mod tests {
 
     #[test]
     fn statuses_share_a_byte_without_interference() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         let base = 400;
         clog.set_status(xid(base), TransactionStatus::Committed)
             .unwrap();
@@ -524,7 +553,7 @@ mod tests {
     fn persistence_across_reopen() {
         let dir = TempDir::new("clog_reopen");
         {
-            let mut clog = Clog::open(dir.path()).unwrap();
+            let clog = Clog::open(dir.path()).unwrap();
             clog.set_status(xid(5), TransactionStatus::Committed)
                 .unwrap();
             clog.set_status(xid(6), TransactionStatus::Aborted).unwrap();
@@ -547,7 +576,7 @@ mod tests {
     fn uncheckpointed_changes_are_lost() {
         let dir = TempDir::new("clog_crash");
         {
-            let mut clog = Clog::open(dir.path()).unwrap();
+            let clog = Clog::open(dir.path()).unwrap();
             clog.set_status(xid(5), TransactionStatus::Committed)
                 .unwrap();
             assert_eq!(clog.dirty_pages(), 1);
@@ -562,7 +591,7 @@ mod tests {
         let dir = TempDir::new("clog_hook");
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let mut clog = Clog::open(dir.path()).unwrap();
+        let clog = Clog::open(dir.path()).unwrap();
         clog.set_sync_hook(Some(Box::new(move |_file| {
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -584,7 +613,7 @@ mod tests {
     #[test]
     fn sync_hook_failure_keeps_pages_dirty() {
         let dir = TempDir::new("clog_hook_fail");
-        let mut clog = Clog::open(dir.path()).unwrap();
+        let clog = Clog::open(dir.path()).unwrap();
         clog.set_sync_hook(Some(Box::new(|_file| {
             Err(StorageError::Io(std::io::Error::other("sync failed")))
         })));
@@ -603,7 +632,7 @@ mod tests {
     #[test]
     fn truncate_discards_old_pages_and_segments() {
         let dir = TempDir::new("clog_truncate");
-        let mut clog = Clog::open(dir.path()).unwrap();
+        let clog = Clog::open(dir.path()).unwrap();
         clog.set_status(xid(5), TransactionStatus::Committed)
             .unwrap();
         clog.set_status(xid(1_048_576), TransactionStatus::Aborted)
@@ -630,7 +659,7 @@ mod tests {
     fn truncation_floor_survives_reopen() {
         let dir = TempDir::new("clog_floor");
         {
-            let mut clog = Clog::open(dir.path()).unwrap();
+            let clog = Clog::open(dir.path()).unwrap();
             clog.set_status(xid(5), TransactionStatus::Committed)
                 .unwrap();
             clog.checkpoint().unwrap();
@@ -644,7 +673,7 @@ mod tests {
 
     #[test]
     fn truncate_is_idempotent_and_monotonic() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         clog.set_status(xid(5), TransactionStatus::Committed)
             .unwrap();
         assert_eq!(clog.truncate(xid(CLOG_XACTS_PER_PAGE)).unwrap(), 1);
@@ -655,7 +684,7 @@ mod tests {
     #[test]
     fn checkpoint_without_changes_is_a_noop() {
         let dir = TempDir::new("clog_noop");
-        let mut clog = Clog::open(dir.path()).unwrap();
+        let clog = Clog::open(dir.path()).unwrap();
         clog.checkpoint().unwrap();
         assert_eq!(clog.syncs(), 0);
         assert_eq!(clog.writes(), 0);
@@ -664,7 +693,7 @@ mod tests {
 
     #[test]
     fn in_memory_checkpoint_clears_dirty_pages() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         clog.set_status(xid(1), TransactionStatus::Committed)
             .unwrap();
         assert_eq!(clog.dirty_pages(), 1);
@@ -676,7 +705,7 @@ mod tests {
     #[test]
     fn segment_files_use_slru_naming() {
         let dir = TempDir::new("clog_names");
-        let mut clog = Clog::open(dir.path()).unwrap();
+        let clog = Clog::open(dir.path()).unwrap();
         clog.set_status(xid(1_048_576), TransactionStatus::Committed)
             .unwrap();
         clog.checkpoint().unwrap();

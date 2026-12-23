@@ -1,6 +1,6 @@
 //! Password- and key-derivation functions: PBKDF2 (RFC 2898) and HKDF (RFC 5869).
 
-use crate::{CryptoError, hmac_sha256, hmac_sha384, hmac_sha512};
+use crate::{CryptoError, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512};
 
 /// PBKDF2-HMAC-SHA-256.
 ///
@@ -20,6 +20,38 @@ pub fn pbkdf2_hmac_sha256(
     iterations: u32,
     dk_len: usize,
 ) -> Result<Vec<u8>, CryptoError> {
+    pbkdf2(password, salt, iterations, dk_len, 32, |key, data| {
+        hmac_sha256(key, data).to_vec()
+    })
+}
+
+/// PBKDF2-HMAC-SHA-1.
+///
+/// **Legacy:** SHA-1 is not collision resistant. Provided for compatibility
+/// with legacy password databases and protocols.
+///
+/// Derives `dk_len` bytes from `password` and `salt` using `iterations` rounds.
+/// Returns [`CryptoError::InvalidInput`] when `iterations` is zero or `dk_len`
+/// exceeds the RFC 2898 maximum of `(2^32 - 1) * 20` bytes.
+pub fn pbkdf2_hmac_sha1(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    pbkdf2(password, salt, iterations, dk_len, 20, |key, data| {
+        hmac_sha1(key, data).to_vec()
+    })
+}
+
+fn pbkdf2(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+    hash_len: usize,
+    mac: impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
     if iterations == 0 {
         return Err(CryptoError::InvalidInput(
             "PBKDF2 iteration count must be positive".into(),
@@ -30,7 +62,7 @@ pub fn pbkdf2_hmac_sha256(
             "PBKDF2 derived key length must be positive".into(),
         ));
     }
-    if dk_len > (u32::MAX as usize) * 32 {
+    if dk_len > (u32::MAX as usize).saturating_mul(hash_len) {
         return Err(CryptoError::InvalidInput(
             "PBKDF2 derived key length exceeds the RFC 2898 maximum".into(),
         ));
@@ -38,20 +70,23 @@ pub fn pbkdf2_hmac_sha256(
 
     let mut out = Vec::with_capacity(dk_len);
     let mut block_index: u32 = 1;
+    let mut t = vec![0u8; hash_len];
     while out.len() < dk_len {
         let mut message = Vec::with_capacity(salt.len() + 4);
         message.extend_from_slice(salt);
         message.extend_from_slice(&block_index.to_be_bytes());
-        let mut u = hmac_sha256(password, &message);
-        let mut t = u;
+        let mut u = mac(password, &message);
+        t.copy_from_slice(&u);
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
+            u = mac(password, &u);
             for (t_byte, u_byte) in t.iter_mut().zip(u.iter()) {
                 *t_byte ^= u_byte;
             }
         }
         out.extend_from_slice(&t);
-        block_index += 1;
+        block_index = block_index
+            .checked_add(1)
+            .ok_or_else(|| CryptoError::InvalidInput("PBKDF2 length overflow".into()))?;
     }
     out.truncate(dk_len);
     Ok(out)

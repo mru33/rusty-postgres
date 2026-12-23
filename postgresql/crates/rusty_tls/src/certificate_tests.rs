@@ -2,9 +2,10 @@
 
 use super::*;
 use crate::test_support::{
-    CLIENT_AUTH, CertificateOptions, ExtraExtensions, KeyUsageBits, NOW_2025, SERVER_AUTH,
-    TIME_2020, TIME_2021, TIME_2029, TIME_2030, TestKey, UNKNOWN_EXTENSION_OID, build_ca,
-    build_certificate, build_certificate_with, build_crl, build_leaf, name_constraints_value, pem,
+    CLIENT_AUTH, CertificateOptions, CrlOptions, ExtraExtensions, KeyUsageBits, NOW_2025,
+    SERVER_AUTH, TIME_2020, TIME_2021, TIME_2029, TIME_2030, TestKey, UNKNOWN_EXTENSION_OID,
+    build_ca, build_certificate, build_certificate_with, build_crl, build_leaf,
+    distinguished_name_multi, name_constraints_value, name_constraints_value_full, pem,
 };
 
 fn ca_text(key: TestKey, common_name: &str) -> String {
@@ -721,7 +722,15 @@ fn revoked_serial_is_rejected() {
         ..leaf_extensions()
     };
     let leaf = build_leaf_with(server, ca, "Test CA", "localhost", &extra);
-    let crl = build_crl("Test CA", &[serial]);
+    let crl = build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[serial],
+    });
     assert!(matches!(
         verify_server_certificate_with_crl(
             &[leaf],
@@ -746,7 +755,15 @@ fn unrevoked_serial_is_accepted() {
     };
     let leaf = build_leaf_with(server, ca, "Test CA", "localhost", &extra);
     let other: &[u8] = &[9];
-    let crl = build_crl("Test CA", &[other]);
+    let crl = build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[other],
+    });
     verify_server_certificate_with_crl(
         &[leaf],
         &pem("CERTIFICATE", &ca_der).into_bytes(),
@@ -755,4 +772,698 @@ fn unrevoked_serial_is_accepted() {
         Some(&crl),
     )
     .expect("serial is not revoked");
+}
+
+const POLICY_A: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x01];
+const POLICY_B: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02];
+const ANY_POLICY: &[u8] = &[0x55, 0x1d, 0x20, 0x00];
+
+fn leaf_with_serial(server: TestKey, ca: TestKey, serial: &[u8]) -> Vec<u8> {
+    let extra = ExtraExtensions {
+        serial: Some(serial),
+        ..leaf_extensions()
+    };
+    build_leaf_with(server, ca, "Test CA", "localhost", &extra)
+}
+
+fn verify_with_crl(leaf: &[u8], ca_der: &[u8], crl: &[u8]) -> Result<Certificate, TlsError> {
+    verify_server_certificate_with_crl(
+        &[leaf.to_vec()],
+        &pem("CERTIFICATE", ca_der).into_bytes(),
+        "localhost",
+        NOW_2025,
+        Some(crl),
+    )
+}
+
+#[test]
+fn bad_crl_signature_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let crl = build_crl(&CrlOptions {
+        issuer: TestKey::ed25519(9),
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[&[7]],
+    });
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crl),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn stale_crl_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let crl = build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2021),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[],
+    });
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crl),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn crl_from_the_future_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let crl = build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2029,
+        next_update: Some(TIME_2030),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[],
+    });
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crl),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn crl_issuer_mismatch_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let crl = build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Other CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(1),
+        delta_crl_indicator: None,
+        serials: &[],
+    });
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crl),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+fn base_crl(ca: TestKey, number: u32) -> Vec<u8> {
+    build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(number),
+        delta_crl_indicator: None,
+        serials: &[],
+    })
+}
+
+fn delta_crl(ca: TestKey, base: u32, serial: &[u8]) -> Vec<u8> {
+    build_crl(&CrlOptions {
+        issuer: ca,
+        issuer_cn: "Test CA",
+        this_update: TIME_2020,
+        next_update: Some(TIME_2030),
+        crl_number: Some(base + 1),
+        delta_crl_indicator: Some(base),
+        serials: &[serial],
+    })
+}
+
+#[test]
+fn delta_crl_revokes_serial() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let mut crls = base_crl(ca, 5);
+    crls.extend_from_slice(&delta_crl(ca, 5, &[7]));
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crls),
+        Err(TlsError::Alert(44))
+    ));
+}
+
+#[test]
+fn delta_crl_without_base_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let crls = delta_crl(ca, 5, &[7]);
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crls),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn delta_crl_with_wrong_base_number_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = leaf_with_serial(server, ca, &[7]);
+    let mut crls = base_crl(ca, 5);
+    crls.extend_from_slice(&delta_crl(ca, 4, &[7]));
+    assert!(matches!(
+        verify_with_crl(&leaf, &ca_der, &crls),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+fn intermediate(
+    key: TestKey,
+    issuer: TestKey,
+    issuer_cn: &str,
+    extra: &ExtraExtensions<'_>,
+) -> Vec<u8> {
+    build_certificate_with(
+        key,
+        issuer,
+        &CertificateOptions::new("Intermediate CA", issuer_cn),
+        extra,
+    )
+}
+
+#[test]
+fn aki_ski_selects_correct_issuer() {
+    let root = TestKey::ed25519(1);
+    let first = TestKey::ed25519(2);
+    let second = TestKey::ed25519(3);
+    let server = TestKey::ed25519(4);
+    let root_der = build_ca(root, "Root CA");
+    let first_der = intermediate(
+        first,
+        root,
+        "Root CA",
+        &ExtraExtensions {
+            subject_key_identifier: Some(&[1]),
+            ..ca_extensions(None, true)
+        },
+    );
+    let second_der = intermediate(
+        second,
+        root,
+        "Root CA",
+        &ExtraExtensions {
+            subject_key_identifier: Some(&[2]),
+            ..ca_extensions(None, true)
+        },
+    );
+    let leaf_extra = ExtraExtensions {
+        authority_key_identifier: Some(&[2]),
+        ..leaf_extensions()
+    };
+    let leaf = build_leaf_with(server, second, "Intermediate CA", "localhost", &leaf_extra);
+    verify(
+        &[leaf, first_der, second_der],
+        &pem("CERTIFICATE", &root_der),
+        "localhost",
+        NOW_2025,
+    )
+    .expect("AKI selects the second intermediate");
+}
+
+#[test]
+fn aki_ski_mismatch_is_rejected() {
+    let root = TestKey::ed25519(1);
+    let first = TestKey::ed25519(2);
+    let second = TestKey::ed25519(3);
+    let server = TestKey::ed25519(4);
+    let root_der = build_ca(root, "Root CA");
+    let first_der = intermediate(
+        first,
+        root,
+        "Root CA",
+        &ExtraExtensions {
+            subject_key_identifier: Some(&[1]),
+            ..ca_extensions(None, true)
+        },
+    );
+    let second_der = intermediate(
+        second,
+        root,
+        "Root CA",
+        &ExtraExtensions {
+            subject_key_identifier: Some(&[2]),
+            ..ca_extensions(None, true)
+        },
+    );
+    let leaf_extra = ExtraExtensions {
+        authority_key_identifier: Some(&[9]),
+        ..leaf_extensions()
+    };
+    let leaf = build_leaf_with(server, second, "Intermediate CA", "localhost", &leaf_extra);
+    assert!(matches!(
+        verify(
+            &[leaf, first_der, second_der],
+            &pem("CERTIFICATE", &root_der),
+            "localhost",
+            NOW_2025
+        ),
+        Err(TlsError::Alert(48))
+    ));
+}
+
+#[test]
+fn multiple_issuer_candidates_are_tried() {
+    let root = TestKey::ed25519(1);
+    let first = TestKey::ed25519(2);
+    let second = TestKey::ed25519(3);
+    let server = TestKey::ed25519(4);
+    let root_der = build_ca(root, "Root CA");
+    let first_der = intermediate(first, root, "Root CA", &ca_extensions(None, true));
+    let second_der = intermediate(second, root, "Root CA", &ca_extensions(None, true));
+    let leaf = build_leaf(server, second, "Intermediate CA", "localhost");
+    verify(
+        &[leaf, first_der, second_der],
+        &pem("CERTIFICATE", &root_der),
+        "localhost",
+        NOW_2025,
+    )
+    .expect("the correct issuer is found after a signature failure");
+}
+
+fn certificate_policies(leaf: &[u8], ca_der: &[u8]) -> Result<Vec<String>, TlsError> {
+    verify_server_certificate_policies(
+        &[leaf.to_vec()],
+        &pem("CERTIFICATE", ca_der).into_bytes(),
+        "localhost",
+        NOW_2025,
+        None,
+    )
+}
+
+#[test]
+fn certificate_policies_are_returned() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_A]),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_A]),
+            ..leaf_extensions()
+        },
+    );
+    let policies = certificate_policies(&leaf, &ca_der).expect("policies");
+    assert!(policies.contains(&oid_to_string(POLICY_A).expect("oid")));
+}
+
+#[test]
+fn require_explicit_policy_rejects_any_policy() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            policy_constraints: Some((Some(0), None)),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            certificate_policies: Some(&[ANY_POLICY]),
+            ..leaf_extensions()
+        },
+    );
+    assert!(certificate_policies(&leaf, &ca_der).is_err());
+}
+
+#[test]
+fn require_explicit_policy_accepts_explicit_policy() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            policy_constraints: Some((Some(0), None)),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_A]),
+            ..leaf_extensions()
+        },
+    );
+    let policies = certificate_policies(&leaf, &ca_der).expect("explicit policy");
+    assert!(policies.contains(&oid_to_string(POLICY_A).expect("oid")));
+}
+
+#[test]
+fn inhibit_any_policy_rejects_wildcard_only_chain() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_A]),
+            inhibit_any_policy: Some(0),
+            policy_constraints: Some((Some(0), None)),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_B, ANY_POLICY]),
+            ..leaf_extensions()
+        },
+    );
+    assert!(certificate_policies(&leaf, &ca_der).is_err());
+}
+
+#[test]
+fn policy_mapping_is_applied() {
+    let ca = TestKey::ed25519(1);
+    let intermediate_key = TestKey::ed25519(2);
+    let server = TestKey::ed25519(3);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_A]),
+            ..ExtraExtensions::default()
+        },
+    );
+    let mappings: [(&[u8], &[u8]); 1] = [(POLICY_A, POLICY_B)];
+    let intermediate_der = build_certificate_with(
+        intermediate_key,
+        ca,
+        &CertificateOptions::new("Intermediate CA", "Test CA"),
+        &ExtraExtensions {
+            policy_mappings: Some(&mappings),
+            ..ca_extensions(None, true)
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        intermediate_key,
+        "Intermediate CA",
+        "localhost",
+        &ExtraExtensions {
+            certificate_policies: Some(&[POLICY_B]),
+            ..leaf_extensions()
+        },
+    );
+    let policies = verify_server_certificate_policies(
+        &[leaf, intermediate_der],
+        &pem("CERTIFICATE", &ca_der).into_bytes(),
+        "localhost",
+        NOW_2025,
+        None,
+    )
+    .expect("mapped policy");
+    assert!(policies.contains(&oid_to_string(POLICY_B).expect("oid")));
+}
+
+#[test]
+fn name_constraints_apply_to_intermediates() {
+    let ca = TestKey::ed25519(1);
+    let intermediate_key = TestKey::ed25519(2);
+    let server = TestKey::ed25519(3);
+    let constraints = name_constraints_value(&["example.com"], &[], &[], &[]);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            name_constraints: Some(&constraints),
+            ..ExtraExtensions::default()
+        },
+    );
+    let names = ["bad.test"];
+    let intermediate_der = build_certificate_with(
+        intermediate_key,
+        ca,
+        &CertificateOptions {
+            subject_cn: "Intermediate CA",
+            issuer_cn: "Test CA",
+            not_before: TIME_2020,
+            not_after: TIME_2030,
+            san: Some(&names),
+            critical_extension_oid: None,
+        },
+        &ca_extensions(None, true),
+    );
+    let leaf = build_leaf(
+        server,
+        intermediate_key,
+        "Intermediate CA",
+        "db.example.com",
+    );
+    assert!(matches!(
+        verify(
+            &[leaf, intermediate_der],
+            &pem("CERTIFICATE", &ca_der),
+            "db.example.com",
+            NOW_2025
+        ),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn directory_name_constraint_is_a_prefix() {
+    let ca = TestKey::ed25519(1);
+    let intermediate_key = TestKey::ed25519(2);
+    let server = TestKey::ed25519(3);
+    let constraint = distinguished_name_multi(&["example"]);
+    let constraints =
+        name_constraints_value_full(&[], &[], &[], &[], &[], &[], &[], &[], &[&constraint], &[]);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            name_constraints: Some(&constraints),
+            ..ExtraExtensions::default()
+        },
+    );
+    let intermediate_der = build_certificate_with(
+        intermediate_key,
+        ca,
+        &CertificateOptions::new("Intermediate CA", "Test CA"),
+        &ExtraExtensions {
+            subject_cns: Some(&["example", "Intermediate"]),
+            issuer_cns: Some(&["Test CA"]),
+            ..ca_extensions(None, true)
+        },
+    );
+    let directory = distinguished_name_multi(&["example", "Child"]);
+    let leaf = build_certificate_with(
+        server,
+        intermediate_key,
+        &CertificateOptions {
+            subject_cn: "Server",
+            issuer_cn: "Intermediate CA",
+            not_before: TIME_2020,
+            not_after: TIME_2030,
+            san: Some(&["localhost"]),
+            critical_extension_oid: None,
+        },
+        &ExtraExtensions {
+            subject_cns: Some(&["example", "Server"]),
+            issuer_cns: Some(&["example", "Intermediate"]),
+            san_directory_names: &[&directory],
+            ..leaf_extensions()
+        },
+    );
+    verify(
+        &[leaf, intermediate_der],
+        &pem("CERTIFICATE", &ca_der),
+        "localhost",
+        NOW_2025,
+    )
+    .expect("directory name is within the permitted prefix");
+}
+
+#[test]
+fn excluded_directory_name_constraint_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let constraint = distinguished_name_multi(&["example"]);
+    let constraints =
+        name_constraints_value_full(&[], &[], &[], &[], &[], &[], &[], &[], &[], &[&constraint]);
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            name_constraints: Some(&constraints),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_certificate_with(
+        server,
+        ca,
+        &CertificateOptions {
+            subject_cn: "Server",
+            issuer_cn: "Test CA",
+            not_before: TIME_2020,
+            not_after: TIME_2030,
+            san: Some(&["localhost"]),
+            critical_extension_oid: None,
+        },
+        &ExtraExtensions {
+            subject_cns: Some(&["example", "Server"]),
+            ..leaf_extensions()
+        },
+    );
+    assert!(matches!(
+        verify(&[leaf], &pem("CERTIFICATE", &ca_der), "localhost", NOW_2025),
+        Err(TlsError::Alert(42))
+    ));
+}
+
+#[test]
+fn email_name_constraint_is_enforced() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let constraints = name_constraints_value_full(
+        &[],
+        &[],
+        &[],
+        &[],
+        &["example.com"],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+    );
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            name_constraints: Some(&constraints),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            san_emails: &["user@example.com"],
+            ..leaf_extensions()
+        },
+    );
+    verify(&[leaf], &pem("CERTIFICATE", &ca_der), "localhost", NOW_2025)
+        .expect("email within permitted domain");
+}
+
+#[test]
+fn uri_name_constraint_is_enforced() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let constraints = name_constraints_value_full(
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &["example.com"],
+        &[],
+        &[],
+        &[],
+    );
+    let ca_der = build_ca_with(
+        ca,
+        "Test CA",
+        &ExtraExtensions {
+            name_constraints: Some(&constraints),
+            ..ExtraExtensions::default()
+        },
+    );
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            san_uris: &["https://db.example.com/path"],
+            ..leaf_extensions()
+        },
+    );
+    verify(&[leaf], &pem("CERTIFICATE", &ca_der), "localhost", NOW_2025)
+        .expect("URI host within permitted domain");
+}
+
+#[test]
+fn empty_subject_with_critical_san_is_accepted() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = build_leaf_with(
+        server,
+        ca,
+        "Test CA",
+        "localhost",
+        &ExtraExtensions {
+            empty_subject: true,
+            san_critical: true,
+            ..leaf_extensions()
+        },
+    );
+    verify(&[leaf], &pem("CERTIFICATE", &ca_der), "localhost", NOW_2025)
+        .expect("empty subject with critical SAN");
+}
+
+#[test]
+fn empty_subject_without_san_is_rejected() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf = build_certificate_with(
+        server,
+        ca,
+        &CertificateOptions::new("unused", "Test CA"),
+        &ExtraExtensions {
+            empty_subject: true,
+            ..leaf_extensions()
+        },
+    );
+    assert!(matches!(
+        verify(&[leaf], &pem("CERTIFICATE", &ca_der), "localhost", NOW_2025),
+        Err(TlsError::Alert(42))
+    ));
 }

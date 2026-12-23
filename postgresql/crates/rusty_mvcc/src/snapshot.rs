@@ -13,6 +13,8 @@
 //! set. [`Snapshot::xid_in_progress`] then resolves subxids transitively
 //! through the [`SubtransStore`].
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use crate::error::MvccError;
@@ -240,6 +242,172 @@ impl Snapshot {
     pub fn takes_effect_after(&self, cid: CommandId) -> bool {
         cid >= self.curcid
     }
+
+    /// Returns the `pg_snapshot` text form `xmin:xmax:xip1,xip2,...`.
+    #[must_use]
+    pub fn to_pg_snapshot(&self) -> String {
+        PgSnapshot::from(self).to_string()
+    }
+
+    /// Parses a `pg_snapshot` text form.
+    ///
+    /// The command id is reset to [`CommandId::FIRST`] because it is not part
+    /// of the text format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError`] when the text is malformed or the xip list is not
+    /// strictly ascending inside `[xmin, xmax)`.
+    pub fn from_pg_snapshot(text: &str) -> Result<Self, MvccError> {
+        Ok(PgSnapshot::parse(text)?.to_snapshot(CommandId::FIRST))
+    }
+}
+
+/// The text representation of a snapshot (`pg_snapshot`).
+///
+/// The format is `xmin:xmax:xip1,xip2,...`; the xip list may be empty, and its
+/// entries must be strictly ascending and lie inside `[xmin, xmax)` using
+/// wraparound-aware comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgSnapshot {
+    xmin: TransactionId,
+    xmax: TransactionId,
+    xip: Vec<TransactionId>,
+}
+
+impl PgSnapshot {
+    /// Validates and creates a text snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Corrupt`] when the bounds or xip ordering are
+    /// invalid and [`MvccError::InvalidXid`] for a special xip entry.
+    pub fn new(
+        xmin: TransactionId,
+        xmax: TransactionId,
+        xip: Vec<TransactionId>,
+    ) -> Result<Self, MvccError> {
+        if xmax.is_older_than(xmin) {
+            return Err(MvccError::Corrupt("pg_snapshot xmax precedes xmin".into()));
+        }
+        let mut previous: Option<TransactionId> = None;
+        for &entry in &xip {
+            if !entry.is_normal() {
+                return Err(MvccError::InvalidXid(entry));
+            }
+            if entry.is_older_than(xmin) || !entry.is_older_than(xmax) {
+                return Err(MvccError::Corrupt(format!(
+                    "pg_snapshot xip entry {entry} is outside [xmin={xmin}, xmax={xmax})"
+                )));
+            }
+            if let Some(prev) = previous
+                && !prev.is_older_than(entry)
+            {
+                return Err(MvccError::Corrupt(
+                    "pg_snapshot xip entries are not strictly ascending".into(),
+                ));
+            }
+            previous = Some(entry);
+        }
+        Ok(Self { xmin, xmax, xip })
+    }
+
+    /// Parses the text form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Corrupt`] for malformed text and the validation
+    /// errors of [`PgSnapshot::new`].
+    pub fn parse(text: &str) -> Result<Self, MvccError> {
+        let text = text.trim();
+        let mut parts = text.split(':');
+        let xmin = parts
+            .next()
+            .ok_or_else(|| MvccError::Corrupt("pg_snapshot is missing xmin".into()))?;
+        let xmax = parts
+            .next()
+            .ok_or_else(|| MvccError::Corrupt("pg_snapshot is missing xmax".into()))?;
+        let xip = parts
+            .next()
+            .ok_or_else(|| MvccError::Corrupt("pg_snapshot is missing the xip list".into()))?;
+        if parts.next().is_some() {
+            return Err(MvccError::Corrupt(
+                "pg_snapshot has too many colon-separated fields".into(),
+            ));
+        }
+        let xmin = parse_component(xmin, "xmin")?;
+        let xmax = parse_component(xmax, "xmax")?;
+        let xip = if xip.trim().is_empty() {
+            Vec::new()
+        } else {
+            xip.split(',')
+                .map(|entry| parse_component(entry, "xip entry"))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Self::new(xmin, xmax, xip)
+    }
+
+    /// Returns the lower bound.
+    #[must_use]
+    pub fn xmin(&self) -> TransactionId {
+        self.xmin
+    }
+
+    /// Returns the upper bound.
+    #[must_use]
+    pub fn xmax(&self) -> TransactionId {
+        self.xmax
+    }
+
+    /// Returns the in-progress ids.
+    #[must_use]
+    pub fn xip(&self) -> &[TransactionId] {
+        &self.xip
+    }
+
+    /// Converts to a [`Snapshot`] with the given command id.
+    #[must_use]
+    pub fn to_snapshot(&self, curcid: CommandId) -> Snapshot {
+        Snapshot::new(self.xmin, self.xmax, self.xip.clone(), curcid)
+    }
+}
+
+fn parse_component(text: &str, name: &str) -> Result<TransactionId, MvccError> {
+    text.trim()
+        .parse::<u32>()
+        .map(TransactionId::from_u32)
+        .map_err(|_| MvccError::Corrupt(format!("invalid {name} in pg_snapshot")))
+}
+
+impl FromStr for PgSnapshot {
+    type Err = MvccError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for PgSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:", self.xmin, self.xmax)?;
+        for (index, xid) in self.xip.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{xid}")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<&Snapshot> for PgSnapshot {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            xmin: snapshot.xmin,
+            xmax: snapshot.xmax,
+            xip: snapshot.xip.clone(),
+        }
+    }
 }
 
 /// Builder for [`Snapshot`]s.
@@ -427,7 +595,8 @@ impl Default for SnapshotBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
+    use super::{MAX_SUBXIDS, PgSnapshot, Snapshot, SnapshotBuilder, TransactionTable};
+    use crate::error::MvccError;
     use crate::subtrans::SubtransStore;
     use crate::xid::{CommandId, TransactionId};
     use std::sync::{Arc, Mutex};
@@ -517,6 +686,84 @@ mod tests {
     }
 
     #[test]
+    fn pg_snapshot_roundtrips() {
+        let snap = snapshot(10, 20, &[12, 15], 3);
+        let text = snap.to_pg_snapshot();
+        assert_eq!(text, "10:20:12,15");
+        let parsed = Snapshot::from_pg_snapshot(&text).unwrap();
+        assert_eq!(parsed.xmin(), snap.xmin());
+        assert_eq!(parsed.xmax(), snap.xmax());
+        assert_eq!(parsed.xip(), snap.xip());
+        assert_eq!(parsed.curcid(), CommandId::FIRST);
+    }
+
+    #[test]
+    fn pg_snapshot_accepts_empty_xip() {
+        let parsed = PgSnapshot::parse("10:20:").unwrap();
+        assert_eq!(parsed.to_string(), "10:20:");
+        assert!(parsed.xip().is_empty());
+        assert_eq!(parsed.xmin(), xid(10));
+        assert_eq!(parsed.xmax(), xid(20));
+        assert_eq!(
+            parsed.to_snapshot(CommandId::from_u32(2)).curcid(),
+            CommandId::from_u32(2)
+        );
+    }
+
+    #[test]
+    fn pg_snapshot_rejects_descending_or_duplicate_xip() {
+        for text in ["10:20:15,12", "10:20:12,12", "10:20:18,12,15"] {
+            assert!(
+                matches!(PgSnapshot::parse(text), Err(MvccError::Corrupt(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg_snapshot_rejects_out_of_bounds() {
+        for text in ["10:20:9", "10:20:20", "20:10:"] {
+            assert!(PgSnapshot::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn pg_snapshot_rejects_malformed_text() {
+        for text in [
+            "",
+            "10",
+            "10:20",
+            "a:20:",
+            "10:b:",
+            "10:20:1,,2",
+            "10:20:1:2",
+            "10:20:x",
+        ] {
+            assert!(PgSnapshot::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn pg_snapshot_is_wraparound_safe() {
+        let xmin = TransactionId::from_u32(u32::MAX - 2);
+        let xmax = TransactionId::from_u32(5);
+        let xip = vec![
+            TransactionId::from_u32(u32::MAX),
+            TransactionId::from_u32(4),
+        ];
+        let parsed = PgSnapshot::new(xmin, xmax, xip).unwrap();
+        assert_eq!(PgSnapshot::parse(&parsed.to_string()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn pg_snapshot_rejects_special_xip() {
+        assert!(matches!(
+            PgSnapshot::parse("10:20:2"),
+            Err(MvccError::InvalidXid(_))
+        ));
+    }
+
+    #[test]
     fn builder_sorts_and_deduplicates_xip() {
         let mut builder = SnapshotBuilder::new()
             .with_bounds(xid(10), xid(20))
@@ -541,7 +788,7 @@ mod tests {
 
     #[test]
     fn builder_compresses_to_top_level_parents() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         for child in 10..200 {
             store.set_parent(xid(child), xid(5)).unwrap();
         }
@@ -565,7 +812,7 @@ mod tests {
 
     #[test]
     fn snapshot_resolves_recent_subxids_from_the_cache() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         store.set_parent(xid(10), xid(5)).unwrap();
         store.set_parent(xid(11), xid(5)).unwrap();
         let store = Arc::new(Mutex::new(store));

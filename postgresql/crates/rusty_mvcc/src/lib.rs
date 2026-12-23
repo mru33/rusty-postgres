@@ -13,6 +13,10 @@
 //!   transaction-table view used to build them.
 //! * [`snapshot_registry`] - a registry of live snapshots for the vacuum
 //!   horizon.
+//! * [`ssi`] - serializable isolation foundations: predicate locks,
+//!   rw-antidependencies and dangerous structures.
+//! * [`introspect`] - `pg_locks`, `pg_stat_ssi` and `pg_multixact` row
+//!   providers and psql-aligned text renderers.
 //! * [`clog`] - the commit log (`pg_xact`), an in-memory page cache with
 //!   file-backed persistence through [`rusty_storage`] relation files.
 //! * [`commit_ts`] - persisted commit and abort timestamps per transaction.
@@ -83,10 +87,13 @@
 pub mod clog;
 pub mod commit_ts;
 pub mod error;
+pub mod exports;
+pub mod introspect;
 pub mod manager;
 pub mod multixact;
 pub mod snapshot;
 pub mod snapshot_registry;
+pub mod ssi;
 pub mod subtrans;
 pub mod tuple;
 pub mod twophase;
@@ -105,10 +112,22 @@ pub use clog::{
 };
 pub use commit_ts::{CommitTimestamp, CommitTimestampStore};
 pub use error::MvccError;
+pub use exports::{ExportedHandle, ExportedSnapshots, IsolationLevel};
+pub use introspect::{
+    MultiXactRow, PgLockRow, PgStatSsiRow, pg_locks_view_sql, pg_multixact_view_sql,
+    pg_stat_ssi_view_sql, render_multixact_rows, render_multixact_table, render_pg_locks_rows,
+    render_pg_locks_table, render_pg_stat_ssi_rows, render_pg_stat_ssi_table, render_psql_table,
+};
 pub use manager::{TransactionHandle, TransactionManager};
 pub use multixact::{MultiXactId, MultiXactMember, MultiXactStatus, MultiXactStore};
-pub use snapshot::{MAX_SNAPSHOT_XIP, MAX_SUBXIDS, Snapshot, SnapshotBuilder, TransactionTable};
+pub use snapshot::{
+    MAX_SNAPSHOT_XIP, MAX_SUBXIDS, PgSnapshot, Snapshot, SnapshotBuilder, TransactionTable,
+};
 pub use snapshot_registry::{SnapshotGuard, SnapshotRegistry, SnapshotStats};
+pub use ssi::{
+    ConflictGraph, DangerousStructure, LockMode, LockTag, PageOrTuple, PredicateLock,
+    PredicateLocks, SerializationFailure, SireadLock, SsiStats,
+};
 pub use subtrans::{SUBXID_CACHE_CAPACITY, SubtransStore, SubxidCache};
 pub use tuple::{HeapTupleHeader, InfoMask, Visibility};
 pub use twophase::{PreparedTransaction, TwoPhaseStore};
@@ -125,4 +144,41 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Locks `mutex`, recovering the data if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::{
+        Clog, CommitTimestampStore, ExportedSnapshots, MultiXactStore, Snapshot, SnapshotRegistry,
+        SubtransStore, SyncHook, TransactionManager, TwoPhaseStore, XidGen,
+    };
+
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+
+    #[test]
+    fn shared_types_are_send_and_sync() {
+        assert_send::<Clog>();
+        assert_sync::<Clog>();
+        assert_send::<SubtransStore>();
+        assert_sync::<SubtransStore>();
+        assert_send::<CommitTimestampStore>();
+        assert_sync::<CommitTimestampStore>();
+        assert_send::<MultiXactStore>();
+        assert_sync::<MultiXactStore>();
+        assert_send::<TwoPhaseStore>();
+        assert_sync::<TwoPhaseStore>();
+        assert_send::<ExportedSnapshots>();
+        assert_sync::<ExportedSnapshots>();
+        assert_send::<TransactionManager>();
+        assert_sync::<TransactionManager>();
+        assert_send::<SnapshotRegistry>();
+        assert_sync::<SnapshotRegistry>();
+        assert_send::<Snapshot>();
+        assert_sync::<Snapshot>();
+        assert_send::<XidGen>();
+        assert_sync::<XidGen>();
+        assert_send::<SyncHook>();
+        assert_sync::<SyncHook>();
+    }
 }

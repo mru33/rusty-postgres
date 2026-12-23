@@ -23,6 +23,9 @@ pub enum MvccError {
     SubXidOverflow,
     /// A prepared transaction with this GID already exists (SQLSTATE 42710).
     DuplicateGid(String),
+    /// The operation is not allowed in the transaction's current state
+    /// (SQLSTATE 25001).
+    InvalidTransactionState(String),
     /// The requested operation is recognised but not supported.
     Unsupported(String),
 }
@@ -40,6 +43,9 @@ impl fmt::Display for MvccError {
                     f,
                     "prepared transaction \"{gid}\" already exists (SQLSTATE 42710)"
                 )
+            }
+            Self::InvalidTransactionState(message) => {
+                write!(f, "invalid transaction state: {message} (SQLSTATE 25001)")
             }
             Self::Unsupported(message) => write!(f, "unsupported MVCC operation: {message}"),
         }

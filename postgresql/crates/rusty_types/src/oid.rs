@@ -169,6 +169,36 @@ pub const OID_INET: u32 = 869;
 /// `macaddr`.
 pub const OID_MACADDR: u32 = 829;
 
+/// `macaddr8`.
+pub const OID_MACADDR8: u32 = 774;
+
+/// `point`.
+pub const OID_POINT: u32 = 600;
+
+/// `lseg`.
+pub const OID_LSEG: u32 = 601;
+
+/// `path`.
+pub const OID_PATH: u32 = 602;
+
+/// `box`.
+pub const OID_BOX: u32 = 603;
+
+/// `polygon`.
+pub const OID_POLYGON: u32 = 604;
+
+/// `line`.
+pub const OID_LINE: u32 = 628;
+
+/// `circle`.
+pub const OID_CIRCLE: u32 = 718;
+
+/// `bit`.
+pub const OID_BIT: u32 = 1560;
+
+/// `varbit`.
+pub const OID_VARBIT: u32 = 1562;
+
 /// `json[]`.
 pub const OID_JSON_ARRAY: u32 = 199;
 

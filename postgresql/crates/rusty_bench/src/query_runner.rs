@@ -48,8 +48,40 @@ pub struct QueryMeasurement {
     pub rows: usize,
     /// FNV-1a hash of the text rows.
     pub hash: u64,
+    /// Whether the query succeeded, failed or timed out.
+    pub status: QueryStatus,
+    /// SQLSTATE reported by the server, when available.
+    pub sqlstate: Option<String>,
     /// Error message, including a timeout marker.
     pub error: Option<String>,
+}
+
+/// The status of one query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QueryStatus {
+    /// The query completed successfully.
+    Ok,
+    /// The server or client returned an error.
+    Error,
+    /// The per-query timeout expired.
+    Timeout,
+}
+
+impl QueryStatus {
+    /// The lowercase name used in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+impl std::fmt::Display for QueryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl QueryMeasurement {
@@ -217,6 +249,8 @@ impl QuerySetReport {
                     .map(|query| {
                         vec![
                             query.name.clone(),
+                            query.status.to_string(),
+                            query.sqlstate.clone().unwrap_or_default(),
                             format_fixed(query.latency_ms(), 3),
                             query.rows.to_string(),
                             query.hash.to_string(),
@@ -224,7 +258,10 @@ impl QuerySetReport {
                         ]
                     })
                     .collect();
-                render_csv(&["query", "ms", "rows", "hash", "error"], &rows)
+                render_csv(
+                    &["query", "status", "sqlstate", "ms", "rows", "hash", "error"],
+                    &rows,
+                )
             }
         }
     }
@@ -321,6 +358,11 @@ fn run_json(run: &ServerQueryRun) -> Json {
                 ("ms".to_owned(), Json::f64(query.latency_ms(), 3)),
                 ("rows".to_owned(), Json::u64(query.rows as u64)),
                 ("hash".to_owned(), Json::u64(query.hash)),
+                ("status".to_owned(), Json::string(query.status.as_str())),
+                (
+                    "sqlstate".to_owned(),
+                    query.sqlstate.clone().map_or(Json::Null, Json::String),
+                ),
                 (
                     "error".to_owned(),
                     query.error.clone().map_or(Json::Null, Json::String),
@@ -444,6 +486,8 @@ fn execute_query(dsn: &Dsn, name: &str, sql: &str, timeout: Duration) -> QueryMe
                 latency_us: 0,
                 rows: 0,
                 hash: 0,
+                status: QueryStatus::Error,
+                sqlstate: error.sqlstate().map(str::to_owned),
                 error: Some(error.to_string()),
             };
         }
@@ -477,6 +521,8 @@ fn execute_query(dsn: &Dsn, name: &str, sql: &str, timeout: Duration) -> QueryMe
                         latency_us,
                         rows,
                         hash,
+                        status: QueryStatus::Ok,
+                        sqlstate: None,
                         error: None,
                     }
                 }
@@ -485,6 +531,8 @@ fn execute_query(dsn: &Dsn, name: &str, sql: &str, timeout: Duration) -> QueryMe
                     latency_us,
                     rows: 0,
                     hash: 0,
+                    status: QueryStatus::Error,
+                    sqlstate: error.sqlstate().map(str::to_owned),
                     error: Some(error.to_string()),
                 },
             }
@@ -494,10 +542,12 @@ fn execute_query(dsn: &Dsn, name: &str, sql: &str, timeout: Duration) -> QueryMe
                 "query timed out after {} ms",
                 format_fixed(timeout.as_secs_f64() * 1000.0, 3)
             );
+            let mut sqlstate = None;
             // Give the cancel request a bounded chance to unblock the worker.
             if let Ok((result, _)) = receiver.recv_timeout(Duration::from_secs(2)) {
                 let _ = handle.join();
                 if let Err(error) = result {
+                    sqlstate = error.sqlstate().map(str::to_owned);
                     message.push_str(&format!("; server: {error}"));
                 }
             }
@@ -506,6 +556,8 @@ fn execute_query(dsn: &Dsn, name: &str, sql: &str, timeout: Duration) -> QueryMe
                 latency_us: u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX),
                 rows: 0,
                 hash: 0,
+                status: QueryStatus::Timeout,
+                sqlstate,
                 error: Some(message),
             }
         }
@@ -704,6 +756,8 @@ mod tests {
             latency_us,
             rows,
             hash,
+            status: QueryStatus::Ok,
+            sqlstate: None,
             error: None,
         }
     }
@@ -769,6 +823,8 @@ mod tests {
     fn comparison_treats_error_differences_as_mismatches() {
         let first = run(vec![measurement("a", 100, 1, 1)]);
         let mut failed = measurement("a", 100, 0, 0);
+        failed.status = QueryStatus::Error;
+        failed.sqlstate = Some("57014".to_owned());
         failed.error = Some("ERROR 57014: canceled".to_owned());
         let second = run(vec![failed]);
         let comparison = compare_runs(&first, &second);
@@ -873,6 +929,10 @@ mod tests {
             primary: run(vec![measurement("c1", 250, 1, 9)]),
             comparison: None,
         };
-        assert!(plain.render_csv().starts_with("query,ms,rows,hash,error"));
+        assert!(
+            plain
+                .render_csv()
+                .starts_with("query,status,sqlstate,ms,rows,hash,error")
+        );
     }
 }

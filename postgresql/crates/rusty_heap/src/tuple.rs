@@ -26,6 +26,7 @@
 //! decoding.
 
 use rusty_mvcc::{CommandId, HeapTupleHeader, InfoMask, TransactionId};
+use rusty_storage::crc32c;
 use rusty_types::Datum;
 use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::numeric::Numeric;
@@ -58,6 +59,18 @@ pub const COMPRESSED_LENGTH_FLAG: u32 = 1 << 30;
 pub const LENGTH_MASK: u32 = !(EXTERNAL_LENGTH_FLAG | COMPRESSED_LENGTH_FLAG);
 /// Size of the pointer stored for an out-of-line value.
 pub const EXTERNAL_POINTER_SIZE: usize = 16;
+/// Mask of hint bits stored in the tuple flags byte.
+pub const TUPLE_HINT_MASK: u8 = 0x0F;
+/// Flag bit marking a tuple whose attributes carry CRC32C checksums.
+pub const TUPLE_FLAG_ATTRIBUTE_CHECKSUMS: u8 = 0x10;
+/// Hint: `xmin` was known committed when scanned.
+pub const HINT_XMIN_COMMITTED: u8 = 0x01;
+/// Hint: `xmin` was known aborted when scanned.
+pub const HINT_XMIN_ABORTED: u8 = 0x02;
+/// Hint: `xmax` was known committed when scanned.
+pub const HINT_XMAX_COMMITTED: u8 = 0x04;
+/// Hint: `xmax` was known aborted when scanned.
+pub const HINT_XMAX_ABORTED: u8 = 0x08;
 
 const MAGIC_OFFSET: usize = 0;
 const VERSION_OFFSET: usize = 2;
@@ -397,11 +410,9 @@ fn validate_fixed(bytes: &[u8]) -> Result<u16, HeapError> {
             bytes[VERSION_OFFSET]
         )));
     }
-    if bytes[FLAGS_OFFSET] != 0 {
-        return Err(corrupt(format!(
-            "unknown tuple flags {:#04x}",
-            bytes[FLAGS_OFFSET]
-        )));
+    let flags = bytes[FLAGS_OFFSET];
+    if flags & !(TUPLE_HINT_MASK | TUPLE_FLAG_ATTRIBUTE_CHECKSUMS) != 0 {
+        return Err(corrupt(format!("unknown tuple flags {flags:#04x}")));
     }
     let total = read_u32(bytes, TOTAL_LEN_OFFSET)? as usize;
     if total > MAX_TUPLE_SIZE {
@@ -447,6 +458,25 @@ pub fn encode_tuple_external(
     threshold: usize,
     toast: &mut dyn ToastWriter,
 ) -> Result<Vec<u8>, HeapError> {
+    encode_tuple_with_checksums(header, values, threshold, toast, false)
+}
+
+/// Encodes a tuple like [`encode_tuple_external`], optionally appending a
+/// CRC32C checksum to every non-null attribute.
+///
+/// A checksummed tuple is marked in its flags byte; decoders verify the
+/// checksums automatically, so the format stays transparent.
+///
+/// # Errors
+///
+/// Returns the same errors as [`encode_tuple_external`].
+pub fn encode_tuple_with_checksums(
+    header: &HeapTupleHeader,
+    values: &[Datum],
+    threshold: usize,
+    toast: &mut dyn ToastWriter,
+    attribute_checksums: bool,
+) -> Result<Vec<u8>, HeapError> {
     if values.len() > MAX_ATTRIBUTES {
         return Err(HeapError::TooLarge);
     }
@@ -478,6 +508,11 @@ pub fn encode_tuple_external(
         if payload.len() > MAX_TUPLE_SIZE {
             return Err(HeapError::TooLarge);
         }
+        let attribute_checksum = if attribute_checksums {
+            Some(crc32c(&payload))
+        } else {
+            None
+        };
         let compressed = toast.maybe_compress(index, type_oid, &payload)?;
         let (chosen, compression) = match compressed {
             Some((compressed, compression)) if compressed.len() < payload.len() => {
@@ -509,6 +544,9 @@ pub fn encode_tuple_external(
             descriptors.push((type_oid, flag | len));
             value_bytes.extend_from_slice(&chosen);
         }
+        if let Some(checksum) = attribute_checksum {
+            value_bytes.extend_from_slice(&checksum.to_le_bytes());
+        }
         let aligned = align_up(value_bytes.len()).ok_or(HeapError::TooLarge)?;
         value_bytes.resize(aligned, 0);
     }
@@ -522,7 +560,11 @@ pub fn encode_tuple_external(
     let mut bytes = vec![0u8; values_start];
     bytes[MAGIC_OFFSET..MAGIC_OFFSET + 2].copy_from_slice(&TUPLE_MAGIC.to_le_bytes());
     bytes[VERSION_OFFSET] = TUPLE_VERSION;
-    bytes[FLAGS_OFFSET] = 0;
+    bytes[FLAGS_OFFSET] = if attribute_checksums {
+        TUPLE_FLAG_ATTRIBUTE_CHECKSUMS
+    } else {
+        0
+    };
     bytes[TOTAL_LEN_OFFSET..TOTAL_LEN_OFFSET + 4].copy_from_slice(
         &u32::try_from(total)
             .map_err(|_| HeapError::TooLarge)?
@@ -561,6 +603,47 @@ pub fn overwrite_header(bytes: &mut [u8], header: &HeapTupleHeader) -> Result<()
     // Hint bits are in-memory only: the on-disk info mask is one byte.
     bytes[INFOMASK_OFFSET] = (header.infomask().bits() & !header.hints().bits()) as u8;
     Ok(())
+}
+
+/// Returns the hint bits stored in a tuple's flags byte.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short.
+pub fn hint_bits(bytes: &[u8]) -> Result<u8, HeapError> {
+    let flags = *bytes
+        .get(FLAGS_OFFSET)
+        .ok_or_else(|| corrupt("cannot read hints from a truncated tuple"))?;
+    Ok(flags & TUPLE_HINT_MASK)
+}
+
+/// Sets hint bits in a tuple's flags byte, keeping other flags intact.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short or `bits` contains
+/// a bit outside [`TUPLE_HINT_MASK`].
+pub fn set_hint_bits(bytes: &mut [u8], bits: u8) -> Result<(), HeapError> {
+    if bits & !TUPLE_HINT_MASK != 0 {
+        return Err(corrupt(format!("invalid hint bits {bits:#04x}")));
+    }
+    let flags = bytes
+        .get_mut(FLAGS_OFFSET)
+        .ok_or_else(|| corrupt("cannot set hints on a truncated tuple"))?;
+    *flags = (*flags & !TUPLE_HINT_MASK) | bits;
+    Ok(())
+}
+
+/// Returns the raw flags byte of an encoded tuple.
+///
+/// # Errors
+///
+/// Returns [`HeapError::Corrupt`] when `bytes` is too short.
+pub fn tuple_flags(bytes: &[u8]) -> Result<u8, HeapError> {
+    bytes
+        .get(FLAGS_OFFSET)
+        .copied()
+        .ok_or_else(|| corrupt("cannot read flags from a truncated tuple"))
 }
 
 /// Returns the forward link of an update chain.
@@ -687,8 +770,15 @@ pub fn decode_tuple_with(
             .get(position..end)
             .ok_or_else(|| corrupt("attribute payload runs past the end of the tuple"))?;
         position = end;
+        let stored_checksum = if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+            let checksum = read_u32(bytes, position)?;
+            position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
+            Some(checksum)
+        } else {
+            None
+        };
 
-        if external {
+        let value = if external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt(format!(
                     "external attribute pointer has {length} bytes, expected {EXTERNAL_POINTER_SIZE}"
@@ -704,16 +794,20 @@ pub fn decode_tuple_with(
             if fetched.len() != total_len as usize {
                 return Err(corrupt("toast reader returned the wrong number of bytes"));
             }
-            let value = compression.decompress(&fetched)?;
-            values.push(decode_datum(type_oid, &value)?);
+            compression.decompress(&fetched)?
+        } else if compressed {
+            Compression::Lz4.decompress(payload)?
         } else {
-            let value = if compressed {
-                Compression::Lz4.decompress(payload)?
-            } else {
-                payload.to_vec()
-            };
-            values.push(decode_datum(type_oid, &value)?);
+            payload.to_vec()
+        };
+        if let Some(expected) = stored_checksum
+            && crc32c(&value) != expected
+        {
+            return Err(corrupt(format!(
+                "attribute {index} checksum mismatch: stored {expected:#010X}"
+            )));
         }
+        values.push(decode_datum(type_oid, &value)?);
     }
     Ok((header, values))
 }
@@ -781,6 +875,9 @@ pub fn tuple_sizes(bytes: &[u8]) -> Result<TupleSizes, HeapError> {
             return Err(corrupt("attribute payload runs past the end of the tuple"));
         }
         position = end;
+        if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+            position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
+        }
         if is_external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt("external attribute pointer has the wrong size"));
@@ -850,6 +947,9 @@ pub fn external_ids(bytes: &[u8]) -> Result<Vec<u64>, HeapError> {
             return Err(corrupt("attribute payload runs past the end of the tuple"));
         }
         position = end;
+        if bytes[FLAGS_OFFSET] & TUPLE_FLAG_ATTRIBUTE_CHECKSUMS != 0 {
+            position = position.checked_add(4).ok_or(HeapError::TooLarge)?;
+        }
         if is_external {
             if length != EXTERNAL_POINTER_SIZE {
                 return Err(corrupt("external attribute pointer has the wrong size"));

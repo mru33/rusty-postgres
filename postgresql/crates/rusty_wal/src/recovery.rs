@@ -508,4 +508,22 @@ mod tests {
         assert!(err.is_corrupt(), "{err}");
         assert!(naming(1024).path(dir.path(), 0).exists());
     }
+
+    #[test]
+    fn scan_uses_lz4_codec() {
+        use crate::compression::Lz4Codec;
+
+        static LZ4: Lz4Codec = Lz4Codec;
+        let dir = TempDir::new("recovery_lz4");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(1024).with_codec(&LZ4)).unwrap();
+        let payload = b"lz4 recovery payload ".repeat(40);
+        writer.append(1, 1, 0, &payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let index = scan_directory_with_codec(dir.path(), &naming(1024), &LZ4).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.records()[0].payload, payload);
+    }
 }

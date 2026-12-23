@@ -48,6 +48,8 @@ impl Runtime {
             outer_bindings: outer,
             cancel: self.config.cancel.clone(),
             metrics: None,
+            cte_cache: Rc::new(RefCell::new(HashMap::new())),
+            working_table: None,
         };
         let mut node = compiler.compile_plan(plan)?;
         let mut rows = Vec::new();

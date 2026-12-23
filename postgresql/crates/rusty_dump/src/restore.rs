@@ -7,7 +7,7 @@ use rusty_client::Client;
 
 use crate::DumpError;
 use crate::archive::{Archive, ArchiveEntry, DataBlock, EntryKind, Record, Section};
-use crate::emit::{self, entry_selected_in, qualified_matches, schema_matches};
+use crate::emit::{self, entry_selected_filtered, qualified_matches, qualified_selected_full};
 use crate::quote::{quote_ident, quote_literal};
 
 /// What a restore should include.
@@ -17,6 +17,18 @@ pub struct RestoreSettings {
     pub tables: Vec<String>,
     /// Restrict to these schemas.
     pub schemas: Vec<String>,
+    /// Exclude these tables.
+    pub exclude_tables: Vec<String>,
+    /// Exclude data for these tables.
+    pub exclude_table_data: Vec<String>,
+    /// Exclude these schemas.
+    pub exclude_schemas: Vec<String>,
+    /// Restrict to the TOC ids selected by `--use-list`.
+    pub use_list: Option<std::collections::BTreeSet<u32>>,
+    /// Filter-file rules.
+    pub filter_rules: Vec<crate::filter::FilterRule>,
+    /// Database name used by database-qualified filter rules.
+    pub database: String,
     /// Restrict to these restore sections.
     pub sections: Vec<Section>,
     /// Emit schema objects only.
@@ -33,6 +45,16 @@ pub struct RestoreSettings {
     pub no_publications: bool,
     /// Leave out subscriptions.
     pub no_subscriptions: bool,
+    /// Leave out tablespace assignments.
+    pub no_tablespaces: bool,
+    /// Leave out table access method clauses.
+    pub no_table_access_method: bool,
+    /// Leave out security labels.
+    pub no_security_labels: bool,
+    /// Use a serializable, deferrable transaction for the restore.
+    pub serializable_deferrable: bool,
+    /// Skip data for tables whose creation failed.
+    pub no_data_for_failed_tables: bool,
     /// Stop at the first restore error instead of reporting all of them.
     pub exit_on_error: bool,
     /// Emit drop statements first.
@@ -66,7 +88,10 @@ pub fn restore_archive<W: Write>(
             write_drops(out, archive, settings)?;
         }
     }
-    for record in &archive.records {
+    for (index, record) in archive.records.iter().enumerate() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
         match record {
             Record::Entry(entry) => {
                 if entry_wanted(entry, settings) {
@@ -132,7 +157,10 @@ fn write_drops<W: Write>(
     archive: &Archive,
     settings: &RestoreSettings,
 ) -> Result<(), DumpError> {
-    for record in archive.records.iter().rev() {
+    for (index, record) in archive.records.iter().enumerate().rev() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
         let Record::Entry(entry) = record else {
             continue;
         };
@@ -165,6 +193,22 @@ fn write_data<W: Write>(out: &mut W, block: &DataBlock) -> Result<(), DumpError>
     Ok(())
 }
 
+/// The `BEGIN` statement used by a client restore.
+pub fn begin_statement(serializable_deferrable: bool) -> &'static str {
+    if serializable_deferrable {
+        "BEGIN ISOLATION LEVEL SERIALIZABLE DEFERRABLE"
+    } else {
+        "BEGIN"
+    }
+}
+
+fn record_wanted(id: usize, settings: &RestoreSettings) -> bool {
+    match &settings.use_list {
+        None => true,
+        Some(ids) => u32::try_from(id).is_ok_and(|id| ids.contains(&id)),
+    }
+}
+
 fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.no_owner && entry.kind == EntryKind::Owner {
         return false;
@@ -181,6 +225,15 @@ fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.no_subscriptions && entry.kind == EntryKind::Subscription {
         return false;
     }
+    if settings.no_security_labels && entry.kind == EntryKind::SecurityLabel {
+        return false;
+    }
+    if settings.no_tablespaces && is_tablespace_entry(entry) {
+        return false;
+    }
+    if settings.no_table_access_method && is_access_method_entry(entry) {
+        return false;
+    }
     if !settings.sections.is_empty() && !settings.sections.contains(&entry.section) {
         return false;
     }
@@ -190,7 +243,68 @@ fn entry_wanted(entry: &ArchiveEntry, settings: &RestoreSettings) -> bool {
     if settings.schema_only && entry.section == Section::Data {
         return false;
     }
-    entry_selected_in(entry, &settings.tables, &settings.schemas)
+    entry_selected_filtered(
+        entry,
+        &settings.tables,
+        &settings.schemas,
+        &settings.exclude_tables,
+        &settings.exclude_schemas,
+        &settings.filter_rules,
+        &settings.database,
+    )
+}
+
+fn is_tablespace_entry(entry: &ArchiveEntry) -> bool {
+    let sql = entry.sql.trim_start().to_ascii_uppercase();
+    sql.starts_with("CREATE TABLESPACE")
+        || sql.starts_with("ALTER TABLESPACE")
+        || sql.starts_with("DROP TABLESPACE")
+}
+
+fn is_access_method_entry(entry: &ArchiveEntry) -> bool {
+    let sql = entry.sql.trim_start().to_ascii_uppercase();
+    sql.starts_with("CREATE ACCESS METHOD")
+        || sql.starts_with("ALTER ACCESS METHOD")
+        || sql.starts_with("DROP ACCESS METHOD")
+}
+
+fn note_failed_table(entry: &ArchiveEntry, failed: &mut std::collections::BTreeSet<String>) {
+    if entry.kind == EntryKind::Table {
+        if let Some(table) = &entry.table {
+            failed.insert(table.clone());
+        }
+    }
+}
+
+fn data_allowed(
+    block: &DataBlock,
+    settings: &RestoreSettings,
+    failed: &std::collections::BTreeSet<String>,
+) -> bool {
+    if settings.no_data_for_failed_tables && failed.contains(&block.table) {
+        return false;
+    }
+    block_wanted(block, settings)
+}
+
+fn run_entry(
+    client: &mut Client,
+    entry: &ArchiveEntry,
+    strict: bool,
+    errors: &mut Vec<String>,
+    failed: &mut std::collections::BTreeSet<String>,
+) -> Result<(), DumpError> {
+    match client.simple_query(&entry.sql) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if strict {
+                return Err(error.into());
+            }
+            note_failed_table(entry, failed);
+            errors.push(error.to_string());
+            Ok(())
+        }
+    }
 }
 
 fn block_wanted(block: &DataBlock, settings: &RestoreSettings) -> bool {
@@ -200,8 +314,46 @@ fn block_wanted(block: &DataBlock, settings: &RestoreSettings) -> bool {
     if !settings.sections.is_empty() && !settings.sections.contains(&Section::Data) {
         return false;
     }
-    qualified_matches(&settings.tables, &block.table)
-        && schema_matches(&settings.schemas, &block.table)
+    if !qualified_selected_full(
+        &settings.tables,
+        &settings.schemas,
+        &settings.exclude_tables,
+        &settings.exclude_schemas,
+        &block.table,
+    ) {
+        return false;
+    }
+    if !settings.exclude_table_data.is_empty()
+        && qualified_matches(&settings.exclude_table_data, &block.table)
+    {
+        return false;
+    }
+    let parts = crate::filter::split_qualified(&block.table);
+    let schema = parts
+        .first()
+        .map(|part| part.trim_matches('"'))
+        .unwrap_or("");
+    let name = parts
+        .get(1)
+        .map(|part| part.trim_matches('"'))
+        .unwrap_or("");
+    for object in [
+        crate::filter::FilterObject::Schema,
+        crate::filter::FilterObject::Table,
+        crate::filter::FilterObject::TableData,
+    ] {
+        if crate::filter::rule_decision(
+            &settings.filter_rules,
+            object,
+            &settings.database,
+            schema,
+            name,
+        ) == Some(false)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Writes the archive's table of contents.
@@ -215,21 +367,26 @@ pub fn write_listing<W: Write>(out: &mut W, archive: &Archive) -> Result<(), Dum
     writeln!(out, "; Database: {}", archive.meta.database)?;
     writeln!(out, "; Encoding: {}", archive.meta.encoding)?;
     writeln!(out, ";")?;
+    let mut section: Option<Section> = None;
     for (index, record) in archive.records.iter().enumerate() {
-        match record {
-            Record::Entry(entry) => {
-                writeln!(out, "{}; {} {}", index + 1, entry.kind.name(), entry.name)?;
-            }
-            Record::Data(block) => {
-                writeln!(
-                    out,
-                    "{}; DATA {} ({} rows)",
-                    index + 1,
-                    block.table,
-                    block.rows
-                )?;
-            }
+        let (record_section, kind, name) = match record {
+            Record::Entry(entry) => (
+                entry.section,
+                entry.kind.name().to_owned(),
+                entry.name.clone(),
+            ),
+            Record::Data(block) => (
+                Section::Data,
+                "DATA".to_owned(),
+                format!("{} ({} rows)", block.table, block.rows),
+            ),
+        };
+        if section != Some(record_section) {
+            writeln!(out, ";")?;
+            writeln!(out, "; Section: {}", record_section.name())?;
+            section = Some(record_section);
         }
+        writeln!(out, "{}; 0 0 {kind} {name} -", index + 1)?;
     }
     Ok(())
 }
@@ -256,7 +413,7 @@ pub fn restore_through_client(
     }
     prepare_client(client)?;
     if settings.single_transaction {
-        client.simple_query("BEGIN")?;
+        client.simple_query(begin_statement(settings.serializable_deferrable))?;
     }
     let result = restore_archive_body(client, archive, settings);
     match result {
@@ -283,7 +440,10 @@ fn restore_archive_body(
     let strict = settings.exit_on_error || settings.single_transaction;
     let mut errors = Vec::new();
     if settings.clean {
-        for record in archive.records.iter().rev() {
+        for (index, record) in archive.records.iter().enumerate().rev() {
+            if !record_wanted(index + 1, settings) {
+                continue;
+            }
             let Record::Entry(entry) = record else {
                 continue;
             };
@@ -305,23 +465,22 @@ fn restore_archive_body(
             }
         }
     }
-    for record in &archive.records {
-        let result: Result<(), DumpError> = match record {
+    let mut failed = std::collections::BTreeSet::new();
+    for (index, record) in archive.records.iter().enumerate() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
+        match record {
             Record::Entry(entry) => {
                 if entry_wanted(entry, settings) {
-                    client
-                        .simple_query(&entry.sql)
-                        .map(|_| ())
-                        .map_err(DumpError::from)
-                } else {
-                    Ok(())
+                    run_entry(client, entry, strict, &mut errors, &mut failed)?;
                 }
             }
             Record::Data(block) => {
-                if !block_wanted(block, settings) {
+                if !data_allowed(block, settings, &failed) {
                     continue;
                 }
-                if block.sql.is_empty() {
+                let result: Result<(), DumpError> = if block.sql.is_empty() {
                     match std::str::from_utf8(&block.data) {
                         Ok(sql) => client
                             .simple_query(sql)
@@ -336,14 +495,14 @@ fn restore_archive_body(
                         .copy_in(&block.sql, &block.data)
                         .map(|_| ())
                         .map_err(DumpError::from)
+                };
+                if let Err(error) = result {
+                    if strict {
+                        return Err(error);
+                    }
+                    errors.push(error.to_string());
                 }
             }
-        };
-        if let Err(error) = result {
-            if strict {
-                return Err(error);
-            }
-            errors.push(error.to_string());
         }
     }
     if errors.is_empty() {
@@ -428,13 +587,16 @@ where
     let mut main = connect()?;
     prepare_client(&mut main)?;
     if settings.single_transaction {
-        main.simple_query("BEGIN")?;
+        main.simple_query(begin_statement(settings.serializable_deferrable))?;
     }
     let strict = settings.exit_on_error || settings.single_transaction;
     let mut errors = Vec::new();
 
     if settings.clean {
-        for record in archive.records.iter().rev() {
+        for (index, record) in archive.records.iter().enumerate().rev() {
+            if !record_wanted(index + 1, settings) {
+                continue;
+            }
             let Record::Entry(entry) = record else {
                 continue;
             };
@@ -452,21 +614,25 @@ where
         }
     }
 
-    for record in &archive.records {
+    let mut failed = std::collections::BTreeSet::new();
+    for (index, record) in archive.records.iter().enumerate() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
         if let Record::Entry(entry) = record {
             if entry.section == Section::PreData && entry_wanted(entry, settings) {
-                run_sql(&mut main, &entry.sql, strict, &mut errors)?;
+                run_entry(&mut main, entry, strict, &mut errors, &mut failed)?;
             }
         }
     }
 
     let mut data_blocks = Vec::new();
     let mut ordinal = 0u32;
-    for record in &archive.records {
+    for (index, record) in archive.records.iter().enumerate() {
         match record {
             Record::Data(block) => {
                 ordinal += 1;
-                if block_wanted(block, settings) {
+                if record_wanted(index + 1, settings) && data_allowed(block, settings, &failed) {
                     data_blocks.push((ordinal, block.clone()));
                 }
             }
@@ -515,14 +681,20 @@ where
         })?;
     }
 
-    for record in &archive.records {
+    for (index, record) in archive.records.iter().enumerate() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
         if let Record::Entry(entry) = record {
             if entry.section == Section::Data && entry_wanted(entry, settings) {
                 run_sql(&mut main, &entry.sql, strict, &mut errors)?;
             }
         }
     }
-    for record in &archive.records {
+    for (index, record) in archive.records.iter().enumerate() {
+        if !record_wanted(index + 1, settings) {
+            continue;
+        }
         if let Record::Entry(entry) = record {
             if entry.section == Section::PostData && entry_wanted(entry, settings) {
                 run_sql(&mut main, &entry.sql, strict, &mut errors)?;
@@ -716,6 +888,118 @@ mod tests {
         assert!(!sql.contains("CREATE TABLE"));
         assert!(sql.contains("COPY "));
         assert!(sql.contains("REFRESH MATERIALIZED VIEW \"public\".\"stats\";"));
+    }
+
+    #[test]
+    fn use_list_restores_selected_record_ids() {
+        let settings = RestoreSettings {
+            use_list: Some(std::collections::BTreeSet::from([1, 3])),
+            ..RestoreSettings::default()
+        };
+        let sql = rendered(&settings);
+        assert!(sql.contains("CREATE TABLE \"public\".\"users\""));
+        assert!(sql.contains("COPY \"public\".\"users\""));
+        assert!(!sql.contains("\"public\".\"orders\""));
+        assert!(!sql.contains("CREATE INDEX"));
+        assert!(!sql.contains("REFRESH MATERIALIZED VIEW"));
+    }
+
+    #[test]
+    fn list_output_roundtrips_through_parser() {
+        let mut out = Vec::new();
+        write_listing(&mut out, &archive()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut again = Vec::new();
+        write_listing(&mut again, &archive()).unwrap();
+        assert_eq!(text, String::from_utf8(again).unwrap());
+        let entries = crate::list::parse_list(&text).unwrap();
+        let ids = crate::list::selected_ids(&entries);
+        assert_eq!(ids, std::collections::BTreeSet::from([1, 2, 3, 4, 5, 6, 7]));
+        let pre = text.find("; Section: pre-data").unwrap();
+        let data = text.find("; Section: data").unwrap();
+        let post = text.find("; Section: post-data").unwrap();
+        assert!(pre < data);
+        assert!(data < post);
+    }
+
+    #[test]
+    fn tablespaces_access_methods_and_security_labels_can_be_filtered() {
+        let mut archive = archive();
+        for (kind, name, sql) in [
+            (
+                EntryKind::Other,
+                "fast",
+                "CREATE TABLESPACE fast LOCATION '/fast';\n",
+            ),
+            (
+                EntryKind::Other,
+                "am",
+                "CREATE ACCESS METHOD am TYPE TABLE HANDLER h;\n",
+            ),
+            (
+                EntryKind::SecurityLabel,
+                "label",
+                "SECURITY LABEL FOR selinux ON TABLE x IS 'y';\n",
+            ),
+        ] {
+            archive.records.push(Record::Entry(ArchiveEntry {
+                kind,
+                section: Section::PreData,
+                name: name.to_owned(),
+                sql: sql.to_owned(),
+                ..ArchiveEntry::default()
+            }));
+        }
+        let mut out = Vec::new();
+        restore_archive(
+            &mut out,
+            &archive,
+            &RestoreSettings {
+                no_tablespaces: true,
+                no_table_access_method: true,
+                no_security_labels: true,
+                ..RestoreSettings::default()
+            },
+        )
+        .unwrap();
+        let sql = String::from_utf8(out).unwrap();
+        assert!(!sql.contains("CREATE TABLESPACE"));
+        assert!(!sql.contains("CREATE ACCESS METHOD"));
+        assert!(!sql.contains("SECURITY LABEL"));
+    }
+
+    #[test]
+    fn failed_table_data_is_suppressed() {
+        let entry = ArchiveEntry {
+            kind: EntryKind::Table,
+            table: Some("\"public\".\"users\"".to_owned()),
+            ..ArchiveEntry::default()
+        };
+        let mut failed = std::collections::BTreeSet::new();
+        note_failed_table(&entry, &mut failed);
+        assert!(failed.contains("\"public\".\"users\""));
+
+        let block = DataBlock {
+            table: "\"public\".\"users\"".to_owned(),
+            sql: "COPY \"public\".\"users\" (\"id\") FROM stdin;\n".to_owned(),
+            rows: 1,
+            data: b"1\n".to_vec(),
+        };
+        let settings = RestoreSettings {
+            no_data_for_failed_tables: true,
+            ..RestoreSettings::default()
+        };
+        assert!(!data_allowed(&block, &settings, &failed));
+        assert!(data_allowed(&block, &RestoreSettings::default(), &failed));
+    }
+
+    #[test]
+    fn serializable_begin_is_deferrable() {
+        assert_eq!(begin_statement(false), "BEGIN");
+        assert_eq!(
+            begin_statement(true),
+            "BEGIN ISOLATION LEVEL SERIALIZABLE DEFERRABLE"
+        );
     }
 
     #[test]

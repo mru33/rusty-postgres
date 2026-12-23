@@ -1146,6 +1146,8 @@ pub(crate) fn compile(
                 outer_bindings: compiler.outer_bindings,
                 cancel: compiler.cancel.clone(),
                 metrics: compiler.metrics.clone(),
+                cte_cache: Rc::clone(&compiler.cte_cache),
+                working_table: compiler.working_table.clone(),
             };
             child.compile_plan(&node.input)?
         }

@@ -239,6 +239,57 @@ impl BenchmarkPoints {
     pub fn new(points: Vec<BenchmarkPoint>) -> Self {
         Self { points }
     }
+
+    /// Collects observations from any source implementing [`CostMetrics`],
+    /// such as an executor's measured row/page counters.
+    #[must_use]
+    pub fn from_metrics(metrics: &[&dyn CostMetrics]) -> Self {
+        Self {
+            points: metrics
+                .iter()
+                .map(|metric| BenchmarkPoint {
+                    seq_pages: metric.seq_pages(),
+                    random_pages: metric.random_pages(),
+                    tuples: metric.tuples(),
+                    measured_cost: metric.measured_cost(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A source of measured cost counters.
+///
+/// The server implements this for its executor statistics so
+/// [`BenchmarkPoints::from_metrics`] can turn real row/page counts into
+/// calibration input.
+pub trait CostMetrics {
+    /// Sequential pages read.
+    fn seq_pages(&self) -> f64;
+    /// Random pages read.
+    fn random_pages(&self) -> f64;
+    /// Tuples processed.
+    fn tuples(&self) -> f64;
+    /// Measured cost of the run.
+    fn measured_cost(&self) -> f64;
+}
+
+impl CostMetrics for BenchmarkPoint {
+    fn seq_pages(&self) -> f64 {
+        self.seq_pages
+    }
+
+    fn random_pages(&self) -> f64 {
+        self.random_pages
+    }
+
+    fn tuples(&self) -> f64 {
+        self.tuples
+    }
+
+    fn measured_cost(&self) -> f64 {
+        self.measured_cost
+    }
 }
 
 /// The planner's cost constants.
@@ -634,6 +685,106 @@ impl CostModel {
         self.random_page_cost = solution[1];
         self.cpu_tuple_cost = solution[2];
         true
+    }
+
+    /// Serializes the model as text.
+    ///
+    /// The format is one `key = value` per line, with `#` comments:
+    ///
+    /// ```text
+    /// # rusty_planner cost model
+    /// seq_page_cost = 1
+    /// random_page_cost = 4
+    /// cpu_tuple_cost = 0.01
+    /// cpu_operator_cost = 0.0025
+    /// cpu_index_tuple_cost = 0.005
+    /// parallel_setup_cost = 1000
+    /// parallel_tuple_cost = 0.1
+    /// min_parallel_table_scan_size = 1024
+    /// max_parallel_workers_per_gather = 2
+    /// enable_seqscan = true
+    /// enable_indexscan = true
+    /// enable_bitmapscan = true
+    /// enable_hashjoin = true
+    /// enable_mergejoin = true
+    /// enable_nestloop = true
+    /// ```
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!(
+            "# rusty_planner cost model\n\
+             seq_page_cost = {}\n\
+             random_page_cost = {}\n\
+             cpu_tuple_cost = {}\n\
+             cpu_operator_cost = {}\n\
+             cpu_index_tuple_cost = {}\n\
+             parallel_setup_cost = {}\n\
+             parallel_tuple_cost = {}\n\
+             min_parallel_table_scan_size = {}\n\
+             max_parallel_workers_per_gather = {}\n\
+             enable_seqscan = {}\n\
+             enable_indexscan = {}\n\
+             enable_bitmapscan = {}\n\
+             enable_hashjoin = {}\n\
+             enable_mergejoin = {}\n\
+             enable_nestloop = {}\n",
+            self.seq_page_cost,
+            self.random_page_cost,
+            self.cpu_tuple_cost,
+            self.cpu_operator_cost,
+            self.cpu_index_tuple_cost,
+            self.parallel_setup_cost,
+            self.parallel_tuple_cost,
+            self.min_parallel_table_scan_size,
+            self.max_parallel_workers_per_gather,
+            self.enable_seqscan,
+            self.enable_indexscan,
+            self.enable_bitmapscan,
+            self.enable_hashjoin,
+            self.enable_mergejoin,
+            self.enable_nestloop,
+        )
+    }
+
+    /// Parses a model from [`CostModel::to_text`] output.
+    ///
+    /// Unknown keys are ignored; a malformed numeric or boolean value returns
+    /// `None`. Missing keys keep their defaults.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut model = Self::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "seq_page_cost" => model.seq_page_cost = value.parse().ok()?,
+                "random_page_cost" => model.random_page_cost = value.parse().ok()?,
+                "cpu_tuple_cost" => model.cpu_tuple_cost = value.parse().ok()?,
+                "cpu_operator_cost" => model.cpu_operator_cost = value.parse().ok()?,
+                "cpu_index_tuple_cost" => model.cpu_index_tuple_cost = value.parse().ok()?,
+                "parallel_setup_cost" => model.parallel_setup_cost = value.parse().ok()?,
+                "parallel_tuple_cost" => model.parallel_tuple_cost = value.parse().ok()?,
+                "min_parallel_table_scan_size" => {
+                    model.min_parallel_table_scan_size = value.parse().ok()?;
+                }
+                "max_parallel_workers_per_gather" => {
+                    model.max_parallel_workers_per_gather = value.parse().ok()?;
+                }
+                "enable_seqscan" => model.enable_seqscan = value.parse().ok()?,
+                "enable_indexscan" => model.enable_indexscan = value.parse().ok()?,
+                "enable_bitmapscan" => model.enable_bitmapscan = value.parse().ok()?,
+                "enable_hashjoin" => model.enable_hashjoin = value.parse().ok()?,
+                "enable_mergejoin" => model.enable_mergejoin = value.parse().ok()?,
+                "enable_nestloop" => model.enable_nestloop = value.parse().ok()?,
+                _ => {}
+            }
+        }
+        Some(model)
     }
 
     /// Costs writing `rows` tuples into a relation.

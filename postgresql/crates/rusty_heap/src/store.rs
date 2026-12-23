@@ -13,11 +13,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusty_storage::{
-    BufferId, BufferPool, BufferStats, BufferTag, PAGE_SIZE, Page, RelationFile, StorageError,
-    crc32c,
+    BufferId, BufferPool, BufferStats, BufferTag, PAGE_SIZE, Page, PrefetchStats, RelationFile,
+    StorageError, crc32c,
 };
 
 use crate::error::HeapError;
@@ -202,6 +203,9 @@ pub struct PageStore {
     latches: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
     append_latch: Mutex<()>,
     compression: Mutex<PageCompression>,
+    prefetch_latch: Mutex<()>,
+    pins: AtomicUsize,
+    max_pins: AtomicUsize,
 }
 
 impl std::fmt::Debug for PageStore {
@@ -214,15 +218,24 @@ impl std::fmt::Debug for PageStore {
     }
 }
 
-/// Unpins a buffer when it goes out of scope.
+/// Unpins a buffer when it goes out of scope and tracks pin high-water marks.
 struct PinGuard<'a> {
-    pool: &'a BufferPool,
+    store: &'a PageStore,
     id: BufferId,
+}
+
+impl<'a> PinGuard<'a> {
+    fn new(store: &'a PageStore, id: BufferId) -> Self {
+        let pins = store.pins.fetch_add(1, Ordering::SeqCst) + 1;
+        store.max_pins.fetch_max(pins, Ordering::SeqCst);
+        Self { store, id }
+    }
 }
 
 impl Drop for PinGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.pool.unpin(self.id);
+        let _ = self.store.pool.unpin(self.id);
+        self.store.pins.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -254,6 +267,9 @@ impl PageStore {
             latches: Mutex::new(HashMap::new()),
             append_latch: Mutex::new(()),
             compression: Mutex::new(PageCompression::None),
+            prefetch_latch: Mutex::new(()),
+            pins: AtomicUsize::new(0),
+            max_pins: AtomicUsize::new(0),
         }
     }
 
@@ -304,10 +320,7 @@ impl PageStore {
             relation.read_block(tag.block, &mut page)?;
             logical_page(&page).map_err(|err| StorageError::Corrupt(err.to_string()))
         })?;
-        let pin = PinGuard {
-            pool: &self.pool,
-            id,
-        };
+        let pin = PinGuard::new(self, id);
         let page = self.pool.page(pin.id)?;
         drop(guard);
         Ok(page)
@@ -352,6 +365,71 @@ impl PageStore {
         Ok(stored_page_len(&stored))
     }
 
+    /// Reads `block` and prefetches up to `depth` following blocks.
+    ///
+    /// Returns the page and the number of prefetch hits observed by the
+    /// buffer pool. At most one explicit pin is held at a time and the pool
+    /// releases each prefetched page before loading the next.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError::Storage`] when the page or a prefetched page
+    /// cannot be read.
+    pub fn read_prefetched(&self, block: u32, depth: usize) -> Result<(Page, u64), HeapError> {
+        let _guard = lock(&self.prefetch_latch);
+        let remaining = self.nblocks()?.saturating_sub(u64::from(block) + 1);
+        let effective = usize::try_from(remaining.min(u64::try_from(depth).unwrap_or(u64::MAX)))
+            .unwrap_or(usize::MAX);
+        if effective == 0 {
+            return Ok((self.read(block)?, 0));
+        }
+        let previous = self.pool.prefetch_depth();
+        self.pool.set_prefetch_depth(effective);
+        let page = match self.read(block) {
+            Ok(page) => page,
+            Err(err) => {
+                self.pool.set_prefetch_depth(previous);
+                return Err(err);
+            }
+        };
+        let before = self.pool.prefetch_stats();
+        let relation = &self.relation;
+        let loaded = self.pool.read_ahead(|tag| {
+            let mut relation = lock(relation);
+            let mut page = Page::new();
+            relation.read_block(tag.block, &mut page)?;
+            logical_page(&page).map_err(|err| StorageError::Corrupt(err.to_string()))
+        });
+        self.pool.set_prefetch_depth(previous);
+        loaded?;
+        let after = self.pool.prefetch_stats();
+        Ok((page, after.hits.saturating_sub(before.hits)))
+    }
+
+    /// Returns the buffer pool's prefetch counters.
+    #[must_use]
+    pub fn prefetch_stats(&self) -> PrefetchStats {
+        self.pool.prefetch_stats()
+    }
+
+    /// Returns the number of explicit buffer pins currently held by this
+    /// store.
+    #[must_use]
+    pub fn current_pins(&self) -> usize {
+        self.pins.load(Ordering::SeqCst)
+    }
+
+    /// Returns the highest number of explicit pins observed.
+    #[must_use]
+    pub fn max_pins(&self) -> usize {
+        self.max_pins.load(Ordering::SeqCst)
+    }
+
+    /// Resets the pin high-water mark to the current pin count.
+    pub fn reset_max_pins(&self) {
+        self.max_pins.store(self.current_pins(), Ordering::SeqCst);
+    }
+
     /// Reads a block, applies `f`, and writes it back while holding the
     /// block's content latch.
     ///
@@ -381,10 +459,7 @@ impl PageStore {
             relation.read_block(tag.block, &mut page)?;
             logical_page(&page).map_err(|err| StorageError::Corrupt(err.to_string()))
         })?;
-        let pin = PinGuard {
-            pool: &self.pool,
-            id,
-        };
+        let pin = PinGuard::new(self, id);
         let mut page = self.pool.page(pin.id)?;
         let value = f(&mut page)?;
         let write_id = self.pool.write(tag, page)?;

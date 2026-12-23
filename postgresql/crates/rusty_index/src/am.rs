@@ -23,6 +23,8 @@ pub enum IndexKind {
     Gist,
     /// A space-partitioned search tree.
     SpGist,
+    /// A signature-based Bloom index.
+    Bloom,
 }
 
 impl IndexKind {
@@ -36,6 +38,7 @@ impl IndexKind {
             Self::Gin => "gin",
             Self::Gist => "gist",
             Self::SpGist => "spgist",
+            Self::Bloom => "bloom",
         }
     }
 }

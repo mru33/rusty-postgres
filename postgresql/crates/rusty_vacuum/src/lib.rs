@@ -18,6 +18,7 @@
 //!   updates of `relfrozenxid`/`relminmxid`.
 //! * [`rewrite`] - table rewrite, journaled file swap, online shadow copy and
 //!   index rebuild.
+//! * [`change_log`] - bounded, spillable capture of concurrent row changes.
 //! * [`toast_vacuum`] - removal of orphaned TOAST chunks.
 //! * [`statement`] - parsing of `VACUUM` options and targets.
 //! * [`progress`] - atomic progress counters readable from another thread.
@@ -25,6 +26,8 @@
 //! * [`bloat`] - pgstattuple-style space accounting and maintenance
 //!   timestamps.
 //! * [`autovacuum`] - thresholds, a queue and a pool of worker threads.
+//! * [`daemon`] - the background launcher, worker dispatch, priority queue and
+//!   progress/statistics row providers.
 //! * [`stats`] - the counters returned by a vacuum pass.
 //! * [`error`] - [`VacuumError`], the error type shared by everything here.
 //!
@@ -35,6 +38,8 @@
 
 pub mod autovacuum;
 pub mod bloat;
+pub mod change_log;
+pub mod daemon;
 pub mod dead_tids;
 pub mod driver;
 pub mod error;
@@ -61,9 +66,17 @@ mod tests;
 pub use autovacuum::{
     AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumRun,
     AutoVacuumTableStats, AutoVacuumTask, CatalogProvider, TableActivity, TableEntry,
-    TableRelOptions, VacuumScheduler,
+    TableRelOptions, VacuumScheduler, VacuumTarget,
 };
 pub use bloat::{BloatStats, VacuumRecord, estimate_bloat};
+pub use change_log::{
+    CHANGE_LOG_SUFFIX, Change, ChangeLog, ChangeLogStats, ChangeSource, DEFAULT_CHANGE_LOG_BUDGET,
+    MemoryChangeSource,
+};
+pub use daemon::{
+    AutoVacuumDaemon, AutoVacuumDaemonStats, AutoVacuumJob, AutoVacuumPriority,
+    MemoryTableStatsSource, TableStatsRow, TableStatsSource, VacuumProgressRow, plan_autovacuum,
+};
 pub use dead_tids::{DeadTidStats, DeadTidStore, DeadTids};
 pub use driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 pub use error::VacuumError;
@@ -79,7 +92,8 @@ pub use progress::{VacuumPhase, VacuumProgress, VacuumProgressSnapshot};
 pub use rewrite::{
     FullVacuumOutcome, IndexRebuildSpec, IndexRebuildStats, OnlineRewrite, RewriteOutcome,
     RewriteRow, SwapRecovery, ToastTruncateStats, full_vacuum, rebuild_indexes,
-    recover_relation_swap, rewrite_table, swap_relation_files, truncate_toast, visible_rows,
+    recover_online_rewrite, recover_relation_swap, rewrite_table, swap_relation_files,
+    truncate_toast, visible_rows,
 };
 pub use statement::VacuumStatement;
 pub use stats::VacuumStats;

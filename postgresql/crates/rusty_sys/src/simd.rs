@@ -36,6 +36,120 @@ pub mod scalar {
     pub fn sum_u64(values: &[u64]) -> u64 {
         values.iter().copied().fold(0, u64::wrapping_add)
     }
+
+    /// Returns the smallest `u64`, or `None` for an empty slice.
+    pub fn min_u64(values: &[u64]) -> Option<u64> {
+        values.iter().copied().min()
+    }
+
+    /// Returns the largest `u64`, or `None` for an empty slice.
+    pub fn max_u64(values: &[u64]) -> Option<u64> {
+        values.iter().copied().max()
+    }
+
+    /// Counts the set bits across all words.
+    pub fn popcount_u64(values: &[u64]) -> u64 {
+        values
+            .iter()
+            .map(|value| u64::from(value.count_ones()))
+            .sum()
+    }
+
+    fn shift_left(value: u64, count: u64) -> u64 {
+        if count >= 64 { 0 } else { value << count }
+    }
+
+    fn shift_right(value: u64, count: u64) -> u64 {
+        if count >= 64 { 0 } else { value >> count }
+    }
+
+    /// Shifts every value left by its per-lane count.
+    ///
+    /// Counts of 64 or more produce zero, matching the hardware. The result
+    /// has one entry per value; missing counts are treated as zero.
+    pub fn shl_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| shift_left(value, counts.get(i).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// Shifts every value right by its per-lane count.
+    ///
+    /// Counts of 64 or more produce zero, matching the hardware. The result
+    /// has one entry per value; missing counts are treated as zero.
+    pub fn shr_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| shift_right(value, counts.get(i).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// Shuffles bytes within each 16-byte block.
+    ///
+    /// For output index `i`, the source is `input[i / 16 * 16 + (control[i] &
+    /// 0x0f)]`, unless the high bit of `control[i]` is set, in which case the
+    /// result is zero. This is exactly `pshufb` semantics. The output has
+    /// `min(input.len(), control.len())` bytes and out-of-range sources read
+    /// as zero.
+    pub fn shuffle_bytes(input: &[u8], control: &[u8]) -> Vec<u8> {
+        let len = input.len().min(control.len());
+        (0..len)
+            .map(|i| {
+                let selector = control[i];
+                if selector & 0x80 != 0 {
+                    0
+                } else {
+                    let lane = i / 16 * 16;
+                    input
+                        .get(lane + usize::from(selector & 0x0f))
+                        .copied()
+                        .unwrap_or(0)
+                }
+            })
+            .collect()
+    }
+
+    /// Extracts `width` bits starting at `offset`.
+    ///
+    /// Bits outside the word read as zero, `width` is clamped to 64 and a zero
+    /// width yields zero.
+    pub fn extract_bits_u64(value: u64, offset: u32, width: u32) -> u64 {
+        if width == 0 || offset >= 64 {
+            return 0;
+        }
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        (value >> offset) & mask
+    }
+
+    /// Extracts the same bit field from four words at four different offsets.
+    pub fn extract_bits_u64x4(values: [u64; 4], offsets: [u32; 4], width: u32) -> [u64; 4] {
+        [
+            extract_bits_u64(values[0], offsets[0], width),
+            extract_bits_u64(values[1], offsets[1], width),
+            extract_bits_u64(values[2], offsets[2], width),
+            extract_bits_u64(values[3], offsets[3], width),
+        ]
+    }
+
+    /// Keeps the values selected by the set bits of `mask`, in order.
+    ///
+    /// Bit `i` of `mask` selects `values[i]`; bits beyond the slice are
+    /// ignored. This is the scalar equivalent of `_pext_u64`.
+    pub fn compress_u64(mask: u64, values: &[u64]) -> Vec<u64> {
+        values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 64 && mask & (1u64 << i) != 0)
+            .map(|(_, &value)| value)
+            .collect()
+    }
 }
 
 /// Whether AVX2 is available at runtime.
@@ -159,6 +273,115 @@ pub fn sum_u64(values: &[u64]) -> u64 {
     {
         scalar::sum_u64(values)
     }
+}
+
+/// Returns the smallest `u64`, or `None` for an empty slice.
+pub fn min_u64(values: &[u64]) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::min_u64(values)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::min_u64(values)
+    }
+}
+
+/// Returns the largest `u64`, or `None` for an empty slice.
+pub fn max_u64(values: &[u64]) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::max_u64(values)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::max_u64(values)
+    }
+}
+
+/// Counts the set bits across all words.
+pub fn popcount_u64(values: &[u64]) -> u64 {
+    // SAFETY: a u64 slice is a contiguous array of plain bytes: the pointer is
+    // non-null and aligned for u8, and size_of_val is exactly the byte length,
+    // valid for reads for the lifetime of the borrow.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    };
+    popcount(bytes)
+}
+
+/// Shifts every value left by its per-lane count.
+///
+/// Counts of 64 or more produce zero. The result has one entry per value;
+/// missing counts are treated as zero.
+pub fn shl_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::shl_u64(values, counts)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::shl_u64(values, counts)
+    }
+}
+
+/// Shifts every value right by its per-lane count.
+///
+/// Counts of 64 or more produce zero. The result has one entry per value;
+/// missing counts are treated as zero.
+pub fn shr_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::shr_u64(values, counts)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::shr_u64(values, counts)
+    }
+}
+
+/// Shuffles bytes within each 16-byte block, with `pshufb` semantics.
+///
+/// See [`scalar::shuffle_bytes`] for the exact lane rule.
+pub fn shuffle_bytes(input: &[u8], control: &[u8]) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::shuffle_bytes(input, control)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::shuffle_bytes(input, control)
+    }
+}
+
+/// Extracts `width` bits starting at `offset`.
+///
+/// Bits outside the word read as zero, `width` is clamped to 64 and a zero
+/// width yields zero.
+pub fn extract_bits_u64(value: u64, offset: u32, width: u32) -> u64 {
+    scalar::extract_bits_u64(value, offset, width)
+}
+
+/// Extracts the same bit field from four words at four different offsets.
+pub fn extract_bits_u64x4(values: [u64; 4], offsets: [u32; 4], width: u32) -> [u64; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::extract_bits_u64x4(values, offsets, width)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        scalar::extract_bits_u64x4(values, offsets, width)
+    }
+}
+
+/// Keeps the values selected by the set bits of `mask`, in order.
+///
+/// Bit `i` of `mask` selects `values[i]`; bits beyond the slice are ignored.
+/// The scalar implementation is the reference and the only path: per-lane
+/// 64-bit compression needs BMI2 `pext` for each word, which does not compose
+/// across word boundaries without an additional gather step.
+pub fn compress_u64(mask: u64, values: &[u64]) -> Vec<u64> {
+    scalar::compress_u64(mask, values)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -498,6 +721,223 @@ mod x86 {
         }
     }
 
+    fn ssse3_available() -> bool {
+        is_x86_feature_detected!("ssse3")
+    }
+
+    pub(super) fn min_u64(values: &[u64]) -> Option<u64> {
+        if values.is_empty() {
+            return None;
+        }
+        if super::avx2_available() && values.len() >= 4 {
+            // SAFETY: runtime detection confirmed AVX2 and the slice is non-empty.
+            Some(unsafe { min_u64_avx2(values) })
+        } else {
+            super::scalar::min_u64(values)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn min_u64_avx2(values: &[u64]) -> u64 {
+        // SAFETY: the caller checked AVX2 support at runtime; every 32-byte load
+        // stays in bounds of values.
+        unsafe {
+            let sign = _mm256_set1_epi64x(i64::MIN);
+            let mut acc = _mm256_set1_epi64x(-1);
+            let mut i = 0;
+            while i + 4 <= values.len() {
+                let value = _mm256_loadu_si256(values.as_ptr().add(i).cast());
+                let greater =
+                    _mm256_cmpgt_epi64(_mm256_xor_si256(acc, sign), _mm256_xor_si256(value, sign));
+                acc = _mm256_blendv_epi8(acc, value, greater);
+                i += 4;
+            }
+            let mut lanes = [0u64; 4];
+            _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+            let mut min = lanes.iter().copied().min().unwrap_or(u64::MAX);
+            for &value in &values[i..] {
+                min = min.min(value);
+            }
+            min
+        }
+    }
+
+    pub(super) fn max_u64(values: &[u64]) -> Option<u64> {
+        if values.is_empty() {
+            return None;
+        }
+        if super::avx2_available() && values.len() >= 4 {
+            // SAFETY: runtime detection confirmed AVX2 and the slice is non-empty.
+            Some(unsafe { max_u64_avx2(values) })
+        } else {
+            super::scalar::max_u64(values)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn max_u64_avx2(values: &[u64]) -> u64 {
+        // SAFETY: the caller checked AVX2 support at runtime; every 32-byte load
+        // stays in bounds of values.
+        unsafe {
+            let sign = _mm256_set1_epi64x(i64::MIN);
+            let mut acc = _mm256_setzero_si256();
+            let mut i = 0;
+            while i + 4 <= values.len() {
+                let value = _mm256_loadu_si256(values.as_ptr().add(i).cast());
+                let greater =
+                    _mm256_cmpgt_epi64(_mm256_xor_si256(value, sign), _mm256_xor_si256(acc, sign));
+                acc = _mm256_blendv_epi8(acc, value, greater);
+                i += 4;
+            }
+            let mut lanes = [0u64; 4];
+            _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+            let mut max = lanes.iter().copied().max().unwrap_or(0);
+            for &value in &values[i..] {
+                max = max.max(value);
+            }
+            max
+        }
+    }
+
+    pub(super) fn shl_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+        let lanes = values.len().min(counts.len());
+        let mut out = super::scalar::shl_u64(values, counts);
+        if super::avx2_available() && lanes >= 4 {
+            // SAFETY: runtime detection confirmed AVX2; the vector loop stays
+            // within `lanes` and out has at least that many entries.
+            unsafe { shl_u64_avx2(&values[..lanes], &counts[..lanes], &mut out[..lanes]) };
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn shl_u64_avx2(values: &[u64], counts: &[u64], out: &mut [u64]) {
+        // SAFETY: the caller checked AVX2; all three slices have the same length
+        // and every 32-byte access is within it.
+        unsafe {
+            let mut i = 0;
+            while i + 4 <= values.len() {
+                let value = _mm256_loadu_si256(values.as_ptr().add(i).cast());
+                let count = _mm256_loadu_si256(counts.as_ptr().add(i).cast());
+                let shifted = _mm256_sllv_epi64(value, count);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), shifted);
+                i += 4;
+            }
+        }
+    }
+
+    pub(super) fn shr_u64(values: &[u64], counts: &[u64]) -> Vec<u64> {
+        let lanes = values.len().min(counts.len());
+        let mut out = super::scalar::shr_u64(values, counts);
+        if super::avx2_available() && lanes >= 4 {
+            // SAFETY: runtime detection confirmed AVX2; the vector loop stays
+            // within `lanes` and out has at least that many entries.
+            unsafe { shr_u64_avx2(&values[..lanes], &counts[..lanes], &mut out[..lanes]) };
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn shr_u64_avx2(values: &[u64], counts: &[u64], out: &mut [u64]) {
+        // SAFETY: the caller checked AVX2; all three slices have the same length
+        // and every 32-byte access is within it.
+        unsafe {
+            let mut i = 0;
+            while i + 4 <= values.len() {
+                let value = _mm256_loadu_si256(values.as_ptr().add(i).cast());
+                let count = _mm256_loadu_si256(counts.as_ptr().add(i).cast());
+                let shifted = _mm256_srlv_epi64(value, count);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), shifted);
+                i += 4;
+            }
+        }
+    }
+
+    pub(super) fn shuffle_bytes(input: &[u8], control: &[u8]) -> Vec<u8> {
+        let mut out = super::scalar::shuffle_bytes(input, control);
+        let lanes = out.len();
+        if super::avx2_available() && lanes >= 32 {
+            // SAFETY: runtime detection confirmed AVX2; the vector loop stays
+            // within `lanes` and out has that many entries.
+            unsafe { shuffle_bytes_avx2(&input[..lanes], &control[..lanes], &mut out) };
+        } else if ssse3_available() && lanes >= 16 {
+            // SAFETY: runtime detection confirmed SSSE3; the vector loop stays
+            // within `lanes` and out has that many entries.
+            unsafe { shuffle_bytes_ssse3(&input[..lanes], &control[..lanes], &mut out) };
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn shuffle_bytes_avx2(input: &[u8], control: &[u8], out: &mut [u8]) {
+        // SAFETY: the caller checked AVX2; all slices have the same length and
+        // every 32-byte access is within it.
+        unsafe {
+            let mut i = 0;
+            while i + 32 <= input.len() {
+                let value = _mm256_loadu_si256(input.as_ptr().add(i).cast());
+                let selector = _mm256_loadu_si256(control.as_ptr().add(i).cast());
+                _mm256_storeu_si256(
+                    out.as_mut_ptr().add(i).cast(),
+                    _mm256_shuffle_epi8(value, selector),
+                );
+                i += 32;
+            }
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn shuffle_bytes_ssse3(input: &[u8], control: &[u8], out: &mut [u8]) {
+        // SAFETY: the caller checked SSSE3; all slices have the same length and
+        // every 16-byte access is within it.
+        unsafe {
+            let mut i = 0;
+            while i + 16 <= input.len() {
+                let value = _mm_loadu_si128(input.as_ptr().add(i).cast());
+                let selector = _mm_loadu_si128(control.as_ptr().add(i).cast());
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(i).cast(),
+                    _mm_shuffle_epi8(value, selector),
+                );
+                i += 16;
+            }
+        }
+    }
+
+    pub(super) fn extract_bits_u64x4(values: [u64; 4], offsets: [u32; 4], width: u32) -> [u64; 4] {
+        if super::avx2_available() {
+            // SAFETY: runtime detection confirmed AVX2 and all accesses are to
+            // fixed-size 32-byte arrays.
+            unsafe { extract_bits_u64x4_avx2(values, offsets, width) }
+        } else {
+            super::scalar::extract_bits_u64x4(values, offsets, width)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn extract_bits_u64x4_avx2(values: [u64; 4], offsets: [u32; 4], width: u32) -> [u64; 4] {
+        // SAFETY: the caller checked AVX2; all loads and stores target 32-byte
+        // arrays that are fully initialized.
+        unsafe {
+            if width == 0 {
+                return [0; 4];
+            }
+            let counts = offsets.map(u64::from);
+            let value = _mm256_loadu_si256(values.as_ptr().cast());
+            let count = _mm256_loadu_si256(counts.as_ptr().cast());
+            let mask = if width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let shifted = _mm256_srlv_epi64(value, count);
+            let masked = _mm256_and_si256(shifted, _mm256_set1_epi64x(mask as i64));
+            let mut out = [0u64; 4];
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), masked);
+            out
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -533,6 +973,20 @@ mod x86 {
                 sum_u64_sse2(&values),
                 super::super::scalar::sum_u64(&values)
             );
+        }
+
+        #[test]
+        fn ssse3_shuffle_matches_scalar() {
+            if !ssse3_available() {
+                return;
+            }
+            let input: Vec<u8> = (0..64).collect();
+            let control: Vec<u8> = (0..64).map(|i| (i * 37 % 256) as u8).collect();
+            let mut out = super::super::scalar::shuffle_bytes(&input, &control);
+            // SAFETY: runtime detection confirmed SSSE3, all slices are 64
+            // bytes long, and the loop only touches full 16-byte chunks.
+            unsafe { shuffle_bytes_ssse3(&input, &control, &mut out) };
+            assert_eq!(out, super::super::scalar::shuffle_bytes(&input, &control));
         }
     }
 }
@@ -834,5 +1288,158 @@ mod tests {
     fn runtime_detection_does_not_panic() {
         let _ = avx2_available();
         let _ = neon_available();
+    }
+
+    fn random_u64s(rng: &mut XorShift, len: usize) -> Vec<u64> {
+        (0..len).map(|_| rng.next()).collect()
+    }
+
+    #[test]
+    fn min_max_u64_match_scalar() {
+        let mut rng = XorShift(0x1111_2222_3333_4444);
+        for len in 0..40 {
+            let values = random_u64s(&mut rng, len);
+            assert_eq!(min_u64(&values), scalar::min_u64(&values));
+            assert_eq!(max_u64(&values), scalar::max_u64(&values));
+        }
+        assert_eq!(min_u64(&[]), None);
+        assert_eq!(max_u64(&[]), None);
+        assert_eq!(min_u64(&[u64::MAX, 0, 5]), Some(0));
+        assert_eq!(max_u64(&[u64::MAX, 0, 5]), Some(u64::MAX));
+    }
+
+    #[test]
+    fn popcount_u64_matches_scalar() {
+        let mut rng = XorShift(0x5555_aaaa_1234_9876);
+        for len in 0..40 {
+            let values = random_u64s(&mut rng, len);
+            assert_eq!(popcount_u64(&values), scalar::popcount_u64(&values));
+        }
+        assert_eq!(popcount_u64(&[u64::MAX; 3]), 192);
+        assert_eq!(popcount_u64(&[0; 3]), 0);
+    }
+
+    #[test]
+    fn shl_u64_matches_scalar() {
+        let mut rng = XorShift(0x9999_8888_7777_6666);
+        for len in 0..40 {
+            let values = random_u64s(&mut rng, len);
+            let counts: Vec<u64> = (0..len).map(|_| rng.next() % 130).collect();
+            assert_eq!(shl_u64(&values, &counts), scalar::shl_u64(&values, &counts));
+        }
+    }
+
+    #[test]
+    fn shr_u64_matches_scalar() {
+        let mut rng = XorShift(0x2468_ace0_1357_9bdf);
+        for len in 0..40 {
+            let values = random_u64s(&mut rng, len);
+            let counts: Vec<u64> = (0..len).map(|_| rng.next() % 130).collect();
+            assert_eq!(shr_u64(&values, &counts), scalar::shr_u64(&values, &counts));
+        }
+    }
+
+    #[test]
+    fn shift_counts_at_boundaries() {
+        let values = [1u64, u64::MAX, 0x8000_0000_0000_0001, 12345];
+        for count in [0u64, 1, 63, 64, 65, u64::MAX] {
+            let counts = [count; 4];
+            assert_eq!(shl_u64(&values, &counts), scalar::shl_u64(&values, &counts));
+            assert_eq!(shr_u64(&values, &counts), scalar::shr_u64(&values, &counts));
+        }
+        assert_eq!(shl_u64(&values, &[64; 4]), vec![0; 4]);
+        assert_eq!(shr_u64(&values, &[64; 4]), vec![0; 4]);
+        assert_eq!(shl_u64(&values, &[]), values.to_vec());
+        assert_eq!(shr_u64(&values, &[]), values.to_vec());
+    }
+
+    #[test]
+    fn shuffle_bytes_matches_scalar() {
+        let mut rng = XorShift(0x0bad_f00d_dead_10cc);
+        for len in 0..96 {
+            let input = random_bytes(&mut rng, len);
+            let control = random_bytes(&mut rng, len);
+            assert_eq!(
+                shuffle_bytes(&input, &control),
+                scalar::shuffle_bytes(&input, &control)
+            );
+        }
+        let short = shuffle_bytes(&[1, 2, 3], &[0, 1]);
+        assert_eq!(short, vec![1, 2]);
+    }
+
+    #[test]
+    fn shuffle_bytes_lane_semantics() {
+        let input: Vec<u8> = (0..64).collect();
+        let mut control = vec![0u8; 64];
+        control[20] = 0;
+        control[36] = 5;
+        control[21] = 0x80;
+        let out = shuffle_bytes(&input, &control);
+        // Lane-local: index 20 is in the second 16-byte lane, so selector 0
+        // picks input[16], not input[0].
+        assert_eq!(out[20], 16);
+        assert_eq!(out[36], 37);
+        // The high bit of the selector zeroes the output byte.
+        assert_eq!(out[21], 0);
+        assert_eq!(out, scalar::shuffle_bytes(&input, &control));
+    }
+
+    #[test]
+    fn extract_bits_matches_reference() {
+        assert_eq!(extract_bits_u64(0b1011, 0, 2), 0b11);
+        assert_eq!(extract_bits_u64(0b1011, 1, 3), 0b101);
+        assert_eq!(extract_bits_u64(u64::MAX, 63, 8), 1);
+        assert_eq!(extract_bits_u64(u64::MAX, 0, 64), u64::MAX);
+        assert_eq!(extract_bits_u64(u64::MAX, 0, 0), 0);
+        assert_eq!(extract_bits_u64(u64::MAX, 64, 4), 0);
+        assert_eq!(extract_bits_u64(0, 10, 8), 0);
+    }
+
+    #[test]
+    fn extract_bits_x4_matches_scalar() {
+        let mut rng = XorShift(0xfeed_0000_beef_1111);
+        for _ in 0..128 {
+            let values = [rng.next(), rng.next(), rng.next(), rng.next()];
+            let offsets = [
+                (rng.next() % 70) as u32,
+                (rng.next() % 70) as u32,
+                (rng.next() % 70) as u32,
+                (rng.next() % 70) as u32,
+            ];
+            let width = (rng.next() % 70) as u32;
+            assert_eq!(
+                extract_bits_u64x4(values, offsets, width),
+                scalar::extract_bits_u64x4(values, offsets, width)
+            );
+        }
+    }
+
+    #[test]
+    fn compress_u64_matches_reference() {
+        let mut rng = XorShift(0x3141_5926_5358_9793);
+        for len in 0..20 {
+            let values = random_u64s(&mut rng, len);
+            let mask = rng.next();
+            let expected: Vec<u64> = values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1u64 << i) != 0)
+                .map(|(_, &value)| value)
+                .collect();
+            assert_eq!(compress_u64(mask, &values), expected);
+        }
+    }
+
+    #[test]
+    fn compress_no_op_masks() {
+        let values = [10u64, 20, 30, 40];
+        assert!(compress_u64(0, &values).is_empty());
+        assert_eq!(compress_u64(0b1111, &values), values.to_vec());
+        assert_eq!(compress_u64(u64::MAX, &values), values.to_vec());
+        assert_eq!(compress_u64(0b0101, &values), vec![10, 30]);
+        // Bits beyond the slice are ignored.
+        assert_eq!(compress_u64(u64::MAX >> 60, &values), values.to_vec());
+        assert!(compress_u64(u64::MAX, &[]).is_empty());
     }
 }

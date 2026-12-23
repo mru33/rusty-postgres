@@ -5,7 +5,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{CInt, CUInt};
 
@@ -178,14 +178,21 @@ fn timeout_millis(timeout: Option<Duration>) -> CInt {
 /// Returns the number of entries with a non-zero `revents`. `None` blocks
 /// indefinitely; `Some(Duration::ZERO)` returns immediately.
 pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> io::Result<usize> {
-    let raw = fds.as_mut_ptr().cast::<RawPollFd>();
-    // SAFETY: fds is a contiguous slice of PollFd, which is repr(C) over RawPollFd,
-    // and the kernel writes at most fds.len() entries.
-    let n = unsafe { ffi::poll(raw, fds.len() as NFds, timeout_millis(timeout)) };
-    if n < 0 {
-        Err(last_error())
-    } else {
-        Ok(n as usize)
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    loop {
+        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let raw = fds.as_mut_ptr().cast::<RawPollFd>();
+        // SAFETY: fds is a contiguous slice of PollFd, which is repr(C) over RawPollFd,
+        // and the kernel writes at most fds.len() entries.
+        let n = unsafe { ffi::poll(raw, fds.len() as NFds, timeout_millis(remaining)) };
+        if n < 0 {
+            let err = last_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
     }
 }
 
@@ -250,19 +257,27 @@ impl Epoll {
             ));
         }
         let maxevents = events.len().min(CInt::MAX as usize) as CInt;
-        // SAFETY: events is valid for writes of maxevents epoll_event values.
-        let n = unsafe {
-            ffi::epoll_wait(
-                self.fd.as_raw_fd(),
-                events.as_mut_ptr(),
-                maxevents,
-                timeout_millis(timeout),
-            )
-        };
-        if n < 0 {
-            Err(last_error())
-        } else {
-            Ok(n as usize)
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        loop {
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            // SAFETY: events is valid for writes of maxevents epoll_event values.
+            let n = unsafe {
+                ffi::epoll_wait(
+                    self.fd.as_raw_fd(),
+                    events.as_mut_ptr(),
+                    maxevents,
+                    timeout_millis(remaining),
+                )
+            };
+            if n < 0 {
+                let err = last_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
         }
     }
 }

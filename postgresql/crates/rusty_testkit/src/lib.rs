@@ -32,6 +32,10 @@
 //!   upstream-compatible rendering.
 //! * [`isolation_runner`] - concurrent session execution, blocking detection
 //!   and capture/compare for isolation schedules.
+//! * [`report`] - text, JSON and Markdown reports with failure-cause grouping
+//!   and baseline comparison.
+//! * [`shard`] - schedule sharding with dependency preservation, per-shard
+//!   reports and aggregation.
 //! * [`cli`] - the hand-rolled argument parser used by `rusty_regress`.
 //!
 //! # Example
@@ -67,5 +71,7 @@ pub mod isolation_runner;
 pub mod minimize;
 pub mod normalize;
 pub mod pg_regress;
+pub mod report;
 pub mod runner;
 pub mod schedule;
+pub mod shard;

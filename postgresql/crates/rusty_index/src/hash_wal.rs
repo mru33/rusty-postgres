@@ -19,14 +19,14 @@ const INFO_DELETE: u8 = 2;
 const INFO_SPLIT: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum HashWalOp {
+pub(crate) enum HashWalOp {
     Insert { key: Vec<u8>, tid: Tid },
     Delete { key: Vec<u8>, tid: Tid },
     Split { new_bucket: u32 },
 }
 
 impl HashWalOp {
-    const fn info(&self) -> u8 {
+    pub(crate) const fn info(&self) -> u8 {
         match self {
             Self::Insert { .. } => INFO_INSERT,
             Self::Delete { .. } => INFO_DELETE,
@@ -34,7 +34,7 @@ impl HashWalOp {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         match self {
             Self::Insert { key, tid } | Self::Delete { key, tid } => {
                 let mut payload = Vec::with_capacity(10 + key.len());

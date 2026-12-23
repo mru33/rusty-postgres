@@ -6,7 +6,8 @@ use rusty_types::TypeError;
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_NUMERIC, OID_TEXT,
+    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INT2, OID_INT4, OID_INT8, OID_JSON,
+    OID_NUMERIC, OID_TEXT, OID_XML,
 };
 
 use crate::compare::compare_values;
@@ -71,6 +72,14 @@ pub enum AggregateKind {
     BitOr,
     /// `json_agg(expr)`: collects values into a JSON array.
     JsonAgg,
+    /// `xmlagg(expr)`: concatenates XML values.
+    XmlAgg,
+    /// `json_objectagg(key, value)`: a JSON object aggregate.
+    JsonObjectAgg,
+    /// `any_value(expr)`: the first non-`NULL` value.
+    AnyValue,
+    /// `percentile_disc(fractions)`: per-fraction discrete percentiles.
+    PercentileDiscArray,
 }
 
 /// Registers the built-in aggregates.
@@ -397,6 +406,46 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         false,
         AggregateKind::JsonAgg,
     )?;
+    aggregate(
+        registry,
+        "xmlagg",
+        &[OID_XML],
+        OID_XML,
+        false,
+        AggregateKind::XmlAgg,
+    )?;
+    aggregate(
+        registry,
+        "json_objectagg",
+        &[OID_ANY, OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonObjectAgg,
+    )?;
+    aggregate(
+        registry,
+        "any_value",
+        &[OID_ANY],
+        OID_ANY,
+        false,
+        AggregateKind::AnyValue,
+    )?;
+    aggregate(
+        registry,
+        "multirange_agg",
+        &[OID_ANY],
+        OID_ANY,
+        false,
+        AggregateKind::RangeAgg,
+    )?;
+    aggregate(
+        registry,
+        "percentile_disc",
+        &[OID_ANY, OID_FLOAT8_ARRAY],
+        OID_ANY,
+        true,
+        AggregateKind::PercentileDiscArray,
+    )?;
     Ok(())
 }
 
@@ -406,6 +455,11 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 /// for every input row, and [`AggregateState::finalize`] when the group ends.
 /// `NULL` inputs are ignored (except by `count(*)`), and an aggregate that saw
 /// no non-`NULL` input finalizes to `NULL` (`count` finalizes to zero).
+///
+/// Ordered-set aggregates (`percentile_cont`, `percentile_disc`, `mode`) take
+/// the fraction as an extra argument. The executor is responsible for
+/// supplying rows in `WITHIN GROUP` order; these implementations also sort at
+/// finalize so the result is deterministic.
 #[derive(Clone, Debug)]
 pub struct AggregateState {
     kind: AggregateKind,
@@ -455,6 +509,17 @@ enum State {
     Bits { value: Option<i64>, wide: bool },
     /// Collected JSON values for `json_agg`.
     Json(Vec<rusty_types::json::JsonValue>),
+    /// Concatenated XML text.
+    Xml(String),
+    /// First non-null value.
+    AnyValue(Option<Datum>),
+    /// Values and per-fraction percentile results.
+    PercentileArray {
+        values: Vec<Datum>,
+        fractions: Vec<f64>,
+    },
+    /// An aggregate whose execution is not supported.
+    Unsupported,
 }
 
 /// The typed multirange being built by `range_agg`.
@@ -523,6 +588,13 @@ impl AggregateState {
                 wide: false,
             },
             AggregateKind::JsonAgg => State::Json(Vec::new()),
+            AggregateKind::XmlAgg => State::Xml(String::new()),
+            AggregateKind::JsonObjectAgg => State::Unsupported,
+            AggregateKind::AnyValue => State::AnyValue(None),
+            AggregateKind::PercentileDiscArray => State::PercentileArray {
+                values: Vec::new(),
+                fractions: Vec::new(),
+            },
         };
         Self { kind, state }
     }
@@ -732,6 +804,54 @@ impl AggregateState {
                 })?;
                 values.push(json.into_value());
             }
+            State::Xml(buffer) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                match value {
+                    Datum::Null => {}
+                    Datum::Xml(xml) => buffer.push_str(xml.as_str()),
+                    other => return Err(wrong_type("xml", other)),
+                }
+            }
+            State::AnyValue(current) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if !value.is_null() && current.is_none() {
+                    *current = Some(value.clone());
+                }
+            }
+            State::PercentileArray { values, fractions } => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if value.is_null() {
+                    return Ok(());
+                }
+                let requested = args.get(1).ok_or_else(|| missing_argument("fractions"))?;
+                if requested.is_null() {
+                    return Ok(());
+                }
+                let requested = match requested {
+                    Datum::Array(items) => items,
+                    other => return Err(wrong_type("double precision[]", other)),
+                };
+                for fraction in requested {
+                    if fraction.is_null() {
+                        continue;
+                    }
+                    let fraction = datum_as_f64(fraction)?;
+                    if !(0.0..=1.0).contains(&fraction) {
+                        return Err(FuncError::InvalidArgument(format!(
+                            "percentile value {fraction} is not between 0 and 1"
+                        )));
+                    }
+                    if !fractions.contains(&fraction) {
+                        fractions.push(fraction);
+                    }
+                }
+                values.push(value.clone());
+            }
+            State::Unsupported => {
+                return Err(FuncError::Unsupported(
+                    "json_objectagg is not supported".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -844,7 +964,63 @@ impl AggregateState {
                     ))
                 }
             }
+            State::Xml(buffer) => {
+                if buffer.is_empty() {
+                    Ok(Datum::Null)
+                } else {
+                    rusty_types::Xml::parse(&buffer)
+                        .map(Datum::Xml)
+                        .map_err(|error| {
+                            FuncError::InvalidArgument(format!("invalid XML document: {error}"))
+                        })
+                }
+            }
+            State::AnyValue(value) => Ok(value.unwrap_or(Datum::Null)),
+            State::PercentileArray {
+                mut values,
+                fractions,
+            } => finalize_percentile_array(&mut values, &fractions),
+            State::Unsupported => Err(FuncError::Unsupported(
+                "json_objectagg is not supported".into(),
+            )),
         }
+    }
+}
+
+/// Sorts values and returns the discrete percentile for every fraction.
+fn finalize_percentile_array(
+    values: &mut Vec<Datum>,
+    fractions: &[f64],
+) -> Result<Datum, FuncError> {
+    values.retain(|value| !value.is_null());
+    sort_values(values)?;
+    if values.is_empty() || fractions.is_empty() {
+        return Ok(Datum::Array(Vec::new()));
+    }
+    let length = values.len();
+    let mut results = Vec::with_capacity(fractions.len());
+    for fraction in fractions {
+        let index = ((fraction * length as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(length - 1);
+        results.push(values[index].clone());
+    }
+    Ok(Datum::Array(results))
+}
+
+/// Sorts datums with the registry comparison, propagating a type error.
+fn sort_values(values: &mut [Datum]) -> Result<(), FuncError> {
+    let mut failure = None;
+    values.sort_by(|left, right| match compare_values(left, right) {
+        Ok(ordering) => ordering,
+        Err(error) => {
+            failure = Some(error);
+            Ordering::Equal
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

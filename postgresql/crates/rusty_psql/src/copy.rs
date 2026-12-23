@@ -50,6 +50,8 @@ pub enum CopyFormat {
     Text,
     /// Comma-separated values (or another delimiter).
     Csv,
+    /// PostgreSQL's binary representation.
+    Binary,
 }
 
 /// A parsed `\copy` command.
@@ -88,8 +90,10 @@ impl CopyCommand {
             CopyDirection::To => sql.push_str(" TO STDOUT"),
         }
         let mut options = Vec::new();
-        if self.format == CopyFormat::Csv {
-            options.push("FORMAT csv".to_owned());
+        match self.format {
+            CopyFormat::Csv => options.push("FORMAT csv".to_owned()),
+            CopyFormat::Binary => options.push("FORMAT binary".to_owned()),
+            CopyFormat::Text => {}
         }
         if let Some(delimiter) = self.delimiter {
             options.push(format!(
@@ -197,6 +201,7 @@ pub fn parse_copy(arguments: &str) -> Result<CopyCommand, String> {
                 format = match value.to_ascii_lowercase().as_str() {
                     "text" => CopyFormat::Text,
                     "csv" => CopyFormat::Csv,
+                    "binary" => CopyFormat::Binary,
                     other => return Err(format!("unknown COPY format \"{other}\"")),
                 };
             }
@@ -216,6 +221,7 @@ pub fn parse_copy(arguments: &str) -> Result<CopyCommand, String> {
             }
             "header" => header = true,
             "csv" => format = CopyFormat::Csv,
+            "binary" => format = CopyFormat::Binary,
             "text" => format = CopyFormat::Text,
             other => return Err(format!("unrecognized COPY option \"{other}\"")),
         }
@@ -412,6 +418,13 @@ mod tests {
     fn text_format_is_not_named_unless_needed() {
         let command = parse_copy("t FROM 'x' DELIMITER '|'").unwrap();
         assert_eq!(command.sql(), "COPY t FROM STDIN WITH (DELIMITER '|')");
+    }
+
+    #[test]
+    fn parses_and_generates_binary_copy() {
+        let command = parse_copy("t (a) FROM 'x' WITH (FORMAT binary)").unwrap();
+        assert_eq!(command.format, CopyFormat::Binary);
+        assert_eq!(command.sql(), "COPY t (a) FROM STDIN WITH (FORMAT binary)");
     }
 
     #[test]

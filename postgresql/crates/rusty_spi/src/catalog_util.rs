@@ -112,7 +112,7 @@ pub(crate) fn catalog_without(
     for role in catalog.roles() {
         rebuilt.add_role(role.clone())?;
     }
-    for dependency in catalog.dependencies() {
+    for dependency in catalog.dependency_rows() {
         if relations.contains(&dependency.dependent.object)
             || relations.contains(&dependency.referenced.object)
         {

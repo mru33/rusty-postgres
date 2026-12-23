@@ -94,6 +94,11 @@ pub(crate) enum Inst {
         /// Successor instruction.
         next: usize,
     },
+    /// Consume one extended grapheme cluster, then continue.
+    Grapheme {
+        /// Successor instruction.
+        next: usize,
+    },
     /// Evaluate a lookahead constraint.
     Look {
         /// Whether the constraint must match (positive) or must not match.

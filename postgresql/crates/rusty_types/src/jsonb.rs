@@ -443,6 +443,16 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
         Datum::RegProc(value) => JsonValue::Number(value.0.to_string()),
         Datum::RegNamespace(value) => JsonValue::Number(value.0.to_string()),
         Datum::RegRole(value) => JsonValue::Number(value.0.to_string()),
+        Datum::Enum { label, .. } => JsonValue::String(label.clone()),
+        Datum::Bit(value) | Datum::VarBit(value) => JsonValue::String(value.to_string()),
+        Datum::MacAddr8(value) => JsonValue::String(value.to_string()),
+        Datum::Point(value) => JsonValue::String(value.to_string()),
+        Datum::Line(value) => JsonValue::String(value.to_string()),
+        Datum::LineSegment(value) => JsonValue::String(value.to_string()),
+        Datum::Box(value) => JsonValue::String(value.to_string()),
+        Datum::Path(value) => JsonValue::String(value.to_string()),
+        Datum::Polygon(value) => JsonValue::String(value.to_string()),
+        Datum::Circle(value) => JsonValue::String(value.to_string()),
     };
     Jsonb::from_value(value)
 }

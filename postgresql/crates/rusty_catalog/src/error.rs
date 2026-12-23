@@ -3,6 +3,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::depend::ObjectAddress;
+
 /// Errors returned by the in-memory catalog, bootstrap code and durable
 /// catalog store.
 ///
@@ -28,6 +30,15 @@ pub enum CatalogError {
     OutOfOids,
     /// The requested operation is not valid for the given object or payload.
     InvalidOperation(String),
+    /// The object cannot be dropped because other objects depend on it.
+    Blocked {
+        /// The object the drop targeted.
+        object: ObjectAddress,
+        /// Objects that depend on it.
+        dependents: Vec<ObjectAddress>,
+    },
+    /// The dependency graph contains a cycle.
+    DependencyCycle(Vec<ObjectAddress>),
     /// Stored catalog data is internally inconsistent.
     ///
     /// This covers a bad header checksum, a row that cannot be decoded, and a
@@ -49,6 +60,27 @@ impl fmt::Display for CatalogError {
             Self::PermissionDenied(what) => write!(f, "permission denied: {what}"),
             Self::OutOfOids => f.write_str("OID count exceeded"),
             Self::InvalidOperation(what) => write!(f, "invalid catalog operation: {what}"),
+            Self::Blocked { object, dependents } => {
+                write!(
+                    f,
+                    "cannot drop object {object} because other objects depend on it:"
+                )?;
+                for dependent in dependents {
+                    write!(f, " {dependent}")?;
+                }
+                Ok(())
+            }
+            Self::DependencyCycle(objects) => {
+                write!(
+                    f,
+                    "dependency cycle detected among {} object(s):",
+                    objects.len()
+                )?;
+                for object in objects {
+                    write!(f, " {object}")?;
+                }
+                Ok(())
+            }
             Self::Corrupt(what) => write!(f, "corrupt catalog data: {what}"),
             Self::Storage(what) => write!(f, "catalog storage error: {what}"),
         }
@@ -56,6 +88,28 @@ impl fmt::Display for CatalogError {
 }
 
 impl Error for CatalogError {}
+
+impl CatalogError {
+    /// Returns the SQLSTATE code the server reports for this error.
+    ///
+    /// [`CatalogError::PermissionDenied`] maps to `42501`
+    /// (`insufficient_privilege`) and [`CatalogError::Blocked`] to `2BP01`
+    /// (`dependent_objects_still_exist`).
+    pub fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "42704",
+            Self::Duplicate(_) => "42710",
+            Self::InvalidName(_) => "42602",
+            Self::PermissionDenied(_) => "42501",
+            Self::OutOfOids => "54000",
+            Self::InvalidOperation(_) => "0A000",
+            Self::Corrupt(_) => "XX001",
+            Self::Storage(_) => "58030",
+            Self::Blocked { .. } => "2BP01",
+            Self::DependencyCycle(_) => "XX000",
+        }
+    }
+}
 
 impl From<rusty_heap::HeapError> for CatalogError {
     fn from(err: rusty_heap::HeapError) -> Self {
@@ -131,14 +185,34 @@ mod tests {
             "invalid identifier: empty"
         );
         assert_eq!(
-            CatalogError::PermissionDenied("SELECT".into()).to_string(),
-            "permission denied: SELECT"
+            CatalogError::PermissionDenied("SELECT".into()).sqlstate(),
+            "42501"
+        );
+        assert_eq!(
+            CatalogError::NotFound("relation".into()).sqlstate(),
+            "42704"
         );
         assert_eq!(CatalogError::OutOfOids.to_string(), "OID count exceeded");
         assert_eq!(
             CatalogError::InvalidOperation("bad payload".into()).to_string(),
             "invalid catalog operation: bad payload"
         );
+        let blocked = CatalogError::Blocked {
+            object: crate::depend::ObjectAddress::new(
+                crate::oid::Oid::new(1),
+                crate::oid::Oid::new(2),
+            ),
+            dependents: vec![crate::depend::ObjectAddress::new(
+                crate::oid::Oid::new(3),
+                crate::oid::Oid::new(4),
+            )],
+        };
+        assert!(blocked.to_string().contains("depend on it"));
+        let cycle = CatalogError::DependencyCycle(vec![crate::depend::ObjectAddress::new(
+            crate::oid::Oid::new(1),
+            crate::oid::Oid::new(2),
+        )]);
+        assert!(cycle.to_string().contains("cycle"));
         assert_eq!(
             CatalogError::Corrupt("bad checksum".into()).to_string(),
             "corrupt catalog data: bad checksum"

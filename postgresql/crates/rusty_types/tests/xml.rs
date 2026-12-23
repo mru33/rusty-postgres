@@ -2,7 +2,9 @@
 
 use rusty_types::datum::Datum;
 use rusty_types::oid;
-use rusty_types::xml::{Xml, xml_is_well_formed, xmlparse_document};
+use rusty_types::xml::{
+    MAX_ENTITY_EXPANSIONS, Xml, normalize_attribute_value, xml_is_well_formed, xmlparse_document,
+};
 
 const DOCUMENT: &str = r#"<?xml version="1.0"?>
 <root a="1" b='two'>
@@ -93,6 +95,58 @@ fn xml_constructor_helpers() {
     let xml = xmlparse_document("<a><b/></a>").unwrap();
     assert_eq!(xml.to_string(), "<a><b/></a>");
     assert!(xmlparse_document("<a>").is_err());
+}
+
+#[test]
+fn xml_attribute_value_normalization() {
+    assert_eq!(normalize_attribute_value("a\r\nb\tc\nd"), "a b c d");
+    assert_eq!(normalize_attribute_value("a  b"), "a  b");
+    assert!(xml_is_well_formed("<r a=\"x&#10;y\"/>"));
+}
+
+#[test]
+fn xml_namespaces_declared() {
+    assert!(xml_is_well_formed(
+        r#"<root xmlns="urn" xmlns:a="urn:a"><a:child a:x="1"/></root>"#
+    ));
+    assert!(xml_is_well_formed(
+        r#"<root xmlns:a="urn:a"><child a:x="1"/></root>"#
+    ));
+}
+
+#[test]
+fn xml_namespaces_undeclared_prefix() {
+    assert!(!xml_is_well_formed("<root><a:child/></root>"));
+    assert!(!xml_is_well_formed(r#"<root a:x="1"/>"#));
+    assert!(!xml_is_well_formed(
+        r#"<root xmlns:a="urn"><b:child/></root>"#
+    ));
+}
+
+#[test]
+fn xml_namespace_scope_is_lexical() {
+    assert!(!xml_is_well_formed(
+        r#"<root><a:child xmlns:a="urn"/><a:sibling/></root>"#
+    ));
+    assert!(xml_is_well_formed(
+        r#"<root><a:child xmlns:a="urn"><a:grand/></a:child></root>"#
+    ));
+}
+
+#[test]
+fn xml_entity_expansion_limit() {
+    let allowed = format!("<r>{}</r>", "&amp;".repeat(MAX_ENTITY_EXPANSIONS));
+    assert!(xml_is_well_formed(&allowed));
+    let too_many = format!("<r>{}</r>", "&amp;".repeat(MAX_ENTITY_EXPANSIONS + 1));
+    assert!(!xml_is_well_formed(&too_many));
+}
+
+#[test]
+fn xml_cdata_and_pi_handling() {
+    assert!(xml_is_well_formed(
+        "<r><![CDATA[<x>&amp;]]><?target data?></r>"
+    ));
+    assert!(!xml_is_well_formed("<r><![CDATA[x]></r>"));
 }
 
 #[test]

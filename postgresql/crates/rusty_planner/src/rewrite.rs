@@ -75,6 +75,7 @@ mod tests {
                 hidden_from_star: false,
             }],
             subquery: None,
+            cte: None,
         }
     }
 
@@ -93,6 +94,7 @@ mod tests {
             distinct: false,
             distinct_on: Vec::new(),
             set_op: None,
+            ctes: Vec::new(),
         })
     }
 

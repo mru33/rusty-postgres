@@ -9,6 +9,7 @@
 //! The crate is organised as follows:
 //!
 //! * [`lsn`] - log sequence numbers and PostgreSQL-style formatting.
+//! * [`pitr`] - recovery targets, signals and point-in-time recovery records.
 //! * [`record`] - the self-describing record format.
 //! * [`compression`] - pluggable payload codecs and compression statistics.
 //! * [`segment`] - segment sizing, naming, archiving and recycling.
@@ -45,6 +46,7 @@ pub mod error;
 pub mod fpi;
 pub mod group_commit;
 pub mod lsn;
+pub mod pitr;
 pub mod reader;
 pub mod record;
 pub mod recovery;
@@ -66,7 +68,9 @@ pub use commit_ts::{
     COMMIT_TS_ENTRY_SIZE, CommitTimestampRecord, CommitTimestampStore, DEFAULT_COMMIT_TS_ENTRIES,
     XACT_COMMIT,
 };
-pub use compression::{NO_COMPRESSION, NoCompression, RLE, RleCodec, WalCodec, WalStats};
+pub use compression::{
+    LZ4, Lz4Codec, MAX_LZ4_OUTPUT, NO_COMPRESSION, NoCompression, RLE, RleCodec, WalCodec, WalStats,
+};
 pub use control::{
     CheckpointBatch, CheckpointConfig, CheckpointPlan, CheckpointPolicy, CheckpointTrigger,
     Checkpointer, ControlFile, ControlFileState,
@@ -78,6 +82,11 @@ pub use fpi::{
 };
 pub use group_commit::{Completion, GroupCommitConfig, GroupCommitStats, GroupCommitWriter};
 pub use lsn::Lsn;
+pub use pitr::{
+    END_OF_RECOVERY_INFO, EndOfRecoveryRecord, PITR_RMID, RESTORE_POINT_INFO, RecoveryFinish,
+    RecoveryOutcome, RecoveryPause, RecoverySignal, RecoveryTarget, RecoveryTargetAction,
+    RecoveryTargetConfig, RestorePointRecord, SharedRecoveryPause,
+};
 pub use reader::{Records, WalReader};
 pub use record::{
     EncodedRecord, MAX_RECORD_SIZE, MAX_UNCOMPRESSED_PAYLOAD, MIN_COMPRESSION_SAVING, WalRecord,

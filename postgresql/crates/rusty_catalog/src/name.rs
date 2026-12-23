@@ -166,6 +166,129 @@ pub fn truncate_identifier(name: &str, max_bytes: usize) -> &str {
     &name[..end]
 }
 
+/// Quotes an identifier the way PostgreSQL's `quote_ident` does.
+///
+/// A name is returned unchanged when it is a bare identifier of lower-case
+/// letters, digits, underscores and dollar signs (starting with a letter or
+/// underscore) and is not a reserved SQL keyword. Anything else is wrapped in
+/// double quotes with embedded quotes doubled.
+pub fn quote_ident(name: &str) -> String {
+    if is_bare_identifier(name) && !is_reserved_keyword(name) {
+        return name.to_owned();
+    }
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for character in name.chars() {
+        if character == '"' {
+            quoted.push('"');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn is_bare_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !(first == '_' || (first.is_alphabetic() && !first.is_uppercase())) {
+        return false;
+    }
+    characters.all(|character| {
+        character == '_'
+            || character == '$'
+            || character.is_ascii_digit()
+            || (character.is_alphanumeric() && !character.is_uppercase())
+    })
+}
+
+/// PostgreSQL's reserved SQL keywords.
+fn is_reserved_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "all"
+            | "analyse"
+            | "analyze"
+            | "and"
+            | "any"
+            | "array"
+            | "as"
+            | "asc"
+            | "asymmetric"
+            | "both"
+            | "case"
+            | "cast"
+            | "check"
+            | "collate"
+            | "column"
+            | "constraint"
+            | "create"
+            | "current_catalog"
+            | "current_date"
+            | "current_role"
+            | "current_time"
+            | "current_timestamp"
+            | "current_user"
+            | "default"
+            | "deferrable"
+            | "desc"
+            | "distinct"
+            | "do"
+            | "else"
+            | "end"
+            | "except"
+            | "false"
+            | "fetch"
+            | "for"
+            | "foreign"
+            | "from"
+            | "grant"
+            | "group"
+            | "having"
+            | "in"
+            | "initially"
+            | "intersect"
+            | "into"
+            | "lateral"
+            | "leading"
+            | "limit"
+            | "localtime"
+            | "localtimestamp"
+            | "not"
+            | "null"
+            | "offset"
+            | "on"
+            | "only"
+            | "or"
+            | "order"
+            | "placing"
+            | "primary"
+            | "references"
+            | "returning"
+            | "select"
+            | "session_user"
+            | "some"
+            | "symmetric"
+            | "system_user"
+            | "table"
+            | "then"
+            | "to"
+            | "trailing"
+            | "true"
+            | "union"
+            | "unique"
+            | "user"
+            | "using"
+            | "variadic"
+            | "when"
+            | "where"
+            | "window"
+            | "with"
+    )
+}
+
 /// Rejects empty identifiers and identifiers containing a NUL byte.
 fn validate(raw: &str) -> Result<(), CatalogError> {
     if raw.is_empty() {
@@ -230,5 +353,18 @@ mod tests {
             Ident::parse("\"abc"),
             Err(CatalogError::InvalidName(_))
         ));
+    }
+
+    #[test]
+    fn quoting_follows_postgresql_rules() {
+        use super::quote_ident;
+        assert_eq!(quote_ident("simple"), "simple");
+        assert_eq!(quote_ident("_ok$1"), "_ok$1");
+        assert_eq!(quote_ident("Mixed"), "\"Mixed\"");
+        assert_eq!(quote_ident("select"), "\"select\"");
+        assert_eq!(quote_ident("has space"), "\"has space\"");
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(quote_ident("1abc"), "\"1abc\"");
+        assert_eq!(quote_ident(""), "\"\"");
     }
 }

@@ -107,6 +107,165 @@ pub fn try_unpack(bytes: &[u8], bit_width: u8, count: usize) -> Result<Vec<u64>,
     Ok(out)
 }
 
+/// Which bit-unpacking implementation is selected at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpackImplementation {
+    /// The reference bit-by-bit decoder.
+    Scalar,
+    /// Word-at-a-time decoding for byte-aligned widths.
+    Vectorized,
+}
+
+/// Selects the unpacking implementation from the available SIMD features.
+#[must_use]
+pub fn unpack_implementation() -> UnpackImplementation {
+    if rusty_sys::simd::avx2_available() || rusty_sys::simd::neon_available() {
+        UnpackImplementation::Vectorized
+    } else {
+        UnpackImplementation::Scalar
+    }
+}
+
+/// Decodes with the runtime-selected implementation.
+pub fn try_unpack_selected(
+    bytes: &[u8],
+    bit_width: u8,
+    count: usize,
+) -> Result<Vec<u64>, CodecError> {
+    match unpack_implementation() {
+        UnpackImplementation::Vectorized => try_unpack_vectorized(bytes, bit_width, count),
+        UnpackImplementation::Scalar => try_unpack(bytes, bit_width, count),
+    }
+}
+
+/// Word-at-a-time unpacking for byte-aligned widths (8, 16, 32, 64).
+///
+/// Other widths fall back to the scalar reference. The lane layout is the same
+/// as [`try_unpack`], so both implementations produce identical values.
+pub fn try_unpack_vectorized(
+    bytes: &[u8],
+    bit_width: u8,
+    count: usize,
+) -> Result<Vec<u64>, CodecError> {
+    if bit_width > 64 {
+        return Err(CodecError::InvalidBitWidth);
+    }
+    if count > crate::MAX_VALUES {
+        return Err(CodecError::TooLarge);
+    }
+    if !matches!(bit_width, 0 | 8 | 16 | 32 | 64) {
+        return try_unpack(bytes, bit_width, count);
+    }
+    let bits = count
+        .checked_mul(usize::from(bit_width))
+        .ok_or(CodecError::Overflow)?;
+    let expected = bits.div_ceil(8);
+    if bytes.len() < expected {
+        return Err(CodecError::Truncated);
+    }
+    if bytes.len() > expected {
+        return Err(CodecError::corrupt("trailing bytes after bit-packed data"));
+    }
+    if bit_width == 0 {
+        return Ok(vec![0; count]);
+    }
+    let bytes_per_value = usize::from(bit_width / 8);
+    let mut out = vec![0u64; count];
+    let mut position = 0usize;
+    for start in (0..count).step_by(VECTOR_VALUES) {
+        let chunk_len = (count - start).min(VECTOR_VALUES);
+        for lane in 0..LANES {
+            let in_lane = values_in_lane(chunk_len, lane);
+            let needed = in_lane * bytes_per_value;
+            let end = position.checked_add(needed).ok_or(CodecError::Overflow)?;
+            let slice = bytes.get(position..end).ok_or(CodecError::Truncated)?;
+            position = end;
+            decode_aligned_lane(slice, bit_width, in_lane, &mut out, start + lane)?;
+        }
+    }
+    Ok(out)
+}
+
+fn decode_aligned_lane(
+    slice: &[u8],
+    bit_width: u8,
+    count: usize,
+    out: &mut [u64],
+    first: usize,
+) -> Result<(), CodecError> {
+    let mut written = 0usize;
+    let mut position = 0usize;
+    while written < count {
+        match bit_width {
+            8 => {
+                while written + 8 <= count {
+                    let word = read_word(slice, &mut position)?;
+                    for offset in 0..8 {
+                        out[first + (written + offset) * LANES] = (word >> (8 * offset)) & 0xff;
+                    }
+                    written += 8;
+                }
+                while written < count {
+                    out[first + written * LANES] = u64::from(slice[position]);
+                    position += 1;
+                    written += 1;
+                }
+            }
+            16 => {
+                while written + 4 <= count {
+                    let word = read_word(slice, &mut position)?;
+                    for offset in 0..4 {
+                        out[first + (written + offset) * LANES] = (word >> (16 * offset)) & 0xffff;
+                    }
+                    written += 4;
+                }
+                while written < count {
+                    let raw = u16::from_le_bytes([slice[position], slice[position + 1]]);
+                    out[first + written * LANES] = u64::from(raw);
+                    position += 2;
+                    written += 1;
+                }
+            }
+            32 => {
+                while written + 2 <= count {
+                    let word = read_word(slice, &mut position)?;
+                    out[first + written * LANES] = word & 0xffff_ffff;
+                    out[first + (written + 1) * LANES] = word >> 32;
+                    written += 2;
+                }
+                while written < count {
+                    let raw = u32::from_le_bytes([
+                        slice[position],
+                        slice[position + 1],
+                        slice[position + 2],
+                        slice[position + 3],
+                    ]);
+                    out[first + written * LANES] = u64::from(raw);
+                    position += 4;
+                    written += 1;
+                }
+            }
+            64 => {
+                while written < count {
+                    out[first + written * LANES] = read_word(slice, &mut position)?;
+                    written += 1;
+                }
+            }
+            _ => return Err(CodecError::InvalidBitWidth),
+        }
+    }
+    Ok(())
+}
+
+fn read_word(slice: &[u8], position: &mut usize) -> Result<u64, CodecError> {
+    let end = (*position).checked_add(8).ok_or(CodecError::Overflow)?;
+    let bytes = slice.get(*position..end).ok_or(CodecError::Truncated)?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    *position = end;
+    Ok(u64::from_le_bytes(word))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +376,35 @@ mod tests {
         assert_eq!(try_pack(&[4], 2), Err(CodecError::Overflow));
         assert_eq!(try_pack(&[1], 65), Err(CodecError::InvalidBitWidth));
         assert!(pack(&[4], 2).is_empty());
+    }
+
+    #[test]
+    fn vectorized_unpack_matches_scalar_for_every_width() {
+        let mut seed = 1234u64;
+        for width in 0..=64u8 {
+            let mask = if width == 64 {
+                u64::MAX
+            } else if width == 0 {
+                0
+            } else {
+                (1u64 << width) - 1
+            };
+            for count in [0usize, 1, 7, 8, 63, 64, 65, 137, 1024, 1025] {
+                let values: Vec<u64> = (0..count).map(|_| lcg(&mut seed) & mask).collect();
+                let packed = pack(&values, width);
+                let scalar = try_unpack(&packed, width, count).expect("scalar");
+                let vectorized = try_unpack_vectorized(&packed, width, count).expect("vectorized");
+                assert_eq!(vectorized, scalar, "width {width}, count {count}");
+                assert_eq!(
+                    try_unpack_selected(&packed, width, count).expect("selected"),
+                    scalar
+                );
+            }
+        }
+        assert!(matches!(
+            unpack_implementation(),
+            UnpackImplementation::Scalar | UnpackImplementation::Vectorized
+        ));
     }
 
     #[test]

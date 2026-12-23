@@ -9,9 +9,11 @@ use std::path::Path;
 
 use rusty_storage::page::{PAGE_SIZE, Page};
 use rusty_types::oid::{OID_BYTEA, OID_INVALID};
+use rusty_wal::WalWriter;
 
 use crate::am::IndexKind;
 use crate::amcheck::{CheckError, CheckReport};
+use crate::btree_wal::{BTREE_RMID, BTreeWalOp};
 use crate::error::IndexError;
 use crate::key::{KeyComparator, OrdComparator};
 use crate::layout::{
@@ -21,6 +23,7 @@ use crate::pageinspect::{
     FLAG_INTERNAL, FLAG_LEAF, IndexItem, IndexStat, PageClass, PageHeaderInfo, PageInspect,
     scan_stat,
 };
+use crate::stats::BTreeStats;
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -158,7 +161,7 @@ impl Meta {
     }
 }
 
-fn read_meta(store: &mut Store) -> Result<Meta, IndexError> {
+pub(crate) fn read_meta(store: &mut Store) -> Result<Meta, IndexError> {
     let page = store.read(META_BLOCK)?;
     if page.special() != PAGE_SIZE as u16 {
         return Err(IndexError::Corrupt(
@@ -301,6 +304,7 @@ fn compare_separators<C: KeyComparator>(a: &Separator, b: &Separator) -> std::cm
 pub struct BTreeIndex<C: KeyComparator = OrdComparator> {
     pub(crate) store: Store,
     pub(crate) meta: Meta,
+    pub(crate) wal: Option<WalWriter>,
     _comparator: PhantomData<C>,
 }
 
@@ -337,6 +341,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(Self {
             store,
             meta,
+            wal: None,
             _comparator: PhantomData,
         })
     }
@@ -368,6 +373,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(Self {
             store,
             meta,
+            wal: None,
             _comparator: PhantomData,
         })
     }
@@ -494,6 +500,44 @@ impl<C: KeyComparator> BTreeIndex<C> {
         Ok(())
     }
 
+    /// Attaches a WAL writer so later mutations emit page-image records.
+    pub fn attach_wal(&mut self, wal: WalWriter) {
+        self.wal = Some(wal);
+    }
+
+    /// Returns `true` when a WAL writer is attached.
+    #[must_use]
+    pub fn has_wal(&self) -> bool {
+        self.wal.is_some()
+    }
+
+    /// Flushes the attached WAL writer, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when the WAL flush fails.
+    pub fn flush_wal(&mut self) -> Result<(), IndexError> {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.flush()
+                .map_err(|error| IndexError::Corrupt(format!("B-tree WAL flush: {error}")))?;
+        }
+        Ok(())
+    }
+
+    fn log_snapshot(&mut self, op: BTreeWalOp) -> Result<(), IndexError> {
+        let blocks = self.store.nblocks();
+        let Some(wal) = self.wal.as_mut() else {
+            return Ok(());
+        };
+        for block in 0..blocks {
+            let page = self.store.read(block)?;
+            let payload = crate::btree_wal::encode_page_image(op, block, &page);
+            wal.append(0, BTREE_RMID, op.as_u8(), &payload)
+                .map_err(|error| IndexError::Corrupt(format!("B-tree WAL append: {error}")))?;
+        }
+        Ok(())
+    }
+
     fn alloc_block(&mut self) -> Result<u32, IndexError> {
         if self.meta.free_head == INVALID_BLOCK {
             return self.store.alloc();
@@ -569,8 +613,10 @@ impl<C: KeyComparator> BTreeIndex<C> {
         payload: Option<&[u8]>,
     ) -> Result<bool, IndexError> {
         Self::check_key(key)?;
+        let before_level = self.meta.level;
         let outcome = self.insert_at(self.meta.root, key, tid, payload)?;
         let inserted = outcome.inserted();
+        let split = matches!(&outcome, InsertOutcome::Split { .. });
         if let InsertOutcome::Split {
             left_high,
             right,
@@ -597,6 +643,16 @@ impl<C: KeyComparator> BTreeIndex<C> {
             self.meta.level = new_level;
         }
         write_meta(&mut self.store, &self.meta)?;
+        if inserted {
+            if split {
+                self.log_snapshot(BTreeWalOp::Split)?;
+                if self.meta.level > before_level {
+                    self.log_snapshot(BTreeWalOp::NewRoot)?;
+                }
+            } else {
+                self.log_snapshot(BTreeWalOp::Insert)?;
+            }
+        }
         Ok(inserted)
     }
 
@@ -1060,6 +1116,9 @@ impl<C: KeyComparator> BTreeIndex<C> {
         }
         let _ = collapsed;
         write_meta(&mut self.store, &self.meta)?;
+        if outcome.deleted {
+            self.log_snapshot(BTreeWalOp::Delete)?;
+        }
         Ok(outcome.deleted)
     }
 
@@ -1097,6 +1156,7 @@ impl<C: KeyComparator> BTreeIndex<C> {
             self.collapse_root_links()?;
         }
         write_meta(&mut self.store, &self.meta)?;
+        self.log_snapshot(BTreeWalOp::Delete)?;
         Ok(removed)
     }
 
@@ -1106,6 +1166,11 @@ impl<C: KeyComparator> BTreeIndex<C> {
         match header.kind {
             PageKind::Leaf => {
                 if layout::read_leaf_postings(&page)?.is_empty() {
+                    let mut marked = page;
+                    let mut marked_header = header.clone();
+                    marked_header.left = block;
+                    layout::write_header(&mut marked, &marked_header)?;
+                    self.store.write(block, &mut marked)?;
                     self.unlink_page(block, &header)?;
                     Ok(true)
                 } else {
@@ -1546,6 +1611,63 @@ impl<C: KeyComparator> BTreeIndex<C> {
     /// Same as [`len`](Self::len).
     pub fn is_empty(&mut self) -> Result<bool, IndexError> {
         Ok(self.len()? == 0)
+    }
+
+    /// Returns structural and space statistics for the B-tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when a page
+    /// cannot be read.
+    pub fn stats(&mut self) -> Result<BTreeStats, IndexError> {
+        let mut stats = BTreeStats {
+            level: self.meta.level,
+            pages: u64::from(self.store.nblocks()),
+            leaf_pages: 0,
+            internal_pages: 0,
+            free_pages: 0,
+            entries: 0,
+            average_item_size: 0,
+            average_leaf_density: 0.0,
+            fill_factor_percent: 0,
+            deduplicated_keys: 0,
+            posting_entries: 0,
+        };
+        let mut item_bytes = 0u64;
+        let mut leaf_used = 0u64;
+        let mut leaf_capacity = 0u64;
+        for block in 1..self.store.nblocks() {
+            let page = self.store.read(block)?;
+            let header = layout::read_header(&page)?;
+            match header.kind {
+                PageKind::Leaf => {
+                    stats.leaf_pages += 1;
+                    leaf_capacity += layout::capacity() as u64;
+                    for posting in layout::read_leaf_postings(&page)? {
+                        let encoded = layout::encode_leaf_posting_with(
+                            &posting.key,
+                            &posting.tids,
+                            &posting.payloads,
+                        );
+                        stats.deduplicated_keys += 1;
+                        stats.posting_entries += posting.tids.len() as u64;
+                        stats.entries += posting.tids.len() as u64;
+                        item_bytes += encoded.len() as u64;
+                        leaf_used += layout::item_cost(encoded.len()) as u64;
+                    }
+                }
+                PageKind::Internal => stats.internal_pages += 1,
+                PageKind::Free => stats.free_pages += 1,
+            }
+        }
+        stats.average_item_size = item_bytes.checked_div(stats.deduplicated_keys).unwrap_or(0);
+        if leaf_capacity > 0 {
+            stats.average_leaf_density = leaf_used as f64 / leaf_capacity as f64;
+            stats.fill_factor_percent = (stats.average_leaf_density * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+        }
+        Ok(stats)
     }
 
     fn leftmost_leaf(&mut self) -> Result<u32, IndexError> {

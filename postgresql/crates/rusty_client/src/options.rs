@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::ClientError;
+
 /// How the client should use TLS.
 ///
 /// TLS is negotiated with `SSLRequest`. A server that answers `'S'` switches
@@ -27,6 +29,36 @@ pub enum SslMode {
     VerifyFull,
 }
 
+/// Reconnection retry policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of connection attempts; zero is treated as one.
+    pub attempts: u32,
+    /// Base delay between attempts.
+    pub backoff: Duration,
+}
+
+impl RetryPolicy {
+    /// A policy with the given attempt limit and base backoff.
+    pub fn new(attempts: u32, backoff: Duration) -> Self {
+        Self { attempts, backoff }
+    }
+
+    /// Exponential delay before attempt `attempt`, counted from zero.
+    pub fn delay(&self, attempt: u32) -> Duration {
+        self.backoff.saturating_mul(1u32 << attempt.min(16))
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 3,
+            backoff: Duration::from_millis(100),
+        }
+    }
+}
+
 /// Parameters for [`Client::connect`](crate::Client::connect).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientOptions {
@@ -42,10 +74,18 @@ pub struct ClientOptions {
     pub password: Option<String>,
     /// Optional `application_name` startup parameter.
     pub application_name: Option<String>,
+    /// Optional `client_encoding` startup parameter.
+    pub client_encoding: Option<String>,
+    /// Optional `options` startup parameter, such as `-c statement_timeout=5s`.
+    pub options: Option<String>,
+    /// Application name used when [`Self::application_name`] is absent.
+    pub fallback_application_name: Option<String>,
     /// Optional `replication` startup parameter, such as `database`.
     pub replication: Option<String>,
     /// Limit for establishing the connection and completing startup.
     pub connect_timeout: Option<Duration>,
+    /// Retry policy for reconnection and pool health checks.
+    pub retry: RetryPolicy,
     /// Request TCP keepalive.
     ///
     /// The standard library exposes no portable `SO_KEEPALIVE` setter and this
@@ -76,8 +116,12 @@ impl Default for ClientOptions {
             database: None,
             password: None,
             application_name: None,
+            client_encoding: None,
+            options: None,
+            fallback_application_name: None,
             replication: None,
             connect_timeout: None,
+            retry: RetryPolicy::default(),
             keepalive: false,
             sslmode: SslMode::Prefer,
             sslrootcert: None,
@@ -126,6 +170,24 @@ impl ClientOptions {
         self
     }
 
+    /// Sets `client_encoding`.
+    pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
+        self.client_encoding = Some(encoding.into());
+        self
+    }
+
+    /// Sets the `options` startup parameter.
+    pub fn with_options(mut self, options: impl Into<String>) -> Self {
+        self.options = Some(options.into());
+        self
+    }
+
+    /// Sets the fallback application name.
+    pub fn with_fallback_application_name(mut self, name: impl Into<String>) -> Self {
+        self.fallback_application_name = Some(name.into());
+        self
+    }
+
     /// Sets the `replication` startup parameter.
     pub fn with_replication(mut self, mode: impl Into<String>) -> Self {
         self.replication = Some(mode.into());
@@ -135,6 +197,12 @@ impl ClientOptions {
     /// Sets the connection timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the reconnection retry policy.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
         self
     }
 
@@ -167,6 +235,73 @@ impl ClientOptions {
         self.sslkey = Some(path.into());
         self
     }
+
+    /// Startup-packet parameters resolved from the process environment.
+    ///
+    /// Precedence per parameter is explicit option, then `PGAPPNAME`,
+    /// `PGCLIENTENCODING` or `PGOPTIONS`, then the default. A configured
+    /// fallback application name is used only when no application name
+    /// results.
+    pub fn startup_parameters(&self) -> Result<Vec<(String, String)>, ClientError> {
+        self.startup_parameters_with_env(&|name| std::env::var(name).ok())
+    }
+
+    /// Like [`Self::startup_parameters`], but reads the environment through
+    /// `lookup`.
+    pub fn startup_parameters_with_env(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(String, String)>, ClientError> {
+        let database = self.database.as_deref().unwrap_or(&self.user);
+        let application_name = self
+            .application_name
+            .clone()
+            .or_else(|| non_empty(lookup("PGAPPNAME")))
+            .or_else(|| self.fallback_application_name.clone());
+        let client_encoding = self
+            .client_encoding
+            .clone()
+            .or_else(|| non_empty(lookup("PGCLIENTENCODING")));
+        let options = self
+            .options
+            .clone()
+            .or_else(|| non_empty(lookup("PGOPTIONS")));
+
+        let mut parameters = Vec::new();
+        push_startup(&mut parameters, "user", &self.user)?;
+        push_startup(&mut parameters, "database", database)?;
+        if let Some(value) = application_name {
+            push_startup(&mut parameters, "application_name", &value)?;
+        }
+        if let Some(value) = client_encoding {
+            push_startup(&mut parameters, "client_encoding", &value)?;
+        }
+        if let Some(value) = options {
+            push_startup(&mut parameters, "options", &value)?;
+        }
+        if let Some(value) = self.replication.as_deref() {
+            push_startup(&mut parameters, "replication", value)?;
+        }
+        Ok(parameters)
+    }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+fn push_startup(
+    parameters: &mut Vec<(String, String)>,
+    name: &str,
+    value: &str,
+) -> Result<(), ClientError> {
+    if name.contains('\0') || value.contains('\0') {
+        return Err(ClientError::Protocol(format!(
+            "startup parameter {name:?} contains a NUL byte"
+        )));
+    }
+    parameters.push((name.to_owned(), value.to_owned()));
+    Ok(())
 }
 
 /// Best-effort libpq-style default user: `PGUSER`, then the OS user.

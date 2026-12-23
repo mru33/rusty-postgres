@@ -44,6 +44,8 @@ pub const CATALOG_META: u8 = 4;
 pub const CATALOG_INDEX_INSERT: u8 = 5;
 /// Record kind: delete an index entry.
 pub const CATALOG_INDEX_DELETE: u8 = 6;
+/// Record kind: an object was dropped by a drop plan.
+pub const CATALOG_DROP_OBJECT: u8 = 7;
 
 /// One logical catalog change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +101,11 @@ pub enum CatalogRecord {
         /// Heap tuple identifier.
         tid: u64,
     },
+    /// A drop plan removed the object at `address`.
+    DropObject {
+        /// Original address of the dropped object.
+        address: crate::depend::ObjectAddress,
+    },
 }
 
 impl CatalogRecord {
@@ -111,6 +118,7 @@ impl CatalogRecord {
             Self::Meta { .. } => CATALOG_META,
             Self::IndexInsert { .. } => CATALOG_INDEX_INSERT,
             Self::IndexDelete { .. } => CATALOG_INDEX_DELETE,
+            Self::DropObject { .. } => CATALOG_DROP_OBJECT,
         }
     }
 
@@ -150,6 +158,11 @@ impl CatalogRecord {
                 put_u32(&mut out, index.value());
                 put_bytes(&mut out, key);
                 put_u64(&mut out, *tid);
+            }
+            Self::DropObject { address } => {
+                put_u32(&mut out, address.class.value());
+                put_u32(&mut out, address.object.value());
+                put_u32(&mut out, address.sub_id);
             }
         }
         out
@@ -216,6 +229,13 @@ impl CatalogRecord {
                     Self::IndexDelete { index, key, tid }
                 }
             }
+            CATALOG_DROP_OBJECT => Self::DropObject {
+                address: crate::depend::ObjectAddress::with_sub_id(
+                    Oid::new(cursor.u32()?),
+                    Oid::new(cursor.u32()?),
+                    cursor.u32()?,
+                ),
+            },
             other => {
                 return Err(WalError::corrupt(format!(
                     "unknown catalog record kind {other}"
@@ -470,6 +490,9 @@ impl CatalogRedo {
                     let _ = btree.delete(&key, IndexTid::new(tid));
                 }
             }
+            // The row records that follow a drop marker perform the removal;
+            // the marker preserves the original object address in the log.
+            CatalogRecord::DropObject { .. } => {}
         }
         self.applied_lsn = record.lsn;
         self.replayed += 1;

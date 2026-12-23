@@ -151,6 +151,10 @@ impl MemoryRegistry {
         lock(&self.contexts).push(Arc::downgrade(&context.shared));
     }
 
+    pub(crate) fn register_shared_handle(&self, shared: &Arc<ContextShared>) {
+        lock(&self.contexts).push(Arc::downgrade(shared));
+    }
+
     /// Returns a snapshot of every live registered context tree.
     ///
     /// Entries whose contexts have been dropped are pruned.

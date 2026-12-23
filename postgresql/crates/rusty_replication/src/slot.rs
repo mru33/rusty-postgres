@@ -20,9 +20,11 @@ use crate::error::ReplicationError;
 pub const MAX_SLOT_NAME_LEN: usize = 63;
 
 const SLOT_MAGIC: [u8; 8] = *b"RPSLOT01";
-const SLOT_VERSION: u32 = 2;
+const SLOT_VERSION: u32 = 3;
+const SLOT_VERSION_V2: u32 = 2;
 const SLOT_VERSION_V1: u32 = 1;
 const MAX_PLUGIN_NAME_LEN: usize = 64;
+const MAX_DATABASE_NAME_LEN: usize = 63;
 
 /// Whether a slot streams physical WAL or decoded logical changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,10 @@ pub struct ReplicationSlot {
     pub catalog_xmin: u32,
     /// Oldest transaction id the slot needs.
     pub xmin: u32,
+    /// Database the logical slot belongs to.
+    pub database: Option<String>,
+    /// Whether the slot supports two-phase decoding.
+    pub two_phase: bool,
     /// Process id currently streaming from the slot, if any.
     pub active_pid: Option<u32>,
 }
@@ -100,6 +106,8 @@ impl ReplicationSlot {
             confirmed_flush_lsn: restart_lsn,
             catalog_xmin: 0,
             xmin: 0,
+            database: None,
+            two_phase: false,
             active_pid: None,
         }
     }
@@ -114,8 +122,22 @@ impl ReplicationSlot {
             confirmed_flush_lsn: restart_lsn,
             catalog_xmin: 0,
             xmin: 0,
+            database: None,
+            two_phase: false,
             active_pid: None,
         }
+    }
+
+    /// Sets the database name.
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    /// Sets the two-phase flag.
+    pub fn with_two_phase(mut self, two_phase: bool) -> Self {
+        self.two_phase = two_phase;
+        self
     }
 
     /// Whether this is a physical slot.
@@ -156,6 +178,20 @@ impl ReplicationSlot {
         out.extend_from_slice(&self.confirmed_flush_lsn.as_u64().to_le_bytes());
         out.extend_from_slice(&self.catalog_xmin.to_le_bytes());
         out.extend_from_slice(&self.xmin.to_le_bytes());
+        match &self.database {
+            Some(database) => {
+                if database.len() > MAX_DATABASE_NAME_LEN {
+                    return Err(ReplicationError::Config(
+                        "database name is too long".to_owned(),
+                    ));
+                }
+                out.push(1);
+                out.extend_from_slice(&(database.len() as u16).to_le_bytes());
+                out.extend_from_slice(database.as_bytes());
+            }
+            None => out.push(0),
+        }
+        out.push(u8::from(self.two_phase));
         out.push(self.kind.as_byte());
         let active_pid = self.active_pid.map_or(-1, |pid| pid as i32);
         out.extend_from_slice(&active_pid.to_le_bytes());
@@ -166,7 +202,8 @@ impl ReplicationSlot {
 
     /// Parses a slot file, verifying its CRC and structure.
     ///
-    /// Version 1 files (physical slots without `xmin`) are still accepted.
+    /// Older version 1 and 2 files are still accepted; fields they lack default
+    /// to `None`, `false` or zero.
     fn decode(bytes: &[u8]) -> Result<Self, ReplicationError> {
         if bytes.len() < 4 {
             return Err(ReplicationError::corrupt("slot file is truncated"));
@@ -188,7 +225,7 @@ impl ReplicationSlot {
             return Err(ReplicationError::corrupt("slot file magic does not match"));
         }
         let version = cursor.u32()?;
-        if version != SLOT_VERSION && version != SLOT_VERSION_V1 {
+        if !matches!(version, SLOT_VERSION | SLOT_VERSION_V2 | SLOT_VERSION_V1) {
             return Err(ReplicationError::corrupt(format!(
                 "unsupported slot file version {version}"
             )));
@@ -214,6 +251,8 @@ impl ReplicationSlot {
         let restart_lsn = Lsn::new(cursor.u64()?);
         let confirmed_flush_lsn = Lsn::new(cursor.u64()?);
         let catalog_xmin = cursor.u32()?;
+        let mut database = None;
+        let mut two_phase = false;
         let (xmin, kind) = if version == SLOT_VERSION_V1 {
             let kind = if plugin.is_some() {
                 SlotKind::Logical
@@ -223,6 +262,26 @@ impl ReplicationSlot {
             (0, kind)
         } else {
             let xmin = cursor.u32()?;
+            if version == SLOT_VERSION {
+                if cursor.u8()? != 0 {
+                    let len = cursor.u16()? as usize;
+                    if len > MAX_DATABASE_NAME_LEN {
+                        return Err(ReplicationError::corrupt("invalid database name length"));
+                    }
+                    database = Some(
+                        std::str::from_utf8(cursor.take(len)?)
+                            .map_err(|_| {
+                                ReplicationError::corrupt("database name is not valid UTF-8")
+                            })?
+                            .to_owned(),
+                    );
+                }
+                two_phase = match cursor.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ReplicationError::corrupt("invalid two-phase flag")),
+                };
+            }
             let kind = SlotKind::from_byte(cursor.take(1)?[0])
                 .ok_or_else(|| ReplicationError::corrupt("invalid slot kind"))?;
             (xmin, kind)
@@ -255,6 +314,8 @@ impl ReplicationSlot {
             confirmed_flush_lsn,
             catalog_xmin,
             xmin,
+            database,
+            two_phase,
             active_pid,
         })
     }
@@ -513,6 +574,30 @@ impl SlotStore {
         Ok(slot)
     }
 
+    /// Sets the database of a logical slot.
+    pub fn set_database(
+        &self,
+        name: &str,
+        database: Option<String>,
+    ) -> Result<ReplicationSlot, ReplicationError> {
+        let mut slot = self.load(name)?;
+        slot.database = database;
+        self.save(&slot)?;
+        Ok(slot)
+    }
+
+    /// Sets the slot's two-phase decoding flag.
+    pub fn set_two_phase(
+        &self,
+        name: &str,
+        two_phase: bool,
+    ) -> Result<ReplicationSlot, ReplicationError> {
+        let mut slot = self.load(name)?;
+        slot.two_phase = two_phase;
+        self.save(&slot)?;
+        Ok(slot)
+    }
+
     /// Drops a slot and deletes its state file.
     ///
     /// # Errors
@@ -660,6 +745,10 @@ impl<'a> Cursor<'a> {
         let (head, tail) = self.data.split_at(len);
         self.data = tail;
         Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8, ReplicationError> {
+        Ok(self.take(1)?[0])
     }
 
     fn u16(&mut self) -> Result<u16, ReplicationError> {
@@ -1011,6 +1100,8 @@ mod tests {
             confirmed_flush_lsn: Lsn::new(9),
             catalog_xmin: 3,
             xmin: 5,
+            database: Some("app".to_owned()),
+            two_phase: true,
             active_pid: Some(77),
         };
         let encoded = slot.encode().unwrap();

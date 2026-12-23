@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rusty_funcs::{AggregateKind, AggregateState, FuncError, OID_ANY, Registry, cast};
-use rusty_planner::plan::{PlanColumn, WindowFuncPlan};
+use rusty_planner::plan::{PlanColumn, WindowAggPlan, WindowFuncPlan};
 use rusty_planner::query::{
     AggregateExpr, Expr, SortGroupClause, WindowFrame as PlannerWindowFrame, WindowFrameBound,
     WindowFrameExclusion, WindowFrameMode,
@@ -1940,6 +1940,26 @@ pub(crate) fn from_planner_function(
     Ok(WindowExpr::new(name, mapped, spec))
 }
 
+/// Builds the window expressions of a planner [`WindowAggPlan`].
+pub(crate) fn planner_windows(
+    compiler: &Compiler,
+    node: &WindowAggPlan,
+) -> Result<Vec<WindowExpr>, ExecError> {
+    let input_width = node.input.schema().len();
+    let mut windows = Vec::with_capacity(node.functions.len());
+    for (index, function) in node.functions.iter().enumerate() {
+        let frame = from_planner_frame(compiler, &function.frame)?;
+        let spec =
+            WindowSpec::new(node.partition_by.clone(), node.order_by.clone()).with_frame(frame);
+        let name = node
+            .schema
+            .get(input_width + index)
+            .map_or_else(|| function.name.clone(), |column| column.name.clone());
+        windows.push(from_planner_function(function, name, spec)?);
+    }
+    Ok(windows)
+}
+
 /// Compiles a window aggregate over `input`.
 pub(crate) fn compile(
     compiler: &Compiler,
@@ -1948,9 +1968,19 @@ pub(crate) fn compile(
 ) -> Result<Box<dyn ExecNode>, ExecError> {
     let input_node = compiler.compile_plan(input)?;
     let layout = compiler.layout_of(input)?;
+    compile_with_input(compiler, input_node, &layout, windows)
+}
+
+/// Compiles a window aggregate over an already compiled input node.
+pub(crate) fn compile_with_input(
+    compiler: &Compiler,
+    input_node: Box<dyn ExecNode>,
+    layout: &crate::expr::Layout,
+    windows: &[WindowExpr],
+) -> Result<Box<dyn ExecNode>, ExecError> {
     let compiled = windows
         .iter()
-        .map(|window| compile_window(compiler, &layout, window))
+        .map(|window| compile_window(compiler, layout, window))
         .collect::<Result<Vec<_>, _>>()?;
     let mut schema = layout.as_plan_columns();
     for (index, window) in compiled.iter().enumerate() {
@@ -1961,8 +1991,8 @@ pub(crate) fn compile(
         };
         schema.push(PlanColumn::new(name, window.result_type));
     }
-    let input_types = input
-        .schema()
+    let input_types = layout
+        .as_plan_columns()
         .iter()
         .map(|column| column.type_oid)
         .collect();

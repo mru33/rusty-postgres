@@ -2887,6 +2887,11 @@ impl EngineInner {
                         .clone();
                     self.insert_class_row(&renamed, xid, command_id)?;
                 }
+                other => {
+                    return Err(DbError::feature_not_supported(&format!(
+                        "ALTER TABLE action {other:?}"
+                    )));
+                }
             }
         }
         self.persist_relations()?;

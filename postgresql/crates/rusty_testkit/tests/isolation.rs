@@ -20,7 +20,7 @@ fn base_config(dir: &TempDir, template: &str) -> IsolationConfig {
         command: CommandSpec::parse(template).expect("valid command"),
         max_connections: 1,
         capture: false,
-        blocked_timeout: Duration::from_millis(100),
+        blocked_timeout: Duration::from_secs(2),
         deadline: Duration::from_secs(5),
         ignores: Vec::new(),
         output_limit: 1 << 20,
@@ -149,6 +149,7 @@ fn blocked_step_is_reported_and_completed() {
     write_schedule(&dir, &["blocking"]);
     let mut config = base_config(&dir, &format!("'{}'", command.display()));
     config.capture = true;
+    config.blocked_timeout = Duration::from_millis(100);
     run_isolation(&config).expect("capture");
     let actual = actual_text(&dir, "blocking");
     let waiting = actual

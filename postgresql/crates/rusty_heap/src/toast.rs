@@ -22,10 +22,18 @@
 //! Values may be LZ4-compressed per column. Compression happens before
 //! chunking; the tuple descriptor records the codec so reads decompress
 //! transparently.
+//!
+//! # Lock order
+//!
+//! A heap operation takes the table's toast mutex first, then the toast index
+//! mutex, then the chunk page latches owned by [`PageStore`]. No lock is held
+//! across a heap callback.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
-use rusty_storage::{PAGE_SIZE, Page, RelationFile, StorageError};
+use rusty_index::BTreeIndex;
+use rusty_storage::{PAGE_SIZE, StorageError};
 
 use crate::error::HeapError;
 use crate::page::{compact_page_preserving_indexes, init_page};
@@ -44,10 +52,6 @@ pub const TOAST_NO_NEXT_BLOCK: u32 = u32::MAX;
 const MAX_CHUNKS: usize = 1_000_000;
 /// Suffix of the toast index fork.
 pub const TOAST_INDEX_SUFFIX: &str = ".idx";
-/// Magic number of an index entry.
-const INDEX_ENTRY_MAGIC: u16 = 0x5849;
-/// Encoded size of one index entry.
-const INDEX_ENTRY_SIZE: usize = 22;
 
 /// A codec applied to a toasted value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,156 +139,235 @@ pub struct ToastStats {
     pub average_chunk_size: f64,
 }
 
-/// The `(value id, sequence)` to chunk-location index.
-#[derive(Debug)]
+/// One decoded index entry: value id, chunk sequence and chunk location.
+type ToastIndexEntries = Vec<(u64, u32, (u32, u16))>;
+
+/// The `(value id, sequence)` to chunk-location index, backed by a B-tree.
 struct ToastIndex {
-    entries: BTreeMap<(u64, u32), (u32, u16)>,
-    fork: RelationFile,
+    path: std::path::PathBuf,
+    index: Mutex<Option<BTreeIndex>>,
+}
+
+impl std::fmt::Debug for ToastIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastIndex").finish_non_exhaustive()
+    }
 }
 
 impl ToastIndex {
     fn create(path: &std::path::Path) -> Result<Self, HeapError> {
         Ok(Self {
-            entries: BTreeMap::new(),
-            fork: RelationFile::create(path)?,
+            path: path.to_path_buf(),
+            index: Mutex::new(None),
         })
     }
 
     fn open_or_create(path: &std::path::Path) -> Result<Self, HeapError> {
-        let fork = match RelationFile::open(path) {
-            Ok(fork) => fork,
-            Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                RelationFile::create(path)?
-            }
-            Err(err) => return Err(err.into()),
+        let index = if path.exists() {
+            Some(BTreeIndex::open(path).map_err(index_error)?)
+        } else {
+            None
         };
-        let mut index = Self {
-            entries: BTreeMap::new(),
-            fork,
-        };
-        let blocks = index.fork.nblocks()?;
-        let mut done = false;
-        for block in 0..u32::try_from(blocks).map_err(|_| HeapError::TooLarge)? {
-            if done {
-                break;
+        Ok(Self {
+            path: path.to_path_buf(),
+            index: Mutex::new(index),
+        })
+    }
+
+    fn with_index<R>(
+        &self,
+        write: bool,
+        f: impl FnOnce(&mut BTreeIndex) -> Result<R, HeapError>,
+    ) -> Result<Option<R>, HeapError> {
+        let mut guard = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            if !write {
+                return Ok(None);
             }
-            let mut page = Page::new();
-            index.fork.read_block(block, &mut page)?;
-            let count = page.item_count();
-            if count == 0 {
-                break;
-            }
-            for item in 0..count {
-                let bytes = page.get_item(item)?;
-                let Some(entry) = decode_index_entry(bytes)? else {
-                    done = true;
-                    break;
-                };
-                index.entries.insert((entry.0, entry.1), (entry.2, entry.3));
-            }
+            *guard = Some(BTreeIndex::create(&self.path, true).map_err(index_error)?);
         }
-        Ok(index)
+        let index = guard
+            .as_mut()
+            .ok_or_else(|| HeapError::Corrupt("toast index disappeared".into()))?;
+        f(index).map(Some)
     }
 
-    fn insert(&mut self, value_id: u64, sequence: u32, block: u32, offset: u16) {
-        self.entries.insert((value_id, sequence), (block, offset));
+    fn insert(
+        &self,
+        value_id: u64,
+        sequence: u32,
+        block: u32,
+        offset: u16,
+    ) -> Result<(), HeapError> {
+        let key = toast_key(value_id, sequence);
+        let tid = rusty_index::Tid::new(chunk_location(block, offset));
+        self.with_index(true, |index| {
+            let inserted = index.insert(&key, tid).map_err(index_error)?;
+            if !inserted {
+                let existing = index.search(&key).map_err(index_error)?;
+                if existing != vec![tid] {
+                    return Err(HeapError::Corrupt(format!(
+                        "duplicate toast index entry for value {value_id} chunk {sequence}"
+                    )));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
-    fn get(&self, value_id: u64, sequence: u32) -> Option<(u32, u16)> {
-        self.entries.get(&(value_id, sequence)).copied()
+    fn get(&self, value_id: u64, sequence: u32) -> Result<Option<(u32, u16)>, HeapError> {
+        let key = toast_key(value_id, sequence);
+        let tids = self
+            .with_index(false, |index| index.search(&key).map_err(index_error))?
+            .unwrap_or_default();
+        match tids.as_slice() {
+            [] => Ok(None),
+            [tid] => Ok(Some(decode_chunk_location(tid.raw()))),
+            _ => Err(HeapError::Corrupt(format!(
+                "toast index has {} entries for value {value_id} chunk {sequence}",
+                tids.len()
+            ))),
+        }
     }
 
-    fn remove_value(&mut self, value_id: u64) -> Vec<(u32, u16)> {
-        let keys: Vec<(u64, u32)> = self
-            .entries
-            .keys()
-            .filter(|(id, _)| *id == value_id)
-            .copied()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| self.entries.remove(&key))
-            .collect()
+    fn remove_value(&self, value_id: u64) -> Result<Vec<(u32, u16)>, HeapError> {
+        let entries = self.range(value_id)?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let locations = self
+            .with_index(true, |index| {
+                let mut locations = Vec::with_capacity(entries.len());
+                for (sequence, block, offset) in &entries {
+                    let key = toast_key(value_id, *sequence);
+                    let tid = rusty_index::Tid::new(chunk_location(*block, *offset));
+                    index.delete(&key, tid).map_err(index_error)?;
+                    locations.push((*block, *offset));
+                }
+                Ok(locations)
+            })?
+            .unwrap_or_default();
+        Ok(locations)
     }
 
-    fn value_ids(&self) -> BTreeSet<u64> {
-        self.entries.keys().map(|(id, _)| *id).collect()
+    fn range(&self, value_id: u64) -> Result<Vec<(u32, u32, u16)>, HeapError> {
+        let start = toast_key(value_id, 0);
+        let end = toast_key_end(value_id);
+        Ok(self
+            .with_index(false, |index| {
+                let mut iter = index.range(&start, &end).map_err(index_error)?;
+                let mut entries = Vec::new();
+                for entry in &mut iter {
+                    let (key, tid) = entry.map_err(index_error)?;
+                    let (id, sequence) = decode_toast_key(&key)?;
+                    if id != value_id {
+                        continue;
+                    }
+                    let (block, offset) = decode_chunk_location(tid.raw());
+                    entries.push((sequence, block, offset));
+                }
+                Ok(entries)
+            })?
+            .unwrap_or_default())
     }
 
-    fn max_value_id(&self) -> u64 {
-        self.entries.keys().map(|(id, _)| *id).max().unwrap_or(0)
+    fn value_ids(&self) -> Result<BTreeSet<u64>, HeapError> {
+        Ok(self
+            .all_entries()?
+            .into_iter()
+            .map(|(value_id, _, _)| value_id)
+            .collect())
     }
 
-    fn len(&self) -> usize {
-        self.entries.len()
+    fn max_value_id(&self) -> Result<u64, HeapError> {
+        Ok(self.value_ids()?.into_iter().max().unwrap_or(0))
+    }
+
+    fn len(&self) -> Result<usize, HeapError> {
+        Ok(self
+            .with_index(false, |index| {
+                Ok(usize::try_from(index.len().map_err(index_error)?).unwrap_or(usize::MAX))
+            })?
+            .unwrap_or(0))
+    }
+
+    fn all_entries(&self) -> Result<ToastIndexEntries, HeapError> {
+        let start = [0u8; 12];
+        let end = [0xFFu8; 12];
+        Ok(self
+            .with_index(false, |index| {
+                let mut iter = index.range(&start, &end).map_err(index_error)?;
+                let mut entries = Vec::new();
+                for entry in &mut iter {
+                    let (key, tid) = entry.map_err(index_error)?;
+                    let (value_id, sequence) = decode_toast_key(&key)?;
+                    entries.push((value_id, sequence, decode_chunk_location(tid.raw())));
+                }
+                Ok(entries)
+            })?
+            .unwrap_or_default())
+    }
+
+    fn check(&self) -> Result<rusty_index::CheckReport, HeapError> {
+        Ok(self
+            .with_index(false, |index| Ok(index.bt_index_check()))?
+            .unwrap_or_default())
     }
 
     fn flush(&mut self) -> Result<(), HeapError> {
-        if self.entries.is_empty() && self.fork.nblocks()? == 0 {
-            return Ok(());
-        }
-        let entries: Vec<((u64, u32), (u32, u16))> = self
-            .entries
-            .iter()
-            .map(|(key, value)| (*key, *value))
-            .collect();
-        let mut pages = Vec::new();
-        let mut page = init_page();
-        for ((value_id, sequence), (block, offset)) in entries {
-            let encoded = encode_index_entry(value_id, sequence, block, offset);
-            if page.insert_item(&encoded).is_err() {
-                pages.push(page);
-                page = init_page();
-                page.insert_item(&encoded)?;
-            }
-        }
-        pages.push(page);
-        for (number, page) in pages.iter().enumerate() {
-            let number = u32::try_from(number).map_err(|_| HeapError::TooLarge)?;
-            self.fork.extend_to(u64::from(number) + 1)?;
-            self.fork.write_block(number, page)?;
-        }
-        let used = u32::try_from(pages.len()).map_err(|_| HeapError::TooLarge)?;
-        self.fork.extend_to(u64::from(used))?;
         Ok(())
     }
 }
 
-fn encode_index_entry(value_id: u64, sequence: u32, block: u32, offset: u16) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(INDEX_ENTRY_SIZE);
-    bytes.extend_from_slice(&INDEX_ENTRY_MAGIC.to_le_bytes());
-    bytes.extend_from_slice(&0u16.to_le_bytes());
-    bytes.extend_from_slice(&value_id.to_le_bytes());
-    bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes.extend_from_slice(&block.to_le_bytes());
-    bytes.extend_from_slice(&offset.to_le_bytes());
-    bytes
+fn toast_key(value_id: u64, sequence: u32) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    key[0..8].copy_from_slice(&value_id.to_be_bytes());
+    key[8..12].copy_from_slice(&sequence.to_be_bytes());
+    key
 }
 
-fn decode_index_entry(bytes: &[u8]) -> Result<Option<(u64, u32, u32, u16)>, HeapError> {
-    if bytes.len() < INDEX_ENTRY_SIZE {
-        return Err(HeapError::Corrupt("toast index entry is truncated".into()));
+fn toast_key_end(value_id: u64) -> [u8; 12] {
+    match value_id.checked_add(1) {
+        Some(next) => toast_key(next, 0),
+        None => [0xFFu8; 12],
     }
-    let magic = u16::from_le_bytes([bytes[0], bytes[1]]);
-    if magic != INDEX_ENTRY_MAGIC {
-        return Ok(None);
+}
+
+fn decode_toast_key(key: &[u8]) -> Result<(u64, u32), HeapError> {
+    if key.len() < 12 {
+        return Err(HeapError::Corrupt("toast index key is truncated".into()));
     }
-    let value_id = u64::from_le_bytes(
-        bytes[4..12]
+    let value_id = u64::from_be_bytes(
+        key[0..8]
             .try_into()
             .map_err(|_| HeapError::Corrupt("toast index value id has the wrong size".into()))?,
     );
-    let sequence = u32::from_le_bytes(
-        bytes[12..16]
+    let sequence = u32::from_be_bytes(
+        key[8..12]
             .try_into()
             .map_err(|_| HeapError::Corrupt("toast index sequence has the wrong size".into()))?,
     );
-    let block = u32::from_le_bytes(
-        bytes[16..20]
-            .try_into()
-            .map_err(|_| HeapError::Corrupt("toast index block has the wrong size".into()))?,
-    );
-    let offset = u16::from_le_bytes([bytes[20], bytes[21]]);
-    Ok(Some((value_id, sequence, block, offset)))
+    Ok((value_id, sequence))
+}
+
+fn chunk_location(block: u32, offset: u16) -> u64 {
+    (u64::from(block) << 16) | u64::from(offset)
+}
+
+fn decode_chunk_location(raw: u64) -> (u32, u16) {
+    ((raw >> 16) as u32, (raw & 0xFFFF) as u16)
+}
+
+fn index_error(err: rusty_index::IndexError) -> HeapError {
+    match err {
+        rusty_index::IndexError::Storage(err) => HeapError::Storage(err),
+        rusty_index::IndexError::Corrupt(message) => HeapError::Corrupt(message),
+        other => HeapError::Corrupt(other.to_string()),
+    }
 }
 
 /// The toast relation of one heap table.
@@ -339,7 +422,7 @@ impl ToastRelation {
             Some(u32::try_from(blocks - 1).map_err(|_| HeapError::TooLarge)?)
         };
         let index = ToastIndex::open_or_create(&fork_path(path, TOAST_INDEX_SUFFIX))?;
-        let next_id = index.max_value_id().saturating_add(1).max(1);
+        let next_id = index.max_value_id()?.saturating_add(1).max(1);
         Ok(Self {
             store,
             index,
@@ -412,7 +495,7 @@ impl ToastRelation {
     /// disagrees with its index entry.
     pub fn stats(&self) -> Result<ToastStats, HeapError> {
         let mut bytes = 0u64;
-        for (&(value_id, sequence), &(block, offset)) in &self.index.entries {
+        for (value_id, sequence, (block, offset)) in self.index.all_entries()? {
             let page = self.store.read(block)?;
             let record = page.get_item(usize::from(offset))?;
             let (chunk_id, chunk_sequence, _, _, data) = decode_chunk(record)?;
@@ -425,8 +508,8 @@ impl ToastRelation {
                 .checked_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
                 .ok_or(HeapError::TooLarge)?;
         }
-        let chunks = u64::try_from(self.index.len()).unwrap_or(u64::MAX);
-        let values = u64::try_from(self.index.value_ids().len()).unwrap_or(u64::MAX);
+        let chunks = u64::try_from(self.index.len()?).unwrap_or(u64::MAX);
+        let values = u64::try_from(self.index.value_ids()?.len()).unwrap_or(u64::MAX);
         Ok(ToastStats {
             values,
             chunks,
@@ -442,13 +525,40 @@ impl ToastRelation {
     /// Returns the number of index entries.
     #[must_use]
     pub fn index_len(&self) -> usize {
+        self.try_index_len().unwrap_or(0)
+    }
+
+    /// Returns the number of index entries, reporting index errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the B-tree cannot be read.
+    pub fn try_index_len(&self) -> Result<usize, HeapError> {
         self.index.len()
+    }
+
+    /// Runs the B-tree access-method check over the toast index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the index cannot be read.
+    pub fn check_index(&self) -> Result<rusty_index::CheckReport, HeapError> {
+        self.index.check()
     }
 
     /// Returns whether `value_id` has any chunks.
     #[must_use]
     pub fn contains(&self, value_id: u64) -> bool {
-        self.index.get(value_id, 0).is_some()
+        self.try_contains(value_id).unwrap_or(false)
+    }
+
+    /// Returns whether `value_id` has any chunks, reporting index errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the B-tree cannot be read.
+    pub fn try_contains(&self, value_id: u64) -> Result<bool, HeapError> {
+        Ok(self.index.get(value_id, 0)?.is_some())
     }
 
     /// Flushes cached toast pages and the index.
@@ -485,6 +595,10 @@ impl ToastRelation {
     }
 
     /// Inserts one encoded chunk and returns its location.
+    ///
+    /// The chunk page is written before the index entry. A crash between the
+    /// two leaves an orphan chunk, which vacuum reclaims; an index entry
+    /// without its chunk is corruption.
     fn insert_chunk(&mut self, record: &[u8]) -> Result<(u32, u16), HeapError> {
         let chunk = decode_chunk(record)?;
         let location = match self.last_block {
@@ -504,7 +618,8 @@ impl ToastRelation {
             }
             None => self.append_chunk(record)?,
         };
-        self.index.insert(chunk.0, chunk.1, location.0, location.1);
+        self.index
+            .insert(chunk.0, chunk.1, location.0, location.1)?;
         Ok(location)
     }
 
@@ -524,16 +639,18 @@ impl ToastRelation {
         if total_len > MAX_TUPLE_SIZE {
             return Err(HeapError::TooLarge);
         }
-        if self.index.get(toast_id, 0).is_some() {
+        if self.index.get(toast_id, 0)?.is_some() {
             return self.fetch_indexed(toast_id, total_len);
         }
-        self.fetch_chain(toast_id, total_len)
+        Err(HeapError::Storage(StorageError::Corrupt(format!(
+            "toast value {toast_id} has no index entry"
+        ))))
     }
 
     fn fetch_indexed(&self, toast_id: u64, total_len: usize) -> Result<Vec<u8>, HeapError> {
         let mut out = Vec::with_capacity(total_len);
         for sequence in 0..u32::try_from(MAX_CHUNKS).unwrap_or(u32::MAX) {
-            let Some((block, offset)) = self.index.get(toast_id, sequence) else {
+            let Some((block, offset)) = self.index.get(toast_id, sequence)? else {
                 break;
             };
             let page = self.store.read(block)?;
@@ -550,7 +667,7 @@ impl ToastRelation {
                 )));
             }
             if next_block != TOAST_NO_NEXT_BLOCK
-                && self.index.get(toast_id, sequence + 1) != Some((next_block, next_offset))
+                && self.index.get(toast_id, sequence + 1)? != Some((next_block, next_offset))
             {
                 return Err(HeapError::Corrupt(
                     "toast chain does not match the index".into(),
@@ -575,45 +692,6 @@ impl ToastRelation {
         Ok(out)
     }
 
-    fn fetch_chain(&self, toast_id: u64, total_len: usize) -> Result<Vec<u8>, HeapError> {
-        let mut next = ((toast_id >> 16) as u32, (toast_id & 0xFFFF) as u16);
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::with_capacity(total_len);
-        for expected_sequence in 0..MAX_CHUNKS {
-            let expected_sequence =
-                u32::try_from(expected_sequence).map_err(|_| HeapError::TooLarge)?;
-            if !seen.insert(next) {
-                return Err(HeapError::Corrupt("toast chunk chain loops".into()));
-            }
-            let page = self.store.read(next.0)?;
-            let record = page.get_item(usize::from(next.1))?;
-            let (_, sequence, next_block, next_offset, data) = decode_chunk(record)?;
-            if sequence != expected_sequence {
-                return Err(HeapError::Corrupt(format!(
-                    "toast chunk has sequence {sequence}, expected {expected_sequence}"
-                )));
-            }
-            out.extend_from_slice(data);
-            if out.len() > total_len {
-                return Err(HeapError::Corrupt(
-                    "toast chunks hold more bytes than the pointer says".into(),
-                ));
-            }
-            if next_block == TOAST_NO_NEXT_BLOCK {
-                return if out.len() == total_len {
-                    Ok(out)
-                } else {
-                    Err(HeapError::Corrupt(format!(
-                        "toast value has {} bytes, expected {total_len}",
-                        out.len()
-                    )))
-                };
-            }
-            next = (next_block, next_offset);
-        }
-        Err(HeapError::Corrupt("toast chunk chain is too long".into()))
-    }
-
     /// Removes every chunk of `value_id` and returns how many chunks were
     /// removed.
     ///
@@ -621,7 +699,7 @@ impl ToastRelation {
     ///
     /// Returns [`HeapError`] when a page cannot be read or written.
     fn delete_value(&mut self, value_id: u64) -> Result<usize, HeapError> {
-        let locations = self.index.remove_value(value_id);
+        let locations = self.index.remove_value(value_id)?;
         for (block, offset) in &locations {
             let mut page = self.store.read(*block)?;
             let index = usize::from(*offset);
@@ -657,7 +735,7 @@ impl ToastRelation {
         let mut stats = ToastVacuumStats::default();
         let orphans: Vec<u64> = self
             .index
-            .value_ids()
+            .value_ids()?
             .into_iter()
             .filter(|id| !live.contains(id))
             .collect();
@@ -1016,5 +1094,140 @@ mod tests {
         let toast = ToastRelation::open_or_create(&path).unwrap();
         assert!(toast.contains(id));
         assert_eq!(toast.fetch(id, 5000).unwrap(), vec![9u8; 5000]);
+    }
+
+    #[test]
+    fn btree_index_is_lazy_until_first_value() {
+        let dir = TempDir::new("toast_btree_lazy");
+        let path = dir.join("rel.toast");
+        let mut toast = ToastRelation::create(&path).unwrap();
+        assert_eq!(toast.index_len(), 0);
+        assert!(toast.check_index().unwrap().is_ok());
+        assert!(!dir.join("rel.toast.idx").exists());
+        toast.store(17, b"first").unwrap();
+        assert!(dir.join("rel.toast.idx").exists());
+        assert!(toast.index_len() > 0);
+    }
+
+    #[test]
+    fn btree_index_reports_entries_and_passes_bt_index_check() {
+        let dir = TempDir::new("toast_btree_check");
+        let mut toast = open(&dir);
+        toast.store(17, &vec![1u8; 5000]).unwrap();
+        assert!(toast.index_len() > 0);
+        let report = toast.check_index().unwrap();
+        assert!(report.is_ok(), "{report:?}");
+        assert!(report.entries > 0);
+        assert!(report.pages > 0);
+    }
+
+    #[test]
+    fn btree_range_scan_orders_chunks_for_one_value() {
+        let dir = TempDir::new("toast_btree_range");
+        let mut toast = open(&dir);
+        let id = toast.store(17, &vec![4u8; 9000]).unwrap();
+        let entries = toast.index.range(id).unwrap();
+        assert!(entries.len() >= 3);
+        let sequences: Vec<u32> = entries.iter().map(|(sequence, _, _)| *sequence).collect();
+        assert_eq!(sequences, (0..entries.len() as u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn btree_range_scan_is_scoped_to_one_value() {
+        let dir = TempDir::new("toast_btree_scope");
+        let mut toast = open(&dir);
+        let first = toast.store(17, &vec![1u8; 6000]).unwrap();
+        let second = toast.store(17, &vec![2u8; 6000]).unwrap();
+        let entries = toast.index.range(first).unwrap();
+        assert!(!entries.is_empty());
+        for (_, block, offset) in entries {
+            let page = toast.store.read(block).unwrap();
+            let record = page.get_item(usize::from(offset)).unwrap();
+            let (value_id, _, _, _, _) = super::decode_chunk(record).unwrap();
+            assert_eq!(value_id, first);
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn btree_lookup_finds_every_chunk_of_a_large_value() {
+        let dir = TempDir::new("toast_btree_lookup");
+        let mut toast = open(&dir);
+        let value = vec![5u8; 12_000];
+        let id = toast.store(17, &value).unwrap();
+        let mut assembled = Vec::new();
+        let mut sequence = 0;
+        while let Some((block, offset)) = toast.index.get(id, sequence).unwrap() {
+            let page = toast.store.read(block).unwrap();
+            let record = page.get_item(usize::from(offset)).unwrap();
+            let (_, _, _, _, data) = super::decode_chunk(record).unwrap();
+            assembled.extend_from_slice(data);
+            sequence += 1;
+        }
+        assert_eq!(assembled, value);
+        assert_eq!(toast.fetch(id, 12_000).unwrap(), value);
+    }
+
+    #[test]
+    fn btree_delete_clears_entries() {
+        let dir = TempDir::new("toast_btree_delete");
+        let mut toast = open(&dir);
+        let id = toast.store(17, &vec![3u8; 5000]).unwrap();
+        assert!(toast.index_len() > 0);
+        assert!(toast.delete(id).unwrap());
+        assert_eq!(toast.index_len(), 0);
+        assert!(toast.check_index().unwrap().is_ok());
+    }
+
+    #[test]
+    fn duplicate_btree_insert_is_idempotent() {
+        let dir = TempDir::new("toast_btree_duplicate");
+        let mut toast = open(&dir);
+        let id = toast.store(17, &vec![6u8; 5000]).unwrap();
+        let before = toast.index_len();
+        let (block, offset) = toast.index.get(id, 0).unwrap().unwrap();
+        toast.index.insert(id, 0, block, offset).unwrap();
+        assert_eq!(toast.index_len(), before);
+    }
+
+    #[test]
+    fn missing_chunk_with_a_live_index_entry_is_corrupt() {
+        let dir = TempDir::new("toast_missing_chunk");
+        let mut toast = open(&dir);
+        let id = toast.store(17, b"chunk data").unwrap();
+        let (block, offset) = toast.index.get(id, 0).unwrap().unwrap();
+        let mut page = toast.store.read(block).unwrap();
+        page.delete_item(usize::from(offset)).unwrap();
+        toast.store.write(block, &page).unwrap();
+        let err = toast.fetch(id, 10).unwrap_err();
+        assert!(
+            matches!(err, HeapError::Corrupt(_) | HeapError::Storage(_)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn corrupt_btree_index_is_detected() {
+        let dir = TempDir::new("toast_btree_corrupt");
+        let path = dir.join("rel.toast");
+        {
+            let mut toast = ToastRelation::create(&path).unwrap();
+            toast.store(17, &vec![7u8; 5000]).unwrap();
+        }
+        let index_path = dir.join("rel.toast.idx");
+        let mut relation = rusty_storage::RelationFile::open(&index_path).unwrap();
+        let mut page = rusty_storage::Page::new();
+        relation.read_block(1, &mut page).unwrap();
+        let byte = page.as_bytes()[rusty_storage::PAGE_HEADER_SIZE];
+        page.as_bytes_mut()[rusty_storage::PAGE_HEADER_SIZE] = byte ^ 0xFF;
+        relation.write_block(1, &page).unwrap();
+        match ToastRelation::open_or_create(&path) {
+            Err(HeapError::Corrupt(_)) => {}
+            Ok(toast) => {
+                let report = toast.check_index();
+                assert!(report.is_err() || !report.unwrap().is_ok());
+            }
+            Err(other) => panic!("unexpected {other}"),
+        }
     }
 }

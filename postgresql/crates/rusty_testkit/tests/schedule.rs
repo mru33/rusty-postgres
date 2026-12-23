@@ -312,3 +312,150 @@ fn load_extension_reports_unsupported() {
     assert!(error.contains("not supported"), "{error}");
     assert!(error.contains("hstore"), "{error}");
 }
+
+#[test]
+fn shard_mode_writes_a_shard_report() {
+    let dir = TempDir::new("shard_report");
+    write_corpus(
+        &dir,
+        &[
+            ("test_setup", "CREATE TABLE t();\n"),
+            ("a", "SELECT 1;\n"),
+            ("b", "SELECT 2;\n"),
+        ],
+    );
+    dir.write("regress/schedule", "test: test_setup\ntest: a\ntest: b\n");
+    let output = run(
+        &dir,
+        &strings(&[
+            "--schedule",
+            "regress/schedule",
+            "--inputdir",
+            "regress",
+            "--use-existing",
+            "--dbname",
+            "fixture",
+            "--command",
+            "cat",
+            "--shard",
+            "1/2",
+            "--shard-report",
+            "regress/shard1.json",
+        ]),
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let report = fs::read_to_string(dir.path().join("regress/shard1.json")).expect("report");
+    assert!(
+        report.contains("\"schema\": \"rusty_testkit.shard.v1\""),
+        "{report}"
+    );
+    assert!(report.contains("\"shard\": 1"), "{report}");
+    assert!(report.contains("\"total_shards\": 2"), "{report}");
+    assert!(report.contains("\"name\": \"a\""), "{report}");
+    assert!(!report.contains("\"name\": \"b\""), "{report}");
+    let text = stdout(&output);
+    assert!(text.contains("PASS test_setup"), "{text}");
+    assert!(text.contains("PASS a"), "{text}");
+}
+
+#[test]
+fn rerun_failed_runs_only_failing_tests() {
+    let dir = TempDir::new("rerun_failed");
+    write_corpus(
+        &dir,
+        &[
+            ("test_setup", "S;\n"),
+            ("a", "A;\n"),
+            ("b", "B;\n"),
+            ("c", "C;\n"),
+        ],
+    );
+    dir.write("regress/schedule", "test: test_setup\ntest: a b\ntest: c\n");
+    dir.write(
+        "regress/previous.json",
+        "{\"tests\": [{\"name\": \"b\", \"status\": \"FAIL\"}, {\"name\": \"c\", \"status\": \"TIMEOUT\"}]}",
+    );
+    let output = run(
+        &dir,
+        &strings(&[
+            "--schedule",
+            "regress/schedule",
+            "--inputdir",
+            "regress",
+            "--use-existing",
+            "--command",
+            "cat",
+            "--rerun-failed",
+            "regress/previous.json",
+        ]),
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("PASS test_setup"), "{text}");
+    assert!(text.contains("PASS b"), "{text}");
+    assert!(text.contains("PASS c"), "{text}");
+    assert!(!text.contains("PASS a"), "{text}");
+    let setup = text.find("PASS test_setup").expect("setup");
+    let b = text.find("PASS b").expect("b");
+    let c = text.find("PASS c").expect("c");
+    assert!(setup < b && b < c, "{text}");
+}
+
+#[test]
+fn aggregate_shards_merges_saved_reports() {
+    let dir = TempDir::new("aggregate");
+    write_corpus(
+        &dir,
+        &[
+            ("test_setup", "CREATE TABLE t();\n"),
+            ("a", "SELECT 1;\n"),
+            ("b", "SELECT 2;\n"),
+        ],
+    );
+    dir.write("regress/schedule", "test: test_setup\ntest: a\ntest: b\n");
+    for index in 1..=2 {
+        let report = format!("regress/shard{index}.json");
+        let output = run(
+            &dir,
+            &strings(&[
+                "--schedule",
+                "regress/schedule",
+                "--inputdir",
+                "regress",
+                "--use-existing",
+                "--command",
+                "cat",
+                "--shard",
+                &format!("{index}/2"),
+                "--shard-report",
+                &report,
+            ]),
+        );
+        assert!(output.status.success(), "{}", stdout(&output));
+    }
+    let output = run(
+        &dir,
+        &strings(&[
+            "--aggregate-shards",
+            "regress",
+            "--report",
+            "json",
+            "--report-file",
+            "regress/aggregate.json",
+        ]),
+    );
+    assert!(output.status.success(), "{}", stdout(&output));
+    let json = fs::read_to_string(dir.path().join("regress/aggregate.json")).expect("aggregate");
+    assert!(json.contains("\"name\": \"a\""), "{json}");
+    assert!(json.contains("\"name\": \"b\""), "{json}");
+    assert_eq!(
+        json.matches("\"name\": \"test_setup\"").count(),
+        1,
+        "{json}"
+    );
+}

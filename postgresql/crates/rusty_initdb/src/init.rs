@@ -11,12 +11,14 @@ use crate::cli::{AuthMethod, Command, Encoding, Options, parse};
 use crate::config::{Locale, pg_hba_conf, pg_ident_conf, postgresql_auto_conf, postgresql_conf};
 use crate::error::InitdbError;
 use crate::layout::{
-    VERSION_FILE, create_data_directory, create_subdirectories, resolve_data_directory,
-    secure_tree, write_file,
+    VERSION_FILE, create_data_directory, create_subdirectories, grant_group_access,
+    resolve_data_directory, secure_tree, sync_tree, write_file_with_sync,
 };
-use crate::metadata::{ClusterMetadata, path_in as metadata_path, write_metadata};
+use crate::metadata::{
+    CLUSTER_LAYOUT_VERSION, ClusterMetadata, path_in as metadata_path, write_metadata_with_sync,
+};
 use crate::scram::{SCRAM_ITERATIONS, generate_verifier, random_salt};
-use crate::snapshot::{CatalogSnapshot, CredentialRecord, path_in, write_snapshot};
+use crate::snapshot::{CatalogSnapshot, CredentialRecord, path_in, write_snapshot_with_sync};
 use crate::wal;
 
 pub use crate::wal::CONTROL_FILE_NAME;
@@ -55,6 +57,8 @@ pub struct InitSummary {
     pub password_set: bool,
     /// Whether heap pages carry data checksums.
     pub data_checksums: bool,
+    /// WAL segment size in bytes.
+    pub wal_segment_size: u64,
 }
 
 /// What [`run`] did.
@@ -118,7 +122,7 @@ pub fn initialize(
     let existed = pgdata.exists();
     create_data_directory(&pgdata, options.force, err)?;
     let marker = pgdata.join(INITDB_PARTIAL_MARKER);
-    let result = write_file(&marker, PARTIAL_MARKER_CONTENTS)
+    let result = write_file_with_sync(&marker, PARTIAL_MARKER_CONTENTS, options.sync_writes())
         .and_then(|()| populate(&pgdata, options, password.as_deref(), out, err));
     match result {
         Ok(summary) => {
@@ -141,6 +145,7 @@ fn populate(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<InitSummary, InitdbError> {
+    let sync = options.sync_writes();
     create_subdirectories(pgdata)?;
 
     let system_identifier = new_system_identifier(pgdata);
@@ -149,7 +154,14 @@ fn populate(
     let mut store = CatalogStore::create(pgdata)?;
     ensure_role(&mut store, &username)?;
     let catalog = store.catalog().clone();
+    let catalog_generation = store.generation();
     store.close()?;
+
+    // The catalog writes checksum-less pages; bring them in line with the
+    // data-checksum flag that the control file will record.
+    if options.data_checksums {
+        crate::checksums::enable_pages(pgdata, sync)?;
+    }
 
     let credentials = match password {
         Some(password) => {
@@ -170,40 +182,75 @@ fn populate(
     // The snapshot is transitional: the current server still reads it, while
     // the durable CatalogStore under base/1 is the authoritative catalog.
     let snapshot = CatalogSnapshot::from_catalog(&catalog, system_identifier, credentials);
-    write_snapshot(&path_in(pgdata), &snapshot)?;
+    write_snapshot_with_sync(&path_in(pgdata), &snapshot, sync)?;
 
-    write_file(
+    write_file_with_sync(
         &pgdata.join(VERSION_FILE),
         format!("{CLUSTER_FORMAT_VERSION}\n").as_bytes(),
+        sync,
     )?;
 
     let locale = Locale::for_options(options);
-    write_file(
+    write_file_with_sync(
         &pgdata.join("postgresql.conf"),
         postgresql_conf(options, &locale).as_bytes(),
+        sync,
     )?;
-    write_file(
+    write_file_with_sync(
         &pgdata.join("postgresql.auto.conf"),
         postgresql_auto_conf().as_bytes(),
+        sync,
     )?;
-    write_file(
+    write_file_with_sync(
         &pgdata.join("pg_hba.conf"),
         pg_hba_conf(options.auth_local, options.auth_host).as_bytes(),
+        sync,
     )?;
-    write_file(&pgdata.join("pg_ident.conf"), pg_ident_conf().as_bytes())?;
+    write_file_with_sync(
+        &pgdata.join("pg_ident.conf"),
+        pg_ident_conf().as_bytes(),
+        sync,
+    )?;
 
-    wal::initialize(pgdata, system_identifier, options.data_checksums)?;
+    wal::initialize(
+        pgdata,
+        system_identifier,
+        options.data_checksums,
+        options.wal_segment_size,
+        sync,
+    )?;
 
+    let mut feature_flags = Vec::new();
+    if options.data_checksums {
+        feature_flags.push("data_checksums".to_owned());
+    }
+    if options.wal_segment_size != rusty_wal::DEFAULT_SEGMENT_SIZE {
+        feature_flags.push("wal_segment_size".to_owned());
+    }
+    if options.allow_group_access {
+        feature_flags.push("group_access".to_owned());
+    }
     let metadata = ClusterMetadata {
+        layout: CLUSTER_LAYOUT_VERSION,
+        created_at: unix_seconds(),
+        catalog_generation,
         system_identifier,
         data_checksums: options.data_checksums,
+        wal_segment_size: options.wal_segment_size,
         encoding: options.encoding.code(),
         locale: locale.messages.clone(),
         catalog_format_version: crate::snapshot::CATALOG_FORMAT_VERSION,
+        feature_flags,
     };
-    write_metadata(&metadata_path(pgdata), &metadata)?;
+    write_metadata_with_sync(&metadata_path(pgdata), &metadata, sync)?;
 
     secure_tree(pgdata)?;
+    if options.allow_group_access {
+        grant_group_access(pgdata)?;
+    }
+    if options.sync_at_end() {
+        sync_tree(pgdata)?;
+    }
 
     if options.auth_host == AuthMethod::ScramSha256 && password.is_none() {
         writeln!(
@@ -221,6 +268,7 @@ fn populate(
          \x20 Encoding: {}\n\
          \x20 Locale: {}\n\
          \x20 Data checksums: {}\n\
+         \x20 WAL segment size: {} bytes\n\
          \x20 Superuser: {}\n\
          \x20 Local authentication: {}\n\
          \x20 TCP/IP authentication: {}\n\
@@ -231,6 +279,7 @@ fn populate(
         options.encoding.as_str(),
         locale.messages,
         if options.data_checksums { "on" } else { "off" },
+        options.wal_segment_size,
         username,
         options.auth_local.as_str(),
         options.auth_host.as_str(),
@@ -247,6 +296,7 @@ fn populate(
         auth_host: options.auth_host,
         password_set: password.is_some(),
         data_checksums: options.data_checksums,
+        wal_segment_size: options.wal_segment_size,
     })
 }
 
@@ -355,6 +405,13 @@ pub fn new_system_identifier(seed: &Path) -> u64 {
     hash = fnv1a(&std::process::id().to_le_bytes(), hash);
     let mixed = mix64(hash);
     if mixed == 0 { 1 } else { mixed }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn random_u64() -> u64 {

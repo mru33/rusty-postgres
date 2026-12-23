@@ -44,8 +44,30 @@ pub struct Cli {
     pub tuples_only: bool,
     /// `-q`: quiet.
     pub quiet: bool,
-    /// `-e`/`--no-readline`: disable interactive line editing.
+    /// `-n`/`--no-readline`: disable interactive line editing.
     pub no_readline: bool,
+    /// `-a`/`--echo-all`: echo every input line.
+    pub echo_all: bool,
+    /// `-e`/`--echo-queries`: echo SQL sent to the server.
+    pub echo_queries: bool,
+    /// `-E`/`--echo-hidden`: echo queries issued by meta-commands.
+    pub echo_hidden: bool,
+    /// `-s`/`--single-step`: confirm each input line.
+    pub single_step: bool,
+    /// `-S`/`--single-line`: treat each line as a complete statement.
+    pub single_line: bool,
+    /// `-1`/`--single-transaction`: wrap the input in one transaction.
+    pub single_transaction: bool,
+    /// `-w`/`--no-password`: never prompt for a password.
+    pub no_password: bool,
+    /// `-l`/`--list`: list databases and exit.
+    pub list_databases: bool,
+    /// `--field-separator-zero`: use NUL between unaligned fields.
+    pub field_separator_zero: bool,
+    /// `--record-separator-zero`: use NUL between unaligned records.
+    pub record_separator_zero: bool,
+    /// Topic of `--help=commands|variables|options`.
+    pub help_topic: Option<String>,
     /// Raw `-P key=value` settings.
     pub print_options: Vec<(String, String)>,
     /// `--version`.
@@ -172,7 +194,7 @@ impl Cli {
             "file" => self.actions.push(Action::File(PathBuf::from(take_value(
                 inline, arguments, index, &option,
             )?))),
-            "variable" => self.variables.push(parse_assignment(&take_value(
+            "variable" | "set" => self.variables.push(parse_assignment(&take_value(
                 inline, arguments, index, &option,
             )?)),
             "pset" => {
@@ -182,6 +204,46 @@ impl Cli {
             "password" => {
                 reject_inline(inline, &option)?;
                 self.prompt_password = true;
+            }
+            "no-password" => {
+                reject_inline(inline, &option)?;
+                self.no_password = true;
+            }
+            "echo-all" => {
+                reject_inline(inline, &option)?;
+                self.echo_all = true;
+            }
+            "echo-queries" => {
+                reject_inline(inline, &option)?;
+                self.echo_queries = true;
+            }
+            "echo-hidden" => {
+                reject_inline(inline, &option)?;
+                self.echo_hidden = true;
+            }
+            "single-step" => {
+                reject_inline(inline, &option)?;
+                self.single_step = true;
+            }
+            "single-line" => {
+                reject_inline(inline, &option)?;
+                self.single_line = true;
+            }
+            "single-transaction" => {
+                reject_inline(inline, &option)?;
+                self.single_transaction = true;
+            }
+            "field-separator-zero" => {
+                reject_inline(inline, &option)?;
+                self.field_separator_zero = true;
+            }
+            "record-separator-zero" => {
+                reject_inline(inline, &option)?;
+                self.record_separator_zero = true;
+            }
+            "list" => {
+                reject_inline(inline, &option)?;
+                self.list_databases = true;
             }
             "no-psqlrc" => {
                 reject_inline(inline, &option)?;
@@ -194,6 +256,14 @@ impl Cli {
             "csv" => {
                 reject_inline(inline, &option)?;
                 self.format = Some(OutputFormat::Csv);
+            }
+            "html" => {
+                reject_inline(inline, &option)?;
+                self.format = Some(OutputFormat::Html);
+            }
+            "expanded" => {
+                reject_inline(inline, &option)?;
+                self.format = Some(OutputFormat::Expanded);
             }
             "unaligned" | "no-align" => {
                 reject_inline(inline, &option)?;
@@ -208,8 +278,21 @@ impl Cli {
                 self.quiet = true;
             }
             "help" => {
-                reject_inline(inline, &option)?;
                 self.show_help = true;
+                if let Some(topic) = inline {
+                    match topic.as_str() {
+                        "commands" | "variables" | "options" => {
+                            self.help_topic = Some(topic);
+                        }
+                        other => {
+                            return Err(CliError::InvalidValue {
+                                option: option.clone(),
+                                value: other.to_owned(),
+                                expected: "commands, variables or options",
+                            });
+                        }
+                    }
+                }
             }
             "version" => {
                 reject_inline(inline, &option)?;
@@ -234,11 +317,22 @@ impl Cli {
             let option = format!("-{flag}");
             match flag {
                 'W' => self.prompt_password = true,
+                'w' => self.no_password = true,
                 'X' => self.no_psqlrc = true,
                 'A' => self.format = Some(OutputFormat::Unaligned),
                 't' => self.tuples_only = true,
                 'q' => self.quiet = true,
-                'e' => self.no_readline = true,
+                'n' => self.no_readline = true,
+                'a' => self.echo_all = true,
+                'e' => self.echo_queries = true,
+                'E' => self.echo_hidden = true,
+                's' => self.single_step = true,
+                'S' => self.single_line = true,
+                '1' => self.single_transaction = true,
+                'l' => self.list_databases = true,
+                'x' => self.format = Some(OutputFormat::Expanded),
+                'z' => self.field_separator_zero = true,
+                '0' => self.record_separator_zero = true,
                 'h' | 'p' | 'U' | 'd' | 'c' | 'f' | 'v' | 'P' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
@@ -439,7 +533,7 @@ mod tests {
 
     #[test]
     fn flags() {
-        let cli = parse(&["-W", "-X", "-A", "-t", "-q", "-e", "--csv"]).unwrap();
+        let cli = parse(&["-W", "-X", "-A", "-t", "-q", "-n", "--csv"]).unwrap();
         assert!(cli.prompt_password);
         assert!(cli.no_psqlrc);
         assert_eq!(cli.format, Some(OutputFormat::Csv));
@@ -447,11 +541,72 @@ mod tests {
         assert!(cli.quiet);
         assert!(cli.no_readline);
         assert!(parse(&["--no-readline"]).unwrap().no_readline);
+
+        let scripted = parse(&["-a", "-e", "-E", "-s", "-S", "-1", "-w", "-l", "-x"]).unwrap();
+        assert!(scripted.echo_all);
+        assert!(scripted.echo_queries);
+        assert!(scripted.echo_hidden);
+        assert!(scripted.single_step);
+        assert!(scripted.single_line);
+        assert!(scripted.single_transaction);
+        assert!(scripted.no_password);
+        assert!(scripted.list_databases);
+        assert_eq!(scripted.format, Some(OutputFormat::Expanded));
+    }
+
+    #[test]
+    fn long_format_and_separator_flags() {
+        let cli = parse(&[
+            "--html",
+            "--field-separator-zero",
+            "--record-separator-zero",
+            "--single-transaction",
+            "--echo-all",
+            "--echo-queries",
+            "--echo-hidden",
+            "--single-step",
+            "--single-line",
+            "--no-password",
+            "--list",
+        ])
+        .unwrap();
+        assert_eq!(cli.format, Some(OutputFormat::Html));
+        assert!(cli.field_separator_zero);
+        assert!(cli.record_separator_zero);
+        assert!(cli.single_transaction);
+        assert!(cli.echo_all);
+        assert!(cli.echo_queries);
+        assert!(cli.echo_hidden);
+        assert!(cli.single_step);
+        assert!(cli.single_line);
+        assert!(cli.no_password);
+        assert!(cli.list_databases);
+    }
+
+    #[test]
+    fn set_is_an_alias_for_variable() {
+        assert_eq!(
+            parse(&["--set", "ON_ERROR_STOP=on"]).unwrap().variables,
+            vec![("ON_ERROR_STOP".to_owned(), "on".to_owned())]
+        );
     }
 
     #[test]
     fn help_and_version() {
         assert!(parse(&["--help"]).unwrap().show_help);
+        assert_eq!(
+            parse(&["--help=commands"]).unwrap().help_topic.as_deref(),
+            Some("commands")
+        );
+        assert_eq!(
+            parse(&["--help=variables"]).unwrap().help_topic.as_deref(),
+            Some("variables")
+        );
+        assert_eq!(
+            parse(&["--help=options"]).unwrap().help_topic.as_deref(),
+            Some("options")
+        );
+        assert!(parse(&["--help=nope"]).is_err());
         assert!(parse(&["--version"]).unwrap().show_version);
     }
 

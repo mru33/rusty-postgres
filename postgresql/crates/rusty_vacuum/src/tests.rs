@@ -1,7 +1,7 @@
 //! End-to-end tests of the vacuum driver, freezing, index vacuum, analyze,
 //! autovacuum and bloat estimation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,13 +18,14 @@ use crate::autovacuum::{
     AutoVacuum, AutoVacuumAction, AutoVacuumConfig, AutoVacuumQueue, AutoVacuumTask, TableActivity,
 };
 use crate::bloat::estimate_bloat;
+use crate::change_log::{Change, MemoryChangeSource};
 use crate::driver::{VacuumDriver, VacuumOptions, VacuumOutcome, VacuumParams};
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexVacuum, index_tid, vacuum_indexes};
 use crate::rewrite::{
     IndexRebuildSpec, OnlineRewrite, SHADOW_SUFFIX, SWAP_STEPS, SwapRecovery, full_vacuum,
-    rebuild_indexes, recover_relation_swap, rewrite_table, swap_files_with_crash, truncate_toast,
-    visible_rows,
+    rebuild_indexes, recover_online_rewrite, recover_relation_swap, rewrite_table,
+    swap_files_with_crash, truncate_toast, visible_rows,
 };
 use crate::test_support::TempDir;
 use crate::wraparound::{WraparoundConfig, WraparoundGuard};
@@ -674,7 +675,7 @@ fn aborted_inserts_are_removed() {
     let dir = TempDir::new("aborted");
     let path = dir.join("heap");
     let table = HeapTable::create(&path).unwrap();
-    let mut clog = Clog::in_memory();
+    let clog = Clog::in_memory();
     table
         .insert(HeapTupleHeader::new(xid(10), cid(0)), &[Datum::Int4(1)])
         .unwrap();
@@ -1398,4 +1399,307 @@ fn truncate_toast_returns_empty_tail_pages() {
     assert_eq!(u64::from(stats.old_blocks), blocks + 1);
     assert_eq!(u64::from(stats.new_blocks), blocks);
     assert_eq!(stats.bytes_reclaimed, PAGE_SIZE as u64);
+}
+
+fn online_table(dir: &TempDir, rows: u32) -> (PathBuf, Snapshot, Clog, Vec<rusty_heap::ScanTuple>) {
+    let path = dir.join("heap");
+    let table = HeapTable::create(&path).unwrap();
+    table.set_toast_threshold(usize::MAX);
+    let clog = Clog::in_memory();
+    for index in 0..rows {
+        table
+            .insert(
+                HeapTupleHeader::new(xid(10), cid(0)),
+                &[Datum::Int4(index as i32)],
+            )
+            .unwrap();
+    }
+    clog.set_status(xid(10), TransactionStatus::Committed)
+        .unwrap();
+    table.flush().unwrap();
+    let snap = visible_snapshot();
+    let scanned = table.scan(&snap, &clog, TransactionId::INVALID).unwrap();
+    drop(table);
+    (path, snap, clog, scanned)
+}
+
+fn change_header() -> HeapTupleHeader {
+    HeapTupleHeader::new(xid(10), cid(0))
+}
+
+fn insert_change(tid: Tid, value: i32) -> Change {
+    Change::Insert {
+        tid: index_tid(tid),
+        header: change_header(),
+        values: vec![Datum::Int4(value)],
+    }
+}
+
+fn update_change(old: Tid, new: Tid, value: i32) -> Change {
+    Change::Update {
+        old_tid: index_tid(old),
+        new_tid: index_tid(new),
+        header: change_header(),
+        values: vec![Datum::Int4(value)],
+    }
+}
+
+fn delete_change(tid: Tid) -> Change {
+    Change::Delete {
+        tid: index_tid(tid),
+    }
+}
+
+fn sorted_online_values(path: &Path, snap: &Snapshot, clog: &Clog) -> Vec<i32> {
+    let table = HeapTable::open(path).unwrap();
+    let mut values: Vec<i32> = table
+        .scan(snap, clog, TransactionId::INVALID)
+        .unwrap()
+        .iter()
+        .map(|row| match &row.values[0] {
+            Datum::Int4(value) => *value,
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+fn int_value(values: &[Datum]) -> i32 {
+    match &values[0] {
+        Datum::Int4(value) => *value,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn online_change_log_applies_inserts() {
+    let dir = TempDir::new("online_insert");
+    let (path, snap, clog, _rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(insert_change(Tid::new(0, 100), 42));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1, 2, 42]);
+}
+
+#[test]
+fn online_change_log_applies_updates() {
+    let dir = TempDir::new("online_update");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(update_change(rows[1].tid, Tid::new(0, 100), 41));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 2, 41]);
+}
+
+#[test]
+fn online_change_log_applies_deletes() {
+    let dir = TempDir::new("online_delete");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(delete_change(rows[1].tid));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 2]);
+}
+
+#[test]
+fn online_change_log_keeps_only_the_latest_double_update() {
+    let dir = TempDir::new("online_double_update");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(update_change(rows[1].tid, Tid::new(0, 100), 41));
+    source.push(update_change(Tid::new(0, 100), Tid::new(0, 101), 42));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    let values = sorted_online_values(&path, &snap, &clog);
+    assert_eq!(values, vec![0, 2, 42]);
+    assert!(!values.contains(&41));
+}
+
+#[test]
+fn online_change_log_handles_insert_then_delete() {
+    let dir = TempDir::new("online_insert_delete");
+    let (path, snap, clog, _rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(insert_change(Tid::new(0, 100), 42));
+    source.push(delete_change(Tid::new(0, 100)));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1, 2]);
+}
+
+#[test]
+fn online_change_log_handles_delete_then_reinsert() {
+    let dir = TempDir::new("online_delete_reinsert");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(delete_change(rows[1].tid));
+    source.push(insert_change(rows[1].tid, 42));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 2, 42]);
+}
+
+#[test]
+fn online_change_log_treats_a_key_change_as_delete_plus_insert() {
+    let dir = TempDir::new("online_key_change");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(update_change(rows[1].tid, Tid::new(0, 100), 99));
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 2, 99]);
+}
+
+#[test]
+fn online_final_rows_match_a_serial_replay() {
+    let dir = TempDir::new("online_replay");
+    let (path, snap, clog, rows) = online_table(&dir, 3);
+    let changes = vec![
+        insert_change(Tid::new(0, 100), 10),
+        update_change(rows[0].tid, Tid::new(0, 101), 20),
+        delete_change(rows[1].tid),
+        insert_change(rows[1].tid, 30),
+        update_change(Tid::new(0, 101), Tid::new(0, 102), 40),
+    ];
+    let mut expected: BTreeMap<u64, i32> = rows
+        .iter()
+        .map(|row| (index_tid(row.tid).raw(), int_value(&row.values)))
+        .collect();
+    for change in &changes {
+        match change {
+            Change::Insert { tid, values, .. } => {
+                expected.insert(tid.raw(), int_value(values));
+            }
+            Change::Update {
+                old_tid,
+                new_tid,
+                values,
+                ..
+            } => {
+                expected.remove(&old_tid.raw());
+                expected.insert(new_tid.raw(), int_value(values));
+            }
+            Change::Delete { tid } => {
+                expected.remove(&tid.raw());
+            }
+        }
+    }
+    let mut expected_values: Vec<i32> = expected.values().copied().collect();
+    expected_values.sort_unstable();
+
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    for change in changes {
+        source.push(change);
+    }
+    online.catch_up(&mut source).unwrap();
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(sorted_online_values(&path, &snap, &clog), expected_values);
+}
+
+#[test]
+fn online_change_log_spills_past_its_budget() {
+    let dir = TempDir::new("online_spill");
+    let (path, snap, clog, _rows) = online_table(&dir, 2);
+    let mut online =
+        OnlineRewrite::begin_with_budget(&path, &snap, &clog, TransactionId::INVALID, 1).unwrap();
+    let mut source = MemoryChangeSource::new();
+    for index in 0..20u16 {
+        source.push(insert_change(Tid::new(0, 200 + index), i32::from(index)));
+    }
+    online.capture(&mut source).unwrap();
+    assert!(online.log_stats().spilled_entries > 0);
+    online.final_sync(&mut source).unwrap();
+    assert_eq!(
+        sorted_online_values(&path, &snap, &clog).len(),
+        22,
+        "two original rows plus twenty inserts"
+    );
+}
+
+#[test]
+fn online_crash_before_swap_discards_the_shadow() {
+    let dir = TempDir::new("online_crash_before");
+    let (path, snap, clog, _rows) = online_table(&dir, 3);
+    let mut online =
+        OnlineRewrite::begin_with_budget(&path, &snap, &clog, TransactionId::INVALID, 1).unwrap();
+    let shadow = online.shadow_path().to_path_buf();
+    let log = online.change_log_path().to_path_buf();
+    let mut source = MemoryChangeSource::new();
+    source.push(insert_change(Tid::new(0, 100), 42));
+    source.push(insert_change(Tid::new(0, 101), 43));
+    online.capture(&mut source).unwrap();
+    assert!(log.exists());
+    std::mem::forget(online);
+
+    let recovery = recover_online_rewrite(&path).unwrap();
+    assert_eq!(recovery, SwapRecovery::Nothing);
+    assert!(!shadow.exists());
+    assert!(!log.exists());
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1, 2]);
+}
+
+#[test]
+fn online_crash_during_swap_is_completed() {
+    let dir = TempDir::new("online_crash_during");
+    let (path, snap, clog, _rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(insert_change(Tid::new(0, 100), 42));
+    online.catch_up(&mut source).unwrap();
+    let shadow = online.shadow_path().to_path_buf();
+    std::mem::forget(online);
+
+    assert!(swap_files_with_crash(&path, &shadow, 2).is_err());
+    let recovery = recover_online_rewrite(&path).unwrap();
+    assert_eq!(recovery, SwapRecovery::Completed);
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1, 2, 42]);
+}
+
+#[test]
+fn online_crash_after_swap_rolls_back() {
+    let dir = TempDir::new("online_crash_after");
+    let (path, snap, clog, _rows) = online_table(&dir, 3);
+    let mut online = OnlineRewrite::begin(&path, &snap, &clog, TransactionId::INVALID).unwrap();
+    let mut source = MemoryChangeSource::new();
+    source.push(insert_change(Tid::new(0, 100), 42));
+    online.catch_up(&mut source).unwrap();
+    let shadow = online.shadow_path().to_path_buf();
+    std::mem::forget(online);
+
+    assert!(swap_files_with_crash(&path, &shadow, SWAP_STEPS).is_err());
+    let recovery = recover_online_rewrite(&path).unwrap();
+    assert_eq!(recovery, SwapRecovery::RolledBack);
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1, 2]);
+}
+
+#[test]
+fn online_abort_removes_shadow_and_log() {
+    let dir = TempDir::new("online_abort_cleanup");
+    let (path, snap, clog, _rows) = online_table(&dir, 2);
+    let mut online =
+        OnlineRewrite::begin_with_budget(&path, &snap, &clog, TransactionId::INVALID, 1).unwrap();
+    let shadow = online.shadow_path().to_path_buf();
+    let log = online.change_log_path().to_path_buf();
+    let mut source = MemoryChangeSource::new();
+    for index in 0..10u16 {
+        source.push(insert_change(Tid::new(0, 100 + index), i32::from(index)));
+    }
+    online.capture(&mut source).unwrap();
+    assert!(log.exists());
+    online.abort().unwrap();
+    assert!(!shadow.exists());
+    assert!(!log.exists());
+    assert_eq!(sorted_online_values(&path, &snap, &clog), vec![0, 1]);
 }

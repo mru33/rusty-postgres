@@ -115,3 +115,15 @@ impl CheckReport {
         self.push(CheckError::from_index_error(error));
     }
 }
+
+/// Reads every block and records each page-level failure in `report`.
+///
+/// This lets an access-method check report several damaged pages instead of
+/// only the first one its structural validator reaches.
+pub(crate) fn scan_page_errors(store: &mut crate::store::Store, report: &mut CheckReport) {
+    for block in 1..store.nblocks() {
+        if let Err(error) = store.read(block) {
+            report.push(CheckError::new(Some(block), None, format!("{error}")));
+        }
+    }
+}

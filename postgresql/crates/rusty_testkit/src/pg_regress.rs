@@ -30,6 +30,7 @@
 //! upstream `test_setup.sql`). `PGPORT` is inherited from the parent process
 //! when set (otherwise libpq's default applies).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,10 @@ use crate::command::{CommandSpec, RunConfig, RunOutcome, RunStatus, run_with_env
 use crate::diff::{DEFAULT_CONTEXT, unified_diff};
 use crate::expected::ExpectedResolver;
 use crate::normalize::Normalizer;
+use crate::report::{RunReport, parse_report};
 use crate::runner::{Report, TestResult, add_path, parallel_map, write_output};
 use crate::schedule::Schedule;
+use crate::shard::{ShardReport, ShardSpec, filter_for_rerun, plan_shard};
 
 /// Value of the `HIDE_TABLEAM` psql variable passed to every test.
 pub const HIDE_TABLEAM: &str = "on";
@@ -84,6 +87,14 @@ pub struct ScheduleConfig {
     pub ignores: Vec<String>,
     /// Platform triplet used for resultmap matching.
     pub platform: String,
+    /// Optional shard selection as `(1-based index, total)`.
+    pub shard: Option<(usize, usize)>,
+    /// Where to write this shard's JSON report.
+    pub shard_report: Option<PathBuf>,
+    /// Previous JSON report: run only its failing tests.
+    pub rerun_failed: Option<PathBuf>,
+    /// Previous JSON report used for shard duration estimates.
+    pub baseline: Option<PathBuf>,
 }
 
 /// A best-effort default platform triplet for resultmap matching.
@@ -146,9 +157,36 @@ pub fn run_schedule(config: &ScheduleConfig) -> io::Result<Report> {
         ));
     }
     let schedule_text = fs::read_to_string(&config.schedule)?;
-    let schedule = Schedule::parse(&schedule_text)
+    let mut schedule = Schedule::parse(&schedule_text)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let groups = schedule.ignoring(&config.ignores).run_order();
+    schedule = schedule.ignoring(&config.ignores);
+    if let Some(path) = &config.rerun_failed {
+        let text = fs::read_to_string(path)?;
+        let report = parse_report(&text)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let failing: BTreeSet<String> = report
+            .entries
+            .iter()
+            .filter(|entry| !entry.status.is_pass())
+            .map(|entry| entry.name.clone())
+            .collect();
+        schedule = filter_for_rerun(&schedule, &failing);
+    }
+    let mut shard_plan = None;
+    let groups = if let Some((index, total)) = config.shard {
+        let durations = load_durations(config.baseline.as_deref());
+        let plan = plan_shard(
+            &schedule,
+            &config.inputdir,
+            ShardSpec { index, total },
+            &durations,
+        );
+        eprintln!("{}", plan.balance.render());
+        shard_plan = Some(plan.clone());
+        plan.groups
+    } else {
+        schedule.run_order()
+    };
 
     let normalizer = config.normalizer();
     let resolver = ExpectedResolver::new(&config.expected, &config.platform)
@@ -165,12 +203,56 @@ pub fn run_schedule(config: &ScheduleConfig) -> io::Result<Report> {
             config.max_connections
         };
         let group_results = parallel_map(group, jobs, |test| {
-            run_one(test, config, &normalizer, &resolver, &dbname, &environment)
+            let started = std::time::Instant::now();
+            let mut result = run_one(test, config, &normalizer, &resolver, &dbname, &environment);
+            result.duration = started.elapsed();
+            result
         });
         results.extend(group_results);
     }
     drop(database);
-    Ok(Report::new(results))
+    let report = Report::new(results);
+    if let Some(path) = &config.shard_report {
+        let plan = shard_plan.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--shard-report requires --shard",
+            )
+        })?;
+        let run_report = RunReport::from_runner("schedule", config.command.template(), &report);
+        let shard_report = ShardReport {
+            shard: plan.shard.index,
+            total_shards: plan.shard.total,
+            report: run_report,
+            balance: plan.balance.clone(),
+            dependencies: plan.dependencies.clone(),
+        };
+        write_output(path, &shard_report.to_json())?;
+    }
+    Ok(report)
+}
+
+fn load_durations(path: Option<&Path>) -> BTreeMap<String, Duration> {
+    let Some(path) = path else {
+        return BTreeMap::new();
+    };
+    let parsed = fs::read_to_string(path).and_then(|text| {
+        parse_report(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    });
+    match parsed {
+        Ok(report) => report
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.duration))
+            .collect(),
+        Err(error) => {
+            eprintln!(
+                "warning: cannot use {} for shard duration estimates: {error}",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
 }
 
 fn run_one(

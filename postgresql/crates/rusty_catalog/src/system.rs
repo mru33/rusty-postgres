@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use rusty_types::Datum;
 
 use crate::acl::Acl;
-use crate::constraint::{ConstraintEntry, ConstraintKind};
+use crate::constraint::{ConstraintEntry, ConstraintKind, ForeignKeyAction};
 use crate::database::DatabaseEntry;
 use crate::depend::{Dependency, DependencyKind, ObjectAddress};
 use crate::error::CatalogError;
@@ -231,6 +231,9 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("consrc", TEXT, false),
             col("conindid", OID, true),
             col("confrelid", OID, true),
+            col("confkey", TEXT, false),
+            col("confdeltype", CHAR, true),
+            col("confupdtype", CHAR, true),
         ],
     },
     SystemRelation {
@@ -1275,6 +1278,13 @@ impl CatalogRow {
                     .map_or(Datum::Null, |expression| text_datum(expression.clone())),
                 oid_datum(entry.index_oid),
                 oid_datum(entry.referenced_relation),
+                if entry.referenced_columns.is_empty() {
+                    Datum::Null
+                } else {
+                    i16_list(&entry.referenced_columns)
+                },
+                char_datum(entry.on_delete.code()),
+                char_datum(entry.on_update.code()),
             ],
             Self::Dependency(dependency) => vec![
                 oid_datum(dependency.dependent.class),
@@ -1520,11 +1530,32 @@ impl CatalogRow {
                 let expression = opt_text(values, 6, relation, "consrc")?;
                 let index_oid = req_oid(values, 7, relation, "conindid")?;
                 let referenced_relation = req_oid(values, 8, relation, "confrelid")?;
+                let referenced_columns = match opt_text(values, 9, relation, "confkey")? {
+                    Some(text) => parse_i16_list(&text, relation, "confkey")?,
+                    None => Vec::new(),
+                };
+                let on_delete_code = req_char(values, 10, relation, "confdeltype")?;
+                let on_delete = ForeignKeyAction::from_code(on_delete_code).ok_or_else(|| {
+                    CatalogError::Corrupt(format!(
+                        "{}: unknown confdeltype {on_delete_code:?}",
+                        relation_name(relation)
+                    ))
+                })?;
+                let on_update_code = req_char(values, 11, relation, "confupdtype")?;
+                let on_update = ForeignKeyAction::from_code(on_update_code).ok_or_else(|| {
+                    CatalogError::Corrupt(format!(
+                        "{}: unknown confupdtype {on_update_code:?}",
+                        relation_name(relation)
+                    ))
+                })?;
                 let mut entry = ConstraintEntry::new(oid, name, namespace, relation_oid, kind)?;
                 entry.columns = columns;
+                entry.referenced_columns = referenced_columns;
                 entry.expression = expression;
                 entry.index_oid = index_oid;
                 entry.referenced_relation = referenced_relation;
+                entry.on_delete = on_delete;
+                entry.on_update = on_update;
                 Ok(Self::Constraint(entry))
             }
             PG_DEPEND_RELATION => {

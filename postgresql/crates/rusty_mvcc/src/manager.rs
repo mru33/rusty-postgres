@@ -6,20 +6,25 @@
 //!
 //! # Lock order
 //!
-//! The manager owns four locks. Code must acquire them in this order and never
-//! acquire an earlier lock while holding a later one:
+//! Locks are acquired in this order. Skipping levels is allowed; acquiring a
+//! lower-numbered lock while holding a higher-numbered one is not:
 //!
-//! 1. `inner` - the transaction table, active set, next xid and prepared state,
+//! 1. `manager` - `inner`, the transaction table, active set, next xid and
+//!    prepared state,
 //! 2. `snapshots` - the registry of live snapshots,
 //! 3. `clog` - transaction commit status,
-//! 4. `commit_ts` - commit and abort timestamps,
-//! 5. `subtrans` - subtransaction parent links,
-//! 6. `xidgen` - the batch-reservation lock inside [`XidGen`], taken only while
-//!    `inner` is held or by a standalone caller.
+//! 4. `subtrans` - subtransaction parent links,
+//! 5. `multixact` - multixact members and offsets (used standalone or by
+//!    callers that also hold earlier locks),
+//! 6. `commit_ts` - commit and abort timestamps,
+//! 7. `xidgen` - the batch-reservation lock inside [`XidGen`],
+//! 8. `exports` - the exported-snapshot registry.
 //!
-//! Most methods take a single lock at a time. `assign_xid` takes `inner`, then
-//! `clog`, then `subtrans`; `commit` and `abort` take `inner`, then `clog`,
-//! then `commit_ts`; everything else releases one lock before taking the next.
+//! Most methods take a single lock at a time. `assign_xid` takes `manager`,
+//! `clog`, then `subtrans`; `commit` and `abort` take `manager`, `clog`, then
+//! `commit_ts`; a snapshot takes `manager` and later `subtrans`. No path holds
+//! `subtrans` and then `commit_ts`, so the relative order of the middle levels
+//! never reverses.
 //!
 //! # Subtransactions
 //!
@@ -44,6 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::clog::{Clog, TransactionStatus};
 use crate::commit_ts::{CommitTimestamp, CommitTimestampStore};
 use crate::error::MvccError;
+use crate::exports::{ExportedSnapshots, IsolationLevel};
 use crate::snapshot::{Snapshot, SnapshotBuilder, TransactionTable};
 use crate::snapshot_registry::{SnapshotGuard, SnapshotRegistry};
 use crate::subtrans::SubtransStore;
@@ -83,6 +89,11 @@ struct TransactionData {
     state: TransactionState,
     parent: Option<TransactionHandle>,
     children: Vec<TransactionHandle>,
+    isolation: IsolationLevel,
+    imported_snapshot: Option<Snapshot>,
+    imported_from: Option<String>,
+    snapshot_taken: bool,
+    did_work: bool,
 }
 
 #[derive(Debug)]
@@ -244,6 +255,7 @@ pub struct TransactionManager {
     commit_ts: Mutex<CommitTimestampStore>,
     subtrans: Arc<Mutex<SubtransStore>>,
     snapshots: Arc<SnapshotRegistry>,
+    exports: ExportedSnapshots,
     xidgen: XidGen,
 }
 
@@ -343,6 +355,7 @@ impl TransactionManager {
             commit_ts: Mutex::new(CommitTimestampStore::in_memory()),
             subtrans: Arc::new(Mutex::new(SubtransStore::in_memory())),
             snapshots: Arc::new(SnapshotRegistry::new()),
+            exports: ExportedSnapshots::new(),
             xidgen,
         }
     }
@@ -430,8 +443,13 @@ impl TransactionManager {
         crate::lock(&self.inner).transactions.len()
     }
 
-    /// Starts a top-level transaction.
+    /// Starts a top-level transaction with read-committed isolation.
     pub fn begin(&self) -> TransactionHandle {
+        self.begin_with_isolation(IsolationLevel::ReadCommitted)
+    }
+
+    /// Starts a top-level transaction at `isolation`.
+    pub fn begin_with_isolation(&self, isolation: IsolationLevel) -> TransactionHandle {
         let mut inner = crate::lock(&self.inner);
         let handle = TransactionHandle(inner.next_handle);
         inner.next_handle = inner.next_handle.wrapping_add(1);
@@ -443,6 +461,11 @@ impl TransactionManager {
                 state: TransactionState::InProgress,
                 parent: None,
                 children: Vec::new(),
+                isolation,
+                imported_snapshot: None,
+                imported_from: None,
+                snapshot_taken: false,
+                did_work: false,
             },
         );
         inner.active.insert(handle);
@@ -483,6 +506,10 @@ impl TransactionManager {
                 parent.raw()
             )));
         }
+        let isolation = inner
+            .transactions
+            .get(&parent)
+            .map_or(IsolationLevel::ReadCommitted, |data| data.isolation);
         let handle = TransactionHandle(inner.next_handle);
         inner.next_handle = inner.next_handle.wrapping_add(1);
         inner.transactions.insert(
@@ -493,6 +520,11 @@ impl TransactionManager {
                 state: TransactionState::InProgress,
                 parent: Some(parent),
                 children: Vec::new(),
+                isolation,
+                imported_snapshot: None,
+                imported_from: None,
+                snapshot_taken: false,
+                did_work: false,
             },
         );
         if let Some(data) = inner.transactions.get_mut(&parent) {
@@ -556,16 +588,17 @@ impl TransactionManager {
             inner.next_xid = xid.next();
             if let Some(data) = inner.transactions.get_mut(&current) {
                 data.xid = xid;
+                data.did_work = true;
             }
             assignments.push((xid, parent_xid));
         }
 
         let xid = inner.transaction(handle)?.xid;
-        let mut clog = crate::lock(&self.clog);
+        let clog = crate::lock(&self.clog);
         for (assigned, _) in &assignments {
             clog.set_status(*assigned, TransactionStatus::InProgress)?;
         }
-        let mut subtrans = crate::lock(&self.subtrans);
+        let subtrans = crate::lock(&self.subtrans);
         for (assigned, parent) in assignments {
             if let Some(parent) = parent
                 && parent.is_valid()
@@ -621,11 +654,12 @@ impl TransactionManager {
             };
         }
         inner.active.remove(&handle);
+        self.release_export_state(&mut inner, handle);
         if parent.is_none() {
             inner.resolve_descendants(handle, TransactionStatus::Committed, &mut clog)?;
             let mut xids = Vec::new();
             inner.collect_xids(handle, &mut xids);
-            let mut commit_ts = crate::lock(&self.commit_ts);
+            let commit_ts = crate::lock(&self.commit_ts);
             for xid in xids {
                 commit_ts.record_commit_now(xid)?;
             }
@@ -655,9 +689,10 @@ impl TransactionManager {
         }
         inner.abort_tree(handle, &mut clog)?;
         inner.active.remove(&handle);
+        self.release_export_state(&mut inner, handle);
         let mut xids = Vec::new();
         inner.collect_xids(handle, &mut xids);
-        let mut commit_ts = crate::lock(&self.commit_ts);
+        let commit_ts = crate::lock(&self.commit_ts);
         for xid in xids {
             commit_ts.record_abort(xid)?;
         }
@@ -665,8 +700,36 @@ impl TransactionManager {
     }
 
     /// Takes a snapshot of the current transaction table.
+    ///
+    /// Uses the imported snapshot of the most recently started transaction
+    /// when one is installed.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        match self.current_handle() {
+            Some(handle) => self.snapshot_for(handle),
+            None => self.build_snapshot(),
+        }
+    }
+
+    /// Takes a snapshot for `handle`, honouring an imported snapshot.
+    #[must_use]
+    pub fn snapshot_for(&self, handle: TransactionHandle) -> Snapshot {
+        let (imported, curcid) = {
+            let mut inner = crate::lock(&self.inner);
+            let curcid = inner.current_command_id();
+            let imported = inner
+                .transactions
+                .get(&handle)
+                .and_then(|data| data.imported_snapshot.clone());
+            if let Some(data) = inner.transactions.get_mut(&handle) {
+                data.snapshot_taken = true;
+            }
+            (imported, curcid)
+        };
+        if let Some(mut snapshot) = imported {
+            snapshot.set_curcid(curcid);
+            return snapshot;
+        }
         self.build_snapshot()
     }
 
@@ -678,7 +741,14 @@ impl TransactionManager {
     /// Returns [`MvccError::SubXidOverflow`] only if the snapshot's hard cap is
     /// reached without a subtransaction store to compress it.
     pub fn try_snapshot(&self) -> Result<Snapshot, MvccError> {
-        self.try_build_snapshot()
+        match self.current_handle() {
+            Some(handle) => Ok(self.snapshot_for(handle)),
+            None => self.try_build_snapshot(),
+        }
+    }
+
+    fn current_handle(&self) -> Option<TransactionHandle> {
+        crate::lock(&self.inner).active.iter().next_back().copied()
     }
 
     fn build_snapshot(&self) -> Snapshot {
@@ -716,6 +786,131 @@ impl TransactionManager {
     pub fn register_snapshot(&self) -> SnapshotGuard {
         let snapshot = self.snapshot();
         self.snapshots.register(snapshot)
+    }
+
+    /// Returns the `pg_export_snapshot()` id for the current transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Unsupported`] when no transaction is active.
+    pub fn pg_export_snapshot(&self) -> Result<String, MvccError> {
+        let handle = self.current_handle().ok_or_else(|| {
+            MvccError::Unsupported("no active transaction to export a snapshot from".into())
+        })?;
+        self.pg_export_snapshot_for(handle)
+    }
+
+    /// Exports the snapshot of `handle` under a generated id.
+    ///
+    /// The exported snapshot stays live until the transaction ends and every
+    /// importer has released it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::Unsupported`] when `handle` is not active.
+    pub fn pg_export_snapshot_for(&self, handle: TransactionHandle) -> Result<String, MvccError> {
+        let isolation = {
+            let inner = crate::lock(&self.inner);
+            if !inner.active.contains(&handle) {
+                return Err(MvccError::Unsupported(format!(
+                    "transaction {} is not active",
+                    handle.raw()
+                )));
+            }
+            inner
+                .transactions
+                .get(&handle)
+                .map_or(IsolationLevel::ReadCommitted, |data| data.isolation)
+        };
+        let snapshot = self.snapshot_for(handle);
+        let guard = self.snapshots.register(snapshot);
+        Ok(self.exports.export(guard, handle, isolation))
+    }
+
+    /// Returns the current snapshot as `pg_current_snapshot()` text.
+    #[must_use]
+    pub fn pg_current_snapshot(&self) -> String {
+        self.snapshot().to_pg_snapshot()
+    }
+
+    /// Implements `SET TRANSACTION SNAPSHOT 'id'`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvccError::InvalidTransactionState`] (SQLSTATE 25001) when the
+    /// transaction already took a snapshot or did work, and
+    /// [`MvccError::Unsupported`] when the id is not live or was not exported
+    /// from a repeatable-read or serializable transaction.
+    pub fn set_transaction_snapshot(
+        &self,
+        handle: TransactionHandle,
+        id: &str,
+    ) -> Result<(), MvccError> {
+        let mut inner = crate::lock(&self.inner);
+        let data = inner.transaction(handle)?;
+        if data.parent.is_some() {
+            return Err(MvccError::Unsupported(
+                "SET TRANSACTION SNAPSHOT is only allowed for a top-level transaction".into(),
+            ));
+        }
+        if !inner.active.contains(&handle) {
+            return Err(MvccError::Unsupported(format!(
+                "transaction {} is not active",
+                handle.raw()
+            )));
+        }
+        if data.snapshot_taken || data.did_work || data.imported_from.is_some() {
+            return Err(MvccError::InvalidTransactionState(
+                "SET TRANSACTION SNAPSHOT must be called before any query or write".into(),
+            ));
+        }
+        let acquired = self.exports.acquire(id)?;
+        if !acquired.isolation().allows_snapshot_import() {
+            self.exports.release_import(id);
+            return Err(MvccError::Unsupported(format!(
+                "exported snapshot {id} is not from a repeatable-read or serializable transaction"
+            )));
+        }
+        let snapshot = acquired.snapshot().clone();
+        let data = inner.transaction_mut(handle)?;
+        data.imported_snapshot = Some(snapshot);
+        data.imported_from = Some(id.to_string());
+        data.snapshot_taken = true;
+        Ok(())
+    }
+
+    /// Returns the isolation level of `handle`.
+    #[must_use]
+    pub fn isolation(&self, handle: TransactionHandle) -> Option<IsolationLevel> {
+        crate::lock(&self.inner)
+            .transactions
+            .get(&handle)
+            .map(|data| data.isolation)
+    }
+
+    /// Returns the number of live exported snapshots.
+    #[must_use]
+    pub fn exported_snapshot_count(&self) -> usize {
+        self.exports.len()
+    }
+
+    /// Returns the number of importers holding exported snapshot `id`.
+    #[must_use]
+    pub fn exported_snapshot_importers(&self, id: &str) -> Option<usize> {
+        self.exports.importers(id)
+    }
+
+    fn release_export_state(&self, inner: &mut Inner, handle: TransactionHandle) {
+        let (imported_from, is_top) = match inner.transactions.get(&handle) {
+            Some(data) => (data.imported_from.clone(), data.parent.is_none()),
+            None => (None, false),
+        };
+        if let Some(id) = imported_from {
+            self.exports.release_import(&id);
+        }
+        if is_top {
+            self.exports.release_exporter(handle);
+        }
     }
 
     /// Returns the oldest transaction id that may still be needed by an active
@@ -791,6 +986,7 @@ impl TransactionManager {
         let mut inner = crate::lock(&self.inner);
         let data = inner.transaction_mut(handle)?;
         data.cid = data.cid.next();
+        data.did_work = true;
         Ok(data.cid)
     }
 
@@ -868,6 +1064,7 @@ impl TransactionManager {
         inner.prepared_handles.insert(gid.to_string(), handle);
         inner.transaction_mut(handle)?.state = TransactionState::Prepared;
         inner.active.remove(&handle);
+        self.release_export_state(&mut inner, handle);
         Ok(())
     }
 
@@ -893,7 +1090,7 @@ impl TransactionManager {
 
     fn finish_prepared(&self, gid: &str, status: TransactionStatus) -> Result<(), MvccError> {
         let mut inner = crate::lock(&self.inner);
-        let record = inner.twophase.get(gid).cloned().ok_or_else(|| {
+        let record = inner.twophase.get(gid).ok_or_else(|| {
             MvccError::Unsupported(format!("no prepared transaction with GID {gid}"))
         })?;
         let mut clog = crate::lock(&self.clog);
@@ -917,7 +1114,7 @@ impl TransactionManager {
                 };
             }
         }
-        let mut commit_ts = crate::lock(&self.commit_ts);
+        let commit_ts = crate::lock(&self.commit_ts);
         for xid in record.xids() {
             match status {
                 TransactionStatus::Committed => commit_ts.record_commit_now(*xid)?,
@@ -967,7 +1164,8 @@ impl TransactionTable for TransactionManager {
 mod tests {
     use super::{TransactionHandle, TransactionManager};
     use crate::clog::{Clog, TransactionStatus};
-    use crate::snapshot::{MAX_SUBXIDS, Snapshot};
+    use crate::exports::IsolationLevel;
+    use crate::snapshot::{MAX_SUBXIDS, PgSnapshot, Snapshot};
     use crate::xid::{CommandId, TransactionId};
     use crate::xidgen::{XID_BATCH_SIZE, XidGen};
     use std::collections::BTreeSet;
@@ -1221,7 +1419,7 @@ mod tests {
 
     #[test]
     fn truncate_clog_uses_the_oldest_xmin_horizon() {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         clog.set_status(xid(5), TransactionStatus::Committed)
             .unwrap();
         let m = TransactionManager::with_clog(xid(32_768), clog);
@@ -1425,6 +1623,271 @@ mod tests {
         let running = m.begin();
         let running_xid = m.assign_xid(running).unwrap();
         assert_eq!(m.pg_xact_commit_timestamp(running_xid), None);
+    }
+
+    #[test]
+    fn export_and_import_snapshot() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let exporter_xid = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+        let exported_text = m.snapshot_for(exporter).to_pg_snapshot();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        m.set_transaction_snapshot(importer, &id).unwrap();
+        let imported = m.snapshot_for(importer);
+        let exported = Snapshot::from_pg_snapshot(&exported_text).unwrap();
+        assert_eq!(imported.xmin(), exported.xmin());
+        assert_eq!(imported.xmax(), exported.xmax());
+        assert_eq!(imported.xip(), exported.xip());
+        assert!(imported.xip().contains(&exporter_xid));
+    }
+
+    #[test]
+    fn import_after_work_fails() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(importer).unwrap();
+        let err = m.set_transaction_snapshot(importer, &id).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::MvccError::InvalidTransactionState(_)
+        ));
+        assert!(err.to_string().contains("25001"));
+    }
+
+    #[test]
+    fn import_after_snapshot_fails() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.snapshot_for(importer);
+        assert!(matches!(
+            m.set_transaction_snapshot(importer, &id),
+            Err(crate::error::MvccError::InvalidTransactionState(_))
+        ));
+    }
+
+    #[test]
+    fn exported_snapshot_is_released_at_transaction_end() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+        assert_eq!(m.exported_snapshot_count(), 1);
+        m.commit(exporter).unwrap();
+        assert_eq!(m.exported_snapshot_count(), 0);
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        assert!(m.set_transaction_snapshot(importer, &id).is_err());
+    }
+
+    #[test]
+    fn importer_reference_keeps_the_export_alive() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        m.set_transaction_snapshot(importer, &id).unwrap();
+        m.commit(exporter).unwrap();
+        assert_eq!(m.exported_snapshot_count(), 1);
+        assert_eq!(m.exported_snapshot_importers(&id), Some(1));
+        m.abort(importer).unwrap();
+        assert_eq!(m.exported_snapshot_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_exports_get_distinct_ids() {
+        let m = TransactionManager::new(xid(100));
+        let first = m.begin_with_isolation(IsolationLevel::Serializable);
+        let second = m.begin_with_isolation(IsolationLevel::Serializable);
+        let first_id = m.pg_export_snapshot_for(first).unwrap();
+        let second_id = m.pg_export_snapshot_for(second).unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(m.exported_snapshot_count(), 2);
+    }
+
+    #[test]
+    fn import_from_a_committed_transaction_fails() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+        m.commit(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        assert!(m.set_transaction_snapshot(importer, &id).is_err());
+    }
+
+    #[test]
+    fn import_requires_repeatable_read_or_serializable_exporter() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin();
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        assert!(matches!(
+            m.set_transaction_snapshot(importer, &id),
+            Err(crate::error::MvccError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn import_into_a_subtransaction_is_rejected() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let top = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let sub = m.begin_subtransaction_of(top).unwrap();
+        assert!(matches!(
+            m.set_transaction_snapshot(sub, &id),
+            Err(crate::error::MvccError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn second_import_into_the_same_transaction_fails() {
+        let m = TransactionManager::new(xid(100));
+        let exporter = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        let _ = m.assign_xid(exporter).unwrap();
+        let id = m.pg_export_snapshot_for(exporter).unwrap();
+
+        let importer = m.begin_with_isolation(IsolationLevel::RepeatableRead);
+        m.set_transaction_snapshot(importer, &id).unwrap();
+        assert!(matches!(
+            m.set_transaction_snapshot(importer, &id),
+            Err(crate::error::MvccError::InvalidTransactionState(_))
+        ));
+    }
+
+    #[test]
+    fn current_snapshot_display_roundtrips() {
+        let m = TransactionManager::new(xid(100));
+        let handle = m.begin();
+        let _ = m.assign_xid(handle).unwrap();
+        let text = m.pg_current_snapshot();
+        let parsed = PgSnapshot::parse(&text).unwrap();
+        assert_eq!(parsed.to_string(), text);
+        assert_eq!(text, m.snapshot().to_pg_snapshot());
+    }
+
+    #[test]
+    fn arc_manager_eight_thread_stress() {
+        let manager = Arc::new(TransactionManager::new(xid(1000)));
+        let threads = 8u32;
+        let per_thread = 25u32;
+        let mut joins = Vec::new();
+        for thread in 0..threads {
+            let manager = Arc::clone(&manager);
+            joins.push(std::thread::spawn(move || {
+                let mut results = Vec::new();
+                for index in 0..per_thread {
+                    let handle = manager.begin();
+                    let assigned = manager.assign_xid(handle).unwrap();
+                    let snapshot = manager.snapshot();
+                    assert!(snapshot.xmax().as_u32() >= assigned.as_u32());
+                    let _ = manager.advance_command_id_for(handle).unwrap();
+                    assert_eq!(manager.status(assigned), TransactionStatus::InProgress);
+                    if (thread + index) % 3 == 0 {
+                        manager.abort(handle).unwrap();
+                        results.push((assigned, TransactionStatus::Aborted));
+                    } else {
+                        manager.commit(handle).unwrap();
+                        results.push((assigned, TransactionStatus::Committed));
+                    }
+                }
+                results
+            }));
+        }
+
+        let mut all = Vec::new();
+        for join in joins {
+            all.extend(join.join().unwrap());
+        }
+        let unique: BTreeSet<TransactionId> = all.iter().map(|(xid, _)| *xid).collect();
+        assert_eq!(unique.len(), all.len(), "xids must be unique");
+        for (xid, expected) in &all {
+            assert_eq!(manager.status(*xid), *expected);
+        }
+        assert_eq!(manager.active_depth(), 0);
+        assert_eq!(manager.next_xid(), xid(1000 + threads * per_thread));
+    }
+
+    #[test]
+    fn documented_lock_order_is_acyclic() {
+        let order = [
+            "manager",
+            "snapshots",
+            "clog",
+            "subtrans",
+            "multixact",
+            "commit_ts",
+            "xidgen",
+            "exports",
+        ];
+        let position = |name: &str| {
+            order
+                .iter()
+                .position(|entry| *entry == name)
+                .unwrap_or_else(|| panic!("unknown lock {name}"))
+        };
+        let paths: [&[&str]; 5] = [
+            &["manager", "clog", "subtrans"],
+            &["manager", "clog", "commit_ts", "exports"],
+            &["manager", "snapshots"],
+            &["manager", "subtrans"],
+            &["manager", "xidgen"],
+        ];
+        for path in paths {
+            let indices: Vec<usize> = path.iter().map(|name| position(name)).collect();
+            assert!(
+                indices.windows(2).all(|pair| pair[0] < pair[1]),
+                "path {path:?} violates the documented lock order"
+            );
+        }
+        let canonical = ["manager", "clog", "subtrans", "multixact", "commit_ts"];
+        let indices: Vec<usize> = canonical.iter().map(|name| position(name)).collect();
+        assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn concurrent_snapshot_registration_and_export() {
+        let manager = Arc::new(TransactionManager::new(xid(100)));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            joins.push(std::thread::spawn(move || {
+                let handle = manager.begin_with_isolation(IsolationLevel::Serializable);
+                let _ = manager.assign_xid(handle).unwrap();
+                let guard = manager.register_snapshot();
+                let id = manager.pg_export_snapshot_for(handle).unwrap();
+                barrier.wait();
+                let oldest = guard.xmin();
+                drop(guard);
+                manager.commit(handle).unwrap();
+                (id, oldest)
+            }));
+        }
+        let mut ids = BTreeSet::new();
+        for join in joins {
+            let (id, oldest) = join.join().unwrap();
+            assert!(oldest.is_normal());
+            assert!(ids.insert(id));
+        }
     }
 
     #[test]

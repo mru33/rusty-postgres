@@ -280,13 +280,11 @@ fn split_statements(input: &str) -> Vec<String> {
             }
             b'$' => match dollar_tag(&input[index..]) {
                 Some((tag_length, tag)) => {
-                    let open = &input[index..index + tag_length];
                     let rest = index + tag_length;
                     match input[rest..].find(&tag) {
                         Some(position) => index = rest + position + tag.len(),
                         None => index = length,
                     }
-                    let _ = open;
                 }
                 None => index += 1,
             },

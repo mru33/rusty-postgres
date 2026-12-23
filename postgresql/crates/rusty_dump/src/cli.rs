@@ -21,6 +21,8 @@ pub struct ConnectionOptions {
     pub user: Option<String>,
     /// `-d`/`--dbname`.
     pub database: Option<String>,
+    /// `--role`, applied with `SET ROLE` after connecting.
+    pub role: Option<String>,
 }
 
 /// Connection settings after applying environment defaults.
@@ -36,6 +38,17 @@ pub struct ConnectionParams {
     pub database: String,
     /// Password from `PGPASSWORD`, if any.
     pub password: Option<String>,
+    /// Role to assume after connecting.
+    pub role: Option<String>,
+}
+
+impl ConnectionParams {
+    /// The `SET ROLE` statement for this connection, if a role was requested.
+    pub fn role_sql(&self) -> Option<String> {
+        self.role
+            .as_deref()
+            .map(|role| format!("SET ROLE {}", crate::quote::quote_ident(role)))
+    }
 }
 
 impl ConnectionOptions {
@@ -70,8 +83,17 @@ impl ConnectionOptions {
             user,
             database,
             password: env("PGPASSWORD"),
+            role: self.role.clone(),
         }
     }
+}
+
+/// The `SET lock_timeout` statement for `--lock-wait-timeout`.
+pub fn lock_timeout_sql(timeout: &str) -> String {
+    format!(
+        "SET lock_timeout = {}",
+        crate::quote::quote_literal(timeout)
+    )
 }
 
 /// A command-line syntax error.
@@ -169,6 +191,12 @@ pub struct DumpOptions {
     pub tables: Vec<String>,
     /// `-n`/`--schema`, repeatable.
     pub schemas: Vec<String>,
+    /// `-T`/`--exclude-table`, repeatable.
+    pub exclude_tables: Vec<String>,
+    /// `--exclude-table-data`, repeatable.
+    pub exclude_table_data: Vec<String>,
+    /// `-N`/`--exclude-schema`, repeatable.
+    pub exclude_schemas: Vec<String>,
     /// `--strict-names`.
     pub strict_names: bool,
     /// `--diff` against a previous plain dump.
@@ -197,6 +225,24 @@ pub struct DumpOptions {
     pub jobs: usize,
     /// `-Z`/`--compress`, the compression level.
     pub compress: u8,
+    /// `--no-tablespaces`.
+    pub no_tablespaces: bool,
+    /// `--no-table-access-method`.
+    pub no_table_access_method: bool,
+    /// `--no-security-labels`.
+    pub no_security_labels: bool,
+    /// `--serializable-deferrable`.
+    pub serializable_deferrable: bool,
+    /// `--filter`, repeatable filter files.
+    pub filters: Vec<PathBuf>,
+    /// `--snapshot` exported snapshot identifier.
+    pub snapshot: Option<String>,
+    /// `--lock-wait-timeout`.
+    pub lock_wait_timeout: Option<String>,
+    /// `--quote-all-identifiers`.
+    pub quote_all_identifiers: bool,
+    /// `--no-sync`.
+    pub no_sync: bool,
     /// `-v`/`--verbose`.
     pub verbose: bool,
     /// `--help`.
@@ -290,6 +336,18 @@ impl DumpOptions {
         if self.diff_mode == DiffMode::Sql && self.diff.is_none() {
             return Err(CliError::Conflict("option --diff-mode requires --diff"));
         }
+        if self.snapshot.is_some() && self.serializable_deferrable {
+            return Err(CliError::Conflict(
+                "options --snapshot and --serializable-deferrable cannot be used together",
+            ));
+        }
+        if self.lock_wait_timeout.as_deref().is_some_and(str::is_empty) {
+            return Err(CliError::InvalidValue {
+                option: "--lock-wait-timeout".to_owned(),
+                value: String::new(),
+                expected: "a time value such as 10s or 0",
+            });
+        }
         Ok(())
     }
 
@@ -328,6 +386,47 @@ impl DumpOptions {
             "schema" => self
                 .schemas
                 .push(take_value(inline, arguments, index, &option)?),
+            "exclude-table" => self
+                .exclude_tables
+                .push(take_value(inline, arguments, index, &option)?),
+            "exclude-table-data" => self
+                .exclude_table_data
+                .push(take_value(inline, arguments, index, &option)?),
+            "exclude-schema" => self
+                .exclude_schemas
+                .push(take_value(inline, arguments, index, &option)?),
+            "role" => self.connection.role = Some(take_value(inline, arguments, index, &option)?),
+            "no-tablespaces" => {
+                reject_inline(inline, &option)?;
+                self.no_tablespaces = true;
+            }
+            "no-table-access-method" => {
+                reject_inline(inline, &option)?;
+                self.no_table_access_method = true;
+            }
+            "no-security-labels" => {
+                reject_inline(inline, &option)?;
+                self.no_security_labels = true;
+            }
+            "serializable-deferrable" => {
+                reject_inline(inline, &option)?;
+                self.serializable_deferrable = true;
+            }
+            "filter" => self.filters.push(PathBuf::from(take_value(
+                inline, arguments, index, &option,
+            )?)),
+            "snapshot" => self.snapshot = Some(take_value(inline, arguments, index, &option)?),
+            "lock-wait-timeout" => {
+                self.lock_wait_timeout = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "quote-all-identifiers" => {
+                reject_inline(inline, &option)?;
+                self.quote_all_identifiers = true;
+            }
+            "no-sync" => {
+                reject_inline(inline, &option)?;
+                self.no_sync = true;
+            }
             "strict-names" => {
                 reject_inline(inline, &option)?;
                 self.strict_names = true;
@@ -427,7 +526,7 @@ impl DumpOptions {
                 'c' => self.clean = true,
                 'C' => self.create = true,
                 'v' => self.verbose = true,
-                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'n' | 'E' | 'j' | 'Z' => {
+                'h' | 'p' | 'U' | 'd' | 'F' | 'f' | 't' | 'n' | 'T' | 'N' | 'E' | 'j' | 'Z' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -444,6 +543,8 @@ impl DumpOptions {
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
                         'n' => self.schemas.push(value),
+                        'T' => self.exclude_tables.push(value),
+                        'N' => self.exclude_schemas.push(value),
                         'E' => self.encoding = Some(value),
                         'j' => self.jobs = parse_jobs(&option, &value)?,
                         'Z' => self.compress = parse_compress(&option, &value)?,
@@ -472,6 +573,14 @@ pub struct RestoreOptions {
     pub tables: Vec<String>,
     /// `-n`/`--schema`, repeatable.
     pub schemas: Vec<String>,
+    /// `-T`/`--exclude-table`, repeatable.
+    pub exclude_tables: Vec<String>,
+    /// `--exclude-table-data`, repeatable.
+    pub exclude_table_data: Vec<String>,
+    /// `-N`/`--exclude-schema`, repeatable.
+    pub exclude_schemas: Vec<String>,
+    /// `-L`/`--use-list`.
+    pub use_list: Option<PathBuf>,
     /// `--strict-names`.
     pub strict_names: bool,
     /// `--section`, repeatable.
@@ -494,6 +603,20 @@ pub struct RestoreOptions {
     pub no_publications: bool,
     /// `--no-subscriptions`.
     pub no_subscriptions: bool,
+    /// `--no-tablespaces`.
+    pub no_tablespaces: bool,
+    /// `--no-table-access-method`.
+    pub no_table_access_method: bool,
+    /// `--no-security-labels`.
+    pub no_security_labels: bool,
+    /// `--serializable-deferrable`.
+    pub serializable_deferrable: bool,
+    /// `--filter`, repeatable filter files.
+    pub filters: Vec<PathBuf>,
+    /// `--lock-wait-timeout`.
+    pub lock_wait_timeout: Option<String>,
+    /// `--no-data-for-failed-tables`.
+    pub no_data_for_failed_tables: bool,
     /// `--exit-on-error`.
     pub exit_on_error: bool,
     /// `-C`/`--create`.
@@ -571,6 +694,13 @@ impl RestoreOptions {
                 "options -1/--single-transaction and -j/--jobs cannot be used together",
             ));
         }
+        if self.lock_wait_timeout.as_deref().is_some_and(str::is_empty) {
+            return Err(CliError::InvalidValue {
+                option: "--lock-wait-timeout".to_owned(),
+                value: String::new(),
+                expected: "a time value such as 10s or 0",
+            });
+        }
         Ok(())
     }
 
@@ -605,6 +735,47 @@ impl RestoreOptions {
             "schema" => self
                 .schemas
                 .push(take_value(inline, arguments, index, &option)?),
+            "exclude-table" => self
+                .exclude_tables
+                .push(take_value(inline, arguments, index, &option)?),
+            "exclude-table-data" => self
+                .exclude_table_data
+                .push(take_value(inline, arguments, index, &option)?),
+            "exclude-schema" => self
+                .exclude_schemas
+                .push(take_value(inline, arguments, index, &option)?),
+            "use-list" => {
+                self.use_list = Some(PathBuf::from(take_value(
+                    inline, arguments, index, &option,
+                )?))
+            }
+            "role" => self.connection.role = Some(take_value(inline, arguments, index, &option)?),
+            "no-tablespaces" => {
+                reject_inline(inline, &option)?;
+                self.no_tablespaces = true;
+            }
+            "no-table-access-method" => {
+                reject_inline(inline, &option)?;
+                self.no_table_access_method = true;
+            }
+            "no-security-labels" => {
+                reject_inline(inline, &option)?;
+                self.no_security_labels = true;
+            }
+            "serializable-deferrable" => {
+                reject_inline(inline, &option)?;
+                self.serializable_deferrable = true;
+            }
+            "filter" => self.filters.push(PathBuf::from(take_value(
+                inline, arguments, index, &option,
+            )?)),
+            "lock-wait-timeout" => {
+                self.lock_wait_timeout = Some(take_value(inline, arguments, index, &option)?)
+            }
+            "no-data-for-failed-tables" => {
+                reject_inline(inline, &option)?;
+                self.no_data_for_failed_tables = true;
+            }
             "strict-names" => {
                 reject_inline(inline, &option)?;
                 self.strict_names = true;
@@ -708,7 +879,7 @@ impl RestoreOptions {
                 'O' => self.no_owner = true,
                 'x' => self.no_acl = true,
                 'C' => self.create = true,
-                'h' | 'p' | 'U' | 'd' | 'f' | 't' | 'n' | 'j' => {
+                'h' | 'p' | 'U' | 'd' | 'f' | 't' | 'n' | 'T' | 'N' | 'L' | 'j' => {
                     let attached: String = chars[position..].iter().collect();
                     let value = if attached.is_empty() {
                         take_next(arguments, index, &option)?
@@ -724,6 +895,9 @@ impl RestoreOptions {
                         'f' => self.file = Some(PathBuf::from(value)),
                         't' => self.tables.push(value),
                         'n' => self.schemas.push(value),
+                        'T' => self.exclude_tables.push(value),
+                        'N' => self.exclude_schemas.push(value),
+                        'L' => self.use_list = Some(PathBuf::from(value)),
                         'j' => self.jobs = parse_jobs(&option, &value)?,
                         _ => unreachable!(),
                     }
@@ -984,6 +1158,99 @@ mod tests {
         assert!(options.no_publications);
         assert!(options.no_subscriptions);
         assert!(options.exit_on_error);
+    }
+
+    #[test]
+    fn role_is_resolved_into_set_role_sql() {
+        let options = dump(&["--role=alice"]).unwrap();
+        assert_eq!(options.connection.role.as_deref(), Some("alice"));
+        let params = options.connection.resolve(no_env);
+        assert_eq!(params.role_sql().as_deref(), Some("SET ROLE \"alice\""));
+        assert_eq!(
+            ConnectionOptions::default().resolve(no_env).role_sql(),
+            None
+        );
+    }
+
+    #[test]
+    fn dump_excludes_and_compatibility_flags() {
+        let options = dump(&[
+            "-T",
+            "logs",
+            "--exclude-table-data=events",
+            "-N",
+            "archive",
+            "--no-tablespaces",
+            "--no-table-access-method",
+            "--no-security-labels",
+            "--serializable-deferrable",
+        ])
+        .unwrap();
+        assert_eq!(options.exclude_tables, ["logs"]);
+        assert_eq!(options.exclude_table_data, ["events"]);
+        assert_eq!(options.exclude_schemas, ["archive"]);
+        assert!(options.no_tablespaces);
+        assert!(options.no_table_access_method);
+        assert!(options.no_security_labels);
+        assert!(options.serializable_deferrable);
+    }
+
+    #[test]
+    fn restore_excludes_and_use_list() {
+        let options = restore(&[
+            "-T",
+            "logs",
+            "--exclude-table-data=events",
+            "-N",
+            "archive",
+            "-L",
+            "list.txt",
+        ])
+        .unwrap();
+        assert_eq!(options.exclude_tables, ["logs"]);
+        assert_eq!(options.exclude_table_data, ["events"]);
+        assert_eq!(options.exclude_schemas, ["archive"]);
+        assert_eq!(options.use_list, Some(PathBuf::from("list.txt")));
+    }
+
+    #[test]
+    fn dump_filter_snapshot_and_lock_options() {
+        let options = dump(&[
+            "--filter=a.txt",
+            "--filter",
+            "b.txt",
+            "--snapshot=0001-1",
+            "--lock-wait-timeout=10s",
+            "--quote-all-identifiers",
+            "--no-sync",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.filters,
+            [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert_eq!(options.snapshot.as_deref(), Some("0001-1"));
+        assert_eq!(options.lock_wait_timeout.as_deref(), Some("10s"));
+        assert!(options.quote_all_identifiers);
+        assert!(options.no_sync);
+        assert_eq!(lock_timeout_sql("10s"), "SET lock_timeout = '10s'");
+        assert!(matches!(
+            dump(&["--snapshot=x", "--serializable-deferrable"]),
+            Err(CliError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn restore_filter_and_failed_table_options() {
+        let options = restore(&[
+            "--filter=f.txt",
+            "--lock-wait-timeout=5s",
+            "--no-data-for-failed-tables",
+        ])
+        .unwrap();
+        assert_eq!(options.filters, [PathBuf::from("f.txt")]);
+        assert_eq!(options.lock_wait_timeout.as_deref(), Some("5s"));
+        assert!(options.no_data_for_failed_tables);
     }
 
     #[test]

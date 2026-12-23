@@ -341,10 +341,19 @@ pub fn path_in(pgdata: &Path) -> PathBuf {
 
 /// Writes a snapshot, creating its parent directory.
 pub fn write_snapshot(path: &Path, snapshot: &CatalogSnapshot) -> Result<(), InitdbError> {
+    write_snapshot_with_sync(path, snapshot, true)
+}
+
+/// Writes a snapshot, optionally fsyncing it.
+pub fn write_snapshot_with_sync(
+    path: &Path,
+    snapshot: &CatalogSnapshot,
+    sync: bool,
+) -> Result<(), InitdbError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| InitdbError::io(parent, error))?;
     }
-    crate::layout::write_file(path, &snapshot.encode())
+    crate::layout::write_file_with_sync(path, &snapshot.encode(), sync)
 }
 
 /// Reads and validates a snapshot.

@@ -145,11 +145,7 @@ impl SubtransStore {
     ///
     /// Returns [`MvccError::InvalidXid`] when the slot is below the truncation
     /// floor.
-    pub fn set_parent(
-        &mut self,
-        child: TransactionId,
-        parent: TransactionId,
-    ) -> Result<(), MvccError> {
+    pub fn set_parent(&self, child: TransactionId, parent: TransactionId) -> Result<(), MvccError> {
         let page = child.as_u32() / SUBTRANS_SLOTS_PER_PAGE;
         let index = (child.as_u32() % SUBTRANS_SLOTS_PER_PAGE) as usize;
         let mut buffer = crate::lock(&self.buffer);
@@ -228,7 +224,7 @@ impl SubtransStore {
     /// # Errors
     ///
     /// Returns any I/O error from the underlying SLRU.
-    pub fn checkpoint(&mut self) -> Result<(), MvccError> {
+    pub fn checkpoint(&self) -> Result<(), MvccError> {
         crate::lock(&self.buffer).checkpoint()
     }
 
@@ -238,7 +234,7 @@ impl SubtransStore {
     ///
     /// Returns [`MvccError::Unsupported`] while a page is pinned and any I/O
     /// error from the underlying SLRU.
-    pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
+    pub fn truncate(&self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = before.as_u32() / SUBTRANS_SLOTS_PER_PAGE;
         crate::lock(&self.buffer).truncate(keep_page)
     }
@@ -291,6 +287,7 @@ mod tests {
     use crate::error::MvccError;
     use crate::xid::TransactionId;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -359,7 +356,7 @@ mod tests {
 
     #[test]
     fn many_links_survive_buffer_eviction() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         let mut expected = Vec::new();
         for page in 0..40u32 {
             let child = xid(page * super::SUBTRANS_SLOTS_PER_PAGE + 1);
@@ -374,8 +371,30 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_parent_reads() {
+        let store = Arc::new(SubtransStore::in_memory());
+        for index in 1..500u32 {
+            store.set_parent(xid(index + 1), xid(index)).unwrap();
+        }
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    assert_eq!(store.top_parent(xid(500)), xid(1));
+                    assert_eq!(store.parent(xid(500)), Some(xid(499)));
+                    assert_eq!(store.try_top_parent(xid(400)).unwrap(), xid(1));
+                }
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+    }
+
+    #[test]
     fn records_and_reads_immediate_parents() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         assert!(store.is_empty());
         store.set_parent(xid(10), xid(5)).unwrap();
         store.set_parent(xid(11), xid(10)).unwrap();
@@ -387,7 +406,7 @@ mod tests {
 
     #[test]
     fn resolves_top_parent_transitively() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         store.set_parent(xid(10), xid(5)).unwrap();
         store.set_parent(xid(11), xid(10)).unwrap();
         store.set_parent(xid(12), xid(11)).unwrap();
@@ -399,7 +418,7 @@ mod tests {
 
     #[test]
     fn cycle_is_reported() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         store.set_parent(xid(10), xid(11)).unwrap();
         store.set_parent(xid(11), xid(10)).unwrap();
         assert!(matches!(
@@ -415,7 +434,7 @@ mod tests {
     fn persistence_across_reopen() {
         let dir = TempDir::new("subtrans_reopen");
         {
-            let mut store = SubtransStore::open(dir.path()).unwrap();
+            let store = SubtransStore::open(dir.path()).unwrap();
             store.set_parent(xid(10), xid(5)).unwrap();
             store.set_parent(xid(100_000), xid(10)).unwrap();
             store.checkpoint().unwrap();
@@ -428,7 +447,7 @@ mod tests {
 
     #[test]
     fn truncate_forgets_old_links() {
-        let mut store = SubtransStore::in_memory();
+        let store = SubtransStore::in_memory();
         store.set_parent(xid(10), xid(5)).unwrap();
         store
             .set_parent(xid(super::SUBTRANS_SLOTS_PER_PAGE + 10), xid(5))

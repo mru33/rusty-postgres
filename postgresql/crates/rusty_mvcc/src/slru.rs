@@ -29,7 +29,7 @@ pub(crate) const DEFAULT_SLRU_SLOTS: usize = 16;
 ///
 /// Tests use it to count syncs or inject a failure. The default is a real
 /// `fsync`.
-pub type SyncHook = Box<dyn FnMut(&mut RelationFile) -> Result<(), StorageError> + Send>;
+pub type SyncHook = Box<dyn FnMut(&mut RelationFile) -> Result<(), StorageError> + Send + Sync>;
 
 /// Buffer pool statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

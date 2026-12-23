@@ -9,8 +9,8 @@ use rusty_crypto::{Certificate, Sha256, Sha384, ct_eq, parse_certificate, random
 
 use crate::certificate::{
     certificate_verify_content, distinguished_name_common_names, encode_distinguished_name,
-    parse_ca_bundle, verify_certificate_verify, verify_client_certificate_with_crl,
-    verify_server_certificate_with_crl,
+    parse_ca_bundle, verify_certificate_verify, verify_client_certificate_full,
+    verify_server_certificate_full,
 };
 use crate::crypto_provider::{CryptoProvider, default_provider, select_cipher_suite};
 use crate::error::TlsError;
@@ -318,6 +318,7 @@ pub struct TlsStream<S> {
     resumption_master_secret: Option<Vec<u8>>,
     resumed: bool,
     peer_authenticated: bool,
+    peer_policies: Vec<String>,
     read_closed: bool,
     write_closed: bool,
 }
@@ -340,6 +341,7 @@ impl<S> TlsStream<S> {
             resumption_master_secret: None,
             resumed: false,
             peer_authenticated: false,
+            peer_policies: Vec::new(),
             read_closed: false,
             write_closed: false,
         }
@@ -384,6 +386,11 @@ impl<S> TlsStream<S> {
     /// Whether the peer authenticated with a certificate.
     pub fn peer_authenticated(&self) -> bool {
         self.peer_authenticated
+    }
+
+    /// Certificate policy OIDs accepted during peer certificate validation.
+    pub fn peer_policies(&self) -> &[String] {
+        &self.peer_policies
     }
 }
 
@@ -865,12 +872,14 @@ impl<S: Read + Write> TlsStream<S> {
                     .map(|entry| entry.certificate)
                     .collect();
                 let ca = config.client_ca.ok_or(TlsError::Alert(42))?;
-                let leaf = verify_client_certificate_with_crl(
+                let validated = verify_client_certificate_full(
                     &chain,
                     ca,
                     unix_seconds(SystemTime::now()),
                     config.crl,
                 )?;
+                let leaf = validated.leaf;
+                self.peer_policies = validated.policies;
                 let (message_type, body, raw) = self.read_handshake_message()?;
                 if message_type != MESSAGE_CERTIFICATE_VERIFY {
                     return Err(TlsError::Alert(10));
@@ -1269,13 +1278,10 @@ impl<S: Read + Write> TlsStream<S> {
             let ca = config.ca.ok_or_else(|| {
                 TlsError::Unsupported("server certificate received without a CA bundle".into())
             })?;
-            leaf_certificate = Some(verify_server_certificate_with_crl(
-                &chain,
-                ca,
-                server_name,
-                now,
-                config.crl,
-            )?);
+            let validated =
+                verify_server_certificate_full(&chain, ca, server_name, now, config.crl)?;
+            self.peer_policies = validated.policies;
+            leaf_certificate = Some(validated.leaf);
 
             let (verify_type, verify_body, verify_raw) = self.read_handshake_message()?;
             if verify_type != MESSAGE_CERTIFICATE_VERIFY {

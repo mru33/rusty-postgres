@@ -230,6 +230,96 @@ impl FromStr for MacAddr {
     }
 }
 
+/// An eight-byte EUI-64 MAC address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MacAddr8([u8; 8]);
+
+impl MacAddr8 {
+    /// Creates an EUI-64 address from eight bytes.
+    pub const fn from_bytes(bytes: [u8; 8]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the eight bytes.
+    pub const fn as_bytes(&self) -> &[u8; 8] {
+        &self.0
+    }
+
+    /// Expands a six-byte MAC address by inserting `ff:fe`.
+    pub const fn from_macaddr(address: MacAddr) -> Self {
+        let bytes = address.0;
+        Self([
+            bytes[0], bytes[1], bytes[2], 0xff, 0xfe, bytes[3], bytes[4], bytes[5],
+        ])
+    }
+}
+
+impl From<MacAddr> for MacAddr8 {
+    fn from(value: MacAddr) -> Self {
+        Self::from_macaddr(value)
+    }
+}
+
+impl fmt::Display for MacAddr8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, byte) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(":")?;
+            }
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for MacAddr8 {
+    type Err = TypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let text = s.trim();
+        let parts: Vec<&str> = if text.contains(':') || text.contains('-') {
+            let separator = if text.contains(':') { ':' } else { '-' };
+            text.split(separator).collect()
+        } else if text.len() == 12 || text.len() == 16 {
+            text.as_bytes()
+                .chunks_exact(2)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap_or(""))
+                .collect()
+        } else {
+            return Err(invalid_mac8(s));
+        };
+        if parts.len() != 6 && parts.len() != 8 {
+            return Err(invalid_mac8(s));
+        }
+        let mut bytes = [0u8; 8];
+        for (index, part) in parts.iter().enumerate() {
+            if part.is_empty() || part.len() > 2 {
+                return Err(invalid_mac8(s));
+            }
+            let value = u8::from_str_radix(part, 16).map_err(|_| invalid_mac8(s))?;
+            if parts.len() == 6 {
+                if index < 3 {
+                    bytes[index] = value;
+                } else if index == 3 {
+                    bytes[3] = 0xff;
+                    bytes[4] = 0xfe;
+                    bytes[5] = value;
+                } else {
+                    bytes[index + 2] = value;
+                }
+            } else {
+                bytes[index] = value;
+            }
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// Builds an invalid MAC address error.
+fn invalid_mac8(input: &str) -> TypeError {
+    TypeError::InvalidInput(format!("{input:?} is not a valid MAC address"))
+}
+
 /// Returns the maximum prefix for an address family.
 const fn max_prefix(address: &IpAddr) -> u8 {
     match address {

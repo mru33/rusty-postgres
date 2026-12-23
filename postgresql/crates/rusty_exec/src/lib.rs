@@ -85,10 +85,12 @@ mod expr;
 mod index;
 mod lock;
 mod memory;
+mod merge;
 mod metrics;
 mod operators;
 mod provider;
 mod push;
+mod recursive;
 mod spill;
 mod subquery;
 mod vector;
@@ -97,10 +99,12 @@ pub use error::ExecError;
 pub use exec::{DEFAULT_BATCH_SIZE, ExecConfig, ExecNode, Executor};
 pub use index::{InMemoryIndex, IndexProvider, KeyBound, KeyRange, Tid, TidBitmap};
 pub use lock::{InMemoryLockManager, LockManager, LockMode, LockOutcome, LockWaitPolicy};
+pub use merge::{MergeAction, MergePlan, MergeWhen};
 pub use metrics::{AnalyzedPlan, NodeMetrics};
 pub use operators::window::{
     FrameBound, FrameExclusion, FrameMode, WindowExpr, WindowFrame, WindowFunction, WindowSpec,
 };
 pub use provider::{InMemoryTable, TableCursor, TableProvider, TableSink};
 pub use push::{CollectSink, Pipeline, PushSink};
+pub use recursive::RecursiveCte;
 pub use vector::{Batch, Vector};

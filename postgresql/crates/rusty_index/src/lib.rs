@@ -61,7 +61,10 @@
 
 mod am;
 mod amcheck;
+mod bloom;
 mod brin;
+mod brin_opclass;
+mod btree_wal;
 mod error;
 mod gin;
 mod gin_opclass;
@@ -73,6 +76,7 @@ mod key;
 mod layout;
 mod pageinspect;
 mod spgist;
+mod stats;
 mod store;
 mod tid;
 
@@ -83,12 +87,20 @@ mod tests;
 
 pub use am::{IndexAm, IndexKind};
 pub use amcheck::{CheckError, CheckReport};
+pub use bloom::{BloomIndex, DEFAULT_BLOOM_COLUMNS, DEFAULT_SIGNATURE_BITS, TidFilter};
 pub use brin::{
     BrinIndex, BrinRange, BrinRecheck, BrinScan, DEFAULT_PAGES_PER_RANGE, RangeSummary,
 };
+pub use brin_opclass::{
+    BrinOpClass, Inclusion, MinMax, MinMaxMulti, MinMaxMultiSummary, MinMaxSummary,
+};
+pub use btree_wal::{BTREE_RMID, BTreeRedo};
 pub use error::IndexError;
 pub use gin::{GinBitmap, GinIndex, GinQuery};
-pub use gin_opclass::{ArrayOps, GinOpClass, JsonbOps, TextOps};
+pub use gin_opclass::{
+    ArrayOps, GinOpClass, JsonbOps, TextOps, TrigramOps, ilike_query, like_query, regex_query,
+    similar_to_query, text_trigrams,
+};
 pub use gist::{GistIndex, GistMatch, OpClass, RangeKey, RangeOp, RangeOpClass, range_query};
 pub use hash::{HashIndex, HashIter};
 pub use hash_wal::{HASH_RMID, HashRedo, HashWal};
@@ -101,5 +113,9 @@ pub use pageinspect::{
 pub use spgist::{
     PointBoxKey, PointBoxOpClass, SpGistIndex, SpGistKey, SpGistMatch, SpGistOp, SpGistOpClass,
     SpGistSplit, spgist_query,
+};
+pub use stats::{
+    BTreeStats, BloatEstimate, BloomStats, BrinStats, GinStats, GistStats, HashStats, IndexReport,
+    IndexStatistics, SpGistStats, render_index_report,
 };
 pub use tid::Tid;

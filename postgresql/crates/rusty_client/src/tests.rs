@@ -5,7 +5,7 @@
 //! uses. Authentication scripts use this crate's SHA-256, HMAC and PBKDF2 to
 //! play the server side of SCRAM.
 
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -23,9 +23,9 @@ use crate::protocol::{
     self, copy_data, copy_done, describe, execute, parse, sasl_initial_response,
 };
 use crate::{
-    BinaryValue, Client, ClientError, ClientOptions, FormatCode, FunctionCall, Lsn, Pool,
-    ReplicationClient, ReplicationMessage, SslMode, StandbyStatusUpdate, StreamControl,
-    TransactionStatus, Value, decode_binary_copy, encode_binary_copy,
+    BinaryValue, Client, ClientError, ClientOptions, Column, FormatCode, FunctionCall, Lsn, Pool,
+    QueryResult, ReplicationClient, ReplicationMessage, RetryPolicy, SslMode, StandbyStatusUpdate,
+    StreamControl, TransactionStatus, Value, decode_binary_copy, encode_binary_copy,
 };
 
 fn spawn_server<F>(script: F) -> (u16, JoinHandle<()>)
@@ -2561,6 +2561,875 @@ fn socket_timeouts_can_be_set_and_cleared() {
     client.set_write_timeout(None).unwrap();
     let results = client.simple_query("SELECT 1").unwrap();
     assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+fn startup_value<'a>(parameters: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    parameters
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn startup_parameter_precedence() {
+    let options = ClientOptions::new("alice")
+        .with_application_name("explicit-app")
+        .with_client_encoding("LATIN1")
+        .with_options("-c statement_timeout=5s");
+    let environment = |name: &str| match name {
+        "PGAPPNAME" => Some("env-app".to_owned()),
+        "PGCLIENTENCODING" => Some("UTF8".to_owned()),
+        "PGOPTIONS" => Some("-c search_path=env".to_owned()),
+        _ => None,
+    };
+    let parameters = options.startup_parameters_with_env(&environment).unwrap();
+    assert_eq!(
+        startup_value(&parameters, "application_name"),
+        Some("explicit-app")
+    );
+    assert_eq!(
+        startup_value(&parameters, "client_encoding"),
+        Some("LATIN1")
+    );
+    assert_eq!(
+        startup_value(&parameters, "options"),
+        Some("-c statement_timeout=5s")
+    );
+    assert_eq!(startup_value(&parameters, "user"), Some("alice"));
+}
+
+#[test]
+fn startup_parameter_environment_and_fallback() {
+    let options = ClientOptions::new("alice").with_fallback_application_name("fallback-app");
+    let environment = |name: &str| match name {
+        "PGCLIENTENCODING" => Some("UTF8".to_owned()),
+        "PGOPTIONS" => Some("-c search_path=env".to_owned()),
+        _ => None,
+    };
+    let parameters = options.startup_parameters_with_env(&environment).unwrap();
+    assert_eq!(
+        startup_value(&parameters, "application_name"),
+        Some("fallback-app")
+    );
+    assert_eq!(startup_value(&parameters, "client_encoding"), Some("UTF8"));
+    assert_eq!(
+        startup_value(&parameters, "options"),
+        Some("-c search_path=env")
+    );
+}
+
+#[test]
+fn startup_parameters_reject_nul() {
+    let options = ClientOptions::new("alice").with_application_name("bad\0name");
+    let error = options.startup_parameters_with_env(&|_| None).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Protocol(ref message) if message.contains("NUL")),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn startup_parameters_reach_server() {
+    let (port, server) = spawn_server(|mut stream| {
+        let parameters = read_startup(&mut stream);
+        assert_eq!(parameter(&parameters, "application_name"), "wire-app");
+        assert_eq!(parameter(&parameters, "client_encoding"), "UTF8");
+        assert_eq!(parameter(&parameters, "options"), "-c statement_timeout=5s");
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        ..ClientOptions::new("alice")
+            .with_application_name("wire-app")
+            .with_client_encoding("UTF8")
+            .with_options("-c statement_timeout=5s")
+    })
+    .unwrap();
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn parameter_status_updates_and_handler() {
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let handler_changes = Arc::clone(&changes);
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        write_message(&mut stream, &pgwire::authentication_ok());
+        write_message(
+            &mut stream,
+            &pgwire::parameter_status("server_version", "16.0"),
+        );
+        write_message(&mut stream, &pgwire::backend_key_data(1, 2));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::parameter_status("server_version", "17.0"),
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    assert_eq!(client.parameter("server_version"), Some("16.0"));
+    client.set_parameter_handler(move |name, value| {
+        handler_changes
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), value.to_owned()));
+    });
+    client.simple_query("SELECT 1").unwrap();
+    assert_eq!(client.parameter("server_version"), Some("17.0"));
+    assert_eq!(
+        *changes.lock().unwrap(),
+        vec![("server_version".to_owned(), "17.0".to_owned())]
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn parameter_snapshot_is_a_copy() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::parameter_status("server_version", "17.0"),
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let snapshot = client.parameter_snapshot();
+    assert_eq!(
+        snapshot.get("server_version").map(String::as_str),
+        Some("16.0")
+    );
+    client.simple_query("SELECT 1").unwrap();
+    assert_eq!(client.parameter("server_version"), Some("17.0"));
+    assert_eq!(
+        snapshot.get("server_version").map(String::as_str),
+        Some("16.0")
+    );
+    assert_eq!(
+        client
+            .parameters()
+            .get("server_version")
+            .map(String::as_str),
+        Some("17.0")
+    );
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn reset_discards_local_state() {
+    let noticed = Arc::new(Mutex::new(Vec::new()));
+    let handler_noticed = Arc::clone(&noticed);
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        write_message(&mut stream, &pgwire::authentication_ok());
+        write_message(
+            &mut stream,
+            &pgwire::parameter_status("server_version", "16.0"),
+        );
+        write_message(&mut stream, &pgwire::backend_key_data(1, 2));
+        write_message(&mut stream, &notification_response(1, "chan", "queued"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Parse(_) => {}
+            other => panic!("expected Parse, got {other:?}"),
+        }
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Describe(_) => {}
+            other => panic!("expected Describe, got {other:?}"),
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+        write_message(&mut stream, &pgwire::parse_complete());
+        write_message(&mut stream, &pgwire::parameter_description(&[]));
+        write_message(&mut stream, &pgwire::no_data());
+        let fields = pgwire::ErrorFields::new("NOTICE", "01000", "during prepare");
+        write_message(&mut stream, &pgwire::notice_response(&fields));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("DISCARD ALL".to_owned())
+        );
+        command_response(&mut stream, "DISCARD ALL", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    assert_eq!(client.parameter("server_version"), Some("16.0"));
+    client.set_notice_handler(move |notice| {
+        handler_noticed.lock().unwrap().push(notice.message.clone());
+    });
+    client.prepare("stmt", "SELECT 1", &[]).unwrap();
+    assert_eq!(client.prepared_statements(), vec!["stmt".to_owned()]);
+    assert_eq!(*noticed.lock().unwrap(), vec!["during prepare".to_owned()]);
+
+    client.reset().unwrap();
+    assert_eq!(client.parameter("server_version"), None);
+    assert!(client.parameter_snapshot().is_empty());
+    assert!(client.prepared_statements().is_empty());
+    assert!(client.notices().is_empty());
+    assert!(client.notifications().is_empty());
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn ping_runs_select_1() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    client.ping().unwrap();
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn ping_timeout_reports_timeout() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let mut client = connect_plain(port);
+    let error = client.ping_timeout(Duration::from_millis(50)).unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "got {error:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_both_roundtrip() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY BOTH test".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_both_response(pgwire::CopyFormat::Text, &[]),
+        );
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::CopyData(b"ping".to_vec())
+        );
+        write_message(&mut stream, &copy_data(b"pong"));
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::CopyDone
+        );
+        write_message(&mut stream, &copy_done());
+        command_response(&mut stream, "COPY 1", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let mut sent = false;
+    let mut received = Vec::new();
+    let result = client
+        .copy_both(
+            "COPY BOTH test",
+            || {
+                if sent {
+                    Ok(None)
+                } else {
+                    sent = true;
+                    Ok(Some(b"ping".to_vec()))
+                }
+            },
+            |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(received, b"pong");
+    assert_eq!(result.command_tag.as_deref(), Some("COPY 1"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_both_producer_error_sends_copy_fail() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY BOTH test".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_both_response(pgwire::CopyFormat::Text, &[]),
+        );
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::CopyFail(reason) => {
+                assert!(reason.contains("callback"), "{reason}");
+            }
+            other => panic!("expected CopyFail, got {other:?}"),
+        }
+        let fields = pgwire::ErrorFields::new("ERROR", "57014", "COPY aborted");
+        write_message(&mut stream, &pgwire::error_response(&fields));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let error = client
+        .copy_both(
+            "COPY BOTH test",
+            || Err(ClientError::Protocol("producer failed".to_owned())),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, ClientError::Protocol(ref message) if message == "producer failed"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn async_notices_and_notifications_are_polled_between_queries() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler_seen = Arc::clone(&seen);
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut stream);
+        let fields = pgwire::ErrorFields::new("NOTICE", "01000", "between queries");
+        write_message(&mut stream, &pgwire::notice_response(&fields));
+        write_message(&mut stream, &notification_response(7, "chan", "async"));
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    client.set_notice_handler(move |notice| {
+        handler_seen.lock().unwrap().push(notice.message.clone());
+    });
+    client.simple_query("SELECT 1").unwrap();
+
+    let notifications = client
+        .poll_notifications(Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].channel, "chan");
+    assert_eq!(notifications[0].payload, "async");
+    assert_eq!(*seen.lock().unwrap(), vec!["between queries".to_owned()]);
+    let notices = client.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].message, "between queries");
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_returns_results_in_order() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        for value in ["1", "2"] {
+            let name = match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Parse(message) => {
+                    assert!(message.name.starts_with("__rusty_batch_"));
+                    assert!(message.parameter_types.is_empty());
+                    message.name
+                }
+                other => panic!("expected Parse, got {other:?}"),
+            };
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Bind(message) => {
+                    assert_eq!(message.statement, name);
+                    assert!(message.parameters.is_empty());
+                }
+                other => panic!("expected Bind, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Describe(message) => {
+                    assert_eq!(message.target, pgwire::StatementTarget::Portal);
+                    assert!(message.name.is_empty());
+                }
+                other => panic!("expected Describe, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Execute(message) => {
+                    assert!(message.portal.is_empty());
+                }
+                other => panic!("expected Execute, got {other:?}"),
+            }
+            write_message(&mut stream, &pgwire::bind_complete());
+            let mut field = pgwire::FieldDescription::new("?column?");
+            field.type_oid = 23;
+            field.type_size = 4;
+            write_message(&mut stream, &pgwire::row_description(&[field]));
+            write_message(&mut stream, &pgwire::data_row(&[Some(value.as_bytes())]));
+            write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let results = client
+        .batch(&[("SELECT 1", &[]), ("SELECT 2", &[])])
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    assert_eq!(results[1].rows[0][0].as_deref(), Some(b"2".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_uses_cached_statement() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Parse(message) => {
+                assert_eq!(message.name, "cached");
+                assert_eq!(message.query, "SELECT 1");
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Describe(message) => {
+                assert_eq!(message.target, pgwire::StatementTarget::Statement);
+            }
+            other => panic!("expected Describe, got {other:?}"),
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+        write_message(&mut stream, &pgwire::parse_complete());
+        write_message(&mut stream, &pgwire::parameter_description(&[23]));
+        let mut field = pgwire::FieldDescription::new("n");
+        field.type_oid = 23;
+        write_message(&mut stream, &pgwire::row_description(&[field]));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Bind(message) => {
+                assert_eq!(message.statement, "cached");
+                assert!(message.parameters.is_empty());
+            }
+            other => panic!("expected Bind, got {other:?}"),
+        }
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Describe(message) => {
+                assert_eq!(message.target, pgwire::StatementTarget::Portal);
+            }
+            other => panic!("expected Describe, got {other:?}"),
+        }
+        match read_frontend(&mut stream) {
+            pgwire::FrontendMessage::Execute(message) => {
+                assert!(message.portal.is_empty());
+            }
+            other => panic!("expected Execute, got {other:?}"),
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+        write_message(&mut stream, &pgwire::bind_complete());
+        let mut field = pgwire::FieldDescription::new("n");
+        field.type_oid = 23;
+        write_message(&mut stream, &pgwire::row_description(&[field]));
+        write_message(&mut stream, &pgwire::data_row(&[Some(b"7")]));
+        write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    client.prepare_cached("cached", "SELECT 1").unwrap();
+    assert_eq!(client.statement_cache_len(), 1);
+    let results = client.batch(&[("SELECT 1", &[])]).unwrap();
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"7".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_stops_on_error_and_drains() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+
+        for _ in 0..2 {
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Parse(_) => {}
+                other => panic!("expected Parse, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Bind(_) => {}
+                other => panic!("expected Bind, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Describe(_) => {}
+                other => panic!("expected Describe, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Execute(_) => {}
+                other => panic!("expected Execute, got {other:?}"),
+            }
+        }
+        assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+
+        write_message(&mut stream, &pgwire::bind_complete());
+        let mut field = pgwire::FieldDescription::new("n");
+        field.type_oid = 23;
+        write_message(&mut stream, &pgwire::row_description(&[field]));
+        write_message(&mut stream, &pgwire::data_row(&[Some(b"1")]));
+        write_message(&mut stream, &pgwire::command_complete("SELECT 1"));
+
+        let fields = pgwire::ErrorFields::new("ERROR", "42P01", "missing relation");
+        write_message(&mut stream, &pgwire::error_response(&fields));
+        write_message(
+            &mut stream,
+            &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+        );
+
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let error = client
+        .batch(&[("SELECT 1", &[]), ("SELECT * FROM missing", &[])])
+        .unwrap_err();
+    assert_eq!(error.sqlstate(), Some("42P01"));
+    let results = client.simple_query("SELECT 1").unwrap();
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn prepare_cached_lru_eviction() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        for _ in 0..3 {
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Parse(_) => {}
+                other => panic!("expected Parse, got {other:?}"),
+            }
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::Describe(_) => {}
+                other => panic!("expected Describe, got {other:?}"),
+            }
+            assert_eq!(read_frontend(&mut stream), pgwire::FrontendMessage::Sync);
+            write_message(&mut stream, &pgwire::parse_complete());
+            write_message(&mut stream, &pgwire::parameter_description(&[]));
+            write_message(&mut stream, &pgwire::no_data());
+            write_message(
+                &mut stream,
+                &pgwire::ready_for_query(pgwire::TransactionStatus::Idle),
+            );
+        }
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    client.set_statement_cache_capacity(2);
+    client.prepare_cached("s1", "SELECT 1").unwrap();
+    client.prepare_cached("s2", "SELECT 2").unwrap();
+    client.prepare_cached("s1", "SELECT 1").unwrap();
+    client.prepare_cached("s3", "SELECT 3").unwrap();
+    assert_eq!(client.statement_cache_len(), 2);
+    assert!(client.statement_cache_contains("SELECT 1"));
+    assert!(!client.statement_cache_contains("SELECT 2"));
+    assert!(client.statement_cache_contains("SELECT 3"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+fn text_column(name: &str, type_oid: i32) -> Column {
+    Column {
+        name: name.to_owned(),
+        type_oid,
+        format: 0,
+    }
+}
+
+#[test]
+fn typed_accessors_read_values() {
+    let result = QueryResult {
+        command_tag: Some("SELECT 1".to_owned()),
+        columns: vec![
+            text_column("i", 23),
+            text_column("big", 20),
+            text_column("flag", 16),
+            text_column("data", 17),
+            text_column("name", 25),
+        ],
+        rows: vec![vec![
+            Some(b"42".to_vec()),
+            Some(b"9000000000".to_vec()),
+            Some(b"t".to_vec()),
+            Some(b"\\x0102".to_vec()),
+            Some(b"hello".to_vec()),
+        ]],
+    };
+    assert_eq!(result.value(0, 0), Some("42"));
+    assert_eq!(result.get_i32(0, 0).unwrap(), 42);
+    assert_eq!(result.get_i64(0, 1).unwrap(), 9_000_000_000);
+    assert!(result.get_bool(0, 2).unwrap());
+    assert_eq!(result.get_bytes(0, 3).unwrap(), vec![1, 2]);
+    assert_eq!(result.value(0, 4), Some("hello"));
+}
+
+#[test]
+fn typed_accessors_reject_wrong_oid() {
+    let result = QueryResult {
+        command_tag: None,
+        columns: vec![text_column("name", 25)],
+        rows: vec![vec![Some(b"42".to_vec())]],
+    };
+    let error = result.get_i32(0, 0).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Protocol(ref message) if message.contains("expected 23")),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn typed_accessors_reject_null_and_bad_text() {
+    let result = QueryResult {
+        command_tag: None,
+        columns: vec![text_column("i", 23), text_column("flag", 16)],
+        rows: vec![vec![None, Some(b"maybe".to_vec())]],
+    };
+    let error = result.get_i32(0, 0).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Protocol(ref message) if message.contains("NULL")),
+        "got {error:?}"
+    );
+    let error = result.get_bool(0, 1).unwrap_err();
+    assert!(
+        matches!(error, ClientError::Protocol(ref message) if message.contains("boolean")),
+        "got {error:?}"
+    );
+    assert!(result.get_i32(0, 99).is_err());
+    assert!(result.get_i32(99, 0).is_err());
+}
+
+#[test]
+fn typed_accessors_decode_binary_values() {
+    let result = QueryResult {
+        command_tag: None,
+        columns: vec![
+            Column {
+                name: "i".to_owned(),
+                type_oid: 23,
+                format: 1,
+            },
+            Column {
+                name: "flag".to_owned(),
+                type_oid: 16,
+                format: 1,
+            },
+            Column {
+                name: "data".to_owned(),
+                type_oid: 17,
+                format: 1,
+            },
+        ],
+        rows: vec![vec![
+            Some(42i32.to_be_bytes().to_vec()),
+            Some(vec![1]),
+            Some(vec![0, 1]),
+        ]],
+    };
+    assert_eq!(result.get_i32(0, 0).unwrap(), 42);
+    assert!(result.get_bool(0, 1).unwrap());
+    assert_eq!(result.get_bytes(0, 2).unwrap(), vec![0, 1]);
+    assert_eq!(result.value(0, 0), None);
+}
+
+#[test]
+fn copy_out_to_writer() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t TO STDOUT".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_out_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        write_message(&mut stream, &copy_data(b"abc"));
+        write_message(&mut stream, &copy_data(b"def"));
+        write_message(&mut stream, &copy_done());
+        command_response(&mut stream, "COPY 2", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let mut output = Vec::new();
+    let result = client.copy_out_to("COPY t TO STDOUT", &mut output).unwrap();
+    assert_eq!(output, b"abcdef");
+    assert_eq!(result.command_tag.as_deref(), Some("COPY 2"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn copy_in_from_reader() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        assert_eq!(
+            read_frontend(&mut stream),
+            pgwire::FrontendMessage::Query("COPY t FROM STDIN".to_owned())
+        );
+        write_message(
+            &mut stream,
+            &pgwire::copy_in_response(pgwire::CopyFormat::Text, &[0]),
+        );
+        let mut received = Vec::new();
+        loop {
+            match read_frontend(&mut stream) {
+                pgwire::FrontendMessage::CopyData(data) => received.extend(data),
+                pgwire::FrontendMessage::CopyDone => break,
+                other => panic!("unexpected copy message {other:?}"),
+            }
+        }
+        assert_eq!(received, b"1\n2\n");
+        command_response(&mut stream, "COPY 2", pgwire::TransactionStatus::Idle);
+        expect_terminate(&mut stream);
+    });
+
+    let mut client = connect_plain(port);
+    let result = client
+        .copy_in_from("COPY t FROM STDIN", Cursor::new(b"1\n2\n".to_vec()))
+        .unwrap();
+    assert_eq!(result.command_tag.as_deref(), Some("COPY 2"));
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn reconnect_replaces_connection() {
+    let server = MockPoolServer::start();
+    let mut client = connect_plain(server.port());
+    client.simple_query("SELECT 1").unwrap();
+    client.reconnect().unwrap();
+    client.simple_query("SELECT 1").unwrap();
+    assert!(server.connections() >= 2);
+    client.close().unwrap();
+}
+
+#[test]
+fn reconnect_retries_with_backoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let _ = read_startup(&mut first);
+        finish_startup(&mut first);
+
+        let (second, _) = listener.accept().unwrap();
+        drop(second);
+
+        let (mut third, _) = listener.accept().unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let _ = read_startup(&mut third);
+        finish_startup(&mut third);
+        assert_eq!(
+            read_frontend(&mut third),
+            pgwire::FrontendMessage::Query("SELECT 1".to_owned())
+        );
+        select_one_response(&mut third);
+        expect_terminate(&mut third);
+        drop(first);
+    });
+
+    let options = ClientOptions {
+        port,
+        sslmode: SslMode::Disable,
+        retry: RetryPolicy::new(3, Duration::from_millis(20)),
+        ..ClientOptions::new("alice")
+    };
+    let mut client = Client::connect(options).unwrap();
+    let start = Instant::now();
+    client.reconnect().unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(20),
+        "retry did not back off: {:?}",
+        start.elapsed()
+    );
+    client.simple_query("SELECT 1").unwrap();
     client.close().unwrap();
     server.join().unwrap();
 }

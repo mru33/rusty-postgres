@@ -34,6 +34,8 @@ pub struct ColumnStatistics {
     pub column: usize,
     /// Fraction of values that are null, in `[0, 1]`.
     pub null_fraction: f64,
+    /// Average byte length of non-null text, JSON or JSONB values.
+    pub average_length: f64,
     /// Number of distinct non-null values (exact up to [`DISTINCT_CAP`]).
     pub distinct_count: u64,
     /// Whether `distinct_count` is exact rather than capped.
@@ -90,9 +92,15 @@ impl ColumnStatistics {
         let mut min: Option<(Key, String)> = None;
         let mut max: Option<(Key, String)> = None;
         let mut ordered: Vec<(Key, String)> = Vec::new();
+        let mut text_bytes = 0u64;
+        let mut text_count = 0u64;
         for value in values {
             if value.is_null() {
                 continue;
+            }
+            if let Datum::Text(text) | Datum::Json(text) | Datum::Jsonb(text) = value {
+                text_bytes += text.len() as u64;
+                text_count += 1;
             }
             let text = value.to_string();
             if let Some(count) = counts.get_mut(&text) {
@@ -155,6 +163,11 @@ impl ColumnStatistics {
         Self {
             column,
             null_fraction,
+            average_length: if text_count > 0 {
+                text_bytes as f64 / text_count as f64
+            } else {
+                0.0
+            },
             distinct_count,
             distinct_is_exact,
             mcv,
@@ -167,6 +180,7 @@ impl ColumnStatistics {
     fn encode(&self, out: &mut Vec<u8>) {
         write_u64(out, self.column as u64);
         out.extend_from_slice(&self.null_fraction.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.average_length.to_bits().to_le_bytes());
         write_u64(out, self.distinct_count);
         out.push(u8::from(self.distinct_is_exact));
         write_u64(out, self.mcv.len() as u64);
@@ -188,6 +202,10 @@ impl ColumnStatistics {
         let null_fraction = f64::from_bits(reader.u64()?);
         if !null_fraction.is_finite() || !(0.0..=1.0).contains(&null_fraction) {
             return Err(TableError::corrupt("invalid null fraction"));
+        }
+        let average_length = f64::from_bits(reader.u64()?);
+        if !average_length.is_finite() || average_length < 0.0 {
+            return Err(TableError::corrupt("invalid average length"));
         }
         let distinct_count = reader.varint()?;
         let distinct_is_exact = match reader.u8()? {
@@ -222,6 +240,7 @@ impl ColumnStatistics {
         Ok(Self {
             column,
             null_fraction,
+            average_length,
             distinct_count,
             distinct_is_exact,
             mcv,
@@ -323,6 +342,21 @@ mod tests {
         assert!(stats.distinct_is_exact);
         assert_eq!(stats.min.as_deref(), Some("1"));
         assert_eq!(stats.max.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn text_average_length_matches_bruteforce() {
+        let values = vec![
+            Datum::Text("abc".into()),
+            Datum::Text("de".into()),
+            Datum::Null,
+            Datum::Text(String::new()),
+        ];
+        let stats = ColumnStatistics::from_values(0, &values);
+        assert!((stats.average_length - 5.0 / 3.0).abs() < 1e-12);
+        assert_eq!(stats.distinct_count, 3);
+        assert_eq!(stats.min.as_deref(), Some(""));
+        assert_eq!(stats.max.as_deref(), Some("de"));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::datum::Datum;
 use crate::error::TypeError;
 
 /// A tuple identifier: block number and item offset.
@@ -386,6 +387,145 @@ reg_type!(
     "role",
     "A role reference (`regrole`)."
 );
+
+/// An enum type and its labels in sort order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumType {
+    /// Type OID.
+    pub oid: u32,
+    /// Labels in ascending sort order.
+    pub labels: Vec<String>,
+}
+
+impl EnumType {
+    /// Creates and validates an enum type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::InvalidInput`] for duplicate labels.
+    pub fn new(oid: u32, labels: Vec<String>) -> Result<Self, TypeError> {
+        let value = Self { oid, labels };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// Validates that labels are unique.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::InvalidInput`] for duplicate labels.
+    pub fn validate(&self) -> Result<(), TypeError> {
+        for (index, label) in self.labels.iter().enumerate() {
+            if self.labels[..index].contains(label) {
+                return Err(TypeError::InvalidInput(format!(
+                    "duplicate enum label {label:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a label's sort order.
+    pub fn sort_order(&self, label: &str) -> Option<usize> {
+        self.labels.iter().position(|candidate| candidate == label)
+    }
+
+    /// Returns the label at a sort order.
+    pub fn label(&self, sort_order: usize) -> Option<&str> {
+        self.labels.get(sort_order).map(String::as_str)
+    }
+
+    /// Returns a label's sort order or an error when the label is unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::InvalidInput`] for an unknown label.
+    pub fn validate_label(&self, label: &str) -> Result<usize, TypeError> {
+        self.sort_order(label)
+            .ok_or_else(|| TypeError::InvalidInput(format!("invalid enum label {label:?}")))
+    }
+}
+
+/// A domain type over a base type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainType {
+    /// Base type OID.
+    pub base_oid: u32,
+    /// Whether null values are rejected.
+    pub not_null: bool,
+    /// Optional default expression text.
+    pub default: Option<String>,
+    /// Check constraint expression texts.
+    pub checks: Vec<String>,
+}
+
+impl DomainType {
+    /// Creates a domain over `base_oid`.
+    pub fn new(base_oid: u32) -> Self {
+        Self {
+            base_oid,
+            not_null: false,
+            default: None,
+            checks: Vec::new(),
+        }
+    }
+
+    /// Sets the not-null flag.
+    pub fn with_not_null(mut self, not_null: bool) -> Self {
+        self.not_null = not_null;
+        self
+    }
+
+    /// Sets the default expression text.
+    pub fn with_default(mut self, default: impl Into<String>) -> Self {
+        self.default = Some(default.into());
+        self
+    }
+
+    /// Adds a check expression text.
+    pub fn add_check(&mut self, check: impl Into<String>) {
+        self.checks.push(check.into());
+    }
+
+    /// Validates a value against the domain.
+    ///
+    /// The callback evaluates a check expression against the value, acting as
+    /// the expression engine hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::InvalidInput`] for a null in a not-null domain, a
+    /// value whose OID differs from the base type, or a failed check.
+    pub fn validate<F>(&self, value: &Datum, mut evaluate: F) -> Result<(), TypeError>
+    where
+        F: FnMut(&str, &Datum) -> Result<bool, TypeError>,
+    {
+        if value.is_null() {
+            return if self.not_null {
+                Err(TypeError::InvalidInput(
+                    "domain does not allow null values".to_owned(),
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        if value.type_oid() != self.base_oid {
+            return Err(TypeError::InvalidInput(format!(
+                "value of type {} is not valid for domain over OID {}",
+                value.type_name(),
+                self.base_oid
+            )));
+        }
+        for check in &self.checks {
+            if !evaluate(check, value)? {
+                return Err(TypeError::InvalidInput(format!(
+                    "domain check {check:?} failed"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Builds an invalid tid error.
 fn invalid_tid(input: &str) -> TypeError {

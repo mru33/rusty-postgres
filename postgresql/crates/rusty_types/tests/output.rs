@@ -2,8 +2,8 @@
 
 use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use rusty_types::output::{
-    ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZone, format_bytea, format_date,
-    format_float4, format_float8, format_interval, format_time, format_timestamp,
+    ByteaOutput, DateOrder, DateStyle, IntervalStyle, OutputStyle, TimeZone, format_bytea,
+    format_date, format_float4, format_float8, format_interval, format_time, format_timestamp,
     format_timestamp_tz,
 };
 
@@ -240,6 +240,35 @@ fn float_special_values() {
     assert_eq!(format_float8(f64::INFINITY, 1), "Infinity");
     assert_eq!(format_float8(f64::NEG_INFINITY, 1), "-Infinity");
     assert_eq!(format_float4(f32::NAN, 0), "NaN");
+}
+
+#[test]
+fn output_style_date_method() {
+    let date = sample_date();
+    assert_eq!(
+        date.to_text_with(OutputStyle::new(DateStyle::Postgres, DateOrder::Dmy)),
+        "Wed 17 Dec 1997"
+    );
+    assert_eq!(date.to_string(), "1997-12-17");
+}
+
+#[test]
+fn output_style_timestamp_method() {
+    let timestamp = sample_timestamp();
+    assert_eq!(
+        timestamp.to_text_with(OutputStyle::new(DateStyle::Sql, DateOrder::Mdy)),
+        "12/17/1997 07:37:16"
+    );
+    assert_eq!(timestamp.to_string(), "1997-12-17 07:37:16");
+}
+
+#[test]
+fn output_style_timestamptz_method() {
+    let value = TimestampTz::from_micros(sample_timestamp().micros());
+    assert_eq!(
+        value.to_text_with(OutputStyle::ISO, &TimeZone::UTC),
+        "1997-12-17 07:37:16 +00"
+    );
 }
 
 #[test]

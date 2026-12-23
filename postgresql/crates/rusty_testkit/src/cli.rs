@@ -13,7 +13,9 @@ use std::time::Duration;
 use crate::command::{CommandSpec, DEFAULT_OUTPUT_LIMIT};
 use crate::isolation_runner::{DEFAULT_BLOCKED_TIMEOUT, DEFAULT_DEADLINE, IsolationConfig};
 use crate::pg_regress::{DEFAULT_DBNAME, ScheduleConfig, default_platform};
+use crate::report::ReportFormat;
 use crate::runner::{DifferentialConfig, RunnerConfig};
+use crate::shard::ShardSpec;
 
 /// Which kind of run was requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,22 @@ pub enum Mode {
     Schedule,
     /// Run an isolation schedule.
     Isolation,
+    /// Merge saved shard reports.
+    Aggregate,
+}
+
+impl Mode {
+    /// Short name used in reports and dashboards.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regression => "regression",
+            Self::Capture => "capture",
+            Self::Differential => "differential",
+            Self::Schedule => "schedule",
+            Self::Isolation => "isolation",
+            Self::Aggregate => "aggregate",
+        }
+    }
 }
 
 /// Options that only apply to `--isolation` runs.
@@ -97,6 +115,24 @@ pub struct Cli {
     pub schedule: Option<ScheduleOptions>,
     /// Isolation options, present exactly when `mode` is [`Mode::Isolation`].
     pub isolation: Option<IsolationOptions>,
+    /// Structured report format.
+    pub report: Option<ReportFormat>,
+    /// Where to write the structured report.
+    pub report_file: Option<PathBuf>,
+    /// Previous JSON report for baseline comparison.
+    pub compare_baseline: Option<PathBuf>,
+    /// Bless expected files (implies capture).
+    pub update_expected: bool,
+    /// Confirmation required by `--update-expected`.
+    pub confirm: bool,
+    /// Optional shard selection as `(1-based index, total)`.
+    pub shard: Option<(usize, usize)>,
+    /// Path for this shard's JSON report.
+    pub shard_report: Option<PathBuf>,
+    /// Previous JSON report whose failures should be rerun.
+    pub rerun_failed: Option<PathBuf>,
+    /// Directory of shard reports to aggregate.
+    pub aggregate_shards: Option<PathBuf>,
 }
 
 impl Cli {
@@ -181,6 +217,10 @@ impl Cli {
             load_extension: schedule.load_extension.clone(),
             ignores: schedule.ignores.clone(),
             platform: schedule.platform.clone(),
+            shard: self.shard,
+            shard_report: self.shard_report.clone(),
+            rerun_failed: self.rerun_failed.clone(),
+            baseline: self.compare_baseline.clone(),
         })
     }
 
@@ -219,6 +259,44 @@ impl Cli {
             deadline: self.timeout.unwrap_or(DEFAULT_DEADLINE),
             ignores: isolation.ignores.clone(),
             output_limit: self.output_limit,
+        })
+    }
+
+    /// The command template(s) shown in reports.
+    pub fn command_label(&self) -> String {
+        match self.mode {
+            Mode::Differential => format!(
+                "{} | {}",
+                self.diff_command
+                    .as_ref()
+                    .map(|c| c.template())
+                    .unwrap_or(""),
+                self.diff_command2
+                    .as_ref()
+                    .map(|c| c.template())
+                    .unwrap_or("")
+            ),
+            _ => self
+                .command
+                .as_ref()
+                .map(|command| command.template().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The report format to emit, if any.
+    ///
+    /// `--report` wins; otherwise the `--report-file` extension selects JSON
+    /// or Markdown, defaulting to text.
+    pub fn report_format(&self) -> Option<ReportFormat> {
+        if let Some(format) = self.report {
+            return Some(format);
+        }
+        let path = self.report_file.as_ref()?;
+        Some(match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => ReportFormat::Json,
+            Some("md" | "markdown") => ReportFormat::Markdown,
+            _ => ReportFormat::Text,
         })
     }
 }
@@ -329,6 +407,19 @@ SCHEDULE OPTIONS:
     deterministic. test_setup is hoisted to run first. Without --use-existing
     a uniquely named database is created and dropped afterwards (best effort).
 
+SHARDING OPTIONS:
+    --shard N/M           Run only shard N of M (requires --schedule)
+    --shard-report PATH   Write this shard's JSON report
+    --rerun-failed FILE   Run only tests that failed in a previous JSON report
+    --aggregate-shards DIR
+                          Merge saved shard reports (*.json) from DIR
+
+    Shards preserve group order and keep dependent groups together.
+    test_setup runs first in every shard, so each shard needs its own
+    database (or shards must run sequentially). --compare-baseline supplies
+    per-test durations for balance estimates; a warning is printed when the
+    imbalance exceeds 25%.
+
 ISOLATION OPTIONS:
     --isolation           Run an isolation schedule (requires --schedule)
     --blocked-timeout S   Seconds a step may run before being reported as
@@ -339,6 +430,15 @@ ISOLATION OPTIONS:
     reading stdin, e.g. psql) and once for setup/teardown. --max-connections
     limits how many spec files run concurrently. --capture writes the
     normalized output to --expected instead of comparing.
+
+REPORTING OPTIONS:
+    --report FORMAT       Structured report: text, json or markdown
+    --report-file PATH    Write the report to PATH instead of stdout
+    --compare-baseline FILE
+                          Compare against a previous JSON report and print
+                          newly failing / newly passing / still failing tests
+    --update-expected     Rewrite expected files (implies --capture)
+    --confirm             Required confirmation for --update-expected
 
     -h, --help            Print this help
 
@@ -388,6 +488,15 @@ where
     let mut platform: Option<String> = None;
     let mut isolation = false;
     let mut blocked_timeout: Option<Duration> = None;
+    let mut report: Option<ReportFormat> = None;
+    let mut report_file: Option<PathBuf> = None;
+    let mut compare_baseline: Option<PathBuf> = None;
+    let mut update_expected = false;
+    let mut confirm = false;
+    let mut shard: Option<(usize, usize)> = None;
+    let mut shard_report: Option<PathBuf> = None;
+    let mut rerun_failed: Option<PathBuf> = None;
+    let mut aggregate_shards: Option<PathBuf> = None;
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -462,6 +571,38 @@ where
                 }
                 blocked_timeout = Some(Duration::from_secs(seconds));
             }
+            "--report" => {
+                let value = next_value(&mut args, "--report")?;
+                report = Some(
+                    ReportFormat::parse(&value)
+                        .map_err(|error| CliError::new(error.to_string()))?,
+                );
+            }
+            "--report-file" => {
+                report_file = Some(PathBuf::from(next_value(&mut args, "--report-file")?));
+            }
+            "--compare-baseline" => {
+                compare_baseline =
+                    Some(PathBuf::from(next_value(&mut args, "--compare-baseline")?));
+            }
+            "--update-expected" => update_expected = true,
+            "--confirm" => confirm = true,
+            "--shard" => {
+                let value = next_value(&mut args, "--shard")?;
+                let spec =
+                    ShardSpec::parse(&value).map_err(|error| CliError::new(error.to_string()))?;
+                shard = Some((spec.index, spec.total));
+            }
+            "--shard-report" => {
+                shard_report = Some(PathBuf::from(next_value(&mut args, "--shard-report")?));
+            }
+            "--rerun-failed" => {
+                rerun_failed = Some(PathBuf::from(next_value(&mut args, "--rerun-failed")?));
+            }
+            "--aggregate-shards" => {
+                aggregate_shards =
+                    Some(PathBuf::from(next_value(&mut args, "--aggregate-shards")?));
+            }
             other => {
                 return Err(CliError::new(format!(
                     "unknown argument: {other}\n\n{}",
@@ -477,9 +618,73 @@ where
     if output_limit == 0 {
         return Err(CliError::new("--output-limit must be at least 1"));
     }
+    if update_expected && !confirm {
+        return Err(CliError::new("--update-expected requires --confirm"));
+    }
+    if confirm && !update_expected {
+        return Err(CliError::new("--confirm requires --update-expected"));
+    }
+    if update_expected {
+        capture = true;
+    }
 
     let has_diff1 = diff_command.is_some();
     let has_diff2 = diff_command2.is_some();
+    if shard_report.is_some() && shard.is_none() {
+        return Err(CliError::new("--shard-report requires --shard"));
+    }
+    if (shard.is_some() || shard_report.is_some() || rerun_failed.is_some())
+        && schedule_path.is_none()
+    {
+        return Err(CliError::new(
+            "--shard, --shard-report and --rerun-failed require --schedule",
+        ));
+    }
+    if aggregate_shards.is_some() {
+        if schedule_path.is_some() || corpus.is_some() {
+            return Err(CliError::new(
+                "--aggregate-shards cannot be combined with --schedule or --corpus",
+            ));
+        }
+        if has_diff1 || has_diff2 {
+            return Err(CliError::new(
+                "--aggregate-shards cannot be combined with --diff-command",
+            ));
+        }
+        if update_expected {
+            return Err(CliError::new(
+                "--aggregate-shards cannot be combined with --update-expected",
+            ));
+        }
+        if shard.is_some() || shard_report.is_some() || rerun_failed.is_some() {
+            return Err(CliError::new(
+                "--aggregate-shards cannot be combined with shard options",
+            ));
+        }
+        return Ok(Invocation::Run(Box::new(Cli {
+            mode: Mode::Aggregate,
+            corpus: PathBuf::new(),
+            expected,
+            actual,
+            command,
+            diff_command,
+            diff_command2,
+            jobs,
+            timeout,
+            output_limit,
+            schedule: None,
+            isolation: None,
+            report,
+            report_file,
+            compare_baseline,
+            update_expected,
+            confirm,
+            shard,
+            shard_report,
+            rerun_failed,
+            aggregate_shards,
+        })));
+    }
     if isolation && schedule_path.is_none() {
         return Err(CliError::new("--isolation requires --schedule"));
     }
@@ -519,6 +724,11 @@ where
             return Err(CliError::new("--max-connections must be at least 1"));
         }
         if isolation {
+            if shard.is_some() || shard_report.is_some() || rerun_failed.is_some() {
+                return Err(CliError::new(
+                    "--shard, --shard-report and --rerun-failed are not supported with --isolation",
+                ));
+            }
             if use_existing {
                 return Err(CliError::new(
                     "--use-existing is not supported with --isolation",
@@ -630,6 +840,15 @@ where
         output_limit,
         schedule,
         isolation: isolation_options,
+        report,
+        report_file,
+        compare_baseline,
+        update_expected,
+        confirm,
+        shard,
+        shard_report,
+        rerun_failed,
+        aggregate_shards,
     })))
 }
 
@@ -1070,6 +1289,161 @@ mod tests {
         ])
         .expect_err("invalid");
         assert!(error.to_string().contains("--use-existing"), "{error}");
+    }
+
+    #[test]
+    fn report_options_are_collected() {
+        let cli = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--report",
+            "json",
+            "--report-file",
+            "out.json",
+            "--compare-baseline",
+            "base.json",
+        ])
+        .expect("valid");
+        assert_eq!(cli.report, Some(ReportFormat::Json));
+        assert_eq!(cli.report_file, Some(PathBuf::from("out.json")));
+        assert_eq!(cli.compare_baseline, Some(PathBuf::from("base.json")));
+        assert_eq!(cli.report_format(), Some(ReportFormat::Json));
+    }
+
+    #[test]
+    fn report_file_extension_selects_format() {
+        let cli = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--report-file",
+            "dash.md",
+        ])
+        .expect("valid");
+        assert_eq!(cli.report, None);
+        assert_eq!(cli.report_format(), Some(ReportFormat::Markdown));
+    }
+
+    #[test]
+    fn invalid_report_format_is_rejected() {
+        let error = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--report",
+            "yaml",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("yaml"), "{error}");
+    }
+
+    #[test]
+    fn update_expected_requires_confirmation() {
+        let error = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--update-expected",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("--confirm"), "{error}");
+
+        let cli = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--update-expected",
+            "--confirm",
+        ])
+        .expect("valid");
+        assert_eq!(cli.mode, Mode::Capture);
+        assert!(cli.update_expected);
+        assert!(cli.confirm);
+    }
+
+    #[test]
+    fn confirm_requires_update_expected() {
+        let error = run(&[
+            "--corpus",
+            "c",
+            "--expected",
+            "e",
+            "--command",
+            "cat",
+            "--confirm",
+        ])
+        .expect_err("invalid");
+        assert!(error.to_string().contains("--update-expected"), "{error}");
+    }
+
+    #[test]
+    fn shard_options_are_collected() {
+        let cli = run(&[
+            "--schedule",
+            "s",
+            "--shard",
+            "2/4",
+            "--shard-report",
+            "out.json",
+            "--rerun-failed",
+            "prev.json",
+        ])
+        .expect("valid");
+        assert_eq!(cli.shard, Some((2, 4)));
+        assert_eq!(cli.shard_report, Some(PathBuf::from("out.json")));
+        assert_eq!(cli.rerun_failed, Some(PathBuf::from("prev.json")));
+        let config = cli.schedule_config().expect("config");
+        assert_eq!(config.shard, Some((2, 4)));
+        assert_eq!(config.shard_report, Some(PathBuf::from("out.json")));
+    }
+
+    #[test]
+    fn shard_report_requires_shard() {
+        let error = run(&["--schedule", "s", "--shard-report", "out.json"]).expect_err("invalid");
+        assert!(error.to_string().contains("--shard"), "{error}");
+    }
+
+    #[test]
+    fn shard_options_require_schedule() {
+        let error = run(&["--shard", "1/2"]).expect_err("invalid");
+        assert!(error.to_string().contains("--schedule"), "{error}");
+    }
+
+    #[test]
+    fn invalid_shard_spec_is_rejected() {
+        for value in ["0/2", "3/2", "x/2", "1", "1/0"] {
+            let error = run(&["--schedule", "s", "--shard", value]).expect_err("invalid");
+            assert!(!error.to_string().is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn aggregate_shards_selects_a_mode() {
+        let cli = run(&["--aggregate-shards", "dir"]).expect("valid");
+        assert_eq!(cli.mode, Mode::Aggregate);
+        assert_eq!(cli.aggregate_shards, Some(PathBuf::from("dir")));
+    }
+
+    #[test]
+    fn aggregate_shards_rejects_schedule() {
+        let error = run(&["--aggregate-shards", "dir", "--schedule", "s"]).expect_err("invalid");
+        assert!(error.to_string().contains("--aggregate-shards"), "{error}");
     }
 
     #[test]

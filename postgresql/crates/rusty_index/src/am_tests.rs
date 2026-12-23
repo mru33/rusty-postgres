@@ -1,15 +1,21 @@
 //! Cross-access-method tests for the hash, BRIN, GIN, GiST and SP-GiST indexes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use rusty_wal::{
+    DEFAULT_SEGMENT_SIZE, Lsn, ResourceManager, TimelineId, WalConfig, WalReader, WalWriter,
+};
+
 use crate::layout;
 use crate::{
-    ArrayOps, BTreeIndex, BrinIndex, BuildState, GinIndex, GinQuery, GistIndex, HashIndex, HashWal,
-    IndexAm, IndexError, IndexKind, JsonbOps, MAX_KEY_SIZE, PageInspect, PointBoxKey,
-    PointBoxOpClass, RangeKey, RangeOp, RangeOpClass, SpGistIndex, SpGistOp, TextOps, Tid,
-    range_query, spgist_query,
+    ArrayOps, BTreeIndex, BTreeRedo, BloatEstimate, BloomIndex, BrinIndex, BrinOpClass, BuildState,
+    GinIndex, GinQuery, GistIndex, HashIndex, HashRedo, HashWal, Inclusion, IndexAm, IndexError,
+    IndexKind, IndexReport, IndexStatistics, JsonbOps, MAX_KEY_SIZE, MinMax, MinMaxMulti,
+    PageInspect, PointBoxKey, PointBoxOpClass, RangeKey, RangeOp, RangeOpClass, SpGistIndex,
+    SpGistOp, TextOps, Tid, TidFilter, TrigramOps, ilike_query, like_query, range_query,
+    regex_query, render_index_report, similar_to_query, spgist_query, text_trigrams,
 };
 
 struct TempDir {
@@ -2208,8 +2214,1081 @@ fn hash_wal_delete_replays() {
                 .unwrap()
         );
     }
-    let dead: BTreeSet<u64> = (0..20u64).filter(|tid| tid % 2 == 0).collect();
-    let _ = dead;
     assert!(!wal.records().is_empty());
+    index.check().unwrap();
+}
+
+fn corrupt_block(store: &mut crate::store::Store, block: u32) {
+    let mut page = store.read(block).unwrap();
+    page.as_bytes_mut()[120] ^= 0xFF;
+    store.file.write_block(block, &page).unwrap();
+}
+
+fn replay_btree_wal(wal_dir: &std::path::Path, index: &mut BTreeIndex) {
+    let mut reader =
+        WalReader::open(wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    while let Some(record) = reader.next_record().unwrap() {
+        let mut redo = BTreeRedo { index };
+        redo.redo(&record).unwrap();
+    }
+}
+
+fn btree_contents(index: &mut BTreeIndex) -> BTreeMap<Vec<u8>, BTreeSet<u64>> {
+    let end = vec![0xFFu8; MAX_KEY_SIZE];
+    let mut contents: BTreeMap<Vec<u8>, BTreeSet<u64>> = BTreeMap::new();
+    for (key, tid) in index
+        .range(&[], &end)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    {
+        contents.entry(key).or_default().insert(tid.raw());
+    }
+    contents
+}
+
+#[test]
+fn btree_wal_replays_after_crash() {
+    let dir = TempDir::new("btree_wal_crash");
+    let path = dir.join("idx");
+    let backup = dir.join("backup");
+    let wal_dir = dir.join("wal");
+    let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+    let writer = WalWriter::create(&wal_dir, WalConfig::default()).unwrap();
+    index.attach_wal(writer);
+
+    let mut oracle: BTreeMap<Vec<u8>, BTreeSet<u64>> = BTreeMap::new();
+    let mut rng = Rng::new(0xB7EE_0001_1234_5678);
+    for _ in 0..120 {
+        let key = key(rng.below(40) as u32);
+        let tid = rng.below(6);
+        if rng.below(4) == 0 {
+            let expected = oracle.get_mut(&key).is_some_and(|set| set.remove(&tid));
+            if oracle.get(&key).is_some_and(BTreeSet::is_empty) {
+                oracle.remove(&key);
+            }
+            assert_eq!(index.delete(&key, Tid::new(tid)).unwrap(), expected);
+        } else {
+            let expected = !oracle.get(&key).is_some_and(|set| set.contains(&tid));
+            assert_eq!(index.insert(&key, Tid::new(tid)).unwrap(), expected);
+            oracle.entry(key).or_default().insert(tid);
+        }
+    }
+    index.flush_wal().unwrap();
+    drop(index);
+
+    std::fs::copy(&backup, &path).unwrap();
+    let mut index: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    replay_btree_wal(&wal_dir, &mut index);
+    assert_eq!(btree_contents(&mut index), oracle);
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn btree_wal_replay_is_idempotent() {
+    let dir = TempDir::new("btree_wal_idempotent");
+    let path = dir.join("idx");
+    let wal_dir = dir.join("wal");
+    let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+    let writer = WalWriter::create(&wal_dir, WalConfig::default()).unwrap();
+    index.attach_wal(writer);
+    for number in 0..30u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    index.flush_wal().unwrap();
+    let before = btree_contents(&mut index);
+    drop(index);
+
+    let mut index: BTreeIndex = BTreeIndex::open(&path).unwrap();
+    replay_btree_wal(&wal_dir, &mut index);
+    let once = btree_contents(&mut index);
+    replay_btree_wal(&wal_dir, &mut index);
+    let twice = btree_contents(&mut index);
+    assert_eq!(once, before);
+    assert_eq!(twice, before);
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn btree_wal_records_include_new_root() {
+    let dir = TempDir::new("btree_wal_new_root");
+    let path = dir.join("idx");
+    let wal_dir = dir.join("wal");
+    let mut index: BTreeIndex = BTreeIndex::create(&path, false).unwrap();
+    let writer = WalWriter::create(&wal_dir, WalConfig::default()).unwrap();
+    index.attach_wal(writer);
+    for number in 0..150u32 {
+        index
+            .insert(&large_key(number, 300), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    index.flush_wal().unwrap();
+    drop(index);
+    let mut reader =
+        WalReader::open(&wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    let mut saw_new_root = false;
+    let mut saw_split = false;
+    while let Some(record) = reader.next_record().unwrap() {
+        saw_new_root |= record.info == crate::btree_wal::BTreeWalOp::NewRoot.as_u8();
+        saw_split |= record.info == crate::btree_wal::BTreeWalOp::Split.as_u8();
+    }
+    assert!(saw_split);
+    assert!(saw_new_root);
+}
+
+#[test]
+fn btree_vacuum_merges_underfull_pages() {
+    let (_dir, mut index) = new_index("vacuum_merge", false);
+    for number in 0..1000u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let before = leaf_blocks(&mut index).len();
+    let dead: BTreeSet<u64> = (0..1000u64).filter(|tid| tid % 50 != 0).collect();
+    index.vacuum(&dead).unwrap();
+    let after = leaf_blocks(&mut index).len();
+    assert!(after < before, "{after} is not below {before}");
+    assert!(index.bt_index_check().is_ok());
+}
+
+#[test]
+fn hash_wal_writer_replays_after_crash() {
+    let dir = TempDir::new("hash_wal_writer_crash");
+    let path = dir.join("hash");
+    let backup = dir.join("backup");
+    let wal_dir = dir.join("wal");
+    let mut index = HashIndex::create(&path, false).unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+    let writer = WalWriter::create(&wal_dir, WalConfig::default()).unwrap();
+    index.attach_wal(writer);
+    assert!(index.has_wal());
+
+    let mut oracle: HashMap<Vec<u8>, BTreeSet<u64>> = HashMap::new();
+    let mut rng = Rng::new(0x4841_5348_0002_0003);
+    for _ in 0..200 {
+        let key = key(rng.below(40) as u32);
+        let tid = rng.below(8);
+        if rng.below(4) == 0 {
+            let expected = oracle.get_mut(&key).is_some_and(|set| set.remove(&tid));
+            if oracle.get(&key).is_some_and(BTreeSet::is_empty) {
+                oracle.remove(&key);
+            }
+            assert_eq!(index.delete(&key, Tid::new(tid)).unwrap(), expected);
+        } else {
+            let expected = !oracle.get(&key).is_some_and(|set| set.contains(&tid));
+            assert_eq!(index.insert(&key, Tid::new(tid)).unwrap(), expected);
+            oracle.entry(key).or_default().insert(tid);
+        }
+    }
+    index.flush_wal().unwrap();
+    drop(index);
+
+    std::fs::copy(&backup, &path).unwrap();
+    let mut recovered = HashIndex::open(&path).unwrap();
+    let mut reader =
+        WalReader::open(&wal_dir, TimelineId::FIRST, DEFAULT_SEGMENT_SIZE, Lsn::ZERO).unwrap();
+    while let Some(record) = reader.next_record().unwrap() {
+        let mut redo = HashRedo {
+            index: &mut recovered,
+        };
+        redo.redo(&record).unwrap();
+    }
+    let mut got: HashMap<Vec<u8>, BTreeSet<u64>> = HashMap::new();
+    for (key, tid) in recovered.iter().unwrap() {
+        got.entry(key).or_default().insert(tid.raw());
+    }
+    assert_eq!(got, oracle);
+    recovered.check().unwrap();
+}
+
+#[test]
+fn brin_summarize_incremental_matches_inserts() {
+    let entries: Vec<(u32, Option<Vec<u8>>)> = (0..250u32)
+        .map(|block| {
+            if block % 11 == 0 {
+                (block, None)
+            } else {
+                (block, Some(key(block * 3)))
+            }
+        })
+        .collect();
+    let (_inc_dir, mut incremental) = new_brin("brin_incremental", 16);
+    for (block, value) in &entries[..100] {
+        match value {
+            Some(value) => {
+                incremental.insert_value(*block, value).unwrap();
+            }
+            None => {
+                incremental.insert_null(*block).unwrap();
+            }
+        }
+    }
+    incremental.summarize_incremental(&entries[100..]).unwrap();
+    let (_all_dir, mut all) = new_brin("brin_incremental_all", 16);
+    for (block, value) in &entries {
+        match value {
+            Some(value) => {
+                all.insert_value(*block, value).unwrap();
+            }
+            None => {
+                all.insert_null(*block).unwrap();
+            }
+        }
+    }
+    assert_eq!(incremental.range_count(), all.range_count());
+    assert_eq!(incremental.len(), all.len());
+    for range in 0..all.range_count() {
+        assert_eq!(
+            incremental.summary(range).unwrap(),
+            all.summary(range).unwrap()
+        );
+    }
+    incremental.check().unwrap();
+}
+
+#[test]
+fn minmax_multi_has_no_false_negatives() {
+    let values: Vec<Option<&[u8]>> = vec![
+        Some(b"apple"),
+        Some(b"apricot"),
+        Some(b"banana"),
+        Some(b"cherry"),
+        Some(b"zucchini"),
+        None,
+    ];
+    let summary = MinMaxMulti.summarize(&values);
+    for value in values.iter().flatten() {
+        assert!(MinMaxMulti.consistent(&summary, value), "lost {value:?}");
+    }
+    assert!(!MinMaxMulti.consistent(&summary, b"aardvark"));
+    assert_eq!(summary.nulls(), 1);
+    assert!(
+        summary
+            .ranges()
+            .windows(2)
+            .all(|pair| pair[0].1 < pair[1].0)
+    );
+}
+
+#[test]
+fn minmax_multi_keeps_clusters_separate() {
+    let values: Vec<Option<&[u8]>> = vec![
+        Some(b"a1"),
+        Some(b"a2"),
+        Some(b"a3"),
+        Some(b"z1"),
+        Some(b"z2"),
+    ];
+    let summary = MinMaxMulti.summarize(&values);
+    assert_eq!(summary.ranges().len(), 2);
+    assert_eq!(summary.ranges()[0], (b"a1".to_vec(), b"a3".to_vec()));
+    assert_eq!(summary.ranges()[1], (b"z1".to_vec(), b"z2".to_vec()));
+}
+
+#[test]
+fn minmax_and_inclusion_opclasses_bound_queries() {
+    let values: Vec<Option<&[u8]>> = vec![Some(b"b"), Some(b"d"), None];
+    let minmax = MinMax.summarize(&values);
+    assert_eq!(minmax.min(), Some(b"b".as_slice()));
+    assert_eq!(minmax.max(), Some(b"d".as_slice()));
+    assert_eq!(minmax.nulls(), 1);
+    assert!(MinMax.consistent(&minmax, b"c"));
+    assert!(!MinMax.consistent(&minmax, b"e"));
+    let inclusion = Inclusion.summarize(&values);
+    assert!(Inclusion.consistent(&inclusion, b"b"));
+    assert!(!Inclusion.consistent(&inclusion, b"a"));
+    assert_eq!(MinMax.name(), "minmax");
+    assert_eq!(MinMaxMulti.name(), "minmax-multi");
+    assert_eq!(Inclusion.name(), "inclusion");
+}
+
+#[test]
+fn amcheck_hash_reports_multiple_page_errors() {
+    let (_dir, mut index) = new_hash("amcheck_hash_multi", false);
+    for number in 0..50u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let first = index.primary_block(0).unwrap();
+    let second = index.primary_block(1).unwrap();
+    corrupt_block(&mut index.store, first);
+    corrupt_block(&mut index.store, second);
+    let report = index.hash_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+}
+
+#[test]
+fn amcheck_brin_reports_multiple_page_errors() {
+    let (_dir, mut index) = new_brin("amcheck_brin_multi", 8);
+    for block in 0..20u32 {
+        index.insert_value(block, &key(block)).unwrap();
+    }
+    let first = index.summary_block(0).unwrap();
+    let second = index.summary_block(1).unwrap();
+    corrupt_block(&mut index.store, first);
+    corrupt_block(&mut index.store, second);
+    let report = index.brin_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+}
+
+#[test]
+fn amcheck_gin_reports_multiple_page_errors() {
+    let (_dir, mut index) = new_gin("amcheck_gin_multi", false);
+    index.insert(&key(1), Tid::new(1)).unwrap();
+    index.insert(&key(2), Tid::new(2)).unwrap();
+    let first = u32::try_from(index.entries.search(&key(1)).unwrap()[0].raw()).unwrap();
+    let second = u32::try_from(index.entries.search(&key(2)).unwrap()[0].raw()).unwrap();
+    corrupt_block(&mut index.store, first);
+    corrupt_block(&mut index.store, second);
+    let report = index.gin_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+}
+
+#[test]
+fn amcheck_gist_reports_multiple_page_errors() {
+    let (_dir, mut index) = new_gist("amcheck_gist_multi");
+    for number in 0..400i32 {
+        index
+            .insert_key(
+                &range_key(number, number + 2, true),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let root = index.root_block();
+    corrupt_block(&mut index.store, root);
+    corrupt_block(&mut index.store, 2);
+    let report = index.gist_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+}
+
+#[test]
+fn amcheck_spgist_reports_multiple_page_errors() {
+    let (_dir, mut index) = new_spgist("amcheck_spgist_multi");
+    for number in 0..200i32 {
+        index
+            .insert_key(
+                &PointBoxKey::point(number % 20, number / 20),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let root = index.root_block();
+    corrupt_block(&mut index.store, root);
+    corrupt_block(&mut index.store, 2);
+    let report = index.spgist_check();
+    assert!(report.errors.len() >= 2, "{report:?}");
+}
+
+#[test]
+fn minmax_multi_caps_the_number_of_ranges() {
+    let owned: Vec<Vec<u8>> = (0..200u32)
+        .map(|number| format!("{:08}", number * 97).into_bytes())
+        .collect();
+    let values: Vec<Option<&[u8]>> = owned.iter().map(|value| Some(value.as_slice())).collect();
+    let summary = MinMaxMulti.summarize(&values);
+    assert!(summary.ranges().len() <= crate::MinMaxMultiSummary::MAX_RANGES);
+    for value in &owned {
+        assert!(MinMaxMulti.consistent(&summary, value));
+    }
+}
+
+#[test]
+fn btree_stats_after_inserts() {
+    let (_dir, mut index) = new_index("stats_btree_insert", false);
+    for number in 0..100u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.level, index.level());
+    assert_eq!(stats.pages, u64::from(index.store.nblocks()));
+    assert!(stats.leaf_pages >= 1);
+    assert_eq!(stats.entries, 100);
+    assert_eq!(stats.posting_entries, 100);
+    assert!(stats.deduplicated_keys >= 1);
+    assert!(stats.average_item_size > 0);
+    assert!(stats.average_leaf_density > 0.0);
+    assert!(stats.fill_factor_percent > 0);
+    index.check().unwrap();
+}
+
+#[test]
+fn btree_stats_after_deletes_and_vacuum() {
+    let (_dir, mut index) = new_index("stats_btree_vacuum", false);
+    for number in 0..300u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let dead: BTreeSet<u64> = (0..300u64).filter(|tid| tid % 2 == 0).collect();
+    index.vacuum(&dead).unwrap();
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.entries, index.len().unwrap());
+    assert_eq!(stats.posting_entries, stats.entries);
+    assert_eq!(stats.entries, 150);
+    assert!(stats.leaf_pages > 0);
+    assert!(stats.internal_pages + stats.leaf_pages + stats.free_pages <= stats.pages);
+    index.check().unwrap();
+}
+
+#[test]
+fn btree_stats_report_deduplication() {
+    let (_dir, mut index) = new_index("stats_btree_dedup", false);
+    for tid in 1..=10u64 {
+        index.insert(b"same", Tid::new(tid)).unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.deduplicated_keys, 1);
+    assert_eq!(stats.posting_entries, 10);
+    assert_eq!(stats.entries, 10);
+}
+
+#[test]
+fn hash_stats_describe_chains() {
+    let (_dir, mut index) = new_hash("stats_hash", false);
+    for number in 0..40u32 {
+        index
+            .insert(
+                &large_key(number, MAX_KEY_SIZE),
+                Tid::new(u64::from(number)),
+            )
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.buckets, index.bucket_count());
+    assert_eq!(stats.entries, index.len());
+    assert!(stats.used_buckets >= 1);
+    assert!(stats.used_buckets <= stats.buckets);
+    assert!(stats.overflow_pages > 0);
+    assert!(stats.average_chain > 0.0);
+    assert!((0.0..=1.0).contains(&stats.fill_factor));
+    index.check().unwrap();
+}
+
+#[test]
+fn brin_stats_count_ranges_and_pages() {
+    let (_dir, mut index) = new_brin("stats_brin", 8);
+    for block in 0..40u32 {
+        index.insert_value(block, &key(block)).unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.ranges, index.range_count());
+    assert_eq!(stats.pages_per_range, 8);
+    assert_eq!(stats.values_indexed, 40);
+    assert!(stats.summary_pages > 0);
+    assert!(stats.revmap_pages > 0);
+    index.check().unwrap();
+}
+
+#[test]
+fn gin_stats_track_the_pending_list() {
+    let (_dir, mut index) = new_gin("stats_gin", true);
+    for number in 0..5u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.pending_entries, 5);
+    assert!(stats.pending_pages > 0);
+    index.gin_clean_pending_list().unwrap();
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.pending_entries, 0);
+    assert_eq!(stats.pending_pages, 0);
+    assert!(stats.entry_keys > 0);
+    assert!(stats.posting_pages > 0);
+}
+
+#[test]
+fn gist_stats_report_depth_and_fanout() {
+    let (_dir, mut index) = new_gist("stats_gist");
+    for number in 0..300i32 {
+        index
+            .insert_key(
+                &range_key(number, number + 3, true),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.pages, u64::from(index.store.nblocks()));
+    assert_eq!(stats.entries, index.len());
+    assert_eq!(stats.depth, index.level());
+    assert!(stats.depth >= 1);
+    assert!(stats.average_fanout > 0.0);
+    index.check().unwrap();
+}
+
+#[test]
+fn spgist_stats_report_depth_and_fanout() {
+    let (_dir, mut index) = new_spgist("stats_spgist");
+    for number in 0..300i32 {
+        index
+            .insert_key(
+                &PointBoxKey::point(number % 20, number / 20),
+                Tid::new(number as u64),
+            )
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.pages, u64::from(index.store.nblocks()));
+    assert_eq!(stats.entries, index.len());
+    assert_eq!(stats.depth, index.level());
+    assert!(stats.depth >= 1);
+    assert!(stats.average_fanout > 0.0);
+    index.check().unwrap();
+}
+
+#[test]
+fn bloat_estimate_uses_the_dead_fraction() {
+    let (_dir, mut index) = new_index("stats_bloat", false);
+    for number in 0..100u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    let estimate = stats.bloat(0.25);
+    assert_eq!(estimate.pages, stats.pages);
+    assert_eq!(estimate.bloat_percent, 25.0);
+    assert!(estimate.dead_bytes > 0);
+    assert_eq!(
+        estimate.live_bytes + estimate.dead_bytes,
+        stats.entries * stats.average_item_size
+    );
+}
+
+#[test]
+fn index_report_renders_a_golden_table() {
+    let reports = vec![
+        IndexReport {
+            name: "idx_a".into(),
+            kind: IndexKind::BTree,
+            pages: 3,
+            entries: 10,
+            bloat: BloatEstimate::new(3, 10, 20, 0.25),
+        },
+        IndexReport {
+            name: "idx_hash".into(),
+            kind: IndexKind::Hash,
+            pages: 4,
+            entries: 8,
+            bloat: BloatEstimate::new(4, 8, 16, 0.5),
+        },
+    ];
+    let expected = concat!(
+        "name      kind   pages  entries  live_bytes  dead_bytes  bloat%\n",
+        "--------  -----  -----  -------  ----------  ----------  ------\n",
+        "idx_a     btree  3      10       150         50          25.0  \n",
+        "idx_hash  hash   4      8        64          64          50.0  \n",
+    );
+    assert_eq!(render_index_report(&reports), expected);
+}
+
+#[test]
+fn amcheck_hash_reports_stats_page_mismatch() {
+    let (_dir, mut index) = new_hash("stats_hash_orphan", false);
+    for number in 0..30u32 {
+        index
+            .insert(&key(number), Tid::new(u64::from(number)))
+            .unwrap();
+    }
+    let primary = index.primary_block(0).unwrap();
+    let orphan = index.store.alloc().unwrap();
+    let mut page = index.store.read(primary).unwrap();
+    index.store.write(orphan, &mut page).unwrap();
+    let report = index.hash_check();
+    assert!(!report.is_ok(), "{report:?}");
+}
+
+#[test]
+fn brin_stats_follow_incremental_summarize() {
+    let (_dir, mut index) = new_brin("stats_brin_incremental", 8);
+    index.insert_value(0, b"a").unwrap();
+    let more = vec![(8u32, Some(b"b".to_vec())), (16u32, Some(b"c".to_vec()))];
+    index.summarize_incremental(&more).unwrap();
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.values_indexed, 3);
+    assert_eq!(stats.ranges, 3);
+    index.check().unwrap();
+}
+
+fn new_bloom(tag: &str, length: u32, cols: u32) -> (TempDir, BloomIndex) {
+    let dir = TempDir::new(tag);
+    let index = BloomIndex::create_with(dir.join("bloom"), length, cols).unwrap();
+    (dir, index)
+}
+
+#[test]
+fn bloom_empty_index() {
+    let (_dir, mut index) = new_bloom("bloom_empty", 16, 2);
+    assert_eq!(index.kind(), IndexKind::Bloom);
+    assert!(index.is_empty());
+    assert_eq!(index.len(), 0);
+    assert!(
+        index
+            .search(&[Some(b"a")], TidFilter::all())
+            .unwrap()
+            .is_empty()
+    );
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.entries, 0);
+    assert_eq!(stats.signature_bits, 16);
+    assert_eq!(stats.columns, 2);
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_insert_and_search() {
+    let (_dir, mut index) = new_bloom("bloom_basic", 64, 2);
+    assert!(index.insert(&[b"a", b"b"], Tid::new(1)).unwrap());
+    assert!(!index.insert(&[b"a", b"b"], Tid::new(1)).unwrap());
+    assert!(index.insert(&[b"a", b"c"], Tid::new(2)).unwrap());
+    assert_eq!(
+        index
+            .search(&[Some(b"a"), Some(b"b")], TidFilter::all())
+            .unwrap(),
+        vec![Tid::new(1)]
+    );
+    assert!(
+        index
+            .search(&[Some(b"a")], TidFilter::all())
+            .unwrap()
+            .contains(&Tid::new(2))
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_multi_column_oracle_has_no_false_negatives() {
+    let (_dir, mut index) = new_bloom("bloom_oracle", 64, 3);
+    let mut rng = Rng::new(0xB100_0001_2345_6789);
+    let mut stored: Vec<(Vec<Option<Vec<u8>>>, u64)> = Vec::new();
+    for number in 0..300u64 {
+        let keys: Vec<Option<Vec<u8>>> = (0..3)
+            .map(|_| {
+                if rng.below(5) == 0 {
+                    None
+                } else {
+                    Some(key(rng.below(30) as u32))
+                }
+            })
+            .collect();
+        let references: Vec<Option<&[u8]>> = keys.iter().map(Option::as_deref).collect();
+        index.insert_columns(&references, Tid::new(number)).unwrap();
+        stored.push((keys, number));
+    }
+    for _ in 0..200 {
+        let query: Vec<Option<Vec<u8>>> = (0..3)
+            .map(|_| {
+                if rng.below(5) == 0 {
+                    None
+                } else {
+                    Some(key(rng.below(30) as u32))
+                }
+            })
+            .collect();
+        let references: Vec<Option<&[u8]>> = query.iter().map(Option::as_deref).collect();
+        let expected: BTreeSet<u64> = stored
+            .iter()
+            .filter(|(keys, _)| {
+                references
+                    .iter()
+                    .enumerate()
+                    .all(|(column, query)| match query {
+                        Some(value) => keys[column].as_deref() == Some(*value),
+                        None => true,
+                    })
+            })
+            .map(|(_, tid)| *tid)
+            .collect();
+        let got: BTreeSet<u64> = index
+            .search(&references, TidFilter::all())
+            .unwrap()
+            .into_iter()
+            .map(|tid| tid.raw())
+            .collect();
+        assert!(expected.is_subset(&got), "lost {expected:?} from {got:?}");
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_null_query_matches_everything_for_that_column() {
+    let (_dir, mut index) = new_bloom("bloom_null", 32, 2);
+    index
+        .insert_columns(&[None, Some(b"x")], Tid::new(1))
+        .unwrap();
+    index
+        .insert_columns(&[Some(b"c"), Some(b"y")], Tid::new(2))
+        .unwrap();
+    assert_eq!(
+        index.search(&[None, Some(b"x")], TidFilter::all()).unwrap(),
+        vec![Tid::new(1)]
+    );
+    assert_eq!(
+        index.search(&[None, None], TidFilter::all()).unwrap(),
+        vec![Tid::new(1), Tid::new(2)]
+    );
+}
+
+#[test]
+fn bloom_signature_saturates_at_one_bit() {
+    let (_dir, mut index) = new_bloom("bloom_saturation", 1, 1);
+    for number in 0..20u64 {
+        index
+            .insert(&[&number.to_le_bytes()], Tid::new(number))
+            .unwrap();
+    }
+    let matches = index
+        .search(&[Some(b"anything")], TidFilter::all())
+        .unwrap();
+    assert_eq!(matches.len(), 20);
+}
+
+#[test]
+fn bloom_delete_removes_an_entry() {
+    let (_dir, mut index) = new_bloom("bloom_delete", 64, 2);
+    index.insert(&[b"a", b"b"], Tid::new(1)).unwrap();
+    assert!(index.delete(&[b"a", b"b"], Tid::new(1)).unwrap());
+    assert!(!index.delete(&[b"a", b"b"], Tid::new(1)).unwrap());
+    assert!(
+        index
+            .search(&[Some(b"a"), Some(b"b")], TidFilter::all())
+            .unwrap()
+            .is_empty()
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_stats_report_signature_fill() {
+    let (_dir, mut index) = new_bloom("bloom_stats", 32, 2);
+    for number in 0..20u64 {
+        index
+            .insert(&[&number.to_le_bytes(), b"common"], Tid::new(number))
+            .unwrap();
+    }
+    let stats = index.stats().unwrap();
+    assert_eq!(stats.entries, 20);
+    assert!(stats.data_pages >= 1);
+    assert_eq!(stats.signature_bits, 32);
+    assert_eq!(stats.columns, 2);
+    assert!(stats.average_signature_fill > 0.0);
+    assert!(stats.average_signature_fill <= 1.0);
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_persists_across_reopen() {
+    let dir = TempDir::new("bloom_persist");
+    let path = dir.join("bloom");
+    {
+        let mut index = BloomIndex::create_with(&path, 32, 2).unwrap();
+        index.insert(&[b"a", b"b"], Tid::new(7)).unwrap();
+        index.check().unwrap();
+    }
+    let mut index = BloomIndex::open(&path).unwrap();
+    assert_eq!(index.columns(), 2);
+    assert!(
+        index
+            .search(&[Some(b"a"), Some(b"b")], TidFilter::all())
+            .unwrap()
+            .contains(&Tid::new(7))
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn bloom_check_detects_corrupted_page() {
+    let (_dir, mut index) = new_bloom("bloom_corrupt", 64, 1);
+    index.insert(&[b"a"], Tid::new(1)).unwrap();
+    let block = index.data_head_block();
+    let mut page = index.store.read(block).unwrap();
+    let special = usize::from(page.special());
+    page.as_bytes_mut()[special + 4] = 99;
+    index.store.write(block, &mut page).unwrap();
+    let report = index.bloom_check();
+    assert!(!report.is_ok(), "{report:?}");
+}
+
+#[test]
+fn bloom_tid_filter_restricts_results() {
+    let (_dir, mut index) = new_bloom("bloom_filter", 64, 1);
+    for number in 1..=10u64 {
+        index.insert(&[b"same"], Tid::new(number)).unwrap();
+    }
+    let filtered = index
+        .search(&[Some(b"same")], TidFilter::only([2, 5]))
+        .unwrap();
+    assert_eq!(filtered, vec![Tid::new(2), Tid::new(5)]);
+}
+
+#[test]
+fn bloom_implements_the_shared_trait() {
+    let (_dir, mut index) = new_bloom("bloom_trait", 64, 1);
+    assert_eq!(index.kind(), IndexKind::Bloom);
+    IndexAm::insert(&mut index, b"a", Tid::new(1)).unwrap();
+    assert_eq!(
+        IndexAm::search(&mut index, b"a").unwrap(),
+        vec![Tid::new(1)]
+    );
+    assert!(IndexAm::delete(&mut index, b"a", Tid::new(1)).unwrap());
+    IndexAm::check(&mut index).unwrap();
+}
+
+#[test]
+fn bloom_create_with_allocates_every_signature_bit() {
+    let (_dir, index) = new_bloom("bloom_bits", 10, 3);
+    assert_eq!(index.column_bits(), &[4, 3, 3]);
+    assert_eq!(index.column_bits().iter().sum::<u32>(), 10);
+}
+
+#[test]
+fn bloom_false_positive_rate_is_bounded() {
+    let (_dir, mut index) = new_bloom("bloom_fp", 64, 2);
+    let mut rng = Rng::new(0xB100_0002_DEAD_BEEF);
+    let mut inserted = BTreeSet::new();
+    let mut next = 0u64;
+    while inserted.len() < 500 {
+        let left = key(rng.below(1000) as u32);
+        let right = key(rng.below(1000) as u32);
+        if inserted.insert((left.clone(), right.clone())) {
+            index.insert(&[&left, &right], Tid::new(next)).unwrap();
+            next += 1;
+        }
+    }
+    let mut probes = 0u64;
+    let mut positives = 0u64;
+    for _ in 0..500 {
+        let left = key(rng.below(1000) as u32);
+        let right = key(rng.below(1000) as u32);
+        if inserted.contains(&(left.clone(), right.clone())) {
+            continue;
+        }
+        probes += 1;
+        if !index
+            .search(&[Some(&left), Some(&right)], TidFilter::all())
+            .unwrap()
+            .is_empty()
+        {
+            positives += 1;
+        }
+    }
+    let rate = positives as f64 / probes as f64;
+    println!("bloom false positive rate: {rate:.4}");
+    assert!(rate < 0.5, "false positive rate was {rate}");
+}
+
+fn like_matches(text: &str, pattern: &str) -> bool {
+    fn matches(text: &[char], pattern: &[char]) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        match pattern[0] {
+            '%' => {
+                matches(text, &pattern[1..]) || (!text.is_empty() && matches(&text[1..], pattern))
+            }
+            '_' => !text.is_empty() && matches(&text[1..], &pattern[1..]),
+            literal => !text.is_empty() && text[0] == literal && matches(&text[1..], &pattern[1..]),
+        }
+    }
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    matches(&text, &pattern)
+}
+
+#[test]
+fn trigram_extraction_pads_words() {
+    let expected: BTreeSet<Vec<u8>> = ["  h", " he", "hel", "ell", "llo", "lo "]
+        .into_iter()
+        .map(|token| token.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        text_trigrams("Hello").into_iter().collect::<BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn trigram_extraction_is_multibyte_safe() {
+    let trigrams = text_trigrams("HÉllo");
+    for trigram in &trigrams {
+        assert!(std::str::from_utf8(trigram).is_ok());
+    }
+    let set: BTreeSet<Vec<u8>> = trigrams.into_iter().collect();
+    assert!(set.contains("  h".as_bytes()));
+    assert!(set.contains(" hé".as_bytes()));
+    assert!(set.contains("hél".as_bytes()));
+    assert!(set.contains("éll".as_bytes()));
+}
+
+#[test]
+fn trigram_extraction_handles_multiple_words() {
+    let set: BTreeSet<Vec<u8>> = text_trigrams("foo bar").into_iter().collect();
+    for token in ["  f", " fo", "foo", "oo ", "  b", " ba", "bar", "ar "] {
+        assert!(set.contains(token.as_bytes()), "missing {token:?}");
+    }
+}
+
+#[test]
+fn like_query_for_contains_uses_plain_trigrams() {
+    let query = like_query("%abc%").unwrap();
+    assert_eq!(query, GinQuery::ExistsAll(vec![b"abc".to_vec()]));
+}
+
+#[test]
+fn like_query_for_prefix_uses_left_padding() {
+    let query = like_query("abc%").unwrap();
+    let GinQuery::ExistsAll(keys) = query else {
+        panic!("expected an AND query");
+    };
+    assert_eq!(
+        keys.into_iter().collect::<BTreeSet<_>>(),
+        ["  a", " ab", "abc"]
+            .into_iter()
+            .map(|token| token.as_bytes().to_vec())
+            .collect()
+    );
+}
+
+#[test]
+fn like_query_for_suffix_uses_right_padding() {
+    let query = like_query("%abc").unwrap();
+    let GinQuery::ExistsAll(keys) = query else {
+        panic!("expected an AND query");
+    };
+    assert_eq!(
+        keys.into_iter().collect::<BTreeSet<_>>(),
+        ["abc", "bc "]
+            .into_iter()
+            .map(|token| token.as_bytes().to_vec())
+            .collect()
+    );
+}
+
+#[test]
+fn like_query_rejects_patterns_without_trigrams() {
+    assert!(like_query("").is_none());
+    assert!(like_query("%").is_none());
+    assert!(like_query("%a%").is_none());
+    assert!(like_query("_a_").is_none());
+}
+
+#[test]
+fn ilike_query_folds_case() {
+    assert_eq!(ilike_query("ABC%"), like_query("abc%"));
+    assert_eq!(ilike_query("%HÉllo%"), like_query("%héllo%"));
+}
+
+#[test]
+fn similar_to_and_regex_queries_pick_a_literal_run() {
+    let similar = similar_to_query("%(abc)def%").unwrap();
+    assert!(matches!(similar, GinQuery::ExistsAll(ref keys) if !keys.is_empty()));
+    let regex = regex_query("^abc.*def$").unwrap();
+    assert!(matches!(regex, GinQuery::ExistsAll(ref keys) if !keys.is_empty()));
+    assert!(similar_to_query("%%%").is_none());
+    assert!(regex_query(".*").is_none());
+}
+
+#[test]
+fn trigram_bitmap_has_no_false_negatives_and_reduces_candidates() {
+    let (_dir, mut index) = new_gin("trigram_bitmap", false);
+    let words = [
+        "alpha", "beta", "gamma", "delta", "hello", "héllo", "world", "abc", "xyz", "foobar",
+        "abacus",
+    ];
+    let mut rng = Rng::new(0x7472_6967_7261_6D00);
+    let mut corpus = Vec::new();
+    for number in 0..200 {
+        let first = words[rng.below(words.len() as u64) as usize];
+        let second = words[rng.below(words.len() as u64) as usize];
+        let text = format!("{first} {second} {number}");
+        index
+            .insert_document(&TrigramOps, text.as_bytes(), Tid::new(number))
+            .unwrap();
+        corpus.push(text);
+    }
+    for pattern in ["%abc%", "abc%", "%abc", "%hello%", "%foo bar%"] {
+        let Some(query) = like_query(pattern) else {
+            continue;
+        };
+        let bitmap = index.search_bitmap_recheck(&query).unwrap();
+        assert!(bitmap.recheck());
+        assert!(bitmap.len() <= corpus.len());
+        for (number, text) in corpus.iter().enumerate() {
+            if like_matches(text, pattern) {
+                assert!(
+                    bitmap.contains(Tid::new(number as u64)),
+                    "{pattern:?} lost {text:?}"
+                );
+            }
+        }
+        if pattern == "%abc%" {
+            assert!(bitmap.len() < corpus.len());
+            let reduction = 1.0 - bitmap.len() as f64 / corpus.len() as f64;
+            println!(
+                "trigram candidate reduction for %abc%: {:.4} ({} of {} rows)",
+                reduction,
+                bitmap.len(),
+                corpus.len()
+            );
+        }
+    }
+    index.check().unwrap();
+}
+
+#[test]
+fn trigram_bitmap_is_case_insensitive_for_ilike() {
+    let (_dir, mut index) = new_gin("trigram_ilike", false);
+    let corpus = ["HELLO world", "hello there", "shellow", "goodbye"];
+    for (number, text) in corpus.iter().enumerate() {
+        index
+            .insert_document(&TrigramOps, text.as_bytes(), Tid::new(number as u64))
+            .unwrap();
+    }
+    let query = ilike_query("HELLO%").unwrap();
+    let bitmap = index.search_bitmap_recheck(&query).unwrap();
+    for (number, text) in corpus.iter().enumerate() {
+        if text.to_lowercase().starts_with("hello") {
+            assert!(bitmap.contains(Tid::new(number as u64)), "lost {text:?}");
+        }
+    }
+}
+
+#[test]
+fn trigram_bitmap_handles_multibyte_matches() {
+    let (_dir, mut index) = new_gin("trigram_multibyte", false);
+    let corpus = ["héllo", "hello", "héllx", "world"];
+    for (number, text) in corpus.iter().enumerate() {
+        index
+            .insert_document(&TrigramOps, text.as_bytes(), Tid::new(number as u64))
+            .unwrap();
+    }
+    let query = like_query("%héllo%").unwrap();
+    let bitmap = index.search_bitmap_recheck(&query).unwrap();
+    for (number, text) in corpus.iter().enumerate() {
+        if text.contains("héllo") {
+            assert!(bitmap.contains(Tid::new(number as u64)), "lost {text:?}");
+        }
+    }
+}
+
+#[test]
+fn trigram_empty_index_and_recheck_flag() {
+    let (_dir, mut index) = new_gin("trigram_empty", false);
+    let query = like_query("%abc%").unwrap();
+    let bitmap = index.search_bitmap_recheck(&query).unwrap();
+    assert!(bitmap.is_empty());
+    assert!(bitmap.recheck());
+    let plain = index.search_bitmap(&query).unwrap();
+    assert!(!plain.recheck());
     index.check().unwrap();
 }

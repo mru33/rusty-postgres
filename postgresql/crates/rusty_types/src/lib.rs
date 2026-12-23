@@ -20,11 +20,13 @@
 #![deny(missing_docs)]
 
 pub mod array;
+pub mod bitstring;
 pub mod catalog;
 pub mod datetime;
 pub mod datum;
 pub mod embedded_tz;
 pub mod error;
+pub mod geometry;
 pub mod json;
 pub mod jsonb;
 pub mod jsonpath;
@@ -42,20 +44,22 @@ pub mod uuid;
 pub mod xml;
 
 pub use array::{ArrayDimension, ParsedArray};
+pub use bitstring::BitString;
 pub use catalog::{
-    Cid, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind, RegNamespace, RegProc,
-    RegRole, RegType, Tid, Xid, Xid8,
+    Cid, DomainType, EnumType, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind,
+    RegNamespace, RegProc, RegRole, RegType, Tid, Xid, Xid8,
 };
 pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 pub use datum::Datum;
 pub use error::TypeError;
+pub use geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};
 pub use json::{JsonError, JsonValue};
 pub use jsonb::Jsonb;
 pub use jsonpath::{JsonPath, JsonPathError};
 pub use money::Money;
-pub use network::{Cidr, Inet, MacAddr};
+pub use network::{Cidr, Inet, MacAddr, MacAddr8};
 pub use numeric::Numeric;
-pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle};
+pub use output::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, OutputStyle};
 pub use range::{
     Bound, DateMultirange, DateRange, Int4Multirange, Int4Range, Int8Multirange, Int8Range,
     Multirange, MultirangeDatum, NumericMultirange, NumericRange, Range, RangeDatum,

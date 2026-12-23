@@ -1,6 +1,7 @@
 //! Physical operator implementations.
 
 pub(crate) mod aggregate;
+pub(crate) mod cte;
 pub(crate) mod dml;
 pub(crate) mod filter;
 pub(crate) mod index;

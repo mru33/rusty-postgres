@@ -798,6 +798,8 @@ fn catalog_error(error: rusty_catalog::CatalogError) -> SpiError {
         CatalogError::PermissionDenied(_) => "42501",
         CatalogError::OutOfOids => "54000",
         CatalogError::InvalidOperation(_) => "0A000",
+        CatalogError::Blocked { .. } => "2BP01",
+        CatalogError::DependencyCycle(_) => "XX000",
         CatalogError::Corrupt(_) => "XX001",
         CatalogError::Storage(_) => "58030",
     };

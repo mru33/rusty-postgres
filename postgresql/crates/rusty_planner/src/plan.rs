@@ -414,6 +414,75 @@ pub struct GroupingPlan {
     pub stats: NodeStats,
 }
 
+/// A `MERGE` node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergePlan {
+    /// Target relation name.
+    pub relation_name: String,
+    /// Target relation OID.
+    pub relation_oid: Oid,
+    /// Plan of the target/source join.
+    pub input: Box<Plan>,
+    /// The `ON` condition.
+    pub on: Expr,
+    /// Resolved `WHEN` clauses.
+    pub whens: Vec<crate::query::MergeWhenPlan>,
+    /// `RETURNING` expressions.
+    pub returning: Vec<TargetEntry>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// Default recursion guard for recursive CTEs.
+pub const DEFAULT_RECURSION_DEPTH: usize = 100;
+
+/// A scan of a materialized common table expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteScanPlan {
+    /// Position of the CTE in its query's CTE list.
+    pub cte_index: usize,
+    /// CTE name.
+    pub name: String,
+    /// Plan of the CTE body (computed once per materialized CTE).
+    pub subplan: Box<Plan>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A scan of the working table inside a recursive CTE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkTableScanPlan {
+    /// Position of the CTE in its query's CTE list.
+    pub cte_index: usize,
+    /// CTE name.
+    pub name: String,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A recursive union of a seed term and a recursive term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecursiveUnionPlan {
+    /// Non-recursive seed term.
+    pub seed: Box<Plan>,
+    /// Scan of the working table inside the recursive term.
+    pub working_table: Box<Plan>,
+    /// Recursive term.
+    pub recursive_term: Box<Plan>,
+    /// Maximum number of iterations before the union stops.
+    pub max_depth: usize,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
 /// A hash aggregation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HashAggregate {
@@ -466,6 +535,8 @@ pub struct WindowFuncPlan {
     pub star: bool,
     /// The function's frame.
     pub frame: crate::query::WindowFrame,
+    /// Executor-facing frame operators.
+    pub frame_descriptor: crate::query::FrameDescriptor,
     /// Result type OID.
     pub result_type: u32,
 }
@@ -599,6 +670,12 @@ pub enum Plan {
     HashAggregate(HashAggregate),
     /// `GROUPING()` bitmask materialization.
     Grouping(GroupingPlan),
+    /// Scan of a materialized CTE.
+    CteScan(CteScanPlan),
+    /// Scan of a recursive CTE's working table.
+    WorkTableScan(WorkTableScanPlan),
+    /// Recursive union for a recursive CTE.
+    RecursiveUnion(RecursiveUnionPlan),
     /// One-row result.
     Result(ResultPlan),
     /// Values scan.
@@ -613,6 +690,8 @@ pub enum Plan {
     Update(UpdatePlan),
     /// Delete.
     Delete(DeletePlan),
+    /// Merge.
+    Merge(MergePlan),
 }
 
 impl Plan {
@@ -641,6 +720,9 @@ impl Plan {
             Self::Gather(node) => &node.schema,
             Self::HashAggregate(node) => &node.schema,
             Self::Grouping(node) => &node.schema,
+            Self::CteScan(node) => &node.schema,
+            Self::WorkTableScan(node) => &node.schema,
+            Self::RecursiveUnion(node) => &node.schema,
             Self::Result(node) => &node.schema,
             Self::Values(node) => &node.schema,
             Self::WindowAgg(node) => &node.schema,
@@ -648,6 +730,7 @@ impl Plan {
             Self::Insert(node) => &node.columns,
             Self::Update(node) => node.input.schema(),
             Self::Delete(node) => node.input.schema(),
+            Self::Merge(node) => &node.schema,
         }
     }
 
@@ -706,6 +789,9 @@ impl Plan {
             Self::Gather(node) => node.stats,
             Self::HashAggregate(node) => node.stats,
             Self::Grouping(node) => node.stats,
+            Self::CteScan(node) => node.stats,
+            Self::WorkTableScan(node) => node.stats,
+            Self::RecursiveUnion(node) => node.stats,
             Self::Result(node) => node.stats,
             Self::Values(node) => node.stats,
             Self::WindowAgg(node) => node.stats,
@@ -713,6 +799,7 @@ impl Plan {
             Self::Insert(node) => node.stats,
             Self::Update(node) => node.stats,
             Self::Delete(node) => node.stats,
+            Self::Merge(node) => node.stats,
         }
     }
 
@@ -741,6 +828,9 @@ impl Plan {
             Self::Gather(_) => "Gather",
             Self::HashAggregate(_) => "HashAggregate",
             Self::Grouping(_) => "Grouping",
+            Self::CteScan(_) => "CTE Scan",
+            Self::WorkTableScan(_) => "WorkTable Scan",
+            Self::RecursiveUnion(_) => "Recursive Union",
             Self::Result(_) => "Result",
             Self::Values(_) => "Values Scan",
             Self::WindowAgg(_) => "WindowAgg",
@@ -748,6 +838,7 @@ impl Plan {
             Self::Insert(_) => "Insert",
             Self::Update(_) => "Update",
             Self::Delete(_) => "Delete",
+            Self::Merge(_) => "Merge",
         }
     }
 
@@ -781,8 +872,14 @@ impl Plan {
             Self::Gather(node) => vec![&node.input],
             Self::HashAggregate(node) => vec![&node.input],
             Self::Grouping(node) => vec![&node.input],
+            Self::CteScan(node) => vec![&node.subplan],
+            Self::WorkTableScan(_) => Vec::new(),
+            Self::RecursiveUnion(node) => {
+                vec![&node.seed, &node.working_table, &node.recursive_term]
+            }
             Self::Update(node) => vec![&node.input],
             Self::Delete(node) => vec![&node.input],
+            Self::Merge(node) => vec![&node.input],
         }
     }
 

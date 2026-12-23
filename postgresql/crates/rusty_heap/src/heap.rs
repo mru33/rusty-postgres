@@ -17,15 +17,15 @@
 //! their snapshot.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusty_mvcc::{
-    Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
-    VacuumStats, Visibility,
+    Clog, CommandId, FreezeHorizon, FreezePlan, HeapTupleHeader, Snapshot, TransactionId,
+    TransactionStatus, VacuumStats, Visibility,
 };
 use rusty_storage::{
     ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, LP_UNUSED, MAX_ITEM_SIZE, MAXALIGN, PAGE_HEADER_SIZE,
@@ -37,14 +37,15 @@ use rusty_wal::{Lsn, PAGE_IMAGE_RMID, PageImage, WalConfig, WalWriter};
 use crate::error::HeapError;
 use crate::fsm::FreeSpaceMap;
 use crate::page::{
-    compact_page_preserving_indexes, init_page, prune_page, redirect_chain, resolve_item,
-    set_item_id, set_redirect, with_item_mut,
+    init_page, prune_page_preserving_indexes, redirect_chain, resolve_item, set_item_id,
+    set_redirect, with_item_mut,
 };
 use crate::store::{PageCompression, PageStore, fork_path};
 use crate::toast::{ToastRelation, ToastStats};
 use crate::tuple::{
-    INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_external, external_ids,
-    overwrite_ctid, overwrite_header, tuple_ctid,
+    HINT_XMAX_ABORTED, HINT_XMAX_COMMITTED, HINT_XMIN_ABORTED, HINT_XMIN_COMMITTED,
+    INVALID_CTID_BLOCK, decode_header, decode_tuple_with, encode_tuple_with_checksums,
+    external_ids, overwrite_ctid, overwrite_header, set_hint_bits, tuple_ctid,
 };
 use crate::vm::{VisibilityMap, VisibilitySnapshot};
 use crate::wal::{HEAP_RMID, HeapRecord, apply_record_to_page};
@@ -131,7 +132,12 @@ pub struct ScanOptions<'a> {
     /// attribute.
     pub projection: Option<&'a [usize]>,
     /// Optional predicate on the full (unprojected) tuple.
-    pub filter: Option<&'a dyn Fn(&ScanTuple) -> bool>,
+    pub filter: Option<&'a (dyn Fn(&ScanTuple) -> bool + Sync)>,
+    /// Starts the scan near another scan's position and wraps around.
+    pub synchronize_seqscans: bool,
+    /// Number of following blocks to prefetch during the scan (`0` disables
+    /// read-ahead).
+    pub prefetch_depth: usize,
 }
 
 impl fmt::Debug for ScanOptions<'_> {
@@ -141,6 +147,19 @@ impl fmt::Debug for ScanOptions<'_> {
             .field("filter", &self.filter.map(|_| "<callback>"))
             .finish()
     }
+}
+
+/// Work performed by a scan, including opportunistic pruning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanCounters {
+    /// Tuples whose payload was decoded.
+    pub tuples_scanned: u64,
+    /// Dead line pointers marked during the scan.
+    pub dead_marked: u64,
+    /// Hint bits written for marked tuples.
+    pub hint_bits_set: u64,
+    /// Buffer-pool read-ahead requests that found a resident page.
+    pub prefetch_hits: u64,
 }
 
 /// Per-column statistics produced by [`HeapTable::analyze`].
@@ -164,6 +183,21 @@ pub struct TableStats {
     pub row_count: u64,
     /// One entry per attribute position, up to the widest tuple seen.
     pub columns: Vec<ColumnStats>,
+}
+
+/// Counters returned by [`HeapTable::freeze`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreezeStats {
+    /// Pages examined.
+    pub pages_scanned: u64,
+    /// Tuples examined.
+    pub tuples_scanned: u64,
+    /// Tuples whose `xmin` was frozen.
+    pub tuples_frozen: u64,
+    /// Tuples left unfrozen.
+    pub tuples_skipped: u64,
+    /// Value reported to the `relfrozenxid` callback.
+    pub new_relfrozenxid: TransactionId,
 }
 
 /// Raw versus stored size of a heap relation's pages.
@@ -221,6 +255,23 @@ pub struct PageStats {
     pub item_count: u64,
 }
 
+/// One line pointer as reported by [`HeapTable::heap_page_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapPageItem {
+    /// Zero-based line pointer index.
+    pub offset: u16,
+    /// Tuple payload length, or zero for redirects and unused slots.
+    pub length: u16,
+    /// Raw line pointer flags.
+    pub flags: u8,
+    /// Inserting transaction id, or zero when the slot has no tuple.
+    pub xmin: u32,
+    /// Deleting/updating transaction id, or zero when unset.
+    pub xmax: u32,
+    /// Command id, or zero when the slot has no tuple.
+    pub cid: u32,
+}
+
 /// Byte sizes of a heap relation and its forks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelationSizes {
@@ -265,11 +316,99 @@ pub trait IndexStatsSource {
     fn index_stats(&self) -> IndexStats;
 }
 
+/// One problem found by [`HeapTable::validate_chains`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainProblem {
+    /// A redirect chain loops.
+    RedirectCycle {
+        /// Heap block.
+        block: u32,
+        /// Line pointer.
+        offset: u16,
+    },
+    /// A redirect points at a dead or unused line pointer.
+    RedirectTargetDead {
+        /// Heap block.
+        block: u32,
+        /// Redirect line pointer.
+        offset: u16,
+        /// Dead target.
+        target: u16,
+    },
+    /// A `t_ctid` points at a dead or unused line pointer.
+    ForwardPointerDead {
+        /// Heap block.
+        block: u32,
+        /// Source line pointer.
+        offset: u16,
+        /// Target block.
+        target_block: u32,
+        /// Target line pointer.
+        target_offset: u16,
+    },
+    /// A `t_ctid` points outside the relation or page.
+    ForwardPointerOutOfRange {
+        /// Heap block.
+        block: u32,
+        /// Source line pointer.
+        offset: u16,
+        /// Target block.
+        target_block: u32,
+        /// Target line pointer.
+        target_offset: u16,
+    },
+    /// A `t_ctid` chain loops.
+    CtidCycle {
+        /// Heap block.
+        block: u32,
+        /// Line pointer where the loop was detected.
+        offset: u16,
+    },
+    /// Two roots reach the same version, so a chain has more than one root.
+    MultipleRoots {
+        /// Heap block of the shared version.
+        block: u32,
+        /// Line pointer of the shared version.
+        offset: u16,
+    },
+    /// A version belongs to no rooted chain.
+    DanglingChain {
+        /// Heap block.
+        block: u32,
+        /// Line pointer.
+        offset: u16,
+    },
+}
+
+/// Result of [`HeapTable::validate_chains`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainReport {
+    /// Redirect roots seen.
+    pub redirect_chains: u64,
+    /// `t_ctid` chains seen.
+    pub tuple_chains: u64,
+    /// Tuple versions visited.
+    pub versions: u64,
+    /// Chain roots counted across redirects and `t_ctid` links.
+    pub roots: u64,
+    /// Every invariant violation found.
+    pub problems: Vec<ChainProblem>,
+}
+
+impl ChainReport {
+    /// Returns `true` when no problem was recorded.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
 /// Callbacks the heap invokes so a server can keep indexes in sync.
 ///
-/// The heap calls them after a page change has been written and its latches
-/// released, so an implementation may read the heap again. Implementations
-/// must not assume any heap latch is held.
+/// The heap calls them after a page change has been written and its page
+/// latches released, so an implementation may read the heap again. Callbacks
+/// are serialized by the heap's index-maintenance lock and must not re-enter
+/// index maintenance.
 pub trait IndexMaintenance: Send {
     /// A tuple was inserted at `tid`.
     fn on_insert(&mut self, tid: Tid, values: &[Datum]);
@@ -292,6 +431,84 @@ impl IndexMaintenance for NoIndexMaintenance {
     fn on_update(&mut self, _old: Tid, _new: Tid, _updated_columns: &[usize], _hot: bool) {}
 }
 
+/// One index that receives heap maintenance callbacks.
+///
+/// Handles are owned by an [`IndexSet`], which fans each heap callback out to
+/// every handle.
+pub trait IndexHandle: Send {
+    /// A tuple was inserted at `tid`.
+    fn on_insert(&mut self, tid: Tid, values: &[Datum]);
+    /// The tuple at `tid` was deleted.
+    fn on_delete(&mut self, tid: Tid);
+    /// The tuple at `old` was updated to `new`.
+    fn on_update(&mut self, old: Tid, new: Tid, updated_columns: &[usize], hot: bool);
+}
+
+/// An [`IndexMaintenance`] that dispatches to several [`IndexHandle`]s.
+#[derive(Default)]
+pub struct IndexSet {
+    handles: Vec<Box<dyn IndexHandle>>,
+}
+
+impl IndexSet {
+    /// Creates an empty set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a set from existing handles.
+    #[must_use]
+    pub fn with_handles(handles: Vec<Box<dyn IndexHandle>>) -> Self {
+        Self { handles }
+    }
+
+    /// Adds one handle.
+    pub fn add_handle(&mut self, handle: Box<dyn IndexHandle>) {
+        self.handles.push(handle);
+    }
+
+    /// Number of handles.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Returns `true` when no handle is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+}
+
+impl fmt::Debug for IndexSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexSet")
+            .field("handles", &self.handles.len())
+            .finish()
+    }
+}
+
+impl IndexMaintenance for IndexSet {
+    fn on_insert(&mut self, tid: Tid, values: &[Datum]) {
+        for handle in &mut self.handles {
+            handle.on_insert(tid, values);
+        }
+    }
+
+    fn on_delete(&mut self, tid: Tid) {
+        for handle in &mut self.handles {
+            handle.on_delete(tid);
+        }
+    }
+
+    fn on_update(&mut self, old: Tid, new: Tid, updated_columns: &[usize], hot: bool) {
+        for handle in &mut self.handles {
+            handle.on_update(old, new, updated_columns, hot);
+        }
+    }
+}
+
 /// A heap relation.
 pub struct HeapTable {
     path: PathBuf,
@@ -305,6 +522,8 @@ pub struct HeapTable {
     index: Mutex<Option<Box<dyn IndexMaintenance>>>,
     checksums: AtomicBool,
     fillfactor: AtomicU8,
+    attribute_checksums: AtomicBool,
+    sync_scan: Mutex<u32>,
 }
 
 impl fmt::Debug for HeapTable {
@@ -343,6 +562,8 @@ impl HeapTable {
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
+            attribute_checksums: AtomicBool::new(false),
+            sync_scan: Mutex::new(0),
         })
     }
 
@@ -375,6 +596,8 @@ impl HeapTable {
             index: Mutex::new(None),
             checksums: AtomicBool::new(false),
             fillfactor: AtomicU8::new(100),
+            attribute_checksums: AtomicBool::new(false),
+            sync_scan: Mutex::new(0),
         })
     }
 
@@ -443,6 +666,19 @@ impl HeapTable {
     /// writes.
     pub fn set_checksums(&self, enabled: bool) {
         self.checksums.store(enabled, AtomicOrdering::SeqCst);
+    }
+
+    /// Returns whether attribute-level checksums are enabled for new tuples.
+    #[must_use]
+    pub fn attribute_checksums(&self) -> bool {
+        self.attribute_checksums.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Enables or disables attribute-level checksums for subsequently encoded
+    /// tuples.
+    pub fn set_attribute_checksums(&self, enabled: bool) {
+        self.attribute_checksums
+            .store(enabled, AtomicOrdering::SeqCst);
     }
 
     /// Returns the fillfactor percentage (10 to 100).
@@ -655,6 +891,45 @@ impl HeapTable {
             redirect_count,
             item_count,
         })
+    }
+
+    /// Returns one inspection row per line pointer of `block`.
+    ///
+    /// Redirect and unused line pointers report zero `length`, `xmin`, `xmax`
+    /// and `cid`; normal and dead line pointers report their decoded MVCC
+    /// header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when the page cannot be read or decoded.
+    pub fn heap_page_items(&self, block: u32) -> Result<Vec<HeapPageItem>, HeapError> {
+        let page = self.read_main(block)?;
+        page.validate()?;
+        let mut items = Vec::with_capacity(page.item_count());
+        for index in 0..page.item_count() {
+            let id = page.item_id(index)?;
+            let (length, xmin, xmax, cid) = match id.flags() {
+                LP_NORMAL | LP_DEAD => {
+                    let header = decode_header(page.get_item(index)?)?;
+                    (
+                        id.length(),
+                        header.xmin().as_u32(),
+                        header.xmax().as_u32(),
+                        header.cid().as_u32(),
+                    )
+                }
+                _ => (0, 0, 0, 0),
+            };
+            items.push(HeapPageItem {
+                offset: u16::try_from(index).map_err(|_| HeapError::TooLarge)?,
+                length,
+                flags: id.flags(),
+                xmin,
+                xmax,
+                cid,
+            });
+        }
+        Ok(items)
     }
 
     /// Returns the size of every relation and fork that belongs to this heap.
@@ -874,7 +1149,13 @@ impl HeapTable {
     ) -> Result<Vec<u8>, HeapError> {
         let threshold = self.toast_threshold();
         let mut toast = lock(&self.toast);
-        encode_tuple_external(header, values, threshold, &mut *toast)
+        encode_tuple_with_checksums(
+            header,
+            values,
+            threshold,
+            &mut *toast,
+            self.attribute_checksums(),
+        )
     }
 
     fn insert_encoded(&self, header: &HeapTupleHeader, encoded: &[u8]) -> Result<Tid, HeapError> {
@@ -1166,65 +1447,241 @@ impl HeapTable {
         current_xid: TransactionId,
         options: &ScanOptions<'_>,
     ) -> Result<Vec<ScanTuple>, HeapError> {
+        Ok(self
+            .scan_with_counters(snapshot, clog, current_xid, options)?
+            .0)
+    }
+
+    /// Scans like [`scan_with`](Self::scan_with) and also reports pruning
+    /// counters.
+    ///
+    /// A tuple that is dead to the snapshot is marked `LP_DEAD` when that is
+    /// safe for every snapshot (its `xmin` aborted, or its committed `xmax` is
+    /// older than the snapshot's `xmin`). Hint bits for the committed/aborted
+    /// `xmin`/`xmax` are stored in the tuple flags at the same time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page or tuple is malformed.
+    pub fn scan_with_counters(
+        &self,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        options: &ScanOptions<'_>,
+    ) -> Result<(Vec<ScanTuple>, ScanCounters), HeapError> {
+        let mut counters = ScanCounters::default();
         let mut tuples = Vec::new();
-        for block in 0..self.nblocks() {
-            let page = self.read_main(block)?;
-            page.validate()?;
-            let meta = RedirectMeta::collect(&page)?;
-            let hidden = self.hidden_chain_versions(&page, block)?;
-            let count = page.item_count();
-            for index in 0..count {
-                let id = page.item_id(index)?;
-                if id.is_unused() || meta.history.contains(&index) || hidden.contains(&index) {
-                    continue;
-                }
-                let candidate = match id.flags() {
-                    LP_DEAD => None,
-                    LP_REDIRECT => {
-                        if meta.targets.contains(&index) {
-                            continue;
-                        }
-                        let chain = redirect_chain(&page, index)?.ok_or_else(|| {
-                            HeapError::Corrupt("redirect chain disappeared".into())
-                        })?;
-                        let start = chain.history.first().copied().unwrap_or(chain.final_index);
-                        let mut versions = self.version_chain(&page, block, start)?;
-                        if !versions.contains(&chain.final_index) {
-                            versions.push(chain.final_index);
-                        }
-                        let mut found = None;
-                        for &version in versions.iter().rev() {
-                            if let Some(tuple) = self.visible_tuple_at(
-                                &page,
-                                block,
-                                version,
-                                snapshot,
-                                clog,
-                                current_xid,
-                            )? {
-                                if version != chain.final_index {
-                                    found = Some(tuple);
-                                }
-                                break;
-                            }
-                        }
-                        found
-                    }
-                    _ => self.visible_tuple_at(&page, block, index, snapshot, clog, current_xid)?,
-                };
-                let Some(mut tuple) = candidate else {
-                    continue;
-                };
-                if let Some(filter) = options.filter
-                    && !filter(&tuple)
-                {
-                    continue;
-                }
-                if let Some(projection) = options.projection {
-                    tuple.values = project(&tuple.values, projection)?;
-                }
-                tuples.push(tuple);
+        let blocks = self.nblocks();
+        let start = if options.synchronize_seqscans && blocks > 0 {
+            *lock(&self.sync_scan) % blocks
+        } else {
+            0
+        };
+        for step in 0..blocks {
+            let block = (start + step) % blocks;
+            if options.synchronize_seqscans {
+                *lock(&self.sync_scan) = block;
             }
+            tuples.extend(self.scan_block(
+                block,
+                snapshot,
+                clog,
+                current_xid,
+                options,
+                &mut counters,
+            )?);
+        }
+        Ok((tuples, counters))
+    }
+
+    /// Returns the last block another synchronized scan started at.
+    #[must_use]
+    pub fn sync_scan_position(&self) -> u32 {
+        *lock(&self.sync_scan)
+    }
+
+    /// Scans one block, updating pruning and prefetch counters.
+    fn scan_block(
+        &self,
+        block: u32,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        options: &ScanOptions<'_>,
+        counters: &mut ScanCounters,
+    ) -> Result<Vec<ScanTuple>, HeapError> {
+        let (page, prefetch_hits) = if options.prefetch_depth > 0 {
+            self.main.read_prefetched(block, options.prefetch_depth)?
+        } else {
+            (self.read_main(block)?, 0)
+        };
+        counters.prefetch_hits += prefetch_hits;
+        page.validate()?;
+        let meta = RedirectMeta::collect(&page)?;
+        let hidden = self.hidden_chain_versions(&page, block)?;
+        let count = page.item_count();
+        let mut prune: Vec<(usize, Vec<u8>, u8)> = Vec::new();
+        let mut tuples = Vec::new();
+        for index in 0..count {
+            let id = page.item_id(index)?;
+            if id.is_unused() || meta.history.contains(&index) || hidden.contains(&index) {
+                continue;
+            }
+            let candidate = match id.flags() {
+                LP_DEAD => None,
+                LP_REDIRECT => {
+                    if meta.targets.contains(&index) {
+                        continue;
+                    }
+                    let chain = redirect_chain(&page, index)?
+                        .ok_or_else(|| HeapError::Corrupt("redirect chain disappeared".into()))?;
+                    let start = chain.history.first().copied().unwrap_or(chain.final_index);
+                    let mut versions = self.version_chain(&page, block, start)?;
+                    if !versions.contains(&chain.final_index) {
+                        versions.push(chain.final_index);
+                    }
+                    let mut found = None;
+                    for &version in versions.iter().rev() {
+                        if let Some(tuple) = self.visible_tuple_at(
+                            &page,
+                            block,
+                            version,
+                            snapshot,
+                            clog,
+                            current_xid,
+                        )? {
+                            if version != chain.final_index {
+                                found = Some(tuple);
+                            }
+                            break;
+                        }
+                    }
+                    found
+                }
+                _ => {
+                    let decoded = self.decode_tuple_at(&page, block, index)?;
+                    if let Some(tuple) = decoded {
+                        counters.tuples_scanned += 1;
+                        if tuple.header.visibility(snapshot, clog, current_xid)
+                            == Visibility::Visible
+                        {
+                            Some(tuple)
+                        } else {
+                            if safe_to_prune(&tuple.header, snapshot, clog) {
+                                let hints = hint_bits_for(&tuple.header, clog);
+                                prune.push((index, page.get_item(index)?.to_vec(), hints));
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(mut tuple) = candidate else {
+                continue;
+            };
+            if let Some(filter) = options.filter
+                && !filter(&tuple)
+            {
+                continue;
+            }
+            if let Some(projection) = options.projection {
+                tuple.values = project(&tuple.values, projection)?;
+            }
+            tuples.push(tuple);
+        }
+        if !prune.is_empty() {
+            let (marked, hinted) = self.mark_dead_candidates(block, &prune)?;
+            counters.dead_marked += marked;
+            counters.hint_bits_set += hinted;
+        }
+        Ok(tuples)
+    }
+
+    fn scan_range(
+        &self,
+        start: u32,
+        end: u32,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        options: &ScanOptions<'_>,
+    ) -> Result<Vec<ScanTuple>, HeapError> {
+        let mut counters = ScanCounters::default();
+        let mut tuples = Vec::new();
+        for block in start..end {
+            tuples.extend(self.scan_block(
+                block,
+                snapshot,
+                clog,
+                current_xid,
+                options,
+                &mut counters,
+            )?);
+        }
+        Ok(tuples)
+    }
+
+    /// Scans the table with `workers` threads, each taking a contiguous block
+    /// range.
+    ///
+    /// The table must already be shared as an [`Arc`]. Results are merged in
+    /// range order; `ordered` additionally sorts them by [`Tid`]. Synchronized
+    /// scan starts do not apply to parallel scans because the ranges already
+    /// cover the whole relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a worker fails.
+    pub fn scan_parallel(
+        self: &Arc<Self>,
+        workers: usize,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        options: &ScanOptions<'_>,
+        ordered: bool,
+    ) -> Result<Vec<ScanTuple>, HeapError> {
+        let blocks = self.nblocks();
+        if blocks == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = workers.max(1).min(blocks as usize);
+        let chunk = (blocks as usize).div_ceil(workers);
+        let mut ranges = Vec::new();
+        for worker in 0..workers {
+            let start = worker * chunk;
+            if start >= blocks as usize {
+                break;
+            }
+            let end = ((worker + 1) * chunk).min(blocks as usize);
+            ranges.push((start as u32, end as u32));
+        }
+        let results = std::thread::scope(|scope| {
+            let table: &Self = self;
+            let mut handles = Vec::new();
+            for (start, end) in ranges {
+                handles.push(scope.spawn(move || {
+                    table.scan_range(start, end, snapshot, clog, current_xid, options)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(HeapError::Corrupt("parallel scan worker panicked".into()))
+                    })
+                })
+                .collect::<Vec<Result<Vec<ScanTuple>, HeapError>>>()
+        });
+        let mut tuples = Vec::new();
+        for result in results {
+            tuples.extend(result?);
+        }
+        if ordered {
+            tuples.sort_by_key(|tuple| (tuple.tid.block(), tuple.tid.offset()));
         }
         Ok(tuples)
     }
@@ -1304,6 +1761,186 @@ impl HeapTable {
         self.decode_tuple_at(&page, tid.block, index)
     }
 
+    /// Walks every redirect and `t_ctid` chain and reports invariant
+    /// violations.
+    ///
+    /// The report records chains, versions and roots, plus problems: redirect
+    /// cycles, redirects to dead line pointers, forward pointers to dead or
+    /// out-of-range line pointers, `t_ctid` cycles, chains with more than one
+    /// root and versions that belong to no rooted chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page cannot be read or decoded.
+    pub fn validate_chains(&self) -> Result<ChainReport, HeapError> {
+        let mut report = ChainReport::default();
+        let mut nodes: BTreeSet<(u32, u16)> = BTreeSet::new();
+        let mut edges: BTreeMap<(u32, u16), (u32, u16)> = BTreeMap::new();
+        let mut incoming: BTreeSet<(u32, u16)> = BTreeSet::new();
+
+        for block in 0..self.nblocks() {
+            let page = self.read_main(block)?;
+            page.validate()?;
+            let count = page.item_count();
+            let mut redirect_targets = BTreeSet::new();
+            for index in 0..count {
+                let id = page.item_id(index)?;
+                if id.flags() != LP_REDIRECT {
+                    continue;
+                }
+                let raw = usize::from(id.offset());
+                if raw >= PAGE_HEADER_SIZE {
+                    let target = (raw - PAGE_HEADER_SIZE) / ItemId::SIZE;
+                    redirect_targets.insert(target);
+                }
+            }
+            for index in 0..count {
+                let id = page.item_id(index)?;
+                let offset = u16::try_from(index).map_err(|_| HeapError::TooLarge)?;
+                match id.flags() {
+                    LP_UNUSED => {}
+                    LP_REDIRECT => match redirect_chain(&page, index) {
+                        Ok(Some(chain)) => {
+                            if !redirect_targets.contains(&index) {
+                                report.redirect_chains += 1;
+                                report.roots += 1;
+                            }
+                            let target = page.item_id(chain.final_index)?;
+                            if target.is_unused() || target.flags() == LP_DEAD {
+                                report.problems.push(ChainProblem::RedirectTargetDead {
+                                    block,
+                                    offset,
+                                    target: u16::try_from(chain.final_index).unwrap_or(u16::MAX),
+                                });
+                            }
+                            for saved in chain.history {
+                                let saved_id = page.item_id(saved)?;
+                                if saved_id.is_unused() || saved_id.flags() == LP_DEAD {
+                                    report.problems.push(ChainProblem::ForwardPointerDead {
+                                        block,
+                                        offset,
+                                        target_block: block,
+                                        target_offset: u16::try_from(saved).unwrap_or(u16::MAX),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => report
+                            .problems
+                            .push(ChainProblem::RedirectCycle { block, offset }),
+                    },
+                    _ => {
+                        let node = (block, offset);
+                        nodes.insert(node);
+                        report.versions += 1;
+                        let bytes = page.get_item(index)?;
+                        let Some((target_block, target_offset)) = tuple_ctid(bytes)? else {
+                            continue;
+                        };
+                        let in_range = if target_block >= self.nblocks() {
+                            false
+                        } else if target_block == block {
+                            usize::from(target_offset) < count
+                        } else {
+                            let target_page = self.read_main(target_block)?;
+                            usize::from(target_offset) < target_page.item_count()
+                        };
+                        if !in_range {
+                            report
+                                .problems
+                                .push(ChainProblem::ForwardPointerOutOfRange {
+                                    block,
+                                    offset,
+                                    target_block,
+                                    target_offset,
+                                });
+                            continue;
+                        }
+                        let target_id = if target_block == block {
+                            page.item_id(usize::from(target_offset))?
+                        } else {
+                            self.read_main(target_block)?
+                                .item_id(usize::from(target_offset))?
+                        };
+                        if target_id.is_unused() || target_id.flags() == LP_DEAD {
+                            report.problems.push(ChainProblem::ForwardPointerDead {
+                                block,
+                                offset,
+                                target_block,
+                                target_offset,
+                            });
+                            continue;
+                        }
+                        edges.insert(node, (target_block, target_offset));
+                        incoming.insert((target_block, target_offset));
+                    }
+                }
+            }
+        }
+
+        let mut visited: BTreeSet<(u32, u16)> = BTreeSet::new();
+        for &node in &nodes {
+            if incoming.contains(&node) {
+                continue;
+            }
+            report.tuple_chains += 1;
+            report.roots += 1;
+            let mut current = node;
+            let mut path = BTreeSet::new();
+            loop {
+                if !path.insert(current) {
+                    report.problems.push(ChainProblem::CtidCycle {
+                        block: current.0,
+                        offset: current.1,
+                    });
+                    break;
+                }
+                if !visited.insert(current) {
+                    report.problems.push(ChainProblem::MultipleRoots {
+                        block: current.0,
+                        offset: current.1,
+                    });
+                    break;
+                }
+                match edges.get(&current) {
+                    Some(&next) => current = next,
+                    None => break,
+                }
+            }
+        }
+        for &node in &nodes {
+            if visited.contains(&node) {
+                continue;
+            }
+            let mut current = node;
+            let mut path = BTreeSet::new();
+            loop {
+                if !path.insert(current) {
+                    report.problems.push(ChainProblem::CtidCycle {
+                        block: current.0,
+                        offset: current.1,
+                    });
+                    break;
+                }
+                if !visited.insert(current) {
+                    break;
+                }
+                match edges.get(&current) {
+                    Some(&next) => current = next,
+                    None => {
+                        report.problems.push(ChainProblem::DanglingChain {
+                            block: current.0,
+                            offset: current.1,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Vacuum pass: freezes old tuples, removes dead ones, prunes redirect
     /// chains, compacts pages, updates the visibility map and returns space to
     /// the free space map.
@@ -1365,8 +2002,9 @@ impl HeapTable {
                     }
                 }
 
-                // Collapse redirect chains and forget history entries that
-                // were just marked dead.
+                // Collapse each redirect chain onto its newest surviving
+                // version in one pass, relinking t_ctid pointers and dropping
+                // dead history versions.
                 for index in 0..count {
                     let id = page.item_id(index)?;
                     if id.flags() != LP_REDIRECT {
@@ -1375,76 +2013,45 @@ impl HeapTable {
                     let Some(chain) = redirect_chain(page, index)? else {
                         continue;
                     };
-                    let final_id = page.item_id(chain.final_index)?;
-                    if !final_id.is_unused() && final_id.flags() != LP_DEAD {
-                        let alive_history: Vec<usize> = chain
-                            .history
-                            .iter()
-                            .copied()
-                            .filter(|&saved| {
-                                page.item_id(saved)
-                                    .map(|id| !id.is_unused() && id.flags() != LP_DEAD)
-                                    .unwrap_or(false)
-                            })
-                            .collect();
-                        let mut survivors = alive_history.clone();
-                        survivors.push(chain.final_index);
-                        for pair in survivors.windows(2) {
-                            with_item_mut(page, pair[0], |bytes| {
-                                overwrite_ctid(
-                                    bytes,
-                                    block,
-                                    u16::try_from(pair[1]).map_err(|_| HeapError::TooLarge)?,
-                                )
-                            })?;
-                        }
-                        if let Some(&newest) = survivors.last() {
-                            with_item_mut(page, newest, |bytes| {
-                                overwrite_ctid(bytes, INVALID_CTID_BLOCK, 0)
-                            })?;
-                        }
-                        set_redirect(
-                            page,
-                            index,
-                            chain.final_index,
-                            alive_history.first().copied(),
-                        )?;
+                    let mut versions = chain.history.clone();
+                    versions.push(chain.final_index);
+                    let survivors: Vec<usize> = versions
+                        .into_iter()
+                        .filter(|&version| {
+                            page.item_id(version)
+                                .map(|id| id.flags() == LP_NORMAL)
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    if survivors.is_empty() {
                         continue;
                     }
-                    let mut history = None;
-                    for &saved in chain.history.iter().rev() {
-                        let saved_id = page.item_id(saved)?;
-                        if !saved_id.is_unused() && saved_id.flags() != LP_DEAD {
-                            history = Some(saved);
-                            break;
-                        }
+                    for pair in survivors.windows(2) {
+                        with_item_mut(page, pair[0], |bytes| {
+                            overwrite_ctid(
+                                bytes,
+                                block,
+                                u16::try_from(pair[1]).map_err(|_| HeapError::TooLarge)?,
+                            )
+                        })?;
                     }
-                    let target_offset = PAGE_HEADER_SIZE + chain.final_index * ItemId::SIZE;
-                    let needs_update = u16::try_from(target_offset)
-                        .map(|offset| offset != id.offset())
-                        .unwrap_or(true)
-                        || history.map_or(0, |saved| saved as u16 + 1) != id.length();
-                    if needs_update {
-                        set_redirect(page, index, chain.final_index, history)?;
-                    }
+                    let newest = *survivors.last().unwrap_or(&chain.final_index);
+                    with_item_mut(page, newest, |bytes| {
+                        overwrite_ctid(bytes, INVALID_CTID_BLOCK, 0)
+                    })?;
+                    let oldest = survivors[0];
+                    let history = if oldest == newest { None } else { Some(oldest) };
+                    set_redirect(page, index, newest, history)?;
                 }
 
-                let pruned = prune_page(page, |_| Ok(false))?;
+                let pruned = prune_page_preserving_indexes(page, |_| Ok(false))?;
                 stats.tuples_removed += removed + pruned.tuples_pruned;
                 stats.dead_item_ids_pruned += pruned.dead_items_removed + pruned.redirects_removed;
-                let mut redirects_left = (0..page.item_count()).any(|index| {
+                let redirects_left = (0..page.item_count()).any(|index| {
                     page.item_id(index)
                         .map(|id| id.flags() == LP_REDIRECT)
                         .unwrap_or(false)
                 });
-                if redirects_left {
-                    compact_page_preserving_indexes(page)?;
-                    redirects_left = (0..page.item_count()).any(|index| {
-                        page.item_id(index)
-                            .map(|id| id.flags() == LP_REDIRECT)
-                            .unwrap_or(false)
-                    });
-                }
                 let free = page.free_space();
                 let all_visible =
                     removed == 0 && pruned.dead_items_removed == 0 && pruned.redirects_removed == 0;
@@ -1468,6 +2075,77 @@ impl HeapTable {
         stats.horizon_advanced = false;
         lock(&self.toast).vacuum(&live_toast)?;
         lock(&self.vm).flush()?;
+        Ok(stats)
+    }
+
+    /// Freezes tuples below the plan's cutoff xid.
+    ///
+    /// Only relations listed in the plan are scanned. A tuple is frozen when
+    /// its `xmin` is older than `plan.cutoff_xid` and the commit log says that
+    /// transaction committed; aborted and in-progress tuples are skipped. The
+    /// callback receives the new `relfrozenxid`-style value once, after the
+    /// pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeapError`] when a page cannot be read or written, or when
+    /// the callback fails.
+    pub fn freeze(
+        &self,
+        plan: &FreezePlan,
+        relation: u32,
+        clog: &Clog,
+        callback: &mut dyn FnMut(TransactionId) -> Result<(), HeapError>,
+    ) -> Result<FreezeStats, HeapError> {
+        let mut stats = FreezeStats {
+            pages_scanned: 0,
+            tuples_scanned: 0,
+            tuples_frozen: 0,
+            tuples_skipped: 0,
+            new_relfrozenxid: plan.cutoff_xid,
+        };
+        if !plan.needs_freeze(relation) {
+            callback(plan.cutoff_xid)?;
+            return Ok(stats);
+        }
+        let mut oldest_remaining: Option<TransactionId> = None;
+        for block in 0..self.nblocks() {
+            stats.pages_scanned += 1;
+            self.modify_main(block, |page| {
+                page.validate()?;
+                for index in 0..page.item_count() {
+                    let id = page.item_id(index)?;
+                    if id.is_unused() || id.flags() == LP_REDIRECT {
+                        continue;
+                    }
+                    stats.tuples_scanned += 1;
+                    let mut header = decode_header(page.get_item(index)?)?;
+                    if header.is_frozen() {
+                        continue;
+                    }
+                    let xmin = header.xmin();
+                    if xmin.is_older_than(plan.cutoff_xid)
+                        && clog.get_status(xmin) == TransactionStatus::Committed
+                    {
+                        header.mark_frozen();
+                        with_item_mut(page, index, |bytes| overwrite_header(bytes, &header))?;
+                        stats.tuples_frozen += 1;
+                    } else {
+                        stats.tuples_skipped += 1;
+                        if oldest_remaining.is_none_or(|oldest| xmin.is_older_than(oldest)) {
+                            oldest_remaining = Some(xmin);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let new_relfrozenxid = match oldest_remaining {
+            Some(oldest) if oldest.is_older_than(plan.cutoff_xid) => oldest,
+            _ => plan.cutoff_xid,
+        };
+        callback(new_relfrozenxid)?;
+        stats.new_relfrozenxid = new_relfrozenxid;
         Ok(stats)
     }
 
@@ -1508,6 +2186,22 @@ impl HeapTable {
                 .map(|column| column.finish(row_count))
                 .collect(),
         })
+    }
+
+    /// Applies a full-page image during recovery, writing it through the
+    /// compression-aware page store.
+    pub(crate) fn apply_page_image(&self, block: u32, bytes: &[u8]) -> Result<(), HeapError> {
+        self.ensure_block(block)?;
+        let page = Page::from_bytes(bytes)?;
+        self.main.write(block, &page)?;
+        lock(&self.fsm).set(block, to_u16(page.free_space()));
+        let mut vm = lock(&self.vm);
+        if page.flags() & PAGE_FLAG_ALL_VISIBLE != 0 {
+            vm.set_visible(block);
+        } else {
+            vm.clear(block);
+        }
+        Ok(())
     }
 
     /// Applies one heap WAL record during recovery.
@@ -1593,12 +2287,10 @@ impl HeapTable {
     }
 
     fn notify_index(&self, callback: impl FnOnce(&mut dyn IndexMaintenance)) {
-        let mut maintenance = { lock(&self.index).take() };
-        let Some(entry) = maintenance.as_mut() else {
-            return;
-        };
-        callback(&mut **entry);
-        *lock(&self.index) = maintenance;
+        let mut maintenance = lock(&self.index);
+        if let Some(entry) = maintenance.as_mut() {
+            callback(&mut **entry);
+        }
     }
 
     fn log_heap_record(&self, record: &HeapRecord) -> Result<Option<Lsn>, HeapError> {
@@ -1628,6 +2320,37 @@ impl HeapTable {
         writer.append(xid.as_u32(), PAGE_IMAGE_RMID, 0, &image.encode())?;
         writer.flush()?;
         Ok(())
+    }
+
+    fn mark_dead_candidates(
+        &self,
+        block: u32,
+        candidates: &[(usize, Vec<u8>, u8)],
+    ) -> Result<(u64, u64), HeapError> {
+        self.modify_main(block, |page| {
+            let mut marked = 0u64;
+            let mut hinted = 0u64;
+            for (index, fingerprint, hints) in candidates {
+                let index = *index;
+                if index >= page.item_count() {
+                    continue;
+                }
+                let id = page.item_id(index)?;
+                if id.flags() != LP_NORMAL || page.get_item(index)? != fingerprint.as_slice() {
+                    continue;
+                }
+                with_item_mut(page, index, |bytes| set_hint_bits(bytes, *hints))?;
+                let id = page.item_id(index)?;
+                set_item_id(
+                    page,
+                    index,
+                    ItemId::encode(id.offset(), id.length(), LP_DEAD)?,
+                )?;
+                marked += 1;
+                hinted += u64::from(hints.count_ones());
+            }
+            Ok((marked, hinted))
+        })
     }
 
     fn version_chain(
@@ -1854,6 +2577,32 @@ pub fn render_space_report(
     out
 }
 
+fn safe_to_prune(header: &HeapTupleHeader, snapshot: &Snapshot, clog: &Clog) -> bool {
+    if clog.get_status(header.xmin()) == TransactionStatus::Aborted {
+        return true;
+    }
+    header.has_xmax()
+        && clog.get_status(header.xmax()) == TransactionStatus::Committed
+        && header.xmax().is_older_than(snapshot.xmin())
+}
+
+fn hint_bits_for(header: &HeapTupleHeader, clog: &Clog) -> u8 {
+    let mut bits = 0;
+    match clog.get_status(header.xmin()) {
+        TransactionStatus::Committed => bits |= HINT_XMIN_COMMITTED,
+        TransactionStatus::Aborted => bits |= HINT_XMIN_ABORTED,
+        _ => {}
+    }
+    if header.has_xmax() {
+        match clog.get_status(header.xmax()) {
+            TransactionStatus::Committed => bits |= HINT_XMAX_COMMITTED,
+            TransactionStatus::Aborted => bits |= HINT_XMAX_ABORTED,
+            _ => {}
+        }
+    }
+    bits
+}
+
 fn project(values: &[Datum], projection: &[usize]) -> Result<Vec<Datum>, HeapError> {
     projection
         .iter()
@@ -1942,18 +2691,20 @@ impl ColumnAccumulator {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeapStats, HeapTable, IndexStats, IndexStatsSource, MCV_LIMIT, RelationSizes, ScanOptions,
-        Tid, compare_datums, render_space_report,
+        ChainProblem, HeapStats, HeapTable, IndexHandle, IndexMaintenance, IndexSet, IndexStats,
+        IndexStatsSource, MCV_LIMIT, RelationSizes, ScanOptions, Tid, compare_datums,
+        render_space_report,
     };
     use crate::error::HeapError;
     use crate::page::redirect_chain;
     use crate::test_support::TempDir;
     use crate::toast::ToastStats;
     use rusty_mvcc::{
-        Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
+        Clog, CommandId, FreezeHorizon, FreezePlan, HeapTupleHeader, MultiXactId,
+        RelationFrozenXid, Snapshot, TransactionId, TransactionStatus,
     };
     use rusty_storage::{
-        ItemId, LP_NORMAL, LP_REDIRECT, MAX_ITEM_SIZE, PAGE_SIZE, Page, RelationFile,
+        ItemId, LP_DEAD, LP_NORMAL, LP_REDIRECT, MAX_ITEM_SIZE, PAGE_SIZE, Page, RelationFile,
     };
     use rusty_types::Datum;
     use rusty_types::datetime::{Date, Interval, Time, Timestamp};
@@ -1987,7 +2738,7 @@ mod tests {
     }
 
     fn clog_with(entries: &[(u32, TransactionStatus)]) -> Clog {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         for &(raw, status) in entries {
             clog.set_status(xid(raw), status).unwrap();
         }
@@ -2503,6 +3254,7 @@ mod tests {
         let options = ScanOptions {
             projection: Some(&[1]),
             filter: Some(&filter),
+            ..ScanOptions::default()
         };
         let rows = table
             .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
@@ -2528,6 +3280,7 @@ mod tests {
         let options = ScanOptions {
             projection: Some(&[3]),
             filter: None,
+            ..ScanOptions::default()
         };
         assert!(matches!(
             table.scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options),
@@ -2713,7 +3466,7 @@ mod tests {
     }
 
     fn committed_clog(xids: impl IntoIterator<Item = u32>) -> Clog {
-        let mut clog = Clog::in_memory();
+        let clog = Clog::in_memory();
         for raw in xids {
             clog.set_status(xid(raw), TransactionStatus::Committed)
                 .unwrap();
@@ -4300,5 +5053,1160 @@ average item size        32.00
 btree fill factor        70.00
 ";
         assert_eq!(report, expected);
+    }
+
+    #[derive(Clone, Default)]
+    struct MockIndex {
+        entries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<Tid>>>>,
+        owners: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Tid, String>>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MockIndex {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn entries(&self) -> std::collections::BTreeMap<String, Vec<Tid>> {
+            self.entries.lock().unwrap().clone()
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl IndexHandle for MockIndex {
+        fn on_insert(&mut self, tid: Tid, values: &[Datum]) {
+            let key = values.first().map(ToString::to_string).unwrap_or_default();
+            let mut entries = self.entries.lock().unwrap();
+            let list = entries.entry(key.clone()).or_default();
+            if !list.contains(&tid) {
+                list.push(tid);
+            }
+            drop(entries);
+            self.owners.lock().unwrap().insert(tid, key);
+            self.record(format!("insert {tid}"));
+        }
+
+        fn on_delete(&mut self, tid: Tid) {
+            if let Some(key) = self.owners.lock().unwrap().remove(&tid) {
+                let mut entries = self.entries.lock().unwrap();
+                if let Some(list) = entries.get_mut(&key) {
+                    list.retain(|entry| *entry != tid);
+                    if list.is_empty() {
+                        entries.remove(&key);
+                    }
+                }
+            }
+            self.record(format!("delete {tid}"));
+        }
+
+        fn on_update(&mut self, old: Tid, new: Tid, updated_columns: &[usize], hot: bool) {
+            let key = self.owners.lock().unwrap().remove(&old);
+            if let Some(key) = key {
+                {
+                    let mut entries = self.entries.lock().unwrap();
+                    if let Some(list) = entries.get_mut(&key) {
+                        list.retain(|entry| *entry != old);
+                    }
+                    entries.entry(key.clone()).or_default().push(new);
+                }
+                self.owners.lock().unwrap().insert(new, key);
+            }
+            self.record(format!(
+                "update {old}->{new} hot={hot} columns={updated_columns:?}"
+            ));
+        }
+    }
+
+    #[test]
+    fn index_set_dispatches_to_every_handle() {
+        let first = MockIndex::new();
+        let second = MockIndex::new();
+        let mut set =
+            IndexSet::with_handles(vec![Box::new(first.clone()), Box::new(second.clone())]);
+        assert_eq!(set.len(), 2);
+        assert!(!set.is_empty());
+        let tid = Tid::new(0, 1);
+        set.on_insert(tid, &[Datum::Int4(7)]);
+        set.on_update(tid, Tid::new(0, 2), &[0], true);
+        set.on_delete(Tid::new(0, 2));
+        for index in [&first, &second] {
+            assert_eq!(index.calls().len(), 3);
+            assert!(index.entries().is_empty());
+        }
+        assert_eq!(first.calls()[0], "insert (0, 1)");
+    }
+
+    #[test]
+    fn index_set_receives_heap_insert_update_and_delete() {
+        let dir = TempDir::new("heap_index_set");
+        let mut table = table(&dir);
+        let mock = MockIndex::new();
+        table.set_index_maintenance(Some(Box::new(IndexSet::with_handles(vec![Box::new(
+            mock.clone(),
+        )]))));
+        let mut clog = Clog::in_memory();
+        let tid = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Int4(1), Datum::Text("before".into())],
+        );
+        let new = table
+            .update(
+                tid,
+                xid(20),
+                cid(1),
+                &[Datum::Int4(1), Datum::Text("after".into())],
+            )
+            .unwrap();
+        table.delete(new, xid(30), cid(2)).unwrap();
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].starts_with("insert"));
+        assert!(calls[1].contains("hot=true"), "{calls:?}");
+        assert!(calls[2].starts_with("delete"));
+        assert!(mock.entries().is_empty());
+    }
+
+    #[test]
+    fn validate_chains_accepts_a_hot_chain() {
+        let dir = TempDir::new("heap_chain_valid");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let first = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        table
+            .update(first, xid(30), cid(2), &[Datum::Int4(3)])
+            .unwrap();
+        let report = table.validate_chains().unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        assert!(report.redirect_chains >= 1);
+        assert!(report.versions >= 3);
+    }
+
+    #[test]
+    fn validate_chains_detects_a_forward_pointer_to_dead() {
+        let dir = TempDir::new("heap_chain_dead");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        let mut page = table.main.read(0).unwrap();
+        crate::page::with_item_mut(&mut page, 0, |bytes| {
+            crate::tuple::overwrite_ctid(bytes, 0, 1)
+        })
+        .unwrap();
+        page.delete_item(1).unwrap();
+        table.main.write(0, &page).unwrap();
+        let report = table.validate_chains().unwrap();
+        assert!(!report.is_valid());
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, ChainProblem::ForwardPointerDead { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_chains_detects_a_ctid_cycle() {
+        let dir = TempDir::new("heap_chain_cycle");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        let mut page = table.main.read(0).unwrap();
+        crate::page::with_item_mut(&mut page, 0, |bytes| {
+            crate::tuple::overwrite_ctid(bytes, 0, 1)
+        })
+        .unwrap();
+        crate::page::with_item_mut(&mut page, 1, |bytes| {
+            crate::tuple::overwrite_ctid(bytes, 0, 0)
+        })
+        .unwrap();
+        table.main.write(0, &page).unwrap();
+        let report = table.validate_chains().unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, ChainProblem::CtidCycle { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_chains_detects_a_redirect_to_dead() {
+        let dir = TempDir::new("heap_chain_redirect_dead");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        let mut page = table.main.read(0).unwrap();
+        crate::page::set_redirect(&mut page, 0, 1, None).unwrap();
+        page.delete_item(1).unwrap();
+        table.main.write(0, &page).unwrap();
+        let report = table.validate_chains().unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, ChainProblem::RedirectTargetDead { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_chains_detects_multiple_roots() {
+        let dir = TempDir::new("heap_chain_roots");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        insert(&mut table, &mut clog, 12, &[Datum::Int4(3)]);
+        let mut page = table.main.read(0).unwrap();
+        for index in 0..2 {
+            crate::page::with_item_mut(&mut page, index, |bytes| {
+                crate::tuple::overwrite_ctid(bytes, 0, 2)
+            })
+            .unwrap();
+        }
+        table.main.write(0, &page).unwrap();
+        let report = table.validate_chains().unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, ChainProblem::MultipleRoots { .. }))
+        );
+    }
+
+    #[test]
+    fn vacuum_retargets_a_redirect_to_surviving_history() {
+        let dir = TempDir::new("heap_vacuum_retarget");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let new = table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let mut page = table.main.read(0).unwrap();
+        let id = page.item_id(usize::from(new.offset())).unwrap();
+        crate::page::set_item_id(
+            &mut page,
+            usize::from(new.offset()),
+            ItemId::encode(id.offset(), id.length(), LP_DEAD).unwrap(),
+        )
+        .unwrap();
+        table.main.write(0, &page).unwrap();
+
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(5)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let page = table.main.read(0).unwrap();
+        let chain = redirect_chain(&page, usize::from(root.offset()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            chain.final_index, 1,
+            "redirect points at the surviving history"
+        );
+        assert!(chain.history.is_empty());
+        let row = table
+            .fetch_visible(
+                root,
+                &snapshot(5, 100, &[20], 0),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.values, vec![Datum::Int4(1)]);
+    }
+
+    #[test]
+    fn compressed_page_images_replay_through_the_compression_path() {
+        use crate::store::PageCompression;
+        let dir = TempDir::new("heap_compressed_page_images");
+        let wal_dir = dir.join("wal");
+        let mut table = HeapTable::create(dir.join("heap")).unwrap();
+        table.set_page_compression(PageCompression::Lz4);
+        table.enable_wal(&wal_dir).unwrap();
+        let mut clog = Clog::in_memory();
+        let first = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("image ".repeat(200))],
+        );
+        let second = table
+            .update(
+                first,
+                xid(20),
+                cid(1),
+                &[Datum::Text("image updated ".repeat(200))],
+            )
+            .unwrap();
+        table.delete(second, xid(30), cid(2)).unwrap();
+        let original = all_pages(&table);
+        drop(table);
+
+        let replay = std::sync::Arc::new(HeapTable::create(dir.join("replay")).unwrap());
+        replay.set_page_compression(PageCompression::Lz4);
+        let mut redo = crate::wal::HeapPageImageRedo::new(std::sync::Arc::clone(&replay));
+        let mut reader = WalReader::open(
+            &wal_dir,
+            TimelineId::FIRST,
+            rusty_wal::DEFAULT_SEGMENT_SIZE,
+            Lsn::ZERO,
+        )
+        .unwrap();
+        let mut images = 0;
+        use rusty_wal::ResourceManager;
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.rmid == PAGE_IMAGE_RMID {
+                redo.redo(&record).unwrap();
+                images += 1;
+            }
+        }
+        assert!(images > 0);
+        assert_eq!(all_pages(&replay), original);
+    }
+
+    #[test]
+    fn page_image_redo_is_idempotent() {
+        let dir = TempDir::new("heap_page_image_idempotent");
+        let mut table = HeapTable::create(dir.join("heap")).unwrap();
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let image = table.main.read(0).unwrap();
+        let replay = HeapTable::create(dir.join("replay")).unwrap();
+        replay.apply_page_image(0, image.as_bytes()).unwrap();
+        let once = all_pages(&replay);
+        replay.apply_page_image(0, image.as_bytes()).unwrap();
+        assert_eq!(all_pages(&replay), once);
+    }
+
+    #[test]
+    fn concurrent_dml_with_vacuum_keeps_index_entries_resolvable() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let dir = TempDir::new("heap_concurrent_vacuum_index");
+        let table = Arc::new(table(&dir));
+        let mock = MockIndex::new();
+        table.set_index_maintenance(Some(Box::new(IndexSet::with_handles(vec![Box::new(
+            mock.clone(),
+        )]))));
+        let live = Arc::new(Mutex::new(Vec::<Tid>::new()));
+        let next_xid = Arc::new(AtomicU32::new(1000));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for thread in 0..8u32 {
+            let table = Arc::clone(&table);
+            let live = Arc::clone(&live);
+            let next_xid = Arc::clone(&next_xid);
+            workers.push(std::thread::spawn(move || {
+                let clog = committed_clog(1000..2000);
+                for step in 0..30u32 {
+                    let raw = next_xid.fetch_add(1, Ordering::SeqCst);
+                    let action = if step % 3 == 2 && live.lock().unwrap().len() > 4 {
+                        2
+                    } else if step % 3 == 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    let popped = if action == 0 {
+                        None
+                    } else {
+                        live.lock().unwrap().pop()
+                    };
+                    match (action, popped) {
+                        (0, _) | (_, None) => {
+                            let tid = table
+                                .insert(
+                                    HeapTupleHeader::new(xid(raw), cid(step)),
+                                    &[
+                                        Datum::Int4((thread * 1000 + step) as i32),
+                                        Datum::Text(format!("t{thread}-{step}")),
+                                    ],
+                                )
+                                .unwrap();
+                            live.lock().unwrap().push(tid);
+                        }
+                        (1, Some(tid)) => {
+                            let row = table
+                                .fetch_visible(
+                                    tid,
+                                    &visible_snapshot(),
+                                    &clog,
+                                    TransactionId::INVALID,
+                                )
+                                .unwrap()
+                                .unwrap();
+                            let key = match &row.values[0] {
+                                Datum::Int4(value) => *value,
+                                other => panic!("unexpected {other:?}"),
+                            };
+                            let new = table
+                                .update(
+                                    tid,
+                                    xid(raw),
+                                    cid(step),
+                                    &[Datum::Int4(key), Datum::Text("updated".into())],
+                                )
+                                .unwrap();
+                            live.lock().unwrap().push(new);
+                        }
+                        (_, Some(tid)) => {
+                            table.delete(tid, xid(raw), cid(step)).unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+        let vacuum = {
+            let table = Arc::clone(&table);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let clog = committed_clog(1000..2000);
+                let horizon = FreezeHorizon::new(xid(9000), xid(8500));
+                while !done.load(Ordering::Relaxed) {
+                    table
+                        .vacuum(&horizon, &clog, TransactionId::INVALID)
+                        .unwrap();
+                    std::thread::yield_now();
+                }
+            })
+        };
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        vacuum.join().unwrap();
+
+        let clog = committed_clog(1000..2000);
+        let entries = mock.entries();
+        assert!(!entries.is_empty(), "the index saw no inserts");
+        for (key, tids) in entries {
+            for tid in tids {
+                let row = table
+                    .fetch_visible(tid, &visible_snapshot(), &clog, TransactionId::INVALID)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("index entry {key} -> {tid} does not resolve"));
+                assert_eq!(row.values[0].to_string(), key);
+            }
+        }
+        assert!(
+            table
+                .validate_chains()
+                .unwrap()
+                .problems
+                .iter()
+                .all(|problem| !matches!(problem, ChainProblem::RedirectCycle { .. }))
+        );
+    }
+
+    #[test]
+    fn scan_marks_safely_dead_tuple_and_sets_hints() {
+        let dir = TempDir::new("heap_scan_prune");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table.delete(tid, xid(20), cid(1)).unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let (rows, counters) = table
+            .scan_with_counters(
+                &snapshot(25, 100, &[], 0),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(counters.tuples_scanned, 1);
+        assert_eq!(counters.dead_marked, 1);
+        assert!(counters.hint_bits_set >= 2);
+        let page = table.main.read(0).unwrap();
+        assert_eq!(
+            page.item_id(usize::from(tid.offset())).unwrap().flags(),
+            LP_DEAD
+        );
+        let bits =
+            crate::tuple::hint_bits(page.get_item(usize::from(tid.offset())).unwrap()).unwrap();
+        assert_ne!(bits & crate::tuple::HINT_XMIN_COMMITTED, 0);
+        assert_ne!(bits & crate::tuple::HINT_XMAX_COMMITTED, 0);
+    }
+
+    #[test]
+    fn scan_keeps_live_tuples_untouched() {
+        let dir = TempDir::new("heap_scan_live");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let (rows, counters) = table
+            .scan_with_counters(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(counters.tuples_scanned, 1);
+        assert_eq!(counters.dead_marked, 0);
+        let page = table.main.read(0).unwrap();
+        assert_eq!(
+            page.item_id(usize::from(tid.offset())).unwrap().flags(),
+            LP_NORMAL
+        );
+    }
+
+    #[test]
+    fn scan_does_not_prune_when_an_older_snapshot_may_need_the_tuple() {
+        let dir = TempDir::new("heap_scan_unsafe");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table.delete(tid, xid(20), cid(1)).unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        let (_, counters) = table
+            .scan_with_counters(
+                &snapshot(15, 100, &[], 0),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(counters.dead_marked, 0);
+        let page = table.main.read(0).unwrap();
+        assert_eq!(
+            page.item_id(usize::from(tid.offset())).unwrap().flags(),
+            LP_NORMAL
+        );
+    }
+
+    #[test]
+    fn scan_prunes_an_aborted_insert() {
+        let dir = TempDir::new("heap_scan_aborted");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let tid = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        clog.set_status(xid(10), TransactionStatus::Aborted)
+            .unwrap();
+        let (_, counters) = table
+            .scan_with_counters(
+                &snapshot(5, 100, &[], 0),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(counters.dead_marked, 1);
+        let page = table.main.read(0).unwrap();
+        let bits =
+            crate::tuple::hint_bits(page.get_item(usize::from(tid.offset())).unwrap()).unwrap();
+        assert_ne!(bits & crate::tuple::HINT_XMIN_ABORTED, 0);
+    }
+
+    fn freeze_plan() -> FreezePlan {
+        FreezePlan::compute_from(
+            xid(200),
+            &[RelationFrozenXid::new(1, xid(120), MultiXactId::INVALID)],
+            50,
+            100,
+        )
+    }
+
+    #[test]
+    fn freeze_plan_freezes_tuples_below_the_cutoff() {
+        let dir = TempDir::new("heap_freeze_plan");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 160, &[Datum::Int4(2)]);
+        let plan = freeze_plan();
+        assert!(!plan.aggressive);
+        assert_eq!(plan.cutoff_xid, xid(150));
+        let mut reported = Vec::new();
+        let stats = table
+            .freeze(&plan, 1, &clog, &mut |value| {
+                reported.push(value);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.tuples_frozen, 1);
+        assert_eq!(stats.tuples_skipped, 1);
+        assert_eq!(stats.new_relfrozenxid, xid(150));
+        assert_eq!(reported, vec![xid(150)]);
+        let page = table.main.read(0).unwrap();
+        assert!(
+            crate::tuple::decode_header(page.get_item(0).unwrap())
+                .unwrap()
+                .is_frozen()
+        );
+        assert!(
+            !crate::tuple::decode_header(page.get_item(1).unwrap())
+                .unwrap()
+                .is_frozen()
+        );
+    }
+
+    #[test]
+    fn freeze_plan_is_idempotent() {
+        let dir = TempDir::new("heap_freeze_idempotent");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let plan = freeze_plan();
+        let first = table.freeze(&plan, 1, &clog, &mut |_| Ok(())).unwrap();
+        let second = table.freeze(&plan, 1, &clog, &mut |_| Ok(())).unwrap();
+        assert_eq!(first.tuples_frozen, 1);
+        assert_eq!(second.tuples_frozen, 0);
+        assert_eq!(first.new_relfrozenxid, second.new_relfrozenxid);
+    }
+
+    #[test]
+    fn freeze_skips_aborted_and_in_progress_tuples() {
+        let dir = TempDir::new("heap_freeze_skip");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        clog.set_status(xid(10), TransactionStatus::Aborted)
+            .unwrap();
+        clog.set_status(xid(11), TransactionStatus::InProgress)
+            .unwrap();
+        let stats = table
+            .freeze(&freeze_plan(), 1, &clog, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(stats.tuples_frozen, 0);
+        assert_eq!(stats.tuples_skipped, 2);
+    }
+
+    #[test]
+    fn freeze_skips_relations_not_in_the_plan() {
+        let dir = TempDir::new("heap_freeze_relation");
+        let table = table(&dir);
+        let clog = Clog::in_memory();
+        let mut reported = Vec::new();
+        let stats = table
+            .freeze(&freeze_plan(), 2, &clog, &mut |value| {
+                reported.push(value);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.pages_scanned, 0);
+        assert_eq!(reported, vec![freeze_plan().cutoff_xid]);
+    }
+
+    #[test]
+    fn freeze_callback_errors_are_reported() {
+        let dir = TempDir::new("heap_freeze_callback");
+        let table = table(&dir);
+        let clog = Clog::in_memory();
+        assert!(matches!(
+            table.freeze(&freeze_plan(), 1, &clog, &mut |_| Err(HeapError::Corrupt(
+                "callback failed".into()
+            ))),
+            Err(HeapError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn heap_page_items_reports_a_golden_row() {
+        let dir = TempDir::new("heap_page_items");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        insert(&mut table, &mut clog, 11, &[Datum::Int4(2)]);
+        let items = table.heap_page_items(0).unwrap();
+        assert_eq!(items.len(), 2);
+        let golden: Vec<(u16, u8, u32, u32, u32)> = items
+            .iter()
+            .map(|item| (item.offset, item.flags, item.xmin, item.xmax, item.cid))
+            .collect();
+        assert_eq!(
+            golden,
+            vec![(0, LP_NORMAL, 10, 0, 0), (1, LP_NORMAL, 11, 0, 0)]
+        );
+        assert!(items.iter().all(|item| item.length > 0));
+    }
+
+    #[test]
+    fn heap_page_items_reports_redirect_fields() {
+        let dir = TempDir::new("heap_page_items_redirect");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        let root = insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        table
+            .update(root, xid(20), cid(1), &[Datum::Int4(2)])
+            .unwrap();
+        let items = table.heap_page_items(0).unwrap();
+        assert_eq!(items[0].flags, LP_REDIRECT);
+        assert_eq!(items[0].length, 0);
+        assert_eq!(items[0].xmin, 0);
+        let history = items
+            .iter()
+            .find(|item| item.flags == LP_NORMAL && item.xmin == 10)
+            .unwrap();
+        assert_eq!(history.xmax, 20);
+        assert_eq!(history.cid, 1);
+        let newest = items
+            .iter()
+            .find(|item| item.flags == LP_NORMAL && item.xmin == 20)
+            .unwrap();
+        assert_eq!(newest.xmax, 0);
+    }
+
+    #[test]
+    fn attribute_checksums_roundtrip() {
+        let dir = TempDir::new("heap_attribute_checksums");
+        let mut table = table(&dir);
+        assert!(!table.attribute_checksums());
+        table.set_attribute_checksums(true);
+        assert!(table.attribute_checksums());
+        let mut clog = Clog::in_memory();
+        let values = vec![Datum::Int4(7), Datum::Text("checksummed".into())];
+        insert(&mut table, &mut clog, 10, &values);
+        let page = table.main.read(0).unwrap();
+        let flags = crate::tuple::tuple_flags(page.get_item(0).unwrap()).unwrap();
+        assert_ne!(flags & crate::tuple::TUPLE_FLAG_ATTRIBUTE_CHECKSUMS, 0);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows[0].values, values);
+    }
+
+    #[test]
+    fn attribute_checksum_corruption_is_detected() {
+        let dir = TempDir::new("heap_attribute_corrupt");
+        let mut table = table(&dir);
+        table.set_attribute_checksums(true);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1234)]);
+        let mut page = table.main.read(0).unwrap();
+        crate::page::with_item_mut(&mut page, 0, |bytes| {
+            let values_start = (crate::tuple::TUPLE_HEADER_SIZE + 1 + 8).div_ceil(8) * 8;
+            bytes[values_start] ^= 0xFF;
+            Ok(())
+        })
+        .unwrap();
+        table.main.write(0, &page).unwrap();
+        let err = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap_err();
+        assert!(matches!(err, HeapError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("checksum"), "{err}");
+    }
+
+    fn multi_page_table(dir: &TempDir) -> (HeapTable, Clog) {
+        let mut table = table(dir);
+        let mut clog = Clog::in_memory();
+        for index in 0..600u32 {
+            insert(
+                &mut table,
+                &mut clog,
+                10 + index,
+                &[Datum::Int4(index as i32), Datum::Text("row".into())],
+            );
+        }
+        (table, clog)
+    }
+
+    fn unique_blocks(rows: &[super::ScanTuple]) -> std::collections::BTreeSet<u32> {
+        rows.iter().map(|row| row.tid.block()).collect()
+    }
+
+    #[test]
+    fn synchronized_scan_wraps_and_covers_every_row() {
+        let dir = TempDir::new("heap_sync_scan");
+        let (table, clog) = multi_page_table(&dir);
+        assert!(table.nblocks() > 2);
+        let options = ScanOptions {
+            synchronize_seqscans: true,
+            ..ScanOptions::default()
+        };
+        let first = table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        assert_eq!(first.len(), 600);
+        assert_eq!(unique_blocks(&first).len(), table.nblocks() as usize);
+        let start = table.sync_scan_position();
+        assert_ne!(start, 0);
+        let second = table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        assert_eq!(second.len(), 600);
+        assert_eq!(
+            second[0].tid.block(),
+            start,
+            "the second scan starts near the first"
+        );
+        assert_eq!(unique_blocks(&second).len(), table.nblocks() as usize);
+        let tids: std::collections::HashSet<_> = second.iter().map(|row| row.tid).collect();
+        assert_eq!(tids.len(), second.len(), "no duplicate tids within a scan");
+    }
+
+    #[test]
+    fn synchronized_scan_toggle_off_starts_at_block_zero() {
+        let dir = TempDir::new("heap_sync_scan_off");
+        let (table, clog) = multi_page_table(&dir);
+        let on = ScanOptions {
+            synchronize_seqscans: true,
+            ..ScanOptions::default()
+        };
+        table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &on)
+            .unwrap();
+        let position = table.sync_scan_position();
+        assert_ne!(position, 0);
+        let off = ScanOptions::default();
+        let rows = table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &off)
+            .unwrap();
+        assert_eq!(rows.len(), 600);
+        assert_eq!(rows[0].tid.block(), 0);
+        assert_eq!(
+            table.sync_scan_position(),
+            position,
+            "the registry is untouched"
+        );
+    }
+
+    #[test]
+    fn two_concurrent_synchronized_scanners_see_every_row() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_sync_scan_threads");
+        let (table, clog) = multi_page_table(&dir);
+        let table = Arc::new(table);
+        let options = ScanOptions {
+            synchronize_seqscans: true,
+            ..ScanOptions::default()
+        };
+        let results = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let table = Arc::clone(&table);
+                let clog = &clog;
+                let options = &options;
+                handles.push(scope.spawn(move || {
+                    table
+                        .scan_with(&visible_snapshot(), clog, TransactionId::INVALID, options)
+                        .unwrap()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for rows in results {
+            assert_eq!(rows.len(), 600);
+            let tids: std::collections::HashSet<_> = rows.iter().map(|row| row.tid).collect();
+            assert_eq!(tids.len(), 600);
+        }
+    }
+
+    #[test]
+    fn prefetch_requests_load_following_blocks() {
+        let dir = TempDir::new("heap_prefetch");
+        let (table, clog) = multi_page_table(&dir);
+        assert!(table.nblocks() >= 4);
+        let options = ScanOptions {
+            prefetch_depth: 3,
+            ..ScanOptions::default()
+        };
+        let (rows, counters) = table
+            .scan_with_counters(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        assert_eq!(rows.len(), 600);
+        assert!(
+            table.main.prefetch_stats().loaded >= 3,
+            "following blocks were loaded: {:?}",
+            table.main.prefetch_stats()
+        );
+        assert_eq!(counters.prefetch_hits, table.main.prefetch_stats().hits);
+    }
+
+    #[test]
+    fn prefetch_toggle_off_records_nothing() {
+        let dir = TempDir::new("heap_prefetch_off");
+        let (table, clog) = multi_page_table(&dir);
+        let (rows, counters) = table
+            .scan_with_counters(
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 600);
+        assert_eq!(counters.prefetch_hits, 0);
+        assert_eq!(table.main.prefetch_stats(), Default::default());
+    }
+
+    #[test]
+    fn scan_pin_high_water_mark_is_bounded() {
+        let dir = TempDir::new("heap_scan_pins");
+        let (table, clog) = multi_page_table(&dir);
+        table.main.reset_max_pins();
+        let options = ScanOptions {
+            prefetch_depth: 4,
+            ..ScanOptions::default()
+        };
+        table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        assert!(
+            table.main.max_pins() <= 1,
+            "max pins {}",
+            table.main.max_pins()
+        );
+        assert_eq!(table.main.current_pins(), 0);
+    }
+
+    #[test]
+    fn parallel_scan_equals_serial_as_a_multiset() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_parallel_multiset");
+        let (table, clog) = multi_page_table(&dir);
+        let options = ScanOptions {
+            prefetch_depth: 2,
+            ..ScanOptions::default()
+        };
+        let serial = table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        let table = Arc::new(table);
+        let mut parallel = table
+            .scan_parallel(
+                4,
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &options,
+                false,
+            )
+            .unwrap();
+        let mut serial = serial;
+        let key = |rows: &mut Vec<super::ScanTuple>| {
+            rows.sort_by_key(|row| (row.tid.block(), row.tid.offset()));
+        };
+        key(&mut serial);
+        key(&mut parallel);
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn parallel_scan_equals_serial_when_ordered() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_parallel_ordered");
+        let (table, clog) = multi_page_table(&dir);
+        let serial = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        let table = Arc::new(table);
+        let parallel = table
+            .scan_parallel(
+                5,
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn parallel_scan_handles_more_workers_than_blocks() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_parallel_workers");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let serial = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        let table = Arc::new(table);
+        let parallel = table
+            .scan_parallel(
+                16,
+                &visible_snapshot(),
+                &clog,
+                TransactionId::INVALID,
+                &ScanOptions::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn parallel_scan_of_an_empty_relation_is_empty() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_parallel_empty");
+        let table = Arc::new(table(&dir));
+        let clog = Clog::in_memory();
+        assert!(
+            table
+                .scan_parallel(
+                    4,
+                    &visible_snapshot(),
+                    &clog,
+                    TransactionId::INVALID,
+                    &ScanOptions::default(),
+                    true,
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn synchronized_scan_of_an_empty_relation_is_empty() {
+        let dir = TempDir::new("heap_sync_empty");
+        let table = table(&dir);
+        let clog = Clog::in_memory();
+        let options = ScanOptions {
+            synchronize_seqscans: true,
+            ..ScanOptions::default()
+        };
+        assert!(
+            table
+                .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(table.sync_scan_position(), 0);
+    }
+
+    #[test]
+    fn prefetch_depth_past_the_end_is_harmless() {
+        let dir = TempDir::new("heap_prefetch_end");
+        let mut table = table(&dir);
+        let mut clog = Clog::in_memory();
+        insert(&mut table, &mut clog, 10, &[Datum::Int4(1)]);
+        let options = ScanOptions {
+            prefetch_depth: 100,
+            ..ScanOptions::default()
+        };
+        let rows = table
+            .scan_with(&visible_snapshot(), &clog, TransactionId::INVALID, &options)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn toast_btree_entries_are_removed_after_vacuum() {
+        let dir = TempDir::new("heap_toast_btree_vacuum");
+        let mut table = table(&dir);
+        table.set_toast_threshold(32);
+        let mut clog = Clog::in_memory();
+        let tid = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("btree vacuum ".repeat(500))],
+        );
+        table.delete(tid, xid(20), cid(1)).unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let toast = toast_lock(&table);
+        assert_eq!(toast.index_len(), 0);
+        assert!(toast.check_index().unwrap().is_ok());
+    }
+
+    #[test]
+    fn toast_btree_entries_are_removed_after_update() {
+        let dir = TempDir::new("heap_toast_btree_update");
+        let mut table = table(&dir);
+        table.set_toast_threshold(32);
+        let mut clog = Clog::in_memory();
+        let root = insert(
+            &mut table,
+            &mut clog,
+            10,
+            &[Datum::Text("old ".repeat(500))],
+        );
+        let old_id = crate::tuple::external_ids(table.main.read(0).unwrap().get_item(0).unwrap())
+            .unwrap()[0];
+        table
+            .update(root, xid(20), cid(1), &[Datum::Text("new ".repeat(500))])
+            .unwrap();
+        clog.set_status(xid(20), TransactionStatus::Committed)
+            .unwrap();
+        table
+            .vacuum(
+                &FreezeHorizon::new(xid(100), xid(50)),
+                &clog,
+                TransactionId::INVALID,
+            )
+            .unwrap();
+        let toast = toast_lock(&table);
+        assert!(!toast.contains(old_id));
+        assert!(toast.check_index().unwrap().is_ok());
+    }
+
+    #[test]
+    fn concurrent_toast_writes_from_four_threads() {
+        use std::sync::Arc;
+        let dir = TempDir::new("heap_toast_concurrent");
+        let table = Arc::new(table(&dir));
+        table.set_toast_threshold(32);
+        let mut handles = Vec::new();
+        for thread in 0..4u32 {
+            let table = Arc::clone(&table);
+            handles.push(std::thread::spawn(move || {
+                let text = format!("thread-{thread}-").repeat(500);
+                table
+                    .insert(
+                        HeapTupleHeader::new(xid(1000 + thread), cid(0)),
+                        &[Datum::Text(text)],
+                    )
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let clog = committed_clog(1000..1004);
+        let rows = table
+            .scan(&visible_snapshot(), &clog, TransactionId::INVALID)
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        let texts: std::collections::BTreeSet<String> = rows
+            .iter()
+            .map(|row| match &row.values[0] {
+                Datum::Text(text) => text.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts.len(), 4);
+        let toast = toast_lock(&table);
+        assert!(toast.check_index().unwrap().is_ok());
     }
 }

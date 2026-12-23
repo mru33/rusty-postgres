@@ -583,6 +583,22 @@ impl Parser {
             'A' => Ok(Ast::Assert(AssertKind::Start)),
             'z' | 'Z' => Ok(Ast::Assert(AssertKind::End)),
             'E' => Ok(Ast::Empty),
+            'X' => Ok(Ast::Grapheme),
+            'R' => Ok(Ast::Alt(vec![
+                Ast::Concat(vec![self.literal('\r'), self.literal('\n')]),
+                Ast::Class {
+                    class: CharClass::Union(vec![
+                        CharClass::Range('\n', '\n'),
+                        CharClass::Range('\u{b}', '\u{b}'),
+                        CharClass::Range('\u{c}', '\u{c}'),
+                        CharClass::Range('\r', '\r'),
+                        CharClass::Range('\u{85}', '\u{85}'),
+                        CharClass::Range('\u{2028}', '\u{2028}'),
+                        CharClass::Range('\u{2029}', '\u{2029}'),
+                    ]),
+                    case_insensitive: false,
+                },
+            ])),
             '1'..='9' => Ok(Ast::Backref(u32::from(c as u8 - b'0'))),
             'n' => Ok(self.literal('\n')),
             't' => Ok(self.literal('\t')),

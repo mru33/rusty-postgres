@@ -13,6 +13,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::array;
+use crate::bitstring::BitString;
 use crate::catalog::{
     Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
     Xid8,
@@ -20,27 +21,32 @@ use crate::catalog::{
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
 use crate::datum::Datum;
 use crate::error::TypeError;
+use crate::geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
-use crate::jsonpath::JsonPath;
+use crate::jsonpath::{
+    CompareOp, JsonPath, JsonPathExpr, JsonPathMethod, JsonPathMode, JsonPathOperand, JsonPathRef,
+    JsonPathStep,
+};
 use crate::money::Money;
-use crate::network::{Cidr, Inet, MacAddr};
+use crate::network::{Cidr, Inet, MacAddr, MacAddr8};
 use crate::numeric::{Numeric, NumericSign};
 use crate::oid::{
-    OID_BOOL, OID_BOOL_ARRAY, OID_BPCHAR, OID_BYTEA, OID_BYTEA_ARRAY, OID_CHAR, OID_CHAR_ARRAY,
-    OID_CID, OID_CIDR, OID_CIDR_ARRAY, OID_DATE, OID_DATE_ARRAY, OID_DATEMULTIRANGE, OID_DATERANGE,
-    OID_DATERANGE_ARRAY, OID_FLOAT4, OID_FLOAT4_ARRAY, OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INET,
-    OID_INET_ARRAY, OID_INT2, OID_INT2_ARRAY, OID_INT2VECTOR, OID_INT4, OID_INT4_ARRAY,
-    OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT4RANGE_ARRAY, OID_INT8, OID_INT8_ARRAY,
-    OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INT8RANGE_ARRAY, OID_INTERVAL, OID_INTERVAL_ARRAY,
-    OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_JSONB_ARRAY, OID_JSONPATH, OID_MACADDR,
-    OID_MACADDR_ARRAY, OID_MONEY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
+    OID_BIT, OID_BOOL, OID_BOOL_ARRAY, OID_BOX, OID_BPCHAR, OID_BYTEA, OID_BYTEA_ARRAY, OID_CHAR,
+    OID_CHAR_ARRAY, OID_CID, OID_CIDR, OID_CIDR_ARRAY, OID_CIRCLE, OID_DATE, OID_DATE_ARRAY,
+    OID_DATEMULTIRANGE, OID_DATERANGE, OID_DATERANGE_ARRAY, OID_FLOAT4, OID_FLOAT4_ARRAY,
+    OID_FLOAT8, OID_FLOAT8_ARRAY, OID_INET, OID_INET_ARRAY, OID_INT2, OID_INT2_ARRAY,
+    OID_INT2VECTOR, OID_INT4, OID_INT4_ARRAY, OID_INT4MULTIRANGE, OID_INT4RANGE,
+    OID_INT4RANGE_ARRAY, OID_INT8, OID_INT8_ARRAY, OID_INT8MULTIRANGE, OID_INT8RANGE,
+    OID_INT8RANGE_ARRAY, OID_INTERVAL, OID_INTERVAL_ARRAY, OID_JSON, OID_JSON_ARRAY, OID_JSONB,
+    OID_JSONB_ARRAY, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR_ARRAY,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_OIDVECTOR,
-    OID_PG_LSN, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT,
-    OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY,
-    OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE,
-    OID_TSRANGE_ARRAY, OID_TSVECTOR, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR, OID_XID, OID_XID8,
-    OID_XML,
+    OID_PATH, OID_PG_LSN, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC,
+    OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY,
+    OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE,
+    OID_TSQUERY, OID_TSRANGE, OID_TSRANGE_ARRAY, OID_TSVECTOR, OID_UUID, OID_UUID_ARRAY,
+    OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
 };
 use crate::range::{
     DateRange, Int4Range, Int8Range, Multirange, MultirangeDatum, NumericRange, Range, RangeDatum,
@@ -260,6 +266,36 @@ impl TypeIo {
             OID_MACADDR => MacAddr::from_str(text)
                 .map(Datum::MacAddr)
                 .map_err(|error| convert_type_error(oid, error)),
+            OID_MACADDR8 => MacAddr8::from_str(text)
+                .map(Datum::MacAddr8)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_BIT => BitString::parse(text)
+                .map(Datum::Bit)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_VARBIT => BitString::parse(text)
+                .map(Datum::VarBit)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_POINT => Point::from_str(text)
+                .map(Datum::Point)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_LINE => Line::from_str(text)
+                .map(Datum::Line)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_LSEG => LineSegment::from_str(text)
+                .map(Datum::LineSegment)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_BOX => GeoBox::from_str(text)
+                .map(Datum::Box)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_PATH => Path::from_str(text)
+                .map(Datum::Path)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_POLYGON => Polygon::from_str(text)
+                .map(Datum::Polygon)
+                .map_err(|error| convert_type_error(oid, error)),
+            OID_CIRCLE => Circle::from_str(text)
+                .map(Datum::Circle)
+                .map_err(|error| convert_type_error(oid, error)),
             OID_JSON => JsonValue::parse(text)
                 .map(|_| Datum::Json(text.to_owned()))
                 .map_err(convert_json_error),
@@ -404,6 +440,37 @@ impl TypeIo {
                 value.copy_from_slice(reader.read_exact(6)?);
                 Datum::MacAddr(MacAddr::from_bytes(value))
             }
+            OID_MACADDR8 => {
+                let mut value = [0u8; 8];
+                value.copy_from_slice(reader.read_exact(8)?);
+                Datum::MacAddr8(MacAddr8::from_bytes(value))
+            }
+            OID_BIT => Datum::Bit(decode_bit(&mut reader)?),
+            OID_VARBIT => Datum::VarBit(decode_bit(&mut reader)?),
+            OID_POINT => Datum::Point(Point::new(reader.read_f64()?, reader.read_f64()?)),
+            OID_LINE => Datum::Line(Line::new(
+                reader.read_f64()?,
+                reader.read_f64()?,
+                reader.read_f64()?,
+            )),
+            OID_LSEG => Datum::LineSegment(LineSegment::new(
+                Point::new(reader.read_f64()?, reader.read_f64()?),
+                Point::new(reader.read_f64()?, reader.read_f64()?),
+            )),
+            OID_BOX => {
+                let high = Point::new(reader.read_f64()?, reader.read_f64()?);
+                let low = Point::new(reader.read_f64()?, reader.read_f64()?);
+                Datum::Box(GeoBox::new(high, low))
+            }
+            OID_PATH => Datum::Path(decode_path(&mut reader)?),
+            OID_POLYGON => Datum::Polygon(decode_polygon(&mut reader)?),
+            OID_CIRCLE => Datum::Circle(
+                Circle::new(
+                    Point::new(reader.read_f64()?, reader.read_f64()?),
+                    reader.read_f64()?,
+                )
+                .map_err(type_error)?,
+            ),
             OID_INT4RANGE => {
                 Datum::Range(Box::new(RangeDatum::Int4(decode_int4_range(&mut reader)?)))
             }
@@ -429,17 +496,7 @@ impl TypeIo {
                         .map_err(|error| TypeIoError::invalid_input(error.to_string()))?,
                 )
             }
-            OID_JSONPATH => {
-                let version = reader.read_u8()?;
-                if version != 1 {
-                    return Err(TypeIoError::invalid_input("invalid jsonpath version"));
-                }
-                let text = reader.read_text()?;
-                Datum::JsonPath(
-                    JsonPath::parse(&text)
-                        .map_err(|error| TypeIoError::invalid_input(error.to_string()))?,
-                )
-            }
+            OID_JSONPATH => Datum::JsonPath(decode_jsonpath(&mut reader)?),
             OID_INT4MULTIRANGE | OID_INT8MULTIRANGE | OID_NUMMULTIRANGE | OID_DATEMULTIRANGE
             | OID_TSMULTIRANGE => decode_multirange(oid, &mut reader)?,
             _ => return Err(unknown_oid(oid)),
@@ -544,6 +601,16 @@ impl TypeIo {
                 Ok(encode_inet(value.address(), value.prefix(), true))
             }
             (OID_MACADDR, Datum::MacAddr(value)) => Ok(value.as_bytes().to_vec()),
+            (OID_MACADDR8, Datum::MacAddr8(value)) => Ok(value.as_bytes().to_vec()),
+            (OID_BIT, Datum::Bit(value)) => encode_bit(value),
+            (OID_VARBIT, Datum::VarBit(value)) => encode_bit(value),
+            (OID_POINT, Datum::Point(value)) => Ok(encode_point(*value)),
+            (OID_LINE, Datum::Line(value)) => Ok(encode_line(*value)),
+            (OID_LSEG, Datum::LineSegment(value)) => Ok(encode_lseg(*value)),
+            (OID_BOX, Datum::Box(value)) => Ok(encode_box(*value)),
+            (OID_PATH, Datum::Path(value)) => Ok(encode_path(value)),
+            (OID_POLYGON, Datum::Polygon(value)) => Ok(encode_polygon(value)),
+            (OID_CIRCLE, Datum::Circle(value)) => Ok(encode_circle(*value)),
             (OID_INT4RANGE, Datum::Range(value)) => match value.as_ref() {
                 RangeDatum::Int4(range) => encode_int4_range(range),
                 _ => Err(datum_mismatch(oid, datum)),
@@ -568,11 +635,7 @@ impl TypeIo {
             (OID_TSQUERY, Datum::TsQuery(value)) => encode_tsquery(value),
             (OID_MONEY, Datum::Money(value)) => Ok(value.cents().to_be_bytes().to_vec()),
             (OID_XML, Datum::Xml(value)) => Ok(value.as_str().as_bytes().to_vec()),
-            (OID_JSONPATH, Datum::JsonPath(value)) => {
-                let mut bytes = vec![1u8];
-                bytes.extend_from_slice(value.to_string().as_bytes());
-                Ok(bytes)
-            }
+            (OID_JSONPATH, Datum::JsonPath(value)) => encode_jsonpath(value),
             (
                 OID_INT4MULTIRANGE | OID_INT8MULTIRANGE | OID_NUMMULTIRANGE | OID_DATEMULTIRANGE
                 | OID_TSMULTIRANGE,
@@ -725,6 +788,20 @@ impl TypeIo {
                 }
                 Ok(length + VARHDRSZ)
             }
+            OID_BIT | OID_VARBIT => {
+                if modifiers.len() != 1 {
+                    return Err(invalid_typmod("bit type requires one length modifier"));
+                }
+                let length: i32 = modifiers[0]
+                    .parse()
+                    .map_err(|_| invalid_typmod("invalid bit length"))?;
+                if length < 1 {
+                    return Err(invalid_typmod(format!(
+                        "length {length} must be at least 1"
+                    )));
+                }
+                Ok(length)
+            }
             OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => {
                 if modifiers.len() != 1 {
                     return Err(invalid_typmod("time type requires one precision modifier"));
@@ -766,6 +843,7 @@ impl TypeIo {
                 Ok(format!("({precision},{scale})"))
             }
             OID_VARCHAR | OID_BPCHAR => Ok(format!("({})", typmod - VARHDRSZ)),
+            OID_BIT | OID_VARBIT => Ok(format!("({typmod})")),
             OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => Ok(format!("({typmod})")),
             OID_INTERVAL => Ok(describe_interval_typmod(typmod)),
             _ => Err(TypeIoError::new(
@@ -840,6 +918,50 @@ fn apply_typmod(
                 Ok(Datum::Text(padded))
             } else {
                 Ok(Datum::Text(result))
+            }
+        }
+        OID_BIT => {
+            let Datum::Bit(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let length =
+                usize::try_from(typmod).map_err(|_| invalid_typmod("invalid bit length"))?;
+            if length == 0 {
+                return Err(invalid_typmod("bit length must be at least 1"));
+            }
+            if truncate {
+                Ok(Datum::Bit(value.resize(length)))
+            } else if value.length() != length {
+                Err(TypeIoError::new(
+                    "22026",
+                    format!(
+                        "bit string length {} does not match type bit({length})",
+                        value.length()
+                    ),
+                ))
+            } else {
+                Ok(Datum::Bit(value))
+            }
+        }
+        OID_VARBIT => {
+            let Datum::VarBit(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let length =
+                usize::try_from(typmod).map_err(|_| invalid_typmod("invalid bit length"))?;
+            if length == 0 {
+                return Err(invalid_typmod("bit length must be at least 1"));
+            }
+            if value.length() > length {
+                if truncate {
+                    Ok(Datum::VarBit(value.resize(length)))
+                } else {
+                    Err(TypeIoError::string_too_long(format!(
+                        "bit string too long for type bit varying({length})"
+                    )))
+                }
+            } else {
+                Ok(Datum::VarBit(value))
             }
         }
         OID_TIMESTAMP => {
@@ -1320,6 +1442,11 @@ impl<'a> Reader<'a> {
         ]))
     }
 
+    /// Reads a big-endian IEEE 754 double.
+    fn read_f64(&mut self) -> Result<f64, TypeIoError> {
+        Ok(f64::from_bits(self.read_u64()?))
+    }
+
     /// Reads UTF-8 text until the end.
     fn read_text(&mut self) -> Result<String, TypeIoError> {
         let bytes = self.read_remaining();
@@ -1779,6 +1906,459 @@ where
 /// Builds an invalid multirange error.
 fn invalid_multirange() -> TypeIoError {
     TypeIoError::invalid_input("invalid multirange element type")
+}
+
+/// Encodes a bit string as an `i32` bit length followed by packed bytes.
+fn encode_bit(value: &BitString) -> Result<Vec<u8>, TypeIoError> {
+    let length = i32::try_from(value.length())
+        .map_err(|_| TypeIoError::out_of_range("bit string is too long"))?;
+    let mut bytes = length.to_be_bytes().to_vec();
+    bytes.extend_from_slice(value.as_bytes());
+    Ok(bytes)
+}
+
+/// Decodes a bit string from an `i32` bit length and packed bytes.
+fn decode_bit(reader: &mut Reader<'_>) -> Result<BitString, TypeIoError> {
+    let length = reader.read_i32()?;
+    if length < 0 {
+        return Err(TypeIoError::invalid_input("negative bit string length"));
+    }
+    let length = length as usize;
+    let byte_length = length.div_ceil(8);
+    let bytes = reader.read_exact(byte_length)?.to_vec();
+    BitString::from_parts(length, bytes).map_err(type_error)
+}
+
+/// Appends a big-endian IEEE 754 double.
+fn push_f64(output: &mut Vec<u8>, value: f64) {
+    output.extend_from_slice(&value.to_bits().to_be_bytes());
+}
+
+/// Encodes a point.
+fn encode_point(value: Point) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16);
+    push_f64(&mut bytes, value.x);
+    push_f64(&mut bytes, value.y);
+    bytes
+}
+
+/// Encodes a line.
+fn encode_line(value: Line) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    for field in [value.a, value.b, value.c] {
+        push_f64(&mut bytes, field);
+    }
+    bytes
+}
+
+/// Encodes a line segment.
+fn encode_lseg(value: LineSegment) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    for point in [value.start, value.end] {
+        push_f64(&mut bytes, point.x);
+        push_f64(&mut bytes, point.y);
+    }
+    bytes
+}
+
+/// Encodes a box.
+fn encode_box(value: GeoBox) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    for point in [value.high, value.low] {
+        push_f64(&mut bytes, point.x);
+        push_f64(&mut bytes, point.y);
+    }
+    bytes
+}
+
+/// Encodes a path.
+fn encode_path(value: &Path) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(5 + value.points.len() * 16);
+    bytes.push(u8::from(value.closed));
+    bytes.extend_from_slice(&(value.points.len() as i32).to_be_bytes());
+    for point in &value.points {
+        push_f64(&mut bytes, point.x);
+        push_f64(&mut bytes, point.y);
+    }
+    bytes
+}
+
+/// Encodes a polygon.
+fn encode_polygon(value: &Polygon) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(4 + value.0.len() * 16);
+    bytes.extend_from_slice(&(value.0.len() as i32).to_be_bytes());
+    for point in &value.0 {
+        push_f64(&mut bytes, point.x);
+        push_f64(&mut bytes, point.y);
+    }
+    bytes
+}
+
+/// Encodes a circle.
+fn encode_circle(value: Circle) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    push_f64(&mut bytes, value.center.x);
+    push_f64(&mut bytes, value.center.y);
+    push_f64(&mut bytes, value.radius);
+    bytes
+}
+
+/// Decodes `count` points.
+fn decode_points(reader: &mut Reader<'_>, count: i32) -> Result<Vec<Point>, TypeIoError> {
+    if count < 0 || count as usize > reader.remaining() / 16 {
+        return Err(TypeIoError::invalid_input("invalid number of points"));
+    }
+    let mut points = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        points.push(Point::new(reader.read_f64()?, reader.read_f64()?));
+    }
+    Ok(points)
+}
+
+/// Decodes a path.
+fn decode_path(reader: &mut Reader<'_>) -> Result<Path, TypeIoError> {
+    let closed = reader.read_u8()?;
+    if closed > 1 {
+        return Err(TypeIoError::invalid_input("invalid path closed flag"));
+    }
+    let count = reader.read_i32()?;
+    Ok(Path::new(decode_points(reader, count)?, closed == 1))
+}
+
+/// Decodes a polygon.
+fn decode_polygon(reader: &mut Reader<'_>) -> Result<Polygon, TypeIoError> {
+    let count = reader.read_i32()?;
+    Ok(Polygon(decode_points(reader, count)?))
+}
+
+/// Maximum nesting depth accepted by the JSONPath binary decoder.
+const MAX_JSONPATH_DEPTH: usize = 256;
+
+/// Encodes a JSONPath as a versioned node tree.
+fn encode_jsonpath(value: &JsonPath) -> Result<Vec<u8>, TypeIoError> {
+    let mut output = vec![
+        1u8,
+        match value.mode() {
+            JsonPathMode::Lax => 0,
+            JsonPathMode::Strict => 1,
+        },
+    ];
+    let count = u16::try_from(value.steps().len())
+        .map_err(|_| TypeIoError::out_of_range("JSONPath has too many steps"))?;
+    output.extend_from_slice(&count.to_be_bytes());
+    for step in value.steps() {
+        encode_jsonpath_step(step, &mut output)?;
+    }
+    Ok(output)
+}
+
+/// Encodes one JSONPath step.
+fn encode_jsonpath_step(step: &JsonPathStep, output: &mut Vec<u8>) -> Result<(), TypeIoError> {
+    match step {
+        JsonPathStep::Member(name) => {
+            output.push(0);
+            write_binary_string(output, name)?;
+        }
+        JsonPathStep::MemberWildcard => output.push(1),
+        JsonPathStep::ArrayIndex(index) => {
+            output.push(2);
+            output.extend_from_slice(&index.to_be_bytes());
+        }
+        JsonPathStep::ArrayIndexes(indexes) => {
+            output.push(3);
+            let count = u16::try_from(indexes.len())
+                .map_err(|_| TypeIoError::out_of_range("too many JSONPath indexes"))?;
+            output.extend_from_slice(&count.to_be_bytes());
+            for index in indexes {
+                output.extend_from_slice(&index.to_be_bytes());
+            }
+        }
+        JsonPathStep::ArrayWildcard => output.push(4),
+        JsonPathStep::Recursive => output.push(5),
+        JsonPathStep::Filter(expression) => {
+            output.push(6);
+            encode_jsonpath_expr(expression, output)?;
+        }
+        JsonPathStep::Method(method) => {
+            output.push(7);
+            output.push(match method {
+                JsonPathMethod::Type => 0,
+                JsonPathMethod::Size => 1,
+                JsonPathMethod::Double => 2,
+                JsonPathMethod::KeyValue => 3,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a JSONPath filter expression.
+fn encode_jsonpath_expr(
+    expression: &JsonPathExpr,
+    output: &mut Vec<u8>,
+) -> Result<(), TypeIoError> {
+    match expression {
+        JsonPathExpr::Exists(operand) => {
+            output.push(0);
+            encode_jsonpath_operand(operand, output)?;
+        }
+        JsonPathExpr::Comparison {
+            left,
+            operator,
+            right,
+        } => {
+            output.push(1);
+            encode_jsonpath_operand(left, output)?;
+            output.push(compare_op_code(*operator));
+            encode_jsonpath_operand(right, output)?;
+        }
+        JsonPathExpr::And(left, right) => {
+            output.push(2);
+            encode_jsonpath_expr(left, output)?;
+            encode_jsonpath_expr(right, output)?;
+        }
+        JsonPathExpr::Or(left, right) => {
+            output.push(3);
+            encode_jsonpath_expr(left, output)?;
+            encode_jsonpath_expr(right, output)?;
+        }
+        JsonPathExpr::Not(operand) => {
+            output.push(4);
+            encode_jsonpath_expr(operand, output)?;
+        }
+        JsonPathExpr::StartsWith { left, right } => {
+            output.push(5);
+            encode_jsonpath_operand(left, output)?;
+            encode_jsonpath_operand(right, output)?;
+        }
+        JsonPathExpr::LikeRegex {
+            left,
+            pattern,
+            flags,
+        } => {
+            output.push(6);
+            encode_jsonpath_operand(left, output)?;
+            write_binary_string(output, pattern)?;
+            write_binary_string(output, flags)?;
+        }
+        JsonPathExpr::Literal(value) => {
+            output.push(7);
+            write_binary_string(output, &value.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a JSONPath operand.
+fn encode_jsonpath_operand(
+    operand: &JsonPathOperand,
+    output: &mut Vec<u8>,
+) -> Result<(), TypeIoError> {
+    match operand {
+        JsonPathOperand::Path(path) => {
+            output.push(0);
+            output.push(u8::from(path.from_root));
+            let count = u16::try_from(path.steps.len())
+                .map_err(|_| TypeIoError::out_of_range("JSONPath reference is too long"))?;
+            output.extend_from_slice(&count.to_be_bytes());
+            for step in &path.steps {
+                encode_jsonpath_step(step, output)?;
+            }
+        }
+        JsonPathOperand::Literal(value) => {
+            output.push(1);
+            write_binary_string(output, &value.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the binary code for a comparison operator.
+fn compare_op_code(operator: CompareOp) -> u8 {
+    match operator {
+        CompareOp::Equal => 0,
+        CompareOp::NotEqual => 1,
+        CompareOp::Less => 2,
+        CompareOp::LessEqual => 3,
+        CompareOp::Greater => 4,
+        CompareOp::GreaterEqual => 5,
+    }
+}
+
+/// Decodes a comparison operator code.
+fn compare_op_from(code: u8) -> Option<CompareOp> {
+    match code {
+        0 => Some(CompareOp::Equal),
+        1 => Some(CompareOp::NotEqual),
+        2 => Some(CompareOp::Less),
+        3 => Some(CompareOp::LessEqual),
+        4 => Some(CompareOp::Greater),
+        5 => Some(CompareOp::GreaterEqual),
+        _ => None,
+    }
+}
+
+/// Decodes a JSONPath node tree.
+fn decode_jsonpath(reader: &mut Reader<'_>) -> Result<JsonPath, TypeIoError> {
+    let version = reader.read_u8()?;
+    if version != 1 {
+        return Err(TypeIoError::invalid_input("invalid jsonpath version"));
+    }
+    let mode = match reader.read_u8()? {
+        0 => JsonPathMode::Lax,
+        1 => JsonPathMode::Strict,
+        _ => return Err(TypeIoError::invalid_input("invalid jsonpath mode")),
+    };
+    let count = reader.read_u16()? as usize;
+    if count > reader.remaining() {
+        return Err(TypeIoError::invalid_input("truncated jsonpath steps"));
+    }
+    let mut steps = Vec::with_capacity(count);
+    for _ in 0..count {
+        steps.push(decode_jsonpath_step(reader, 0)?);
+    }
+    Ok(JsonPath::from_steps(mode, steps))
+}
+
+/// Decodes one JSONPath step.
+fn decode_jsonpath_step(
+    reader: &mut Reader<'_>,
+    depth: usize,
+) -> Result<JsonPathStep, TypeIoError> {
+    if depth > MAX_JSONPATH_DEPTH {
+        return Err(TypeIoError::invalid_input("jsonpath nesting is too deep"));
+    }
+    match reader.read_u8()? {
+        0 => Ok(JsonPathStep::Member(read_binary_string(reader)?)),
+        1 => Ok(JsonPathStep::MemberWildcard),
+        2 => Ok(JsonPathStep::ArrayIndex(reader.read_i32()?)),
+        3 => {
+            let count = reader.read_u16()? as usize;
+            if count > reader.remaining() / 4 {
+                return Err(TypeIoError::invalid_input("truncated jsonpath indexes"));
+            }
+            let mut indexes = Vec::with_capacity(count);
+            for _ in 0..count {
+                indexes.push(reader.read_i32()?);
+            }
+            Ok(JsonPathStep::ArrayIndexes(indexes))
+        }
+        4 => Ok(JsonPathStep::ArrayWildcard),
+        5 => Ok(JsonPathStep::Recursive),
+        6 => Ok(JsonPathStep::Filter(decode_jsonpath_expr(
+            reader,
+            depth + 1,
+        )?)),
+        7 => Ok(JsonPathStep::Method(match reader.read_u8()? {
+            0 => JsonPathMethod::Type,
+            1 => JsonPathMethod::Size,
+            2 => JsonPathMethod::Double,
+            3 => JsonPathMethod::KeyValue,
+            _ => return Err(TypeIoError::invalid_input("invalid jsonpath method")),
+        })),
+        _ => Err(TypeIoError::invalid_input("invalid jsonpath step")),
+    }
+}
+
+/// Decodes a JSONPath filter expression.
+fn decode_jsonpath_expr(
+    reader: &mut Reader<'_>,
+    depth: usize,
+) -> Result<JsonPathExpr, TypeIoError> {
+    if depth > MAX_JSONPATH_DEPTH {
+        return Err(TypeIoError::invalid_input("jsonpath nesting is too deep"));
+    }
+    match reader.read_u8()? {
+        0 => Ok(JsonPathExpr::Exists(decode_jsonpath_operand(
+            reader, depth,
+        )?)),
+        1 => {
+            let left = decode_jsonpath_operand(reader, depth)?;
+            let operator = compare_op_from(reader.read_u8()?)
+                .ok_or_else(|| TypeIoError::invalid_input("invalid jsonpath comparison"))?;
+            let right = decode_jsonpath_operand(reader, depth)?;
+            Ok(JsonPathExpr::Comparison {
+                left,
+                operator,
+                right,
+            })
+        }
+        2 => Ok(JsonPathExpr::And(
+            Box::new(decode_jsonpath_expr(reader, depth + 1)?),
+            Box::new(decode_jsonpath_expr(reader, depth + 1)?),
+        )),
+        3 => Ok(JsonPathExpr::Or(
+            Box::new(decode_jsonpath_expr(reader, depth + 1)?),
+            Box::new(decode_jsonpath_expr(reader, depth + 1)?),
+        )),
+        4 => Ok(JsonPathExpr::Not(Box::new(decode_jsonpath_expr(
+            reader,
+            depth + 1,
+        )?))),
+        5 => Ok(JsonPathExpr::StartsWith {
+            left: decode_jsonpath_operand(reader, depth)?,
+            right: decode_jsonpath_operand(reader, depth)?,
+        }),
+        6 => Ok(JsonPathExpr::LikeRegex {
+            left: decode_jsonpath_operand(reader, depth)?,
+            pattern: read_binary_string(reader)?,
+            flags: read_binary_string(reader)?,
+        }),
+        7 => {
+            let text = read_binary_string(reader)?;
+            let value = JsonValue::parse(&text).map_err(convert_json_error)?;
+            Ok(JsonPathExpr::Literal(value))
+        }
+        _ => Err(TypeIoError::invalid_input("invalid jsonpath expression")),
+    }
+}
+
+/// Decodes a JSONPath operand.
+fn decode_jsonpath_operand(
+    reader: &mut Reader<'_>,
+    depth: usize,
+) -> Result<JsonPathOperand, TypeIoError> {
+    match reader.read_u8()? {
+        0 => {
+            let from_root = match reader.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(TypeIoError::invalid_input("invalid jsonpath reference")),
+            };
+            let count = reader.read_u16()? as usize;
+            if count > reader.remaining() {
+                return Err(TypeIoError::invalid_input("truncated jsonpath reference"));
+            }
+            let mut steps = Vec::with_capacity(count);
+            for _ in 0..count {
+                steps.push(decode_jsonpath_step(reader, depth)?);
+            }
+            Ok(JsonPathOperand::Path(JsonPathRef { from_root, steps }))
+        }
+        1 => {
+            let text = read_binary_string(reader)?;
+            let value = JsonValue::parse(&text).map_err(convert_json_error)?;
+            Ok(JsonPathOperand::Literal(value))
+        }
+        _ => Err(TypeIoError::invalid_input("invalid jsonpath operand")),
+    }
+}
+
+/// Writes a length-prefixed UTF-8 string.
+fn write_binary_string(output: &mut Vec<u8>, text: &str) -> Result<(), TypeIoError> {
+    let length =
+        u32::try_from(text.len()).map_err(|_| TypeIoError::out_of_range("string is too long"))?;
+    output.extend_from_slice(&length.to_be_bytes());
+    output.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+/// Reads a length-prefixed UTF-8 string.
+fn read_binary_string(reader: &mut Reader<'_>) -> Result<String, TypeIoError> {
+    let length = reader.read_u32()? as usize;
+    let bytes = reader.read_exact(length)?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| TypeIoError::invalid_input("invalid UTF-8 in binary string"))
 }
 
 /// Encodes a numeric in PostgreSQL's base-10000 binary format.

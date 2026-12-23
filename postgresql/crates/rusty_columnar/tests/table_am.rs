@@ -642,6 +642,9 @@ fn footer_roundtrip_and_checksum() {
         column_count: 1,
         total_rows: 3,
         vacuum_horizon: 0,
+        codec: 0,
+        key_id: 0,
+        nonce: [0; 12],
         row_groups: vec![RowGroupDirectory {
             first_row: 0,
             row_count: 3,

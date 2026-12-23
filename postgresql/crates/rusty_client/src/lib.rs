@@ -21,7 +21,10 @@
 //! Binary and text parameter/result formats, COPY text/CSV/binary helpers,
 //! pipeline mode, URL and keyword/value DSNs, service-file configuration,
 //! `.pgpass` lookup, asynchronous notification polling and streaming
-//! replication (`physical` and `logical`) are also available.
+//! replication (`physical` and `logical`) are also available. Bounded
+//! connection pooling, transaction guards, batched execution and typed row
+//! accessors are provided by [`Pool`], [`Transaction`], [`Client::batch`] and
+//! [`QueryResult`].
 //!
 //! ## TLS
 //!
@@ -71,7 +74,7 @@ pub use copy::{
     encode_copy_csv_row, encode_copy_text, encode_copy_text_row,
 };
 pub use error::ClientError;
-pub use options::{ClientOptions, SslMode};
+pub use options::{ClientOptions, RetryPolicy, SslMode};
 pub use pool::{Pool, PoolStats, PooledClient};
 pub use protocol::{
     Column, CopyFormat, CopyResponse, CopyResult, FunctionCall, Notice, Notification, QueryResult,

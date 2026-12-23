@@ -158,6 +158,9 @@ fn node_label(plan: &Plan) -> String {
         Plan::Gather(_) => "Gather".to_owned(),
         Plan::HashAggregate(_) => "HashAggregate".to_owned(),
         Plan::Grouping(_) => "Grouping".to_owned(),
+        Plan::CteScan(node) => format!("CTE Scan on {}", node.name),
+        Plan::WorkTableScan(node) => format!("WorkTable Scan on {}", node.name),
+        Plan::RecursiveUnion(_) => "Recursive Union".to_owned(),
         Plan::Result(_) => "Result".to_owned(),
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
         Plan::WindowAgg(_) => "WindowAgg".to_owned(),
@@ -165,6 +168,7 @@ fn node_label(plan: &Plan) -> String {
         Plan::Insert(node) => format!("Insert on {}", node.relation_name),
         Plan::Update(node) => format!("Update on {}", node.relation_name),
         Plan::Delete(node) => format!("Delete on {}", node.relation_name),
+        Plan::Merge(node) => format!("Merge on {}", node.relation_name),
     }
 }
 
@@ -347,6 +351,8 @@ fn node_details(plan: &Plan) -> Vec<String> {
                     .join(", ")
             ),
         ],
+        Plan::RecursiveUnion(node) => vec![format!("Max Recursion Depth: {}", node.max_depth)],
+        Plan::CteScan(_) | Plan::WorkTableScan(_) => Vec::new(),
         Plan::Result(node) => node
             .filter
             .as_ref()
@@ -369,6 +375,11 @@ fn node_details(plan: &Plan) -> Vec<String> {
             details
         }
         Plan::Delete(node) => returning_details(&node.returning),
+        Plan::Merge(node) => {
+            let mut details = vec![format!("Merge Cond: {}", render_expr(&node.on))];
+            details.extend(returning_details(&node.returning));
+            details
+        }
     }
 }
 

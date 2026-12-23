@@ -1,6 +1,6 @@
 //! The connection and query API.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::str;
@@ -28,6 +28,103 @@ const COPY_CHUNK: usize = 64 * 1024;
 
 /// Callback invoked for each server notice.
 type NoticeHandler = Box<dyn FnMut(&Notice) + Send>;
+
+/// Callback invoked for each run-time parameter change.
+type ParameterHandler = Box<dyn FnMut(&str, &str) + Send>;
+
+/// Default bound for the SQL-text statement cache.
+const STATEMENT_CACHE_CAPACITY: usize = 32;
+
+struct StatementCache {
+    capacity: usize,
+    entries: BTreeMap<String, Statement>,
+    order: VecDeque<String>,
+}
+
+impl StatementCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, sql: &str) -> Option<&Statement> {
+        if !self.entries.contains_key(sql) {
+            return None;
+        }
+        self.touch(sql);
+        self.entries.get(sql)
+    }
+
+    fn contains(&self, sql: &str) -> bool {
+        self.entries.contains_key(sql)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn insert(&mut self, sql: String, statement: Statement) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&sql) {
+            self.entries.insert(sql.clone(), statement);
+            self.touch(&sql);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(sql.clone());
+        self.entries.insert(sql, statement);
+    }
+
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        if capacity == 0 {
+            self.clear();
+            return;
+        }
+        while self.entries.len() > capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn remove_by_name(&mut self, name: &str) {
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, statement)| statement.name == name)
+            .map(|(sql, _)| sql.clone())
+            .collect();
+        for key in keys {
+            self.entries.remove(&key);
+            self.order.retain(|cached| cached != &key);
+        }
+    }
+
+    fn touch(&mut self, sql: &str) {
+        if let Some(position) = self.order.iter().position(|key| key == sql)
+            && let Some(key) = self.order.remove(position)
+        {
+            self.order.push_back(key);
+        }
+    }
+}
 
 /// The byte stream under a client connection: plaintext or TLS.
 enum Transport {
@@ -127,12 +224,17 @@ pub struct Statement {
 pub struct Client {
     stream: Transport,
     target: Target,
+    options: ClientOptions,
     parameters: BTreeMap<String, String>,
     cancel_token: Option<CancelToken>,
     transaction_status: TransactionStatus,
     notices: Vec<Notice>,
     notifications: Vec<Notification>,
     notice_handler: Option<NoticeHandler>,
+    parameter_handler: Option<ParameterHandler>,
+    prepared: BTreeSet<String>,
+    statement_cache: StatementCache,
+    next_statement_name: u64,
     in_pipeline: bool,
     pending_sync: bool,
 }
@@ -148,6 +250,9 @@ impl fmt::Debug for Client {
             .field("notices", &self.notices)
             .field("notifications", &self.notifications)
             .field("has_notice_handler", &self.notice_handler.is_some())
+            .field("has_parameter_handler", &self.parameter_handler.is_some())
+            .field("prepared", &self.prepared)
+            .field("statement_cache_len", &self.statement_cache.len())
             .field("in_pipeline", &self.in_pipeline)
             .field("pending_sync", &self.pending_sync)
             .finish()
@@ -196,12 +301,17 @@ impl Client {
         let mut client = Self {
             stream,
             target,
+            options: options.clone(),
             parameters: BTreeMap::new(),
             cancel_token: None,
             transaction_status: TransactionStatus::Idle,
             notices: Vec::new(),
             notifications: Vec::new(),
             notice_handler: None,
+            parameter_handler: None,
+            prepared: BTreeSet::new(),
+            statement_cache: StatementCache::new(STATEMENT_CACHE_CAPACITY),
+            next_statement_name: 0,
             in_pipeline: false,
             pending_sync: false,
         };
@@ -215,15 +325,12 @@ impl Client {
     }
 
     fn startup(&mut self, options: &ClientOptions) -> Result<(), ClientError> {
-        let database = options.database.as_deref().unwrap_or(&options.user);
-        let mut parameters = vec![("user", options.user.as_str()), ("database", database)];
-        if let Some(application_name) = options.application_name.as_deref() {
-            parameters.push(("application_name", application_name));
-        }
-        if let Some(replication) = options.replication.as_deref() {
-            parameters.push(("replication", replication));
-        }
-        self.send_bytes(&encode_startup(&parameters))?;
+        let parameters = options.startup_parameters()?;
+        let references: Vec<(&str, &str)> = parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        self.send_bytes(&encode_startup(&references))?;
 
         enum AuthState {
             None,
@@ -300,9 +407,7 @@ impl Client {
                         )));
                     }
                 },
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::BackendKeyData(process_id, secret_key) => {
                     self.cancel_token = Some(CancelToken {
                         process_id,
@@ -323,6 +428,9 @@ impl Client {
                 }
                 BackendMessage::NoticeResponse(fields) => {
                     self.record_notice(fields);
+                }
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
                 }
                 BackendMessage::Unknown { .. } => {}
                 other => {
@@ -518,8 +626,47 @@ impl Client {
 
         match error {
             Some(error) => Err(error),
-            None => Ok(statement),
+            None => {
+                if !name.is_empty() {
+                    self.prepared.insert(name.to_owned());
+                }
+                Ok(statement)
+            }
         }
+    }
+
+    /// Prepares `sql` as `name` and caches it by SQL text.
+    pub fn prepare_cached(&mut self, name: &str, sql: &str) -> Result<&Statement, ClientError> {
+        if name.is_empty() {
+            return Err(ClientError::Protocol(
+                "prepare_cached requires a non-empty statement name".to_owned(),
+            ));
+        }
+        if self.statement_cache.get(sql).is_none() {
+            let statement = self.prepare(name, sql, &[])?;
+            self.statement_cache.insert(sql.to_owned(), statement);
+        }
+        self.statement_cache
+            .entries
+            .get(sql)
+            .ok_or_else(|| ClientError::Protocol("cached statement disappeared".to_owned()))
+    }
+
+    /// Number of statements in the SQL-text cache.
+    pub fn statement_cache_len(&self) -> usize {
+        self.statement_cache.len()
+    }
+
+    /// Whether `sql` is currently cached.
+    pub fn statement_cache_contains(&self, sql: &str) -> bool {
+        self.statement_cache.contains(sql)
+    }
+
+    /// Changes the SQL-text cache bound, evicting least-recently-used entries.
+    ///
+    /// A capacity of zero disables caching.
+    pub fn set_statement_cache_capacity(&mut self, capacity: usize) {
+        self.statement_cache.set_capacity(capacity);
     }
 
     /// Executes a statement created by [`Self::prepare`].
@@ -607,9 +754,7 @@ impl Client {
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::ReadyForQuery(status) => {
                     self.transaction_status = status;
                     break;
@@ -687,7 +832,13 @@ impl Client {
 
         match error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                if target == StatementTarget::Statement {
+                    self.prepared.remove(name);
+                    self.statement_cache.remove_by_name(name);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -724,9 +875,7 @@ impl Client {
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::ReadyForQuery(status) => {
                     self.transaction_status = status;
                     break;
@@ -787,9 +936,7 @@ impl Client {
                     }
                 }
                 BackendMessage::CopyData(_) | BackendMessage::CopyDone => {}
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::BackendKeyData(process_id, secret_key) => {
                     self.cancel_token = Some(CancelToken {
                         process_id,
@@ -1121,6 +1268,159 @@ impl Client {
         Ok(result)
     }
 
+    /// Runs a bidirectional `COPY` (`CopyBothResponse`) exchange.
+    ///
+    /// `produce` supplies outgoing chunks and returns `None` when the write
+    /// side is finished; `consume` receives every server chunk in order. Data
+    /// is written one produced chunk at a time, so socket backpressure bounds
+    /// memory. A producer or consumer error ends the exchange and is returned
+    /// after the server has been drained.
+    pub fn copy_both<W, R>(
+        &mut self,
+        sql: &str,
+        mut produce: W,
+        mut consume: R,
+    ) -> Result<CopyResult, ClientError>
+    where
+        W: FnMut() -> Result<Option<Vec<u8>>, ClientError>,
+        R: FnMut(&[u8]) -> Result<(), ClientError>,
+    {
+        self.send_bytes(&encode_query(sql))?;
+
+        let mut started = false;
+        let mut error: Option<ClientError> = None;
+        loop {
+            match self.read_message()? {
+                BackendMessage::CopyBothResponse(_) => {
+                    started = true;
+                    break;
+                }
+                BackendMessage::ErrorResponse(fields) => {
+                    if error.is_none() {
+                        error = Some(fields.into_client_error());
+                    }
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
+                }
+                BackendMessage::ParameterStatus(..) => {}
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    break;
+                }
+                BackendMessage::CopyInResponse(_) => {
+                    if error.is_none() {
+                        error = Some(ClientError::Unsupported(
+                            "COPY FROM STDIN where COPY BOTH was expected".to_owned(),
+                        ));
+                    }
+                    self.send_bytes(&protocol::copy_fail("expected COPY BOTH"))?;
+                }
+                BackendMessage::CopyOutResponse(_) => {
+                    if error.is_none() {
+                        error = Some(ClientError::Unsupported(
+                            "COPY TO STDOUT where COPY BOTH was expected".to_owned(),
+                        ));
+                    }
+                }
+                BackendMessage::Unknown { .. } => {}
+                other => {
+                    if error.is_none() {
+                        error = Some(ClientError::Protocol(format!(
+                            "unexpected message before COPY BOTH: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if !started {
+            return Err(ClientError::Protocol(
+                "statement did not enter COPY BOTH mode".to_owned(),
+            ));
+        }
+
+        let mut result = CopyResult::default();
+        let mut error: Option<ClientError> = None;
+        let mut callback_error: Option<ClientError> = None;
+        let mut producer_done = false;
+
+        loop {
+            if !producer_done && callback_error.is_none() {
+                match produce() {
+                    Ok(Some(chunk)) => {
+                        for part in chunk.chunks(COPY_CHUNK) {
+                            self.send_bytes(&protocol::copy_data(part))?;
+                        }
+                    }
+                    Ok(None) => {
+                        self.send_bytes(&protocol::copy_done())?;
+                        producer_done = true;
+                    }
+                    Err(failure) => {
+                        self.send_bytes(&protocol::copy_fail(
+                            "COPY BOTH aborted by client callback",
+                        ))?;
+                        callback_error = Some(failure);
+                        producer_done = true;
+                    }
+                }
+            }
+
+            match self.read_message()? {
+                BackendMessage::CopyData(data) => {
+                    let failure = if callback_error.is_none() && error.is_none() {
+                        consume(&data).err()
+                    } else {
+                        None
+                    };
+                    if let Some(failure) = failure {
+                        callback_error = Some(failure);
+                        if !producer_done {
+                            self.send_bytes(&protocol::copy_done())?;
+                            producer_done = true;
+                        }
+                    }
+                }
+                BackendMessage::CopyDone => {}
+                BackendMessage::CommandComplete(tag) => result.command_tag = Some(tag),
+                BackendMessage::ErrorResponse(fields) => {
+                    if error.is_none() {
+                        error = Some(fields.into_client_error());
+                    }
+                }
+                BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.notifications.push(notification);
+                }
+                BackendMessage::ParameterStatus(..) => {}
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    break;
+                }
+                BackendMessage::Unknown { .. } => {}
+                other => {
+                    if error.is_none() {
+                        error = Some(ClientError::Protocol(format!(
+                            "unexpected message during COPY BOTH: {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        Ok(result)
+    }
+
     /// Runs `COPY ... FROM STDIN` with an option clause appended to `sql`.
     ///
     /// `sql` should name the target and any column list, without its own
@@ -1165,6 +1465,41 @@ impl Client {
         Ok(BinaryCopyResult {
             command_tag: result.command_tag,
             rows,
+        })
+    }
+
+    /// Streams `COPY ... TO STDOUT` data into `writer`.
+    ///
+    /// Each protocol chunk is written before the next is read, so the socket
+    /// and writer provide backpressure. The writer is flushed at the end.
+    pub fn copy_out_to(
+        &mut self,
+        sql: &str,
+        mut writer: impl Write,
+    ) -> Result<CopyResult, ClientError> {
+        let result = self.copy_out_stream(sql, |chunk| {
+            writer.write_all(chunk).map_err(ClientError::from_io)
+        })?;
+        writer.flush().map_err(ClientError::from_io)?;
+        Ok(result)
+    }
+
+    /// Streams data from `reader` into `COPY ... FROM STDIN`.
+    ///
+    /// At most one bounded chunk is buffered at a time.
+    pub fn copy_in_from(
+        &mut self,
+        sql: &str,
+        mut reader: impl Read,
+    ) -> Result<CopyResult, ClientError> {
+        let mut buffer = vec![0u8; COPY_CHUNK];
+        self.copy_in_stream(sql, || {
+            let read = reader.read(&mut buffer).map_err(ClientError::from_io)?;
+            if read == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(buffer[..read].to_vec()))
+            }
         })
     }
 
@@ -1247,6 +1582,76 @@ impl Client {
         result
     }
 
+    /// Runs several parameterized statements in one pipeline.
+    ///
+    /// Every statement is queued as `Parse`/`Bind`/`Describe`/`Execute` and a
+    /// single `Sync` follows. Results are returned in statement order. The
+    /// first server error stops result collection; the rest of the pipeline is
+    /// still drained to the `Sync` boundary.
+    pub fn batch(
+        &mut self,
+        statements: &[(&str, &[Option<&str>])],
+    ) -> Result<Vec<QueryResult>, ClientError> {
+        if self.in_pipeline {
+            return Err(ClientError::Protocol(
+                "batch cannot run inside pipeline mode".to_owned(),
+            ));
+        }
+
+        let mut wire = Vec::new();
+        let mut local_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut new_statements: Vec<(String, String, usize)> = Vec::new();
+        for (result_index, (sql, parameters)) in statements.iter().enumerate() {
+            let name = if let Some(statement) = self.statement_cache.get(sql) {
+                statement.name.clone()
+            } else if let Some(name) = local_names.get(*sql) {
+                name.clone()
+            } else {
+                let name = format!("__rusty_batch_{}", self.next_statement_name);
+                self.next_statement_name += 1;
+                local_names.insert((*sql).to_owned(), name.clone());
+                new_statements.push(((*sql).to_owned(), name.clone(), result_index));
+                wire.extend(protocol::parse(&name, sql, &[]));
+                name
+            };
+
+            let encoded: Vec<Option<&[u8]>> = parameters
+                .iter()
+                .map(|parameter| parameter.map(str::as_bytes))
+                .collect();
+            wire.extend(protocol::bind("", &name, &encoded, &[]));
+            wire.extend(protocol::describe(StatementTarget::Portal, ""));
+            wire.extend(protocol::execute("", 0));
+        }
+        wire.extend(encode_sync());
+
+        self.enter_pipeline()?;
+        if let Err(error) = self.send_bytes(&wire) {
+            let _ = self.exit_pipeline();
+            return Err(error);
+        }
+        self.pending_sync = true;
+        let results = self.read_results();
+        let _ = self.exit_pipeline();
+        let results = results?;
+
+        for (sql, name, index) in new_statements {
+            let columns = results
+                .get(index)
+                .map(|result| result.columns.clone())
+                .unwrap_or_default();
+            self.statement_cache.insert(
+                sql,
+                Statement {
+                    name,
+                    parameter_oids: Vec::new(),
+                    columns,
+                },
+            );
+        }
+        Ok(results)
+    }
+
     fn collect_pipeline_results(&mut self) -> Result<Vec<QueryResult>, ClientError> {
         let mut results = Vec::new();
         let mut current = QueryResult::default();
@@ -1270,9 +1675,7 @@ impl Client {
                 BackendMessage::NotificationResponse(notification) => {
                     self.notifications.push(notification);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::BackendKeyData(process_id, secret_key) => {
                     self.cancel_token = Some(CancelToken {
                         process_id,
@@ -1344,6 +1747,74 @@ impl Client {
         map_timeout_support(self.stream.set_write_timeout(timeout))
     }
 
+    /// Sends `DISCARD ALL` and clears the local session state.
+    ///
+    /// Notifications, notices, the parameter snapshot and the prepared
+    /// statement cache are cleared even when the server rejects the command.
+    pub fn reset(&mut self) -> Result<(), ClientError> {
+        let result = self.simple_query("DISCARD ALL").map(|_| ());
+        self.parameters.clear();
+        self.notices.clear();
+        self.notifications.clear();
+        self.prepared.clear();
+        self.statement_cache.clear();
+        self.in_pipeline = false;
+        self.pending_sync = false;
+        result
+    }
+
+    /// Runs `SELECT 1` with a five-second read timeout.
+    pub fn ping(&mut self) -> Result<(), ClientError> {
+        self.ping_timeout(Duration::from_secs(5))
+    }
+
+    /// Runs `SELECT 1` with an explicit read timeout.
+    ///
+    /// The socket read timeout is cleared afterwards, including on failure.
+    pub fn ping_timeout(&mut self, timeout: Duration) -> Result<(), ClientError> {
+        self.set_read_timeout(Some(timeout))?;
+        let result = self.simple_query("SELECT 1").map(|_| ());
+        let cleared = self.set_read_timeout(None);
+        result.and(cleared)
+    }
+
+    /// Re-establishes the connection using the original options.
+    ///
+    /// Only I/O and timeout failures are retried, with exponential backoff from
+    /// [`ClientOptions::retry`]. Notice and parameter handlers are preserved.
+    pub fn reconnect(&mut self) -> Result<(), ClientError> {
+        let attempts = self.options.retry.attempts.max(1);
+        let mut notice_handler = self.notice_handler.take();
+        let mut parameter_handler = self.parameter_handler.take();
+        let mut last_error = None;
+
+        for attempt in 0..attempts {
+            match Self::connect(self.options.clone()) {
+                Ok(mut fresh) => {
+                    fresh.notice_handler = notice_handler.take();
+                    fresh.parameter_handler = parameter_handler.take();
+                    *self = fresh;
+                    return Ok(());
+                }
+                Err(error) => {
+                    if !retryable(&error) || attempt + 1 == attempts {
+                        self.notice_handler = notice_handler;
+                        self.parameter_handler = parameter_handler;
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                    std::thread::sleep(self.options.retry.delay(attempt));
+                }
+            }
+        }
+
+        self.notice_handler = notice_handler;
+        self.parameter_handler = parameter_handler;
+        Err(last_error.unwrap_or_else(|| {
+            ClientError::Protocol("reconnect exhausted without an error".to_owned())
+        }))
+    }
+
     /// The `BackendKeyData` needed to cancel this connection's queries.
     pub fn cancel_token(&self) -> Option<CancelToken> {
         self.cancel_token
@@ -1399,9 +1870,7 @@ impl Client {
                     received.push(notification);
                 }
                 BackendMessage::NoticeResponse(fields) => self.record_notice(fields),
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.parameters.insert(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::BackendKeyData(process_id, secret_key) => {
                     self.cancel_token = Some(CancelToken {
                         process_id,
@@ -1437,6 +1906,21 @@ impl Client {
         self.notice_handler = None;
     }
 
+    /// Installs a callback invoked for every `ParameterStatus` change.
+    pub fn set_parameter_handler(&mut self, handler: impl FnMut(&str, &str) + Send + 'static) {
+        self.parameter_handler = Some(Box::new(handler));
+    }
+
+    /// Removes the parameter-change callback.
+    pub fn clear_parameter_handler(&mut self) {
+        self.parameter_handler = None;
+    }
+
+    /// A copy of every run-time parameter reported so far.
+    pub fn parameter_snapshot(&self) -> BTreeMap<String, String> {
+        self.parameters.clone()
+    }
+
     /// Current transaction status from the last `ReadyForQuery`.
     pub fn transaction_status(&self) -> TransactionStatus {
         self.transaction_status
@@ -1450,6 +1934,11 @@ impl Client {
     /// All run-time parameters reported by the server.
     pub fn parameters(&self) -> &BTreeMap<String, String> {
         &self.parameters
+    }
+
+    /// Names of the prepared statements tracked on this connection.
+    pub fn prepared_statements(&self) -> Vec<String> {
+        self.prepared.iter().cloned().collect()
     }
 
     /// Sends `Terminate` and shuts the connection down.
@@ -1480,16 +1969,23 @@ impl Client {
         self.notifications.push(notification);
     }
 
-    pub(crate) fn set_parameter(&mut self, name: String, value: String) {
-        self.parameters.insert(name, value);
-    }
-
     pub(crate) fn set_transaction_status(&mut self, status: TransactionStatus) {
         self.transaction_status = status;
     }
 
     fn read_message(&mut self) -> Result<BackendMessage, ClientError> {
-        protocol::read_backend_message(&mut self.stream)
+        let message = protocol::read_backend_message(&mut self.stream)?;
+        if let BackendMessage::ParameterStatus(name, value) = &message {
+            self.apply_parameter_status(name, value);
+        }
+        Ok(message)
+    }
+
+    fn apply_parameter_status(&mut self, name: &str, value: &str) {
+        if let Some(handler) = self.parameter_handler.as_mut() {
+            handler(name, value);
+        }
+        self.parameters.insert(name.to_owned(), value.to_owned());
     }
 
     pub(crate) fn read_message_until(
@@ -1667,6 +2163,10 @@ pub(crate) fn load_client_identity(
             "sslcert and sslkey must be set together".to_owned(),
         )),
     }
+}
+
+fn retryable(error: &ClientError) -> bool {
+    matches!(error, ClientError::Io(_) | ClientError::Timeout)
 }
 
 fn map_timeout_support(result: Result<(), ClientError>) -> Result<(), ClientError> {

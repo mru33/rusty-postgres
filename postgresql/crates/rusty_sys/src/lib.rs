@@ -28,6 +28,8 @@ mod cpu;
 #[cfg(target_os = "linux")]
 mod dir;
 #[cfg(target_os = "linux")]
+mod fs;
+#[cfg(target_os = "linux")]
 mod io_uring;
 #[cfg(target_os = "linux")]
 mod locale;
@@ -35,6 +37,8 @@ mod locale;
 mod proc;
 #[cfg(target_os = "linux")]
 mod process;
+#[cfg(target_os = "linux")]
+mod timerfd;
 #[cfg(target_os = "linux")]
 mod transfer;
 
@@ -58,6 +62,8 @@ pub use cpu::*;
 #[cfg(target_os = "linux")]
 pub use dir::*;
 #[cfg(target_os = "linux")]
+pub use fs::*;
+#[cfg(target_os = "linux")]
 pub use io_uring::*;
 #[cfg(target_os = "linux")]
 pub use locale::*;
@@ -65,6 +71,8 @@ pub use locale::*;
 pub use proc::*;
 #[cfg(target_os = "linux")]
 pub use process::*;
+#[cfg(target_os = "linux")]
+pub use timerfd::*;
 #[cfg(target_os = "linux")]
 pub use transfer::*;
 

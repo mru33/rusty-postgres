@@ -30,6 +30,7 @@ Options:
   -U, --username=USERNAME   database user name
   -d, --dbname=DBNAME       database to connect to for the globals
   -f, --file=FILENAME       output file (default: standard output)
+      --role=ROLENAME       SET ROLE after connecting
   -g, --globals-only        dump roles, tablespaces and database settings only
   -r, --roles-only          dump roles only
   -t, --tablespaces-only    dump tablespaces only
@@ -38,6 +39,7 @@ Options:
       --no-role-passwords   do not emit role password verifiers
   -O, --no-owner            do not emit owner changes
   -x, --no-acl              do not emit privilege changes
+      --no-tablespaces      do not dump tablespaces
       --no-comments         do not dump comments
       --no-publications     do not dump publications
       --no-subscriptions    do not dump subscriptions
@@ -60,6 +62,7 @@ struct Options {
     no_role_passwords: bool,
     no_owner: bool,
     no_acl: bool,
+    no_tablespaces: bool,
     no_comments: bool,
     no_publications: bool,
     no_subscriptions: bool,
@@ -86,6 +89,7 @@ impl Options {
                 "--no-role-passwords" => options.no_role_passwords = true,
                 "--no-owner" => options.no_owner = true,
                 "--no-acl" => options.no_acl = true,
+                "--no-tablespaces" => options.no_tablespaces = true,
                 "--no-comments" => options.no_comments = true,
                 "--no-publications" => options.no_publications = true,
                 "--no-subscriptions" => options.no_subscriptions = true,
@@ -115,6 +119,7 @@ impl Options {
                         }
                         "username" => options.connection.user = Some(value()?),
                         "dbname" => options.connection.database = Some(value()?),
+                        "role" => options.connection.role = Some(value()?),
                         "file" => options.file = Some(PathBuf::from(value()?)),
                         other => return Err(format!("unrecognized option '--{other}'")),
                     }
@@ -221,6 +226,9 @@ fn main() -> ExitCode {
 fn run(options: &Options) -> Result<(), DumpError> {
     let params = options.connection.resolve(|name| std::env::var(name).ok());
     let mut admin = Client::connect(client_options(&params, "pg_dumpall"))?;
+    if let Some(sql) = params.role_sql() {
+        admin.simple_query(&sql)?;
+    }
 
     let roles = if options.wants_roles() {
         read_roles(&mut admin)?
@@ -232,7 +240,10 @@ fn run(options: &Options) -> Result<(), DumpError> {
     } else {
         Vec::new()
     };
-    let tablespaces = if options.wants_tablespaces() && has_relation(&mut admin, "pg_tablespace")? {
+    let tablespaces = if options.wants_tablespaces()
+        && !options.no_tablespaces
+        && has_relation(&mut admin, "pg_tablespace")?
+    {
         read_tablespaces(&mut admin)?
     } else {
         Vec::new()
@@ -330,7 +341,10 @@ fn run(options: &Options) -> Result<(), DumpError> {
 
         let mut database_params = params.clone();
         database_params.database = name.clone();
-        let client = Client::connect(client_options(&database_params, "pg_dumpall"))?;
+        let mut client = Client::connect(client_options(&database_params, "pg_dumpall"))?;
+        if let Some(sql) = database_params.role_sql() {
+            client.simple_query(&sql)?;
+        }
         let mut snapshot = Snapshot::begin_in(client, &name)?;
         let catalog = snapshot.discover()?;
         let render = RenderOptions {
@@ -346,6 +360,12 @@ fn run(options: &Options) -> Result<(), DumpError> {
             create: false,
             tables: Vec::new(),
             schemas: Vec::new(),
+            exclude_tables: Vec::new(),
+            exclude_table_data: Vec::new(),
+            exclude_schemas: Vec::new(),
+            no_security_labels: false,
+            filter_rules: Vec::new(),
+            quote_all_identifiers: false,
             encoding: None,
         };
         let plan = filter_plan(emit::plan_dump(&catalog, &render), options);
@@ -651,6 +671,13 @@ mod tests {
         assert!(options.no_role_passwords);
         assert!(options.clean);
         assert!(options.if_exists);
+    }
+
+    #[test]
+    fn tablespace_and_role_options_are_parsed() {
+        let options = parse(&["--no-tablespaces", "--role=alice"]).unwrap();
+        assert!(options.no_tablespaces);
+        assert_eq!(options.connection.role.as_deref(), Some("alice"));
     }
 
     #[test]

@@ -1015,6 +1015,11 @@ impl SpiSession {
                         "ALTER TABLE RENAME is not supported".to_owned(),
                     ));
                 }
+                other => {
+                    return Err(SpiBridgeError::Unsupported(format!(
+                        "ALTER TABLE action {other:?}"
+                    )));
+                }
             }
         }
         self.generation = self.generation.wrapping_add(1);

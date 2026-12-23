@@ -1,6 +1,6 @@
 //! HMAC keyed-hash message authentication (RFC 2104).
 
-use crate::{Sha256, Sha384, Sha512};
+use crate::{Sha1, Sha256, Sha384, Sha512};
 
 /// Generic HMAC over a hash function with the given block and output sizes.
 fn hmac<const BLOCK: usize, const OUT: usize>(
@@ -53,4 +53,12 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
 /// are hashed first, as RFC 2104 requires.
 pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
     hmac::<128, 48>(key, data, |d| Sha384::digest(d).to_vec())
+}
+
+/// HMAC-SHA-1 of `data` under `key`.
+///
+/// **Legacy:** SHA-1 is not collision resistant. Use only for compatibility
+/// with legacy protocols and data formats.
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    hmac::<64, 20>(key, data, |d| Sha1::digest(d).to_vec())
 }

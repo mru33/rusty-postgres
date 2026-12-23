@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusty_heap::{
     FreeSpaceMap, HeapTable, PageStore, TableStats, fork_path, heap::FSM_FORK_SUFFIX,
@@ -274,6 +275,7 @@ pub struct VacuumDriver {
     path: PathBuf,
     options: VacuumOptions,
     progress: Option<Arc<VacuumProgress>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl VacuumDriver {
@@ -284,6 +286,7 @@ impl VacuumDriver {
             path: path.into(),
             options,
             progress: None,
+            cancel: None,
         }
     }
 
@@ -292,6 +295,29 @@ impl VacuumDriver {
     pub fn with_progress(mut self, progress: Arc<VacuumProgress>) -> Self {
         self.progress = Some(progress);
         self
+    }
+
+    /// Attaches a cancel flag checked between vacuum phases and page writes.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns `true` when a cancel was requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+
+    fn check_cancel(&self) -> Result<(), VacuumError> {
+        if self.is_cancelled() {
+            Err(VacuumError::Config("vacuum cancelled by request".into()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Returns the attached progress record, if any.
@@ -369,6 +395,7 @@ impl VacuumDriver {
         key_hints: &[Vec<u8>],
         index_workers: usize,
     ) -> Result<VacuumOutcome, VacuumError> {
+        self.check_cancel()?;
         let mut horizon = VacuumHorizon::new(
             params.oldest_xmin,
             self.options.freeze_min_age,
@@ -419,6 +446,7 @@ impl VacuumDriver {
             progress.finish_heap();
             progress.begin_indexes(indexes.len());
         }
+        self.check_cancel()?;
 
         // Index step: remove every entry that pointed at a dead heap tuple.
         let dead_tid_stats = dead_tids.stats();
@@ -434,11 +462,13 @@ impl VacuumDriver {
             }
             progress.set_phase(VacuumPhase::TruncatingHeap);
         }
+        self.check_cancel()?;
 
         // Second pass: prune dead line pointers and redirect stubs, defragment.
         let mut last_nonempty = None;
         let mut referenced_toast = BTreeSet::new();
         for block in 0..blocks {
+            self.check_cancel()?;
             let mut page = store.read(block)?;
             page.validate()?;
             prune_page(&mut page, |_| Ok(false))?;
@@ -465,6 +495,7 @@ impl VacuumDriver {
         }
         drop(store);
 
+        self.check_cancel()?;
         if self.options.truncate {
             let keep = last_nonempty.map_or(0, |block| block + 1);
             if keep < blocks {
@@ -497,6 +528,7 @@ impl VacuumDriver {
         }
         let relfrozenxid = horizon.relfrozenxid();
 
+        self.check_cancel()?;
         let table_stats = if self.options.analyze {
             let table = HeapTable::open(&self.path)?;
             Some(table.analyze(params.snapshot, params.clog, params.current_xid)?)

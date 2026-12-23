@@ -451,7 +451,7 @@ mod tests {
     use rusty_storage::{PAGE_HEADER_SIZE, PAGE_SIZE, Page};
 
     use super::{FPI_RMID, FpiResourceManager, FullPageImage, FullPageWrites};
-    use crate::compression::{RleCodec, WalCodec};
+    use crate::compression::{Lz4Codec, RleCodec, WalCodec};
     use crate::lsn::Lsn;
     use crate::record::WalRecord;
     use crate::redo::ResourceManager;
@@ -567,5 +567,34 @@ mod tests {
         assert!(compressed.len() < raw.len());
         assert!(ratio < 0.5, "ratio {ratio}");
         assert_eq!(RleCodec.decompress(&compressed, raw.len()).unwrap(), raw);
+    }
+
+    #[test]
+    fn lz4_ratios_for_real_heap_page_and_fpi_payload() {
+        let page = sample_page();
+        let raw_page = page.as_bytes();
+        let page_lz4 = Lz4Codec.compress(raw_page).unwrap();
+        let page_ratio = page_lz4.len() as f64 / raw_page.len() as f64;
+
+        let fpi_payload = FullPageImage::capture(1, &page).encode();
+        let fpi_lz4 = Lz4Codec.compress(&fpi_payload).unwrap();
+        let fpi_ratio = fpi_lz4.len() as f64 / fpi_payload.len() as f64;
+
+        println!(
+            "LZ4 heap page: raw={} compressed={} ratio={page_ratio:.4}; FPI payload: raw={} compressed={} ratio={fpi_ratio:.4}",
+            raw_page.len(),
+            page_lz4.len(),
+            fpi_payload.len(),
+            fpi_lz4.len()
+        );
+        assert!(page_lz4.len() < raw_page.len());
+        assert_eq!(
+            Lz4Codec.decompress(&page_lz4, raw_page.len()).unwrap(),
+            raw_page
+        );
+        assert_eq!(
+            Lz4Codec.decompress(&fpi_lz4, fpi_payload.len()).unwrap(),
+            fpi_payload
+        );
     }
 }

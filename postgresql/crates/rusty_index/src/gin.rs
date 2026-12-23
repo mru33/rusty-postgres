@@ -41,6 +41,7 @@ use crate::pageinspect::{
     FLAG_DIRECTORY, FLAG_PENDING, FLAG_POSTING, IndexItem, IndexStat, PageClass, PageHeaderInfo,
     PageInspect, scan_stat,
 };
+use crate::stats::GinStats;
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -351,6 +352,7 @@ fn write_meta(store: &mut Store, meta: &GinMeta) -> Result<(), IndexError> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GinBitmap {
     tids: BTreeSet<u64>,
+    recheck: bool,
 }
 
 impl GinBitmap {
@@ -383,11 +385,23 @@ impl GinBitmap {
         self.tids.is_empty()
     }
 
+    /// Returns `true` when the caller must recheck the exact predicate.
+    #[must_use]
+    pub fn recheck(&self) -> bool {
+        self.recheck
+    }
+
+    /// Sets the recheck flag.
+    pub fn set_recheck(&mut self, recheck: bool) {
+        self.recheck = recheck;
+    }
+
     /// Returns the intersection of two bitmaps.
     #[must_use]
     pub fn and(&self, other: &Self) -> Self {
         Self {
             tids: self.tids.intersection(&other.tids).copied().collect(),
+            recheck: self.recheck || other.recheck,
         }
     }
 
@@ -396,6 +410,7 @@ impl GinBitmap {
     pub fn or(&self, other: &Self) -> Self {
         Self {
             tids: self.tids.union(&other.tids).copied().collect(),
+            recheck: self.recheck || other.recheck,
         }
     }
 
@@ -499,6 +514,31 @@ impl GinIndex {
     #[must_use]
     pub fn pending_count(&self) -> u64 {
         self.meta.pending_count
+    }
+
+    /// Returns entry-tree and posting statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when the
+    /// entry tree or a page cannot be read.
+    pub fn stats(&mut self) -> Result<GinStats, IndexError> {
+        let mut stats = GinStats {
+            entry_keys: self.entries.len()?,
+            posting_pages: 0,
+            pending_entries: self.meta.pending_count,
+            pending_pages: 0,
+        };
+        for block in 1..self.store.nblocks() {
+            let page = self.store.read(block)?;
+            let header = read_header(&page)?;
+            match header.kind {
+                GinPageKind::Posting => stats.posting_pages += 1,
+                GinPageKind::Pending => stats.pending_pages += 1,
+                GinPageKind::Free => {}
+            }
+        }
+        Ok(stats)
     }
 
     /// Inserts one key/tuple pair.
@@ -876,6 +916,22 @@ impl GinIndex {
         Ok(result.unwrap_or_default())
     }
 
+    /// Searches a bitmap and marks it for exact-predicate rechecking.
+    ///
+    /// This is the usual entry point for lossy indexes such as trigram
+    /// searches: the bitmap is a superset of the true matches and the caller
+    /// must re-evaluate the original `LIKE`, `ILIKE`, `SIMILAR TO` or regex
+    /// predicate.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`search_bitmap`](Self::search_bitmap).
+    pub fn search_bitmap_recheck(&mut self, query: &GinQuery) -> Result<GinBitmap, IndexError> {
+        let mut bitmap = self.search_bitmap(query)?;
+        bitmap.set_recheck(true);
+        Ok(bitmap)
+    }
+
     /// Returns every tuple identifier stored for `key`.
     ///
     /// # Errors
@@ -1109,6 +1165,7 @@ impl GinIndex {
     pub fn gin_check(&mut self) -> CheckReport {
         let pages = u64::from(self.store.nblocks());
         let mut report = CheckReport::new(pages, 0);
+        crate::amcheck::scan_page_errors(&mut self.store, &mut report);
         match self.check() {
             Ok(()) => {
                 report.entries = self.count_entries().unwrap_or(0);

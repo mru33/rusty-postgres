@@ -60,6 +60,46 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         path_query_array,
     )?;
+    scalar(
+        registry,
+        "jsonb_path_query_first",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB,
+        true,
+        path_query_first,
+    )?;
+    scalar(
+        registry,
+        "jsonb_path_query_last",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB,
+        true,
+        path_query_last,
+    )?;
+    scalar(
+        registry,
+        "jsonb_path_query_tz",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB_ARRAY,
+        true,
+        path_query,
+    )?;
+    scalar(
+        registry,
+        "jsonb_path_match_tz",
+        &[OID_JSONB, OID_TEXT],
+        OID_BOOL,
+        true,
+        path_match_op,
+    )?;
+    scalar(
+        registry,
+        "jsonb_path_exists_tz",
+        &[OID_JSONB, OID_TEXT],
+        OID_BOOL,
+        true,
+        path_exists_op,
+    )?;
     Ok(())
 }
 
@@ -128,4 +168,22 @@ fn path_query(args: &[Datum]) -> Result<Datum, FuncError> {
 fn path_query_array(args: &[Datum]) -> Result<Datum, FuncError> {
     let results = evaluate(args)?;
     Ok(Datum::Jsonb(JsonValue::Array(results).to_string()))
+}
+
+/// `jsonb_path_query_first`: the first result, or `NULL`.
+fn path_query_first(args: &[Datum]) -> Result<Datum, FuncError> {
+    let results = evaluate(args)?;
+    Ok(match results.first() {
+        Some(value) => Datum::Jsonb(value.to_string()),
+        None => Datum::Null,
+    })
+}
+
+/// `jsonb_path_query_last`: the last result, or `NULL`.
+fn path_query_last(args: &[Datum]) -> Result<Datum, FuncError> {
+    let results = evaluate(args)?;
+    Ok(match results.last() {
+        Some(value) => Datum::Jsonb(value.to_string()),
+        None => Datum::Null,
+    })
 }

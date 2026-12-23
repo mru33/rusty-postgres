@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 
+use rusty_crypto::CryptoError;
 use rusty_mvcc::MvccError;
 use rusty_storage::StorageError;
 
@@ -54,6 +55,10 @@ pub enum TableError {
     Storage(StorageError),
     /// The MVCC layer reported an error.
     Mvcc(MvccError),
+    /// A cryptographic operation failed.
+    Crypto(CryptoError),
+    /// The part was encrypted with a different key id.
+    WrongKey(u32),
     /// A filesystem operation failed.
     Io(io::Error),
     /// On-disk metadata is inconsistent or damaged.
@@ -84,6 +89,10 @@ impl fmt::Display for TableError {
             Self::Codec(err) => write!(f, "codec error: {err}"),
             Self::Storage(err) => write!(f, "storage error: {err}"),
             Self::Mvcc(err) => write!(f, "MVCC error: {err}"),
+            Self::Crypto(err) => write!(f, "crypto error: {err}"),
+            Self::WrongKey(key_id) => {
+                write!(f, "part was encrypted with a different key id ({key_id})")
+            }
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Corrupt(message) => write!(f, "corrupt columnar data: {message}"),
             Self::InvalidRow(message) => write!(f, "invalid row: {message}"),
@@ -99,6 +108,7 @@ impl std::error::Error for TableError {
             Self::Codec(err) => Some(err),
             Self::Storage(err) => Some(err),
             Self::Mvcc(err) => Some(err),
+            Self::Crypto(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -120,6 +130,12 @@ impl From<StorageError> for TableError {
 impl From<MvccError> for TableError {
     fn from(err: MvccError) -> Self {
         Self::Mvcc(err)
+    }
+}
+
+impl From<CryptoError> for TableError {
+    fn from(err: CryptoError) -> Self {
+        Self::Crypto(err)
     }
 }
 

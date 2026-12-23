@@ -35,16 +35,19 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusty_storage::page::{ITEM_ID_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, Page};
+use rusty_wal::WalWriter;
 
 use crate::am::{IndexAm, IndexKind};
 use crate::amcheck::CheckReport;
 use crate::error::IndexError;
+use crate::hash_wal::{HASH_RMID, HashWalOp};
 use crate::index::MAX_KEY_SIZE;
 use crate::layout::{INVALID_BLOCK, item_cost};
 use crate::pageinspect::{
     FLAG_BUCKET, FLAG_DIRECTORY, FLAG_OVERFLOW, IndexItem, IndexStat, PageClass, PageHeaderInfo,
     PageInspect, scan_stat,
 };
+use crate::stats::HashStats;
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -403,6 +406,7 @@ fn encode_directory(entries: &[u32]) -> Vec<u8> {
 pub struct HashIndex {
     pub(crate) store: Store,
     pub(crate) meta: HashMeta,
+    pub(crate) wal: Option<WalWriter>,
 }
 
 /// An iterator over every `(key, tid)` pair in a [`HashIndex`].
@@ -491,7 +495,11 @@ impl HashIndex {
             flags: if unique { FLAG_UNIQUE } else { 0 },
         };
         write_meta(&mut store, &meta)?;
-        Ok(Self { store, meta })
+        Ok(Self {
+            store,
+            meta,
+            wal: None,
+        })
     }
 
     /// Opens an existing hash index at `path`.
@@ -504,7 +512,43 @@ impl HashIndex {
         let mut store = Store::open(path)?;
         let meta = read_meta(&mut store)?;
         meta.validate(store.nblocks())?;
-        Ok(Self { store, meta })
+        Ok(Self {
+            store,
+            meta,
+            wal: None,
+        })
+    }
+
+    /// Attaches a WAL writer so later mutations are logged before being applied.
+    pub fn attach_wal(&mut self, wal: WalWriter) {
+        self.wal = Some(wal);
+    }
+
+    /// Returns `true` when a WAL writer is attached.
+    #[must_use]
+    pub fn has_wal(&self) -> bool {
+        self.wal.is_some()
+    }
+
+    /// Flushes the attached WAL writer, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when the WAL flush fails.
+    pub fn flush_wal(&mut self) -> Result<(), IndexError> {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.flush()
+                .map_err(|error| IndexError::Corrupt(format!("hash WAL flush: {error}")))?;
+        }
+        Ok(())
+    }
+
+    fn log_wal(&mut self, op: &HashWalOp) -> Result<(), IndexError> {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.append(0, HASH_RMID, op.info(), &op.encode())
+                .map_err(|error| IndexError::Corrupt(format!("hash WAL append: {error}")))?;
+        }
+        Ok(())
     }
 
     /// Returns `true` when the index enforces key uniqueness.
@@ -523,6 +567,47 @@ impl HashIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.meta.ntuples == 0
+    }
+
+    /// Returns bucket, chain and fill statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when a bucket
+    /// chain cannot be read.
+    pub fn stats(&mut self) -> Result<HashStats, IndexError> {
+        let buckets = self.bucket_count();
+        let mut used_buckets = 0u32;
+        let mut overflow_pages = 0u64;
+        let mut used_bytes = 0u64;
+        for bucket in 0..buckets {
+            let (entries, blocks) = self.chain_contents(bucket)?;
+            if !entries.is_empty() {
+                used_buckets += 1;
+            }
+            overflow_pages += blocks.len().saturating_sub(1) as u64;
+            for block in blocks {
+                let page = self.store.read(block)?;
+                used_bytes += (capacity() - page.free_space()) as u64;
+            }
+        }
+        let chain_pages = u64::from(buckets) + overflow_pages;
+        Ok(HashStats {
+            buckets,
+            used_buckets,
+            overflow_pages,
+            entries: self.meta.ntuples,
+            average_chain: if buckets == 0 {
+                0.0
+            } else {
+                self.meta.ntuples as f64 / f64::from(buckets)
+            },
+            fill_factor: if chain_pages == 0 {
+                0.0
+            } else {
+                used_bytes as f64 / (chain_pages * capacity() as u64) as f64
+            },
+        })
     }
 
     /// Iterates over every stored `(key, tid)` pair in key order.
@@ -879,9 +964,19 @@ impl HashIndex {
         if self.bucket_contains(bucket, key, tid)? {
             return Ok(false);
         }
+        self.log_wal(&HashWalOp::Insert {
+            key: key.to_vec(),
+            tid,
+        })?;
+        let before = self.meta.max_bucket;
         self.insert_raw(bucket, key, tid)?;
         self.meta.ntuples += 1;
         self.maybe_split()?;
+        if self.meta.max_bucket > before {
+            self.log_wal(&HashWalOp::Split {
+                new_bucket: self.meta.max_bucket,
+            })?;
+        }
         write_meta(&mut self.store, &self.meta)?;
         Ok(true)
     }
@@ -960,6 +1055,10 @@ impl HashIndex {
                     write_page(&mut page, &header, &items)?;
                     self.store.write(block, &mut page)?;
                 }
+                self.log_wal(&HashWalOp::Delete {
+                    key: key.to_vec(),
+                    tid,
+                })?;
                 self.meta.ntuples = self.meta.ntuples.saturating_sub(1);
                 write_meta(&mut self.store, &self.meta)?;
                 return Ok(true);
@@ -1175,6 +1274,7 @@ impl HashIndex {
         let pages = u64::from(self.store.nblocks());
         let entries = self.meta.ntuples;
         let mut report = CheckReport::new(pages, entries);
+        crate::amcheck::scan_page_errors(&mut self.store, &mut report);
         if let Err(error) = self.check() {
             report.push_error(error);
         }

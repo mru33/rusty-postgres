@@ -132,6 +132,18 @@ pub fn postgresql_conf(options: &Options, locale: &Locale) -> String {
          log_connections = on\n\
          log_disconnections = on\n",
     );
+    if !options.settings.is_empty() {
+        conf.push_str(
+            "\n\
+             #------------------------------------------------------------------------------\n\
+             # SETTINGS FROM --set\n\
+             #------------------------------------------------------------------------------\n\
+             \n",
+        );
+        for (name, value) in &options.settings {
+            conf.push_str(&format!("{name} = {value}\n"));
+        }
+    }
     conf
 }
 
@@ -250,6 +262,21 @@ mod tests {
         assert_eq!(locale, Locale::c());
         let conf = postgresql_conf(&options(), &locale);
         assert_eq!(conf.matches("= 'C'").count(), 4);
+    }
+
+    #[test]
+    fn set_settings_are_appended_to_postgresql_conf() {
+        let mut options = options();
+        options
+            .settings
+            .push(("shared_buffers".to_owned(), "256MB".to_owned()));
+        options
+            .settings
+            .push(("wal_level".to_owned(), "replica".to_owned()));
+        let conf = postgresql_conf(&options, &Locale::c());
+        assert!(conf.contains("shared_buffers = 256MB"));
+        assert!(conf.contains("wal_level = replica"));
+        assert!(conf.contains("SETTINGS FROM --set"));
     }
 
     #[test]

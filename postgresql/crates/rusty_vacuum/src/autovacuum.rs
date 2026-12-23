@@ -13,12 +13,13 @@
 //! when the shutdown flag is raised and the condvar is notified.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusty_mvcc::TransactionId;
+use rusty_mvcc::{Clog, Snapshot, TransactionId};
 
 use crate::error::VacuumError;
 use crate::horizon::xid_age;
@@ -164,15 +165,18 @@ pub struct TableEntry {
     pub activity: TableActivity,
     /// Overrides stored for the relation.
     pub reloptions: TableRelOptions,
+    /// Database that owns the relation.
+    pub database_id: u32,
 }
 
 impl TableEntry {
-    /// Creates an entry with default reloptions.
+    /// Creates an entry in database 0 with default reloptions.
     #[must_use]
     pub fn new(activity: TableActivity) -> Self {
         Self {
             activity,
             reloptions: TableRelOptions::default(),
+            database_id: 0,
         }
     }
 
@@ -182,6 +186,35 @@ impl TableEntry {
         self.reloptions = reloptions;
         self
     }
+
+    /// Attaches a database identifier.
+    #[must_use]
+    pub fn with_database_id(mut self, database_id: u32) -> Self {
+        self.database_id = database_id;
+        self
+    }
+}
+
+/// Everything a worker needs to vacuum one relation.
+///
+/// The catalog builds it on request, so each worker gets its own commit-log
+/// handle and a snapshot it can keep for the whole run.
+#[derive(Debug)]
+pub struct VacuumTarget {
+    /// Relation identifier.
+    pub table_id: u32,
+    /// Database that owns the relation.
+    pub database_id: u32,
+    /// Main relation file path.
+    pub path: PathBuf,
+    /// Snapshot to vacuum against.
+    pub snapshot: Snapshot,
+    /// Commit log handle owned by this worker.
+    pub clog: Clog,
+    /// Transaction id performing the vacuum.
+    pub current_xid: TransactionId,
+    /// Oldest xid any live snapshot can see.
+    pub oldest_xmin: TransactionId,
 }
 
 /// The decision and counters written back to the catalog for one relation.
@@ -232,6 +265,19 @@ pub trait CatalogProvider {
     ///
     /// Returns [`VacuumError`] when the catalog cannot be written.
     fn update_stats(&mut self, stats: &AutoVacuumTableStats) -> Result<(), VacuumError>;
+
+    /// Builds the worker context for `table_id`.
+    ///
+    /// Returning `None` means the relation cannot be vacuumed right now (for
+    /// example because it is locked). The default reports that no relation is
+    /// available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the catalog or commit log cannot be read.
+    fn vacuum_target(&self, _table_id: u32) -> Result<Option<VacuumTarget>, VacuumError> {
+        Ok(None)
+    }
 }
 
 /// Autovacuum thresholds and worker-pool settings.
@@ -258,6 +304,14 @@ pub struct AutoVacuumConfig {
     pub max_workers: usize,
     /// Default cost-based delay a worker applies per task.
     pub cost_delay: Duration,
+    /// Weight of dead tuples in the autovacuum priority score.
+    pub vacuum_multiplier: u64,
+    /// Weight of inserts in the autovacuum priority score.
+    pub insert_multiplier: u64,
+    /// Weight of changes since analyze in the autovacuum priority score.
+    pub analyze_multiplier: u64,
+    /// Memory budget in bytes for dead tuple identifiers.
+    pub dead_tid_budget: usize,
 }
 
 impl Default for AutoVacuumConfig {
@@ -273,6 +327,10 @@ impl Default for AutoVacuumConfig {
             freeze_max_age: 200_000_000,
             max_workers: 3,
             cost_delay: Duration::ZERO,
+            vacuum_multiplier: 10,
+            insert_multiplier: 5,
+            analyze_multiplier: 1,
+            dead_tid_budget: 64 * 1024,
         }
     }
 }

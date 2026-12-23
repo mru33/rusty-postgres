@@ -400,6 +400,183 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         json_strip_nulls,
     )?;
+
+    scalar(
+        registry,
+        "json_array",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_array,
+    )?;
+    scalar(
+        registry,
+        "json_array_absent_on_null",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_array_absent_on_null,
+    )?;
+    scalar(
+        registry,
+        "jsonb_array",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_array,
+    )?;
+    scalar(
+        registry,
+        "jsonb_array_absent_on_null",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_array_absent_on_null,
+    )?;
+    scalar(
+        registry,
+        "json_object",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        sql_json_object,
+    )?;
+    scalar(
+        registry,
+        "json_object_without_unique_keys",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_object_without_unique_keys,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        sql_jsonb_object,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object_without_unique_keys",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_object_without_unique_keys,
+    )?;
+    scalar(
+        registry,
+        "json_scalar",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_scalar,
+    )?;
+    scalar(
+        registry,
+        "jsonb_scalar",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_scalar,
+    )?;
+    scalar(
+        registry,
+        "json",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        json_constructor,
+    )?;
+    scalar(
+        registry,
+        "jsonb",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        jsonb_constructor,
+    )?;
+    scalar(
+        registry,
+        "json_serialize",
+        &[OID_JSON],
+        OID_TEXT,
+        true,
+        json_serialize,
+    )?;
+    scalar(
+        registry,
+        "jsonb_serialize",
+        &[OID_JSONB],
+        OID_TEXT,
+        true,
+        jsonb_serialize,
+    )?;
+    scalar(
+        registry,
+        "jsonb_set_lax",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB],
+        OID_JSONB,
+        false,
+        jsonb_set_lax,
+    )?;
+    scalar(
+        registry,
+        "jsonb_set_lax",
+        &[OID_JSONB, OID_TEXT_ARRAY, OID_JSONB, OID_BOOL, OID_TEXT],
+        OID_JSONB,
+        false,
+        jsonb_set_lax_full,
+    )?;
+    scalar(
+        registry,
+        "jsonb_populate_record",
+        &[OID_ANY, OID_JSONB],
+        OID_ANY,
+        true,
+        jsonb_populate_record,
+    )?;
+    scalar(
+        registry,
+        "jsonb_to_record",
+        &[OID_JSONB],
+        OID_ANY,
+        true,
+        jsonb_to_record,
+    )?;
+    scalar(
+        registry,
+        "jsonb_subscript",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB,
+        true,
+        arrow_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_subscript_int",
+        &[OID_JSONB, OID_INT4],
+        OID_JSONB,
+        true,
+        arrow_index,
+    )?;
+    scalar(
+        registry,
+        "jsonb_subscript_set",
+        &[OID_JSONB, OID_TEXT, OID_JSONB],
+        OID_JSONB,
+        true,
+        subscript_set_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_subscript_set",
+        &[OID_JSONB, OID_INT4, OID_JSONB],
+        OID_JSONB,
+        true,
+        subscript_set_int,
+    )?;
     Ok(())
 }
 
@@ -1254,4 +1431,261 @@ fn strip_nulls_value(value: JsonValue) -> JsonValue {
 fn json_strip_nulls(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = json_arg(args, 0)?;
     Ok(json_datum(strip_nulls_value(value)))
+}
+
+/// Converts an argument to a JSON value, mapping failures.
+fn argument_json(value: &Datum) -> Result<JsonValue, FuncError> {
+    datum_to_jsonb(value)
+        .map(Jsonb::into_value)
+        .map_err(|_| invalid_json(&value.to_string()))
+}
+
+/// Builds a JSON array, optionally skipping `NULL` arguments.
+fn sql_json_array(args: &[Datum], absent_on_null: bool, binary: bool) -> Result<Datum, FuncError> {
+    let mut items = Vec::with_capacity(args.len());
+    for arg in args {
+        if absent_on_null && arg.is_null() {
+            continue;
+        }
+        items.push(argument_json(arg)?);
+    }
+    let value = JsonValue::Array(items);
+    if binary {
+        rebuild_jsonb(value)
+    } else {
+        Ok(json_datum(value))
+    }
+}
+
+/// `json_array(...)`: `NULL ON NULL`.
+fn json_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_array(args, false, false)
+}
+
+/// `json_array_absent_on_null(...)`.
+fn json_array_absent_on_null(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_array(args, true, false)
+}
+
+/// `jsonb_array(...)`: `NULL ON NULL`.
+fn jsonb_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_array(args, false, true)
+}
+
+/// `jsonb_array_absent_on_null(...)`.
+fn jsonb_array_absent_on_null(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_array(args, true, true)
+}
+
+/// Converts an object key argument to text.
+fn json_key(value: &Datum) -> Result<String, FuncError> {
+    match value {
+        Datum::Null => Err(FuncError::InvalidArgument(
+            "null value not allowed for object key".into(),
+        )),
+        Datum::Text(text) => Ok(text.clone()),
+        other => {
+            let json = argument_json(other)?;
+            Ok(match json {
+                JsonValue::String(text) => text,
+                value => value.to_string(),
+            })
+        }
+    }
+}
+
+/// Builds a JSON object from alternating key/value arguments.
+fn build_sql_json_object(
+    args: &[Datum],
+    unique_keys: bool,
+    binary: bool,
+) -> Result<Datum, FuncError> {
+    if args.len() % 2 != 0 {
+        return Err(FuncError::InvalidArgument(
+            "argument list must have even number of elements".into(),
+        ));
+    }
+    let mut entries: Vec<(String, JsonValue)> = Vec::with_capacity(args.len() / 2);
+    for pair in args.chunks(2) {
+        let key = json_key(&pair[0])?;
+        if unique_keys && entries.iter().any(|(existing, _)| *existing == key) {
+            return Err(FuncError::InvalidArgument(
+                "duplicate JSON object key value".into(),
+            ));
+        }
+        entries.push((key, argument_json(&pair[1])?));
+    }
+    let value = JsonValue::Object(entries);
+    if binary {
+        rebuild_jsonb(value)
+    } else {
+        Ok(json_datum(value))
+    }
+}
+
+/// `json_object(...)` with unique keys enforced.
+fn sql_json_object(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, true, false)
+}
+
+/// `json_object_without_unique_keys(...)`.
+fn json_object_without_unique_keys(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, false, false)
+}
+
+/// `jsonb_object(...)` with unique keys enforced.
+fn sql_jsonb_object(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, true, true)
+}
+
+/// `jsonb_object_without_unique_keys(...)`.
+fn jsonb_object_without_unique_keys(args: &[Datum]) -> Result<Datum, FuncError> {
+    build_sql_json_object(args, false, true)
+}
+
+/// Builds a JSON scalar from a SQL scalar.
+fn sql_json_scalar(args: &[Datum], binary: bool) -> Result<Datum, FuncError> {
+    let value = args.first().unwrap_or(&Datum::Null);
+    let json = argument_json(value)?;
+    if matches!(json, JsonValue::Array(_) | JsonValue::Object(_)) {
+        return Err(FuncError::InvalidArgument(
+            "cannot use non-scalar value in JSON_SCALAR".into(),
+        ));
+    }
+    if binary {
+        rebuild_jsonb(json)
+    } else {
+        Ok(json_datum(json))
+    }
+}
+
+/// `json_scalar(any)`.
+fn json_scalar(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_scalar(args, false)
+}
+
+/// `jsonb_scalar(any)`.
+fn jsonb_scalar(args: &[Datum]) -> Result<Datum, FuncError> {
+    sql_json_scalar(args, true)
+}
+
+/// `json(any)`.
+fn json_constructor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().unwrap_or(&Datum::Null);
+    Ok(json_datum(argument_json(value)?))
+}
+
+/// `jsonb(any)`.
+fn jsonb_constructor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().unwrap_or(&Datum::Null);
+    rebuild_jsonb(argument_json(value)?)
+}
+
+/// `json_serialize(json)`.
+fn json_serialize(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Json(text)) => JsonValue::parse(text)
+            .map(|value| Datum::Text(value.to_string()))
+            .map_err(|_| invalid_json(text)),
+        other => Err(wrong_type("json", other)),
+    }
+}
+
+/// `jsonb_serialize(jsonb)`.
+fn jsonb_serialize(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    Ok(Datum::Text(value.to_string()))
+}
+
+/// `jsonb_set_lax(target, path, new_value)`.
+fn jsonb_set_lax(args: &[Datum]) -> Result<Datum, FuncError> {
+    set_lax_impl(args, true, "use_json_null")
+}
+
+/// `jsonb_set_lax(target, path, new_value, create_if_missing, treatment)`.
+fn jsonb_set_lax_full(args: &[Datum]) -> Result<Datum, FuncError> {
+    let create = match args.get(3) {
+        Some(Datum::Bool(create)) => *create,
+        None | Some(Datum::Null) => true,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    let treatment = match args.get(4) {
+        Some(Datum::Text(treatment)) => treatment.as_str(),
+        None | Some(Datum::Null) => "use_json_null",
+        other => return Err(wrong_type("text", other)),
+    };
+    set_lax_impl(args, create, treatment)
+}
+
+/// Shared implementation of `jsonb_set_lax`.
+fn set_lax_impl(args: &[Datum], create: bool, treatment: &str) -> Result<Datum, FuncError> {
+    let target = match args.first() {
+        Some(Datum::Null) | None => return Ok(Datum::Null),
+        Some(Datum::Jsonb(text) | Datum::Json(text)) => {
+            Jsonb::parse(text).map_err(|_| invalid_json(text))?
+        }
+        Some(other) => return Err(wrong_type("jsonb", Some(other))),
+    };
+    let path = text_array_arg(args, 1)?;
+    match args.get(2).unwrap_or(&Datum::Null) {
+        Datum::Null => match treatment {
+            "raise_exception" => Err(FuncError::InvalidArgument(
+                "null value cannot be added to jsonb".into(),
+            )),
+            "use_json_null" => {
+                let mut json = target.into_value();
+                set_path(&mut json, &path, JsonValue::Null, create);
+                rebuild_jsonb(json)
+            }
+            "delete_key" => {
+                let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                Ok(jsonb_datum(target.delete_path(&refs)))
+            }
+            "return_target" => Ok(jsonb_datum(target)),
+            other => Err(FuncError::InvalidArgument(format!(
+                "unrecognized null_value_treatment: \"{other}\""
+            ))),
+        },
+        Datum::Jsonb(text) | Datum::Json(text) => {
+            let new_value = Jsonb::parse(text).map_err(|_| invalid_json(text))?;
+            let mut json = target.into_value();
+            set_path(&mut json, &path, new_value.into_value(), create);
+            rebuild_jsonb(json)
+        }
+        other => Err(wrong_type("jsonb", Some(other))),
+    }
+}
+
+/// `jsonb_populate_record(base, jsonb)`: recognized but not implemented.
+fn jsonb_populate_record(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported(
+        "jsonb_populate_record is not supported".into(),
+    ))
+}
+
+/// `jsonb_to_record(jsonb)`: recognized but not implemented.
+fn jsonb_to_record(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported(
+        "jsonb_to_record is not supported".into(),
+    ))
+}
+
+/// `jsonb_subscript_set(target, key, value)`.
+fn subscript_set_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let target = jsonb_arg(args, 0)?;
+    let key = text_arg(args, 1)?;
+    let value = jsonb_arg(args, 2)?;
+    let mut json = target.into_value();
+    set_path(&mut json, &[key.to_owned()], value.into_value(), true);
+    rebuild_jsonb(json)
+}
+
+/// `jsonb_subscript_set(target, index, value)`.
+fn subscript_set_int(args: &[Datum]) -> Result<Datum, FuncError> {
+    let target = jsonb_arg(args, 0)?;
+    let index = int_arg(args, 1)?;
+    let value = jsonb_arg(args, 2)?;
+    let mut json = target.into_value();
+    set_path(&mut json, &[index.to_string()], value.into_value(), true);
+    rebuild_jsonb(json)
 }

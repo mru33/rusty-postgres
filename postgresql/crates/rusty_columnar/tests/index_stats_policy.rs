@@ -258,8 +258,8 @@ fn verify_rejects_corrupted_footer() {
     let part = &table.parts()[0];
     let path = part.path().to_path_buf();
     let mut blob = part.read_blob().expect("read");
-    let last = blob.len() - 13;
-    blob[last] ^= 0xff;
+    let parsed = part::parse_part_blob(&blob).expect("parse");
+    blob[parsed.footer_start + 9] ^= 0xff;
     part::write_part_bytes(&path, &blob).expect("write");
     assert!(Part::open(part.id(), &path).is_err());
 }

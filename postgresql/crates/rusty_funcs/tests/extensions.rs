@@ -499,7 +499,7 @@ fn convert_functions_use_encoding_names() {
         call_err(
             &registry,
             "convert_from",
-            &[Datum::Bytea(vec![0xff]), text("KOI8U")]
+            &[Datum::Bytea(vec![0xff]), text("NOT_AN_ENCODING")]
         ),
         FuncError::InvalidArgument(_)
     ));

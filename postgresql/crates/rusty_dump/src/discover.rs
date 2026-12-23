@@ -24,6 +24,17 @@ enum Flavor {
     Rusty,
 }
 
+/// Transaction statement used for a serializable, deferrable snapshot.
+pub const SERIALIZABLE_DEFERRABLE_BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE DEFERRABLE";
+
+/// The statement that adopts an exported snapshot.
+pub fn snapshot_statement(snapshot: &str) -> String {
+    format!(
+        "SET TRANSACTION SNAPSHOT {}",
+        crate::quote::quote_literal(snapshot)
+    )
+}
+
 /// A connection holding a consistent snapshot open.
 #[derive(Debug)]
 pub struct Snapshot {
@@ -60,8 +71,21 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the server rejects the transaction statement.
-    pub fn begin(mut client: Client) -> Result<Self, DumpError> {
-        client.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
+    pub fn begin(client: Client) -> Result<Self, DumpError> {
+        Self::begin_with(client, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    }
+
+    /// Opens a serializable, deferrable snapshot transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the transaction statement.
+    pub fn begin_serializable(client: Client) -> Result<Self, DumpError> {
+        Self::begin_with(client, SERIALIZABLE_DEFERRABLE_BEGIN)
+    }
+
+    fn begin_with(mut client: Client, statement: &str) -> Result<Self, DumpError> {
+        client.simple_query(statement)?;
         // An empty search path makes the server's deparse functions emit
         // schema-qualified names, which is what a restore with an empty
         // search path needs.
@@ -87,6 +111,37 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    /// Opens a serializable, deferrable snapshot and records the database
+    /// name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the transaction statement.
+    pub fn begin_in_serializable(
+        client: Client,
+        database: impl Into<String>,
+    ) -> Result<Self, DumpError> {
+        let mut snapshot = Self::begin_serializable(client)?;
+        snapshot.database_hint = database.into();
+        Ok(snapshot)
+    }
+
+    /// Begins a snapshot that reuses an exported snapshot identifier and
+    /// records the database name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the transaction or the snapshot.
+    pub fn begin_in_with_snapshot(
+        client: Client,
+        database: impl Into<String>,
+        snapshot: &str,
+    ) -> Result<Self, DumpError> {
+        let mut session = Self::begin_with_snapshot(client, snapshot)?;
+        session.database_hint = database.into();
+        Ok(session)
+    }
+
     /// Begins a snapshot that reuses an exported snapshot identifier.
     ///
     /// The transaction that exported the snapshot must stay open until this
@@ -97,10 +152,7 @@ impl Snapshot {
     /// Returns an error if the server rejects the transaction or the snapshot.
     pub fn begin_with_snapshot(mut client: Client, snapshot: &str) -> Result<Self, DumpError> {
         client.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
-        client.simple_query(&format!(
-            "SET TRANSACTION SNAPSHOT {}",
-            quote_literal(snapshot)
-        ))?;
+        client.simple_query(&snapshot_statement(snapshot))?;
         client.simple_query("SET search_path = ''")?;
         Ok(Self {
             client,
@@ -1718,6 +1770,9 @@ struct Rows {
 impl Rows {
     fn fetch(client: &mut Client, sql: &str) -> Result<Self, DumpError> {
         let result = query_result(client, sql).map_err(|error| {
+            if error.sqlstate() == Some("55P03") {
+                return error;
+            }
             DumpError::Catalog(format!("{error}\nwhile running catalog query:\n{sql}"))
         })?;
         let index = result
@@ -1827,6 +1882,22 @@ mod tests {
         assert_eq!(schema_name(11, ""), "pg_catalog");
         assert_eq!(schema_name(2200, "custom"), "custom");
         assert_eq!(schema_name(4242, ""), "schema_4242");
+    }
+
+    #[test]
+    fn snapshot_statement_quotes_the_identifier() {
+        assert_eq!(
+            snapshot_statement("0001-1"),
+            "SET TRANSACTION SNAPSHOT '0001-1'"
+        );
+    }
+
+    #[test]
+    fn serializable_snapshot_statement_is_deferrable() {
+        assert_eq!(
+            SERIALIZABLE_DEFERRABLE_BEGIN,
+            "BEGIN ISOLATION LEVEL SERIALIZABLE DEFERRABLE"
+        );
     }
 
     #[test]

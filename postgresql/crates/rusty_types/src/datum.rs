@@ -3,24 +3,27 @@
 use std::fmt;
 
 use crate::array;
+use crate::bitstring::BitString;
 use crate::catalog::{
     Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
     Xid8,
 };
 use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use crate::geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
 use crate::jsonpath::JsonPath;
 use crate::money::Money;
-use crate::network::{Cidr, Inet, MacAddr};
+use crate::network::{Cidr, Inet, MacAddr, MacAddr8};
 use crate::numeric::Numeric;
 use crate::oid::{
-    OID_BOOL, OID_BYTEA, OID_CID, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
-    OID_INT2VECTOR, OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB,
-    OID_JSONPATH, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PG_LSN,
+    OID_BIT, OID_BOOL, OID_BOX, OID_BYTEA, OID_CID, OID_CIDR, OID_CIRCLE, OID_DATE, OID_FLOAT4,
+    OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID,
+    OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8, OID_MONEY,
+    OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT, OID_POLYGON,
     OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TID,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_XID,
-    OID_XID8, OID_XML,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
+    OID_XID, OID_XID8, OID_XML,
 };
 use crate::range::{MultirangeDatum, RangeDatum};
 use crate::tsquery::TsQuery;
@@ -127,6 +130,33 @@ pub enum Datum {
     RegNamespace(RegNamespace),
     /// `regrole`.
     RegRole(RegRole),
+    /// A value of a user-defined enum type.
+    Enum {
+        /// Enum type OID.
+        oid: u32,
+        /// Selected label.
+        label: String,
+    },
+    /// `bit(n)`.
+    Bit(BitString),
+    /// `varbit(n)`.
+    VarBit(BitString),
+    /// `macaddr8`.
+    MacAddr8(MacAddr8),
+    /// `point`.
+    Point(Point),
+    /// `line`.
+    Line(Line),
+    /// `lseg`.
+    LineSegment(LineSegment),
+    /// `box`.
+    Box(GeoBox),
+    /// `path`.
+    Path(Path),
+    /// `polygon`.
+    Polygon(Polygon),
+    /// `circle`.
+    Circle(Circle),
 }
 
 impl Datum {
@@ -183,6 +213,17 @@ impl Datum {
             Self::RegProc(_) => OID_REGPROC,
             Self::RegNamespace(_) => OID_REGNAMESPACE,
             Self::RegRole(_) => OID_REGROLE,
+            Self::Enum { oid, .. } => *oid,
+            Self::Bit(_) => OID_BIT,
+            Self::VarBit(_) => OID_VARBIT,
+            Self::MacAddr8(_) => OID_MACADDR8,
+            Self::Point(_) => OID_POINT,
+            Self::Line(_) => OID_LINE,
+            Self::LineSegment(_) => OID_LSEG,
+            Self::Box(_) => OID_BOX,
+            Self::Path(_) => OID_PATH,
+            Self::Polygon(_) => OID_POLYGON,
+            Self::Circle(_) => OID_CIRCLE,
         }
     }
 
@@ -231,6 +272,17 @@ impl Datum {
             Self::RegProc(_) => "regproc",
             Self::RegNamespace(_) => "regnamespace",
             Self::RegRole(_) => "regrole",
+            Self::Enum { .. } => "enum",
+            Self::Bit(_) => "bit",
+            Self::VarBit(_) => "varbit",
+            Self::MacAddr8(_) => "macaddr8",
+            Self::Point(_) => "point",
+            Self::Line(_) => "line",
+            Self::LineSegment(_) => "lseg",
+            Self::Box(_) => "box",
+            Self::Path(_) => "path",
+            Self::Polygon(_) => "polygon",
+            Self::Circle(_) => "circle",
         }
     }
 
@@ -341,6 +393,16 @@ impl fmt::Display for Datum {
             Self::RegProc(value) => write!(f, "{value}"),
             Self::RegNamespace(value) => write!(f, "{value}"),
             Self::RegRole(value) => write!(f, "{value}"),
+            Self::Enum { label, .. } => f.write_str(label),
+            Self::Bit(value) | Self::VarBit(value) => write!(f, "{value}"),
+            Self::MacAddr8(value) => write!(f, "{value}"),
+            Self::Point(value) => write!(f, "{value}"),
+            Self::Line(value) => write!(f, "{value}"),
+            Self::LineSegment(value) => write!(f, "{value}"),
+            Self::Box(value) => write!(f, "{value}"),
+            Self::Path(value) => write!(f, "{value}"),
+            Self::Polygon(value) => write!(f, "{value}"),
+            Self::Circle(value) => write!(f, "{value}"),
         }
     }
 }

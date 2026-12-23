@@ -2,6 +2,7 @@
 //! vector, stored through [`RelationFile`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusty_storage::{PAGE_SIZE, Page, RelationFile, crc32c};
 use rusty_types::Datum;
@@ -12,6 +13,7 @@ use crate::column::{
     ChunkMeta, ColumnKind, Reader, Recipe, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
 };
 use crate::error::TableError;
+use crate::part_codec::{NONCE_LEN, NoEncryption, PartCodec, TAG_LEN};
 use crate::statistics::TableStatistics;
 use crate::varint::write_u64;
 
@@ -20,11 +22,12 @@ pub const PART_MAGIC: [u8; 8] = *b"RCPART01";
 /// Magic stored at the start of every part footer.
 pub const FOOTER_MAGIC: [u8; 8] = *b"RCLMNFTR";
 /// Current part format version.
-pub const PART_VERSION: u32 = 2;
+pub const PART_VERSION: u32 = 3;
 
 const STORAGE_HEADER_LEN: usize = 16;
 const CHECKSUM_LEN: usize = 4;
 const FOOTER_LEN_LEN: usize = 8;
+const TRAILER_LEN: usize = TAG_LEN + CHECKSUM_LEN + FOOTER_LEN_LEN;
 
 /// Descriptor of one column chunk inside a row group.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +125,12 @@ pub struct PartFooter {
     pub total_rows: u64,
     /// Oldest `xmin` at the last vacuum, or 0 when never vacuumed.
     pub vacuum_horizon: u32,
+    /// Codec tag for the data region (0 plain, 1 ChaCha20-Poly1305).
+    pub codec: u8,
+    /// Key identifier of the encryption key.
+    pub key_id: u32,
+    /// AEAD nonce of the data region.
+    pub nonce: [u8; NONCE_LEN],
     /// Row-group directory.
     pub row_groups: Vec<RowGroupDirectory>,
     /// Deleted row positions with their deleting transaction ids.
@@ -231,6 +240,9 @@ impl PartFooter {
         put_u32(&mut out, self.column_count);
         put_u64(&mut out, self.total_rows);
         put_u32(&mut out, self.vacuum_horizon);
+        out.push(self.codec);
+        put_u32(&mut out, self.key_id);
+        out.extend_from_slice(&self.nonce);
         put_u32(&mut out, self.row_groups.len() as u32);
         for row_group in &self.row_groups {
             put_u64(&mut out, row_group.first_row);
@@ -280,6 +292,17 @@ impl PartFooter {
         check_count(column_count)?;
         let total_rows = reader.u64()?;
         let vacuum_horizon = reader.u32()?;
+        let codec = reader.u8()?;
+        if codec > 1 {
+            return Err(TableError::corrupt("unknown part codec"));
+        }
+        let key_id = reader.u32()?;
+        let nonce = {
+            let bytes = reader.bytes(NONCE_LEN)?;
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce.copy_from_slice(bytes);
+            nonce
+        };
         let row_group_count = reader.u32()? as usize;
         check_count(row_group_count)?;
         let mut row_groups = Vec::with_capacity(row_group_count);
@@ -350,6 +373,9 @@ impl PartFooter {
             column_count: column_count as u32,
             total_rows,
             vacuum_horizon,
+            codec,
+            key_id,
+            nonce,
             row_groups,
             delete_vector,
             statistics,
@@ -414,19 +440,36 @@ pub struct Part {
     path: PathBuf,
     footer: PartFooter,
     stored_bytes: u64,
+    codec: Arc<dyn PartCodec>,
 }
 
 impl Part {
-    /// Opens a part and parses its footer.
+    /// Opens an unencrypted part and parses its footer.
     pub fn open(id: u64, path: impl AsRef<Path>) -> Result<Self, TableError> {
+        Self::open_with_codec(id, path, Arc::new(NoEncryption))
+    }
+
+    /// Opens a part with the codec that can decrypt its data region.
+    pub fn open_with_codec(
+        id: u64,
+        path: impl AsRef<Path>,
+        codec: Arc<dyn PartCodec>,
+    ) -> Result<Self, TableError> {
         let path = path.as_ref().to_path_buf();
         let blob = read_part_bytes(&path)?;
         let parsed = parse_part_blob(&blob)?;
+        if parsed.footer.codec != codec.codec_tag() {
+            return Err(TableError::WrongKey(parsed.footer.key_id));
+        }
+        if parsed.footer.codec != 0 && parsed.footer.key_id != codec.key_id() {
+            return Err(TableError::WrongKey(parsed.footer.key_id));
+        }
         Ok(Self {
             id,
             path,
             footer: parsed.footer,
             stored_bytes: blob.len() as u64,
+            codec,
         })
     }
 
@@ -465,9 +508,29 @@ impl Part {
         self.stored_bytes
     }
 
-    /// Reads and parses the whole part blob.
+    fn read_plaintext(&self) -> Result<(Vec<u8>, PartFooter, [u8; TAG_LEN]), TableError> {
+        let raw = read_part_bytes(&self.path)?;
+        let parsed = parse_part_blob(&raw)?;
+        if parsed.footer.codec != self.codec.codec_tag() {
+            return Err(TableError::WrongKey(parsed.footer.key_id));
+        }
+        if parsed.footer.codec != 0 && parsed.footer.key_id != self.codec.key_id() {
+            return Err(TableError::WrongKey(parsed.footer.key_id));
+        }
+        let mut data = raw[..parsed.data_len].to_vec();
+        if parsed.footer.codec != 0 {
+            let footer_end = raw.len() - TRAILER_LEN;
+            let aad = &raw[parsed.data_len..footer_end];
+            self.codec
+                .decrypt(&parsed.footer.nonce, aad, &mut data, &parsed.tag)?;
+        }
+        Ok((data, parsed.footer, parsed.tag))
+    }
+
+    /// Reads the logical part blob with its data region decrypted.
     pub fn read_blob(&self) -> Result<Vec<u8>, TableError> {
-        read_part_bytes(&self.path)
+        let (data, footer, _) = self.read_plaintext()?;
+        Ok(assemble_part(&data, &footer))
     }
 
     /// Statistics for every column in the part.
@@ -478,15 +541,8 @@ impl Part {
 
     /// Rewrites the part with its current footer (used after deletes).
     pub fn rewrite_footer(&mut self) -> Result<(), TableError> {
-        let blob = read_part_bytes(&self.path)?;
-        let parsed = parse_part_blob(&blob)?;
-        let data = &blob[..parsed.data_len];
-        let footer = self.footer.serialize();
-        let mut updated = data.to_vec();
-        updated.extend_from_slice(&footer);
-        let checksum = crc32c(&updated);
-        updated.extend_from_slice(&checksum.to_le_bytes());
-        updated.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+        let (data, _, _) = self.read_plaintext()?;
+        let updated = assemble_part_with_codec(&data, &self.footer, self.codec.as_ref())?;
         write_part_bytes(&self.path, &updated)?;
         self.stored_bytes = updated.len() as u64;
         Ok(())
@@ -887,34 +943,44 @@ pub struct ParsedPart {
     pub footer_start: usize,
     /// End of the chunk data (equal to `footer_start`).
     pub data_len: usize,
+    /// AEAD tag of the data region (all zero when unencrypted).
+    pub tag: [u8; TAG_LEN],
 }
 
 /// Parses a part blob, validating its checksum, footer and chunk bounds.
+///
+/// The authentication tag is returned but not verified; only a [`Part`] with
+/// the matching [`PartCodec`] can decrypt and authenticate the data region.
 pub fn parse_part_blob(blob: &[u8]) -> Result<ParsedPart, TableError> {
-    if blob.len() < CHECKSUM_LEN + FOOTER_LEN_LEN {
+    if blob.len() < TRAILER_LEN {
         return Err(TableError::corrupt("part is shorter than its trailer"));
     }
     let checksum_offset = blob.len() - CHECKSUM_LEN - FOOTER_LEN_LEN;
+    let tag_start = checksum_offset
+        .checked_sub(TAG_LEN)
+        .ok_or_else(|| TableError::corrupt("part is shorter than its trailer"))?;
     let mut length_bytes = [0u8; 8];
     length_bytes.copy_from_slice(&blob[blob.len() - FOOTER_LEN_LEN..]);
     let footer_len = u64::from_le_bytes(length_bytes);
     let footer_len = usize::try_from(footer_len)
         .map_err(|_| TableError::corrupt("footer length does not fit"))?;
-    if footer_len > checksum_offset {
+    if footer_len > tag_start {
         return Err(TableError::corrupt("footer length exceeds part size"));
     }
-    let footer_start = checksum_offset - footer_len;
+    let footer_start = tag_start - footer_len;
     let stored = u32::from_le_bytes([
         blob[checksum_offset],
         blob[checksum_offset + 1],
         blob[checksum_offset + 2],
         blob[checksum_offset + 3],
     ]);
-    let computed = crc32c(&blob[..checksum_offset]);
+    let computed = crc32c(&blob[..tag_start]);
     if stored != computed {
         return Err(TableError::corrupt("part checksum mismatch"));
     }
-    let footer = PartFooter::parse(&blob[footer_start..checksum_offset])?;
+    let mut tag = [0u8; TAG_LEN];
+    tag.copy_from_slice(&blob[tag_start..checksum_offset]);
+    let footer = PartFooter::parse(&blob[footer_start..tag_start])?;
     for row_group in &footer.row_groups {
         let mvcc = row_group.mvcc.iter().flat_map(|mvcc| mvcc.all());
         for chunk in row_group.chunks.iter().chain(mvcc) {
@@ -931,6 +997,7 @@ pub fn parse_part_blob(blob: &[u8]) -> Result<ParsedPart, TableError> {
         footer,
         footer_start,
         data_len: footer_start,
+        tag,
     })
 }
 
@@ -1002,17 +1069,42 @@ pub fn read_part_bytes(path: &Path) -> Result<Vec<u8>, TableError> {
     Ok(blob)
 }
 
-/// Builds a complete part blob from chunk data and a footer.
+/// Builds a complete unencrypted part blob from chunk data and a footer.
 #[must_use]
 pub fn assemble_part(data: &[u8], footer: &PartFooter) -> Vec<u8> {
-    let footer = footer.serialize();
-    let mut blob = Vec::with_capacity(data.len() + footer.len() + CHECKSUM_LEN + FOOTER_LEN_LEN);
+    let footer_bytes = footer.serialize();
+    let mut blob = Vec::with_capacity(data.len() + footer_bytes.len() + TRAILER_LEN);
     blob.extend_from_slice(data);
-    blob.extend_from_slice(&footer);
+    blob.extend_from_slice(&footer_bytes);
     let checksum = crc32c(&blob);
+    blob.extend_from_slice(&[0u8; TAG_LEN]);
     blob.extend_from_slice(&checksum.to_le_bytes());
-    blob.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&(footer_bytes.len() as u64).to_le_bytes());
     blob
+}
+
+/// Builds a part blob, encrypting the data region with `codec`.
+///
+/// The serialized footer is the AEAD associated data, so any footer change is
+/// detected by authentication.
+pub fn assemble_part_with_codec(
+    data: &[u8],
+    footer: &PartFooter,
+    codec: &dyn PartCodec,
+) -> Result<Vec<u8>, TableError> {
+    let mut footer = footer.clone();
+    footer.codec = codec.codec_tag();
+    footer.key_id = codec.key_id();
+    footer.nonce = codec.make_nonce()?;
+    let footer_bytes = footer.serialize();
+    let mut blob = data.to_vec();
+    let tag = codec.encrypt(&footer.nonce, &footer_bytes, &mut blob)?;
+    blob.extend_from_slice(&footer_bytes);
+    let checksum = crc32c(&blob);
+    blob.extend_from_slice(&tag);
+    blob.extend_from_slice(&checksum.to_le_bytes());
+    blob.extend_from_slice(&(footer_bytes.len() as u64).to_le_bytes());
+    Ok(blob)
 }
 
 /// Returns the zone map of a chunk, if the footer has one.
@@ -1047,6 +1139,9 @@ mod tests {
             column_count: 1,
             total_rows: 2,
             vacuum_horizon: 0,
+            codec: 0,
+            key_id: 0,
+            nonce: [0; NONCE_LEN],
             row_groups: vec![RowGroupDirectory {
                 first_row: 0,
                 row_count: 2,

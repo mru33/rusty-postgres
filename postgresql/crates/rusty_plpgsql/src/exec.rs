@@ -11,6 +11,7 @@ use rusty_sql::span::Span;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_INT4, OID_INVALID, OID_TEXT};
 
+use crate::analysis::PlpgsqlAnalysis;
 use crate::ast::{
     AliasTarget, Block, Condition, CursorParam, DeclType, DiagnosticItem, ExceptionHandler,
     FetchDirection, IntoClause, Query, RaiseLevel, RaiseOptionKind, SqlStmt, Stmt, Target,
@@ -265,6 +266,7 @@ pub struct PlpgsqlFunction {
     source: String,
     name: Option<String>,
     kind: RoutineKind,
+    routine_oid: u32,
 }
 
 impl PlpgsqlFunction {
@@ -308,6 +310,7 @@ impl PlpgsqlFunction {
             source: source.to_owned(),
             name: None,
             kind: RoutineKind::Function,
+            routine_oid: 0,
         })
     }
 
@@ -346,6 +349,43 @@ impl PlpgsqlFunction {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
+    }
+
+    /// Sets the routine OID reported by `GET DIAGNOSTICS ... PG_ROUTINE_OID`.
+    #[must_use]
+    pub fn with_routine_oid(mut self, oid: u32) -> Self {
+        self.routine_oid = oid;
+        self
+    }
+
+    /// Runs the static analysis pass over the compiled body.
+    ///
+    /// Diagnostics are reported with their byte positions in the original
+    /// source. Nested PL/pgSQL calls are not resolved, so unknown function
+    /// names are reported as errors; use
+    /// [`PlpgsqlFunction::analyze_with_resolver`] to let a resolver answer for
+    /// them.
+    #[must_use]
+    pub fn analyze(&self) -> PlpgsqlAnalysis {
+        crate::analysis::analyze(
+            &self.program,
+            &self.params,
+            self.return_type,
+            &self.source,
+            None,
+        )
+    }
+
+    /// Runs the static analysis pass with a resolver for nested calls.
+    #[must_use]
+    pub fn analyze_with_resolver(&self, resolver: &dyn FunctionResolver) -> PlpgsqlAnalysis {
+        crate::analysis::analyze(
+            &self.program,
+            &self.params,
+            self.return_type,
+            &self.source,
+            Some(resolver),
+        )
     }
 
     /// Sets the iteration limit applied to each loop.
@@ -440,6 +480,7 @@ impl PlpgsqlFunction {
             &self.source,
             self.kind,
         );
+        runtime.routine_oid = self.routine_oid;
         runtime.frames.push(Frame::new());
         let mut input_index = 0;
         for def in &self.params {
@@ -586,6 +627,7 @@ impl PlpgsqlFunction {
             &self.source,
             RoutineKind::Trigger,
         );
+        runtime.routine_oid = self.routine_oid;
         runtime.frames.push(Frame::new());
         install_trigger_variables(&mut runtime, context);
         let control = match runtime.exec_block(&self.program) {
@@ -760,11 +802,13 @@ struct Runtime<'a> {
     resolver: &'a mut dyn FunctionResolver,
     registry: Registry,
     frames: Vec<Frame>,
+    labels: Vec<(String, usize)>,
     param_names: Vec<String>,
     cursors: HashMap<String, Portal>,
     bound_cursors: HashMap<String, BoundCursor>,
     source: &'a str,
     kind: RoutineKind,
+    routine_oid: u32,
     rows: Vec<Vec<Datum>>,
     return_value: Option<PlValue>,
     notices: Vec<Notice>,
@@ -798,11 +842,13 @@ impl<'a> Runtime<'a> {
             resolver,
             registry: Registry::bootstrap(),
             frames: Vec::new(),
+            labels: Vec::new(),
             param_names,
             cursors: HashMap::new(),
             bound_cursors: HashMap::new(),
             source,
             kind,
+            routine_oid: 0,
             rows: Vec::new(),
             return_value: None,
             notices: Vec::new(),
@@ -873,14 +919,7 @@ impl<'a> Runtime<'a> {
         match parts {
             [name] => {
                 if let Some(value) = self.resolve_var(name) {
-                    return Some(match value {
-                        PlValue::Scalar(datum) => datum,
-                        PlValue::Row(row) => row
-                            .fields
-                            .first()
-                            .map(|(_, value)| value.clone())
-                            .unwrap_or(Datum::Null),
-                    });
+                    return Some(value_for_expr(&value));
                 }
                 match name.as_str() {
                     "found" => Some(Datum::Bool(self.found)),
@@ -899,10 +938,38 @@ impl<'a> Runtime<'a> {
                     _ => None,
                 }
             }
-            [base, field] => match self.resolve_var(base)? {
-                PlValue::Row(row) => row.get(field).cloned(),
-                PlValue::Scalar(_) => None,
-            },
+            [qualifier, name] => {
+                if let Some(frame_index) = self
+                    .labels
+                    .iter()
+                    .rev()
+                    .find(|(label, _)| label == qualifier)
+                    .map(|(_, index)| *index)
+                {
+                    return self
+                        .frames
+                        .get(frame_index)?
+                        .vars
+                        .get(name)
+                        .map(|slot| value_for_expr(&slot.value));
+                }
+                match self.resolve_var(qualifier)? {
+                    PlValue::Row(row) => row.get(name).cloned(),
+                    PlValue::Scalar(_) => None,
+                }
+            }
+            [qualifier, base, field] => {
+                let frame_index = self
+                    .labels
+                    .iter()
+                    .rev()
+                    .find(|(label, _)| label == qualifier)
+                    .map(|(_, index)| *index)?;
+                match &self.frames.get(frame_index)?.vars.get(base)?.value {
+                    PlValue::Row(row) => row.get(field).cloned(),
+                    PlValue::Scalar(_) => None,
+                }
+            }
             _ => None,
         }
     }
@@ -919,10 +986,22 @@ impl<'a> Runtime<'a> {
                 let coerced = match value {
                     PlValue::Row(row) => PlValue::Row(row),
                     PlValue::Scalar(datum) => {
-                        if slot.type_oid == OID_INVALID && matches!(slot.value, PlValue::Row(_)) {
-                            let mut row = Row::default();
-                            row.set("f1", datum);
-                            PlValue::Row(row)
+                        if matches!(slot.value, PlValue::Row(_)) {
+                            match datum {
+                                Datum::Array(items) => {
+                                    let mut row = Row::default();
+                                    for (index, item) in items.into_iter().enumerate() {
+                                        row.set(&format!("f{}", index + 1), item);
+                                    }
+                                    PlValue::Row(row)
+                                }
+                                Datum::Null => PlValue::Scalar(Datum::Null),
+                                other => {
+                                    let mut row = Row::default();
+                                    row.set("f1", other);
+                                    PlValue::Row(row)
+                                }
+                            }
                         } else {
                             PlValue::Scalar(coerce(&datum, slot.type_oid)?)
                         }
@@ -975,6 +1054,9 @@ impl<'a> Runtime<'a> {
         let savepoint = self.spi.savepoint();
         let frame_index = self.frames.len();
         self.frames.push(Frame::new());
+        if let Some(label) = &block.label {
+            self.labels.push((label.clone(), frame_index));
+        }
         let declared = self.declare_all(block, frame_index);
         let outcome = match declared {
             Ok(()) => self.exec_stmts(&block.body),
@@ -982,6 +1064,7 @@ impl<'a> Runtime<'a> {
         };
         match outcome {
             Ok(control) => {
+                self.pop_block_label(block);
                 self.frames.truncate(frame_index);
                 self.spi.release(savepoint);
                 if let Control::Exit(Some(label)) = &control {
@@ -995,6 +1078,7 @@ impl<'a> Runtime<'a> {
                 self.spi.rollback_to(savepoint);
                 if block.handlers.is_empty() {
                     self.spi.release(savepoint);
+                    self.pop_block_label(block);
                     self.frames.truncate(frame_index);
                     return Err(error);
                 }
@@ -1006,6 +1090,7 @@ impl<'a> Runtime<'a> {
                     .cloned();
                 let Some(handler) = handler else {
                     self.spi.release(savepoint);
+                    self.pop_block_label(block);
                     self.frames.truncate(frame_index);
                     return Err(error);
                 };
@@ -1016,6 +1101,7 @@ impl<'a> Runtime<'a> {
                 let outcome = self.exec_stmts(&handler.body);
                 self.handler_active = false;
                 self.current_error = previous;
+                self.pop_block_label(block);
                 self.frames.truncate(frame_index);
                 match outcome {
                     Ok(control) => {
@@ -1028,6 +1114,12 @@ impl<'a> Runtime<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn pop_block_label(&mut self, block: &Block) {
+        if block.label.is_some() {
+            self.labels.pop();
         }
     }
 
@@ -1628,7 +1720,9 @@ impl<'a> Runtime<'a> {
         let mut fields = crate::error::ErrorFields::default();
         if message.is_none() && options.is_empty() {
             if let Some(error) = &self.current_error {
-                return Err(error.clone());
+                let mut error = error.clone();
+                error.push_context("PL/pgSQL exception handler");
+                return Err(error);
             }
             return Err(PlpgsqlError::new(
                 sqlstate::SYNTAX_ERROR,
@@ -1869,7 +1963,14 @@ impl<'a> Runtime<'a> {
         let text = |value: &Option<String>| Datum::Text(value.clone().unwrap_or_default());
         match item {
             DiagnosticItem::RowCount => Datum::Int8(self.diagnostics.row_count as i64),
-            DiagnosticItem::ResultOid | DiagnosticItem::PgRoutineOid => Datum::Null,
+            DiagnosticItem::ResultOid | DiagnosticItem::PgNodeOid => Datum::Null,
+            DiagnosticItem::PgRoutineOid => {
+                if self.routine_oid == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Oid(self.routine_oid)
+                }
+            }
             DiagnosticItem::ReturnedSqlstate => text(&self.diagnostics.sqlstate),
             DiagnosticItem::ColumnName => text(&self.diagnostics.column_name),
             DiagnosticItem::ConstraintName => text(&self.diagnostics.constraint_name),
@@ -2725,9 +2826,10 @@ fn stacked_diagnostic_value(error: &PlpgsqlError, item: DiagnosticItem) -> Datum
         DiagnosticItem::TableName => field(|fields| &fields.table_name),
         DiagnosticItem::SchemaName => field(|fields| &fields.schema_name),
         DiagnosticItem::PgDatatypeName => field(|fields| &fields.datatype_name),
-        DiagnosticItem::RowCount | DiagnosticItem::ResultOid | DiagnosticItem::PgRoutineOid => {
-            Datum::Null
-        }
+        DiagnosticItem::RowCount
+        | DiagnosticItem::ResultOid
+        | DiagnosticItem::PgRoutineOid
+        | DiagnosticItem::PgNodeOid => Datum::Null,
     }
 }
 
@@ -2827,6 +2929,18 @@ fn scalar_datum(value: PlValue) -> Option<Datum> {
     match value {
         PlValue::Scalar(datum) => Some(datum),
         PlValue::Row(_) => None,
+    }
+}
+
+/// Renders a variable value as a datum for expression evaluation.
+fn value_for_expr(value: &PlValue) -> Datum {
+    match value {
+        PlValue::Scalar(datum) => datum.clone(),
+        PlValue::Row(row) => row
+            .fields
+            .first()
+            .map(|(_, value)| value.clone())
+            .unwrap_or(Datum::Null),
     }
 }
 

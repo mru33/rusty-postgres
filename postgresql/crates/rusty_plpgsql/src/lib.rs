@@ -77,6 +77,7 @@ pub const OID_ANYELEMENT: u32 = 2283;
 /// Pseudo type OID for `anyarray` (`pg_type.oid` 2277).
 pub const OID_ANYARRAY: u32 = 2277;
 
+mod analysis;
 mod ast;
 mod error;
 mod eval;
@@ -89,6 +90,7 @@ mod trigger;
 mod types;
 mod value;
 
+pub use analysis::{AnalysisLevel, AnalysisMessage, PlpgsqlAnalysis};
 pub use error::{ErrorFields, PlpgsqlError, Result, condition_sqlstate, sqlstate};
 pub use exec::{
     CallResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITERATIONS, Notice, NoticeLevel, ParamDef,

@@ -36,9 +36,9 @@ use crate::error::PlannerError;
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
     CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
-    UnaryKind, UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion,
-    WindowFrameMode, WindowFuncExpr,
+    MergeActionPlan, MergeQuery, MergeWhenPlan, OpKind, Param, Query, RangeTblEntry,
+    ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UnaryKind, UpdateQuery, Var,
+    WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -102,6 +102,7 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
         Statement::Insert(insert) => Query::Insert(analyze_insert(catalog, insert)?),
         Statement::Update(update) => Query::Update(analyze_update(catalog, update)?),
         Statement::Delete(delete) => Query::Delete(analyze_delete(catalog, delete)?),
+        Statement::Merge(merge) => Query::Merge(analyze_merge(catalog, merge)?),
         Statement::CreateTable(create) => {
             Query::CreateTable(analyze_create_table(catalog, create)?)
         }
@@ -291,6 +292,7 @@ fn base_rte(
         relkind: relation.relkind,
         columns,
         subquery: None,
+        cte: None,
     })
 }
 
@@ -356,10 +358,11 @@ fn analyze_from_items(
     items: &[FromItem],
     rtable: &mut Vec<RangeTblEntry>,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<JoinTree, PlannerError> {
     let mut tree = JoinTree::Empty;
     for item in items {
-        let item_tree = analyze_from_item(catalog, item, rtable, outer)?;
+        let item_tree = analyze_from_item(catalog, item, rtable, outer, ctes)?;
         tree = match tree {
             JoinTree::Empty => item_tree,
             left => JoinTree::Join(Box::new(JoinNode {
@@ -379,10 +382,11 @@ fn analyze_from_item(
     item: &FromItem,
     rtable: &mut Vec<RangeTblEntry>,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<JoinTree, PlannerError> {
-    let mut tree = analyze_from_relation(catalog, &item.relation, rtable, outer)?;
+    let mut tree = analyze_from_relation(catalog, &item.relation, rtable, outer, ctes)?;
     for join in &item.joins {
-        let right = analyze_from_relation(catalog, &join.relation, rtable, outer)?;
+        let right = analyze_from_relation(catalog, &join.relation, rtable, outer, ctes)?;
         let join_type = match join.kind {
             JoinKind::Inner => JoinType::Inner,
             JoinKind::Left => JoinType::Left,
@@ -447,9 +451,37 @@ fn analyze_from_relation(
     relation: &FromRelation,
     rtable: &mut Vec<RangeTblEntry>,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<JoinTree, PlannerError> {
     match relation {
         FromRelation::Table { name, alias } => {
+            if name.parts.len() == 1 {
+                if let Some(cte) = ctes.iter().find(|cte| cte.name == name.parts[0].value) {
+                    let index = rtable.len() + 1;
+                    let mut rte = RangeTblEntry {
+                        rte_index: index,
+                        alias: cte.name.clone(),
+                        relation_name: cte.name.clone(),
+                        namespace_name: String::new(),
+                        relation_oid: rusty_catalog::Oid::INVALID,
+                        relkind: RelKind::Table,
+                        columns: cte.columns.clone(),
+                        subquery: Some(cte.query.clone()),
+                        cte: Some(crate::query::CteRef {
+                            index: cte.index,
+                            name: cte.name.clone(),
+                            materialized: cte.materialized,
+                            recursive: cte.recursive,
+                        }),
+                    };
+                    if let Some(alias) = alias {
+                        apply_alias(&mut rte, alias)?;
+                    }
+                    let position = position(name.span);
+                    push_rte(rtable, rte, position)?;
+                    return Ok(JoinTree::RangeTblRef(index));
+                }
+            }
             let relation = resolve_relation(catalog, name)?;
             let index = rtable.len() + 1;
             let mut rte = base_rte(catalog, relation, index)?;
@@ -475,7 +507,7 @@ fn analyze_from_relation(
                 let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
                 levels.push(rtable.as_slice());
                 levels.extend_from_slice(outer);
-                let subquery = analyze_select_levels(catalog, query, &levels)?;
+                let subquery = analyze_select_levels(catalog, query, &levels, ctes)?;
                 if query_has_outer_refs(&subquery) {
                     return Err(PlannerError::Unsupported {
                         feature: "correlated LATERAL subqueries".to_owned(),
@@ -484,7 +516,7 @@ fn analyze_from_relation(
                 }
                 subquery
             } else {
-                analyze_select_levels(catalog, query, outer)?
+                analyze_select_levels(catalog, query, outer, ctes)?
             };
             let index = rtable.len() + 1;
             let columns: Vec<ResolvedColumn> = subquery
@@ -508,6 +540,7 @@ fn analyze_from_relation(
                 relkind: RelKind::Table,
                 columns,
                 subquery: Some(Box::new(subquery)),
+                cte: None,
             };
             apply_alias(&mut rte, alias)?;
             let position = position(alias.span);
@@ -577,6 +610,7 @@ struct Ctx<'a> {
     catalog: &'a Catalog,
     levels: Vec<&'a [RangeTblEntry]>,
     windows: Vec<sql::NamedWindow>,
+    ctes: Vec<crate::query::CteQuery>,
     allow_windows: bool,
 }
 
@@ -594,6 +628,7 @@ impl<'a> Ctx<'a> {
             catalog,
             levels,
             windows: Vec::new(),
+            ctes: Vec::new(),
             allow_windows: true,
         }
     }
@@ -604,6 +639,7 @@ impl<'a> Ctx<'a> {
             catalog,
             levels: Vec::new(),
             windows: Vec::new(),
+            ctes: Vec::new(),
             allow_windows: true,
         }
     }
@@ -614,6 +650,7 @@ impl<'a> Ctx<'a> {
             catalog: self.catalog,
             levels: self.levels.clone(),
             windows: self.windows.clone(),
+            ctes: self.ctes.clone(),
             allow_windows: false,
         }
     }
@@ -1022,7 +1059,7 @@ fn analyze_expr(
             negated,
         } => {
             let left = analyze_expr(inner, ctx, allow_aggregates)?;
-            let mut sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            let mut sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
             if sub.target_list.len() != 1 {
                 return Err(PlannerError::Syntax {
                     message: "subquery has too many columns".to_owned(),
@@ -1050,7 +1087,7 @@ fn analyze_expr(
             })
         }
         ExprKind::Subquery(subquery) => {
-            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
             if sub.target_list.len() != 1 {
                 return Err(PlannerError::Syntax {
                     message: "subquery must return only one column".to_owned(),
@@ -1060,7 +1097,7 @@ fn analyze_expr(
             Ok(Expr::ScalarSubquery(Box::new(sub)))
         }
         ExprKind::Exists(subquery) => {
-            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+            let sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
             Ok(Expr::Exists(Box::new(sub)))
         }
         ExprKind::ArraySubquery(_) => Err(PlannerError::Unsupported {
@@ -1089,7 +1126,8 @@ fn analyze_expr(
             };
             match &any_all.right {
                 sql::AnyAllRight::Subquery(subquery) => {
-                    let mut sub = analyze_select_levels(ctx.catalog, subquery, &ctx.levels)?;
+                    let mut sub =
+                        analyze_select_levels(ctx.catalog, subquery, &ctx.levels, &ctx.ctes)?;
                     if sub.target_list.len() != 1 {
                         return Err(PlannerError::Syntax {
                             message: "subquery has too many columns".to_owned(),
@@ -1127,6 +1165,16 @@ fn analyze_expr(
             feature: "composite field access".to_owned(),
             position: position(expr.span),
         }),
+        ExprKind::Grouping(args) => {
+            let mut analyzed = Vec::with_capacity(args.len());
+            for arg in args {
+                analyzed.push(analyze_expr(arg, ctx, false)?);
+            }
+            Ok(Expr::Grouping {
+                args: analyzed,
+                result_type: OID_INT4,
+            })
+        }
         ExprKind::JsonFunction(_) => Err(PlannerError::Unsupported {
             feature: "JSON functions".to_owned(),
             position: position(expr.span),
@@ -1872,20 +1920,25 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
 // ---------------------------------------------------------------------------
 
 fn analyze_select(catalog: &Catalog, stmt: &SelectStmt) -> Result<SelectQuery, PlannerError> {
-    analyze_select_levels(catalog, stmt, &[])
+    analyze_select_levels(catalog, stmt, &[], &[])
 }
 
 fn analyze_select_levels(
     catalog: &Catalog,
     stmt: &SelectStmt,
     outer: &[&[RangeTblEntry]],
+    outer_ctes: &[crate::query::CteQuery],
 ) -> Result<SelectQuery, PlannerError> {
+    let local_ctes = analyze_with_clause(catalog, stmt.with.as_ref(), outer, outer_ctes)?;
+    let mut visible = outer_ctes.to_vec();
+    visible.extend(local_ctes.iter().cloned());
     let mut query = match &stmt.body {
-        SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer)?,
-        SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer)?,
-        SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer)?,
+        SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, &visible)?,
+        SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer, &visible)?,
+        SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer, &visible)?,
     };
-    apply_select_tail(catalog, stmt, &mut query, outer)?;
+    apply_select_tail(catalog, stmt, &mut query, outer, &visible)?;
+    finalize_ctes(local_ctes, &mut query);
     Ok(query)
 }
 
@@ -1895,11 +1948,13 @@ fn analyze_simple_query(
     catalog: &Catalog,
     simple: &sql::SimpleSelect,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<SelectQuery, PlannerError> {
     let mut rtable = Vec::new();
-    let jointree = analyze_from_items(catalog, &simple.from, &mut rtable, outer)?;
+    let jointree = analyze_from_items(catalog, &simple.from, &mut rtable, outer, ctes)?;
     let mut ctx = Ctx::new(catalog, &rtable, outer);
     ctx.windows = simple.window.clone();
+    ctx.ctes = ctes.to_vec();
     let no_window = ctx.without_windows();
 
     let target_list = analyze_target_list(&simple.targets, &ctx, true)?;
@@ -1951,6 +2006,7 @@ fn analyze_simple_query(
         distinct,
         distinct_on,
         set_op: None,
+        ctes: Vec::new(),
     })
 }
 
@@ -1961,8 +2017,10 @@ fn apply_select_tail(
     stmt: &SelectStmt,
     query: &mut SelectQuery,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<(), PlannerError> {
-    let ctx = Ctx::new(catalog, &query.rtable, outer);
+    let mut ctx = Ctx::new(catalog, &query.rtable, outer);
+    ctx.ctes = ctes.to_vec();
     let sort_clause = analyze_order_by(&stmt.order_by, &ctx, &query.target_list)?;
     if !query.distinct_on.is_empty() {
         let matches_prefix = sort_clause.len() >= query.distinct_on.len()
@@ -1990,9 +2048,10 @@ fn analyze_set_operation(
     catalog: &Catalog,
     operation: &sql::SetOperation,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<SelectQuery, PlannerError> {
-    let left = analyze_select_body(catalog, &operation.left, outer)?;
-    let mut right = analyze_select_body(catalog, &operation.right, outer)?;
+    let left = analyze_select_body(catalog, &operation.left, outer, ctes)?;
+    let mut right = analyze_select_body(catalog, &operation.right, outer, ctes)?;
     if left.target_list.len() != right.target_list.len() {
         return Err(PlannerError::Syntax {
             message: format!(
@@ -2046,6 +2105,7 @@ fn analyze_set_operation(
             right: Box::new(right),
             target_list,
         })),
+        ctes: Vec::new(),
     })
 }
 
@@ -2053,11 +2113,172 @@ fn analyze_select_body(
     catalog: &Catalog,
     body: &sql::SelectBody,
     outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
 ) -> Result<SelectQuery, PlannerError> {
     match body {
-        sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer),
-        sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer),
-        sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer),
+        sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, ctes),
+        sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer, ctes),
+        sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer, ctes),
+    }
+}
+
+/// Analyzes a `WITH` clause into CTE entries.
+///
+/// A recursive CTE whose body is a set operation is analyzed seed-first so
+/// that its own name is visible in the recursive branch.
+fn analyze_with_clause(
+    catalog: &Catalog,
+    with: Option<&sql::WithClause>,
+    outer_levels: &[&[RangeTblEntry]],
+    outer_ctes: &[crate::query::CteQuery],
+) -> Result<Vec<crate::query::CteQuery>, PlannerError> {
+    let Some(with) = with else {
+        return Ok(Vec::new());
+    };
+    let mut result: Vec<crate::query::CteQuery> = Vec::new();
+    for cte in &with.ctes {
+        let index = outer_ctes.len() + result.len();
+        let mut visible = outer_ctes.to_vec();
+        visible.extend(result.iter().cloned());
+        let mut recursive = false;
+
+        if with.recursive {
+            if let Statement::Select(select) = &*cte.query {
+                if let SelectBody::SetOp(operation) = &select.body {
+                    let seed =
+                        analyze_select_body(catalog, &operation.left, outer_levels, &visible)?;
+                    let columns = cte_columns(cte, &seed)?;
+                    visible.push(crate::query::CteQuery {
+                        index,
+                        name: cte.name.value.clone(),
+                        columns,
+                        query: Box::new(seed),
+                        materialized: false,
+                        explicit: cte.materialized,
+                        recursive: true,
+                        references: 0,
+                    });
+                    recursive = true;
+                }
+            }
+        }
+
+        let analyzed = match &*cte.query {
+            Statement::Select(select) => {
+                analyze_select_levels(catalog, select, outer_levels, &visible)?
+            }
+            other => {
+                return Err(PlannerError::Unsupported {
+                    feature: format!(
+                        "{} in a common table expression",
+                        statement_type_name(other)
+                    ),
+                    position: position(other.span()),
+                });
+            }
+        };
+        let columns = cte_columns(cte, &analyzed)?;
+        result.push(crate::query::CteQuery {
+            index,
+            name: cte.name.value.clone(),
+            columns,
+            query: Box::new(analyzed),
+            materialized: cte.materialized.unwrap_or(false),
+            explicit: cte.materialized,
+            recursive,
+            references: 0,
+        });
+    }
+    Ok(result)
+}
+
+fn cte_columns(
+    cte: &sql::CommonTableExpr,
+    query: &SelectQuery,
+) -> Result<Vec<ResolvedColumn>, PlannerError> {
+    if cte.columns.is_empty() {
+        return Ok(query
+            .target_list
+            .iter()
+            .enumerate()
+            .map(|(offset, entry)| ResolvedColumn {
+                name: entry.name.clone(),
+                attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                type_oid: entry.type_oid(),
+                not_null: false,
+                hidden_from_star: false,
+            })
+            .collect());
+    }
+    if cte.columns.len() > query.target_list.len() {
+        return Err(PlannerError::InvalidColumnReference {
+            message: format!(
+                "table \"{}\" has {} columns available but {} columns specified",
+                cte.name.value,
+                query.target_list.len(),
+                cte.columns.len()
+            ),
+            position: position(cte.span),
+        });
+    }
+    Ok(cte
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(offset, ident)| ResolvedColumn {
+            name: ident.value.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: query.target_list[offset].type_oid(),
+            not_null: false,
+            hidden_from_star: false,
+        })
+        .collect())
+}
+
+/// Counts CTE references and applies the materialization heuristic
+/// (`MATERIALIZED`/`NOT MATERIALIZED` hints override it; without a hint a CTE
+/// referenced more than once is materialized).
+fn finalize_ctes(mut ctes: Vec<crate::query::CteQuery>, query: &mut SelectQuery) {
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    count_cte_references(&query.rtable, &mut counts);
+    for cte in &mut ctes {
+        let references = counts.get(&cte.index).copied().unwrap_or(0);
+        cte.references = references;
+        cte.materialized = if cte.recursive {
+            true
+        } else {
+            cte.explicit.unwrap_or(references > 1)
+        };
+    }
+    apply_cte_materialization(&mut query.rtable, &ctes);
+    query.ctes = ctes;
+}
+
+fn count_cte_references(
+    rtable: &[RangeTblEntry],
+    counts: &mut std::collections::BTreeMap<usize, usize>,
+) {
+    for rte in rtable {
+        if let Some(cte) = &rte.cte {
+            *counts.entry(cte.index).or_default() += 1;
+        }
+        if let Some(subquery) = &rte.subquery {
+            count_cte_references(&subquery.rtable, counts);
+        }
+    }
+}
+
+fn apply_cte_materialization(rtable: &mut [RangeTblEntry], ctes: &[crate::query::CteQuery]) {
+    for rte in rtable {
+        if let Some(reference) = &mut rte.cte {
+            if let Some(cte) = ctes.iter().find(|cte| cte.index == reference.index) {
+                reference.materialized = cte.materialized;
+                reference.recursive = cte.recursive;
+            }
+        }
+        if let Some(subquery) = &mut rte.subquery {
+            apply_cte_materialization(&mut subquery.rtable, ctes);
+        }
     }
 }
 
@@ -2638,6 +2859,112 @@ fn creation_namespace(catalog: &Catalog, name: &ObjectName) -> Result<(Oid, Stri
     }
 }
 
+fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery, PlannerError> {
+    let relation = resolve_relation(catalog, &stmt.target)?;
+    let mut target = base_rte(catalog, relation, 1)?;
+    if let Some(alias) = &stmt.target_alias {
+        target.alias = alias.value.clone();
+    }
+    let target_column = target.clone();
+    let mut rtable = vec![target];
+    let source_tree = analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &[])?;
+    let ctx = Ctx::new(catalog, &rtable, &[]);
+    let on = analyze_expr(&stmt.on, &ctx, false)?;
+    let on = analyze_boolean(on, stmt.on.span, "MERGE/ON")?;
+    let jointree = JoinTree::Join(Box::new(JoinNode {
+        join_type: JoinType::Left,
+        left: JoinTree::RangeTblRef(1),
+        right: source_tree,
+        quals: vec![on.clone()],
+        using_columns: Vec::new(),
+    }));
+
+    let mut whens = Vec::with_capacity(stmt.whens.len());
+    for when in &stmt.whens {
+        let condition = match &when.condition {
+            Some(condition) => {
+                let analyzed = analyze_expr(condition, &ctx, false)?;
+                Some(analyze_boolean(analyzed, condition.span, "MERGE/WHEN")?)
+            }
+            None => None,
+        };
+        let action = match &when.action {
+            sql::MergeAction::Update { assignments } => {
+                let mut resolved = Vec::with_capacity(assignments.len());
+                for assignment in assignments {
+                    let column = resolve_target_column(&target_column, &assignment.target)?;
+                    let value = analyze_expr(&assignment.value, &ctx, false)?;
+                    let value = if matches!(value, Expr::Default) {
+                        value
+                    } else {
+                        coerce_to(value, column.type_oid, position(assignment.value.span))?
+                    };
+                    resolved.push(Assignment { column, value });
+                }
+                MergeActionPlan::Update(resolved)
+            }
+            sql::MergeAction::Delete => MergeActionPlan::Delete,
+            sql::MergeAction::DoNothing => MergeActionPlan::DoNothing,
+            sql::MergeAction::Insert {
+                columns, values, ..
+            } => {
+                let target_columns: Vec<ResolvedColumn> = if columns.is_empty() {
+                    target_column.columns.clone()
+                } else {
+                    columns
+                        .iter()
+                        .map(|ident| {
+                            target_column.column(&ident.value).cloned().ok_or_else(|| {
+                                PlannerError::UndefinedColumn {
+                                    name: ident.value.clone(),
+                                    position: position(ident.span),
+                                }
+                            })
+                        })
+                        .collect::<Result<_, _>>()?
+                };
+                if values.len() != target_columns.len() {
+                    return Err(PlannerError::Syntax {
+                        message: "MERGE INSERT has a different number of values than columns"
+                            .to_owned(),
+                        position: position(when.span),
+                    });
+                }
+                let mut analyzed_values = Vec::with_capacity(values.len());
+                for (value, column) in values.iter().zip(&target_columns) {
+                    let analyzed = analyze_expr(value, &ctx, false)?;
+                    let analyzed = if matches!(analyzed, Expr::Default) {
+                        analyzed
+                    } else {
+                        coerce_to(analyzed, column.type_oid, position(value.span))?
+                    };
+                    analyzed_values.push(analyzed);
+                }
+                MergeActionPlan::Insert {
+                    columns: target_columns,
+                    values: analyzed_values,
+                }
+            }
+        };
+        whens.push(MergeWhenPlan {
+            matched: when.matched,
+            condition,
+            action,
+        });
+    }
+
+    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
+
+    Ok(MergeQuery {
+        target: rtable[0].clone(),
+        rtable,
+        jointree,
+        on,
+        whens,
+        returning,
+    })
+}
+
 fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQuery, PlannerError> {
     let relation = resolve_relation(catalog, &stmt.table)?;
     let rte = base_rte(catalog, relation, 1)?;
@@ -2747,7 +3074,7 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable, &[])?;
+    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable, &[], &[])?;
     let jointree = if matches!(from_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -2800,7 +3127,7 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         target.alias = alias.value.clone();
     }
     let mut rtable = vec![target];
-    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable, &[])?;
+    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable, &[], &[])?;
     let jointree = if matches!(using_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {

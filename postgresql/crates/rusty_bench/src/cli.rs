@@ -531,6 +531,40 @@ fn parse_selfbench(items: &[String]) -> Result<SelfbenchConfig, BenchError> {
                 config.compare_baseline =
                     Some(PathBuf::from(args.value(inline, "--compare-baseline")?));
             }
+            "--analytical" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--analytical does not take a value".to_owned(),
+                    ));
+                }
+                config.analytical = true;
+            }
+            "--compare-am" => {
+                if inline.is_some() {
+                    return Err(BenchError::Config(
+                        "--compare-am does not take a value".to_owned(),
+                    ));
+                }
+                config.compare_am = true;
+            }
+            "--analytical-scale" => {
+                config.analytical_scale = parse_number(
+                    &args.value(inline, "--analytical-scale")?,
+                    "--analytical-scale",
+                )?;
+            }
+            "--hits-rows" => {
+                config.hits_rows =
+                    parse_number(&args.value(inline, "--hits-rows")?, "--hits-rows")?;
+            }
+            "--analytical-json-out" => {
+                config.analytical_json_output =
+                    PathBuf::from(args.value(inline, "--analytical-json-out")?);
+            }
+            "--analytical-md-out" => {
+                config.analytical_markdown_output =
+                    PathBuf::from(args.value(inline, "--analytical-md-out")?);
+            }
             other => {
                 return Err(BenchError::Config(format!(
                     "unknown option {other} for selfbench"
@@ -745,6 +779,12 @@ SELFBENCH:
     --keep                  Keep the temporary data directory
     --no-indexes            Do not attempt CREATE INDEX during setup
     --compare-baseline FILE Compare the new report against this JSON file
+    --analytical            Run the TPC-H and ClickBench query sets
+    --compare-am            Compare heap and columnar analytical runs
+    --analytical-scale F    TPC-H fixture scale (default 0.001)
+    --hits-rows N           ClickBench fixture rows (default 1000)
+    --analytical-json-out FILE  Analytical JSON report
+    --analytical-md-out FILE    Analytical Markdown report
 
 QUERIES:
     --set tpch|clickbench   Embedded query set (required)
@@ -1168,6 +1208,14 @@ mod tests {
             "--no-indexes",
             "--compare-baseline",
             "baseline.json",
+            "--analytical",
+            "--compare-am",
+            "--analytical-scale",
+            "0.01",
+            "--hits-rows=50",
+            "--analytical-json-out",
+            "c.json",
+            "--analytical-md-out=d.md",
             "--server",
             "/tmp/postgres",
         ]);
@@ -1190,6 +1238,12 @@ mod tests {
             config.compare_baseline,
             Some(PathBuf::from("baseline.json"))
         );
+        assert!(config.analytical);
+        assert!(config.compare_am);
+        assert_eq!(config.analytical_scale, 0.01);
+        assert_eq!(config.hits_rows, 50);
+        assert_eq!(config.analytical_json_output, PathBuf::from("c.json"));
+        assert_eq!(config.analytical_markdown_output, PathBuf::from("d.md"));
         assert_eq!(config.server_bin, Some(PathBuf::from("/tmp/postgres")));
     }
 
@@ -1208,6 +1262,8 @@ mod tests {
         assert!(parse_args(args(&["selfbench", "--clients", "0"])).is_err());
         assert!(parse_args(args(&["selfbench", "--access-methods", "btree"])).is_err());
         assert!(parse_args(args(&["selfbench", "--duration", "0"])).is_err());
+        assert!(parse_args(args(&["selfbench", "--compare-am"])).is_err());
+        assert!(parse_args(args(&["selfbench", "--analytical-scale", "0"])).is_err());
     }
 
     #[test]

@@ -313,7 +313,31 @@ pub struct PruneResult {
 /// Returns [`HeapError`] when the page is malformed or the callback fails.
 pub fn prune_page(
     page: &mut Page,
+    is_dead: impl FnMut(&[u8]) -> Result<bool, HeapError>,
+) -> Result<PruneResult, HeapError> {
+    prune(page, is_dead, false)
+}
+
+/// Like [`prune_page`], but reclaims space while preserving every line
+/// pointer index.
+///
+/// Trailing unused line pointers are trimmed; holes before a used line pointer
+/// stay as unused slots so TIDs and redirect targets remain valid.
+///
+/// # Errors
+///
+/// Returns [`HeapError`] when the page is malformed or the callback fails.
+pub fn prune_page_preserving_indexes(
+    page: &mut Page,
+    is_dead: impl FnMut(&[u8]) -> Result<bool, HeapError>,
+) -> Result<PruneResult, HeapError> {
+    prune(page, is_dead, true)
+}
+
+fn prune(
+    page: &mut Page,
     mut is_dead: impl FnMut(&[u8]) -> Result<bool, HeapError>,
+    preserve_indexes: bool,
 ) -> Result<PruneResult, HeapError> {
     page.validate()?;
     let mut result = PruneResult::default();
@@ -368,7 +392,16 @@ pub fn prune_page(
             .map(|id| id.flags() == LP_REDIRECT)
             .unwrap_or(false)
     });
-    if has_redirect {
+    if preserve_indexes {
+        compact_page_preserving_indexes(page)?;
+        result.items_kept = (0..page.item_count())
+            .filter(|&index| {
+                page.item_id(index)
+                    .map(|id| !id.is_unused())
+                    .unwrap_or(false)
+            })
+            .count();
+    } else if has_redirect {
         result.items_kept = page.item_count();
     } else {
         result.items_kept = page.defragment()?;
@@ -444,6 +477,16 @@ pub fn compact_page_preserving_indexes(page: &mut Page) -> Result<(), HeapError>
             }
         }
     }
+    let mut last_used = 0;
+    for index in 0..page.item_count() {
+        if !page.item_id(index)?.is_unused() {
+            last_used = index + 1;
+        }
+    }
+    if last_used < page.item_count() {
+        let lower = PAGE_HEADER_SIZE + last_used * ItemId::SIZE;
+        page.set_lower(u16::try_from(lower).map_err(|_| HeapError::TooLarge)?);
+    }
     Ok(())
 }
 
@@ -456,8 +499,9 @@ pub fn free_space(page: &Page) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        defragment_page, free_space, init_page, item_bytes, prune_page, redirect_chain,
-        redirect_history, redirect_item, resolve_item, set_item_id, set_redirect, with_item_mut,
+        defragment_page, free_space, init_page, item_bytes, prune_page,
+        prune_page_preserving_indexes, redirect_chain, redirect_history, redirect_item,
+        resolve_item, set_item_id, set_redirect, with_item_mut,
     };
     use crate::error::HeapError;
     use crate::tuple::{decode_header, encode_tuple, overwrite_header};
@@ -651,5 +695,19 @@ mod tests {
             set_redirect(&mut page, 0, 1, Some(0)),
             Err(HeapError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn preserving_prune_keeps_line_pointer_numbers() {
+        let mut page = page_with_tuples(3);
+        let first = item_bytes(&page, 0).unwrap().to_vec();
+        let third = item_bytes(&page, 2).unwrap().to_vec();
+        page.delete_item(1).unwrap();
+        let result = prune_page_preserving_indexes(&mut page, |_| Ok(false)).unwrap();
+        assert_eq!(result.items_kept, 2);
+        assert_eq!(page.item_count(), 3);
+        assert_eq!(item_bytes(&page, 0).unwrap(), first);
+        assert_eq!(item_bytes(&page, 2).unwrap(), third);
+        assert!(page.item_id(1).unwrap().is_unused());
     }
 }

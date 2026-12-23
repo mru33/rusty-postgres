@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -202,6 +203,26 @@ fn respond(stream: &mut std::net::TcpStream, sql: &str, state: &Arc<Mutex<MockSt
         out.extend(data_row(&[Some(b"1")]));
         out.extend(data_row(&[Some(b"2")]));
         out.extend(command_complete("SELECT 2"));
+    } else if sql.contains("pg_get_functiondef") {
+        out.extend(row_description(&[field("Definition", 25)]));
+        out.extend(data_row(&[Some(
+            b"CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;",
+        )]));
+        out.extend(command_complete("SELECT 1"));
+    } else if sql.contains("SELECT c.oid, c.relkind::text AS \"Kind\"") {
+        out.extend(row_description(&[
+            field("oid", 26),
+            field("Kind", 25),
+            field("Schema", 19),
+            field("Name", 19),
+        ]));
+        out.extend(data_row(&[
+            Some(b"1"),
+            Some(b"r"),
+            Some(b"public"),
+            Some(b"people"),
+        ]));
+        out.extend(command_complete("SELECT 1"));
     } else if sql.contains("SELECT relname FROM pg_catalog.pg_class") {
         out.extend(row_description(&[field("relname", 19)]));
         out.extend(data_row(&[Some(b"people")]));
@@ -295,6 +316,37 @@ fn run_with_config(script: &str, config: SessionConfig) -> Run {
 
 fn queries(run: &Run) -> Vec<String> {
     run.state.lock().unwrap().queries.clone()
+}
+
+fn run_binary(server: &MockServer, args: &[&str], input: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_psql"))
+        .arg("-X")
+        .arg("-h")
+        .arg("127.0.0.1")
+        .arg("-p")
+        .arg(server.port.to_string())
+        .arg("-U")
+        .arg("tester")
+        .arg("-d")
+        .arg("postgres")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn psql");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for psql")
+}
+
+fn binary_stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn binary_stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -555,12 +607,17 @@ fn pset_key_without_value_reports_it() {
 
 #[test]
 fn stubs_print_clear_messages() {
-    let run = run_script("\\password\n\\lo_list\n\\h SELECT\n");
-    assert!(!run.had_error);
-    assert!(run.err.contains("not supported"), "{}", run.err);
-    assert!(run.err.contains("Large object support"), "{}", run.err);
+    let run = run_script("\\password\n\\lo_list\n\\h SELECT\n\\h nope\n");
+    assert!(run.had_error);
     assert!(
-        run.out.contains("No help available for \"SELECT\"."),
+        run.err.contains("cannot prompt without a terminal"),
+        "{}",
+        run.err
+    );
+    assert!(run.err.contains("Large object support"), "{}", run.err);
+    assert!(run.out.contains("Command:     SELECT"), "{}", run.out);
+    assert!(
+        run.out.contains("No help available for \"nope\"."),
         "{}",
         run.out
     );
@@ -861,4 +918,209 @@ fn editor_history_is_loaded_and_saved_with_a_maximum() {
         "old line\nSELECT 1;\n"
     );
     let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn ef_editor_roundtrip_executes_the_edited_definition() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temp_dir("ef_roundtrip");
+    let editor = directory.join("editor.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' 'CREATE OR REPLACE FUNCTION f() RETURNS int AS $$ SELECT 2; $$ LANGUAGE sql;' > \"$1\"\n",
+    )
+    .expect("write editor");
+    let mut permissions = fs::metadata(&editor)
+        .expect("editor metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&editor, permissions).expect("make editor executable");
+
+    let server = MockServer::start();
+    let options = server.options();
+    let (client, options) = connect_client(options, false).expect("connect");
+    let config = SessionConfig {
+        editor: Some(editor.to_string_lossy().into_owned()),
+        ..SessionConfig::default()
+    };
+    let mut session = Session::new(client, options, config);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new("\\ef f\n");
+    session
+        .run_script(&mut input, &mut out, &mut err)
+        .expect("run script");
+    drop(session);
+    let state = Arc::clone(&server.state);
+    server.join();
+    let queries = state.lock().unwrap().queries.clone();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.starts_with("CREATE OR REPLACE FUNCTION f()")),
+        "{queries:?}"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn expanded_describe_output() {
+    let run = run_script("\\x\n\\d people\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(run.out.contains("-[ RECORD 1 ]"), "{}", run.out);
+    assert!(run.out.contains("Table \"public.people\""), "{}", run.out);
+}
+
+#[test]
+fn binary_copy_moves_raw_bytes() {
+    let directory = temp_dir("binary_copy");
+    let file = directory.join("data.bin");
+    fs::write(&file, [0u8, 1, 2, 255]).expect("write binary data");
+    let run = run_script(&format!(
+        "\\copy t from '{}' with (format binary)\n",
+        file.display()
+    ));
+    assert!(!run.had_error, "{}", run.err);
+    assert_eq!(
+        queries(&run),
+        vec!["COPY t FROM STDIN WITH (FORMAT binary)"]
+    );
+    assert_eq!(run.state.lock().unwrap().copy_in, vec![0, 1, 2, 255]);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn on_error_stop_exits_with_three() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["--set", "ON_ERROR_STOP=on"], "SELECT boom;\n");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert_eq!(output.status.code(), Some(3), "{}", binary_stderr(&output));
+    assert_eq!(
+        state.lock().unwrap().queries,
+        vec!["SELECT boom;".to_owned()]
+    );
+}
+
+#[test]
+fn single_transaction_wraps_and_rolls_back() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["--single-transaction"], "SELECT boom;\n");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        state.lock().unwrap().queries,
+        vec![
+            "BEGIN".to_owned(),
+            "SELECT boom;".to_owned(),
+            "ROLLBACK".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn echo_all_and_echo_queries_differ() {
+    let server = MockServer::start();
+    let all = run_binary(&server, &["-a"], "\\echo hi\nSELECT 1;\n");
+    server.join();
+    let text = binary_stdout(&all);
+    assert!(text.contains("\\echo hi"), "{text}");
+    assert!(text.contains("SELECT 1;"), "{text}");
+
+    let server = MockServer::start();
+    let queries_only = run_binary(&server, &["-e"], "\\echo hi\nSELECT 1;\n");
+    server.join();
+    let text = binary_stdout(&queries_only);
+    assert!(!text.contains("\\echo hi"), "{text}");
+    assert!(text.contains("SELECT 1;"), "{text}");
+}
+
+#[test]
+fn file_dash_reads_stdin() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["-f", "-"], "SELECT 1;\n");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert!(output.status.success(), "{}", binary_stderr(&output));
+    assert_eq!(state.lock().unwrap().queries, vec!["SELECT 1;".to_owned()]);
+}
+
+#[test]
+fn zero_separators_are_used_in_unaligned_output() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["-A", "-z", "-0"], "SELECT 1;\n");
+    server.join();
+    assert!(output.status.success(), "{}", binary_stderr(&output));
+    assert!(
+        output.stdout.starts_with(b"?column?\x001\x00"),
+        "{:?}",
+        output.stdout
+    );
+}
+
+#[test]
+fn html_output_is_a_table() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["--html"], "SELECT 1;\n");
+    server.join();
+    let text = binary_stdout(&output);
+    assert!(text.contains("<table border=\"1\">"), "{text}");
+    assert!(text.contains("<td>1</td>"), "{text}");
+}
+
+#[test]
+fn single_step_requires_confirmation() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["-s"], "SELECT 1;\ny\n");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert!(output.status.success(), "{}", binary_stderr(&output));
+    assert!(binary_stdout(&output).contains("Execute? (y/n)"));
+    assert_eq!(state.lock().unwrap().queries, vec!["SELECT 1;".to_owned()]);
+}
+
+#[test]
+fn single_line_executes_without_a_semicolon() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["-S"], "SELECT 1\n");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert!(output.status.success(), "{}", binary_stderr(&output));
+    assert_eq!(state.lock().unwrap().queries, vec!["SELECT 1\n".to_owned()]);
+}
+
+#[test]
+fn list_flag_lists_databases_and_exits() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["-l"], "");
+    let state = Arc::clone(&server.state);
+    server.join();
+    assert!(output.status.success(), "{}", binary_stderr(&output));
+    let queries = state.lock().unwrap().queries.clone();
+    assert!(
+        queries.iter().any(|query| query.contains("pg_database")),
+        "{queries:?}"
+    );
+}
+
+#[test]
+fn help_topics_are_available_without_a_connection() {
+    let commands = Command::new(env!("CARGO_BIN_EXE_psql"))
+        .arg("--help=commands")
+        .output()
+        .expect("run psql");
+    let text = String::from_utf8_lossy(&commands.stdout);
+    assert!(text.contains("General"), "{text}");
+    assert!(text.contains("\\dt"), "{text}");
+
+    let variables = Command::new(env!("CARGO_BIN_EXE_psql"))
+        .arg("--help=variables")
+        .output()
+        .expect("run psql");
+    let text = String::from_utf8_lossy(&variables.stdout);
+    assert!(text.contains("ON_ERROR_STOP"), "{text}");
+    assert!(text.contains("SQLSTATE"), "{text}");
 }

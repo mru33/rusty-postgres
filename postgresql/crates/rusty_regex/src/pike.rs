@@ -87,6 +87,7 @@ enum Op {
     Save(usize, usize),
     Assert(AssertKind, usize),
     Backref(u32, usize),
+    Grapheme(usize),
     Look {
         positive: bool,
         body: usize,
@@ -109,6 +110,7 @@ fn op(inst: &Inst) -> Op {
         Inst::Save { slot, next } => Op::Save(*slot, *next),
         Inst::Assert { kind, next } => Op::Assert(*kind, *next),
         Inst::Backref { group, next } => Op::Backref(*group, *next),
+        Inst::Grapheme { next } => Op::Grapheme(*next),
         Inst::Look {
             positive,
             body,
@@ -133,6 +135,54 @@ fn op(inst: &Inst) -> Op {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn is_emoji_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// End of the extended grapheme cluster starting at `start`.
+///
+/// Handles CRLF, combining marks, emoji modifiers, ZWJ sequences and regional
+/// indicator pairs.
+fn grapheme_end(haystack: &[char], start: usize) -> usize {
+    let first = haystack[start];
+    let mut end = start + 1;
+    if first == '\r' && end < haystack.len() && haystack[end] == '\n' {
+        return end + 1;
+    }
+    if crate::unicode::is_control(first) {
+        return end;
+    }
+    if is_regional_indicator(first) {
+        if end < haystack.len() && is_regional_indicator(haystack[end]) {
+            end += 1;
+        }
+        while end < haystack.len()
+            && (crate::unicode::is_mark(haystack[end]) || is_emoji_modifier(haystack[end]))
+        {
+            end += 1;
+        }
+        return end;
+    }
+    while end < haystack.len() {
+        let c = haystack[end];
+        if crate::unicode::is_mark(c) || is_emoji_modifier(c) {
+            end += 1;
+        } else if c == '\u{200D}' {
+            end += 1;
+            if end < haystack.len() {
+                end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 fn assertion_holds(kind: AssertKind, haystack: &[char], pos: usize) -> bool {
@@ -297,6 +347,17 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         }
+                        Op::Grapheme(next) => {
+                            if pos < self.haystack.len() {
+                                let end = grapheme_end(self.haystack, pos);
+                                self.pending.entry(end).or_default().push(Thread {
+                                    pc: next,
+                                    caps: caps.clone(),
+                                    prio,
+                                    atomics: atomics.clone(),
+                                });
+                            }
+                        }
                         Op::Look {
                             positive,
                             body,
@@ -384,6 +445,7 @@ impl<'a> Vm<'a> {
             }
             Inst::Assert { kind, .. } => assertion_holds(*kind, self.haystack, pos),
             Inst::Backref { .. } | Inst::Look { .. } => true,
+            Inst::Grapheme { .. } => pos < self.haystack.len(),
             // Epsilon instructions have already been expanded into the list;
             // they do not represent a distinct live alternative.
             _ => false,
@@ -565,6 +627,9 @@ impl<'a> Vm<'a> {
 
     /// Top-level unanchored search, with literal-prefix skipping.
     fn find(&mut self, start: usize) -> Option<Rc<Vec<usize>>> {
+        if start > self.haystack.len() {
+            return None;
+        }
         let mut pos = start;
         if let Some((needle, ci)) = &self.program.prefix {
             pos = find_literal(self.haystack, needle, *ci, start)?;

@@ -22,11 +22,12 @@
 //!   (intersection), `~~` (symmetric difference) and `--` (difference), as in
 //!   `[a-z&&[^aeiou]]`.
 //! - Unicode properties: `\p{L}`, `\p{Lu}`, `\p{Greek}`, `\p{Script=Han}`,
-//!   `\P{...}` and the `key=value` forms `General_Category=...` and
-//!   `Script=...`.
+//!   `\P{...}`, the `key=value` forms `General_Category=...`, `Script=...` and
+//!   `Block=...`, and block shorthands such as `\p{InBasicLatin}`.
 //! - Escapes: `\d \D \w \W \s \S`, `\\`, `\.`, `\n`, `\t`, `\r`, `\f`, `\v`,
 //!   `\a`, `\e`, word boundaries `\b`, `\B`, `\y`, `\Y`, word starts and ends
-//!   `\m`, `\M`, and backreferences `\1`..`\9`.
+//!   `\m`, `\M`, backreferences `\1`..`\9`, `\X` for one extended grapheme
+//!   cluster, and `\R` for one line break (`\r\n` counts as one).
 //! - Alternation `|`, groups `(...)`, non-capturing groups `(?:...)`, named
 //!   groups `(?<name>...)` and `(?P<name>...)`, comments `(?#...)`, atomic
 //!   groups `(?>...)`, and lookahead constraints `(?=...)` and `(?!...)`.
@@ -53,20 +54,27 @@
 //! highest-priority path wins, and ambiguous priority orderings may differ
 //! from a backtracking engine.
 //!
+//! Case-insensitive matching uses Unicode case folding: a character is
+//! compared using its full fold when the fold is a single character (for
+//! example `ſ` folds to `s`, `ς` to `σ`, and `µ` to `μ`). Multi-character
+//! folds such as `ß` to `ss` cannot be expressed by single-character matching
+//! and are not supported. `\X` consumes a base character together with
+//! combining marks, emoji modifiers, ZWJ sequences and regional indicator
+//! pairs; `\R` matches CRLF as one unit or any single line-break character.
+//!
 //! Not implemented: lookbehind, collating elements and equivalence classes,
 //! BRE mode, and the partial newline-sensitive modes.
 //!
 //! # Unicode data
 //!
-//! General categories and a set of common scripts are provided by compact
-//! range tables generated from Unicode 16.0.0 data and checked into the
-//! crate. General-category assignments come from the Unicode Character
-//! Database; script assignments come from `Scripts.txt`. Categories cover
-//! every code point (unassigned ones are `Cn`). The scripts covered are
-//! Latin, Greek, Cyrillic, Han, Hiragana, Katakana, Hangul, Arabic, Hebrew,
-//! Devanagari, Thai, Armenian, Georgian, Bengali, Tamil, Telugu, Malayalam,
-//! Gujarati, Gurmukhi, Kannada, Sinhala, Myanmar, Khmer, Lao, Tibetan and
-//! Ethiopic; other scripts report no script assignment.
+//! General categories, every script in the Unicode data, and every named
+//! block are provided by compact range tables generated from Unicode 16.0.0
+//! data and checked into the crate. General-category assignments come from
+//! the Unicode Character Database, script assignments from `Scripts.txt` and
+//! block assignments from `Blocks.txt`. Categories cover every code point
+//! (unassigned ones are `Cn`), and all 170 scripts and 338 blocks in the data
+//! are included. The tables are sorted by range start and looked up by binary
+//! search.
 //!
 //! # Safety limits
 //!
@@ -124,6 +132,7 @@ mod nfa;
 mod parser;
 mod pike;
 mod regex;
+mod set;
 mod unicode;
 mod unicode_data;
 
@@ -132,4 +141,5 @@ pub use like::{
     like_match, like_match_with_escape, like_to_regex, like_to_regex_with_escape, similar_match,
     similar_match_with_escape, similar_to_regex, similar_to_regex_with_escape,
 };
-pub use regex::{Captures, Match, Matches, Regex};
+pub use regex::{CaptureMatches, Captures, Match, Matches, Regex, Split, escape};
+pub use set::RegexSet;

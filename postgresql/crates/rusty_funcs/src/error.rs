@@ -43,6 +43,10 @@ pub enum FuncError {
     /// The string is the user-facing message, already in PostgreSQL's
     /// wording where one exists.
     InvalidArgument(String),
+    /// A referenced type or enum definition does not exist.
+    ///
+    /// The string is the user-facing message.
+    UndefinedType(String),
     /// The requested feature is recognized but not implemented.
     Unsupported(String),
 }
@@ -56,6 +60,7 @@ impl FuncError {
             Self::DivisionByZero => "22012",
             Self::Overflow => "22003",
             Self::InvalidArgument(_) => "22023",
+            Self::UndefinedType(_) => "42704",
             Self::Unsupported(_) => "0A000",
         }
     }
@@ -85,6 +90,7 @@ impl fmt::Display for FuncError {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer out of range"),
             Self::InvalidArgument(message) => f.write_str(message),
+            Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
         }
     }

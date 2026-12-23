@@ -1075,6 +1075,10 @@ fn planner_window_agg_compiles_its_function_list() {
             args: Vec::new(),
             star: false,
             frame: PlannerWindowFrame::default_for(true),
+            frame_descriptor: rusty_planner::query::FrameDescriptor::compile(
+                &PlannerWindowFrame::default_for(true),
+                true,
+            ),
             result_type: OID_INT8,
         }],
         schema: vec![
@@ -1103,4 +1107,60 @@ fn planner_window_agg_compiles_its_function_list() {
             Datum::Int8(3),
         ]
     );
+}
+
+#[test]
+fn push_window_matches_pull_window() {
+    let executor = executor();
+    let plan = Plan::WindowAgg(WindowAggPlan {
+        input: Box::new(scan()),
+        partition_by: vec![var(2, "grp", OID_TEXT)],
+        order_by: vec![order(id(), true, false)],
+        functions: vec![
+            WindowFuncPlan {
+                name: "row_number".into(),
+                args: Vec::new(),
+                star: false,
+                frame: PlannerWindowFrame::default_for(true),
+                frame_descriptor: rusty_planner::query::FrameDescriptor::compile(
+                    &PlannerWindowFrame::default_for(true),
+                    true,
+                ),
+                result_type: OID_INT8,
+            },
+            WindowFuncPlan {
+                name: "sum".into(),
+                args: vec![value()],
+                star: false,
+                frame: PlannerWindowFrame::default_for(true),
+                frame_descriptor: rusty_planner::query::FrameDescriptor::compile(
+                    &PlannerWindowFrame::default_for(true),
+                    true,
+                ),
+                result_type: OID_INT8,
+            },
+        ],
+        schema: vec![
+            column("id", OID_INT4),
+            column("grp", OID_TEXT),
+            column("value", OID_INT4),
+            column("row_number", OID_INT8),
+            column("sum", OID_INT8),
+        ],
+        stats: stats(),
+    });
+    let pull: Vec<Vec<Datum>> = executor
+        .execute(&plan)
+        .unwrap()
+        .iter()
+        .flat_map(Batch::rows)
+        .collect();
+    let push: Vec<Vec<Datum>> = executor
+        .execute_push(&plan)
+        .unwrap()
+        .iter()
+        .flat_map(Batch::rows)
+        .collect();
+    assert_eq!(pull, push);
+    assert_eq!(pull.len(), 6);
 }

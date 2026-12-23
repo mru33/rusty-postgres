@@ -35,6 +35,7 @@ use crate::pageinspect::{
     FLAG_DIRECTORY, FLAG_INTERNAL, FLAG_LEAF, IndexItem, IndexStat, PageClass, PageHeaderInfo,
     PageInspect, scan_stat,
 };
+use crate::stats::SpGistStats;
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -571,6 +572,35 @@ impl<O: SpGistOpClass> SpGistIndex<O> {
         self.meta.nentries == 0
     }
 
+    /// Returns page, entry and fanout statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when a page
+    /// cannot be read.
+    pub fn stats(&mut self) -> Result<SpGistStats, IndexError> {
+        let mut inner_pages = 0u64;
+        let mut children = 0u64;
+        for block in 1..self.store.nblocks() {
+            let page = self.store.read(block)?;
+            let header = read_header(&page)?;
+            if header.kind == SpGistPageKind::Inner {
+                inner_pages += 1;
+                children += header.count as u64;
+            }
+        }
+        Ok(SpGistStats {
+            pages: u64::from(self.store.nblocks()),
+            entries: self.meta.nentries,
+            average_fanout: if inner_pages == 0 {
+                0.0
+            } else {
+                children as f64 / inner_pages as f64
+            },
+            depth: self.meta.level,
+        })
+    }
+
     /// Inserts a typed key and tuple identifier.
     ///
     /// # Errors
@@ -1055,6 +1085,7 @@ impl<O: SpGistOpClass> SpGistIndex<O> {
         let pages = u64::from(self.store.nblocks());
         let entries = self.meta.nentries;
         let mut report = CheckReport::new(pages, entries);
+        crate::amcheck::scan_page_errors(&mut self.store, &mut report);
         if let Err(error) = self.check() {
             report.push_error(error);
         }

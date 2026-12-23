@@ -167,7 +167,10 @@ impl Pool {
                 }
 
                 let mut client = idle.client;
-                if idle_age >= health_check_after && client.simple_query("SELECT 1").is_err() {
+                if idle_age >= health_check_after
+                    && client.simple_query("SELECT 1").is_err()
+                    && client.reconnect().is_err()
+                {
                     self.inner.release_slot();
                     state = self.inner.lock();
                     continue;

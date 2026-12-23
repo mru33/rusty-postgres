@@ -31,9 +31,11 @@
 pub mod basebackup;
 pub mod client_apply;
 pub mod error;
+pub mod introspection;
 pub mod logical_client;
 pub mod logical_decoder;
 pub mod logical_sender;
+pub mod origin;
 pub mod parallel_apply;
 pub mod pgoutput;
 pub mod protocol;
@@ -50,6 +52,13 @@ pub use basebackup::{
 };
 pub use client_apply::{ClientApplySink, ClientApplyStats, OnError};
 pub use error::ReplicationError;
+pub use introspection::{
+    OriginRow, ReplicationSlotRow, ReplicationStatRow, SlotType, StandbySession, StandbyStatus,
+    SubscriptionStatRow, SubscriptionWorker, SyncState, WalRetention, WalSenderState, WalStatus,
+    pg_replication_origin_view, pg_replication_slots_view, pg_stat_replication_view,
+    pg_stat_subscription_view, replication_slot_rows, safe_wal_size, subscription_oid,
+    subscription_stat_rows, wal_status,
+};
 pub use logical_client::{
     ApplyConflict, ApplyResult, ApplySink, ClientStats, ConflictKind, HandleOutcome,
     LogicalReplicationClient, MemorySink, SinkChange, SinkColumn,
@@ -61,6 +70,7 @@ pub use logical_decoder::{
 pub use logical_sender::{
     LogicalSenderConfig, LogicalStreamBatch, LogicalWalSender, SlotMaintenance,
 };
+pub use origin::{OriginCatalog, OriginSession, ReplicationOrigin};
 pub use parallel_apply::{
     ApplyTransaction, DependencyKey, ParallelApply, ParallelApplyConfig, ParallelApplyHandle,
     ParallelApplySink, ParallelApplyStats,

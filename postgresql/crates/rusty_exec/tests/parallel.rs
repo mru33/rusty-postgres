@@ -268,6 +268,14 @@ fn parallel_hash_aggregate_spills_under_tiny_work_mem() {
 }
 
 #[test]
+fn parallel_hash_aggregate_spills_in_row_mode() {
+    let plan = aggregate_plan();
+    let in_memory = sorted(run(&executor_with(0, None, 1), &plan));
+    let spilled = sorted(run(&executor_with(4, Some(3_000), 1), &plan));
+    assert_eq!(in_memory, spilled);
+}
+
+#[test]
 fn parallel_hash_aggregate_falls_back_for_unsupported_aggregates() {
     let plan = Plan::HashAggregate(HashAggregate {
         input: Box::new(scan(main_oid(), 1, &main_schema())),

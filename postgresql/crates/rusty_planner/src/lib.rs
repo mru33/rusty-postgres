@@ -37,7 +37,8 @@ pub mod types;
 
 pub use analyze::{analyze, analyze_index_expression, analyze_statement};
 pub use cost::{
-    BenchmarkPoint, BenchmarkPoints, Cost, CostModel, RelationStats, join_selectivity, selectivity,
+    BenchmarkPoint, BenchmarkPoints, Cost, CostMetrics, CostModel, RelationStats, join_selectivity,
+    selectivity,
 };
 pub use error::{PlannerError, SqlState};
 pub use explain::{explain, explain_plan};
@@ -46,8 +47,9 @@ pub use plan::{GroupingPlan, Plan, PlanColumn, SetOpStrategy};
 pub use planner::{Planner, plan_query};
 pub use query::{
     AggregateExpr, AnyAllQuantifier, Assignment, Const, ConstValue, CreateColumn, CreateTableQuery,
-    DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType, Query,
-    RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery, Var,
-    WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
+    DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType, MergeActionPlan,
+    MergeQuery, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
+    UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode,
+    WindowFuncExpr,
 };
 pub use rewrite::{RewriteOutcome, rewrite};

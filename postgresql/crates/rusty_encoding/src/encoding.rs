@@ -22,8 +22,12 @@
 use std::fmt;
 
 use crate::single_byte_tables::{
-    ISO_8859_2_TO_UNICODE, ISO_8859_15_TO_UNICODE, KOI8R_TO_UNICODE, WIN1250_TO_UNICODE,
-    WIN1251_TO_UNICODE,
+    ISO_8859_2_TO_UNICODE, ISO_8859_3_TO_UNICODE, ISO_8859_4_TO_UNICODE, ISO_8859_5_TO_UNICODE,
+    ISO_8859_6_TO_UNICODE, ISO_8859_7_TO_UNICODE, ISO_8859_9_TO_UNICODE, ISO_8859_13_TO_UNICODE,
+    ISO_8859_14_TO_UNICODE, ISO_8859_15_TO_UNICODE, ISO_8859_16_TO_UNICODE, KOI8R_TO_UNICODE,
+    KOI8U_TO_UNICODE, WIN1250_TO_UNICODE, WIN1251_TO_UNICODE, WIN1252_TO_UNICODE,
+    WIN1253_TO_UNICODE, WIN1254_TO_UNICODE, WIN1255_TO_UNICODE, WIN1256_TO_UNICODE,
+    WIN1257_TO_UNICODE, WIN1258_TO_UNICODE,
 };
 
 /// Size of PostgreSQL's `NameData` buffer, including the terminating NUL.
@@ -51,6 +55,38 @@ pub enum Encoding {
     Latin2,
     /// KOI8-R (Cyrillic).
     Koi8R,
+    /// KOI8-U (Ukrainian).
+    Koi8U,
+    /// Windows code page 1253 (Greek).
+    Win1253,
+    /// Windows code page 1254 (Turkish).
+    Win1254,
+    /// Windows code page 1255 (Hebrew).
+    Win1255,
+    /// Windows code page 1256 (Arabic).
+    Win1256,
+    /// Windows code page 1257 (Baltic).
+    Win1257,
+    /// Windows code page 1258 (Vietnamese).
+    Win1258,
+    /// ISO 8859-3 (Latin-3).
+    Iso88593,
+    /// ISO 8859-4 (Latin-4).
+    Iso88594,
+    /// ISO 8859-5 (Cyrillic).
+    Iso88595,
+    /// ISO 8859-6 (Arabic).
+    Iso88596,
+    /// ISO 8859-7 (Greek).
+    Iso88597,
+    /// ISO 8859-9 (Latin-5, Turkish).
+    Iso88599,
+    /// ISO 8859-13 (Latin-7, Baltic).
+    Iso885913,
+    /// ISO 8859-14 (Latin-8, Celtic).
+    Iso885914,
+    /// ISO 8859-16 (Latin-10, South-Eastern European).
+    Iso885916,
     /// The "no encoding" byte pass-through encoding.
     SqlAscii,
     /// Seven-bit US-ASCII.
@@ -76,6 +112,22 @@ impl Encoding {
             Self::Iso885915 => "LATIN9",
             Self::Latin2 => "LATIN2",
             Self::Koi8R => "KOI8R",
+            Self::Koi8U => "KOI8U",
+            Self::Win1253 => "WIN1253",
+            Self::Win1254 => "WIN1254",
+            Self::Win1255 => "WIN1255",
+            Self::Win1256 => "WIN1256",
+            Self::Win1257 => "WIN1257",
+            Self::Win1258 => "WIN1258",
+            Self::Iso88593 => "LATIN3",
+            Self::Iso88594 => "LATIN4",
+            Self::Iso88595 => "ISO_8859_5",
+            Self::Iso88596 => "ISO_8859_6",
+            Self::Iso88597 => "ISO_8859_7",
+            Self::Iso88599 => "LATIN5",
+            Self::Iso885913 => "LATIN7",
+            Self::Iso885914 => "LATIN8",
+            Self::Iso885916 => "LATIN10",
             Self::SqlAscii => "SQL_ASCII",
             Self::Ascii => "ASCII",
             Self::Unsupported(name) => name,
@@ -99,6 +151,23 @@ impl Encoding {
             "LATIN9" | "ISO885915" | "L9" => Ok(Self::Iso885915),
             "LATIN2" | "ISO88592" | "L2" => Ok(Self::Latin2),
             "KOI8R" => Ok(Self::Koi8R),
+            "KOI8U" => Ok(Self::Koi8U),
+            "WIN1253" | "CP1253" | "WINDOWS1253" => Ok(Self::Win1253),
+            "WIN1254" | "CP1254" | "WINDOWS1254" => Ok(Self::Win1254),
+            "WIN1255" | "CP1255" | "WINDOWS1255" => Ok(Self::Win1255),
+            "WIN1256" | "CP1256" | "WINDOWS1256" => Ok(Self::Win1256),
+            "WIN1257" | "CP1257" | "WINDOWS1257" => Ok(Self::Win1257),
+            "WIN1258" | "CP1258" | "WINDOWS1258" => Ok(Self::Win1258),
+            "LATIN3" | "ISO88593" | "L3" => Ok(Self::Iso88593),
+            "LATIN4" | "ISO88594" | "L4" => Ok(Self::Iso88594),
+            "ISO88595" => Ok(Self::Iso88595),
+            "ISO88596" => Ok(Self::Iso88596),
+            "ISO88597" | "GREEK" => Ok(Self::Iso88597),
+            "LATIN5" | "ISO88599" | "L5" => Ok(Self::Iso88599),
+            "LATIN7" | "ISO885913" | "L7" => Ok(Self::Iso885913),
+            "LATIN8" | "ISO885914" | "L8" => Ok(Self::Iso885914),
+            "LATIN10" | "ISO885916" | "L10" => Ok(Self::Iso885916),
+            "MULEINTERNAL" => Ok(Self::Unsupported("MULE_INTERNAL")),
             "SQLASCII" => Ok(Self::SqlAscii),
             "ASCII" | "USASCII" => Ok(Self::Ascii),
             "EUCJP" => Ok(Self::Unsupported("EUC_JP")),
@@ -121,8 +190,24 @@ impl Encoding {
                 | Self::Win1251
                 | Self::Win1250
                 | Self::Iso885915
+                | Self::Iso88593
+                | Self::Iso88594
+                | Self::Iso88595
+                | Self::Iso88596
+                | Self::Iso88597
+                | Self::Iso88599
+                | Self::Iso885913
+                | Self::Iso885914
+                | Self::Iso885916
                 | Self::Latin2
                 | Self::Koi8R
+                | Self::Koi8U
+                | Self::Win1253
+                | Self::Win1254
+                | Self::Win1255
+                | Self::Win1256
+                | Self::Win1257
+                | Self::Win1258
                 | Self::SqlAscii
         )
     }
@@ -184,37 +269,6 @@ impl fmt::Display for EncodingError {
 
 impl std::error::Error for EncodingError {}
 
-/// Windows-1252 byte to Unicode code point table.
-///
-/// The five undefined positions of code page 1252 (`0x81`, `0x8D`, `0x8F`,
-/// `0x90`, `0x9D`) map to the C1 control code points of the same value, as in
-/// the Unicode Consortium's mapping, so every byte has a distinct mapping and
-/// the conversion round-trips for all 256 byte values.
-const WIN1252_TO_UNICODE: [u16; 256] = [
-    0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B,
-    0x000C, 0x000D, 0x000E, 0x000F, 0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017,
-    0x0018, 0x0019, 0x001A, 0x001B, 0x001C, 0x001D, 0x001E, 0x001F, 0x0020, 0x0021, 0x0022, 0x0023,
-    0x0024, 0x0025, 0x0026, 0x0027, 0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
-    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x003B,
-    0x003C, 0x003D, 0x003E, 0x003F, 0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
-    0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F, 0x0050, 0x0051, 0x0052, 0x0053,
-    0x0054, 0x0055, 0x0056, 0x0057, 0x0058, 0x0059, 0x005A, 0x005B, 0x005C, 0x005D, 0x005E, 0x005F,
-    0x0060, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0069, 0x006A, 0x006B,
-    0x006C, 0x006D, 0x006E, 0x006F, 0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
-    0x0078, 0x0079, 0x007A, 0x007B, 0x007C, 0x007D, 0x007E, 0x007F, 0x20AC, 0x0081, 0x201A, 0x0192,
-    0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A,
-    0x0153, 0x009D, 0x017E, 0x0178, 0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,
-    0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF, 0x00B0, 0x00B1, 0x00B2, 0x00B3,
-    0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF,
-    0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7, 0x00C8, 0x00C9, 0x00CA, 0x00CB,
-    0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x00D0, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7,
-    0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x00DE, 0x00DF, 0x00E0, 0x00E1, 0x00E2, 0x00E3,
-    0x00E4, 0x00E5, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF,
-    0x00F0, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7, 0x00F8, 0x00F9, 0x00FA, 0x00FB,
-    0x00FC, 0x00FD, 0x00FE, 0x00FF,
-];
-
 fn decode_with_table(bytes: &[u8], table: &[u16; 256]) -> String {
     bytes
         .iter()
@@ -266,6 +320,22 @@ pub fn convert_to_utf8(bytes: &[u8], from: Encoding) -> Result<String, EncodingE
         Encoding::Iso885915 => Ok(decode_with_table(bytes, &ISO_8859_15_TO_UNICODE)),
         Encoding::Latin2 => Ok(decode_with_table(bytes, &ISO_8859_2_TO_UNICODE)),
         Encoding::Koi8R => Ok(decode_with_table(bytes, &KOI8R_TO_UNICODE)),
+        Encoding::Koi8U => Ok(decode_with_table(bytes, &KOI8U_TO_UNICODE)),
+        Encoding::Win1253 => Ok(decode_with_table(bytes, &WIN1253_TO_UNICODE)),
+        Encoding::Win1254 => Ok(decode_with_table(bytes, &WIN1254_TO_UNICODE)),
+        Encoding::Win1255 => Ok(decode_with_table(bytes, &WIN1255_TO_UNICODE)),
+        Encoding::Win1256 => Ok(decode_with_table(bytes, &WIN1256_TO_UNICODE)),
+        Encoding::Win1257 => Ok(decode_with_table(bytes, &WIN1257_TO_UNICODE)),
+        Encoding::Win1258 => Ok(decode_with_table(bytes, &WIN1258_TO_UNICODE)),
+        Encoding::Iso88593 => Ok(decode_with_table(bytes, &ISO_8859_3_TO_UNICODE)),
+        Encoding::Iso88594 => Ok(decode_with_table(bytes, &ISO_8859_4_TO_UNICODE)),
+        Encoding::Iso88595 => Ok(decode_with_table(bytes, &ISO_8859_5_TO_UNICODE)),
+        Encoding::Iso88596 => Ok(decode_with_table(bytes, &ISO_8859_6_TO_UNICODE)),
+        Encoding::Iso88597 => Ok(decode_with_table(bytes, &ISO_8859_7_TO_UNICODE)),
+        Encoding::Iso88599 => Ok(decode_with_table(bytes, &ISO_8859_9_TO_UNICODE)),
+        Encoding::Iso885913 => Ok(decode_with_table(bytes, &ISO_8859_13_TO_UNICODE)),
+        Encoding::Iso885914 => Ok(decode_with_table(bytes, &ISO_8859_14_TO_UNICODE)),
+        Encoding::Iso885916 => Ok(decode_with_table(bytes, &ISO_8859_16_TO_UNICODE)),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
@@ -304,6 +374,22 @@ pub fn convert_from_utf8(text: &str, to: Encoding) -> Result<Vec<u8>, EncodingEr
         Encoding::Iso885915 => encode_with_table(text, &ISO_8859_15_TO_UNICODE),
         Encoding::Latin2 => encode_with_table(text, &ISO_8859_2_TO_UNICODE),
         Encoding::Koi8R => encode_with_table(text, &KOI8R_TO_UNICODE),
+        Encoding::Koi8U => encode_with_table(text, &KOI8U_TO_UNICODE),
+        Encoding::Win1253 => encode_with_table(text, &WIN1253_TO_UNICODE),
+        Encoding::Win1254 => encode_with_table(text, &WIN1254_TO_UNICODE),
+        Encoding::Win1255 => encode_with_table(text, &WIN1255_TO_UNICODE),
+        Encoding::Win1256 => encode_with_table(text, &WIN1256_TO_UNICODE),
+        Encoding::Win1257 => encode_with_table(text, &WIN1257_TO_UNICODE),
+        Encoding::Win1258 => encode_with_table(text, &WIN1258_TO_UNICODE),
+        Encoding::Iso88593 => encode_with_table(text, &ISO_8859_3_TO_UNICODE),
+        Encoding::Iso88594 => encode_with_table(text, &ISO_8859_4_TO_UNICODE),
+        Encoding::Iso88595 => encode_with_table(text, &ISO_8859_5_TO_UNICODE),
+        Encoding::Iso88596 => encode_with_table(text, &ISO_8859_6_TO_UNICODE),
+        Encoding::Iso88597 => encode_with_table(text, &ISO_8859_7_TO_UNICODE),
+        Encoding::Iso88599 => encode_with_table(text, &ISO_8859_9_TO_UNICODE),
+        Encoding::Iso885913 => encode_with_table(text, &ISO_8859_13_TO_UNICODE),
+        Encoding::Iso885914 => encode_with_table(text, &ISO_8859_14_TO_UNICODE),
+        Encoding::Iso885916 => encode_with_table(text, &ISO_8859_16_TO_UNICODE),
         Encoding::Unsupported(name) => Err(EncodingError::UnsupportedEncoding(name.to_string())),
     }
 }
@@ -320,8 +406,24 @@ pub fn is_valid(bytes: &[u8], encoding: Encoding) -> bool {
         | Encoding::Win1251
         | Encoding::Win1250
         | Encoding::Iso885915
+        | Encoding::Iso88593
+        | Encoding::Iso88594
+        | Encoding::Iso88595
+        | Encoding::Iso88596
+        | Encoding::Iso88597
+        | Encoding::Iso88599
+        | Encoding::Iso885913
+        | Encoding::Iso885914
+        | Encoding::Iso885916
         | Encoding::Latin2
-        | Encoding::Koi8R => true,
+        | Encoding::Koi8R
+        | Encoding::Koi8U
+        | Encoding::Win1253
+        | Encoding::Win1254
+        | Encoding::Win1255
+        | Encoding::Win1256
+        | Encoding::Win1257
+        | Encoding::Win1258 => true,
         Encoding::Ascii => bytes.iter().all(u8::is_ascii),
         Encoding::Unsupported(_) => false,
     }
@@ -383,16 +485,32 @@ pub fn truncate_identifier(identifier: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn all_encodings() -> [Encoding; 11] {
+    fn all_encodings() -> [Encoding; 27] {
         [
             Encoding::Utf8,
             Encoding::Latin1,
             Encoding::Win1252,
             Encoding::Win1251,
             Encoding::Win1250,
+            Encoding::Win1253,
+            Encoding::Win1254,
+            Encoding::Win1255,
+            Encoding::Win1256,
+            Encoding::Win1257,
+            Encoding::Win1258,
             Encoding::Iso885915,
+            Encoding::Iso88593,
+            Encoding::Iso88594,
+            Encoding::Iso88595,
+            Encoding::Iso88596,
+            Encoding::Iso88597,
+            Encoding::Iso88599,
+            Encoding::Iso885913,
+            Encoding::Iso885914,
+            Encoding::Iso885916,
             Encoding::Latin2,
             Encoding::Koi8R,
+            Encoding::Koi8U,
             Encoding::SqlAscii,
             Encoding::Ascii,
             Encoding::Unsupported("EUC_JP"),
@@ -422,9 +540,9 @@ mod tests {
 
     #[test]
     fn unknown_encoding_is_reported() {
-        let error = Encoding::from_name("KOI8U").unwrap_err();
-        assert_eq!(error, EncodingError::UnknownEncoding("KOI8U".to_string()));
-        assert!(error.to_string().contains("KOI8U"));
+        let error = Encoding::from_name("KOI8T").unwrap_err();
+        assert_eq!(error, EncodingError::UnknownEncoding("KOI8T".to_string()));
+        assert!(error.to_string().contains("KOI8T"));
     }
 
     #[test]
@@ -561,6 +679,224 @@ mod tests {
         assert_eq!(convert_to_utf8(&[0x8A], Encoding::Win1250).unwrap(), "Š");
         let bytes = convert_from_utf8("Łódź", Encoding::Latin2).unwrap();
         assert_eq!(convert_to_utf8(&bytes, Encoding::Latin2).unwrap(), "Łódź");
+    }
+
+    fn assert_roundtrip(encoding: Encoding) {
+        for byte in 0..=u8::MAX {
+            let text = convert_to_utf8(&[byte], encoding).unwrap();
+            assert_eq!(
+                convert_from_utf8(&text, encoding).unwrap(),
+                vec![byte],
+                "{encoding} byte {byte:#04x}"
+            );
+        }
+    }
+
+    macro_rules! roundtrip_tests {
+        ($($name:ident => $encoding:expr),* $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    assert_roundtrip($encoding);
+                }
+            )*
+        };
+    }
+
+    roundtrip_tests! {
+        win1253_roundtrips_every_byte => Encoding::Win1253,
+        win1254_roundtrips_every_byte => Encoding::Win1254,
+        win1255_roundtrips_every_byte => Encoding::Win1255,
+        win1256_roundtrips_every_byte => Encoding::Win1256,
+        win1257_roundtrips_every_byte => Encoding::Win1257,
+        win1258_roundtrips_every_byte => Encoding::Win1258,
+        iso_8859_3_roundtrips_every_byte => Encoding::Iso88593,
+        iso_8859_4_roundtrips_every_byte => Encoding::Iso88594,
+        iso_8859_5_roundtrips_every_byte => Encoding::Iso88595,
+        iso_8859_6_roundtrips_every_byte => Encoding::Iso88596,
+        iso_8859_7_roundtrips_every_byte => Encoding::Iso88597,
+        iso_8859_9_roundtrips_every_byte => Encoding::Iso88599,
+        iso_8859_13_roundtrips_every_byte => Encoding::Iso885913,
+        iso_8859_14_roundtrips_every_byte => Encoding::Iso885914,
+        iso_8859_16_roundtrips_every_byte => Encoding::Iso885916,
+        koi8u_roundtrips_every_byte => Encoding::Koi8U,
+    }
+
+    #[test]
+    fn new_encodings_resolve_aliases() {
+        for (name, expected) in [
+            ("WIN1253", Encoding::Win1253),
+            ("cp1253", Encoding::Win1253),
+            ("windows-1253", Encoding::Win1253),
+            ("WIN1254", Encoding::Win1254),
+            ("WIN1255", Encoding::Win1255),
+            ("WIN1256", Encoding::Win1256),
+            ("WIN1257", Encoding::Win1257),
+            ("WIN1258", Encoding::Win1258),
+            ("LATIN3", Encoding::Iso88593),
+            ("iso-8859-3", Encoding::Iso88593),
+            ("L3", Encoding::Iso88593),
+            ("LATIN4", Encoding::Iso88594),
+            ("iso-8859-4", Encoding::Iso88594),
+            ("L4", Encoding::Iso88594),
+            ("ISO_8859_5", Encoding::Iso88595),
+            ("iso-8859-5", Encoding::Iso88595),
+            ("ISO_8859_6", Encoding::Iso88596),
+            ("iso-8859-6", Encoding::Iso88596),
+            ("ISO_8859_7", Encoding::Iso88597),
+            ("iso-8859-7", Encoding::Iso88597),
+            ("LATIN5", Encoding::Iso88599),
+            ("iso-8859-9", Encoding::Iso88599),
+            ("L5", Encoding::Iso88599),
+            ("LATIN7", Encoding::Iso885913),
+            ("iso-8859-13", Encoding::Iso885913),
+            ("L7", Encoding::Iso885913),
+            ("LATIN8", Encoding::Iso885914),
+            ("iso-8859-14", Encoding::Iso885914),
+            ("L8", Encoding::Iso885914),
+            ("LATIN10", Encoding::Iso885916),
+            ("iso-8859-16", Encoding::Iso885916),
+            ("L10", Encoding::Iso885916),
+            ("KOI8U", Encoding::Koi8U),
+            ("koi8-u", Encoding::Koi8U),
+        ] {
+            assert_eq!(Encoding::from_name(name).unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn new_encodings_have_canonical_names() {
+        for (encoding, expected) in [
+            (Encoding::Win1253, "WIN1253"),
+            (Encoding::Win1254, "WIN1254"),
+            (Encoding::Win1255, "WIN1255"),
+            (Encoding::Win1256, "WIN1256"),
+            (Encoding::Win1257, "WIN1257"),
+            (Encoding::Win1258, "WIN1258"),
+            (Encoding::Iso88593, "LATIN3"),
+            (Encoding::Iso88594, "LATIN4"),
+            (Encoding::Iso88595, "ISO_8859_5"),
+            (Encoding::Iso88596, "ISO_8859_6"),
+            (Encoding::Iso88597, "ISO_8859_7"),
+            (Encoding::Iso88599, "LATIN5"),
+            (Encoding::Iso885913, "LATIN7"),
+            (Encoding::Iso885914, "LATIN8"),
+            (Encoding::Iso885916, "LATIN10"),
+            (Encoding::Koi8U, "KOI8U"),
+        ] {
+            assert_eq!(encoding.name(), expected);
+        }
+    }
+
+    #[test]
+    fn new_encodings_convert_representative_text() {
+        for (encoding, text) in [
+            (Encoding::Win1253, "Ελληνικά"),
+            (Encoding::Win1254, "Türkçe"),
+            (Encoding::Win1255, "שלום"),
+            (Encoding::Win1256, "مرحبا"),
+            (Encoding::Win1257, "Lietuvių"),
+            (Encoding::Win1258, "Tôi"),
+            (Encoding::Iso88593, "Ĉu ŝi ĝuas?"),
+            (Encoding::Iso88594, "Latviešu"),
+            (Encoding::Iso88595, "Привет"),
+            (Encoding::Iso88596, "مرحبا"),
+            (Encoding::Iso88597, "Ελληνικά"),
+            (Encoding::Iso88599, "Türkçe"),
+            (Encoding::Iso885913, "Latviešu"),
+            (Encoding::Iso885914, "Gàidhlig"),
+            (Encoding::Iso885916, "Română"),
+            (Encoding::Koi8U, "Привіт"),
+        ] {
+            let bytes = convert_from_utf8(text, encoding).unwrap();
+            assert_eq!(
+                convert_to_utf8(&bytes, encoding).unwrap(),
+                text,
+                "{encoding}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_encodings_report_unrepresentable_characters() {
+        for encoding in [
+            Encoding::Win1253,
+            Encoding::Win1254,
+            Encoding::Win1255,
+            Encoding::Win1256,
+            Encoding::Win1257,
+            Encoding::Win1258,
+            Encoding::Iso88593,
+            Encoding::Iso88594,
+            Encoding::Iso88595,
+            Encoding::Iso88596,
+            Encoding::Iso88597,
+            Encoding::Iso88599,
+            Encoding::Iso885913,
+            Encoding::Iso885914,
+            Encoding::Iso885916,
+            Encoding::Koi8U,
+        ] {
+            assert_eq!(
+                convert_from_utf8("中", encoding).unwrap_err(),
+                EncodingError::Unrepresentable { character: '中' },
+                "{encoding}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_multibyte_sequences_convert() {
+        assert_eq!(convert_to_utf8(&[0xC5], Encoding::Win1253).unwrap(), "Ε");
+        assert_eq!(
+            convert_from_utf8("Ελληνικά", Encoding::Win1253).unwrap(),
+            vec![0xC5, 0xEB, 0xEB, 0xE7, 0xED, 0xE9, 0xEA, 0xDC]
+        );
+        assert_eq!(convert_to_utf8(&[0xF9], Encoding::Win1255).unwrap(), "ש");
+        assert_eq!(
+            convert_from_utf8("שלום", Encoding::Win1255).unwrap(),
+            vec![0xF9, 0xEC, 0xE5, 0xED]
+        );
+        assert_eq!(convert_to_utf8(&[0xBF], Encoding::Iso88595).unwrap(), "П");
+        assert_eq!(
+            convert_from_utf8("Привет", Encoding::Iso88595).unwrap(),
+            vec![0xBF, 0xE0, 0xD8, 0xD2, 0xD5, 0xE2]
+        );
+        assert_eq!(convert_to_utf8(&[0xC6], Encoding::Koi8U).unwrap(), "ф");
+        assert_eq!(
+            convert_from_utf8("Привіт", Encoding::Koi8U).unwrap(),
+            vec![0xF0, 0xD2, 0xC9, 0xD7, 0xA6, 0xD4]
+        );
+        assert_eq!(
+            convert_from_utf8("Tôi", Encoding::Win1258).unwrap(),
+            vec![0x54, 0xF4, 0x69]
+        );
+    }
+
+    #[test]
+    fn mule_internal_is_unsupported() {
+        let encoding = Encoding::from_name("MULE_INTERNAL").unwrap();
+        assert_eq!(encoding, Encoding::Unsupported("MULE_INTERNAL"));
+        assert!(!encoding.is_supported());
+        assert!(!is_valid(b"abc", encoding));
+        assert_eq!(
+            convert_to_utf8(b"abc", encoding).unwrap_err(),
+            EncodingError::UnsupportedEncoding("MULE_INTERNAL".to_string())
+        );
+    }
+
+    #[test]
+    fn new_encodings_count_characters() {
+        assert_eq!(char_length_in(&[0xC5, 0xEB], Encoding::Win1253).unwrap(), 2);
+        assert_eq!(char_length_in(&[0xF9, 0xEC], Encoding::Win1255).unwrap(), 2);
+        assert_eq!(
+            char_length_in(&[0x54, 0xF4, 0x69], Encoding::Win1258).unwrap(),
+            3
+        );
+        assert_eq!(
+            char_length_in(&[0xBF, 0xE0], Encoding::Iso88595).unwrap(),
+            2
+        );
     }
 
     #[test]

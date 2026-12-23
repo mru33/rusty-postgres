@@ -172,6 +172,216 @@ impl WalCodec for RleCodec {
 /// Shared [`RleCodec`] instance.
 pub static RLE: RleCodec = RleCodec;
 
+const LZ4_MIN_MATCH: usize = 4;
+const LZ4_MFLIMIT: usize = 12;
+const LZ4_LAST_LITERALS: usize = 5;
+const LZ4_MAX_OFFSET: usize = u16::MAX as usize;
+const LZ4_HASH_LOG: usize = 12;
+const LZ4_HASH_SIZE: usize = 1 << LZ4_HASH_LOG;
+const LZ4_HASH_MULTIPLIER: u32 = 2_654_435_761;
+
+/// Largest LZ4 block this codec will expand to.
+///
+/// The record decoder applies its own, smaller cap; this is a second guard for
+/// direct callers of [`WalCodec::decompress`].
+pub const MAX_LZ4_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// LZ4 block codec implemented from scratch.
+///
+/// The compressor uses a 4096-entry hash table over four-byte sequences and
+/// emits standard LZ4 sequences (token, literal length, literals, 16-bit
+/// offset, match length).  The decompressor enforces the declared output
+/// length before extending the buffer, so a malformed or malicious block
+/// cannot allocate beyond the caller's expectation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lz4Codec;
+
+impl Lz4Codec {
+    fn hash(sequence: u32) -> usize {
+        (sequence.wrapping_mul(LZ4_HASH_MULTIPLIER) >> (32 - LZ4_HASH_LOG)) as usize
+    }
+
+    fn read_u32(input: &[u8], position: usize) -> u32 {
+        u32::from_le_bytes(
+            input[position..position + 4]
+                .try_into()
+                .expect("callers check four bytes"),
+        )
+    }
+}
+
+impl WalCodec for Lz4Codec {
+    fn compress(&self, input: &[u8]) -> Option<Vec<u8>> {
+        if input.is_empty() {
+            return Some(vec![0]);
+        }
+        let mut out = Vec::with_capacity(input.len() / 2 + 8);
+        let mut table = vec![usize::MAX; LZ4_HASH_SIZE];
+        let mut anchor = 0usize;
+        let mut position = 0usize;
+        let match_limit = input.len().saturating_sub(LZ4_LAST_LITERALS);
+        let match_find_limit = input.len().saturating_sub(LZ4_MFLIMIT);
+
+        while position + LZ4_MIN_MATCH <= input.len() && position < match_find_limit {
+            let sequence = Self::read_u32(input, position);
+            let slot = Self::hash(sequence);
+            let candidate = table[slot];
+            table[slot] = position;
+            if candidate != usize::MAX
+                && position - candidate <= LZ4_MAX_OFFSET
+                && Self::read_u32(input, candidate) == sequence
+            {
+                let mut match_len = LZ4_MIN_MATCH;
+                while position + match_len < match_limit
+                    && input[candidate + match_len] == input[position + match_len]
+                {
+                    match_len += 1;
+                }
+                write_lz4_sequence(
+                    &mut out,
+                    &input[anchor..position],
+                    (position - candidate) as u16,
+                    match_len,
+                );
+                let match_end = position + match_len;
+                let mut insert = position + 1;
+                while insert + LZ4_MIN_MATCH <= input.len() && insert < match_end {
+                    let hash = Self::hash(Self::read_u32(input, insert));
+                    table[hash] = insert;
+                    insert += 1;
+                }
+                position = match_end;
+                anchor = position;
+                continue;
+            }
+            position += 1;
+        }
+        write_lz4_last_literals(&mut out, &input[anchor..]);
+        Some(out)
+    }
+
+    fn decompress(&self, input: &[u8], expected_len: usize) -> Result<Vec<u8>, WalError> {
+        if expected_len > MAX_LZ4_OUTPUT {
+            return Err(WalError::corrupt(format!(
+                "LZ4 output of {expected_len} bytes exceeds the {MAX_LZ4_OUTPUT}-byte cap"
+            )));
+        }
+        let mut out = Vec::new();
+        let mut position = 0usize;
+        while position < input.len() {
+            let token = input[position];
+            position += 1;
+
+            let mut literal_len = usize::from(token >> 4);
+            if literal_len == 15 {
+                literal_len = literal_len
+                    .checked_add(read_lz4_len(input, &mut position)?)
+                    .ok_or_else(|| WalError::corrupt("LZ4 literal length overflow"))?;
+            }
+            if literal_len > expected_len - out.len() {
+                return Err(WalError::corrupt(format!(
+                    "LZ4 literal run of {literal_len} bytes exceeds the declared {expected_len}-byte output"
+                )));
+            }
+            if literal_len > input.len() - position {
+                return Err(WalError::corrupt("LZ4 literal run is truncated"));
+            }
+            out.extend_from_slice(&input[position..position + literal_len]);
+            position += literal_len;
+
+            if position == input.len() {
+                break;
+            }
+            if input.len() - position < 2 {
+                return Err(WalError::corrupt("LZ4 match offset is truncated"));
+            }
+            let offset = u16::from_le_bytes([input[position], input[position + 1]]) as usize;
+            position += 2;
+            if offset == 0 || offset > out.len() {
+                return Err(WalError::corrupt(format!(
+                    "LZ4 match offset {offset} is invalid at output position {}",
+                    out.len()
+                )));
+            }
+
+            let mut match_len = usize::from(token & 0x0F) + LZ4_MIN_MATCH;
+            if token & 0x0F == 15 {
+                match_len = match_len
+                    .checked_add(read_lz4_len(input, &mut position)?)
+                    .ok_or_else(|| WalError::corrupt("LZ4 match length overflow"))?;
+            }
+            if match_len > expected_len - out.len() {
+                return Err(WalError::corrupt(format!(
+                    "LZ4 match of {match_len} bytes exceeds the declared {expected_len}-byte output"
+                )));
+            }
+            for _ in 0..match_len {
+                let byte = out[out.len() - offset];
+                out.push(byte);
+            }
+        }
+        if out.len() != expected_len {
+            return Err(WalError::corrupt(format!(
+                "LZ4 block produced {} bytes, expected {expected_len}",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+}
+
+/// Shared [`Lz4Codec`] instance.
+pub static LZ4: Lz4Codec = Lz4Codec;
+
+fn write_lz4_len(out: &mut Vec<u8>, mut len: usize) {
+    while len >= 255 {
+        out.push(255);
+        len -= 255;
+    }
+    out.push(len as u8);
+}
+
+fn write_lz4_sequence(out: &mut Vec<u8>, literals: &[u8], offset: u16, match_len: usize) {
+    let literal_len = literals.len();
+    let match_code = match_len - LZ4_MIN_MATCH;
+    let token = ((literal_len.min(15) as u8) << 4) | match_code.min(15) as u8;
+    out.push(token);
+    if literal_len >= 15 {
+        write_lz4_len(out, literal_len - 15);
+    }
+    out.extend_from_slice(literals);
+    out.extend_from_slice(&offset.to_le_bytes());
+    if match_code >= 15 {
+        write_lz4_len(out, match_code - 15);
+    }
+}
+
+fn write_lz4_last_literals(out: &mut Vec<u8>, literals: &[u8]) {
+    let literal_len = literals.len();
+    out.push((literal_len.min(15) as u8) << 4);
+    if literal_len >= 15 {
+        write_lz4_len(out, literal_len - 15);
+    }
+    out.extend_from_slice(literals);
+}
+
+fn read_lz4_len(input: &[u8], position: &mut usize) -> Result<usize, WalError> {
+    let mut total = 0usize;
+    loop {
+        if *position >= input.len() {
+            return Err(WalError::corrupt("LZ4 length extension is truncated"));
+        }
+        let byte = input[*position];
+        *position += 1;
+        total = total
+            .checked_add(usize::from(byte))
+            .ok_or_else(|| WalError::corrupt("LZ4 length overflow"))?;
+        if byte != 255 {
+            return Ok(total);
+        }
+    }
+}
+
 /// Counters describing payload compression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalStats {
@@ -218,7 +428,20 @@ impl WalStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{NoCompression, RleCodec, WalCodec, WalStats};
+    use super::{Lz4Codec, MAX_LZ4_OUTPUT, NoCompression, RleCodec, WalCodec, WalStats};
+
+    fn rng(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    fn random_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
+        (0..len).map(|_| rng(seed) as u8).collect()
+    }
 
     #[test]
     fn rle_roundtrips_repetitive_input() {
@@ -302,5 +525,113 @@ mod tests {
         assert_eq!(stats.stored_payload_bytes, 90);
         assert!((stats.ratio() - 0.6).abs() < f64::EPSILON);
         assert!((stats.saving_ratio() - 0.4).abs() < f64::EPSILON);
+    }
+
+    fn lz4_roundtrip(input: &[u8]) -> Vec<u8> {
+        let compressed = Lz4Codec.compress(input).unwrap();
+        assert_eq!(
+            Lz4Codec.decompress(&compressed, input.len()).unwrap(),
+            input
+        );
+        compressed
+    }
+
+    #[test]
+    fn lz4_roundtrips_empty_and_single_bytes() {
+        assert_eq!(Lz4Codec.compress(&[]).unwrap(), vec![0]);
+        assert!(Lz4Codec.decompress(&[0], 0).unwrap().is_empty());
+        for byte in [0u8, 1, 0x7F, 0xFF] {
+            let compressed = lz4_roundtrip(&[byte]);
+            assert_eq!(compressed, vec![0x10, byte]);
+        }
+    }
+
+    #[test]
+    fn lz4_roundtrips_repetitive_data_and_shrinks_it() {
+        let input = vec![0xABu8; 1000];
+        let compressed = lz4_roundtrip(&input);
+        assert!(compressed.len() < input.len() / 4, "{}", compressed.len());
+    }
+
+    #[test]
+    fn lz4_roundtrips_random_data() {
+        let mut seed = 0x1234_5678_9ABC_DEF0;
+        for len in [0usize, 1, 2, 3, 4, 11, 12, 13, 64, 4096] {
+            let input = random_bytes(&mut seed, len);
+            lz4_roundtrip(&input);
+        }
+    }
+
+    #[test]
+    fn lz4_roundtrips_mixed_data() {
+        let mut seed = 0xDEAD_BEEF_CAFE_1234;
+        let mut input = Vec::new();
+        input.extend_from_slice(b"header:");
+        input.extend(random_bytes(&mut seed, 300));
+        input.extend(std::iter::repeat_n(0x11u8, 500));
+        input.extend_from_slice(b"trailer:");
+        input.extend(random_bytes(&mut seed, 50));
+        lz4_roundtrip(&input);
+    }
+
+    #[test]
+    fn lz4_decodes_embedded_reference_vectors() {
+        // A final literal-only sequence: token 0x50, five literals.
+        let literals = [0x50, b'a', b'b', b'c', b'd', b'e'];
+        assert_eq!(Lz4Codec.decompress(&literals, 5).unwrap(), b"abcde");
+
+        // Four literals, offset 4, match length 4, then one final literal.
+        let matched = [0x40, b'a', b'b', b'c', b'd', 0x04, 0x00, 0x10, b'X'];
+        assert_eq!(Lz4Codec.decompress(&matched, 9).unwrap(), b"abcdabcdX");
+
+        // Extended literal length: 15 + 2 = 17 literals.
+        let mut extended = vec![0xF0, 0x02];
+        extended.extend(std::iter::repeat_n(b'z', 17));
+        assert_eq!(Lz4Codec.decompress(&extended, 17).unwrap(), vec![b'z'; 17]);
+    }
+
+    #[test]
+    fn lz4_compressor_matches_small_golden_blocks() {
+        assert_eq!(
+            Lz4Codec.compress(b"abcde").unwrap(),
+            vec![0x50, b'a', b'b', b'c', b'd', b'e']
+        );
+        let twenty = vec![b'a'; 20];
+        let mut expected = vec![0x1A, b'a', 0x01, 0x00, 0x50];
+        expected.extend(std::iter::repeat_n(b'a', 5));
+        assert_eq!(Lz4Codec.compress(&twenty).unwrap(), expected);
+    }
+
+    #[test]
+    fn lz4_rejects_decompression_bombs() {
+        let err = Lz4Codec.decompress(&[0], MAX_LZ4_OUTPUT + 1).unwrap_err();
+        assert!(err.is_corrupt(), "{err}");
+        // A tiny stream whose match length claims far more output than allowed.
+        let bomb = [0x1F, b'a', 0x01, 0x00, 0xFF, 0xFF, 0x01];
+        assert!(Lz4Codec.decompress(&bomb, 16).unwrap_err().is_corrupt());
+    }
+
+    #[test]
+    fn lz4_rejects_corrupt_streams() {
+        let cases: &[(&[u8], usize)] = &[
+            (&[0x00, 0x00, 0x00], 4),
+            (&[0x10, b'a', 0x05, 0x00], 8),
+            (&[0x50, b'a'], 5),
+            (&[0xF0], 16),
+            (&[0x10, b'a'], 2),
+            (&[0x1F, b'a', 0x01, 0x00, 0xFF, 0xFF, 0x01], 16),
+        ];
+        for (stream, expected) in cases {
+            let err = Lz4Codec.decompress(stream, *expected).unwrap_err();
+            assert!(err.is_corrupt(), "{err}");
+        }
+    }
+
+    #[test]
+    fn lz4_and_rle_reject_each_others_streams() {
+        let rle_stream = RleCodec.compress(&[0xAAu8; 200]).unwrap();
+        assert!(Lz4Codec.decompress(&rle_stream, 200).is_err());
+        let lz4_stream = Lz4Codec.compress(&[0xAAu8; 200]).unwrap();
+        assert!(RleCodec.decompress(&lz4_stream, 200).is_err());
     }
 }

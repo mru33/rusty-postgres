@@ -30,12 +30,15 @@ mod bloom;
 mod column;
 mod error;
 mod index;
+mod merge;
+mod part_codec;
 mod predicate;
 mod rowmap;
 mod statistics;
 mod stats_view;
 mod token;
 
+pub mod aggregate;
 pub mod bitpack;
 pub mod delta;
 pub mod dictionary;
@@ -45,6 +48,7 @@ pub mod gorilla;
 pub mod lz4;
 pub mod part;
 pub mod rle;
+pub mod selection;
 pub mod table;
 pub mod varint;
 pub mod worker;
@@ -53,10 +57,15 @@ pub use bitmap::DeleteVector;
 pub use bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
 pub use column::{ColumnKind, CompressionPolicy, Recipe, ZoneMap, ZoneValue};
 pub use error::{CodecError, TableError};
-pub use index::IndexBridge;
+pub use index::{
+    IndexBridge, IndexEvent, IndexHandle, IndexKey, IndexMaintenance, IndexOperation, MockIndex,
+    MockIndexObserver,
+};
+pub use merge::{MergeStats, PartMerge, PartMergeWriter};
 pub use part::{
     ChunkDescriptor, ColumnStats, MvccChunks, Part, PartFooter, PartStats, RowGroupDirectory,
 };
+pub use part_codec::{AeadCodec, NONCE_LEN, NoEncryption, PartCodec, TAG_LEN};
 pub use predicate::Predicate;
 pub use rowmap::{RowIdMap, StableRowId};
 pub use statistics::{

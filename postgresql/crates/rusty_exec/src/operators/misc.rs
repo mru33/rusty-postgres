@@ -906,18 +906,7 @@ pub(crate) fn compile_window_agg(
             input,
         }));
     }
-    let input_width = node.input.schema().len();
-    let mut windows = Vec::with_capacity(node.functions.len());
-    for (index, function) in node.functions.iter().enumerate() {
-        let frame = super::window::from_planner_frame(compiler, &function.frame)?;
-        let spec = super::window::WindowSpec::new(node.partition_by.clone(), node.order_by.clone())
-            .with_frame(frame);
-        let name = node
-            .schema
-            .get(input_width + index)
-            .map_or_else(|| function.name.clone(), |column| column.name.clone());
-        windows.push(super::window::from_planner_function(function, name, spec)?);
-    }
+    let windows = super::window::planner_windows(compiler, node)?;
     super::window::compile(compiler, &node.input, &windows)
 }
 

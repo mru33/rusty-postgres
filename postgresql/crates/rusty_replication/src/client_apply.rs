@@ -647,51 +647,6 @@ mod tests {
         }
     }
 
-    fn parse_bind(payload: &[u8]) -> Vec<Option<String>> {
-        let mut cursor = payload;
-        let _portal = take_cstr(&mut cursor);
-        let _statement = take_cstr(&mut cursor);
-        let formats = take_i16(&mut cursor);
-        for _ in 0..formats {
-            take_bytes(&mut cursor, 2);
-        }
-        let count = take_i16(&mut cursor);
-        let mut parameters = Vec::new();
-        for _ in 0..count {
-            let len = take_i32(&mut cursor);
-            if len < 0 {
-                parameters.push(None);
-            } else {
-                let bytes = take_bytes(&mut cursor, len as usize);
-                parameters.push(Some(String::from_utf8_lossy(bytes).into_owned()));
-            }
-        }
-        parameters
-    }
-
-    fn take_cstr<'a>(cursor: &mut &'a [u8]) -> &'a [u8] {
-        let end = cursor.iter().position(|&byte| byte == 0).unwrap();
-        let (head, tail) = cursor.split_at(end);
-        *cursor = &tail[1..];
-        head
-    }
-
-    fn take_bytes<'a>(cursor: &mut &'a [u8], len: usize) -> &'a [u8] {
-        let (head, tail) = cursor.split_at(len);
-        *cursor = tail;
-        head
-    }
-
-    fn take_i16(cursor: &mut &[u8]) -> i16 {
-        let bytes = take_bytes(cursor, 2);
-        i16::from_be_bytes([bytes[0], bytes[1]])
-    }
-
-    fn take_i32(cursor: &mut &[u8]) -> i32 {
-        let bytes = take_bytes(cursor, 4);
-        i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    }
-
     fn relation(name: &str) -> RelationMessage {
         relation_with_id(RELATION_ID, name)
     }

@@ -410,4 +410,23 @@ mod tests {
         assert!(err.is_corrupt(), "{err}");
         assert!(err.to_string().contains("NoCompression"), "{err}");
     }
+
+    #[test]
+    fn reader_decompresses_lz4_records() {
+        use crate::compression::Lz4Codec;
+
+        static LZ4: Lz4Codec = Lz4Codec;
+        let dir = TempDir::new("reader_lz4");
+        let mut writer =
+            WalWriter::create(dir.path(), WalConfig::new(1024).with_codec(&LZ4)).unwrap();
+        let payload = b"abcdefgh".repeat(100);
+        writer.append(1, 1, 0, &payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let mut reader =
+            WalReader::open_with_codec(dir.path(), TimelineId::FIRST, 1024, Lsn::ZERO, &LZ4)
+                .unwrap();
+        assert_eq!(reader.next_record().unwrap().unwrap().payload, payload);
+    }
 }

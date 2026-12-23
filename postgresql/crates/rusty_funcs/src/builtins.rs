@@ -11,6 +11,7 @@ use crate::datetime;
 use crate::encoding;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
+use crate::hooks;
 use crate::jsonb;
 use crate::jsonpath;
 use crate::math;
@@ -48,6 +49,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     money::register(registry)?;
     xml::register(registry)?;
     typeinfo::register(registry)?;
+    hooks::register(registry)?;
     misc::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;

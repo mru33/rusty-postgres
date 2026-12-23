@@ -10,12 +10,13 @@ use std::process::ExitCode;
 use rusty_client::{Client, ClientOptions};
 use rusty_dump::DumpError;
 use rusty_dump::archive;
-use rusty_dump::cli::{ConnectionParams, DumpOptions, Format};
+use rusty_dump::cli::{ConnectionParams, DumpOptions, Format, lock_timeout_sql};
 use rusty_dump::codec::ArchiveCodec;
 use rusty_dump::diff;
 use rusty_dump::discover::Snapshot;
 use rusty_dump::emit::{self, RenderOptions};
 use rusty_dump::files::{self, DirectoryDataWriter, TarDataWriter};
+use rusty_dump::filter;
 use rusty_dump::stream::{self, CustomWriter, DataMode, PlainWriter, TableSource};
 use rusty_dump::tar;
 
@@ -41,8 +42,13 @@ Output options:
   -s, --schema-only       dump schema definitions only
   -a, --data-only         dump data only
   -t, --table=NAME        dump only matching tables (repeatable)
+  -T, --exclude-table=NAME  exclude matching tables (repeatable)
   -n, --schema=NAME       dump only matching schemas (repeatable)
-      --strict-names      fail when a -t/-n pattern matches nothing
+  -N, --exclude-schema=NAME  exclude matching schemas (repeatable)
+      --exclude-table-data=NAME
+                          exclude data for matching tables (repeatable)
+      --strict-names      fail when a pattern matches nothing
+      --role=ROLENAME     SET ROLE after connecting
   -Z, --compress=0-9      compression level (custom format)
       --diff=FILE         compare with a previous plain dump
       --diff-mode=MODE    diff output: objects or sql
@@ -52,6 +58,10 @@ Output options:
                           add ON CONFLICT DO NOTHING to inserts
   -O, --no-owner          do not emit owner changes
   -x, --no-acl            do not emit privilege changes
+      --no-tablespaces    do not emit tablespace assignments
+      --no-table-access-method  do not emit table access methods
+      --no-security-labels  do not emit security labels
+      --serializable-deferrable  use a serializable, deferrable snapshot
   -c, --clean             emit drop statements first
       --if-exists         add IF EXISTS to drop statements
   -C, --create            emit CREATE DATABASE and connect
@@ -88,6 +98,9 @@ fn main() -> ExitCode {
 fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
     let params = options.connection.resolve(|name| std::env::var(name).ok());
     let mut client = Client::connect(client_options(&params, "pg_dump"))?;
+    if let Some(sql) = params.role_sql() {
+        client.simple_query(&sql)?;
+    }
     if let Some(encoding) = &options.encoding {
         client.simple_query(&format!(
             "SET client_encoding = {}",
@@ -97,9 +110,20 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
     if options.verbose {
         eprintln!("pg_dump: connected to database \"{}\"", params.database);
     }
+    if let Some(timeout) = &options.lock_wait_timeout {
+        client.simple_query(&lock_timeout_sql(timeout))?;
+    }
 
-    let mut snapshot = Snapshot::begin_in(client, &params.database)?;
-    let catalog = snapshot.discover()?;
+    let mut snapshot = if let Some(snapshot_id) = &options.snapshot {
+        Snapshot::begin_in_with_snapshot(client, &params.database, snapshot_id)?
+    } else if options.serializable_deferrable {
+        Snapshot::begin_in_serializable(client, &params.database)?
+    } else {
+        Snapshot::begin_in(client, &params.database)?
+    };
+    let catalog = snapshot
+        .discover()
+        .map_err(|error| lock_context(error, options))?;
     if options.verbose {
         eprintln!(
             "pg_dump: read {} relations, {} sequences, {} functions",
@@ -109,6 +133,7 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let filter_rules = filter::load_files(&options.filters)?;
     let render = RenderOptions {
         schema_only: options.schema_only || options.diff.is_some(),
         data_only: options.data_only,
@@ -122,11 +147,24 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         create: options.create,
         tables: options.tables.clone(),
         schemas: options.schemas.clone(),
+        exclude_tables: options.exclude_tables.clone(),
+        exclude_table_data: options.exclude_table_data.clone(),
+        exclude_schemas: options.exclude_schemas.clone(),
+        no_security_labels: options.no_security_labels,
+        filter_rules,
+        quote_all_identifiers: options.quote_all_identifiers,
         encoding: options.encoding.clone(),
     };
     let plan = emit::plan_dump(&catalog, &render);
     if options.strict_names {
-        emit::check_strict_names(&plan, &options.tables, &options.schemas)?;
+        emit::check_strict_names_ex(
+            &plan,
+            &options.tables,
+            &options.schemas,
+            &options.exclude_tables,
+            &options.exclude_schemas,
+            &options.exclude_table_data,
+        )?;
     }
     let mode = DataMode::from(&render);
 
@@ -211,6 +249,18 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn lock_context(error: DumpError, options: &DumpOptions) -> DumpError {
+    if error.sqlstate() == Some("55P03") {
+        if let Some(timeout) = &options.lock_wait_timeout {
+            return DumpError::SqlState {
+                code: "55P03",
+                message: format!("could not acquire a lock within {timeout}: {error}"),
+            };
+        }
+    }
+    error
+}
+
 fn client_options(params: &ConnectionParams, application: &str) -> ClientOptions {
     let mut options = ClientOptions::new(&params.user)
         .with_host(&params.host)
@@ -266,7 +316,10 @@ fn dump_directory_parallel(
             let snapshot_id = snapshot_id.clone();
             let mode = *mode;
             handles.push(scope.spawn(move || -> Result<(), DumpError> {
-                let client = Client::connect(client_options(&params, "pg_dump"))?;
+                let mut client = Client::connect(client_options(&params, "pg_dump"))?;
+                if let Some(sql) = params.role_sql() {
+                    client.simple_query(&sql)?;
+                }
                 let mut worker = Snapshot::begin_with_snapshot(client, &snapshot_id)?;
                 let mut writer = DirectoryDataWriter::with_first_ordinal(directory, first);
                 for spec in &chunk {

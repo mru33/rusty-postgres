@@ -5,9 +5,13 @@
 //! attributes, valid entities, and well-formed comments, processing
 //! instructions, and CDATA sections.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+
+/// Maximum entity references accepted in one document.
+pub const MAX_ENTITY_EXPANSIONS: usize = 10_000;
 
 /// An XML well-formedness error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +41,12 @@ impl Xml {
     ///
     /// Returns [`XmlError`] when the document is not well formed.
     pub fn parse(input: &str) -> Result<Self, XmlError> {
-        let mut parser = XmlParser { input, position: 0 };
+        let mut parser = XmlParser {
+            input,
+            position: 0,
+            entity_count: 0,
+            namespaces: Vec::new(),
+        };
         parser.parse_document()?;
         Ok(Self(input.to_owned()))
     }
@@ -67,6 +76,28 @@ impl FromStr for Xml {
     }
 }
 
+/// Normalizes literal whitespace in an attribute value.
+///
+/// Carriage-return/line-feed pairs, tabs, and newlines become single spaces.
+/// Entity and character references are not expanded.
+pub fn normalize_attribute_value(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut characters = raw.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                output.push(' ');
+            }
+            '\n' | '\t' => output.push(' '),
+            character => output.push(character),
+        }
+    }
+    output
+}
+
 /// Validates a document in the style of `xmlparse(document ...)`.
 ///
 /// # Errors
@@ -85,6 +116,8 @@ pub fn xml_is_well_formed(input: &str) -> bool {
 struct XmlParser<'a> {
     input: &'a str,
     position: usize,
+    entity_count: usize,
+    namespaces: Vec<HashMap<String, String>>,
 }
 
 impl XmlParser<'_> {
@@ -168,27 +201,33 @@ impl XmlParser<'_> {
             return Err(self.error("expected '<'"));
         }
         let name = self.parse_name()?;
-        let mut attributes = Vec::new();
+        let mut attributes: Vec<(String, String)> = Vec::new();
         loop {
             self.skip_whitespace();
             if self.consume("/>") {
+                self.enter_namespaces(&name, &attributes)?;
+                self.namespaces.pop();
                 return Ok(());
             }
             if self.consume(">") {
                 break;
             }
             let attribute = self.parse_name()?;
-            if attributes.contains(&attribute) {
+            if attributes
+                .iter()
+                .any(|(existing, _)| existing == &attribute)
+            {
                 return Err(self.error(format!("duplicate attribute {attribute:?}")));
             }
-            attributes.push(attribute);
             self.skip_whitespace();
             if !self.consume("=") {
                 return Err(self.error("expected '=' after attribute name"));
             }
             self.skip_whitespace();
-            self.parse_attribute_value()?;
+            let value = self.parse_attribute_value()?;
+            attributes.push((attribute, value));
         }
+        self.enter_namespaces(&name, &attributes)?;
         loop {
             if self.consume("</") {
                 let closing = self.parse_name()?;
@@ -201,6 +240,7 @@ impl XmlParser<'_> {
                 if !self.consume(">") {
                     return Err(self.error("expected '>' after closing tag"));
                 }
+                self.namespaces.pop();
                 return Ok(());
             }
             if self.starts_with("<!--") {
@@ -241,28 +281,88 @@ impl XmlParser<'_> {
         Ok(name)
     }
 
-    /// Parses a quoted attribute value and validates its entities.
-    fn parse_attribute_value(&mut self) -> Result<(), XmlError> {
+    /// Enters an element's namespace scope and validates prefixes.
+    fn enter_namespaces(
+        &mut self,
+        name: &str,
+        attributes: &[(String, String)],
+    ) -> Result<(), XmlError> {
+        let mut scope = HashMap::new();
+        for (attribute, value) in attributes {
+            if attribute == "xmlns" {
+                scope.insert(String::new(), value.clone());
+            } else if let Some(prefix) = attribute.strip_prefix("xmlns:") {
+                scope.insert(prefix.to_owned(), value.clone());
+            }
+        }
+        self.namespaces.push(scope);
+        if let Some((prefix, _)) = name.split_once(':') {
+            if prefix == "xmlns" {
+                return Err(self.error("'xmlns' cannot be an element prefix"));
+            }
+            if !self.prefix_declared(prefix) {
+                return Err(self.error(format!("namespace prefix {prefix:?} is not declared")));
+            }
+        }
+        for (attribute, _) in attributes {
+            if attribute == "xmlns" || attribute.starts_with("xmlns:") {
+                continue;
+            }
+            if let Some((prefix, _)) = attribute.split_once(':') {
+                if !self.prefix_declared(prefix) {
+                    return Err(self.error(format!("namespace prefix {prefix:?} is not declared")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether a namespace prefix is in scope.
+    fn prefix_declared(&self, prefix: &str) -> bool {
+        if prefix == "xml" {
+            return true;
+        }
+        self.namespaces.iter().rev().any(|scope| {
+            scope
+                .get(prefix)
+                .is_some_and(|namespace| !namespace.is_empty())
+        })
+    }
+
+    /// Parses and normalizes a quoted attribute value.
+    fn parse_attribute_value(&mut self) -> Result<String, XmlError> {
         let quote = match self.rest().chars().next() {
             Some(quote @ ('"' | '\'')) => quote,
             _ => return Err(self.error("attribute value must be quoted")),
         };
         self.position += 1;
+        let mut value = String::new();
         loop {
             let Some(character) = self.next_char() else {
                 return Err(self.error("unterminated attribute value"));
             };
             if character == quote {
-                return Ok(());
+                return Ok(value);
             }
             if character == '<' {
                 return Err(self.error("'<' is not allowed in an attribute value"));
             }
             if character == '&' {
-                self.parse_entity()?;
+                value.push(self.parse_entity()?);
+                continue;
             }
             if !is_xml_char(character) {
                 return Err(self.error("invalid character in attribute value"));
+            }
+            match character {
+                '\r' => {
+                    if self.rest().starts_with('\n') {
+                        self.position += 1;
+                    }
+                    value.push(' ');
+                }
+                '\n' | '\t' => value.push(' '),
+                character => value.push(character),
             }
         }
     }
@@ -290,8 +390,15 @@ impl XmlParser<'_> {
     }
 
     /// Parses an entity reference after its leading `&`.
-    fn parse_entity(&mut self) -> Result<(), XmlError> {
+    fn parse_entity(&mut self) -> Result<char, XmlError> {
         let start = self.position;
+        self.entity_count += 1;
+        if self.entity_count > MAX_ENTITY_EXPANSIONS {
+            return Err(XmlError {
+                position: start,
+                message: format!("entity expansion limit of {MAX_ENTITY_EXPANSIONS} exceeded"),
+            });
+        }
         let mut name = String::new();
         loop {
             let Some(character) = self.next_char() else {
@@ -308,8 +415,12 @@ impl XmlParser<'_> {
             }
             name.push(character);
         }
-        let valid = match name.as_str() {
-            "amp" | "lt" | "gt" | "quot" | "apos" => true,
+        let expanded = match name.as_str() {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
             _ => {
                 if let Some(digits) = name.strip_prefix('#') {
                     let code = if let Some(hex) = digits
@@ -320,20 +431,17 @@ impl XmlParser<'_> {
                     } else {
                         digits.parse::<u32>().ok()
                     };
-                    code.and_then(char::from_u32).is_some_and(is_xml_char)
+                    code.and_then(char::from_u32)
+                        .filter(|character| is_xml_char(*character))
                 } else {
-                    false
+                    None
                 }
             }
         };
-        if valid {
-            Ok(())
-        } else {
-            Err(XmlError {
-                position: start,
-                message: format!("unknown entity &{name};"),
-            })
-        }
+        expanded.ok_or_else(|| XmlError {
+            position: start,
+            message: format!("unknown entity &{name};"),
+        })
     }
 
     /// Parses a comment.

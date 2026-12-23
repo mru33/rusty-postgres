@@ -222,7 +222,7 @@ impl CommitTimestampStore {
     ///
     /// Returns [`MvccError::Wrap`] for an unrepresentable timestamp and
     /// [`MvccError::InvalidXid`] below the truncation floor.
-    pub fn record_commit(&mut self, xid: TransactionId, micros: u64) -> Result<(), MvccError> {
+    pub fn record_commit(&self, xid: TransactionId, micros: u64) -> Result<(), MvccError> {
         let raw = encode_commit(micros)?;
         let mut inner = crate::lock(&self.inner);
         inner.write(xid, raw)?;
@@ -244,7 +244,7 @@ impl CommitTimestampStore {
     /// # Errors
     ///
     /// Returns the same errors as [`CommitTimestampStore::record_commit`].
-    pub fn record_commit_now(&mut self, xid: TransactionId) -> Result<(), MvccError> {
+    pub fn record_commit_now(&self, xid: TransactionId) -> Result<(), MvccError> {
         self.record_commit(xid, current_time_micros())
     }
 
@@ -253,7 +253,7 @@ impl CommitTimestampStore {
     /// # Errors
     ///
     /// Returns [`MvccError::InvalidXid`] below the truncation floor.
-    pub fn record_abort(&mut self, xid: TransactionId) -> Result<(), MvccError> {
+    pub fn record_abort(&self, xid: TransactionId) -> Result<(), MvccError> {
         crate::lock(&self.inner).write(xid, ABORTED)
     }
 
@@ -299,7 +299,7 @@ impl CommitTimestampStore {
     /// # Errors
     ///
     /// Returns any I/O error from the underlying SLRU.
-    pub fn checkpoint(&mut self) -> Result<(), MvccError> {
+    pub fn checkpoint(&self) -> Result<(), MvccError> {
         crate::lock(&self.inner).buffer.checkpoint()
     }
 
@@ -309,7 +309,7 @@ impl CommitTimestampStore {
     ///
     /// Returns [`MvccError::Unsupported`] while a page is pinned and any I/O
     /// error from the underlying SLRU.
-    pub fn truncate(&mut self, before: TransactionId) -> Result<u64, MvccError> {
+    pub fn truncate(&self, before: TransactionId) -> Result<u64, MvccError> {
         let keep_page = before.as_u32() / COMMIT_TS_SLOTS_PER_PAGE;
         let mut inner = crate::lock(&self.inner);
         let dropped = inner.buffer.truncate(keep_page)?;
@@ -324,6 +324,7 @@ mod tests {
     use super::{CommitTimestamp, CommitTimestampStore, current_time_micros};
     use crate::xid::TransactionId;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -364,7 +365,7 @@ mod tests {
 
     #[test]
     fn records_commit_and_abort_outcomes() {
-        let mut store = CommitTimestampStore::in_memory();
+        let store = CommitTimestampStore::in_memory();
         assert_eq!(store.commit_timestamp(xid(10)), CommitTimestamp::InProgress);
         store.record_commit(xid(10), 1_234).unwrap();
         store.record_abort(xid(11)).unwrap();
@@ -384,7 +385,7 @@ mod tests {
     fn timestamps_survive_reopen() {
         let dir = TempDir::new("commit_ts_reopen");
         {
-            let mut store = CommitTimestampStore::open(dir.path()).unwrap();
+            let store = CommitTimestampStore::open(dir.path()).unwrap();
             store.record_commit(xid(42), 9_999).unwrap();
             store.record_abort(xid(43)).unwrap();
             store.checkpoint().unwrap();
@@ -402,7 +403,7 @@ mod tests {
     fn uncheckpointed_timestamps_are_lost() {
         let dir = TempDir::new("commit_ts_crash");
         {
-            let mut store = CommitTimestampStore::open(dir.path()).unwrap();
+            let store = CommitTimestampStore::open(dir.path()).unwrap();
             store.record_commit(xid(42), 1).unwrap();
         }
         let store = CommitTimestampStore::open(dir.path()).unwrap();
@@ -411,7 +412,7 @@ mod tests {
 
     #[test]
     fn truncate_drops_old_timestamps() {
-        let mut store = CommitTimestampStore::in_memory();
+        let store = CommitTimestampStore::in_memory();
         store.record_commit(xid(10), 5).unwrap();
         store
             .record_commit(xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10), 6)
@@ -429,7 +430,7 @@ mod tests {
 
     #[test]
     fn last_committed_tracks_the_newest_timestamp() {
-        let mut store = CommitTimestampStore::in_memory();
+        let store = CommitTimestampStore::in_memory();
         assert_eq!(store.last_committed(), None);
         store.record_commit(xid(10), 100).unwrap();
         assert_eq!(store.last_committed(), Some((xid(10), 100)));
@@ -445,7 +446,7 @@ mod tests {
     fn last_committed_survives_reopen() {
         let dir = TempDir::new("commit_ts_last");
         {
-            let mut store = CommitTimestampStore::open(dir.path()).unwrap();
+            let store = CommitTimestampStore::open(dir.path()).unwrap();
             store.record_commit(xid(10), 100).unwrap();
             store.record_commit(xid(11), 300).unwrap();
             store.checkpoint().unwrap();
@@ -456,7 +457,7 @@ mod tests {
 
     #[test]
     fn truncate_recomputes_last_committed() {
-        let mut store = CommitTimestampStore::in_memory();
+        let store = CommitTimestampStore::in_memory();
         store.record_commit(xid(10), 100).unwrap();
         store
             .record_commit(xid(super::COMMIT_TS_SLOTS_PER_PAGE + 10), 200)
@@ -480,7 +481,7 @@ mod tests {
 
     #[test]
     fn many_timestamps_survive_buffer_eviction() {
-        let mut store = CommitTimestampStore::in_memory();
+        let store = CommitTimestampStore::in_memory();
         let mut expected = Vec::new();
         for page in 0..40u32 {
             let xid = xid(page * super::COMMIT_TS_SLOTS_PER_PAGE + 3);
@@ -495,6 +496,35 @@ mod tests {
             );
         }
         assert!(store.stats().evictions > 0);
+    }
+
+    #[test]
+    fn concurrent_timestamp_records() {
+        let store = Arc::new(CommitTimestampStore::in_memory());
+        let threads = 8u32;
+        let per_thread = 100u32;
+        let mut joins = Vec::new();
+        for thread in 0..threads {
+            let store = Arc::clone(&store);
+            joins.push(std::thread::spawn(move || {
+                for index in 0..per_thread {
+                    let raw = thread * 1000 + index;
+                    store.record_commit(xid(raw), u64::from(raw)).unwrap();
+                }
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        for thread in 0..threads {
+            for index in 0..per_thread {
+                let raw = thread * 1000 + index;
+                assert_eq!(
+                    store.commit_timestamp(xid(raw)),
+                    CommitTimestamp::Committed(u64::from(raw))
+                );
+            }
+        }
     }
 
     #[test]

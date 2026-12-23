@@ -114,6 +114,7 @@ pub struct LineEditor {
     search: Option<SearchState>,
     completion_request: Option<CompletionRequest>,
     last_candidates: Vec<String>,
+    single_line: bool,
 }
 
 impl LineEditor {
@@ -134,7 +135,13 @@ impl LineEditor {
             search: None,
             completion_request: None,
             last_candidates: Vec::new(),
+            single_line: false,
         }
+    }
+
+    /// When enabled, Enter always submits instead of continuing incomplete SQL.
+    pub fn set_single_line(&mut self, single_line: bool) {
+        self.single_line = single_line;
     }
 
     /// Sets the first-line prompt.
@@ -521,6 +528,9 @@ impl LineEditor {
     }
 
     fn should_continue(&self) -> bool {
+        if self.single_line {
+            return false;
+        }
         if self.buffer.trim().is_empty() {
             return false;
         }
@@ -1120,6 +1130,17 @@ mod tests {
         assert_eq!(
             editor.feed(Key::Enter).action,
             Action::Submit("\\dt".to_owned())
+        );
+    }
+
+    #[test]
+    fn single_line_mode_submits_incomplete_sql() {
+        let mut editor = editor();
+        editor.set_single_line(true);
+        type_text(&mut editor, "SELECT (1");
+        assert_eq!(
+            editor.feed(Key::Enter).action,
+            Action::Submit("SELECT (1".to_owned())
         );
     }
 

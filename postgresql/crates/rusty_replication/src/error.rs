@@ -39,6 +39,10 @@ pub enum ReplicationError {
     SubscriptionNotFound(String),
     /// A subscription with this name already exists.
     SubscriptionExists(String),
+    /// No replication origin with this name exists.
+    OriginNotFound(String),
+    /// A replication origin with this name or OID already exists.
+    OriginExists(String),
     /// A change could not be applied and the policy is to stop.
     ApplyConflict {
         /// Relation involved.
@@ -123,6 +127,8 @@ impl fmt::Display for ReplicationError {
             Self::PublicationNotFound(name) => write!(f, "publication {name:?} does not exist"),
             Self::SubscriptionNotFound(name) => write!(f, "subscription {name:?} does not exist"),
             Self::SubscriptionExists(name) => write!(f, "subscription {name:?} already exists"),
+            Self::OriginNotFound(name) => write!(f, "replication origin {name:?} does not exist"),
+            Self::OriginExists(name) => write!(f, "replication origin {name:?} already exists"),
             Self::ApplyConflict {
                 relation_id,
                 kind,
@@ -171,6 +177,8 @@ impl std::error::Error for ReplicationError {
             | Self::PublicationNotFound(_)
             | Self::SubscriptionNotFound(_)
             | Self::SubscriptionExists(_)
+            | Self::OriginNotFound(_)
+            | Self::OriginExists(_)
             | Self::ApplyConflict { .. }
             | Self::Client(_)
             | Self::SlotActive { .. }

@@ -142,11 +142,32 @@ fn jsonpath_text_and_binary() {
     assert_eq!(TypeIo::to_text(&datum).unwrap(), "$.a[0]");
     assert_eq!(
         to_hex(&TypeIo::to_binary(&datum).unwrap()),
-        "01242e615b305d"
+        "010000020000000001610200000000"
     );
     let bytes = TypeIo::to_binary(&datum).unwrap();
     assert_eq!(TypeIo::from_binary(OID_JSONPATH, &bytes).unwrap(), datum);
     assert!(TypeIo::from_text(OID_JSONPATH, "$.").is_err());
+}
+
+#[test]
+fn jsonpath_binary_structured_roundtrip() {
+    let datum = Datum::JsonPath(
+        JsonPath::parse("strict $ ? (@.a[0] == 1 && @.b starts with \"x\").keyvalue()").unwrap(),
+    );
+    let bytes = TypeIo::to_binary(&datum).unwrap();
+    assert_eq!(bytes[0], 1);
+    assert_eq!(bytes[1], 1);
+    assert_eq!(TypeIo::from_binary(OID_JSONPATH, &bytes).unwrap(), datum);
+}
+
+#[test]
+fn jsonpath_binary_rejects_invalid_version_and_truncation() {
+    let datum = Datum::JsonPath(JsonPath::parse("$.a").unwrap());
+    let mut bytes = TypeIo::to_binary(&datum).unwrap();
+    bytes[0] = 2;
+    assert!(TypeIo::from_binary(OID_JSONPATH, &bytes).is_err());
+    let bytes = TypeIo::to_binary(&datum).unwrap();
+    assert!(TypeIo::from_binary(OID_JSONPATH, &bytes[..bytes.len() - 1]).is_err());
 }
 
 #[test]

@@ -39,6 +39,21 @@ pub struct RenderOptions {
     pub tables: Vec<String>,
     /// Restrict the dump to these schemas.
     pub schemas: Vec<String>,
+    /// Exclude these tables.
+    pub exclude_tables: Vec<String>,
+    /// Exclude data for these tables while keeping their definitions.
+    pub exclude_table_data: Vec<String>,
+    /// Exclude these schemas.
+    pub exclude_schemas: Vec<String>,
+    /// Leave out security labels.
+    pub no_security_labels: bool,
+    /// Filter-file rules applied during planning.
+    pub filter_rules: Vec<crate::filter::FilterRule>,
+    /// Quote every identifier emitted by this crate.
+    ///
+    /// Generated identifiers are always quoted; this flag is accepted for
+    /// compatibility and makes the intent explicit.
+    pub quote_all_identifiers: bool,
     /// Encoding written into the header; defaults to the database encoding.
     pub encoding: Option<String>,
 }
@@ -94,6 +109,68 @@ pub fn matches_selection(tables: &[String], schemas: &[String], schema: &str, na
 /// such as a data block read back from an archive.
 pub fn qualified_matches(filters: &[String], qualified: &str) -> bool {
     text_matches(filters, qualified)
+}
+
+/// Whether a relation passes inclusion and exclusion filters.
+pub fn matches_selection_full(
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    schema: &str,
+    name: &str,
+) -> bool {
+    let qualified = format!("{schema}.{name}");
+    matches_selection(tables, schemas, schema, name)
+        && (exclude_tables.is_empty() || !text_matches(exclude_tables, &qualified))
+        && (exclude_schemas.is_empty() || !schema_matches(exclude_schemas, &qualified))
+}
+
+/// Whether a qualified name passes inclusion and exclusion filters.
+pub fn qualified_selected_full(
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    qualified: &str,
+) -> bool {
+    (tables.is_empty() || qualified_matches(tables, qualified))
+        && (schemas.is_empty() || schema_matches(schemas, qualified))
+        && (exclude_tables.is_empty() || !qualified_matches(exclude_tables, qualified))
+        && (exclude_schemas.is_empty() || !schema_matches(exclude_schemas, qualified))
+}
+
+/// Whether an entry is excluded by `--exclude-table` or `--exclude-schema`.
+pub fn entry_excluded(
+    entry: &ArchiveEntry,
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(table) = &entry.table {
+        candidates.push(table.as_str());
+    }
+    candidates.push(entry.name.as_str());
+    (!exclude_tables.is_empty()
+        && candidates
+            .iter()
+            .any(|candidate| text_matches(exclude_tables, candidate)))
+        || (!exclude_schemas.is_empty()
+            && candidates
+                .iter()
+                .any(|candidate| schema_matches(exclude_schemas, candidate)))
+}
+
+/// Whether an entry passes inclusion and exclusion filters.
+pub fn entry_selected_all(
+    entry: &ArchiveEntry,
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+) -> bool {
+    entry_selected_in(entry, tables, schemas)
+        && !entry_excluded(entry, exclude_tables, exclude_schemas)
 }
 
 fn text_matches(filters: &[String], text: &str) -> bool {
@@ -173,20 +250,54 @@ pub fn check_strict_names(
     tables: &[String],
     schemas: &[String],
 ) -> Result<(), DumpError> {
+    check_strict_names_ex(plan, tables, schemas, &[], &[], &[])
+}
+
+/// Checks that every include and exclude pattern matched something.
+///
+/// # Errors
+///
+/// Returns a `42P01`-style [`DumpError::SqlState`] naming each unmatched
+/// pattern.
+pub fn check_strict_names_ex(
+    plan: &DumpPlan,
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    exclude_table_data: &[String],
+) -> Result<(), DumpError> {
     let mut candidates = Vec::new();
+    let mut data_candidates = Vec::new();
     for entry in &plan.pre_data {
         entry_candidates(entry, &mut candidates);
+        if entry.kind == EntryKind::Table {
+            if let Some(table) = &entry.table {
+                data_candidates.push(table.clone());
+            }
+        }
     }
     for item in &plan.data {
         match item {
-            DataItem::Table(spec) => candidates.push(spec.qualified.clone()),
+            DataItem::Table(spec) => {
+                candidates.push(spec.qualified.clone());
+                data_candidates.push(spec.qualified.clone());
+            }
             DataItem::Sql(entry) => entry_candidates(entry, &mut candidates),
         }
     }
     for entry in &plan.post_data {
         entry_candidates(entry, &mut candidates);
     }
-    check_candidates(&candidates, tables, schemas)
+    check_candidates_ex(
+        &candidates,
+        &data_candidates,
+        tables,
+        schemas,
+        exclude_tables,
+        exclude_schemas,
+        exclude_table_data,
+    )
 }
 
 /// Checks strict names against an archive's TOC.
@@ -200,14 +311,43 @@ pub fn check_strict_names_archive(
     tables: &[String],
     schemas: &[String],
 ) -> Result<(), DumpError> {
+    check_strict_names_archive_ex(archive, tables, schemas, &[], &[], &[])
+}
+
+/// Checks include and exclude patterns against an archive's TOC.
+///
+/// # Errors
+///
+/// Returns a `42P01`-style [`DumpError::SqlState`] naming each unmatched
+/// pattern.
+pub fn check_strict_names_archive_ex(
+    archive: &Archive,
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    exclude_table_data: &[String],
+) -> Result<(), DumpError> {
     let mut candidates = Vec::new();
+    let mut data_candidates = Vec::new();
     for record in &archive.records {
         match record {
             Record::Entry(entry) => entry_candidates(entry, &mut candidates),
-            Record::Data(block) => candidates.push(block.table.clone()),
+            Record::Data(block) => {
+                candidates.push(block.table.clone());
+                data_candidates.push(block.table.clone());
+            }
         }
     }
-    check_candidates(&candidates, tables, schemas)
+    check_candidates_ex(
+        &candidates,
+        &data_candidates,
+        tables,
+        schemas,
+        exclude_tables,
+        exclude_schemas,
+        exclude_table_data,
+    )
 }
 
 fn entry_candidates(entry: &ArchiveEntry, out: &mut Vec<String>) {
@@ -217,10 +357,15 @@ fn entry_candidates(entry: &ArchiveEntry, out: &mut Vec<String>) {
     out.push(entry.name.clone());
 }
 
-fn check_candidates(
+#[allow(clippy::too_many_arguments)]
+fn check_candidates_ex(
     candidates: &[String],
+    data_candidates: &[String],
     tables: &[String],
     schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    exclude_table_data: &[String],
 ) -> Result<(), DumpError> {
     let mut missing = Vec::new();
     for table in tables {
@@ -239,6 +384,30 @@ fn check_candidates(
             missing.push(format!("schema pattern {schema:?}"));
         }
     }
+    for table in exclude_tables {
+        if !candidates
+            .iter()
+            .any(|candidate| text_matches(std::slice::from_ref(table), candidate))
+        {
+            missing.push(format!("exclude table pattern {table:?}"));
+        }
+    }
+    for schema in exclude_schemas {
+        if !candidates
+            .iter()
+            .any(|candidate| schema_matches(std::slice::from_ref(schema), candidate))
+        {
+            missing.push(format!("exclude schema pattern {schema:?}"));
+        }
+    }
+    for table in exclude_table_data {
+        if !data_candidates
+            .iter()
+            .any(|candidate| text_matches(std::slice::from_ref(table), candidate))
+        {
+            missing.push(format!("exclude table data pattern {table:?}"));
+        }
+    }
     if missing.is_empty() {
         Ok(())
     } else {
@@ -246,6 +415,76 @@ fn check_candidates(
             code: "42P01",
             message: format!("no matching objects were found for {}", missing.join(", ")),
         })
+    }
+}
+
+/// Applies filter-file rules on top of the command-line selection.
+pub fn entry_selected_filtered(
+    entry: &ArchiveEntry,
+    tables: &[String],
+    schemas: &[String],
+    exclude_tables: &[String],
+    exclude_schemas: &[String],
+    rules: &[crate::filter::FilterRule],
+    database: &str,
+) -> bool {
+    use crate::filter::{FilterObject, rule_decision};
+
+    if !entry_selected_all(entry, tables, schemas, exclude_tables, exclude_schemas) {
+        return false;
+    }
+    let (mut schema, _) = entry
+        .table
+        .as_deref()
+        .map(name_parts)
+        .unwrap_or_else(|| name_parts(&entry.name));
+    if entry.kind == EntryKind::Schema {
+        schema = entry.name.trim_matches('"').to_owned();
+    }
+    if entry.kind != EntryKind::Extension
+        && rule_decision(rules, FilterObject::Schema, database, &schema, "") == Some(false)
+    {
+        return false;
+    }
+    if entry.kind == EntryKind::Function {
+        let display = entry.name.split('(').next().unwrap_or(&entry.name);
+        let (function_schema, function_name) = name_parts(display);
+        if rule_decision(
+            rules,
+            FilterObject::Function,
+            database,
+            &function_schema,
+            &function_name,
+        ) == Some(false)
+        {
+            return false;
+        }
+    }
+    if let Some(table) = &entry.table {
+        let (table_schema, table_name) = name_parts(table);
+        if rule_decision(
+            rules,
+            FilterObject::Table,
+            database,
+            &table_schema,
+            &table_name,
+        ) == Some(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn name_parts(text: &str) -> (String, String) {
+    let parts = crate::filter::split_qualified(text);
+    let first = parts
+        .first()
+        .map(|part| part.trim_matches('"').to_owned())
+        .unwrap_or_default();
+    match parts.get(1) {
+        Some(second) => (first, second.trim_matches('"').to_owned()),
+        None => (String::new(), first),
     }
 }
 
@@ -349,6 +588,11 @@ pub fn plan_dump(catalog: &Catalog, options: &RenderOptions) -> DumpPlan {
         options,
         tables: expand_table_filters(catalog, &options.tables),
         schemas: options.schemas.clone(),
+        exclude_tables: options.exclude_tables.clone(),
+        exclude_schemas: options.exclude_schemas.clone(),
+        exclude_table_data: options.exclude_table_data.clone(),
+        filter_rules: options.filter_rules.clone(),
+        database: catalog.database.name.clone(),
         section: Section::PreData,
         items: Vec::new(),
     };
@@ -637,6 +881,11 @@ struct Builder<'a> {
     options: &'a RenderOptions,
     tables: Vec<String>,
     schemas: Vec<String>,
+    exclude_tables: Vec<String>,
+    exclude_schemas: Vec<String>,
+    exclude_table_data: Vec<String>,
+    filter_rules: Vec<crate::filter::FilterRule>,
+    database: String,
     section: Section,
     items: Vec<PlanItem>,
 }
@@ -658,7 +907,15 @@ impl Builder<'_> {
             drop: None,
             drop_if_exists: None,
         };
-        if entry_selected_in(&entry, &self.tables, &self.schemas) {
+        if entry_selected_filtered(
+            &entry,
+            &self.tables,
+            &self.schemas,
+            &self.exclude_tables,
+            &self.exclude_schemas,
+            &self.filter_rules,
+            &self.database,
+        ) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -680,7 +937,15 @@ impl Builder<'_> {
             drop: Some(drop.0),
             drop_if_exists: Some(drop.1),
         };
-        if entry_selected_in(&entry, &self.tables, &self.schemas) {
+        if entry_selected_filtered(
+            &entry,
+            &self.tables,
+            &self.schemas,
+            &self.exclude_tables,
+            &self.exclude_schemas,
+            &self.filter_rules,
+            &self.database,
+        ) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -753,6 +1018,9 @@ impl Builder<'_> {
     }
 
     fn extra(&mut self, extra: &ExtraObject) {
+        if self.options.no_security_labels && extra.kind == EntryKind::SecurityLabel {
+            return;
+        }
         let entry = ArchiveEntry {
             kind: extra.kind,
             section: extra.section,
@@ -762,7 +1030,15 @@ impl Builder<'_> {
             drop: extra.drop.clone(),
             drop_if_exists: extra.drop_if_exists.clone(),
         };
-        if entry_selected_in(&entry, &self.tables, &self.schemas) {
+        if entry_selected_filtered(
+            &entry,
+            &self.tables,
+            &self.schemas,
+            &self.exclude_tables,
+            &self.exclude_schemas,
+            &self.filter_rules,
+            &self.database,
+        ) {
             self.items.push(PlanItem::Entry(entry));
         }
     }
@@ -1329,6 +1605,52 @@ fn plan_sequence_ownership(builder: &mut Builder<'_>, catalog: &Catalog) {
 
 fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
     for relation in relation_order(catalog) {
+        if !matches_selection_full(
+            &builder.tables,
+            &builder.schemas,
+            &builder.exclude_tables,
+            &builder.exclude_schemas,
+            &relation.schema,
+            &relation.name,
+        ) {
+            continue;
+        }
+        if !builder.exclude_table_data.is_empty()
+            && text_matches(&builder.exclude_table_data, &relation.qualified_name())
+        {
+            continue;
+        }
+        let database = builder.database.as_str();
+        if crate::filter::rule_decision(
+            &builder.filter_rules,
+            crate::filter::FilterObject::Schema,
+            database,
+            &relation.schema,
+            "",
+        ) == Some(false)
+        {
+            continue;
+        }
+        if crate::filter::rule_decision(
+            &builder.filter_rules,
+            crate::filter::FilterObject::Table,
+            database,
+            &relation.schema,
+            &relation.name,
+        ) == Some(false)
+        {
+            continue;
+        }
+        if crate::filter::rule_decision(
+            &builder.filter_rules,
+            crate::filter::FilterObject::TableData,
+            database,
+            &relation.schema,
+            &relation.name,
+        ) == Some(false)
+        {
+            continue;
+        }
         if relation.kind == RelationKind::MaterializedView {
             let quoted = relation.qualified_name();
             builder.entry(
@@ -1340,14 +1662,6 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
             continue;
         }
         if !relation.has_data() {
-            continue;
-        }
-        if !matches_selection(
-            &builder.tables,
-            &builder.schemas,
-            &relation.schema,
-            &relation.name,
-        ) {
             continue;
         }
         if let Some(spec) = data_spec(relation, catalog.flavor) {
@@ -1362,6 +1676,24 @@ fn plan_data(builder: &mut Builder<'_>, catalog: &Catalog) {
             .owned_by
             .as_ref()
             .map(|owned| qualified_name(&owned.schema, &owned.table));
+        if let Some(table) = &table {
+            if !builder.exclude_table_data.is_empty()
+                && text_matches(&builder.exclude_table_data, table)
+            {
+                continue;
+            }
+            let (schema, name) = name_parts(table);
+            if crate::filter::rule_decision(
+                &builder.filter_rules,
+                crate::filter::FilterObject::TableData,
+                &builder.database,
+                &schema,
+                &name,
+            ) == Some(false)
+            {
+                continue;
+            }
+        }
         let quoted = sequence.qualified_name();
         let sql = format!(
             "SELECT pg_catalog.setval({}, {}, {});\n",
@@ -1844,6 +2176,106 @@ mod tests {
             ..RenderOptions::default()
         });
         assert!(!sql.contains("CREATE TABLE \"public\".\"child\""));
+    }
+
+    #[test]
+    fn exclude_table_and_schema_filters() {
+        let sql = planned(RenderOptions {
+            exclude_tables: vec!["child".to_owned()],
+            ..RenderOptions::default()
+        });
+        assert!(!sql.contains("CREATE TABLE \"public\".\"child\""));
+        assert!(sql.contains("CREATE TABLE \"public\".\"parent\""));
+
+        let sql = planned(RenderOptions {
+            exclude_schemas: vec!["public".to_owned()],
+            ..RenderOptions::default()
+        });
+        assert!(!sql.contains("CREATE TABLE \"public\"."));
+
+        let sql = planned(RenderOptions {
+            exclude_table_data: vec!["child".to_owned()],
+            ..RenderOptions::default()
+        });
+        assert!(sql.contains("CREATE TABLE \"public\".\"child\""));
+        assert!(!sql.contains("COPY \"public\".\"child\""));
+    }
+
+    #[test]
+    fn strict_names_checks_exclude_patterns() {
+        let plan = plan_dump(&fixture(), &RenderOptions::default());
+        let error = check_strict_names_ex(&plan, &[], &[], &["missing".to_owned()], &[], &[])
+            .expect_err("missing exclude table must fail");
+        assert!(error.to_string().contains("exclude table pattern"));
+        let error = check_strict_names_ex(&plan, &[], &[], &[], &[], &["missing".to_owned()])
+            .expect_err("missing exclude table data must fail");
+        assert!(error.to_string().contains("exclude table data pattern"));
+        assert!(check_strict_names_ex(&plan, &[], &[], &["child".to_owned()], &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn security_labels_can_be_suppressed() {
+        let mut catalog = fixture();
+        catalog.extras = vec![ExtraObject {
+            kind: EntryKind::SecurityLabel,
+            section: Section::PostData,
+            name: "TABLE \"public\".\"child\"".to_owned(),
+            table: Some("\"public\".\"child\"".to_owned()),
+            sql: "SECURITY LABEL FOR selinux ON TABLE \"public\".\"child\" IS 'x';\n".to_owned(),
+            ..ExtraObject::default()
+        }];
+        let options = RenderOptions {
+            no_security_labels: true,
+            ..RenderOptions::default()
+        };
+        let dump = plan(&catalog, &data(), &options);
+        let mut out = Vec::new();
+        write_plain(&mut out, &dump, &options).unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("SECURITY LABEL"));
+    }
+
+    #[test]
+    fn filter_rules_reach_the_plan_and_listing() {
+        let rules = crate::filter::FilterFile::parse("include table parent\n")
+            .unwrap()
+            .rules;
+        let options = RenderOptions {
+            filter_rules: rules,
+            ..RenderOptions::default()
+        };
+        let plan = plan_dump(&fixture(), &options);
+        let archive = plan.to_archive();
+        let mut out = Vec::new();
+        crate::restore::write_listing(&mut out, &archive).unwrap();
+        let listing = String::from_utf8(out).unwrap();
+        assert!(listing.contains("\"public\".\"parent\""));
+        assert!(!listing.contains("\"public\".\"child\""));
+    }
+
+    #[test]
+    fn filter_file_and_cli_patterns_intersect() {
+        let rules = crate::filter::FilterFile::parse("include table parent\n")
+            .unwrap()
+            .rules;
+        let options = RenderOptions {
+            filter_rules: rules,
+            tables: vec!["summary".to_owned()],
+            ..RenderOptions::default()
+        };
+        let sql = planned(options);
+        assert!(!sql.contains("CREATE TABLE \"public\".\"parent\""));
+        assert!(!sql.contains("CREATE TABLE \"public\".\"child\""));
+        assert!(!sql.contains("CREATE MATERIALIZED VIEW \"public\".\"summary\""));
+    }
+
+    #[test]
+    fn quote_all_identifiers_keeps_quoted_names() {
+        let sql = planned(RenderOptions {
+            quote_all_identifiers: true,
+            ..RenderOptions::default()
+        });
+        assert!(sql.contains("CREATE TABLE \"public\".\"child\""));
+        assert!(sql.contains("COPY \"public\".\"child\" (\"id\") FROM stdin;"));
     }
 
     #[test]

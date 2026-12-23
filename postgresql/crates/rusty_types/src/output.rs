@@ -36,6 +36,52 @@ pub enum DateOrder {
     Ymd,
 }
 
+/// Combined date/time output style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OutputStyle {
+    /// Date style.
+    pub date_style: DateStyle,
+    /// Field order for SQL and Postgres styles.
+    pub date_order: DateOrder,
+}
+
+impl OutputStyle {
+    /// ISO date style with month-day-year ordering.
+    pub const ISO: Self = Self {
+        date_style: DateStyle::Iso,
+        date_order: DateOrder::Mdy,
+    };
+
+    /// Creates a combined style.
+    pub const fn new(date_style: DateStyle, date_order: DateOrder) -> Self {
+        Self {
+            date_style,
+            date_order,
+        }
+    }
+}
+
+impl Date {
+    /// Renders this date with an explicit output style.
+    pub fn to_text_with(&self, style: OutputStyle) -> String {
+        format_date(*self, style.date_style, style.date_order)
+    }
+}
+
+impl Timestamp {
+    /// Renders this timestamp with an explicit output style.
+    pub fn to_text_with(&self, style: OutputStyle) -> String {
+        format_timestamp(*self, style.date_style, style.date_order)
+    }
+}
+
+impl TimestampTz {
+    /// Renders this timestamp with an explicit output style and zone.
+    pub fn to_text_with(&self, style: OutputStyle, zone: &TimeZone) -> String {
+        format_timestamp_tz(*self, style.date_style, style.date_order, zone.clone())
+    }
+}
+
 /// Interval output style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IntervalStyle {

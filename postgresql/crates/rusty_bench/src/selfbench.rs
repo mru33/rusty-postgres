@@ -22,6 +22,7 @@ use rusty_client::Client;
 use crate::BenchError;
 use crate::compare::{CompareReport, compare_values};
 use crate::dsn::Dsn;
+use crate::query_bench::{self, QueryBenchConfig, QueryBenchReport, QueryBenchRun};
 use crate::report::{Json, format_fixed, render_table};
 use crate::runner::{self, RunConfig, RunReport, WorkloadSource};
 use crate::storage;
@@ -33,7 +34,7 @@ pub const DEFAULT_CLIENTS: [usize; 3] = [1, 4, 8];
 pub const DEFAULT_ACCESS_METHODS: [&str; 2] = ["heap", "rustycolumnar"];
 
 /// Configuration for the selfbench command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SelfbenchConfig {
     /// Explicit `postgres` binary, or `None` to locate or build it.
     pub server_bin: Option<PathBuf>,
@@ -65,6 +66,19 @@ pub struct SelfbenchConfig {
     pub indexes: bool,
     /// Optional baseline JSON report to compare against.
     pub compare_baseline: Option<PathBuf>,
+    /// Run the analytical TPC-H and ClickBench query sets instead of the
+    /// transaction workloads.
+    pub analytical: bool,
+    /// Compare heap and columnar analytical runs.
+    pub compare_am: bool,
+    /// TPC-H scale factor for analytical fixtures.
+    pub analytical_scale: f64,
+    /// Synthetic ClickBench hits row count for analytical fixtures.
+    pub hits_rows: u64,
+    /// Analytical JSON report path.
+    pub analytical_json_output: PathBuf,
+    /// Analytical Markdown report path.
+    pub analytical_markdown_output: PathBuf,
 }
 
 impl Default for SelfbenchConfig {
@@ -88,6 +102,12 @@ impl Default for SelfbenchConfig {
             keep_data_dir: false,
             indexes: true,
             compare_baseline: None,
+            analytical: false,
+            compare_am: false,
+            analytical_scale: 0.001,
+            hits_rows: 1_000,
+            analytical_json_output: PathBuf::from("tmp/analytical-report.json"),
+            analytical_markdown_output: PathBuf::from("tmp/analytical-report.md"),
         }
     }
 }
@@ -103,6 +123,21 @@ impl SelfbenchConfig {
         if self.access_methods.is_empty() {
             return Err(BenchError::Config(
                 "at least one access method is required".to_owned(),
+            ));
+        }
+        if self.compare_am && !self.analytical {
+            return Err(BenchError::Config(
+                "--compare-am requires --analytical".to_owned(),
+            ));
+        }
+        if !self.analytical_scale.is_finite() || self.analytical_scale <= 0.0 {
+            return Err(BenchError::Config(
+                "analytical scale must be a positive finite number".to_owned(),
+            ));
+        }
+        if self.hits_rows == 0 {
+            return Err(BenchError::Config(
+                "hits row count must be greater than zero".to_owned(),
             ));
         }
         match (self.duration, self.transactions) {
@@ -332,6 +367,8 @@ pub struct SelfbenchReport {
     pub storage: Vec<StorageResult>,
     /// Comparison against a baseline report, when requested.
     pub comparison: Option<CompareReport>,
+    /// Analytical query-set results, when `--analytical` was used.
+    pub analytical: Option<QueryBenchReport>,
     /// Failures that did not abort the whole run.
     pub failures: Vec<SelfbenchFailure>,
 }
@@ -471,6 +508,12 @@ impl SelfbenchReport {
                     .map_or(Json::Null, CompareReport::to_json),
             ),
             (
+                "analytical".to_owned(),
+                self.analytical
+                    .as_ref()
+                    .map_or(Json::Null, QueryBenchReport::to_json),
+            ),
+            (
                 "failures".to_owned(),
                 Json::Array(
                     self.failures
@@ -602,6 +645,11 @@ impl SelfbenchReport {
             out.push_str("comparison\n");
             out.push_str(&comparison.render_table());
             out.push('\n');
+        }
+
+        if let Some(analytical) = &self.analytical {
+            out.push_str("analytical\n");
+            out.push_str(&analytical.render_table());
         }
 
         if !self.failures.is_empty() {
@@ -869,21 +917,45 @@ pub fn run_selfbench(config: &SelfbenchConfig) -> Result<SelfbenchReport, BenchE
         cases: Vec::new(),
         storage: Vec::new(),
         comparison: None,
+        analytical: None,
         failures: Vec::new(),
     };
 
-    for access_method in &config.access_methods {
+    let mut analytical_runs: Vec<QueryBenchRun> = Vec::new();
+    let methods: Vec<String> = if config.compare_am && config.analytical {
+        vec!["heap".to_owned(), "rustycolumnar".to_owned()]
+    } else {
+        config.access_methods.clone()
+    };
+    for access_method in &methods {
         match run_access_method(config, &binaries, access_method) {
             Ok(outcome) => {
                 report.cases.extend(outcome.cases);
                 report.storage.push(outcome.storage);
                 report.failures.extend(outcome.failures);
+                if let Some(analytical) = outcome.analytical {
+                    analytical_runs.push(analytical);
+                }
             }
             Err(error) => report.failures.push(SelfbenchFailure {
                 stage: format!("access method {access_method}"),
                 message: error.to_string(),
             }),
         }
+    }
+    report.access_methods = methods;
+
+    if config.analytical {
+        let analytical = QueryBenchReport::new(
+            report.environment.clone(),
+            analytical_runs,
+            config.compare_am,
+        );
+        analytical.write_files(
+            &config.analytical_json_output,
+            &config.analytical_markdown_output,
+        )?;
+        report.analytical = Some(analytical);
     }
 
     if let Some(baseline) = &config.compare_baseline {
@@ -895,7 +967,12 @@ pub fn run_selfbench(config: &SelfbenchConfig) -> Result<SelfbenchReport, BenchE
 
     report.write_files(config)?;
 
-    if report.cases.is_empty() {
+    if report.cases.is_empty()
+        && report
+            .analytical
+            .as_ref()
+            .is_none_or(|analytical| analytical.runs.is_empty())
+    {
         let messages = report
             .failures
             .iter()
@@ -915,6 +992,7 @@ struct AccessMethodOutcome {
     cases: Vec<BenchmarkCase>,
     storage: StorageResult,
     failures: Vec<SelfbenchFailure>,
+    analytical: Option<QueryBenchRun>,
 }
 
 fn run_access_method(
@@ -926,6 +1004,28 @@ fn run_access_method(
     let dsn = session.dsn.clone();
     let mut cases = Vec::new();
     let mut failures = Vec::new();
+
+    if config.analytical {
+        let run = query_bench::run_query_bench(
+            &dsn,
+            &session.root.path.join("fixtures"),
+            access_method,
+            &QueryBenchConfig {
+                scale: config.analytical_scale,
+                hits_rows: config.hits_rows,
+                seed: config.seed,
+                timeout: config.query_timeout,
+            },
+        )?;
+        let storage = measure_storage(&dsn, &session.root.path.join("data"), access_method, &[]);
+        session.stop();
+        return Ok(AccessMethodOutcome {
+            cases: Vec::new(),
+            storage,
+            failures: Vec::new(),
+            analytical: Some(run),
+        });
+    }
 
     for spec in workload_specs() {
         let outcome = match setup_workload(&dsn, spec, config) {
@@ -984,6 +1084,7 @@ fn run_access_method(
         cases,
         storage,
         failures,
+        analytical: None,
     })
 }
 
@@ -2045,6 +2146,7 @@ mod tests {
                 error: None,
             }],
             comparison: None,
+            analytical: None,
             failures: vec![SelfbenchFailure {
                 stage: "setup tpcb".to_owned(),
                 message: "ERROR 42883: missing function".to_owned(),
@@ -2099,6 +2201,7 @@ mod tests {
                 error: None,
             }],
             comparison: None,
+            analytical: None,
             failures: Vec::new(),
         };
         let json = Json::parse(&report.render_json()).unwrap();
@@ -2116,6 +2219,7 @@ mod tests {
                 "results",
                 "storage",
                 "comparison",
+                "analytical",
                 "failures"
             ]
         );
@@ -2148,6 +2252,7 @@ mod tests {
             cases: Vec::new(),
             storage: Vec::new(),
             comparison: None,
+            analytical: None,
             failures: Vec::new(),
         };
         report.write_files(&config).unwrap();
@@ -2218,6 +2323,7 @@ mod tests {
             }],
             storage: Vec::new(),
             comparison: None,
+            analytical: None,
             failures: Vec::new(),
         };
         let comparison = compare_values(&baseline, &report.to_json(), 0.10);

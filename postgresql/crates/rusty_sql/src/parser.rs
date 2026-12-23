@@ -105,18 +105,21 @@ pub struct ParseResult {
 /// Returns a [`ParseError`] for the first lexical or syntactic error, with its
 /// byte position in `sql`.
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, ParseError> {
+    if let Some(split) = split_inline_copy_data(sql) {
+        let mut statements = {
+            let tokens = lex_with_offset(split.prefix, sql, 0)?;
+            Parser::new(tokens, sql, false).parse_statements()?
+        };
+        attach_copy_data(&mut statements, split.data);
+        let mut suffix = {
+            let tokens = lex_with_offset(split.suffix, sql, split.suffix_offset)?;
+            Parser::new(tokens, sql, false).parse_statements()?
+        };
+        statements.append(&mut suffix);
+        return Ok(statements);
+    }
     let tokens = lex(sql).map_err(|error| ParseError::from_lex(&error, sql))?;
-    let mut parser = Parser {
-        tokens,
-        index: 0,
-        prev_end: 0,
-        source: sql,
-        recovering: false,
-        diagnostics: Vec::new(),
-        error_budget: ERROR_BUDGET,
-        too_many_errors: false,
-    };
-    parser.parse_statements()
+    Parser::new(tokens, sql, false).parse_statements()
 }
 
 /// Parses SQL while recovering from errors.
@@ -127,6 +130,29 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, ParseError> {
 /// recorded, followed by a final "too many errors" diagnostic.
 #[must_use]
 pub fn parse_sql_recover(sql: &str) -> ParseResult {
+    if let Some(split) = split_inline_copy_data(sql) {
+        let mut result = match lex_with_offset(split.prefix, sql, 0) {
+            Ok(tokens) => Parser::new(tokens, sql, true).parse_statements_recover(),
+            Err(error) => {
+                return ParseResult {
+                    statements: Vec::new(),
+                    diagnostics: vec![Diagnostic::from(error).with_source(sql)],
+                };
+            }
+        };
+        attach_copy_data(&mut result.statements, split.data);
+        match lex_with_offset(split.suffix, sql, split.suffix_offset) {
+            Ok(tokens) => {
+                let mut suffix = Parser::new(tokens, sql, true).parse_statements_recover();
+                result.statements.append(&mut suffix.statements);
+                result.diagnostics.append(&mut suffix.diagnostics);
+            }
+            Err(error) => result
+                .diagnostics
+                .push(Diagnostic::from(error).with_source(sql)),
+        }
+        return result;
+    }
     match lex(sql) {
         Err(error) => {
             let parse_error = ParseError::from_lex(&error, sql);
@@ -135,18 +161,80 @@ pub fn parse_sql_recover(sql: &str) -> ParseResult {
                 diagnostics: vec![Diagnostic::from(parse_error).with_source(sql)],
             }
         }
-        Ok(tokens) => {
-            let mut parser = Parser {
-                tokens,
-                index: 0,
-                prev_end: 0,
-                source: sql,
-                recovering: true,
-                diagnostics: Vec::new(),
-                error_budget: ERROR_BUDGET,
-                too_many_errors: false,
-            };
-            parser.parse_statements_recover()
+        Ok(tokens) => Parser::new(tokens, sql, true).parse_statements_recover(),
+    }
+}
+
+struct InlineCopyData<'a> {
+    prefix: &'a str,
+    data: String,
+    suffix: &'a str,
+    suffix_offset: usize,
+}
+
+fn split_inline_copy_data(sql: &str) -> Option<InlineCopyData<'_>> {
+    let lower = sql.to_ascii_lowercase();
+    let needle = "from stdin";
+    let mut search = 0usize;
+    loop {
+        let position = lower.get(search..)?.find(needle)? + search;
+        let statement_start = lower[..position].rfind(';').map_or(0, |index| index + 1);
+        if lower[statement_start..position].contains("copy") {
+            let semicolon = sql.get(position..)?.find(';')? + position;
+            let newline = sql.get(semicolon..)?.find('\n')? + semicolon;
+            let data_start = newline + 1;
+            let mut line_start = data_start;
+            while line_start <= sql.len() {
+                let line_end = sql
+                    .get(line_start..)?
+                    .find('\n')
+                    .map_or(sql.len(), |index| line_start + index);
+                let line = sql.get(line_start..line_end)?;
+                if line.trim_end_matches('\r') == "\\." {
+                    let terminator_end = if line_end < sql.len() {
+                        line_end + 1
+                    } else {
+                        line_end
+                    };
+                    return Some(InlineCopyData {
+                        prefix: &sql[..data_start],
+                        data: sql.get(data_start..line_start)?.to_string(),
+                        suffix: &sql[terminator_end..],
+                        suffix_offset: terminator_end,
+                    });
+                }
+                if line_end >= sql.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+            }
+            return None;
+        }
+        search = position + needle.len();
+    }
+}
+
+fn lex_with_offset(text: &str, source: &str, offset: usize) -> Result<Vec<Token>, ParseError> {
+    let mut tokens = lex(text).map_err(|mut error| {
+        error.position += offset;
+        ParseError::from_lex(&error, source)
+    })?;
+    if offset > 0 {
+        for token in &mut tokens {
+            token.span.start += offset;
+            token.span.end += offset;
+        }
+    }
+    Ok(tokens)
+}
+
+fn attach_copy_data(statements: &mut [Statement], data: String) {
+    for statement in statements.iter_mut().rev() {
+        if let Statement::Copy(copy) = statement {
+            if copy.data.is_none() {
+                copy.data = Some(data);
+            }
+            return;
         }
     }
 }
@@ -162,7 +250,20 @@ struct Parser<'a> {
     too_many_errors: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token>, source: &'a str, recovering: bool) -> Self {
+        Self {
+            tokens,
+            index: 0,
+            prev_end: 0,
+            source,
+            recovering,
+            diagnostics: Vec::new(),
+            error_budget: ERROR_BUDGET,
+            too_many_errors: false,
+        }
+    }
+
     // -- token access ------------------------------------------------------
 
     fn peek(&self) -> &Token {
@@ -630,6 +731,17 @@ impl Parser<'_> {
                 Some("text") => Ok(Statement::AlterTextSearch(
                     self.parse_alter_text_search(start)?,
                 )),
+                Some("extension") => Ok(Statement::AlterExtension(
+                    self.parse_alter_extension(start)?,
+                )),
+                Some("server") => Ok(Statement::AlterServer(self.parse_alter_server(start)?)),
+                Some("user") => Ok(Statement::AlterUserMapping(
+                    self.parse_alter_user_mapping(start)?,
+                )),
+                Some("event") => Ok(Statement::AlterEventTrigger(
+                    self.parse_alter_event_trigger(start)?,
+                )),
+                Some("system") => Ok(Statement::AlterSystem(self.parse_alter_system(start)?)),
                 _ => Ok(Statement::AlterTable(self.parse_alter_table(start)?)),
             },
             Some(Keyword::Truncate) => Ok(Statement::Truncate(self.parse_truncate(start)?)),
@@ -922,6 +1034,19 @@ impl Parser<'_> {
             });
         }
         let targets = self.parse_select_items()?;
+        let into = if self.check_keyword(Keyword::Into) {
+            let into_start = self.peek().span.start;
+            self.advance();
+            let temporary = self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary);
+            let table = self.parse_object_name()?;
+            Some(IntoClause {
+                temporary,
+                table,
+                span: Span::new(into_start, self.prev_end),
+            })
+        } else {
+            None
+        };
         let mut from = Vec::new();
         if self.eat_keyword(Keyword::From) {
             from = self.parse_from_list()?;
@@ -963,6 +1088,7 @@ impl Parser<'_> {
         Ok(SimpleSelect {
             distinct,
             targets,
+            into,
             from,
             selection,
             group_by,
@@ -1801,6 +1927,14 @@ impl Parser<'_> {
                 let args = self.parse_parenthesized_expr_list()?;
                 Ok(Expr {
                     kind: ExprKind::Greatest(args),
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Keyword(Keyword::Grouping) => {
+                self.advance();
+                let args = self.parse_parenthesized_expr_list()?;
+                Ok(Expr {
+                    kind: ExprKind::Grouping(args),
                     span: self.span_from(start),
                 })
             }
@@ -2931,9 +3065,7 @@ impl Parser<'_> {
         let temporary = self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary);
         let unique = self.eat_keyword(Keyword::Unique);
         if self.eat_keyword(Keyword::Table) {
-            Ok(Statement::CreateTable(
-                self.parse_create_table(start, temporary)?,
-            ))
+            self.parse_create_table(start, temporary)
         } else if self.eat_keyword(Keyword::Index) {
             Ok(Statement::CreateIndex(
                 self.parse_create_index(start, unique)?,
@@ -2941,6 +3073,11 @@ impl Parser<'_> {
         } else if self.eat_keyword(Keyword::Sequence) {
             Ok(Statement::CreateSequence(
                 self.parse_create_sequence(start, temporary)?,
+            ))
+        } else if self.eat_word("materialized") {
+            self.expect_keyword(Keyword::View)?;
+            Ok(Statement::CreateMaterializedView(
+                self.parse_create_materialized_view(start)?,
             ))
         } else if self.eat_keyword(Keyword::View) {
             Ok(Statement::CreateView(
@@ -3003,6 +3140,57 @@ impl Parser<'_> {
             self.expect_keyword(Keyword::Table)?;
             Ok(Statement::CreateForeignTable(
                 self.parse_create_foreign_table(start)?,
+            ))
+        } else if self.eat_word("extension") {
+            Ok(Statement::CreateExtension(
+                self.parse_create_extension(start)?,
+            ))
+        } else if self.eat_word("server") {
+            Ok(Statement::CreateServer(self.parse_create_server(start)?))
+        } else if self.check_word("user") {
+            self.advance();
+            self.expect_word("mapping")?;
+            Ok(Statement::CreateUserMapping(
+                self.parse_create_user_mapping(start)?,
+            ))
+        } else if self.eat_word("access") {
+            self.expect_word("method")?;
+            Ok(Statement::CreateAccessMethod(
+                self.parse_create_access_method(start)?,
+            ))
+        } else if self.eat_word("collation") {
+            Ok(Statement::CreateCollation(
+                self.parse_create_collation(start)?,
+            ))
+        } else if self.check_word("default") {
+            self.advance();
+            self.expect_word("conversion")?;
+            Ok(Statement::CreateConversion(
+                self.parse_create_conversion(start, true)?,
+            ))
+        } else if self.eat_word("conversion") {
+            Ok(Statement::CreateConversion(
+                self.parse_create_conversion(start, false)?,
+            ))
+        } else if self.eat_word("language") {
+            Ok(Statement::CreateLanguage(
+                self.parse_create_language(start, or_replace, false)?,
+            ))
+        } else if self.check_word("trusted") || self.check_word("procedural") {
+            let trusted = self.eat_word("trusted");
+            let _ = self.eat_word("procedural");
+            self.expect_word("language")?;
+            Ok(Statement::CreateLanguage(
+                self.parse_create_language(start, or_replace, trusted)?,
+            ))
+        } else if self.eat_word("transform") {
+            Ok(Statement::CreateTransform(
+                self.parse_create_transform(start, or_replace)?,
+            ))
+        } else if self.eat_word("event") {
+            self.expect_word("trigger")?;
+            Ok(Statement::CreateEventTrigger(
+                self.parse_create_event_trigger(start)?,
             ))
         } else {
             Err(self.syntax_error())
@@ -3253,6 +3441,71 @@ impl Parser<'_> {
         };
         self.advance();
         Some(value)
+    }
+
+    fn parse_create_extension(&mut self, start: usize) -> Result<CreateExtensionStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_ident()?;
+        let mut schema = None;
+        let mut version = None;
+        let mut cascade = false;
+        let _ = self.eat_keyword(Keyword::With);
+        loop {
+            if self.eat_keyword(Keyword::Schema) {
+                schema = Some(self.parse_ident()?);
+            } else if self.eat_word("version") {
+                version = Some(self.parse_version_value()?);
+            } else if self.eat_keyword(Keyword::Cascade) {
+                cascade = true;
+            } else {
+                break;
+            }
+        }
+        Ok(CreateExtensionStmt {
+            name,
+            if_not_exists,
+            schema,
+            version,
+            cascade,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_version_value(&mut self) -> Result<String, ParseError> {
+        let value = match &self.peek().kind {
+            TokenKind::String(value)
+            | TokenKind::Ident(value)
+            | TokenKind::QuotedIdent(value)
+            | TokenKind::Number(value) => value.clone(),
+            TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
+            _ => return Err(self.syntax_error()),
+        };
+        self.advance();
+        Ok(value)
+    }
+
+    fn parse_alter_extension(&mut self, start: usize) -> Result<AlterExtensionStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("extension")?;
+        let name = self.parse_ident()?;
+        let action = if self.eat_keyword(Keyword::Update) {
+            let version = if self.eat_keyword(Keyword::To) {
+                Some(self.parse_version_value()?)
+            } else {
+                None
+            };
+            AlterExtensionAction::Update(version)
+        } else if self.eat_keyword(Keyword::Set) {
+            self.expect_keyword(Keyword::Schema)?;
+            AlterExtensionAction::SetSchema(self.parse_ident()?)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterExtensionStmt {
+            name,
+            action,
+            span: self.span_from(start),
+        })
     }
 
     fn parse_create_domain(&mut self, start: usize) -> Result<CreateDomainStmt, ParseError> {
@@ -3969,29 +4222,580 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_create_table(
+    fn parse_create_server(&mut self, start: usize) -> Result<CreateServerStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_ident()?;
+        let mut server_type = None;
+        let mut version = None;
+        let mut foreign_data_wrapper = None;
+        let mut options = Vec::new();
+        loop {
+            if self.eat_keyword(Keyword::Type) {
+                server_type = Some(self.parse_version_value()?);
+            } else if self.eat_word("version") {
+                version = Some(self.parse_version_value()?);
+            } else if self.eat_word("foreign") {
+                self.expect_word("data")?;
+                self.expect_word("wrapper")?;
+                foreign_data_wrapper = Some(self.parse_object_name()?);
+            } else if self.eat_word("options") {
+                options = self.parse_raw_options()?;
+            } else {
+                break;
+            }
+        }
+        Ok(CreateServerStmt {
+            name,
+            if_not_exists,
+            server_type,
+            version,
+            foreign_data_wrapper,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_user_mapping(
         &mut self,
         start: usize,
-        temporary: bool,
-    ) -> Result<CreateTableStmt, ParseError> {
+    ) -> Result<CreateUserMappingStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        self.expect_keyword(Keyword::For)?;
+        let user = self.parse_word_ident()?;
+        self.expect_word("server")?;
+        let server = self.parse_word_ident()?;
+        let options = if self.eat_word("options") {
+            self.parse_raw_options()?
+        } else {
+            Vec::new()
+        };
+        Ok(CreateUserMappingStmt {
+            if_not_exists,
+            user,
+            server,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_access_method(
+        &mut self,
+        start: usize,
+    ) -> Result<CreateAccessMethodStmt, ParseError> {
+        let name = self.parse_ident()?;
+        self.expect_keyword(Keyword::Type)?;
+        let method_type = if self.eat_keyword(Keyword::Index) {
+            AccessMethodType::Index
+        } else {
+            self.expect_keyword(Keyword::Table)?;
+            AccessMethodType::Table
+        };
+        self.expect_word("handler")?;
+        let handler = self.parse_object_name()?;
+        Ok(CreateAccessMethodStmt {
+            name,
+            method_type,
+            handler,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_collation(&mut self, start: usize) -> Result<CreateCollationStmt, ParseError> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_object_name()?;
+        let from = if self.eat_keyword(Keyword::From) {
+            Some(self.parse_object_name()?)
+        } else {
+            None
+        };
+        let options = if self.check_punct(Punct::LeftParen) {
+            self.parse_raw_options()?
+        } else {
+            Vec::new()
+        };
+        Ok(CreateCollationStmt {
+            name,
+            if_not_exists,
+            from,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_conversion(
+        &mut self,
+        start: usize,
+        default: bool,
+    ) -> Result<CreateConversionStmt, ParseError> {
+        let name = self.parse_object_name()?;
+        self.expect_keyword(Keyword::For)?;
+        let for_encoding = self.parse_version_value()?;
+        self.expect_keyword(Keyword::To)?;
+        let to_encoding = self.parse_version_value()?;
+        self.expect_keyword(Keyword::From)?;
+        let function = self.parse_object_name()?;
+        Ok(CreateConversionStmt {
+            name,
+            default,
+            for_encoding,
+            to_encoding,
+            function,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_language(
+        &mut self,
+        start: usize,
+        or_replace: bool,
+        trusted: bool,
+    ) -> Result<CreateLanguageStmt, ParseError> {
+        let name = self.parse_ident()?;
+        let mut handler = None;
+        let mut inline = None;
+        let mut validator = None;
+        loop {
+            if self.eat_word("handler") {
+                handler = Some(self.parse_object_name()?);
+            } else if self.eat_word("inline") {
+                inline = Some(self.parse_object_name()?);
+            } else if self.eat_word("validator") {
+                validator = Some(self.parse_object_name()?);
+            } else {
+                break;
+            }
+        }
+        Ok(CreateLanguageStmt {
+            name,
+            or_replace,
+            trusted,
+            handler,
+            inline,
+            validator,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_transform(
+        &mut self,
+        start: usize,
+        or_replace: bool,
+    ) -> Result<CreateTransformStmt, ParseError> {
+        self.expect_keyword(Keyword::For)?;
+        let type_name = self.parse_type_name_with_stop(|word| word == "language")?;
+        self.expect_word("language")?;
+        let language = self.parse_ident()?;
         self.expect_punct(Punct::LeftParen)?;
-        let mut columns = Vec::new();
-        let mut constraints = Vec::new();
+        let mut from_sql = None;
+        let mut to_sql = None;
+        loop {
+            let function_start = self.peek().span.start;
+            let target = if self.eat_keyword(Keyword::From) {
+                true
+            } else if self.eat_keyword(Keyword::To) {
+                false
+            } else {
+                return Err(self.syntax_error());
+            };
+            self.expect_word("sql")?;
+            self.expect_keyword(Keyword::With)?;
+            self.expect_keyword(Keyword::Function)?;
+            let function = self.parse_object_name()?;
+            let args = if self.check_punct(Punct::LeftParen) {
+                self.parse_type_list()?
+            } else {
+                Vec::new()
+            };
+            let transform = TransformFunction {
+                function,
+                args,
+                span: self.span_from(function_start),
+            };
+            if target {
+                from_sql = Some(transform);
+            } else {
+                to_sql = Some(transform);
+            }
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        Ok(CreateTransformStmt {
+            or_replace,
+            type_name,
+            language,
+            from_sql,
+            to_sql,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_create_event_trigger(
+        &mut self,
+        start: usize,
+    ) -> Result<CreateEventTriggerStmt, ParseError> {
+        let name = self.parse_ident()?;
+        self.expect_keyword(Keyword::On)?;
+        let event = self.parse_word_ident()?;
+        let mut when_tags = Vec::new();
+        if self.eat_keyword(Keyword::When) {
+            self.expect_word("tag")?;
+            self.expect_keyword(Keyword::In)?;
+            self.expect_punct(Punct::LeftParen)?;
+            loop {
+                when_tags.push(self.parse_string()?);
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
+        self.expect_keyword(Keyword::Execute)?;
+        self.expect_keyword(Keyword::Function)?;
+        let function = self.parse_object_name()?;
+        if self.eat_punct(Punct::LeftParen) {
+            self.expect_punct(Punct::RightParen)?;
+        }
+        Ok(CreateEventTriggerStmt {
+            name,
+            event,
+            when_tags,
+            function,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_server(&mut self, start: usize) -> Result<AlterServerStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("server")?;
+        let name = self.parse_ident()?;
+        let version = if self.eat_word("version") {
+            Some(self.parse_version_value()?)
+        } else {
+            None
+        };
+        let options = if self.check_word("options") {
+            self.parse_alter_options()?
+        } else {
+            Vec::new()
+        };
+        Ok(AlterServerStmt {
+            name,
+            version,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_user_mapping(
+        &mut self,
+        start: usize,
+    ) -> Result<AlterUserMappingStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("user")?;
+        self.expect_word("mapping")?;
+        self.expect_keyword(Keyword::For)?;
+        let user = self.parse_word_ident()?;
+        self.expect_word("server")?;
+        let server = self.parse_word_ident()?;
+        let options = self.parse_alter_options()?;
+        Ok(AlterUserMappingStmt {
+            user,
+            server,
+            options,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_event_trigger(
+        &mut self,
+        start: usize,
+    ) -> Result<AlterEventTriggerStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("event")?;
+        self.expect_word("trigger")?;
+        let name = self.parse_ident()?;
+        let action = if self.eat_word("enable") {
+            if self.eat_word("replica") {
+                AlterEventTriggerAction::EnableReplica
+            } else if self.eat_word("always") {
+                AlterEventTriggerAction::EnableAlways
+            } else {
+                AlterEventTriggerAction::Enable
+            }
+        } else if self.eat_word("disable") {
+            AlterEventTriggerAction::Disable
+        } else if self.eat_keyword(Keyword::Rename) {
+            self.expect_keyword(Keyword::To)?;
+            AlterEventTriggerAction::RenameTo(self.parse_ident()?)
+        } else if self.eat_word("owner") {
+            self.expect_keyword(Keyword::To)?;
+            AlterEventTriggerAction::OwnerTo(self.parse_ident()?)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterEventTriggerStmt {
+            name,
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_system(&mut self, start: usize) -> Result<AlterSystemStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("system")?;
+        let action = if self.eat_keyword(Keyword::Reset) {
+            if self.eat_keyword(Keyword::All) {
+                AlterSystemAction::ResetAll
+            } else {
+                AlterSystemAction::Reset(self.parse_setting_name()?)
+            }
+        } else if self.eat_keyword(Keyword::Set) {
+            let name = self.parse_setting_name()?;
+            if !self.eat_keyword(Keyword::To) && !self.eat_operator("=") {
+                return Err(self.syntax_error());
+            }
+            AlterSystemAction::Set {
+                name,
+                value: self.parse_set_value_body()?,
+            }
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterSystemStmt {
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_options(&mut self) -> Result<Vec<AlterOption>, ParseError> {
+        self.expect_word("options")?;
+        self.expect_punct(Punct::LeftParen)?;
+        let mut options = Vec::new();
         if !self.check_punct(Punct::RightParen) {
             loop {
-                if self.starts_table_constraint() {
-                    constraints.push(self.parse_table_constraint()?);
+                let option_start = self.peek().span.start;
+                let action = if self.eat_keyword(Keyword::Add) {
+                    Some(AlterOptionAction::Add)
+                } else if self.eat_keyword(Keyword::Set) {
+                    Some(AlterOptionAction::Set)
+                } else if self.eat_keyword(Keyword::Drop) {
+                    Some(AlterOptionAction::Drop)
                 } else {
-                    columns.push(self.parse_column_def()?);
-                }
+                    None
+                };
+                let (name, _) = self.parse_option_name()?;
+                let value = self.parse_alter_option_value();
+                options.push(AlterOption {
+                    action,
+                    name,
+                    value,
+                    span: self.span_from(option_start),
+                });
                 if !self.eat_punct(Punct::Comma) {
                     break;
                 }
             }
         }
         self.expect_punct(Punct::RightParen)?;
+        Ok(options)
+    }
+
+    fn parse_alter_option_value(&mut self) -> Option<String> {
+        let value = match &self.peek().kind {
+            TokenKind::String(value)
+            | TokenKind::Ident(value)
+            | TokenKind::QuotedIdent(value)
+            | TokenKind::Number(value) => value.clone(),
+            TokenKind::Keyword(keyword) => keyword.as_str().to_ascii_lowercase(),
+            _ => return None,
+        };
+        self.advance();
+        Some(value)
+    }
+
+    fn parse_partition_bound(&mut self) -> Result<PartitionBound, ParseError> {
+        if self.eat_keyword(Keyword::In) {
+            self.expect_punct(Punct::LeftParen)?;
+            let values = self.parse_expr_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            Ok(PartitionBound::In(values))
+        } else if self.eat_keyword(Keyword::From) {
+            self.expect_punct(Punct::LeftParen)?;
+            let from = self.parse_expr_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            self.expect_keyword(Keyword::To)?;
+            self.expect_punct(Punct::LeftParen)?;
+            let to = self.parse_expr_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            Ok(PartitionBound::FromTo { from, to })
+        } else if self.eat_keyword(Keyword::With) {
+            self.expect_punct(Punct::LeftParen)?;
+            self.expect_word("modulus")?;
+            let modulus = self.parse_expr()?;
+            self.expect_punct(Punct::Comma)?;
+            self.expect_word("remainder")?;
+            let remainder = self.parse_expr()?;
+            self.expect_punct(Punct::RightParen)?;
+            Ok(PartitionBound::With {
+                modulus: Box::new(modulus),
+                remainder: Box::new(remainder),
+            })
+        } else if self.eat_keyword(Keyword::Default) {
+            Ok(PartitionBound::Default)
+        } else {
+            Err(self.syntax_error())
+        }
+    }
+
+    fn skip_balanced_parens(&mut self) -> Result<(), ParseError> {
+        self.expect_punct(Punct::LeftParen)?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            if self.eat_punct(Punct::LeftParen) {
+                depth += 1;
+            } else if self.eat_punct(Punct::RightParen) {
+                depth -= 1;
+            } else if matches!(self.peek().kind, TokenKind::Eof) {
+                return Err(self.syntax_error());
+            } else {
+                self.advance();
+            }
+        }
+        Ok(())
+    }
+
+    fn has_as_ahead(&self) -> bool {
+        let mut depth = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let token = self.token_at(offset);
+            match &token.kind {
+                TokenKind::Eof | TokenKind::Punct(Punct::Semicolon) if depth == 0 => return false,
+                TokenKind::Punct(Punct::LeftParen) => depth += 1,
+                TokenKind::Punct(Punct::RightParen) => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokenKind::Keyword(Keyword::As) if depth == 0 => return true,
+                TokenKind::Eof | TokenKind::Punct(Punct::Semicolon) => return false,
+                _ => {}
+            }
+            offset += 1;
+        }
+    }
+
+    fn parse_create_table(
+        &mut self,
+        start: usize,
+        temporary: bool,
+    ) -> Result<Statement, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_object_name()?;
+        let mut columns = Vec::new();
+        let mut constraints = Vec::new();
+        let mut of_type = None;
+        let mut partition_of = None;
+        if self.check_keyword(Keyword::Partition)
+            && matches!(self.token_at(1).kind, TokenKind::Keyword(Keyword::Of))
+        {
+            let partition_start = self.peek().span.start;
+            self.advance();
+            self.advance();
+            let parent = self.parse_object_name()?;
+            if self.check_punct(Punct::LeftParen) {
+                self.skip_balanced_parens()?;
+            }
+            let bound = if self.eat_keyword(Keyword::Default) {
+                PartitionBound::Default
+            } else {
+                self.expect_keyword(Keyword::For)?;
+                self.expect_keyword(Keyword::Values)?;
+                self.parse_partition_bound()?
+            };
+            partition_of = Some(PartitionOf {
+                parent,
+                bound,
+                span: self.span_from(partition_start),
+            });
+        } else if self.eat_keyword(Keyword::Of) {
+            of_type = Some(self.parse_type_name()?);
+            if self.check_punct(Punct::LeftParen) {
+                self.skip_balanced_parens()?;
+            }
+        } else if self.has_as_ahead() {
+            let columns = if self.eat_punct(Punct::LeftParen) {
+                let columns = self.parse_ident_list()?;
+                self.expect_punct(Punct::RightParen)?;
+                columns
+            } else {
+                Vec::new()
+            };
+            let mut using = None;
+            let mut storage_parameters = Vec::new();
+            let mut tablespace = None;
+            loop {
+                if self.eat_keyword(Keyword::Using) {
+                    using = Some(self.parse_ident()?);
+                } else if self.check_keyword(Keyword::With)
+                    && matches!(self.token_at(1).kind, TokenKind::Punct(Punct::LeftParen))
+                {
+                    self.advance();
+                    self.advance();
+                    if !self.check_punct(Punct::RightParen) {
+                        loop {
+                            let parameter_start = self.peek().span.start;
+                            let name = self.parse_ident()?;
+                            let _ = self.eat_operator("=");
+                            let value = self.parse_loose_value()?;
+                            storage_parameters.push(StorageParameter {
+                                name,
+                                value,
+                                span: self.span_from(parameter_start),
+                            });
+                            if !self.eat_punct(Punct::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_punct(Punct::RightParen)?;
+                } else if self.eat_keyword(Keyword::Tablespace) {
+                    tablespace = Some(self.parse_object_name()?);
+                } else {
+                    break;
+                }
+            }
+            self.expect_keyword(Keyword::As)?;
+            let query = Box::new(self.parse_select_stmt()?);
+            let with_data = self.parse_with_data()?;
+            return Ok(Statement::CreateTableAs(CreateTableAsStmt {
+                name,
+                if_not_exists,
+                temporary,
+                columns,
+                using,
+                storage_parameters,
+                tablespace,
+                query,
+                with_data,
+                span: self.span_from(start),
+            }));
+        } else {
+            self.expect_punct(Punct::LeftParen)?;
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    if self.starts_table_constraint() {
+                        constraints.push(self.parse_table_constraint()?);
+                    } else {
+                        columns.push(self.parse_column_def()?);
+                    }
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
         let mut using = None;
         let mut storage_parameters = Vec::new();
         let mut tablespace = None;
@@ -4030,7 +4834,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok(CreateTableStmt {
+        Ok(Statement::CreateTable(CreateTableStmt {
             name,
             if_not_exists,
             temporary,
@@ -4040,6 +4844,77 @@ impl Parser<'_> {
             storage_parameters,
             tablespace,
             partition_by,
+            of_type,
+            partition_of,
+            span: self.span_from(start),
+        }))
+    }
+
+    fn parse_with_data(&mut self) -> Result<Option<bool>, ParseError> {
+        if !self.eat_keyword(Keyword::With) {
+            return Ok(None);
+        }
+        let value = !self.eat_keyword(Keyword::No);
+        self.expect_word("data")?;
+        Ok(Some(value))
+    }
+
+    fn parse_create_materialized_view(
+        &mut self,
+        start: usize,
+    ) -> Result<CreateMaterializedViewStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_object_name()?;
+        let columns = if self.eat_punct(Punct::LeftParen) {
+            let columns = self.parse_ident_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            columns
+        } else {
+            Vec::new()
+        };
+        let using = if self.eat_keyword(Keyword::Using) {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let mut storage_parameters = Vec::new();
+        if self.eat_keyword(Keyword::With) {
+            self.expect_punct(Punct::LeftParen)?;
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    let parameter_start = self.peek().span.start;
+                    let name = self.parse_ident()?;
+                    let _ = self.eat_operator("=");
+                    let value = self.parse_loose_value()?;
+                    storage_parameters.push(StorageParameter {
+                        name,
+                        value,
+                        span: self.span_from(parameter_start),
+                    });
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
+        let tablespace = if self.eat_keyword(Keyword::Tablespace) {
+            Some(self.parse_object_name()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::As)?;
+        let query = Box::new(self.parse_select_stmt()?);
+        let with_data = self.parse_with_data()?;
+        Ok(CreateMaterializedViewStmt {
+            name,
+            if_not_exists,
+            columns,
+            using,
+            storage_parameters,
+            tablespace,
+            query,
+            with_data,
             span: self.span_from(start),
         })
     }
@@ -4333,6 +5208,8 @@ impl Parser<'_> {
             DropObjectType::Role
         } else if self.eat_word("domain") {
             DropObjectType::Domain
+        } else if self.eat_word("extension") {
+            DropObjectType::Extension
         } else if self.eat_word("cast") {
             DropObjectType::Cast
         } else if self.eat_word("operator") {
@@ -4343,13 +5220,50 @@ impl Parser<'_> {
             } else {
                 DropObjectType::Operator
             }
+        } else if self.eat_word("server") {
+            DropObjectType::Server
+        } else if self.check_word("user") {
+            self.advance();
+            self.expect_word("mapping")?;
+            DropObjectType::UserMapping
+        } else if self.eat_word("access") {
+            self.expect_word("method")?;
+            DropObjectType::AccessMethod
+        } else if self.eat_word("collation") {
+            DropObjectType::Collation
+        } else if self.eat_word("conversion") {
+            DropObjectType::Conversion
+        } else if self.eat_word("language") {
+            DropObjectType::Language
+        } else if self.eat_word("transform") {
+            DropObjectType::Transform
+        } else if self.eat_word("event") {
+            self.expect_word("trigger")?;
+            DropObjectType::EventTrigger
         } else {
             return Err(self.syntax_error());
         };
         let if_exists = self.parse_if_exists()?;
-        let mut names = vec![self.parse_object_name()?];
-        while self.eat_punct(Punct::Comma) {
+        let mut names = Vec::new();
+        let mut user = None;
+        let mut server = None;
+        let mut transform_type = None;
+        let mut transform_language = None;
+        if object_type == DropObjectType::UserMapping {
+            self.expect_keyword(Keyword::For)?;
+            user = Some(self.parse_word_ident()?);
+            self.expect_word("server")?;
+            server = Some(self.parse_word_ident()?);
+        } else if object_type == DropObjectType::Transform {
+            self.expect_keyword(Keyword::For)?;
+            transform_type = Some(self.parse_type_name_with_stop(|word| word == "language")?);
+            self.expect_word("language")?;
+            transform_language = Some(self.parse_ident()?);
+        } else {
             names.push(self.parse_object_name()?);
+            while self.eat_punct(Punct::Comma) {
+                names.push(self.parse_object_name()?);
+            }
         }
         let cascade = if self.eat_keyword(Keyword::Cascade) {
             true
@@ -4362,6 +5276,10 @@ impl Parser<'_> {
             if_exists,
             names,
             cascade,
+            user,
+            server,
+            transform_type,
+            transform_language,
             span: self.span_from(start),
         })
     }
@@ -4375,12 +5293,16 @@ impl Parser<'_> {
         let mut actions = Vec::new();
         loop {
             let action = if self.eat_keyword(Keyword::Add) {
-                let _ = self.eat_keyword(Keyword::Column);
-                let if_not_exists = self.parse_if_not_exists()?;
-                let column = self.parse_column_def()?;
-                AlterTableAction::AddColumn {
-                    if_not_exists,
-                    column,
+                if self.starts_table_constraint() {
+                    AlterTableAction::AddConstraint(self.parse_table_constraint()?)
+                } else {
+                    let _ = self.eat_keyword(Keyword::Column);
+                    let if_not_exists = self.parse_if_not_exists()?;
+                    let column = self.parse_column_def()?;
+                    AlterTableAction::AddColumn {
+                        if_not_exists,
+                        column,
+                    }
                 }
             } else if self.eat_keyword(Keyword::Drop) {
                 let _ = self.eat_keyword(Keyword::Column);
@@ -4399,6 +5321,70 @@ impl Parser<'_> {
                     let new = self.parse_ident()?;
                     AlterTableAction::RenameColumn { old, new }
                 }
+            } else if self.eat_word("attach") {
+                self.expect_keyword(Keyword::Partition)?;
+                let partition = self.parse_object_name()?;
+                let bound = if self.eat_keyword(Keyword::Default) {
+                    PartitionBound::Default
+                } else {
+                    self.expect_keyword(Keyword::For)?;
+                    self.expect_keyword(Keyword::Values)?;
+                    self.parse_partition_bound()?
+                };
+                AlterTableAction::AttachPartition { partition, bound }
+            } else if self.eat_word("detach") {
+                self.expect_keyword(Keyword::Partition)?;
+                let partition = self.parse_object_name()?;
+                let concurrently = self.eat_keyword(Keyword::Concurrently);
+                let finalize = self.eat_word("finalize");
+                AlterTableAction::DetachPartition {
+                    partition,
+                    concurrently,
+                    finalize,
+                }
+            } else if self.eat_keyword(Keyword::Alter) {
+                let _ = self.eat_keyword(Keyword::Column);
+                let column = self.parse_ident()?;
+                if self.eat_keyword(Keyword::Set) {
+                    if self.eat_keyword(Keyword::Default) {
+                        let value = self.parse_expr()?;
+                        AlterTableAction::SetDefault { column, value }
+                    } else {
+                        self.expect_keyword(Keyword::Not)?;
+                        self.expect_keyword(Keyword::Null)?;
+                        AlterTableAction::SetNotNull { column }
+                    }
+                } else if self.eat_keyword(Keyword::Drop) {
+                    if self.eat_keyword(Keyword::Default) {
+                        AlterTableAction::DropDefault { column }
+                    } else {
+                        self.expect_keyword(Keyword::Not)?;
+                        self.expect_keyword(Keyword::Null)?;
+                        AlterTableAction::DropNotNull { column }
+                    }
+                } else if self.eat_keyword(Keyword::Type) {
+                    let type_name = self.parse_type_name()?;
+                    let using = if self.eat_keyword(Keyword::Using) {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    AlterTableAction::AlterColumnType {
+                        column,
+                        type_name,
+                        using,
+                    }
+                } else {
+                    return Err(self.syntax_error());
+                }
+            } else if self.eat_word("validate") {
+                self.expect_keyword(Keyword::Constraint)?;
+                AlterTableAction::ValidateConstraint {
+                    name: self.parse_ident()?,
+                }
+            } else if self.eat_word("owner") {
+                self.expect_keyword(Keyword::To)?;
+                AlterTableAction::OwnerTo(self.parse_ident()?)
             } else {
                 return Err(self.syntax_error());
             };
@@ -5194,6 +6180,7 @@ impl Parser<'_> {
             direction,
             target,
             options,
+            data: None,
             span: self.span_from(start),
         })
     }

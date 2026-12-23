@@ -412,9 +412,7 @@ impl ReplicationClient {
                 BackendMessage::NoticeResponse(fields) => {
                     self.client.record_notice_fields(fields);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.client.set_parameter(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::NotificationResponse(notification) => {
                     self.client.push_notification(notification);
                 }
@@ -478,9 +476,7 @@ impl ReplicationClient {
                 BackendMessage::NoticeResponse(fields) => {
                     self.client.record_notice_fields(fields);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.client.set_parameter(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::NotificationResponse(notification) => {
                     self.client.push_notification(notification);
                 }
@@ -516,9 +512,7 @@ impl ReplicationClient {
                 BackendMessage::NoticeResponse(fields) => {
                     self.client.record_notice_fields(fields);
                 }
-                BackendMessage::ParameterStatus(name, value) => {
-                    self.client.set_parameter(name, value);
-                }
+                BackendMessage::ParameterStatus(..) => {}
                 BackendMessage::NotificationResponse(notification) => {
                     self.client.push_notification(notification);
                 }

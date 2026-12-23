@@ -2276,3 +2276,267 @@ fn calibration_improves_cost_prediction() {
     let large = model.seq_scan(rusty_planner::RelationStats::new(100.0, 100.0, 8), 1.0);
     assert!(large.total > small.total);
 }
+
+// ---------------------------------------------------------------------------
+// MERGE, CTEs, frame descriptors and calibration persistence
+// ---------------------------------------------------------------------------
+
+fn merge_query(sql: &str) -> rusty_planner::MergeQuery {
+    match analyze_one(sql) {
+        Query::Merge(merge) => merge,
+        other => panic!("expected MERGE, got {other:?}"),
+    }
+}
+
+#[test]
+fn merge_update_action_is_planned() {
+    let query = merge_query(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN UPDATE SET name = 'x'",
+    );
+    assert_eq!(query.whens.len(), 1);
+    assert!(matches!(
+        query.whens[0].action,
+        rusty_planner::MergeActionPlan::Update(_)
+    ));
+    let plan = plan(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN UPDATE SET name = 'x'",
+    );
+    assert!(matches!(plan, Plan::Merge(_)));
+}
+
+#[test]
+fn merge_delete_and_do_nothing_actions_are_planned() {
+    let delete = merge_query(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN DELETE",
+    );
+    assert!(matches!(
+        delete.whens[0].action,
+        rusty_planner::MergeActionPlan::Delete
+    ));
+
+    let nothing = merge_query(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN DO NOTHING",
+    );
+    assert!(matches!(
+        nothing.whens[0].action,
+        rusty_planner::MergeActionPlan::DoNothing
+    ));
+}
+
+#[test]
+fn merge_insert_action_is_planned() {
+    let query = merge_query(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN NOT MATCHED THEN INSERT (id, name) VALUES (o.user_id, 'x')",
+    );
+    let rusty_planner::MergeActionPlan::Insert { columns, values } = &query.whens[0].action else {
+        panic!("expected INSERT action");
+    };
+    assert_eq!(columns.len(), 2);
+    assert_eq!(values.len(), 2);
+}
+
+#[test]
+fn merge_keeps_per_when_conditions() {
+    let query = merge_query(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED AND o.total > 10 THEN DELETE",
+    );
+    assert!(query.whens[0].condition.is_some());
+}
+
+#[test]
+fn merge_rejects_unknown_target_column() {
+    let err = error(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN UPDATE SET nope = 1",
+    );
+    assert_eq!(err.code(), "42703");
+}
+
+#[test]
+fn explain_golden_merge() {
+    let plan = plan(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN UPDATE SET name = 'x'",
+    );
+    let expected = "\
+Merge on users  (cost=20.00..25045.00 rows=1000 width=37)
+  Merge Cond: (u.id = o.user_id)
+  ->  Nested Loop  (cost=20.00..25032.50 rows=1000 width=61)
+        Join Filter: (u.id = o.user_id)
+        ->  Seq Scan on users u  (cost=10.00..22.50 rows=1000 width=61)
+        ->  Seq Scan on orders o  (cost=10.00..22.50 rows=1000 width=48)
+";
+    assert_eq!(explain(&plan), expected);
+}
+
+#[test]
+fn merge_renders_in_explain() {
+    let text = explain(&plan(
+        "MERGE INTO users u USING orders o ON u.id = o.user_id \
+         WHEN MATCHED THEN UPDATE SET name = 'x'",
+    ));
+    assert!(text.contains("Merge on users"), "{text}");
+    assert!(text.contains("Merge Cond:"), "{text}");
+}
+
+#[test]
+fn single_reference_cte_is_inlined() {
+    let plan = plan("WITH c AS (SELECT id FROM users) SELECT * FROM c");
+    assert_eq!(count_nodes(&plan, "CTE Scan"), 0);
+    assert!(has_node(&plan, "Subquery Scan"));
+}
+
+#[test]
+fn multiply_referenced_cte_is_materialized() {
+    let plan = plan("WITH c AS (SELECT id FROM users) SELECT * FROM c a, c b");
+    assert_eq!(count_nodes(&plan, "CTE Scan"), 2);
+}
+
+#[test]
+fn explicit_materialized_hint_wins() {
+    let plan = plan("WITH c AS MATERIALIZED (SELECT id FROM users) SELECT * FROM c");
+    assert_eq!(count_nodes(&plan, "CTE Scan"), 1);
+}
+
+#[test]
+fn explicit_not_materialized_hint_wins() {
+    let plan = plan("WITH c AS NOT MATERIALIZED (SELECT id FROM users) SELECT * FROM c a, c b");
+    assert_eq!(count_nodes(&plan, "CTE Scan"), 0);
+}
+
+#[test]
+fn recursive_cte_plans_a_recursive_union() {
+    let plan = plan(
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
+         SELECT * FROM t",
+    );
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::RecursiveUnion(_)
+    )));
+    assert!(plan_contains(&plan, |node| matches!(
+        node,
+        Plan::WorkTableScan(_)
+    )));
+}
+
+#[test]
+fn recursive_cte_has_a_depth_guard() {
+    let plan = plan(
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
+         SELECT * FROM t",
+    );
+    let recursive =
+        find_node(&plan, |node| matches!(node, Plan::RecursiveUnion(_))).expect("recursive union");
+    let Plan::RecursiveUnion(recursive) = recursive else {
+        unreachable!()
+    };
+    assert_eq!(
+        recursive.max_depth,
+        rusty_planner::plan::DEFAULT_RECURSION_DEPTH
+    );
+    assert!(recursive.max_depth > 0);
+}
+
+#[test]
+fn cte_column_aliases_resolve() {
+    let plan = plan("WITH c(x) AS (SELECT id FROM users) SELECT x FROM c");
+    let text = explain(&plan);
+    assert!(text.contains("c.x"), "{text}");
+}
+
+#[test]
+fn rows_frame_descriptor() {
+    let plan = plan(
+        "SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM users",
+    );
+    let window = find_node(&plan, |node| matches!(node, Plan::WindowAgg(_))).expect("window");
+    let Plan::WindowAgg(window) = window else {
+        unreachable!()
+    };
+    let descriptor = &window.functions[0].frame_descriptor;
+    assert_eq!(descriptor.mode, rusty_planner::WindowFrameMode::Rows);
+    assert_eq!(
+        descriptor.start.kind,
+        rusty_planner::query::FrameBoundKind::Preceding
+    );
+    assert_eq!(
+        descriptor.end.kind,
+        rusty_planner::query::FrameBoundKind::Following
+    );
+    assert_eq!(descriptor.peers, rusty_planner::query::PeerDetection::None);
+}
+
+#[test]
+fn range_frame_uses_peer_detection() {
+    let plan = plan(
+        "SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM users",
+    );
+    let window = find_node(&plan, |node| matches!(node, Plan::WindowAgg(_))).expect("window");
+    let Plan::WindowAgg(window) = window else {
+        unreachable!()
+    };
+    assert_eq!(
+        window.functions[0].frame_descriptor.peers,
+        rusty_planner::query::PeerDetection::RangePeers
+    );
+}
+
+#[test]
+fn groups_frame_uses_group_peers_and_exclusion() {
+    let plan = plan(
+        "SELECT sum(id) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM users",
+    );
+    let window = find_node(&plan, |node| matches!(node, Plan::WindowAgg(_))).expect("window");
+    let Plan::WindowAgg(window) = window else {
+        unreachable!()
+    };
+    let descriptor = &window.functions[0].frame_descriptor;
+    assert_eq!(
+        descriptor.peers,
+        rusty_planner::query::PeerDetection::GroupsPeers
+    );
+    assert_eq!(
+        descriptor.exclusion,
+        rusty_planner::WindowFrameExclusion::Ties
+    );
+}
+
+#[test]
+fn calibration_model_round_trips_through_text() {
+    let mut model = CostModel::new();
+    model.seq_page_cost = 1.5;
+    model.random_page_cost = 3.25;
+    model.cpu_tuple_cost = 0.02;
+    model.max_parallel_workers_per_gather = 3;
+    model.enable_mergejoin = false;
+    let text = model.to_text();
+    let parsed = CostModel::from_text(&text).expect("parse");
+    assert_eq!(parsed, model);
+}
+
+#[test]
+fn calibration_text_parser_rejects_bad_numbers() {
+    assert!(CostModel::from_text("seq_page_cost = nope").is_none());
+    let model = CostModel::from_text("# comment\nunknown_key = 1\n").unwrap();
+    assert_eq!(model, CostModel::new());
+}
+
+#[test]
+fn benchmark_points_can_be_collected_from_metrics() {
+    let point = rusty_planner::BenchmarkPoint {
+        seq_pages: 3.0,
+        random_pages: 4.0,
+        tuples: 5.0,
+        measured_cost: 6.0,
+    };
+    let metrics = rusty_planner::BenchmarkPoints::from_metrics(&[&point]);
+    assert_eq!(metrics.points.len(), 1);
+    assert_eq!(metrics.points[0], point);
+}

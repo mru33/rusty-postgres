@@ -11,6 +11,10 @@ use crate::error::InitdbError;
 pub const DATA_DIR_MODE: u32 = 0o700;
 /// Permission bits for files inside the data directory.
 pub const FILE_MODE: u32 = 0o600;
+/// Permission bits for directories when group access is allowed.
+pub const GROUP_DIR_MODE: u32 = 0o750;
+/// Permission bits for files when group access is allowed.
+pub const GROUP_FILE_MODE: u32 = 0o640;
 /// Name of the cluster format version file.
 pub const VERSION_FILE: &str = "PG_VERSION";
 /// Subdirectories created below `PGDATA`.
@@ -137,14 +141,38 @@ pub fn create_subdirectories(pgdata: &Path) -> Result<(), InitdbError> {
 }
 
 /// Writes a file below the data directory and gives it [`FILE_MODE`]
-/// permissions.
+/// permissions, fsyncing it before returning.
 pub fn write_file(path: &Path, contents: &[u8]) -> Result<(), InitdbError> {
+    write_file_with_sync(path, contents, true)
+}
+
+/// Writes a file below the data directory, optionally fsyncing it.
+pub fn write_file_with_sync(path: &Path, contents: &[u8], sync: bool) -> Result<(), InitdbError> {
     let mut file = fs::File::create(path).map_err(|error| InitdbError::io(path, error))?;
     file.write_all(contents)
         .map_err(|error| InitdbError::io(path, error))?;
-    file.sync_all()
-        .map_err(|error| InitdbError::io(path, error))?;
+    if sync {
+        file.sync_all()
+            .map_err(|error| InitdbError::io(path, error))?;
+    }
     set_mode(path, FILE_MODE).map_err(|error| InitdbError::io(path, error))
+}
+
+/// Flushes every file and directory below `root` to disk.
+///
+/// This is the std-only equivalent of `syncfs`: the filesystem has no
+/// standard-wide sync entry point, so each object is fsynced in turn.
+pub fn sync_tree(root: &Path) -> Result<(), InitdbError> {
+    let metadata = fs::symlink_metadata(root).map_err(|error| InitdbError::io(root, error))?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(root).map_err(|error| InitdbError::io(root, error))? {
+            let entry = entry.map_err(|error| InitdbError::io(root, error))?;
+            sync_tree(&entry.path())?;
+        }
+    }
+    fs::File::open(root)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| InitdbError::io(root, error))
 }
 
 /// Applies private permissions to everything below `root`.
@@ -164,6 +192,26 @@ pub fn secure_tree(root: &Path) -> Result<(), InitdbError> {
         }
     } else if metadata.is_file() {
         set_mode(root, FILE_MODE).map_err(|error| InitdbError::io(root, error))?;
+    }
+    Ok(())
+}
+
+/// Grants group read access to everything below `root`.
+///
+/// Directories receive [`GROUP_DIR_MODE`] (read and search) and regular files
+/// [`GROUP_FILE_MODE`] (read only), matching PostgreSQL's
+/// `--allow-group-access`. Symbolic links and special files are left alone.
+pub fn grant_group_access(root: &Path) -> Result<(), InitdbError> {
+    let metadata = fs::symlink_metadata(root).map_err(|error| InitdbError::io(root, error))?;
+    if metadata.is_dir() {
+        set_mode(root, GROUP_DIR_MODE).map_err(|error| InitdbError::io(root, error))?;
+        let entries = fs::read_dir(root).map_err(|error| InitdbError::io(root, error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| InitdbError::io(root, error))?;
+            grant_group_access(&entry.path())?;
+        }
+    } else if metadata.is_file() {
+        set_mode(root, GROUP_FILE_MODE).map_err(|error| InitdbError::io(root, error))?;
     }
     Ok(())
 }

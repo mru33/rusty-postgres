@@ -53,6 +53,58 @@ impl ConstraintKind {
     }
 }
 
+/// Referential action of a foreign key (`confdeltype` / `confupdtype`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ForeignKeyAction {
+    /// `NO ACTION`, the default (`a`).
+    #[default]
+    NoAction,
+    /// `RESTRICT` (`r`).
+    Restrict,
+    /// `CASCADE` (`c`).
+    Cascade,
+    /// `SET NULL` (`n`).
+    SetNull,
+    /// `SET DEFAULT` (`d`).
+    SetDefault,
+}
+
+impl ForeignKeyAction {
+    /// Returns the one-byte `pg_constraint` code.
+    pub const fn code(self) -> char {
+        match self {
+            Self::NoAction => 'a',
+            Self::Restrict => 'r',
+            Self::Cascade => 'c',
+            Self::SetNull => 'n',
+            Self::SetDefault => 'd',
+        }
+    }
+
+    /// Parses a `pg_constraint` action code.
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'a' => Some(Self::NoAction),
+            'r' => Some(Self::Restrict),
+            'c' => Some(Self::Cascade),
+            'n' => Some(Self::SetNull),
+            'd' => Some(Self::SetDefault),
+            _ => None,
+        }
+    }
+
+    /// Returns the SQL spelling of the action.
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+        }
+    }
+}
+
 /// A table or domain constraint (`pg_constraint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConstraintEntry {
@@ -69,12 +121,18 @@ pub struct ConstraintEntry {
     pub kind: ConstraintKind,
     /// Constrained attribute numbers (`conkey`).
     pub columns: Vec<i16>,
+    /// Referenced attribute numbers (`confkey`) for foreign keys.
+    pub referenced_columns: Vec<i16>,
     /// Raw `CHECK` expression text (`consrc` equivalent), if any.
     pub expression: Option<String>,
     /// Backing index OID (`conindid`) for unique/primary/exclusion constraints.
     pub index_oid: Oid,
     /// Referenced relation OID (`confrelid`) for foreign keys.
     pub referenced_relation: Oid,
+    /// Action taken when the referenced row is deleted (`confdeltype`).
+    pub on_delete: ForeignKeyAction,
+    /// Action taken when the referenced key is updated (`confupdtype`).
+    pub on_update: ForeignKeyAction,
 }
 
 impl ConstraintEntry {
@@ -98,9 +156,12 @@ impl ConstraintEntry {
             relation,
             kind,
             columns: Vec::new(),
+            referenced_columns: Vec::new(),
             expression: None,
             index_oid: Oid::INVALID,
             referenced_relation: Oid::INVALID,
+            on_delete: ForeignKeyAction::NoAction,
+            on_update: ForeignKeyAction::NoAction,
         })
     }
 
@@ -125,6 +186,24 @@ impl ConstraintEntry {
     /// Sets the referenced relation OID for a foreign key.
     pub fn with_referenced_relation(mut self, relation: Oid) -> Self {
         self.referenced_relation = relation;
+        self
+    }
+
+    /// Sets the referenced attribute numbers for a foreign key.
+    pub fn with_referenced_columns(mut self, columns: Vec<i16>) -> Self {
+        self.referenced_columns = columns;
+        self
+    }
+
+    /// Sets the `ON DELETE` action.
+    pub fn with_on_delete(mut self, action: ForeignKeyAction) -> Self {
+        self.on_delete = action;
+        self
+    }
+
+    /// Sets the `ON UPDATE` action.
+    pub fn with_on_update(mut self, action: ForeignKeyAction) -> Self {
+        self.on_update = action;
         self
     }
 }

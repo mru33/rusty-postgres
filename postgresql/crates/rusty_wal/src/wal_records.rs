@@ -151,6 +151,7 @@ impl LogicalRecord {
 #[cfg(test)]
 mod tests {
     use super::{HEAP_INSERT, HeapRecord, LOGICAL_MESSAGE, LogicalRecord, heap_op_name};
+    use crate::compression::{Lz4Codec, WalCodec};
     use crate::lsn::Lsn;
 
     #[test]
@@ -190,6 +191,28 @@ mod tests {
             LogicalRecord::decode(&[1, 0, 0xFF])
                 .unwrap_err()
                 .is_corrupt()
+        );
+    }
+
+    #[test]
+    fn repeated_heap_tuple_compresses_with_lz4() {
+        let record = HeapRecord {
+            rel: 1,
+            block: 2,
+            tuple: b"rusty tuple payload ".repeat(50),
+        };
+        let payload = record.encode();
+        let compressed = Lz4Codec.compress(&payload).unwrap();
+        let ratio = compressed.len() as f64 / payload.len() as f64;
+        println!(
+            "LZ4 heap tuple: raw={} compressed={} ratio={ratio:.4}",
+            payload.len(),
+            compressed.len()
+        );
+        assert!(compressed.len() < payload.len());
+        assert_eq!(
+            Lz4Codec.decompress(&compressed, payload.len()).unwrap(),
+            payload
         );
     }
 }

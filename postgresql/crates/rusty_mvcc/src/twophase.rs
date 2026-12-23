@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rusty_storage::crc32c;
 
@@ -156,7 +157,7 @@ fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, MvccError> {
 #[derive(Debug)]
 pub struct TwoPhaseStore {
     dir: Option<PathBuf>,
-    entries: BTreeMap<String, PreparedTransaction>,
+    entries: Mutex<BTreeMap<String, PreparedTransaction>>,
 }
 
 impl TwoPhaseStore {
@@ -165,7 +166,7 @@ impl TwoPhaseStore {
     pub fn in_memory() -> Self {
         Self {
             dir: None,
-            entries: BTreeMap::new(),
+            entries: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -205,7 +206,7 @@ impl TwoPhaseStore {
         }
         Ok(Self {
             dir: Some(dir),
-            entries,
+            entries: Mutex::new(entries),
         })
     }
 
@@ -221,14 +222,15 @@ impl TwoPhaseStore {
     ///
     /// Returns [`MvccError::DuplicateGid`] when the GID is already prepared and
     /// [`MvccError::Io`] when the file cannot be written.
-    pub fn prepare(&mut self, record: PreparedTransaction) -> Result<(), MvccError> {
-        if self.entries.contains_key(record.gid()) {
+    pub fn prepare(&self, record: PreparedTransaction) -> Result<(), MvccError> {
+        let mut entries = crate::lock(&self.entries);
+        if entries.contains_key(record.gid()) {
             return Err(MvccError::DuplicateGid(record.gid().to_string()));
         }
         if let Some(dir) = &self.dir {
             persist(dir, &record)?;
         }
-        self.entries.insert(record.gid().to_string(), record);
+        entries.insert(record.gid().to_string(), record);
         Ok(())
     }
 
@@ -237,7 +239,7 @@ impl TwoPhaseStore {
     /// # Errors
     ///
     /// Returns [`MvccError::Io`] when the state file cannot be removed.
-    pub fn commit(&mut self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
+    pub fn commit(&self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
         self.remove(gid)
     }
 
@@ -246,12 +248,13 @@ impl TwoPhaseStore {
     /// # Errors
     ///
     /// Returns [`MvccError::Io`] when the state file cannot be removed.
-    pub fn rollback(&mut self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
+    pub fn rollback(&self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
         self.remove(gid)
     }
 
-    fn remove(&mut self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
-        let record = self.entries.remove(gid);
+    fn remove(&self, gid: &str) -> Result<Option<PreparedTransaction>, MvccError> {
+        let mut entries = crate::lock(&self.entries);
+        let record = entries.remove(gid);
         if let Some(record) = &record
             && let Some(dir) = &self.dir
         {
@@ -267,32 +270,32 @@ impl TwoPhaseStore {
 
     /// Looks up a prepared record by GID.
     #[must_use]
-    pub fn get(&self, gid: &str) -> Option<&PreparedTransaction> {
-        self.entries.get(gid)
+    pub fn get(&self, gid: &str) -> Option<PreparedTransaction> {
+        crate::lock(&self.entries).get(gid).cloned()
     }
 
     /// Returns every prepared record, ordered by GID.
     #[must_use]
     pub fn recover(&self) -> Vec<PreparedTransaction> {
-        self.entries.values().cloned().collect()
+        crate::lock(&self.entries).values().cloned().collect()
     }
 
     /// Returns the prepared GIDs.
     #[must_use]
     pub fn gids(&self) -> Vec<String> {
-        self.entries.keys().cloned().collect()
+        crate::lock(&self.entries).keys().cloned().collect()
     }
 
     /// Returns the number of prepared transactions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        crate::lock(&self.entries).len()
     }
 
     /// Returns `true` when nothing is prepared.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 }
 
@@ -320,6 +323,7 @@ mod tests {
     use crate::error::MvccError;
     use crate::xid::TransactionId;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -387,7 +391,7 @@ mod tests {
     fn persistence_across_reopen() {
         let dir = TempDir::new("twophase_reopen");
         {
-            let mut store = TwoPhaseStore::open(dir.path()).unwrap();
+            let store = TwoPhaseStore::open(dir.path()).unwrap();
             store
                 .prepare(PreparedTransaction::new("alpha", vec![xid(10), xid(11)]).unwrap())
                 .unwrap();
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn duplicate_gid_is_rejected() {
-        let mut store = TwoPhaseStore::in_memory();
+        let store = TwoPhaseStore::in_memory();
         store
             .prepare(PreparedTransaction::new("same", vec![xid(10)]).unwrap())
             .unwrap();
@@ -418,7 +422,7 @@ mod tests {
     #[test]
     fn commit_removes_the_state_file() {
         let dir = TempDir::new("twophase_commit");
-        let mut store = TwoPhaseStore::open(dir.path()).unwrap();
+        let store = TwoPhaseStore::open(dir.path()).unwrap();
         store
             .prepare(PreparedTransaction::new("gid", vec![xid(10)]).unwrap())
             .unwrap();
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn rollback_removes_the_state_file() {
         let dir = TempDir::new("twophase_rollback");
-        let mut store = TwoPhaseStore::open(dir.path()).unwrap();
+        let store = TwoPhaseStore::open(dir.path()).unwrap();
         store
             .prepare(PreparedTransaction::new("gid", vec![xid(10)]).unwrap())
             .unwrap();
@@ -444,7 +448,7 @@ mod tests {
     fn corrupt_crc_is_reported_on_reopen() {
         let dir = TempDir::new("twophase_crc");
         {
-            let mut store = TwoPhaseStore::open(dir.path()).unwrap();
+            let store = TwoPhaseStore::open(dir.path()).unwrap();
             store
                 .prepare(PreparedTransaction::new("gid", vec![xid(10)]).unwrap())
                 .unwrap();
@@ -466,10 +470,35 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_prepare_and_commit() {
+        let dir = TempDir::new("twophase_concurrent");
+        let store = Arc::new(TwoPhaseStore::open(dir.path()).unwrap());
+        let mut joins = Vec::new();
+        for thread in 0..8u32 {
+            let store = Arc::clone(&store);
+            joins.push(std::thread::spawn(move || {
+                for index in 0..20u32 {
+                    let xid = xid(thread * 1000 + index + 10);
+                    let gid = format!("gid-{thread}-{index}");
+                    store
+                        .prepare(PreparedTransaction::new(gid.clone(), vec![xid]).unwrap())
+                        .unwrap();
+                    assert!(store.get(&gid).is_some());
+                    store.commit(&gid).unwrap();
+                }
+            }));
+        }
+        for join in joins {
+            join.join().unwrap();
+        }
+        assert!(store.is_empty());
+    }
+
+    #[test]
     fn duplicate_gid_on_disk_is_reported() {
         let dir = TempDir::new("twophase_dup_disk");
         {
-            let mut store = TwoPhaseStore::open(dir.path()).unwrap();
+            let store = TwoPhaseStore::open(dir.path()).unwrap();
             store
                 .prepare(PreparedTransaction::new("same", vec![xid(10)]).unwrap())
                 .unwrap();

@@ -40,7 +40,7 @@ use crate::cache::{
 };
 use crate::catalog::Catalog;
 use crate::constraint::ConstraintEntry;
-use crate::depend::{Dependency, ObjectAddress};
+use crate::depend::{Dependency, DropBehavior, DropPlan, DropReport, ObjectAddress};
 use crate::error::CatalogError;
 use crate::function::FunctionEntry;
 use crate::index::IndexEntry;
@@ -696,45 +696,7 @@ impl CatalogStore {
                 name: (*name).to_owned(),
             });
         }
-        rows.extend(
-            self.catalog
-                .namespaces()
-                .cloned()
-                .map(CatalogRow::Namespace),
-        );
-        rows.extend(self.catalog.roles().cloned().map(CatalogRow::Role));
-        rows.extend(
-            self.catalog
-                .auth_members()
-                .copied()
-                .map(CatalogRow::AuthMember),
-        );
-        rows.extend(self.catalog.databases().cloned().map(CatalogRow::Database));
-        rows.extend(self.catalog.types().cloned().map(CatalogRow::Type));
-        for relation in self.catalog.relations() {
-            for attribute in &relation.columns {
-                rows.push(CatalogRow::Attribute {
-                    relation: relation.oid,
-                    attribute: attribute.clone(),
-                });
-            }
-            rows.push(CatalogRow::Relation(relation.clone()));
-        }
-        rows.extend(self.catalog.functions().cloned().map(CatalogRow::Function));
-        rows.extend(self.catalog.indexes().cloned().map(CatalogRow::Index));
-        rows.extend(
-            self.catalog
-                .constraints()
-                .cloned()
-                .map(CatalogRow::Constraint),
-        );
-        rows.extend(
-            self.catalog
-                .dependencies()
-                .copied()
-                .map(CatalogRow::Dependency),
-        );
-        rows.extend(self.catalog.aux_rows_all().cloned().map(CatalogRow::Aux));
+        rows.extend(catalog_rows(&self.catalog)?);
         Ok(rows)
     }
 
@@ -986,6 +948,70 @@ impl CatalogStore {
         let mut transaction = self.transaction()?;
         transaction.add_dependency(dependency)?;
         transaction.commit()
+    }
+
+    /// Plans a drop against the current catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::depend::plan_drop`].
+    pub fn plan_drop(
+        &self,
+        address: ObjectAddress,
+        behavior: DropBehavior,
+    ) -> Result<DropPlan, CatalogError> {
+        crate::depend::plan_drop(&self.catalog, address, behavior)
+    }
+
+    /// Applies a drop plan durably.
+    ///
+    /// The plan runs through the normal DDL path: staged catalog, WAL row and
+    /// index records, CRC header, transaction commit and cache invalidation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when the plan cannot be applied or committed.
+    pub fn apply_drop(&mut self, plan: &DropPlan) -> Result<DropReport, CatalogError> {
+        let mut transaction = self.transaction()?;
+        let report = transaction.apply_drop(plan)?;
+        transaction.commit()?;
+        Ok(report)
+    }
+
+    /// Applies a drop plan after checking that `role` owns every object or is
+    /// a superuser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::PermissionDenied`] (SQLSTATE `42501`) when the
+    /// role lacks ownership, plus the errors of [`CatalogStore::apply_drop`].
+    pub fn apply_drop_as(
+        &mut self,
+        role: Oid,
+        plan: &DropPlan,
+    ) -> Result<DropReport, CatalogError> {
+        self.check_drop_ownership(role, plan)?;
+        self.apply_drop(plan)
+    }
+
+    fn check_drop_ownership(&self, role: Oid, plan: &DropPlan) -> Result<(), CatalogError> {
+        if self.catalog.is_superuser(role) {
+            return Ok(());
+        }
+        let effective = self.catalog.effective_roles(role);
+        for address in &plan.order {
+            let Some(owner) = self.catalog.object_owner(*address) else {
+                return Err(CatalogError::PermissionDenied(format!(
+                    "must be owner of object {address}"
+                )));
+            };
+            if owner != role && !effective.contains(&owner) {
+                return Err(CatalogError::PermissionDenied(format!(
+                    "must be owner of object {address}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Grants privileges on an object durably.
@@ -1681,6 +1707,123 @@ impl CatalogTransaction<'_> {
         self.write_row(row)
     }
 
+    /// Stages a drop plan and writes its row and index removals.
+    ///
+    /// The plan is first applied to the staged catalog. Every object address
+    /// is recorded in the WAL, then each system relation is reconciled with
+    /// the staged result: vanished rows are deleted, changed rows replaced.
+    /// MVCC makes the whole set atomic at commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when the plan cannot be applied or a heap or
+    /// index write fails.
+    pub fn apply_drop(&mut self, plan: &DropPlan) -> Result<DropReport, CatalogError> {
+        self.staged.apply_drop(plan)?;
+        for address in &plan.order {
+            self.append_record(CatalogRecord::DropObject { address: *address })?;
+        }
+        let expected = grouped_catalog_rows(&self.staged)?;
+        let relations: Vec<Oid> = SYSTEM_RELATIONS
+            .iter()
+            .map(|relation| relation.oid)
+            .filter(|oid| *oid != PG_AM_RELATION)
+            .collect();
+        for relation in relations {
+            let empty = BTreeMap::new();
+            let wanted = expected.get(&relation).unwrap_or(&empty);
+            self.reconcile_rows(relation, wanted)?;
+        }
+        Ok(DropReport {
+            dropped: plan.order.clone(),
+        })
+    }
+
+    /// Reconciles one system relation's heap with the expected row set.
+    fn reconcile_rows(
+        &mut self,
+        relation: Oid,
+        expected: &BTreeMap<Vec<u8>, CatalogRow>,
+    ) -> Result<(), CatalogError> {
+        let snapshot = self.store.manager.snapshot();
+        let current_xid = self.store.manager.current_xid();
+        let tuples = {
+            let clog = self.store.manager.clog();
+            let heap = self.store.heaps.get(&relation).ok_or_else(|| {
+                CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
+            })?;
+            heap.scan(&snapshot, &clog, current_xid)?
+        };
+        let mut seen = BTreeSet::new();
+        for tuple in tuples {
+            let row = CatalogRow::decode(relation, &tuple.values, &self.store.access_methods)?;
+            let key = row.natural_key()?;
+            seen.insert(key.clone());
+            let wanted = expected.get(&key);
+            let replace = match wanted {
+                Some(wanted) => wanted.encode()? != tuple.values,
+                None => true,
+            };
+            if !replace || tuple.header.has_xmax() {
+                continue;
+            }
+            self.append_record(CatalogRecord::RowDelete {
+                catalog: relation,
+                key,
+            })?;
+            let heap = self.store.heaps.get(&relation).ok_or_else(|| {
+                CatalogError::Storage(format!("missing system relation OID {}", relation.value()))
+            })?;
+            if heap.delete(tuple.tid, self.xid, self.cid)? {
+                self.defer_index_delete(relation, &tuple.values, tuple.tid)?;
+                self.push_row_invalidation(&row);
+            }
+            if let Some(wanted) = wanted {
+                self.write_row(wanted.clone())?;
+            }
+        }
+        for (key, wanted) in expected {
+            if !seen.contains(key) {
+                self.write_row(wanted.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds an invalidation message for a catalog row.
+    fn push_row_invalidation(&mut self, row: &CatalogRow) {
+        let catalog = row.relation_oid();
+        let key = match row {
+            CatalogRow::Namespace(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Relation(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Attribute {
+                relation,
+                attribute,
+            } => CacheKey::OidAttnum(*relation, attribute.attnum),
+            CatalogRow::Type(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Function(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Database(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Role(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::AuthMember(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Index(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Constraint(entry) => CacheKey::Oid(entry.oid),
+            CatalogRow::Dependency(_) => {
+                self.invalidations.push(InvalidationMessage::all(catalog));
+                return;
+            }
+            CatalogRow::AccessMethod { oid, .. } => CacheKey::Oid(*oid),
+            CatalogRow::Aux(aux) => match aux.key() {
+                Ok(key) => CacheKey::Bytes(key),
+                Err(_) => {
+                    self.invalidations.push(InvalidationMessage::all(catalog));
+                    return;
+                }
+            },
+        };
+        self.invalidations
+            .push(InvalidationMessage::key(catalog, key));
+    }
+
     fn write_row(&mut self, row: CatalogRow) -> Result<(), CatalogError> {
         let relation = row.relation_oid();
         let values = row.encode()?;
@@ -2022,6 +2165,49 @@ fn read_control(root: &Path) -> Result<ControlFile, CatalogError> {
             TimelineId::FIRST,
         ))
     }
+}
+
+/// Collects every system-catalog row represented by `catalog`.
+fn catalog_rows(catalog: &Catalog) -> Result<Vec<CatalogRow>, CatalogError> {
+    let mut rows = Vec::new();
+    rows.extend(catalog.namespaces().cloned().map(CatalogRow::Namespace));
+    rows.extend(catalog.roles().cloned().map(CatalogRow::Role));
+    rows.extend(catalog.auth_members().copied().map(CatalogRow::AuthMember));
+    rows.extend(catalog.databases().cloned().map(CatalogRow::Database));
+    rows.extend(catalog.types().cloned().map(CatalogRow::Type));
+    for relation in catalog.relations() {
+        for attribute in &relation.columns {
+            rows.push(CatalogRow::Attribute {
+                relation: relation.oid,
+                attribute: attribute.clone(),
+            });
+        }
+        rows.push(CatalogRow::Relation(relation.clone()));
+    }
+    rows.extend(catalog.functions().cloned().map(CatalogRow::Function));
+    rows.extend(catalog.indexes().cloned().map(CatalogRow::Index));
+    rows.extend(catalog.constraints().cloned().map(CatalogRow::Constraint));
+    rows.extend(
+        catalog
+            .dependency_rows()
+            .copied()
+            .map(CatalogRow::Dependency),
+    );
+    rows.extend(catalog.aux_rows_all().cloned().map(CatalogRow::Aux));
+    Ok(rows)
+}
+
+/// Groups catalog rows by system relation and natural key.
+fn grouped_catalog_rows(
+    catalog: &Catalog,
+) -> Result<BTreeMap<Oid, BTreeMap<Vec<u8>, CatalogRow>>, CatalogError> {
+    let mut grouped: BTreeMap<Oid, BTreeMap<Vec<u8>, CatalogRow>> = BTreeMap::new();
+    for row in catalog_rows(catalog)? {
+        let relation = row.relation_oid();
+        let key = row.natural_key()?;
+        grouped.entry(relation).or_default().insert(key, row);
+    }
+    Ok(grouped)
 }
 
 /// Extracts `(relation, attnum, default expression)` from a `pg_attrdef` row.

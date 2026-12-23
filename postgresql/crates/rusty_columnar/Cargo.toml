@@ -6,7 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rusty_crypto = { path = "../rusty_crypto" }
 rusty_index = { path = "../rusty_index" }
 rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_storage = { path = "../rusty_storage" }
+rusty_sys = { path = "../rusty_sys" }
 rusty_types = { path = "../rusty_types" }

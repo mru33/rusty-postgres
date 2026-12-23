@@ -92,4 +92,17 @@ impl Store {
         self.next_block = blocks;
         Ok(())
     }
+
+    /// Extends the relation so `block` exists.
+    pub(crate) fn ensure_block(&mut self, block: u32) -> Result<(), IndexError> {
+        if block < self.next_block {
+            return Ok(());
+        }
+        let needed = block
+            .checked_add(1)
+            .ok_or_else(|| IndexError::Corrupt("block number overflow".into()))?;
+        self.file.extend_to(u64::from(needed))?;
+        self.next_block = needed;
+        Ok(())
+    }
 }

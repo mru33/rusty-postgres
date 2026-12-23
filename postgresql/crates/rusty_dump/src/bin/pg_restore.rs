@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -10,9 +11,11 @@ use std::process::ExitCode;
 use rusty_client::{Client, ClientOptions};
 use rusty_dump::DumpError;
 use rusty_dump::archive;
-use rusty_dump::cli::{ConnectionParams, RestoreOptions};
+use rusty_dump::cli::{ConnectionParams, RestoreOptions, lock_timeout_sql};
 use rusty_dump::emit;
 use rusty_dump::files;
+use rusty_dump::filter;
+use rusty_dump::list;
 use rusty_dump::restore::{self, RestoreSettings};
 
 const HELP: &str = "\
@@ -23,10 +26,16 @@ restores it through a client connection.
 
 Options:
   -l, --list               list the archive contents, then exit
+  -L, --use-list=FILE      restore only the TOC ids selected in FILE
   -t, --table=NAME         restore only matching tables (repeatable)
+  -T, --exclude-table=NAME exclude matching tables (repeatable)
   -n, --schema=NAME        restore only matching schemas (repeatable)
-      --strict-names       fail when a -t/-n pattern matches nothing
+  -N, --exclude-schema=NAME exclude matching schemas (repeatable)
+      --exclude-table-data=NAME
+                           exclude data for matching tables (repeatable)
+      --strict-names       fail when a pattern matches nothing
       --section=SECTION    restore pre-data, data or post-data (repeatable)
+      --role=ROLENAME      SET ROLE after connecting
   -j, --jobs=NUM           parallel restore workers (directory format)
   -1, --single-transaction restore as one transaction (with -c, drops roll back too)
   -s, --schema-only        restore schema objects only
@@ -38,6 +47,10 @@ Options:
       --no-comments        do not restore comments
       --no-publications    do not restore publications
       --no-subscriptions   do not restore subscriptions
+      --no-tablespaces     do not restore tablespace assignments
+      --no-table-access-method  do not restore table access methods
+      --no-security-labels do not restore security labels
+      --serializable-deferrable  use a serializable, deferrable transaction
       --exit-on-error      stop at the first error (default: report all)
   -C, --create             emit CREATE DATABASE and connect
   -f, --file=FILENAME      write SQL to a file (default: standard output)
@@ -86,9 +99,16 @@ fn main() -> ExitCode {
 }
 
 fn run(options: &RestoreOptions) -> Result<(), DumpError> {
-    let settings = RestoreSettings {
+    let filter_rules = filter::load_files(&options.filters)?;
+    let mut settings = RestoreSettings {
         tables: options.tables.clone(),
         schemas: options.schemas.clone(),
+        exclude_tables: options.exclude_tables.clone(),
+        exclude_table_data: options.exclude_table_data.clone(),
+        exclude_schemas: options.exclude_schemas.clone(),
+        use_list: None,
+        filter_rules,
+        database: String::new(),
         sections: options.sections.clone(),
         schema_only: options.schema_only,
         data_only: options.data_only,
@@ -97,25 +117,44 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
         no_comments: options.no_comments,
         no_publications: options.no_publications,
         no_subscriptions: options.no_subscriptions,
+        no_tablespaces: options.no_tablespaces,
+        no_table_access_method: options.no_table_access_method,
+        no_security_labels: options.no_security_labels,
+        serializable_deferrable: options.serializable_deferrable,
+        no_data_for_failed_tables: options.no_data_for_failed_tables,
         exit_on_error: options.exit_on_error,
         clean: options.clean,
         if_exists: options.if_exists,
         create: options.create,
         single_transaction: options.single_transaction,
     };
+    let use_ids = read_use_list(options)?;
     let input = read_input(options)?;
 
     if let Input::Directory(path) = &input {
+        let toc = files::read_directory_toc(path)?;
+        settings.database = toc.meta.database.clone();
+        if let Some(ids) = &use_ids {
+            list::validate_ids(ids, toc.records.len())
+                .map_err(|error| DumpError::InvalidOption(error.to_string()))?;
+            settings.use_list = Some(ids.clone());
+        }
         if options.list {
-            let archive = files::read_directory_toc(path)?;
             let mut out = output(options)?;
-            restore::write_listing(&mut out, &archive)?;
+            restore::write_listing(&mut out, &toc)?;
             out.flush()?;
             return Ok(());
         }
         if options.strict_names {
             let archive = files::read_directory_toc(path)?;
-            emit::check_strict_names_archive(&archive, &options.tables, &options.schemas)?;
+            emit::check_strict_names_archive_ex(
+                &archive,
+                &options.tables,
+                &options.schemas,
+                &options.exclude_tables,
+                &options.exclude_schemas,
+                &options.exclude_table_data,
+            )?;
         }
         if options.connection.database.is_some() {
             if options.create {
@@ -125,7 +164,10 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
             }
             let params = options.connection.resolve(|name| std::env::var(name).ok());
             restore::restore_directory(path, &settings, options.jobs.max(1), || {
-                Client::connect(client_options(&params)).map_err(rusty_dump::DumpError::from)
+                let mut client = Client::connect(client_options(&params))
+                    .map_err(rusty_dump::DumpError::from)?;
+                apply_session_options(&mut client, &params, options)?;
+                Ok(client)
             })?;
             return Ok(());
         }
@@ -147,10 +189,18 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
                 "--list requires an archive".to_owned(),
             ));
         }
-        if !options.tables.is_empty() || !options.schemas.is_empty() || !options.sections.is_empty()
+        if use_ids.is_some() {
+            return Err(DumpError::InvalidOption(
+                "--use-list requires an archive".to_owned(),
+            ));
+        }
+        if !options.tables.is_empty()
+            || !options.schemas.is_empty()
+            || !options.sections.is_empty()
+            || !options.filters.is_empty()
         {
             return Err(DumpError::InvalidOption(
-                "--table, --schema and --section filtering require an archive".to_owned(),
+                "--table, --schema, --section and --filter filtering require an archive".to_owned(),
             ));
         }
         if options.connection.database.is_some() {
@@ -174,6 +224,12 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
         }
     };
     let archive = files.archive;
+    settings.database = archive.meta.database.clone();
+    if let Some(ids) = &use_ids {
+        list::validate_ids(ids, archive.records.len())
+            .map_err(|error| DumpError::InvalidOption(error.to_string()))?;
+        settings.use_list = Some(ids.clone());
+    }
 
     if options.list {
         let mut out = output(options)?;
@@ -189,10 +245,14 @@ fn run(options: &RestoreOptions) -> Result<(), DumpError> {
         let params = options.connection.resolve(|name| std::env::var(name).ok());
         if options.jobs > 1 {
             restore::restore_archive_parallel(&archive, &settings, options.jobs, || {
-                Client::connect(client_options(&params)).map_err(DumpError::from)
+                let mut client =
+                    Client::connect(client_options(&params)).map_err(DumpError::from)?;
+                apply_session_options(&mut client, &params, options)?;
+                Ok(client)
             })?;
         } else {
             let mut client = Client::connect(client_options(&params))?;
+            apply_session_options(&mut client, &params, options)?;
             restore::restore_through_client(&mut client, &archive, &settings)?;
             client.close()?;
         }
@@ -236,6 +296,30 @@ fn read_input(options: &RestoreOptions) -> Result<Input, DumpError> {
         Some(path) if path.is_dir() => Ok(Input::Directory(path.to_path_buf())),
         Some(path) => Ok(Input::Bytes(std::fs::read(path)?)),
     }
+}
+
+fn apply_session_options(
+    client: &mut Client,
+    params: &ConnectionParams,
+    options: &RestoreOptions,
+) -> Result<(), DumpError> {
+    if let Some(sql) = params.role_sql() {
+        client.simple_query(&sql)?;
+    }
+    if let Some(timeout) = &options.lock_wait_timeout {
+        client.simple_query(&lock_timeout_sql(timeout))?;
+    }
+    Ok(())
+}
+
+fn read_use_list(options: &RestoreOptions) -> Result<Option<BTreeSet<u32>>, DumpError> {
+    let Some(path) = &options.use_list else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path)?;
+    let entries =
+        list::parse_list(&text).map_err(|error| DumpError::InvalidOption(error.to_string()))?;
+    Ok(Some(list::selected_ids(&entries)))
 }
 
 fn output(options: &RestoreOptions) -> Result<Box<dyn Write>, DumpError> {

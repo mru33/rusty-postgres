@@ -7,6 +7,8 @@
 
 use std::io::{self, BufRead, Write};
 
+use crate::catalog::{quote_identifier, quote_literal};
+
 /// Turns terminal echo off and back on around a password prompt.
 pub trait EchoControl {
     /// Disables echo for the terminal being read.
@@ -77,16 +79,30 @@ pub fn next_password_action(prompted: bool, auth_failed: bool) -> PasswordAction
 ///
 /// Returns an error when the reader fails or reaches end of input before a
 /// complete line is read.
-pub fn prompt_password<R, W>(
-    reader: &mut R,
-    writer: &mut W,
+pub fn prompt_password(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    echo: Option<&mut dyn EchoControl>,
+) -> io::Result<String> {
+    prompt_password_labeled(reader, writer, echo, "Password")
+}
+
+/// Reads a password with a custom prompt label.
+///
+/// Behaves like [`prompt_password`] but writes `label` instead of
+/// `Password`.
+///
+/// # Errors
+///
+/// Returns an error when the reader fails or reaches end of input before a
+/// complete line is read.
+pub fn prompt_password_labeled(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
     mut echo: Option<&mut dyn EchoControl>,
-) -> io::Result<String>
-where
-    R: BufRead,
-    W: Write,
-{
-    write!(writer, "Password: ")?;
+    label: &str,
+) -> io::Result<String> {
+    write!(writer, "{label}: ")?;
     writer.flush()?;
 
     let mut echo_disabled = false;
@@ -119,6 +135,31 @@ where
         ));
     }
     Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+/// Checks the two entries of a password-change prompt.
+///
+/// # Errors
+///
+/// Returns a message when the password is empty or the entries differ.
+pub fn validate_password_pair(first: &str, second: &str) -> Result<(), &'static str> {
+    if first.is_empty() {
+        Err("password must not be empty")
+    } else if first != second {
+        Err("passwords do not match")
+    } else {
+        Ok(())
+    }
+}
+
+/// Builds the statement that changes `role`'s password.
+#[must_use]
+pub fn alter_role_password_sql(role: &str, password: &str) -> String {
+    format!(
+        "ALTER ROLE {} PASSWORD {}",
+        quote_identifier(role),
+        quote_literal(password)
+    )
 }
 
 #[cfg(test)]
@@ -196,6 +237,37 @@ mod tests {
         assert_eq!(
             prompt_password(&mut reader, &mut writer, None).unwrap(),
             "secret"
+        );
+    }
+
+    #[test]
+    fn labelled_prompt_uses_the_given_text() {
+        let mut reader = Cursor::new(b"secret\n".to_vec());
+        let mut writer = Vec::new();
+        let password =
+            prompt_password_labeled(&mut reader, &mut writer, None, "Enter new password").unwrap();
+        assert_eq!(password, "secret");
+        assert_eq!(String::from_utf8(writer).unwrap(), "Enter new password: ");
+    }
+
+    #[test]
+    fn password_pairs_are_validated() {
+        assert_eq!(validate_password_pair("abc", "abc"), Ok(()));
+        assert_eq!(
+            validate_password_pair("abc", "abd"),
+            Err("passwords do not match")
+        );
+        assert_eq!(
+            validate_password_pair("", ""),
+            Err("password must not be empty")
+        );
+    }
+
+    #[test]
+    fn alter_role_statement_is_quoted() {
+        assert_eq!(
+            alter_role_password_sql("weird\"role", "it's"),
+            "ALTER ROLE \"weird\"\"role\" PASSWORD 'it''s'"
         );
     }
 

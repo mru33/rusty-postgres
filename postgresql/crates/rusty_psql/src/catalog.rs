@@ -14,10 +14,14 @@ pub enum CatalogQuery {
     Single(String),
     /// A relation description: an existence check followed by the column query.
     Describe {
-        /// Query returning the relation OID when the relation exists.
+        /// Query returning the relation OID and kind when the relation exists.
         check: String,
         /// Query describing the columns.
         columns: String,
+        /// Schema from the command, if it was qualified.
+        schema: Option<String>,
+        /// Relation name.
+        name: String,
     },
 }
 
@@ -45,8 +49,10 @@ pub fn catalog_query(command: &MetaCommand) -> Option<CatalogQuery> {
         } => {
             let (schema, relation) = crate::meta::parse_relation_name(name);
             return Some(CatalogQuery::Describe {
-                check: describe_check(schema.as_deref(), &relation),
+                check: describe_kind(schema.as_deref(), &relation),
                 columns: describe_columns(schema.as_deref(), &relation, *verbose),
+                schema,
+                name: relation,
             });
         }
         MetaCommand::ListSchemas { verbose, .. } => list_schemas(*verbose),
@@ -65,6 +71,12 @@ pub fn catalog_query(command: &MetaCommand) -> Option<CatalogQuery> {
 #[must_use]
 pub fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Quotes `value` as a SQL identifier.
+#[must_use]
+pub fn quote_identifier(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 /// `\l` and `\l+`.
@@ -236,8 +248,8 @@ pub fn list_functions(verbose: bool) -> String {
     );
     if verbose {
         sql.push_str(
-            ", p.provolatile AS \"Volatility\", p.prosecdef AS \"Security definer\", \
-             p.proacl AS \"Access privileges\"",
+            ", p.prosrc AS \"Source\", p.provolatile AS \"Volatility\", \
+             p.prosecdef AS \"Security definer\", p.proacl AS \"Access privileges\"",
         );
     }
     sql.push_str(
@@ -308,6 +320,258 @@ pub fn list_types(verbose: bool) -> String {
          WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     );
     sql
+}
+
+/// One extra section shown by `\d name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailQuery {
+    /// Section heading.
+    pub title: String,
+    /// SQL to run.
+    pub sql: String,
+    /// Whether a server error should be ignored (the catalog object may not
+    /// exist on every server).
+    pub optional: bool,
+}
+
+fn detail(title: &str, sql: String, optional: bool) -> DetailQuery {
+    DetailQuery {
+        title: title.to_owned(),
+        sql,
+        optional,
+    }
+}
+
+/// Kind lookup for `\d name`: returns OID, relation kind, schema and name.
+#[must_use]
+pub fn describe_kind(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT c.oid, c.relkind::text AS \"Kind\", n.nspname AS \"Schema\", \
+         c.relname AS \"Name\" \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{} ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Indexes on a relation.
+#[must_use]
+pub fn describe_indexes(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT i.relname AS \"Name\", idx.indisunique AS \"Unique\", \
+         idx.indisprimary AS \"Primary\" \
+         FROM pg_catalog.pg_index idx \
+         JOIN pg_catalog.pg_class i ON i.oid = idx.indexrelid \
+         JOIN pg_catalog.pg_class t ON t.oid = idx.indrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+         WHERE t.relname::text = {}{} ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Constraints on a relation.
+#[must_use]
+pub fn describe_constraints(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT con.conname AS \"Name\", con.contype::text AS \"Type\" \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{} ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Triggers on a relation.
+#[must_use]
+pub fn describe_triggers(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT t.tgname AS \"Name\", p.proname AS \"Function\" \
+         FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
+         WHERE c.relname::text = {}{} AND NOT t.tgisinternal ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Comments attached to a relation or its columns.
+#[must_use]
+pub fn describe_comments(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT d.objsubid AS \"Column\", d.description AS \"Description\" \
+         FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         JOIN pg_catalog.pg_class cls ON cls.oid = d.classoid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{} AND cls.relname::text = 'pg_class' ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Column defaults from `pg_attrdef`.
+#[must_use]
+pub fn describe_column_defaults(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT d.adnum AS \"Column\", d.adbin AS \"Default\" \
+         FROM pg_catalog.pg_attrdef d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.adrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{} ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// View definition through `pg_get_viewdef`.
+#[must_use]
+pub fn describe_view_definition(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT pg_catalog.pg_get_viewdef(c.oid) AS \"Definition\" \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{};",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Sequence parameters from `pg_sequence`.
+#[must_use]
+pub fn describe_sequence_parameters(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT s.seqstart AS \"Start\", s.seqincrement AS \"Increment\", \
+         s.seqmax AS \"Max\", s.seqmin AS \"Min\", s.seqcache AS \"Cache\", \
+         s.seqcycle AS \"Cycle\" \
+         FROM pg_catalog.pg_sequence s \
+         JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{};",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Current sequence value, read from the sequence relation itself.
+#[must_use]
+pub fn describe_sequence_value(schema: Option<&str>, relation: &str) -> String {
+    let schema = schema.unwrap_or("public");
+    format!(
+        "SELECT last_value AS \"Last value\", is_called AS \"Is called\" FROM {}.{};",
+        quote_identifier(schema),
+        quote_identifier(relation)
+    )
+}
+
+/// Index metadata from `pg_index`.
+#[must_use]
+pub fn describe_index_info(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT i.relname AS \"Index\", t.relname AS \"Table\", \
+         idx.indisunique AS \"Unique\", idx.indisprimary AS \"Primary\" \
+         FROM pg_catalog.pg_index idx \
+         JOIN pg_catalog.pg_class i ON i.oid = idx.indexrelid \
+         JOIN pg_catalog.pg_class t ON t.oid = idx.indrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace \
+         WHERE i.relname::text = {}{};",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Index definition through `pg_get_indexdef`.
+#[must_use]
+pub fn describe_index_definition(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT pg_catalog.pg_get_indexdef(c.oid) AS \"Definition\" \
+         FROM pg_catalog.pg_class c \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{};",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Foreign server and options for a foreign table.
+#[must_use]
+pub fn describe_foreign_server(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT s.srvname AS \"Server\", f.ftoptions AS \"Options\" \
+         FROM pg_catalog.pg_foreign_table f \
+         JOIN pg_catalog.pg_class c ON c.oid = f.ftrelid \
+         LEFT JOIN pg_catalog.pg_foreign_server s ON s.oid = f.ftserver \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relname::text = {}{};",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// The extra sections for `\d name`, chosen by the relation kind.
+#[must_use]
+pub fn describe_details(kind: &str, schema: Option<&str>, relation: &str) -> Vec<DetailQuery> {
+    match kind {
+        "r" | "p" => vec![
+            detail("Indexes", describe_indexes(schema, relation), false),
+            detail("Constraints", describe_constraints(schema, relation), false),
+            detail("Triggers", describe_triggers(schema, relation), false),
+            detail("Comments", describe_comments(schema, relation), false),
+            detail(
+                "Column defaults",
+                describe_column_defaults(schema, relation),
+                true,
+            ),
+        ],
+        "v" => vec![
+            detail("Comments", describe_comments(schema, relation), false),
+            detail(
+                "View definition",
+                describe_view_definition(schema, relation),
+                true,
+            ),
+        ],
+        "m" => vec![
+            detail("Indexes", describe_indexes(schema, relation), false),
+            detail("Comments", describe_comments(schema, relation), false),
+        ],
+        "S" => vec![
+            detail(
+                "Sequence parameters",
+                describe_sequence_parameters(schema, relation),
+                true,
+            ),
+            detail(
+                "Current value",
+                describe_sequence_value(schema, relation),
+                false,
+            ),
+            detail("Comments", describe_comments(schema, relation), false),
+        ],
+        "i" | "I" => vec![
+            detail("Index", describe_index_info(schema, relation), false),
+            detail(
+                "Index definition",
+                describe_index_definition(schema, relation),
+                true,
+            ),
+        ],
+        "f" => vec![
+            detail(
+                "Foreign server",
+                describe_foreign_server(schema, relation),
+                true,
+            ),
+            detail("Comments", describe_comments(schema, relation), false),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +645,8 @@ mod tests {
         assert!(sql.contains("t.typname AS \"Result type\""));
         assert!(sql.contains("CASE p.prokind::text WHEN 'a' THEN 'agg'"));
         assert!(sql.ends_with("ORDER BY 1, 2;"));
+        assert!(list_functions(true).contains("p.prosrc AS \"Source\""));
+        assert!(list_functions(true).contains("p.proacl AS \"Access privileges\""));
     }
 
     #[test]
@@ -390,6 +656,12 @@ mod tests {
         assert!(list_privileges().contains("c.relacl AS \"Access privileges\""));
         assert!(list_comments().contains("FROM pg_catalog.pg_description d"));
         assert!(list_types(true).contains("t.typcategory AS \"Category\""));
+    }
+
+    #[test]
+    fn quoting_helpers_escape_delimiters() {
+        assert_eq!(quote_literal("it's"), "'it''s'");
+        assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
     }
 
     #[test]
@@ -445,6 +717,112 @@ mod tests {
         ));
         assert_eq!(catalog_query(&MetaCommand::Quit), None);
         assert_eq!(catalog_query(&MetaCommand::ConnectionInfo), None);
+    }
+
+    #[test]
+    fn describe_kind_is_golden() {
+        assert_eq!(
+            describe_kind(Some("public"), "t"),
+            "SELECT c.oid, c.relkind::text AS \"Kind\", n.nspname AS \"Schema\", \
+             c.relname AS \"Name\" FROM pg_catalog.pg_class c \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relname::text = 't' AND n.nspname::text = 'public' ORDER BY 1;"
+        );
+    }
+
+    #[test]
+    fn describe_indexes_is_golden() {
+        assert_eq!(
+            describe_indexes(None, "t"),
+            "SELECT i.relname AS \"Name\", idx.indisunique AS \"Unique\", \
+             idx.indisprimary AS \"Primary\" FROM pg_catalog.pg_index idx \
+             JOIN pg_catalog.pg_class i ON i.oid = idx.indexrelid \
+             JOIN pg_catalog.pg_class t ON t.oid = idx.indrelid \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE t.relname::text = 't' ORDER BY 1;"
+        );
+    }
+
+    #[test]
+    fn describe_constraints_and_triggers() {
+        let constraints = describe_constraints(Some("s"), "t");
+        assert!(constraints.contains("con.conname AS \"Name\""));
+        assert!(constraints.contains("con.contype::text AS \"Type\""));
+        assert!(constraints.contains("WHERE c.relname::text = 't' AND n.nspname::text = 's'"));
+        let triggers = describe_triggers(None, "t");
+        assert!(triggers.contains("t.tgname AS \"Name\""));
+        assert!(triggers.contains("p.proname AS \"Function\""));
+        assert!(triggers.contains("AND NOT t.tgisinternal"));
+    }
+
+    #[test]
+    fn describe_comments_and_defaults() {
+        let comments = describe_comments(None, "t");
+        assert!(comments.contains("d.description AS \"Description\""));
+        assert!(comments.contains("cls.relname::text = 'pg_class'"));
+        let defaults = describe_column_defaults(None, "t");
+        assert!(defaults.contains("d.adbin AS \"Default\""));
+        assert!(defaults.contains("FROM pg_catalog.pg_attrdef d"));
+    }
+
+    #[test]
+    fn sequence_sql_quotes_names() {
+        assert_eq!(
+            describe_sequence_value(Some("public"), "my seq"),
+            "SELECT last_value AS \"Last value\", is_called AS \"Is called\" \
+             FROM \"public\".\"my seq\";"
+        );
+        assert!(describe_sequence_parameters(None, "s").contains("pg_catalog.pg_sequence"));
+        assert_eq!(
+            describe_sequence_value(None, "s"),
+            "SELECT last_value AS \"Last value\", is_called AS \"Is called\" \
+             FROM \"public\".\"s\";"
+        );
+    }
+
+    #[test]
+    fn index_and_foreign_table_sql() {
+        let index = describe_index_info(None, "idx");
+        assert!(index.contains("idx.indisunique AS \"Unique\""));
+        assert!(index.contains("WHERE i.relname::text = 'idx'"));
+        assert!(describe_index_definition(None, "idx").contains("pg_get_indexdef"));
+        let foreign = describe_foreign_server(None, "ft");
+        assert!(foreign.contains("f.ftoptions AS \"Options\""));
+        assert!(foreign.contains("pg_catalog.pg_foreign_table f"));
+    }
+
+    #[test]
+    fn view_definition_sql() {
+        assert!(describe_view_definition(None, "v").contains("pg_get_viewdef"));
+    }
+
+    #[test]
+    fn describe_details_selects_sections_by_kind() {
+        let titles = |kind: &str| -> Vec<String> {
+            describe_details(kind, None, "t")
+                .into_iter()
+                .map(|query| query.title)
+                .collect()
+        };
+        assert_eq!(
+            titles("r"),
+            vec![
+                "Indexes",
+                "Constraints",
+                "Triggers",
+                "Comments",
+                "Column defaults"
+            ]
+        );
+        assert_eq!(titles("v"), vec!["Comments", "View definition"]);
+        assert_eq!(titles("m"), vec!["Indexes", "Comments"]);
+        assert_eq!(
+            titles("S"),
+            vec!["Sequence parameters", "Current value", "Comments"]
+        );
+        assert_eq!(titles("i"), vec!["Index", "Index definition"]);
+        assert_eq!(titles("f"), vec!["Foreign server", "Comments"]);
+        assert!(titles("c").is_empty());
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! The columnar table access method.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusty_mvcc::{
     Clog, CommandId, FreezeHorizon, HeapTupleHeader, Snapshot, TransactionId, TransactionStatus,
@@ -17,9 +18,11 @@ use crate::column::{
     self, ColumnKind, CompressionPolicy, ZoneMap, ZoneValue, check_count, put_u32, put_u64,
 };
 use crate::error::TableError;
+use crate::index::{IndexHandle, IndexMaintenance, IndexOperation};
 use crate::part::{
     self, ChunkDescriptor, MvccChunks, PART_VERSION, Part, PartFooter, PartStats, RowGroupDirectory,
 };
+use crate::part_codec::{NoEncryption, PartCodec};
 use crate::predicate::{Key, Predicate};
 use crate::rowmap::{RowIdMap, StableRowId};
 use crate::statistics::TableStatistics;
@@ -95,6 +98,8 @@ pub struct MvccScan<'a> {
     pub clog: &'a Clog,
     /// Transaction performing the scan, or [`TransactionId::INVALID`].
     pub current_xid: TransactionId,
+    /// Optional index-provided stable row ids.
+    pub candidates: Option<&'a [StableRowId]>,
 }
 
 impl<'a> MvccScan<'a> {
@@ -105,7 +110,15 @@ impl<'a> MvccScan<'a> {
             snapshot,
             clog,
             current_xid,
+            candidates: None,
         }
+    }
+
+    /// Restricts the scan to stable row ids supplied by an index.
+    #[must_use]
+    pub fn with_candidates(mut self, candidates: &'a [StableRowId]) -> Self {
+        self.candidates = Some(candidates);
+        self
     }
 }
 
@@ -700,6 +713,20 @@ impl RowStore {
         }
     }
 
+    fn stable_at(&self, index: u32) -> Option<StableRowId> {
+        self.rows
+            .get(index as usize)?
+            .as_ref()
+            .map(|stored| stored.stable)
+    }
+
+    fn row_at(&self, index: u32) -> Option<&Row> {
+        self.rows
+            .get(index as usize)?
+            .as_ref()
+            .map(|stored| &stored.version.row)
+    }
+
     fn mark_deleted(&mut self, index: u32, xmax: TransactionId, cid: CommandId) -> bool {
         match self.rows.get_mut(index as usize) {
             Some(Some(stored)) if !stored.version.xmax.is_valid() => {
@@ -743,6 +770,9 @@ pub struct ColumnarTable {
     parts: Vec<Part>,
     row_store: RowStore,
     row_id_map: RowIdMap,
+    indexes: IndexMaintenance,
+    pending_index: BTreeMap<u32, Vec<StableRowId>>,
+    codec: Arc<dyn PartCodec>,
     next_part_id: u64,
 }
 
@@ -768,12 +798,23 @@ impl ColumnarTable {
             parts: Vec::new(),
             row_store: RowStore::default(),
             row_id_map,
+            indexes: IndexMaintenance::new(),
+            pending_index: BTreeMap::new(),
+            codec: Arc::new(NoEncryption),
             next_part_id: 1,
         })
     }
 
     /// Opens an existing table directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TableError> {
+        Self::open_with_codec(path, Arc::new(NoEncryption))
+    }
+
+    /// Opens an existing table directory with a part codec.
+    pub fn open_with_codec(
+        path: impl AsRef<Path>,
+        codec: Arc<dyn PartCodec>,
+    ) -> Result<Self, TableError> {
         let path = path.as_ref().to_path_buf();
         let (column_count, options) = read_meta(&path)?;
         let mut parts = Vec::new();
@@ -787,7 +828,7 @@ impl ColumnarTable {
             let Some(id) = part_id_from_name(name) else {
                 continue;
             };
-            let part = Part::open(id, entry.path())?;
+            let part = Part::open_with_codec(id, entry.path(), Arc::clone(&codec))?;
             next_part_id = next_part_id.max(id + 1);
             parts.push(part);
         }
@@ -804,6 +845,9 @@ impl ColumnarTable {
             parts,
             row_store: RowStore::default(),
             row_id_map,
+            indexes: IndexMaintenance::new(),
+            pending_index: BTreeMap::new(),
+            codec,
             next_part_id,
         })
     }
@@ -824,6 +868,20 @@ impl ColumnarTable {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Installs the codec used for subsequent part writes.
+    ///
+    /// Existing parts are not re-encrypted; rewrite them with `reencode` after
+    /// changing the codec when they must use the new one.
+    pub fn set_part_codec(&mut self, codec: Arc<dyn PartCodec>) {
+        self.codec = codec;
+    }
+
+    /// The codec used for part I/O.
+    #[must_use]
+    pub fn part_codec(&self) -> &dyn PartCodec {
+        self.codec.as_ref()
     }
 
     /// Stored parts, ordered by id.
@@ -854,6 +912,102 @@ impl ColumnarTable {
     #[must_use]
     pub fn row_id_map(&self) -> &RowIdMap {
         &self.row_id_map
+    }
+
+    /// Registers a secondary index handle.
+    pub fn register_index(&mut self, handle: Box<dyn IndexHandle>) {
+        self.indexes.register(handle);
+    }
+
+    /// Number of registered index handles.
+    #[must_use]
+    pub fn index_count(&self) -> usize {
+        self.indexes.len()
+    }
+
+    fn record_index_change(
+        &mut self,
+        operation: IndexOperation,
+        xid: TransactionId,
+        stable: StableRowId,
+        old_row: Option<&Row>,
+        new_row: Option<&Row>,
+    ) -> Result<(), TableError> {
+        self.indexes.notify(
+            operation,
+            xid,
+            stable,
+            old_row.map(Vec::as_slice),
+            new_row.map(Vec::as_slice),
+        )?;
+        if matches!(
+            operation,
+            IndexOperation::Insert | IndexOperation::Update | IndexOperation::Delete
+        ) {
+            self.pending_index
+                .entry(xid.as_u32())
+                .or_default()
+                .push(stable);
+        }
+        Ok(())
+    }
+
+    fn finish_index_transaction(
+        &mut self,
+        xid: TransactionId,
+        committed: bool,
+    ) -> Result<(), TableError> {
+        let pending = self.pending_index.remove(&xid.as_u32()).unwrap_or_default();
+        let unique: BTreeSet<StableRowId> = pending.into_iter().collect();
+        for stable in unique {
+            self.indexes.notify(
+                if committed {
+                    IndexOperation::Commit
+                } else {
+                    IndexOperation::Abort
+                },
+                xid,
+                stable,
+                None,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Replays index entries from authoritative part and row-store state.
+    ///
+    /// Register handles first, then call this after a reopen or a crash. The
+    /// replay emits [`IndexOperation::Rebuild`] for every stored version.
+    pub fn rebuild_indexes(&mut self) -> Result<(), TableError> {
+        let mut events: Vec<(StableRowId, Row)> = Vec::new();
+        for part in &self.parts {
+            for (index, version) in read_part_versions(part, self.column_count)?
+                .into_iter()
+                .enumerate()
+            {
+                let physical = RowId {
+                    part: part.id(),
+                    row: index as u32,
+                };
+                if let Some(stable) = self.row_id_map.stable_for(physical) {
+                    events.push((stable, version.row));
+                }
+            }
+        }
+        for (_, stable, version) in self.row_store.versions() {
+            events.push((stable, version.row.clone()));
+        }
+        for (stable, row) in events {
+            self.indexes.notify(
+                IndexOperation::Rebuild,
+                TransactionId::INVALID,
+                stable,
+                None,
+                Some(&row),
+            )?;
+        }
+        Ok(())
     }
 
     fn persist_row_map(&self) -> Result<(), TableError> {
@@ -899,12 +1053,16 @@ impl ColumnarTable {
             return Ok(None);
         }
         let (data, footer) = self.build_part(versions, vacuum_horizon)?;
-        let blob = part::assemble_part(&data, &footer);
+        let blob = part::assemble_part_with_codec(&data, &footer, self.codec.as_ref())?;
         let id = self.next_part_id;
         self.next_part_id += 1;
         let path = self.part_path(id);
         part::write_part_bytes(&path, &blob)?;
-        Ok(Some(Part::open(id, &path)?))
+        Ok(Some(Part::open_with_codec(
+            id,
+            &path,
+            Arc::clone(&self.codec),
+        )?))
     }
 
     fn build_part(
@@ -977,6 +1135,9 @@ impl ColumnarTable {
             column_count: self.column_count as u32,
             total_rows: ordered.len() as u64,
             vacuum_horizon,
+            codec: 0,
+            key_id: 0,
+            nonce: [0; 12],
             row_groups,
             delete_vector,
             statistics: None,
@@ -1027,9 +1188,17 @@ impl ColumnarTable {
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
         let entries = self.collect_part_entries()?;
+        let mut removed = Vec::new();
         let kept: Vec<(StableRowId, RowVersion)> = entries
             .into_iter()
-            .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
+            .filter(|(stable, version)| {
+                if version.xmax == TransactionId::FROZEN {
+                    removed.push(*stable);
+                    false
+                } else {
+                    true
+                }
+            })
             .collect();
         for part in &self.parts {
             std::fs::remove_file(part.path())?;
@@ -1037,6 +1206,15 @@ impl ColumnarTable {
         self.parts.clear();
         self.write_entries(kept.clone(), 0)?;
         self.retain_stable(&kept)?;
+        for stable in removed {
+            self.indexes.notify(
+                IndexOperation::Vacuum,
+                TransactionId::INVALID,
+                stable,
+                None,
+                None,
+            )?;
+        }
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
         let parts_after = self.parts.len() as u64;
@@ -1075,9 +1253,17 @@ impl ColumnarTable {
         let bytes_before: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_before: u64 = self.parts.iter().map(Part::row_count).sum();
         let entries = self.collect_part_entries()?;
+        let mut removed = Vec::new();
         let kept: Vec<(StableRowId, RowVersion)> = entries
             .into_iter()
-            .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
+            .filter(|(stable, version)| {
+                if version.xmax == TransactionId::FROZEN {
+                    removed.push(*stable);
+                    false
+                } else {
+                    true
+                }
+            })
             .collect();
         for part in &self.parts {
             std::fs::remove_file(part.path())?;
@@ -1087,6 +1273,15 @@ impl ColumnarTable {
         write_meta(&self.path, self.column_count, &self.options)?;
         self.write_entries(kept.clone(), 0)?;
         self.retain_stable(&kept)?;
+        for stable in removed {
+            self.indexes.notify(
+                IndexOperation::Vacuum,
+                TransactionId::INVALID,
+                stable,
+                None,
+                None,
+            )?;
+        }
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
         let parts_after = self.parts.len() as u64;
@@ -1273,7 +1468,7 @@ impl ColumnarTable {
         Ok(entries)
     }
 
-    fn write_entries(
+    pub(crate) fn write_entries(
         &mut self,
         mut entries: Vec<(StableRowId, RowVersion)>,
         horizon: u32,
@@ -1463,6 +1658,20 @@ impl ColumnarTable {
                             xmax = TransactionId::from_u32(delete_xmax);
                         }
                     }
+                    if let Some(candidates) = context.candidates {
+                        let physical = RowId {
+                            part: part.id(),
+                            row: global_row as u32,
+                        };
+                        if !self
+                            .row_id_map
+                            .stable_for(physical)
+                            .is_some_and(|stable| candidates.contains(&stable))
+                        {
+                            stats.rows_filtered += 1;
+                            continue;
+                        }
+                    }
                     let version = RowVersion::new(
                         Vec::new(),
                         TransactionId::from_u32(xmin[row_index]),
@@ -1510,7 +1719,13 @@ impl ColumnarTable {
             }
         }
 
-        for (index, _, version) in self.row_store.versions() {
+        for (index, stable, version) in self.row_store.versions() {
+            if let Some(candidates) = context.candidates {
+                if !candidates.contains(&stable) {
+                    stats.rows_filtered += 1;
+                    continue;
+                }
+            }
             if !version_visible(version, context) {
                 stats.rows_filtered += 1;
                 continue;
@@ -1603,13 +1818,13 @@ impl ColumnarTable {
     /// Records `xid` as committed in the commit log.
     pub fn commit(&mut self, xid: TransactionId, clog: &mut Clog) -> Result<(), TableError> {
         clog.set_status(xid, TransactionStatus::Committed)?;
-        Ok(())
+        self.finish_index_transaction(xid, true)
     }
 
     /// Records `xid` as aborted in the commit log.
     pub fn abort(&mut self, xid: TransactionId, clog: &mut Clog) -> Result<(), TableError> {
         clog.set_status(xid, TransactionStatus::Aborted)?;
-        Ok(())
+        self.finish_index_transaction(xid, false)
     }
 
     /// Reclaims versions that are dead below `horizon`.
@@ -1638,6 +1853,7 @@ impl ColumnarTable {
             bytes_before,
             ..MvccVacuumStats::default()
         };
+        let mut removed_stable = Vec::new();
 
         for slot in &mut self.row_store.rows {
             let Some(stored) = slot else {
@@ -1647,6 +1863,7 @@ impl ColumnarTable {
                 let stable = stored.stable;
                 *slot = None;
                 self.row_id_map.remove(stable);
+                removed_stable.push(stable);
                 stats.rows_removed += 1;
                 continue;
             }
@@ -1678,10 +1895,12 @@ impl ColumnarTable {
                 statuses.transaction_status(version.xmin)
             };
             if xmin_status == TransactionStatus::Aborted {
+                removed_stable.push(stable);
                 stats.rows_removed += 1;
                 continue;
             }
             if version.xmax == TransactionId::FROZEN {
+                removed_stable.push(stable);
                 stats.rows_removed += 1;
                 continue;
             }
@@ -1693,6 +1912,7 @@ impl ColumnarTable {
                     }
                     TransactionStatus::Committed => {
                         if version.xmax == horizon || version.xmax.is_older_than(horizon) {
+                            removed_stable.push(stable);
                             stats.rows_removed += 1;
                             continue;
                         }
@@ -1715,6 +1935,15 @@ impl ColumnarTable {
         self.parts.clear();
         self.write_entries(kept.clone(), horizon.as_u32())?;
         self.retain_stable(&kept)?;
+        for stable in removed_stable {
+            self.indexes.notify(
+                IndexOperation::Vacuum,
+                TransactionId::INVALID,
+                stable,
+                None,
+                None,
+            )?;
+        }
         let new_delete_entries: u64 = self
             .parts
             .iter()
@@ -1745,7 +1974,85 @@ impl ColumnarTable {
             .iter()
             .map(|row| RowVersion::new(row.clone(), xid, TransactionId::INVALID, cid))
             .collect();
-        self.append_row_store(&versions)
+        let ids = self.append_row_store(&versions)?;
+        let events: Vec<(StableRowId, Row)> = ids
+            .iter()
+            .zip(rows.iter())
+            .filter_map(|(id, row)| {
+                self.row_id_map
+                    .stable_for(*id)
+                    .map(|stable| (stable, row.clone()))
+            })
+            .collect();
+        for (stable, row) in events {
+            self.record_index_change(IndexOperation::Insert, xid, stable, None, Some(&row))?;
+        }
+        Ok(ids)
+    }
+
+    fn mark_deleted_mvcc(
+        &mut self,
+        xid: TransactionId,
+        cid: CommandId,
+        ids: &[RowId],
+    ) -> Result<Vec<(RowId, StableRowId, Row)>, TableError> {
+        let mut affected = Vec::new();
+        let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            if id.is_row_store() {
+                if self.row_store.mark_deleted(id.row, xid, cid) {
+                    if let (Some(stable), Some(row)) = (
+                        self.row_store.stable_at(id.row),
+                        self.row_store.row_at(id.row),
+                    ) {
+                        affected.push((*id, stable, row.clone()));
+                    }
+                }
+            } else {
+                per_part.entry(id.part).or_default().push(id.row);
+            }
+        }
+        for (part_id, rows) in per_part {
+            let index = self
+                .parts
+                .iter()
+                .position(|part| part.id() == part_id)
+                .ok_or_else(|| TableError::NotFound(format!("part {part_id}")))?;
+            let versions = read_part_versions(&self.parts[index], self.column_count)?;
+            let old: Vec<(u32, Row)> = rows
+                .iter()
+                .map(|&row| {
+                    let version = versions.get(row as usize).ok_or_else(|| {
+                        TableError::NotFound(format!("row {row} in part {part_id}"))
+                    })?;
+                    Ok((row, version.row.clone()))
+                })
+                .collect::<Result<_, TableError>>()?;
+            let mut marked = Vec::with_capacity(old.len());
+            {
+                let part = &mut self.parts[index];
+                let total = part.row_count() as usize;
+                let delete_vector = &mut part.footer_mut().delete_vector;
+                for &(row, _) in &old {
+                    let row = row as usize;
+                    if row >= total {
+                        return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
+                    }
+                    marked.push(delete_vector.mark(row, xid.as_u32()));
+                }
+            }
+            self.parts[index].rewrite_footer()?;
+            for ((row, old_row), newly) in old.into_iter().zip(marked) {
+                if !newly {
+                    continue;
+                }
+                let physical = RowId { part: part_id, row };
+                if let Some(stable) = self.row_id_map.stable_for(physical) {
+                    affected.push((physical, stable, old_row));
+                }
+            }
+        }
+        Ok(affected)
     }
 
     /// Marks versions deleted by `xid`, keeping their position for visibility.
@@ -1758,40 +2065,11 @@ impl ColumnarTable {
         if !xid.is_normal() {
             return Err(TableError::invalid_row("delete requires a normal xid"));
         }
-        let mut deleted = 0;
-        let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-        for id in ids {
-            if id.is_row_store() {
-                if self.row_store.mark_deleted(id.row, xid, cid) {
-                    deleted += 1;
-                }
-            } else {
-                per_part.entry(id.part).or_default().push(id.row);
-            }
+        let affected = self.mark_deleted_mvcc(xid, cid, ids)?;
+        for (_, stable, row) in &affected {
+            self.record_index_change(IndexOperation::Delete, xid, *stable, Some(row), None)?;
         }
-        for (part_id, rows) in per_part {
-            let index = self
-                .parts
-                .iter()
-                .position(|part| part.id() == part_id)
-                .ok_or_else(|| TableError::NotFound(format!("part {part_id}")))?;
-            {
-                let part = &mut self.parts[index];
-                let total = part.row_count() as usize;
-                let delete_vector = &mut part.footer_mut().delete_vector;
-                for row in rows {
-                    let row = row as usize;
-                    if row >= total {
-                        return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
-                    }
-                    if delete_vector.mark(row, xid.as_u32()) {
-                        deleted += 1;
-                    }
-                }
-            }
-            self.parts[index].rewrite_footer()?;
-        }
-        Ok(deleted)
+        Ok(affected.len())
     }
 
     /// Marks the old version deleted and inserts the new version for each
@@ -1806,9 +2084,30 @@ impl ColumnarTable {
             self.validate_row(row)?;
         }
         let ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
-        self.delete_mvcc(xid, cid, &ids)?;
-        let rows: Vec<Row> = updates.iter().map(|(_, row)| row.clone()).collect();
-        self.insert_mvcc(xid, cid, &rows)?;
+        let affected = self.mark_deleted_mvcc(xid, cid, &ids)?;
+        let old: BTreeMap<RowId, (StableRowId, Row)> = affected
+            .into_iter()
+            .map(|(id, stable, row)| (id, (stable, row)))
+            .collect();
+        let versions: Vec<RowVersion> = updates
+            .iter()
+            .map(|(_, row)| RowVersion::new(row.clone(), xid, TransactionId::INVALID, cid))
+            .collect();
+        let new_ids = self.append_row_store(&versions)?;
+        for ((id, new_row), new_id) in updates.iter().zip(new_ids) {
+            if let Some((old_stable, old_row)) = old.get(id) {
+                self.record_index_change(
+                    IndexOperation::Update,
+                    xid,
+                    *old_stable,
+                    Some(old_row),
+                    Some(new_row),
+                )?;
+            }
+            if let Some(stable) = self.row_id_map.stable_for(new_id) {
+                self.record_index_change(IndexOperation::Insert, xid, stable, None, Some(new_row))?;
+            }
+        }
         Ok(updates.len())
     }
 }
@@ -2103,9 +2402,17 @@ impl TableAm for ColumnarTable {
         let mut removed = 0;
         if needs_rewrite {
             let entries = self.collect_part_entries()?;
+            let mut removed_stable = Vec::new();
             let kept: Vec<(StableRowId, RowVersion)> = entries
                 .iter()
-                .filter(|(_, version)| version.xmax != TransactionId::FROZEN)
+                .filter(|(stable, version)| {
+                    if version.xmax == TransactionId::FROZEN {
+                        removed_stable.push(*stable);
+                        false
+                    } else {
+                        true
+                    }
+                })
                 .cloned()
                 .collect();
             removed = (entries.len() - kept.len()) as u64;
@@ -2115,6 +2422,15 @@ impl TableAm for ColumnarTable {
             self.parts.clear();
             self.write_entries(kept.clone(), 0)?;
             self.retain_stable(&kept)?;
+            for stable in removed_stable {
+                self.indexes.notify(
+                    IndexOperation::Vacuum,
+                    TransactionId::INVALID,
+                    stable,
+                    None,
+                    None,
+                )?;
+            }
             rewritten = parts_before;
         }
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
@@ -2426,7 +2742,7 @@ fn compare_sort_value(left: &Datum, right: &Datum, key: &SortKey) -> Ordering {
     }
 }
 
-fn compare_rows(left: &Row, right: &Row, keys: &[SortKey]) -> Ordering {
+pub(crate) fn compare_rows(left: &Row, right: &Row, keys: &[SortKey]) -> Ordering {
     for key in keys {
         let ordering = match (left.get(key.column), right.get(key.column)) {
             (Some(left), Some(right)) => compare_sort_value(left, right, key),
@@ -2515,62 +2831,81 @@ fn read_part_versions(part: &Part, column_count: usize) -> Result<Vec<RowVersion
     let mut versions = Vec::new();
     let mut row_base = 0u64;
     for group in &footer.row_groups {
-        let row_count = group.row_count as usize;
-        let mut decoded = Vec::with_capacity(column_count);
-        for chunk in &group.chunks {
-            decoded.push(column::decode_chunk(
-                column::ChunkMeta {
-                    column: chunk.column as usize,
-                    kind: chunk.kind,
-                    recipe: chunk.recipe,
-                    block_lz4: chunk.lz4,
-                    null_count: chunk.null_count as usize,
-                    row_count,
-                    payload: chunk_bytes(&blob, chunk)?,
-                },
-                None,
-                &[],
-            )?);
-        }
-        let mvcc = group
-            .mvcc
-            .as_ref()
-            .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
-        let xmin = decode_meta(&blob, &mvcc.xmin, row_count)?;
-        let xmax = decode_meta(&blob, &mvcc.xmax, row_count)?;
-        let cid = decode_meta(&blob, &mvcc.cid, row_count)?;
-        for row_index in 0..row_count {
-            let mut row = Vec::with_capacity(column_count);
-            for values in &decoded {
-                row.push(
-                    values[row_index]
-                        .clone()
-                        .ok_or_else(|| TableError::corrupt("missing column value"))?,
-                );
-            }
-            let global = row_base + row_index as u64;
-            let mut xmax = TransactionId::from_u32(xmax[row_index]);
-            if let Some(delete_xmax) = footer.delete_vector.xmax(global as usize) {
-                if xmax.is_valid() && xmax.as_u32() != delete_xmax {
-                    return Err(TableError::corrupt(
-                        "delete vector xmax disagrees with row metadata",
-                    ));
-                }
-                if !xmax.is_valid() {
-                    xmax = TransactionId::from_u32(delete_xmax);
-                }
-            }
-            versions.push(RowVersion::new(
-                row,
-                TransactionId::from_u32(xmin[row_index]),
-                xmax,
-                CommandId::from_u32(cid[row_index]),
-            ));
-            if versions.len() > crate::MAX_VALUES {
-                return Err(TableError::corrupt("too many row versions"));
-            }
+        versions.extend(read_group_versions(
+            part,
+            &blob,
+            group,
+            row_base,
+            column_count,
+        )?);
+        if versions.len() > crate::MAX_VALUES {
+            return Err(TableError::corrupt("too many row versions"));
         }
         row_base += group.row_count;
+    }
+    Ok(versions)
+}
+
+pub(crate) fn read_group_versions(
+    part: &Part,
+    blob: &[u8],
+    group: &RowGroupDirectory,
+    row_base: u64,
+    column_count: usize,
+) -> Result<Vec<RowVersion>, TableError> {
+    let footer = part.footer();
+    let row_count = group.row_count as usize;
+    let mut decoded = Vec::with_capacity(column_count);
+    for chunk in &group.chunks {
+        decoded.push(column::decode_chunk(
+            column::ChunkMeta {
+                column: chunk.column as usize,
+                kind: chunk.kind,
+                recipe: chunk.recipe,
+                block_lz4: chunk.lz4,
+                null_count: chunk.null_count as usize,
+                row_count,
+                payload: chunk_bytes(blob, chunk)?,
+            },
+            None,
+            &[],
+        )?);
+    }
+    let mvcc = group
+        .mvcc
+        .as_ref()
+        .ok_or_else(|| TableError::corrupt("row group has no MVCC metadata"))?;
+    let xmin = decode_meta(blob, &mvcc.xmin, row_count)?;
+    let xmax = decode_meta(blob, &mvcc.xmax, row_count)?;
+    let cid = decode_meta(blob, &mvcc.cid, row_count)?;
+    let mut versions = Vec::with_capacity(row_count);
+    for row_index in 0..row_count {
+        let mut row = Vec::with_capacity(column_count);
+        for values in &decoded {
+            row.push(
+                values[row_index]
+                    .clone()
+                    .ok_or_else(|| TableError::corrupt("missing column value"))?,
+            );
+        }
+        let global = row_base + row_index as u64;
+        let mut xmax = TransactionId::from_u32(xmax[row_index]);
+        if let Some(delete_xmax) = footer.delete_vector.xmax(global as usize) {
+            if xmax.is_valid() && xmax.as_u32() != delete_xmax {
+                return Err(TableError::corrupt(
+                    "delete vector xmax disagrees with row metadata",
+                ));
+            }
+            if !xmax.is_valid() {
+                xmax = TransactionId::from_u32(delete_xmax);
+            }
+        }
+        versions.push(RowVersion::new(
+            row,
+            TransactionId::from_u32(xmin[row_index]),
+            xmax,
+            CommandId::from_u32(cid[row_index]),
+        ));
     }
     Ok(versions)
 }

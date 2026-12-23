@@ -463,6 +463,8 @@ pub(crate) enum DiagnosticItem {
     ResultOid,
     /// `PG_ROUTINE_OID`.
     PgRoutineOid,
+    /// `PG_NODE_OID`.
+    PgNodeOid,
     /// `RETURNED_SQLSTATE`.
     ReturnedSqlstate,
     /// `COLUMN_NAME`.

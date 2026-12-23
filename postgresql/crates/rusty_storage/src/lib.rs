@@ -26,6 +26,7 @@ pub mod async_io;
 pub mod bench;
 pub mod buffer;
 pub mod checksum;
+pub mod disk;
 pub mod error;
 pub mod failpoint;
 pub mod fork;
@@ -42,6 +43,9 @@ pub use buffer::{
     PrefetchPolicy, PrefetchStats, USAGE_MAX, mbind_region,
 };
 pub use checksum::{crc32c, page_checksum, page_checksum16, verify_page_checksum};
+pub use disk::{
+    Disk, DiskEvent, DiskOp, DiskWhen, FailpointCallback, Fault, FaultyDisk, FileDisk, MemoryDisk,
+};
 pub use error::StorageError;
 pub use failpoint::{CrashFailpoint, Failpoint, FailpointKind};
 pub use fork::{FreeSpaceMap, MAX_FORK_BLOCKS, VisibilityMap, fsm_path, vm_path};
@@ -57,6 +61,8 @@ pub use smgr::{
 };
 pub use wal::{WalSink, WalWriterHandle, decode_full_page_image, encode_full_page_image};
 
+#[cfg(test)]
+mod crash_matrix;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]

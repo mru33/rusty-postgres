@@ -32,6 +32,10 @@ use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId};
 use rusty_storage::{ItemId, LP_DEAD, PAGE_SIZE};
 use rusty_types::Datum;
 
+use crate::change_log::{
+    CHANGE_LOG_SUFFIX, Change, ChangeLog, ChangeLogStats, ChangeSource, DEFAULT_CHANGE_LOG_BUDGET,
+    MemoryChangeSource,
+};
 use crate::driver::truncate_relation;
 use crate::error::VacuumError;
 use crate::index_vacuum::{IndexTid, heap_tid, index_tid};
@@ -277,20 +281,23 @@ pub fn recover_relation_swap(path: &Path) -> Result<SwapRecovery, VacuumError> {
     Ok(outcome)
 }
 
-/// The online rewrite: build the shadow without blocking writers, then
-/// reconcile and swap under a short exclusive lock.
+/// The online rewrite: capture concurrent changes while building a shadow,
+/// then apply the log and swap under a short exclusive lock.
 #[derive(Debug)]
 pub struct OnlineRewrite {
     path: PathBuf,
     shadow: PathBuf,
+    log: ChangeLog,
     copied: BTreeMap<IndexTid, IndexTid>,
+    copied_done: bool,
     finished: bool,
 }
 
 impl OnlineRewrite {
-    /// Builds the initial shadow copy of the rows visible to `snapshot`.
+    /// Starts an online rewrite with the default change-log budget.
     ///
-    /// Writers are not blocked while the copy runs.
+    /// Creates the change log and the shadow relation, then runs the initial
+    /// [`copy_visible`](Self::copy_visible) pass.
     ///
     /// # Errors
     ///
@@ -301,16 +308,37 @@ impl OnlineRewrite {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<Self, VacuumError> {
+        Self::begin_with_budget(path, snapshot, clog, current_xid, DEFAULT_CHANGE_LOG_BUDGET)
+    }
+
+    /// Starts an online rewrite with an explicit change-log memory budget.
+    ///
+    /// A budget of zero means unlimited.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the relation cannot be read or written.
+    pub fn begin_with_budget(
+        path: impl AsRef<Path>,
+        snapshot: &Snapshot,
+        clog: &Clog,
+        current_xid: TransactionId,
+        log_budget: usize,
+    ) -> Result<Self, VacuumError> {
         let path = path.as_ref().to_path_buf();
         let shadow = shadow_path(&path);
         remove_forks(&shadow)?;
+        let mut log = ChangeLog::new(change_log_path(&path), log_budget);
+        log.discard()?;
         let mut online = Self {
             path,
             shadow,
+            log,
             copied: BTreeMap::new(),
+            copied_done: false,
             finished: false,
         };
-        online.build(snapshot, clog, current_xid)?;
+        online.copy_visible(snapshot, clog, current_xid)?;
         Ok(online)
     }
 
@@ -320,18 +348,41 @@ impl OnlineRewrite {
         &self.shadow
     }
 
+    /// Returns the change-log path.
+    #[must_use]
+    pub fn change_log_path(&self) -> &Path {
+        self.log.path()
+    }
+
+    /// Returns the change-log counters.
+    #[must_use]
+    pub fn log_stats(&self) -> ChangeLogStats {
+        self.log.stats()
+    }
+
     /// Returns how many rows are currently represented in the shadow.
     #[must_use]
     pub fn rows_copied(&self) -> usize {
         self.copied.len()
     }
 
-    fn build(
+    /// Copies every row visible to `snapshot` into the shadow.
+    ///
+    /// The pass runs at most once; later calls return zero. Writers are not
+    /// blocked while it runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the relation cannot be read or written.
+    pub fn copy_visible(
         &mut self,
         snapshot: &Snapshot,
         clog: &Clog,
         current_xid: TransactionId,
-    ) -> Result<(), VacuumError> {
+    ) -> Result<u64, VacuumError> {
+        if self.copied_done {
+            return Ok(0);
+        }
         let source = HeapTable::open(&self.path)?;
         let rows = source.scan(snapshot, clog, current_xid)?;
         drop(source);
@@ -341,20 +392,59 @@ impl OnlineRewrite {
             self.copied.insert(index_tid(row.tid), index_tid(new_tid));
         }
         target.flush()?;
-        Ok(())
+        self.copied_done = true;
+        Ok(u64::try_from(self.copied.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Moves captured changes from `source` into the change log.
+    ///
+    /// Returns how many changes were captured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the source cannot be drained or the log
+    /// cannot be written.
+    pub fn capture(&mut self, source: &mut dyn ChangeSource) -> Result<u64, VacuumError> {
+        let changes = source.drain_changes()?;
+        let count = u64::try_from(changes.len()).unwrap_or(u64::MAX);
+        for change in changes {
+            self.log.append(change)?;
+        }
+        Ok(count)
+    }
+
+    /// Captures and applies changes until the source is drained twice in a
+    /// row.
+    ///
+    /// Returns how many logged changes were applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the source or the shadow fails.
+    pub fn catch_up(&mut self, source: &mut dyn ChangeSource) -> Result<u64, VacuumError> {
+        let mut applied = 0;
+        let mut empty_rounds = 0;
+        while empty_rounds < 2 {
+            if self.capture(source)? == 0 {
+                empty_rounds += 1;
+            } else {
+                empty_rounds = 0;
+            }
+            applied += self.apply_log()?;
+        }
+        Ok(applied)
     }
 
     /// Reconciles the shadow against a fresh scan of the source.
     ///
-    /// Rows that disappeared are removed from the shadow and newly visible
-    /// rows are inserted. Returns the number of changes. The caller must hold
-    /// the exclusive lock for the duration, because the source is assumed
-    /// quiescent between this scan and the swap.
+    /// This is the safety net for changes that were not captured, and is used
+    /// by the compatibility [`commit`](Self::commit) path. The caller must hold
+    /// the exclusive lock for the duration.
     ///
     /// # Errors
     ///
     /// Returns [`VacuumError`] when either relation cannot be read or written.
-    pub fn catch_up(
+    pub fn reconcile(
         &mut self,
         snapshot: &Snapshot,
         clog: &Clog,
@@ -393,12 +483,50 @@ impl OnlineRewrite {
         Ok(changes)
     }
 
-    /// Reconciles and swaps the shadow into place.
+    /// Short lock window: applies the remaining logged changes, swaps the
+    /// files atomically and drops the change log.
     ///
     /// **Lock window:** from the first statement of this method until it
-    /// returns, no writer may modify the relation. The method re-scans the
-    /// source, applies the differences to the shadow, swaps the files and
-    /// syncs the directory.
+    /// returns, no writer may modify the relation. The caller must have
+    /// stopped producing changes before calling it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the log or the swap fails, or when the
+    /// rewrite already finished.
+    pub fn final_sync(
+        &mut self,
+        source: &mut dyn ChangeSource,
+    ) -> Result<RewriteOutcome, VacuumError> {
+        if self.finished {
+            return Err(VacuumError::Config(
+                "online rewrite is already finished".into(),
+            ));
+        }
+        let changes = source.drain_changes()?;
+        for change in changes {
+            self.log.append(change)?;
+        }
+        self.apply_log()?;
+        cleanup_shadow(&self.shadow)?;
+        let old_bytes = relation_bytes(&self.path);
+        let new_bytes = relation_bytes(&self.shadow);
+        let rows_copied = u64::try_from(self.copied.len()).unwrap_or(u64::MAX);
+        swap_relation_files(&self.path, &self.shadow)?;
+        self.log.discard()?;
+        self.finished = true;
+        Ok(RewriteOutcome {
+            rows_copied,
+            old_bytes,
+            new_bytes,
+            bytes_reclaimed: old_bytes.saturating_sub(new_bytes),
+        })
+    }
+
+    /// Reconciles and swaps the shadow into place.
+    ///
+    /// This is the compatibility path for callers without a change source: it
+    /// re-scans the source under the lock before the swap.
     ///
     /// # Errors
     ///
@@ -409,38 +537,120 @@ impl OnlineRewrite {
         clog: &Clog,
         current_xid: TransactionId,
     ) -> Result<RewriteOutcome, VacuumError> {
-        self.catch_up(snapshot, clog, current_xid)?;
-        let old_bytes = relation_bytes(&self.path);
-        let new_bytes = relation_bytes(&self.shadow);
-        let rows_copied = self.copied.len() as u64;
-        swap_relation_files(&self.path, &self.shadow)?;
-        self.finished = true;
-        Ok(RewriteOutcome {
-            rows_copied,
-            old_bytes,
-            new_bytes,
-            bytes_reclaimed: old_bytes.saturating_sub(new_bytes),
-        })
+        self.reconcile(snapshot, clog, current_xid)?;
+        let mut empty = MemoryChangeSource::default();
+        self.final_sync(&mut empty)
     }
 
-    /// Discards the shadow and keeps the original relation.
+    /// Catches up from `source` and then runs the final sync.
     ///
     /// # Errors
     ///
-    /// Returns [`VacuumError`] when the shadow files cannot be removed.
+    /// Returns [`VacuumError`] when the source, the shadow or the swap fails.
+    pub fn commit_with_source(
+        mut self,
+        source: &mut dyn ChangeSource,
+    ) -> Result<RewriteOutcome, VacuumError> {
+        self.catch_up(source)?;
+        self.final_sync(source)
+    }
+
+    /// Discards the shadow and the change log, keeping the original relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VacuumError`] when the shadow or log files cannot be removed.
     pub fn abort(mut self) -> Result<(), VacuumError> {
+        self.log.discard()?;
         remove_forks(&self.shadow)?;
         self.finished = true;
         Ok(())
+    }
+
+    fn apply_log(&mut self) -> Result<u64, VacuumError> {
+        let changes = self.log.drain_all()?;
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let applied = u64::try_from(changes.len()).unwrap_or(u64::MAX);
+        let mut final_rows: BTreeMap<IndexTid, (HeapTupleHeader, Vec<Datum>)> = BTreeMap::new();
+        let mut touched: BTreeSet<IndexTid> = BTreeSet::new();
+        for change in changes {
+            match change {
+                Change::Insert {
+                    tid,
+                    header,
+                    values,
+                } => {
+                    touched.insert(tid);
+                    final_rows.insert(tid, (header, values));
+                }
+                Change::Update {
+                    old_tid,
+                    new_tid,
+                    header,
+                    values,
+                } => {
+                    touched.insert(old_tid);
+                    touched.insert(new_tid);
+                    final_rows.remove(&old_tid);
+                    final_rows.insert(new_tid, (header, values));
+                }
+                Change::Delete { tid } => {
+                    touched.insert(tid);
+                    final_rows.remove(&tid);
+                }
+            }
+        }
+        let mut removals = Vec::new();
+        for tid in &touched {
+            if let Some(shadow_tid) = self.copied.remove(tid) {
+                removals.push(shadow_tid);
+            }
+        }
+        for shadow_tid in removals {
+            remove_shadow_tuple(&self.shadow, shadow_tid)?;
+        }
+        let target = HeapTable::open(&self.shadow)?;
+        for (tid, (header, values)) in final_rows {
+            let new_tid = target.insert(rewrite_header(&header), &values)?;
+            self.copied.insert(tid, index_tid(new_tid));
+        }
+        target.flush()?;
+        Ok(applied)
     }
 }
 
 impl Drop for OnlineRewrite {
     fn drop(&mut self) {
         if !self.finished {
+            let _ = self.log.discard();
             let _ = remove_forks(&self.shadow);
         }
     }
+}
+
+/// Resolves an interrupted online rewrite after a crash.
+///
+/// A pending swap is finished or rolled back by
+/// [`recover_relation_swap`]; afterwards the shadow and change log are always
+/// removed, so a reopen never leaves both a shadow and a live relation behind.
+///
+/// # Errors
+///
+/// Returns [`VacuumError`] when the swap journal or the leftover files cannot
+/// be read or removed.
+pub fn recover_online_rewrite(path: &Path) -> Result<SwapRecovery, VacuumError> {
+    let shadow = shadow_path(path);
+    let log = change_log_path(path);
+    let recovery = recover_relation_swap(path)?;
+    remove_forks(&shadow)?;
+    match std::fs::remove_file(&log) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(recovery)
 }
 
 /// One visible row of a relation, keyed by its tuple identifier.
@@ -594,17 +804,42 @@ fn remove_shadow_tuple(shadow: &Path, tid: IndexTid) -> Result<(), VacuumError> 
         Err(_) => return Ok(()),
     };
     let id = page.item_id(index)?;
-    if id.is_unused() {
+    if id.is_unused() || id.flags() == LP_DEAD {
         return Ok(());
     }
+    // Keep the line pointer in place: later log entries refer to shadow TIDs
+    // recorded earlier, so the page must not be renumbered until the final
+    // cleanup.
     let marker = ItemId::encode(id.offset(), id.length(), LP_DEAD)?;
     set_item_id(&mut page, index, marker)?;
-    prune_page(&mut page, |_| Ok(false))?;
-    let free = u16::try_from(page.free_space()).unwrap_or(u16::MAX);
     store.write(block, &page)?;
-    drop(store);
+    Ok(())
+}
+
+fn cleanup_shadow(shadow: &Path) -> Result<(), VacuumError> {
+    let store = PageStore::open(shadow)?;
+    let blocks = u32::try_from(store.nblocks()?)
+        .map_err(|_| VacuumError::Config("shadow relation is too large".into()))?;
     let mut fsm = FreeSpaceMap::open_or_create(fork_path(shadow, FSM_FORK_SUFFIX), blocks)?;
-    fsm.set(block, free);
+    let mut last_nonempty = None;
+    for block in 0..blocks {
+        let mut page = store.read(block)?;
+        page.validate()?;
+        prune_page(&mut page, |_| Ok(false))?;
+        if page.item_count() > 0 {
+            last_nonempty = Some(block);
+        }
+        store.write(block, &page)?;
+        fsm.set(block, u16::try_from(page.free_space()).unwrap_or(u16::MAX));
+    }
+    drop(store);
+    let keep = last_nonempty.map_or(0, |block| block + 1);
+    if keep < blocks {
+        truncate_relation(shadow, keep)?;
+        for block in keep..blocks {
+            fsm.remove(block);
+        }
+    }
     fsm.flush()?;
     Ok(())
 }
@@ -675,6 +910,10 @@ pub(crate) fn swap_files_with_crash(
 
 fn shadow_path(path: &Path) -> PathBuf {
     fork_path(path, SHADOW_SUFFIX)
+}
+
+fn change_log_path(path: &Path) -> PathBuf {
+    fork_path(path, CHANGE_LOG_SUFFIX)
 }
 
 fn backup_path(path: &Path) -> PathBuf {

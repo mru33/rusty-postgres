@@ -84,6 +84,30 @@ pub struct SpecResult {
     pub passed: bool,
     /// Diff or error text for failures.
     pub detail: String,
+    /// Whether a permutation exceeded its deadline.
+    pub timed_out: bool,
+    /// Wall-clock time spent on this spec.
+    pub duration: Duration,
+}
+
+impl SpecResult {
+    fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.to_string(),
+            passed,
+            detail: detail.into(),
+            timed_out: false,
+            duration: Duration::ZERO,
+        }
+    }
+
+    fn failed(name: &str, detail: impl Into<String>) -> Self {
+        Self::new(name, false, detail)
+    }
+
+    fn passed(name: &str) -> Self {
+        Self::new(name, true, String::new())
+    }
 }
 
 /// Aggregate counts.
@@ -169,7 +193,10 @@ pub fn run_isolation(config: &IsolationConfig) -> io::Result<IsolationReport> {
         .flat_map(|group| group.tests.iter().cloned())
         .collect();
     let results = parallel_map(&tests, config.max_connections, |name| {
-        run_spec(name, config)
+        let started = Instant::now();
+        let mut result = run_spec(name, config);
+        result.duration = started.elapsed();
+        result
     });
     Ok(IsolationReport::new(results))
 }
@@ -179,21 +206,19 @@ fn run_spec(name: &str, config: &IsolationConfig) -> SpecResult {
     let text = match fs::read_to_string(&spec_path) {
         Ok(text) => text,
         Err(error) => {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: format!("cannot read {}: {error}", spec_path.display()),
-            };
+            return SpecResult::failed(
+                name,
+                format!("cannot read {}: {error}", spec_path.display()),
+            );
         }
     };
     let spec = match parse_spec(&text) {
         Ok(spec) => spec,
         Err(error) => {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: format!("cannot parse {}: {error}", spec_path.display()),
-            };
+            return SpecResult::failed(
+                name,
+                format!("cannot parse {}: {error}", spec_path.display()),
+            );
         }
     };
 
@@ -216,67 +241,60 @@ fn run_spec(name: &str, config: &IsolationConfig) -> SpecResult {
     if let Some(actual_dir) = &config.actual {
         let actual_path = actual_dir.join(format!("{name}.out"));
         if let Err(error) = write_output(&actual_path, &normalized) {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: format!("cannot write {}: {error}", actual_path.display()),
-            };
+            return SpecResult::failed(
+                name,
+                format!("cannot write {}: {error}", actual_path.display()),
+            );
         }
     }
     let actual = project_annotations(&normalized);
     if config.capture {
         if timed_out {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: "a permutation timed out; expected output was not overwritten".to_string(),
-            };
+            let mut result = SpecResult::failed(
+                name,
+                "a permutation timed out; expected output was not overwritten",
+            );
+            result.timed_out = true;
+            return result;
         }
         let expected_path = config.expected.join(format!("{name}.out"));
         if let Err(error) = write_output(&expected_path, &actual) {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: format!("cannot write {}: {error}", expected_path.display()),
-            };
+            return SpecResult::failed(
+                name,
+                format!("cannot write {}: {error}", expected_path.display()),
+            );
         }
-        return SpecResult {
-            name: name.to_string(),
-            passed: true,
-            detail: String::new(),
-        };
+        return SpecResult::passed(name);
     }
 
     let expected_path = config.expected.join(format!("{name}.out"));
     let expected_raw = match fs::read_to_string(&expected_path) {
         Ok(text) => text,
         Err(error) => {
-            return SpecResult {
-                name: name.to_string(),
-                passed: false,
-                detail: format!("cannot read {}: {error}", expected_path.display()),
-            };
+            return SpecResult::failed(
+                name,
+                format!("cannot read {}: {error}", expected_path.display()),
+            );
         }
     };
     let expected = project_annotations(&normalizer.normalize(&expected_raw));
     if expected == actual {
-        return SpecResult {
-            name: name.to_string(),
-            passed: true,
-            detail: String::new(),
-        };
+        let mut result = SpecResult::passed(name);
+        result.timed_out = timed_out;
+        return result;
     }
-    SpecResult {
-        name: name.to_string(),
-        passed: false,
-        detail: unified_diff(
+    let mut result = SpecResult::failed(
+        name,
+        unified_diff(
             &format!("expected/{name}.out"),
             &format!("actual/{name}.out"),
             &expected,
             &actual,
             DEFAULT_CONTEXT,
         ),
-    }
+    );
+    result.timed_out = timed_out;
+    result
 }
 
 fn execute_permutation(

@@ -57,6 +57,7 @@ pub mod depend;
 pub mod error;
 pub mod function;
 pub mod index;
+pub mod introspect;
 pub mod meta;
 pub mod name;
 pub mod namespace;
@@ -71,14 +72,19 @@ pub mod type_entry;
 pub use acl::{ALL_PRIVILEGES, Acl, AclItem, PUBLIC, Privilege, Privileges};
 pub use cache::{CacheEntry, CacheKey, CacheKind, CacheStats, CatalogCache, InvalidationMessage};
 pub use catalog::{Catalog, DEFAULT_SEARCH_PATH};
-pub use constraint::{ConstraintEntry, ConstraintKind};
+pub use constraint::{ConstraintEntry, ConstraintKind, ForeignKeyAction};
 pub use database::{DatabaseEntry, ENCODING_UTF8};
-pub use depend::{Dependency, DependencyKind, ObjectAddress};
+pub use depend::{
+    Dependency, DependencyKind, DropBehavior, DropPlan, DropReport, ObjectAddress, plan_drop,
+};
 pub use error::CatalogError;
 pub use function::{FunctionEntry, FunctionKind, Volatility};
 pub use index::IndexEntry;
+pub use introspect::{
+    ColumnDescription, ConstraintDescription, IndexDescription, RelationDescription,
+};
 pub use meta::{CATALOG_META_FILE, CatalogMeta};
-pub use name::{Ident, MAX_IDENTIFIER_BYTES, NAMEDATALEN, truncate_identifier};
+pub use name::{Ident, MAX_IDENTIFIER_BYTES, NAMEDATALEN, quote_ident, truncate_identifier};
 pub use namespace::Namespace;
 pub use oid::{
     BOOTSTRAP_SUPERUSER, BTREE_AM, COLUMNAR_AM, FIRST_BOOTSTRAP_OBJECT_ID, FIRST_NORMAL_OBJECT_ID,

@@ -13,8 +13,10 @@
 //! whose output is pushed into the sink.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
+use rusty_planner::plan::PlanColumn;
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
@@ -208,6 +210,85 @@ impl PushSink for AggregateSink {
                 .collect::<Result<Vec<_>, _>>()?;
             let batch = Batch::try_new_with_len(columns, chunk.len())?;
             self.downstream.push(batch)?;
+        }
+        self.downstream.finish()
+    }
+}
+
+/// A pull source over batches buffered by a [`WindowSink`].
+pub(crate) struct BufferedSource {
+    batches: Rc<RefCell<VecDeque<Batch>>>,
+    schema: Vec<PlanColumn>,
+}
+
+impl BufferedSource {
+    /// Creates a source that reads from `batches`.
+    pub(crate) fn new(batches: Rc<RefCell<VecDeque<Batch>>>, schema: Vec<PlanColumn>) -> Self {
+        Self { batches, schema }
+    }
+}
+
+impl ExecNode for BufferedSource {
+    fn schema(&self) -> &[PlanColumn] {
+        &self.schema
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        self.batches.borrow_mut().pop_front().map(Ok)
+    }
+}
+
+/// Buffers pushed batches, runs the window operator over them on finish, then
+/// applies the stages that sit above the window and forwards to the downstream
+/// sink.
+pub(crate) struct WindowSink {
+    window: Box<dyn ExecNode>,
+    buffer: Rc<RefCell<VecDeque<Batch>>>,
+    stages: Vec<Stage>,
+    downstream: Box<dyn PushSink>,
+}
+
+impl WindowSink {
+    /// Creates a window breaker.
+    pub(crate) fn new(
+        window: Box<dyn ExecNode>,
+        buffer: Rc<RefCell<VecDeque<Batch>>>,
+        stages: Vec<Stage>,
+        downstream: Box<dyn PushSink>,
+    ) -> Self {
+        Self {
+            window,
+            buffer,
+            stages,
+            downstream,
+        }
+    }
+}
+
+impl PushSink for WindowSink {
+    fn push(&mut self, batch: Batch) -> Result<(), ExecError> {
+        self.buffer.borrow_mut().push_back(batch);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), ExecError> {
+        loop {
+            match self.window.next_batch() {
+                None => break,
+                Some(Err(error)) => return Err(error),
+                Some(Ok(batch)) => {
+                    let mut current = Some(batch);
+                    for stage in &mut self.stages {
+                        let Some(batch) = current.take() else {
+                            break;
+                        };
+                        current = stage.apply(batch)?;
+                    }
+                    if let Some(batch) = current {
+                        self.downstream.push(batch)?;
+                    }
+                }
+            }
         }
         self.downstream.finish()
     }

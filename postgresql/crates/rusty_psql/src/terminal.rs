@@ -36,6 +36,28 @@ pub trait Terminal {
     ///
     /// Returns an I/O error when flushing fails.
     fn flush(&mut self) -> io::Result<()>;
+
+    /// Releases the terminal to an external program, restoring cooked mode.
+    ///
+    /// The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the terminal mode cannot be restored.
+    fn suspend(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Re-enters the editor's terminal mode after [`Terminal::suspend`].
+    ///
+    /// The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the terminal mode cannot be changed.
+    fn resume(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Decodes frontend bytes into key events.
@@ -265,6 +287,24 @@ impl Terminal for SttyTerminal {
 
     fn flush(&mut self) -> io::Result<()> {
         io::stdout().flush()
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        let status = Command::new("stty").arg(&self.saved).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("stty exited with {status}")))
+        }
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let status = Command::new("stty").args(["raw", "-echo"]).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("stty exited with {status}")))
+        }
     }
 }
 

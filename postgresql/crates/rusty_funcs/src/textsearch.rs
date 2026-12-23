@@ -6,9 +6,10 @@ use rusty_types::tsquery::{
     TsQuery, TsQueryLexeme, phraseto_tsquery as phrase_query, plainto_tsquery as plain_query,
     simple_words, to_tsquery as parse_query,
 };
-use rusty_types::tsvector::{TsVector, Weight};
+use rusty_types::tsvector::{TsLexeme, TsVector, Weight};
 
 use crate::error::FuncError;
+use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{Registry, scalar};
 
 /// Registers text-search functions and operators.
@@ -151,6 +152,62 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         true,
         ts_headline,
+    )?;
+    scalar(
+        registry,
+        "tsquery_phrase",
+        &[OID_TSQUERY, OID_TSQUERY],
+        OID_TSQUERY,
+        true,
+        tsquery_phrase,
+    )?;
+    scalar(
+        registry,
+        "tsquery_phrase",
+        &[OID_TSQUERY, OID_TSQUERY, OID_INT4],
+        OID_TSQUERY,
+        true,
+        tsquery_phrase_distance,
+    )?;
+    scalar(
+        registry,
+        "tsvector_to_array",
+        &[OID_TSVECTOR],
+        OID_TEXT_ARRAY,
+        true,
+        tsvector_to_array,
+    )?;
+    scalar(
+        registry,
+        "array_to_tsvector",
+        &[OID_TEXT_ARRAY],
+        OID_TSVECTOR,
+        true,
+        array_to_tsvector,
+    )?;
+    scalar(
+        registry,
+        "setweight",
+        &[OID_TSQUERY, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        setweight_query,
+    )?;
+    scalar(
+        registry,
+        "ts_rank_cd",
+        &[OID_TSVECTOR, OID_TSQUERY],
+        OID_FLOAT4,
+        true,
+        ts_rank_cd,
+    )?;
+    scalar(
+        registry,
+        "ts_delete",
+        &[OID_TSVECTOR, OID_TEXT],
+        OID_TSVECTOR,
+        true,
+        ts_delete,
     )?;
     Ok(())
 }
@@ -430,4 +487,161 @@ fn ts_headline(_: &[Datum]) -> Result<Datum, FuncError> {
     Err(FuncError::Unsupported(
         "ts_headline is not supported".into(),
     ))
+}
+
+/// Extracts an `int4` argument.
+fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Builds a phrase query with a distance.
+fn phrase(args: &[Datum], distance: u16) -> Result<Datum, FuncError> {
+    let left = tsquery_arg(args, 0)?;
+    let right = tsquery_arg(args, 1)?;
+    Ok(Datum::TsQuery(TsQuery::Phrase {
+        distance,
+        left: Box::new(left.clone()),
+        right: Box::new(right.clone()),
+    }))
+}
+
+/// `tsquery_phrase(left, right)`.
+fn tsquery_phrase(args: &[Datum]) -> Result<Datum, FuncError> {
+    phrase(args, 1)
+}
+
+/// `tsquery_phrase(left, right, distance)`.
+fn tsquery_phrase_distance(args: &[Datum]) -> Result<Datum, FuncError> {
+    let distance = int_arg(args, 2)?;
+    let distance = u16::try_from(distance)
+        .ok()
+        .filter(|distance| *distance > 0)
+        .ok_or_else(|| FuncError::InvalidArgument("distance must be positive".into()))?;
+    phrase(args, distance)
+}
+
+/// `tsvector_to_array(tsvector)`.
+fn tsvector_to_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    let vector = tsvector_arg(args, 0)?;
+    Ok(Datum::Array(
+        vector
+            .lexemes()
+            .iter()
+            .map(|lexeme| Datum::Text(lexeme.word.clone()))
+            .collect(),
+    ))
+}
+
+/// `array_to_tsvector(text[])`.
+fn array_to_tsvector(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = match args.first() {
+        Some(Datum::Array(items)) => items,
+        other => return Err(wrong_type("text[]", other)),
+    };
+    let mut words = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Datum::Text(text) => words.push(text.as_str()),
+            Datum::Null => {
+                return Err(FuncError::InvalidArgument(
+                    "array must not contain nulls".into(),
+                ));
+            }
+            other => return Err(wrong_type("text", Some(other))),
+        }
+    }
+    Ok(Datum::TsVector(TsVector::from_words(&words)))
+}
+
+/// Applies a weight to every lexeme of a query.
+fn query_with_weight(query: &TsQuery, weight: Weight) -> TsQuery {
+    match query {
+        TsQuery::Empty => TsQuery::Empty,
+        TsQuery::Lexeme(lexeme) => TsQuery::Lexeme(TsQueryLexeme {
+            word: lexeme.word.clone(),
+            weights: vec![weight],
+            prefix: lexeme.prefix,
+        }),
+        TsQuery::And(left, right) => TsQuery::And(
+            Box::new(query_with_weight(left, weight)),
+            Box::new(query_with_weight(right, weight)),
+        ),
+        TsQuery::Or(left, right) => TsQuery::Or(
+            Box::new(query_with_weight(left, weight)),
+            Box::new(query_with_weight(right, weight)),
+        ),
+        TsQuery::Not(operand) => TsQuery::Not(Box::new(query_with_weight(operand, weight))),
+        TsQuery::Phrase {
+            distance,
+            left,
+            right,
+        } => TsQuery::Phrase {
+            distance: *distance,
+            left: Box::new(query_with_weight(left, weight)),
+            right: Box::new(query_with_weight(right, weight)),
+        },
+    }
+}
+
+/// `setweight(tsquery, text)`.
+fn setweight_query(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    let text = text_arg(args, 1)?;
+    let weight =
+        text.chars().next().and_then(Weight::parse).ok_or_else(|| {
+            FuncError::InvalidArgument(format!("unrecognized weight: \"{text}\""))
+        })?;
+    Ok(Datum::TsQuery(query_with_weight(query, weight)))
+}
+
+/// Rebuilds a tsvector from its lexemes.
+fn tsvector_from_lexemes(lexemes: &[TsLexeme]) -> Result<TsVector, FuncError> {
+    let mut literal = String::new();
+    for (index, lexeme) in lexemes.iter().enumerate() {
+        if index != 0 {
+            literal.push(' ');
+        }
+        literal.push('\'');
+        for character in lexeme.word.chars() {
+            if character == '\'' || character == '\\' {
+                literal.push('\\');
+            }
+            literal.push(character);
+        }
+        literal.push('\'');
+        if !lexeme.positions.is_empty() {
+            literal.push(':');
+            for (position_index, (position, weight)) in lexeme.positions.iter().enumerate() {
+                if position_index != 0 {
+                    literal.push(',');
+                }
+                literal.push_str(&position.to_string());
+                if *weight != Weight::D {
+                    literal.push(weight.as_char());
+                }
+            }
+        }
+    }
+    TsVector::parse(&literal).map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// `ts_delete(tsvector, text)`.
+fn ts_delete(args: &[Datum]) -> Result<Datum, FuncError> {
+    let vector = tsvector_arg(args, 0)?;
+    let word = text_arg(args, 1)?;
+    let remaining: Vec<TsLexeme> = vector
+        .lexemes()
+        .iter()
+        .filter(|lexeme| lexeme.word != word)
+        .cloned()
+        .collect();
+    Ok(Datum::TsVector(tsvector_from_lexemes(&remaining)?))
+}
+
+/// `ts_rank_cd(tsvector, tsquery)`: recognized but not implemented.
+fn ts_rank_cd(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported("ts_rank_cd is not supported".into()))
 }

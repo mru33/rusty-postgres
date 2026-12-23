@@ -5,7 +5,7 @@ use crate::error::RegexError;
 use crate::nfa::{AssertKind, Inst, Matcher, Program};
 
 /// Upper bound on the number of instructions in a compiled program.
-const MAX_PROGRAM_SIZE: usize = 100_000;
+pub(crate) const MAX_PROGRAM_SIZE: usize = 100_000;
 /// Maximum recursion depth while compiling.
 const MAX_DEPTH: usize = 256;
 
@@ -102,6 +102,7 @@ impl Compiler {
                 | (Inst::Save { next, .. }, Slot::Next)
                 | (Inst::Assert { next, .. }, Slot::Next)
                 | (Inst::Backref { next, .. }, Slot::Next)
+                | (Inst::Grapheme { next }, Slot::Next)
                 | (Inst::Look { next, .. }, Slot::Next)
                 | (Inst::AtomicEnter { next, .. }, Slot::Next)
                 | (Inst::AtomicExit { next, .. }, Slot::Next) => *next = target,
@@ -256,6 +257,16 @@ impl Compiler {
                     start: enter,
                     holes: vec![Hole {
                         inst: enter,
+                        slot: Slot::Next,
+                    }],
+                })
+            }
+            Ast::Grapheme => {
+                let inst = self.emit(Inst::Grapheme { next: usize::MAX })?;
+                Ok(Frag {
+                    start: inst,
+                    holes: vec![Hole {
+                        inst,
                         slot: Slot::Next,
                     }],
                 })
@@ -495,7 +506,9 @@ fn first_set(insts: &[Inst], start: usize) -> Option<Vec<Matcher>> {
             Inst::Look { next, .. }
             | Inst::AtomicEnter { next, .. }
             | Inst::AtomicExit { next, .. } => stack.push(*next),
-            Inst::Match | Inst::Backref { .. } | Inst::LookEnd => return None,
+            Inst::Match | Inst::Backref { .. } | Inst::LookEnd | Inst::Grapheme { .. } => {
+                return None;
+            }
         }
     }
     if result.is_empty() {

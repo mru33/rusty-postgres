@@ -197,6 +197,7 @@ fn dummy_query(result_type: u32) -> SelectQuery {
         distinct: false,
         distinct_on: Vec::new(),
         set_op: None,
+        ctes: Vec::new(),
     }
 }
 

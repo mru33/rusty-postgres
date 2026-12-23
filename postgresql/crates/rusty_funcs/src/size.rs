@@ -135,18 +135,18 @@ fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
 }
 
 /// Rounds half away from zero, as PostgreSQL's `pg_size_pretty` does.
-fn half_rounded(value: i64) -> i64 {
-    if value == i64::MIN {
+fn half_rounded(value: i128) -> i128 {
+    if value == i128::MIN {
         return value / 2;
     }
     (value + if value < 0 { -1 } else { 1 }) / 2
 }
 
 /// Formats a byte count with PostgreSQL's unit ladder.
-fn pretty(mut size: i64) -> String {
+fn pretty(mut size: i128) -> String {
     for (index, unit) in SIZE_UNITS.iter().enumerate() {
         let absolute = size.unsigned_abs();
-        if index + 1 == SIZE_UNITS.len() || absolute < unit.limit {
+        if index + 1 == SIZE_UNITS.len() || absolute < u128::from(unit.limit) {
             if unit.round {
                 size = half_rounded(size);
             }
@@ -154,22 +154,23 @@ fn pretty(mut size: i64) -> String {
         }
         let next = &SIZE_UNITS[index + 1];
         let bits = next.unitbits - unit.unitbits - u8::from(next.round) + u8::from(unit.round);
-        size /= 1_i64 << bits;
+        size /= 1_i128 << bits;
     }
     format!("{size} bytes")
 }
 
 /// `pg_size_pretty(bigint)`.
 fn pg_size_pretty_int8(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Text(pretty(int8_arg(args, 0)?)))
+    Ok(Datum::Text(pretty(i128::from(int8_arg(args, 0)?))))
 }
 
 /// `pg_size_pretty(numeric)`.
 ///
-/// The numeric is rounded to a bigint first.
+/// The numeric is truncated toward zero to an `i128`; values outside that
+/// range report overflow.
 fn pg_size_pretty_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = match args.first() {
-        Some(Datum::Numeric(value)) => value.clone(),
+        Some(Datum::Numeric(value)) => value,
         other => {
             return Err(FuncError::InvalidArgument(match other {
                 Some(value) => format!("expected numeric, got {}", value.type_name()),
@@ -177,10 +178,10 @@ fn pg_size_pretty_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
             }));
         }
     };
-    match crate::cast::cast(&Datum::Numeric(value), OID_INT8)? {
-        Datum::Int8(size) => Ok(Datum::Text(pretty(size))),
-        _ => Err(FuncError::Overflow),
-    }
+    let integer = value.to_string();
+    let integer = integer.split('.').next().unwrap_or("0");
+    let size: i128 = integer.parse().map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::Text(pretty(size)))
 }
 
 /// Splits `10 MB` into its numeric prefix and unit.

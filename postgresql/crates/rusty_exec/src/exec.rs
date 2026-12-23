@@ -19,12 +19,16 @@ use crate::error::ExecError;
 use crate::expr::{CompiledAggregate, CompiledExpr, ExprCompiler, Layout};
 use crate::index::IndexProvider;
 use crate::lock::{InMemoryLockManager, LockManager, LockMode, LockWaitPolicy};
+use crate::merge::MergePlan;
 use crate::metrics::{AnalyzedPlan, NodeMetrics};
 use crate::operators;
 use crate::operators::aggregate::{Aggregator, AggregatorConfig};
 use crate::operators::window::WindowExpr;
 use crate::provider::{InMemoryTable, TableProvider, TableSink};
-use crate::push::{AggregateSink, CollectSink, Pipeline, PushSink, Stage};
+use crate::push::{
+    AggregateSink, BufferedSource, CollectSink, Pipeline, PushSink, Stage, WindowSink,
+};
+use crate::recursive::RecursiveCte;
 use crate::subquery::{Runtime, SubplanEntry, SubqueryScope};
 use crate::vector::Batch;
 
@@ -272,6 +276,30 @@ impl Executor {
             .insert(oid.value(), Rc::new(RefCell::new(index)));
     }
 
+    /// Returns a compilation context over this executor's tables.
+    pub(crate) fn context(&self) -> Compiler<'_> {
+        self.compiler()
+    }
+
+    /// Clones this executor with one extra table provider.
+    pub(crate) fn fork_with_provider(
+        &self,
+        oid: Oid,
+        provider: impl TableProvider + 'static,
+    ) -> Self {
+        let mut providers = self.providers.clone();
+        providers.insert(oid.value(), Rc::new(provider));
+        Self {
+            providers,
+            sinks: self.sinks.clone(),
+            indexes: self.indexes.clone(),
+            registry: Rc::clone(&self.registry),
+            config: self.config.clone(),
+            params: self.params.clone(),
+            lock_manager: Rc::clone(&self.lock_manager),
+        }
+    }
+
     /// Registers an [`InMemoryTable`] as both scan source and modification
     /// target.
     pub fn add_in_memory_table(&mut self, oid: Oid, table: InMemoryTable) {
@@ -310,6 +338,8 @@ impl Executor {
             outer_bindings: &[],
             cancel: self.config.cancel.clone(),
             metrics,
+            cte_cache: Rc::new(RefCell::new(HashMap::new())),
+            working_table: None,
         }
     }
 
@@ -388,6 +418,23 @@ impl Executor {
                         .collect::<Result<Vec<_>, _>>()?;
                     stages.push(Stage::Project(expressions));
                     current = &node.input;
+                }
+                Plan::WindowAgg(node) => {
+                    stages.reverse();
+                    let source = compiler.compile_plan(&node.input)?;
+                    let buffer = Rc::new(RefCell::new(std::collections::VecDeque::new()));
+                    let buffered = Box::new(BufferedSource::new(
+                        Rc::clone(&buffer),
+                        node.input.schema().to_vec(),
+                    ));
+                    let layout = compiler.layout_of(&node.input)?;
+                    let windows = operators::window::planner_windows(&compiler, node)?;
+                    let window_node = operators::window::compile_with_input(
+                        &compiler, buffered, &layout, &windows,
+                    )?;
+                    let sink: Box<dyn PushSink> =
+                        Box::new(WindowSink::new(window_node, buffer, stages, sink));
+                    return Ok(Pipeline::new(source, Vec::new(), sink));
                 }
                 _ => break,
             }
@@ -617,6 +664,27 @@ impl Executor {
         }
         Ok(batches)
     }
+
+    /// Executes a `MERGE` and returns its `RETURNING` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the target/source plans cannot run, a clause
+    /// has an invalid action for its match kind, or the sink fails.
+    pub fn execute_merge(&self, merge: &MergePlan) -> Result<Vec<Batch>, ExecError> {
+        let runtime = self.context().runtime();
+        crate::merge::execute(&runtime, merge)
+    }
+
+    /// Executes a recursive CTE.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when a term cannot run or a depth/row-count guard
+    /// is exceeded.
+    pub fn execute_recursive_cte(&self, cte: &RecursiveCte) -> Result<Vec<Batch>, ExecError> {
+        crate::recursive::execute(self, cte)
+    }
 }
 
 impl Default for Executor {
@@ -637,6 +705,8 @@ pub(crate) struct Compiler<'a> {
     pub outer_bindings: &'a [(Var, Datum)],
     pub cancel: Option<Arc<AtomicBool>>,
     pub metrics: Option<Rc<crate::metrics::MetricsCollector>>,
+    pub cte_cache: Rc<RefCell<HashMap<usize, Vec<Batch>>>>,
+    pub working_table: Option<Rc<RefCell<Vec<Vec<Datum>>>>>,
 }
 
 /// Returns [`ExecError::Cancelled`] when the flag is set.
@@ -743,6 +813,8 @@ impl Compiler<'_> {
                     outer_bindings: self.outer_bindings,
                     cancel: self.cancel.clone(),
                     metrics: self.metrics.clone(),
+                    cte_cache: Rc::clone(&self.cte_cache),
+                    working_table: self.working_table.clone(),
                 };
                 child.compile_plan(&node.input)
             }
@@ -750,6 +822,9 @@ impl Compiler<'_> {
             Plan::Unique(node) => operators::misc::compile_unique(self, node),
             Plan::SetOp(node) => operators::misc::compile_setop(self, node),
             Plan::Append(node) => operators::misc::compile_append(self, node),
+            Plan::CteScan(node) => operators::cte::compile_cte_scan(self, node),
+            Plan::WorkTableScan(node) => operators::cte::compile_work_table_scan(self, node),
+            Plan::RecursiveUnion(node) => operators::cte::compile_recursive_union(self, node),
             Plan::SubPlan(_) | Plan::InitPlan(_) => self.compile_subplan(plan),
             Plan::Filter(node) => operators::filter::compile(self, node),
             Plan::Project(node) => operators::project::compile(self, node),
@@ -765,6 +840,7 @@ impl Compiler<'_> {
             Plan::Insert(node) => operators::dml::compile_insert(self, node),
             Plan::Update(node) => operators::dml::compile_update(self, node),
             Plan::Delete(node) => operators::dml::compile_delete(self, node),
+            Plan::Merge(node) => crate::merge::compile_merge(self, node),
             #[allow(unreachable_patterns)]
             other => Err(ExecError::Unsupported(format!(
                 "plan node {} is not executable",
@@ -836,6 +912,8 @@ impl Compiler<'_> {
             outer_bindings: self.outer_bindings,
             cancel: self.cancel.clone(),
             metrics: self.metrics.clone(),
+            cte_cache: Rc::clone(&self.cte_cache),
+            working_table: self.working_table.clone(),
         };
         inner.compile_plan(current)
     }
@@ -971,6 +1049,9 @@ impl Compiler<'_> {
             Plan::Unique(node) => self.layout_of(&node.input),
             Plan::SetOp(node) => Ok(Layout::from_columns(&node.schema)),
             Plan::Append(node) => Ok(Layout::from_columns(&node.schema)),
+            Plan::CteScan(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::WorkTableScan(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::RecursiveUnion(node) => Ok(Layout::from_columns(&node.schema)),
             Plan::SubPlan(node) => self.layout_of(&node.parent),
             Plan::InitPlan(node) => self.layout_of(&node.parent),
             Plan::Filter(node) => self.layout_of(&node.input),
@@ -1003,6 +1084,7 @@ impl Compiler<'_> {
             Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Update(node) => self.layout_of(&node.input),
             Plan::Delete(node) => self.layout_of(&node.input),
+            Plan::Merge(node) => Ok(Layout::from_columns(&node.schema)),
             #[allow(unreachable_patterns)]
             other => Err(ExecError::Unsupported(format!(
                 "plan node {} is not executable",

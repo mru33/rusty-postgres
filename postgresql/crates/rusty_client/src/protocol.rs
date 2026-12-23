@@ -7,7 +7,7 @@
 use std::io::Read;
 
 use crate::ClientError;
-use crate::value::{FormatCode, Value};
+use crate::value::{BinaryValue, FormatCode, Value};
 
 /// Largest backend message accepted, in bytes.
 ///
@@ -121,6 +121,164 @@ impl QueryResult {
             })
             .collect()
     }
+
+    /// Returns a text-format value as UTF-8, or `None` for `NULL`, binary
+    /// columns, missing cells or invalid UTF-8.
+    pub fn value(&self, row: usize, col: usize) -> Option<&str> {
+        let column = self.columns.get(col)?;
+        if column.format != 0 {
+            return None;
+        }
+        std::str::from_utf8(self.rows.get(row)?.get(col)?.as_ref()?).ok()
+    }
+
+    /// Reads an `int4` value.
+    pub fn get_i32(&self, row: usize, col: usize) -> Result<i32, ClientError> {
+        match self.typed_cell(row, col, 23, "int4")? {
+            Value::Text(text) => text.parse().map_err(|_| {
+                self.conversion_error(col, "int4", &format!("invalid integer {text:?}"))
+            }),
+            Value::Binary(BinaryValue::Int4(value)) => Ok(value),
+            other => Err(self.conversion_error(col, "int4", &format!("got {other:?}"))),
+        }
+    }
+
+    /// Reads an `int8` value.
+    pub fn get_i64(&self, row: usize, col: usize) -> Result<i64, ClientError> {
+        match self.typed_cell(row, col, 20, "int8")? {
+            Value::Text(text) => text.parse().map_err(|_| {
+                self.conversion_error(col, "int8", &format!("invalid integer {text:?}"))
+            }),
+            Value::Binary(BinaryValue::Int8(value)) => Ok(value),
+            other => Err(self.conversion_error(col, "int8", &format!("got {other:?}"))),
+        }
+    }
+
+    /// Reads a `bool` value.
+    pub fn get_bool(&self, row: usize, col: usize) -> Result<bool, ClientError> {
+        match self.typed_cell(row, col, 16, "bool")? {
+            Value::Text(text) => match text.to_ascii_lowercase().as_str() {
+                "t" | "true" | "1" => Ok(true),
+                "f" | "false" | "0" => Ok(false),
+                _ => Err(self.conversion_error(col, "bool", &format!("invalid boolean {text:?}"))),
+            },
+            Value::Binary(BinaryValue::Bool(value)) => Ok(value),
+            other => Err(self.conversion_error(col, "bool", &format!("got {other:?}"))),
+        }
+    }
+
+    /// Reads a `bytea` value, decoding PostgreSQL's hex or escape text form.
+    pub fn get_bytes(&self, row: usize, col: usize) -> Result<Vec<u8>, ClientError> {
+        match self.typed_cell(row, col, 17, "bytea")? {
+            Value::Text(text) => decode_bytea_text(text.as_bytes()),
+            Value::Binary(BinaryValue::Bytea(bytes)) => Ok(bytes),
+            other => Err(self.conversion_error(col, "bytea", &format!("got {other:?}"))),
+        }
+    }
+
+    fn typed_cell(
+        &self,
+        row: usize,
+        col: usize,
+        expected_oid: i32,
+        type_name: &str,
+    ) -> Result<Value, ClientError> {
+        let column = self.columns.get(col).ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "column {col} does not exist; the result has {} columns",
+                self.columns.len()
+            ))
+        })?;
+        if column.type_oid != expected_oid {
+            return Err(ClientError::Protocol(format!(
+                "column {col} (\"{}\") has type OID {}, expected {expected_oid} ({type_name})",
+                column.name, column.type_oid
+            )));
+        }
+        let values = self.rows.get(row).ok_or_else(|| {
+            ClientError::Protocol(format!(
+                "row {row} does not exist; the result has {} rows",
+                self.rows.len()
+            ))
+        })?;
+        let bytes = values.get(col).ok_or_else(|| {
+            ClientError::Protocol(format!("column {col} is missing from row {row}"))
+        })?;
+        let bytes = bytes
+            .as_ref()
+            .ok_or_else(|| ClientError::Protocol(format!("column {col} in row {row} is NULL")))?;
+        Value::decode(expected_oid, column.format_code()?, bytes)
+    }
+
+    fn conversion_error(&self, col: usize, type_name: &str, reason: &str) -> ClientError {
+        let name = self
+            .columns
+            .get(col)
+            .map(|column| column.name.as_str())
+            .unwrap_or("?");
+        ClientError::Protocol(format!(
+            "column {col} (\"{name}\") is not a valid {type_name}: {reason}"
+        ))
+    }
+}
+
+fn decode_bytea_text(input: &[u8]) -> Result<Vec<u8>, ClientError> {
+    if let Some(hex) = input.strip_prefix(b"\\x") {
+        if hex.len() & 1 != 0 {
+            return Err(ClientError::Protocol(
+                "bytea hex text has an odd number of digits".to_owned(),
+            ));
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.chunks(2) {
+            let text = std::str::from_utf8(pair)
+                .map_err(|_| ClientError::Protocol("bytea hex is not ASCII".to_owned()))?;
+            out.push(u8::from_str_radix(text, 16).map_err(|_| {
+                ClientError::Protocol("bytea hex contains a non-hex digit".to_owned())
+            })?);
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'\\' {
+            out.push(input[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&next) = input.get(index) else {
+            return Err(ClientError::Protocol(
+                "bytea text ends with a lone backslash".to_owned(),
+            ));
+        };
+        if (b'0'..=b'7').contains(&next) {
+            let mut value = 0u16;
+            let mut digits = 0;
+            while digits < 3 {
+                let Some(&digit) = input.get(index) else {
+                    break;
+                };
+                if !(b'0'..=b'7').contains(&digit) {
+                    break;
+                }
+                value = value * 8 + u16::from(digit - b'0');
+                index += 1;
+                digits += 1;
+            }
+            out.push(
+                u8::try_from(value).map_err(|_| {
+                    ClientError::Protocol("bytea octal escape exceeds 255".to_owned())
+                })?,
+            );
+        } else {
+            out.push(next);
+            index += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Data format used by a COPY operation.

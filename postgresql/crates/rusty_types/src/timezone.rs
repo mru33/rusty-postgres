@@ -462,13 +462,45 @@ struct PosixDaylight {
     end: PosixRule,
 }
 
-/// An `M`-format POSIX rule.
+/// A POSIX DST transition rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PosixRule {
-    month: u32,
-    week: u8,
-    weekday: u8,
-    seconds: i32,
+enum PosixRule {
+    /// `M<m>.<w>.<d>`: month, week, weekday.
+    Month {
+        /// Month, 1-12.
+        month: u32,
+        /// Week, 1-5 (5 means last).
+        week: u8,
+        /// Weekday, 0-6 with Sunday as 0.
+        weekday: u8,
+        /// Local time in seconds after midnight.
+        seconds: i32,
+    },
+    /// `J<n>`: one-based day of year, ignoring February 29.
+    Julian {
+        /// Day, 1-365.
+        day: u16,
+        /// Local time in seconds after midnight.
+        seconds: i32,
+    },
+    /// `<n>`: zero-based day of year, counting February 29.
+    Day {
+        /// Day, 0-365.
+        day: u16,
+        /// Local time in seconds after midnight.
+        seconds: i32,
+    },
+}
+
+impl PosixRule {
+    /// Returns the local time of day in seconds.
+    const fn seconds(self) -> i32 {
+        match self {
+            Self::Month { seconds, .. }
+            | Self::Julian { seconds, .. }
+            | Self::Day { seconds, .. } => seconds,
+        }
+    }
 }
 
 impl PosixTz {
@@ -635,57 +667,125 @@ fn parse_digits(bytes: &[u8], start: usize) -> Option<(i32, usize)> {
     Some((text.parse().ok()?, end))
 }
 
-/// Parses a POSIX `M` rule.
+/// Parses a POSIX DST rule.
 fn parse_posix_rule(bytes: &[u8], start: usize) -> Option<(PosixRule, usize)> {
-    if bytes.get(start) != Some(&b'M') {
-        return None;
+    let first = *bytes.get(start)?;
+    match first {
+        b'M' => {
+            let (month, next) = parse_digits(bytes, start + 1)?;
+            if bytes.get(next) != Some(&b'.') {
+                return None;
+            }
+            let (week, next) = parse_digits(bytes, next + 1)?;
+            if bytes.get(next) != Some(&b'.') {
+                return None;
+            }
+            let (weekday, next) = parse_digits(bytes, next + 1)?;
+            if !(1..=12).contains(&month) || !(1..=5).contains(&week) || !(0..=6).contains(&weekday)
+            {
+                return None;
+            }
+            let (seconds, next) = parse_rule_time(bytes, next)?;
+            Some((
+                PosixRule::Month {
+                    month: month as u32,
+                    week: week as u8,
+                    weekday: weekday as u8,
+                    seconds,
+                },
+                next,
+            ))
+        }
+        b'J' => {
+            let (day, next) = parse_digits(bytes, start + 1)?;
+            if !(1..=365).contains(&day) {
+                return None;
+            }
+            let (seconds, next) = parse_rule_time(bytes, next)?;
+            Some((
+                PosixRule::Julian {
+                    day: day as u16,
+                    seconds,
+                },
+                next,
+            ))
+        }
+        b'0'..=b'9' => {
+            let (day, next) = parse_digits(bytes, start)?;
+            if !(0..=365).contains(&day) {
+                return None;
+            }
+            let (seconds, next) = parse_rule_time(bytes, next)?;
+            Some((
+                PosixRule::Day {
+                    day: day as u16,
+                    seconds,
+                },
+                next,
+            ))
+        }
+        _ => None,
     }
-    let (month, next) = parse_digits(bytes, start + 1)?;
-    if bytes.get(next) != Some(&b'.') {
-        return None;
-    }
-    let (week, next) = parse_digits(bytes, next + 1)?;
-    if bytes.get(next) != Some(&b'.') {
-        return None;
-    }
-    let (weekday, mut next) = parse_digits(bytes, next + 1)?;
-    if !(1..=12).contains(&month) || !(1..=5).contains(&week) || !(0..=6).contains(&weekday) {
-        return None;
-    }
-    let mut seconds = 2 * 3600;
+}
+
+/// Parses an optional `/time` rule suffix.
+fn parse_rule_time(bytes: &[u8], next: usize) -> Option<(i32, usize)> {
     if bytes.get(next) == Some(&b'/') {
         let (offset, after) = parse_tz_offset(bytes, next + 1)?;
-        seconds = -offset;
-        next = after;
+        Some((-offset, after))
+    } else {
+        Some((2 * 3600, next))
     }
-    Some((
-        PosixRule {
-            month: month as u32,
-            week: week as u8,
-            weekday: weekday as u8,
-            seconds,
-        },
-        next,
-    ))
 }
 
 /// Returns the UTC instant of a POSIX rule in `year`.
 fn rule_transition(year: i32, rule: &PosixRule, offset_before: i32) -> Option<i64> {
     let date = rule_date(year, rule)?;
-    Some(date.days_since_unix_epoch() * 86_400 + i64::from(rule.seconds) - i64::from(offset_before))
+    Some(
+        date.days_since_unix_epoch() * 86_400 + i64::from(rule.seconds())
+            - i64::from(offset_before),
+    )
 }
 
-/// Returns the date selected by an `M` rule.
+/// Returns the date selected by a POSIX rule.
 fn rule_date(year: i32, rule: &PosixRule) -> Option<Date> {
-    let first = Date::from_ymd(year, rule.month, 1).ok()?;
-    let first_weekday = (first.days_since_unix_epoch() + 4).rem_euclid(7);
-    let mut day =
-        1 + (i64::from(rule.weekday) + 7 - first_weekday) % 7 + (i64::from(rule.week) - 1) * 7;
-    let month_days = i64::from(days_in_month(year, rule.month));
-    while day > month_days {
-        day -= 7;
+    match rule {
+        PosixRule::Month {
+            month,
+            week,
+            weekday,
+            ..
+        } => {
+            let first = Date::from_ymd(year, *month, 1).ok()?;
+            let first_weekday = (first.days_since_unix_epoch() + 4).rem_euclid(7);
+            let mut day =
+                1 + (i64::from(*weekday) + 7 - first_weekday) % 7 + (i64::from(*week) - 1) * 7;
+            let month_days = i64::from(days_in_month(year, *month));
+            while day > month_days {
+                day -= 7;
+            }
+            Date::from_ymd(year, *month, day as u32).ok()
+        }
+        PosixRule::Julian { day, .. } => date_from_day_of_year(year, i32::from(*day) - 1, true),
+        PosixRule::Day { day, .. } => date_from_day_of_year(year, i32::from(*day), false),
     }
-    Date::from_ymd(year, rule.month, day as u32).ok()
+}
+
+/// Returns the date for a zero-based day of year.
+fn date_from_day_of_year(year: i32, day: i32, julian: bool) -> Option<Date> {
+    let mut remaining = day;
+    for month in 1..=12 {
+        let length = if julian && month == 2 {
+            28
+        } else {
+            days_in_month(year, month) as i32
+        };
+        if remaining < length {
+            return Date::from_ymd(year, month, (remaining + 1) as u32).ok();
+        }
+        remaining -= length;
+    }
+    None
 }
 
 /// Returns the year containing `epoch_seconds`.

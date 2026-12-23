@@ -2,15 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use rusty_client::ClientOptions;
 use rusty_psql::cli::Cli;
 use rusty_psql::format::PrintSettings;
+use rusty_psql::help;
 use rusty_psql::history::{DEFAULT_HISTORY_MAX, default_history_path};
-use rusty_psql::session::{Session, SessionConfig, connect_client};
+use rusty_psql::session::{Session, SessionConfig, connect_client, connect_client_mode};
 use rusty_psql::terminal::{SttyTerminal, editing_enabled};
 
 const HELP: &str = "\
@@ -25,17 +26,29 @@ Options:
   -d, --dbname=DBNAME       database name to connect to
   -c, --command=COMMAND     run one command (SQL or backslash) and exit
   -f, --file=FILENAME       execute commands from file, then exit
-  -W, --password            force password prompt
-  -v, --variable=NAME=VALUE set a psql variable
-  -X, --no-psqlrc           do not read the startup file (~/.psqlrc)
-  -A, --no-align           unaligned table output mode
-  -t, --tuples-only        print rows only
-  -q, --quiet              quiet mode (no messages)
-  -e, --no-readline        disable interactive line editing
-      --csv                CSV (Comma Separated Values) output mode
-  -P, --pset=VAR[=ARG]      set a printing option (for example pager=off)
-      --help               show this help, then exit
-      --version            output version information, then exit
+  -l, --list               list available databases, then exit
+  -v, --set=NAME=VALUE     set a psql variable
+  -X, --no-psqlrc          do not read the startup file (~/.psqlrc)
+  -1, --single-transaction run a single transaction for all input
+  -a, --echo-all           echo all input lines
+  -e, --echo-queries       echo queries sent to the server
+  -E, --echo-hidden        echo queries issued by backslash commands
+  -s, --single-step        confirm each input line
+  -S, --single-line        treat each line as a complete statement
+  -n, --no-readline        disable interactive line editing
+  -W, --password           force password prompt
+  -w, --no-password        never prompt for a password
+  -A, --no-align          unaligned table output mode
+  -t, --tuples-only       print rows only
+  -q, --quiet             quiet mode (no messages)
+  -x, --expanded          expanded table output mode
+      --csv               CSV (Comma Separated Values) output mode
+      --html              HTML table output mode
+  -z, --field-separator-zero   set unaligned field separator to a zero byte
+  -0, --record-separator-zero  set unaligned record separator to a zero byte
+  -P, --pset=VAR[=ARG]     set a printing option (for example pager=off)
+      --help[=TOPIC]      show this help (TOPIC: commands, variables, options)
+      --version           output version information, then exit
 
 Report bugs to the Rusty PostgreSQL maintainers.
 ";
@@ -52,7 +65,11 @@ fn main() -> ExitCode {
     };
 
     if cli.show_help {
-        print!("{HELP}");
+        match cli.help_topic.as_deref() {
+            Some("commands") => print!("{}", help::meta_help()),
+            Some("variables") => print!("{}", help::VARIABLES_HELP),
+            _ => print!("{HELP}"),
+        }
         return ExitCode::SUCCESS;
     }
     if cli.show_version {
@@ -70,7 +87,12 @@ fn main() -> ExitCode {
         options = options.with_password(password);
     }
 
-    let (client, options) = match connect_client(options, cli.prompt_password) {
+    let connection = if cli.no_password {
+        connect_client_mode(options, false, false)
+    } else {
+        connect_client(options, cli.prompt_password)
+    };
+    let (client, options) = match connection {
         Ok(connection) => connection,
         Err(error) => {
             eprintln!(
@@ -87,6 +109,12 @@ fn main() -> ExitCode {
     }
     settings.tuples_only = cli.tuples_only;
     settings.quiet = cli.quiet;
+    if cli.field_separator_zero {
+        settings.field_separator = Some("\0".to_owned());
+    }
+    if cli.record_separator_zero {
+        settings.record_separator = Some("\0".to_owned());
+    }
     for (key, value) in &cli.print_options {
         if let Err(message) = settings.apply(key, value) {
             eprintln!("psql: error: {message}");
@@ -123,11 +151,28 @@ fn main() -> ExitCode {
         watch_limit: None,
         stdout_is_terminal,
         history_max,
+        editor: None,
+        echo_all: cli.echo_all,
+        echo_queries: cli.echo_queries,
+        echo_hidden: cli.echo_hidden,
+        single_step: cli.single_step,
+        single_line: cli.single_line,
     };
     let mut session = Session::new(client, options, config);
 
     let mut out = io::stdout();
     let mut err = io::stderr();
+
+    if cli.list_databases {
+        let ok = session
+            .run_command("\\l", &mut out, &mut err)
+            .unwrap_or(false);
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
 
     if !cli.no_psqlrc {
         run_startup_file(&mut session, &mut out, &mut err);
@@ -150,22 +195,28 @@ fn main() -> ExitCode {
         } else {
             run_simple_interactive(&mut session, &mut out, &mut err)
         }
-    } else if script_stdin {
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        match session.run_script(&mut input, &mut out, &mut err) {
-            Ok(had_error) => had_error,
-            Err(error) => {
-                let _ = writeln!(err, "psql: error: {error}");
-                true
-            }
+    } else if cli.single_transaction {
+        if !session
+            .run_command("BEGIN", &mut out, &mut err)
+            .unwrap_or(false)
+        {
+            true
+        } else {
+            let failed = run_input(&mut session, &cli, script_stdin, &mut out, &mut err);
+            let end = if failed { "ROLLBACK" } else { "COMMIT" };
+            let _ = session.run_command(end, &mut out, &mut err);
+            failed
         }
     } else {
-        run_actions(&mut session, &cli, &mut out, &mut err)
+        run_input(&mut session, &cli, script_stdin, &mut out, &mut err)
     };
 
     if failed {
-        ExitCode::from(1)
+        if session.on_error_stop() {
+            ExitCode::from(3)
+        } else {
+            ExitCode::from(1)
+        }
     } else {
         ExitCode::SUCCESS
     }
@@ -184,6 +235,28 @@ fn run_simple_interactive(
             let _ = writeln!(err, "psql: error: {error}");
             true
         }
+    }
+}
+
+fn run_input(
+    session: &mut Session,
+    cli: &Cli,
+    script_stdin: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> bool {
+    if script_stdin {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        match session.run_script(&mut input, out, err) {
+            Ok(had_error) => had_error,
+            Err(error) => {
+                let _ = writeln!(err, "psql: error: {error}");
+                true
+            }
+        }
+    } else {
+        run_actions(session, cli, out, err)
     }
 }
 
@@ -219,6 +292,22 @@ fn run_actions(
                     failed = true;
                 }
             },
+            rusty_psql::cli::Action::File(path) if path == Path::new("-") => {
+                let mut contents = String::new();
+                if let Err(error) = io::stdin().read_to_string(&mut contents) {
+                    let _ = writeln!(err, "psql: error: could not read stdin: {error}");
+                    failed = true;
+                    continue;
+                }
+                let mut cursor = io::Cursor::new(contents);
+                match session.run_script(&mut cursor, out, err) {
+                    Ok(had_error) => failed |= had_error,
+                    Err(error) => {
+                        let _ = writeln!(err, "psql: error: {error}");
+                        failed = true;
+                    }
+                }
+            }
             rusty_psql::cli::Action::File(path) => match session.run_file(path, out, err) {
                 Ok(had_error) => failed |= had_error,
                 Err(error) => {

@@ -25,17 +25,17 @@ use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectiv
 use crate::error::PlannerError;
 use crate::index::{IndexDescriptor, IndexRegistry, PathKey};
 use crate::plan::{
-    AppendPlan, BitmapHeapScan, BitmapIndexScan, DeletePlan, Filter, Gather, GroupingPlan,
-    HashAggregate, HashJoin, IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit, MergeJoin,
-    NestedLoopJoin, NodeStats, Plan, PlanColumn, Project, ResultPlan, SeqScan, SetOpPlan,
-    SetOpStrategy, Sort, SubPlan, SubqueryScan, Unique, UpdatePlan, ValuesPlan, WindowAggPlan,
-    WindowFuncPlan, concat_schema, schema_width,
+    AppendPlan, BitmapHeapScan, BitmapIndexScan, CteScanPlan, DeletePlan, Filter, Gather,
+    GroupingPlan, HashAggregate, HashJoin, IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit,
+    MergeJoin, MergePlan, NestedLoopJoin, NodeStats, Plan, PlanColumn, Project, RecursiveUnionPlan,
+    ResultPlan, SeqScan, SetOpPlan, SetOpStrategy, Sort, SubPlan, SubqueryScan, Unique, UpdatePlan,
+    ValuesPlan, WindowAggPlan, WindowFuncPlan, WorkTableScanPlan, concat_schema, schema_width,
 };
 use crate::query::{
     AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
-    InsertSource, JoinTree, JoinType, OpKind, Query, RangeTblEntry, SelectQuery, SortGroupClause,
-    TargetEntry, UpdateQuery, Var, WindowFrame, WindowFrameExclusion, WindowFrameMode,
-    WindowFuncExpr,
+    InsertSource, JoinTree, JoinType, MergeQuery, OpKind, Query, RangeTblEntry, SelectQuery,
+    SortGroupClause, TargetEntry, UpdateQuery, Var, WindowFrame, WindowFrameExclusion,
+    WindowFrameMode, WindowFuncExpr,
 };
 
 /// A planner bound to one catalog and cost model.
@@ -124,6 +124,7 @@ impl<'a> Planner<'a> {
             Query::Insert(query) => self.plan_insert(query),
             Query::Update(query) => self.plan_update(query),
             Query::Delete(query) => self.plan_delete(query),
+            Query::Merge(query) => self.plan_merge(query),
             Query::CreateTable(query) => self.plan_create_table(query),
         }
     }
@@ -329,6 +330,9 @@ impl<'a> Planner<'a> {
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
         required_sort: Option<&[SortGroupClause]>,
     ) -> Result<Plan, PlannerError> {
+        if rte.cte.is_some() {
+            return self.cte_scan(rte, filters);
+        }
         if rte.subquery.is_some() {
             return self.subquery_scan(rte, filters);
         }
@@ -541,6 +545,65 @@ impl<'a> Planner<'a> {
             }
         }
         Ok(best_plan)
+    }
+
+    /// Plans a range-table entry that scans a common table expression.
+    ///
+    /// Materialized CTEs become a [`Plan::CteScan`] over their body; inlined
+    /// CTEs reuse the ordinary subquery path. Recursive CTEs whose body is a
+    /// set operation become a [`Plan::RecursiveUnion`] with a working-table
+    /// scan and a recursion depth guard.
+    fn cte_scan(&self, rte: &RangeTblEntry, filters: Vec<Expr>) -> Result<Plan, PlannerError> {
+        let reference = rte
+            .cte
+            .as_ref()
+            .expect("cte_scan is only called for CTE entries");
+        let subquery = rte
+            .subquery
+            .as_ref()
+            .expect("CTE entries carry their analyzed query");
+        let schema: Vec<PlanColumn> = rte
+            .columns
+            .iter()
+            .map(|column| PlanColumn::new(&column.name, column.type_oid))
+            .collect();
+        let width = schema_width(&schema).max(1);
+        if reference.recursive {
+            if let Some(set_op) = &subquery.set_op {
+                let seed = self.plan_select(&set_op.left)?;
+                let recursive_term = self.plan_select(&set_op.right)?;
+                let working_table = Plan::WorkTableScan(WorkTableScanPlan {
+                    cte_index: reference.index,
+                    name: reference.name.clone(),
+                    schema: schema.clone(),
+                    stats: NodeStats::new(Cost::ZERO, seed.rows(), width),
+                });
+                let rows = seed.rows();
+                let cost = Cost::new(
+                    seed.startup_cost(),
+                    seed.total_cost() + recursive_term.total_cost() * 10.0,
+                );
+                return Ok(Plan::RecursiveUnion(RecursiveUnionPlan {
+                    seed: Box::new(seed),
+                    working_table: Box::new(working_table),
+                    recursive_term: Box::new(recursive_term),
+                    max_depth: crate::plan::DEFAULT_RECURSION_DEPTH,
+                    schema,
+                    stats: NodeStats::new(cost, rows, width),
+                }));
+            }
+        }
+        if reference.materialized {
+            let subplan = self.plan_select(subquery)?;
+            return Ok(Plan::CteScan(CteScanPlan {
+                cte_index: reference.index,
+                name: reference.name.clone(),
+                stats: NodeStats::new(subplan.cost(), subplan.rows(), width),
+                schema,
+                subplan: Box::new(subplan),
+            }));
+        }
+        self.subquery_scan(rte, filters)
     }
 
     /// Plans a range-table entry that is a subquery in `FROM`.
@@ -1659,6 +1722,10 @@ impl<'a> Planner<'a> {
                     args: function.args.clone(),
                     star: function.star,
                     frame: function.frame.clone(),
+                    frame_descriptor: crate::query::FrameDescriptor::compile(
+                        &function.frame,
+                        !function.order_by.is_empty(),
+                    ),
                     result_type: function.result_type,
                 });
             }
@@ -1851,6 +1918,43 @@ impl<'a> Planner<'a> {
             relation_oid: query.relation.relation_oid,
             input: Box::new(input),
             returning: query.returning.clone(),
+            stats: NodeStats::new(cost, rows, width),
+        }))
+    }
+
+    fn plan_merge(&self, query: &MergeQuery) -> Result<Plan, PlannerError> {
+        let input = self.plan_from_where(&query.rtable, &query.jointree, &None, None, None)?;
+        let target_rows = self.relation_stats(&query.target).tuples;
+        let rows = input.rows().max(target_rows);
+        let action_cost = query.whens.len().max(1) as f64;
+        let cost = Cost::new(
+            input.startup_cost(),
+            input.total_cost()
+                + rows * (self.model.cpu_tuple_cost + self.model.cpu_operator_cost * action_cost),
+        );
+        let schema: Vec<PlanColumn> = if query.returning.is_empty() {
+            query
+                .target
+                .columns
+                .iter()
+                .map(|column| PlanColumn::new(&column.name, column.type_oid))
+                .collect()
+        } else {
+            query
+                .returning
+                .iter()
+                .map(|entry| PlanColumn::new(entry.name.clone(), entry.type_oid()))
+                .collect()
+        };
+        let width = schema_width(&schema).max(1);
+        Ok(Plan::Merge(MergePlan {
+            relation_name: query.target.relation_name.clone(),
+            relation_oid: query.target.relation_oid,
+            input: Box::new(input),
+            on: query.on.clone(),
+            whens: query.whens.clone(),
+            returning: query.returning.clone(),
+            schema,
             stats: NodeStats::new(cost, rows, width),
         }))
     }
@@ -2213,11 +2317,19 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
         Plan::Gather(node) => collect_plan_rtes(&node.input, out),
         Plan::HashAggregate(node) => collect_plan_rtes(&node.input, out),
         Plan::Grouping(node) => collect_plan_rtes(&node.input, out),
+        Plan::CteScan(node) => collect_plan_rtes(&node.subplan, out),
+        Plan::WorkTableScan(_) => {}
+        Plan::RecursiveUnion(node) => {
+            collect_plan_rtes(&node.seed, out);
+            collect_plan_rtes(&node.working_table, out);
+            collect_plan_rtes(&node.recursive_term, out);
+        }
         Plan::WindowAgg(node) => collect_plan_rtes(&node.input, out),
         Plan::CreateTable(_) => {}
         Plan::Insert(node) => collect_plan_rtes(&node.source, out),
         Plan::Update(node) => collect_plan_rtes(&node.input, out),
         Plan::Delete(node) => collect_plan_rtes(&node.input, out),
+        Plan::Merge(node) => collect_plan_rtes(&node.input, out),
         Plan::Result(_) | Plan::Values(_) => {}
     }
 }

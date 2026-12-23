@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::command::{CommandSpec, RunConfig, RunOutcome, RunStatus, run};
 use crate::diff::{DEFAULT_CONTEXT, unified_diff};
@@ -89,6 +89,8 @@ pub struct TestResult {
     pub status: TestStatus,
     /// Diff or error message shown for non-passing tests.
     pub detail: String,
+    /// Wall-clock time spent on this test.
+    pub duration: Duration,
 }
 
 impl TestResult {
@@ -98,6 +100,7 @@ impl TestResult {
             name: name.into(),
             status: TestStatus::Pass,
             detail: String::new(),
+            duration: Duration::ZERO,
         }
     }
 
@@ -107,6 +110,7 @@ impl TestResult {
             name: name.into(),
             status: TestStatus::Fail,
             detail: detail.into(),
+            duration: Duration::ZERO,
         }
     }
 
@@ -121,6 +125,7 @@ impl TestResult {
             name,
             status: TestStatus::Timeout,
             detail,
+            duration: Duration::ZERO,
         }
     }
 }
@@ -251,7 +256,10 @@ pub fn run_regression(config: &RunnerConfig) -> io::Result<Report> {
     let tests = discover_sql(&config.corpus)?;
     let normalizer = config.normalizer();
     let results = parallel_map(&tests, config.jobs, |relative| {
-        regression_one(relative, config, expected, &normalizer)
+        let started = Instant::now();
+        let mut result = regression_one(relative, config, expected, &normalizer);
+        result.duration = started.elapsed();
+        result
     });
     Ok(Report::new(results))
 }
@@ -326,7 +334,10 @@ pub fn capture(config: &RunnerConfig) -> io::Result<Report> {
     let tests = discover_sql(&config.corpus)?;
     let normalizer = config.normalizer();
     let results = parallel_map(&tests, config.jobs, |relative| {
-        capture_one(relative, config, expected, &normalizer)
+        let started = Instant::now();
+        let mut result = capture_one(relative, config, expected, &normalizer);
+        result.duration = started.elapsed();
+        result
     });
     Ok(Report::new(results))
 }
@@ -369,7 +380,10 @@ pub fn run_differential(config: &DifferentialConfig) -> io::Result<Report> {
     let tests = discover_sql(&config.corpus)?;
     let normalizer = differential_normalizer(config);
     let results = parallel_map(&tests, config.jobs, |relative| {
-        differential_one(relative, config, &normalizer)
+        let started = Instant::now();
+        let mut result = differential_one(relative, config, &normalizer);
+        result.duration = started.elapsed();
+        result
     });
     Ok(Report::new(results))
 }

@@ -35,6 +35,7 @@ use crate::pageinspect::{
     FLAG_DIRECTORY, FLAG_SUMMARY, IndexItem, IndexStat, PageClass, PageHeaderInfo, PageInspect,
     scan_stat,
 };
+use crate::stats::BrinStats;
 use crate::store::Store;
 use crate::tid::Tid;
 
@@ -610,6 +611,32 @@ impl BrinIndex {
         self.meta.ntuples == 0
     }
 
+    /// Returns BRIN page and range statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] / [`IndexError::Storage`] when a page
+    /// cannot be read.
+    pub fn stats(&mut self) -> Result<BrinStats, IndexError> {
+        let mut stats = BrinStats {
+            ranges: self.meta.range_count,
+            pages_per_range: self.meta.pages_per_range,
+            summary_pages: 0,
+            revmap_pages: 0,
+            values_indexed: self.meta.ntuples,
+        };
+        for block in 1..self.store.nblocks() {
+            let page = self.store.read(block)?;
+            let header = read_header(&page)?;
+            match header.kind {
+                BrinPageKind::Summary => stats.summary_pages += 1,
+                BrinPageKind::Revmap => stats.revmap_pages += 1,
+                BrinPageKind::Free => {}
+            }
+        }
+        Ok(stats)
+    }
+
     /// Extracts the heap block from a tuple identifier.
     #[must_use]
     pub fn heap_block(tid: Tid) -> u32 {
@@ -1006,6 +1033,37 @@ impl BrinIndex {
         write_meta(&mut self.store, &self.meta)
     }
 
+    /// Adds entries to the existing summaries instead of rebuilding them.
+    ///
+    /// `sorted` must be non-decreasing by heap block. Each entry updates its
+    /// range's minimum, maximum and null count in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError::Corrupt`] when the input is unsorted or a key is
+    /// oversized and [`IndexError::Storage`] on I/O failure.
+    pub fn summarize_incremental(
+        &mut self,
+        sorted: &[(u32, Option<Vec<u8>>)],
+    ) -> Result<(), IndexError> {
+        for pair in sorted.windows(2) {
+            if pair[0].0 > pair[1].0 {
+                return Err(IndexError::Corrupt(
+                    "BRIN summarize input is not sorted by heap block".into(),
+                ));
+            }
+        }
+        for (block, value) in sorted {
+            if let Some(value) = value {
+                Self::check_key(value)?;
+            }
+            let range = *block / self.meta.pages_per_range;
+            self.update_summary(range, |summary| summary.add(value.as_deref()))?;
+            self.meta.ntuples += 1;
+        }
+        write_meta(&mut self.store, &self.meta)
+    }
+
     /// Validates every structural invariant of the BRIN index.
     ///
     /// Checks the metapage, the revmap chain (dense, cycle-free, one entry per
@@ -1159,6 +1217,7 @@ impl BrinIndex {
         let pages = u64::from(self.store.nblocks());
         let entries = self.meta.ntuples;
         let mut report = CheckReport::new(pages, entries);
+        crate::amcheck::scan_page_errors(&mut self.store, &mut report);
         if let Err(error) = self.check() {
             report.push_error(error);
         }

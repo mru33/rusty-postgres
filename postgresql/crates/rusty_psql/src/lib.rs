@@ -23,6 +23,7 @@
 //! * [`password`] implements the password prompt and its echo control;
 //! * [`variables`] performs psql-style `:name` substitution;
 //! * [`prompt`] builds the interactive prompts;
+//! * [`help`] holds the `\h` SQL help table and the grouped `\?` text;
 //! * [`history`] appends input to `~/.psql_history`;
 //! * [`error`] renders PostgreSQL-style error messages;
 //! * [`session`] ties the connection, the terminal loop and meta-commands
@@ -48,6 +49,7 @@ pub mod copy;
 pub mod edit;
 pub mod error;
 pub mod format;
+pub mod help;
 pub mod history;
 pub mod interrupt;
 pub mod lineedit;

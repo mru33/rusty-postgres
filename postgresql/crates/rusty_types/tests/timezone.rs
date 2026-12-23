@@ -24,6 +24,32 @@ fn epoch(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -
         + i64::from(second)
 }
 
+fn synthetic_zone(footer: &str) -> TzifZone {
+    fn header() -> Vec<u8> {
+        let mut header = b"TZif2".to_vec();
+        header.extend(std::iter::repeat_n(0u8, 15));
+        for count in [0u32, 0, 0, 0, 1, 1] {
+            header.extend_from_slice(&count.to_be_bytes());
+        }
+        header
+    }
+    fn block() -> Vec<u8> {
+        let mut block = vec![0u8; 4];
+        block.push(0);
+        block.push(0);
+        block.push(0);
+        block
+    }
+    let mut bytes = header();
+    bytes.extend(block());
+    bytes.extend(header());
+    bytes.extend(block());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(footer.as_bytes());
+    bytes.push(b'\n');
+    TzifZone::parse(&bytes).unwrap()
+}
+
 fn timestamp_at(epoch_seconds: i64) -> Timestamp {
     Timestamp::from_micros((epoch_seconds - EPOCH_2000) * 1_000_000)
 }
@@ -336,6 +362,51 @@ fn set_time_zone_accepts_names_and_offsets() {
     assert_eq!(named.utc_offset_at(epoch(2021, 7, 1, 0, 0, 0)), 7200);
     let utc = database.set_time_zone("UTC").unwrap();
     assert_eq!(utc.utc_offset_at(0), 0);
+}
+
+#[test]
+fn posix_julian_day_rules() {
+    let zone = synthetic_zone("EST5EDT,J60/2,J300/2");
+    assert_eq!(zone.utc_offset_at(epoch(2021, 1, 15, 12, 0, 0)), -18_000);
+    assert_eq!(zone.utc_offset_at(epoch(2021, 6, 1, 12, 0, 0)), -14_400);
+    assert_eq!(zone.utc_offset_at(epoch(2021, 12, 1, 12, 0, 0)), -18_000);
+    // J60 is March 1 in both leap and common years.
+    assert_eq!(zone.utc_offset_at(epoch(2020, 2, 29, 12, 0, 0)), -18_000);
+}
+
+#[test]
+fn posix_plain_day_rules_count_leap_day() {
+    let zone = synthetic_zone("EST5EDT,59/2,300/2");
+    assert_eq!(zone.utc_offset_at(epoch(2021, 2, 1, 12, 0, 0)), -18_000);
+    assert_eq!(zone.utc_offset_at(epoch(2020, 2, 29, 12, 0, 0)), -14_400);
+    assert_eq!(zone.utc_offset_at(epoch(2021, 6, 1, 12, 0, 0)), -14_400);
+}
+
+#[test]
+fn posix_rule_time_suffix() {
+    let zone = synthetic_zone("EST5EDT,J60/2,J300/2");
+    let start = epoch(2021, 3, 1, 7, 0, 0);
+    assert_eq!(zone.utc_offset_at(start - 1), -18_000);
+    assert_eq!(zone.utc_offset_at(start), -14_400);
+}
+
+#[test]
+fn posix_southern_hemisphere_rules() {
+    let zone = synthetic_zone("<+1030>-10:30<+11>-11,M10.1.0/2,M4.1.0/2");
+    assert_eq!(zone.utc_offset_at(epoch(2026, 1, 15, 0, 0, 0)), 39_600);
+    assert_eq!(zone.utc_offset_at(epoch(2026, 7, 15, 0, 0, 0)), 37_800);
+    assert!(zone.is_dst_at(epoch(2026, 1, 15, 0, 0, 0)));
+    assert!(!zone.is_dst_at(epoch(2026, 7, 15, 0, 0, 0)));
+}
+
+#[test]
+fn posix_no_dst_form() {
+    let utc = synthetic_zone("UTC0");
+    assert_eq!(utc.utc_offset_at(epoch(2026, 6, 1, 0, 0, 0)), 0);
+    assert!(!utc.is_dst_at(epoch(2026, 6, 1, 0, 0, 0)));
+    let kolkata = synthetic_zone("IST-5:30");
+    assert_eq!(kolkata.utc_offset_at(epoch(2026, 6, 1, 0, 0, 0)), 19_800);
+    assert_eq!(kolkata.abbreviation_at(epoch(2026, 6, 1, 0, 0, 0)), "IST");
 }
 
 #[test]

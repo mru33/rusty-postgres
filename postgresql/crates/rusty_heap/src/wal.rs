@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use rusty_storage::StorageError;
-use rusty_wal::{ResourceManager, WalError, WalRecord};
+use rusty_wal::{PAGE_IMAGE_RMID, PageImage, ResourceManager, WalError, WalRecord};
 
 use crate::error::HeapError;
 use crate::heap::HeapTable;
@@ -321,6 +321,39 @@ impl ResourceManager for HeapRedo {
         let heap_record = HeapRecord::decode(&record.payload).map_err(to_wal_error)?;
         self.table
             .apply_redo(&heap_record, record.lsn)
+            .map_err(to_wal_error)
+    }
+}
+
+/// Applies full-page images to a heap through its compression-aware page
+/// store during recovery.
+pub struct HeapPageImageRedo {
+    table: Arc<HeapTable>,
+}
+
+impl HeapPageImageRedo {
+    /// Creates a page-image redo manager for `table`.
+    #[must_use]
+    pub fn new(table: Arc<HeapTable>) -> Self {
+        Self { table }
+    }
+
+    /// Returns the heap the manager replays into.
+    #[must_use]
+    pub fn table(&self) -> &Arc<HeapTable> {
+        &self.table
+    }
+}
+
+impl ResourceManager for HeapPageImageRedo {
+    fn rmid(&self) -> u8 {
+        PAGE_IMAGE_RMID
+    }
+
+    fn redo(&mut self, record: &WalRecord) -> Result<(), WalError> {
+        let image = PageImage::decode(&record.payload)?;
+        self.table
+            .apply_page_image(image.block, &image.page)
             .map_err(to_wal_error)
     }
 }

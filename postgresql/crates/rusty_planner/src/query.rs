@@ -31,6 +31,42 @@ pub struct RangeTblEntry {
     pub columns: Vec<ResolvedColumn>,
     /// When this entry is a subquery in `FROM`, its analyzed query.
     pub subquery: Option<Box<SelectQuery>>,
+    /// When this entry scans a common table expression, its metadata.
+    pub cte: Option<CteRef>,
+}
+
+/// A reference from a range-table entry to a common table expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CteRef {
+    /// Position of the CTE in the query's CTE list.
+    pub index: usize,
+    /// CTE name.
+    pub name: String,
+    /// Whether the CTE is materialized rather than inlined.
+    pub materialized: bool,
+    /// Whether the CTE is recursive.
+    pub recursive: bool,
+}
+
+/// One analyzed common table expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteQuery {
+    /// Position in the query's CTE list.
+    pub index: usize,
+    /// CTE name.
+    pub name: String,
+    /// Output columns (declared aliases or the query's target list).
+    pub columns: Vec<ResolvedColumn>,
+    /// The analyzed CTE body.
+    pub query: Box<SelectQuery>,
+    /// Whether the CTE is materialized.
+    pub materialized: bool,
+    /// Explicit `MATERIALIZED`/`NOT MATERIALIZED` hint, if written.
+    pub explicit: Option<bool>,
+    /// Whether the CTE is recursive.
+    pub recursive: bool,
+    /// How many times the CTE is referenced in the query.
+    pub references: usize,
 }
 
 impl RangeTblEntry {
@@ -1245,6 +1281,139 @@ impl WindowFrameExclusion {
     }
 }
 
+/// A compiled description of a window frame that an executor can evaluate
+/// without re-deriving SQL semantics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameDescriptor {
+    /// Frame mode (`ROWS`, `RANGE`, `GROUPS`).
+    pub mode: WindowFrameMode,
+    /// Start bound operator.
+    pub start: FrameBoundDescriptor,
+    /// End bound operator.
+    pub end: FrameBoundDescriptor,
+    /// Exclusion operator.
+    pub exclusion: WindowFrameExclusion,
+    /// How peer rows are detected.
+    pub peers: PeerDetection,
+}
+
+impl FrameDescriptor {
+    /// Compiles a resolved [`WindowFrame`].
+    ///
+    /// `has_order_by` selects peer detection: an ordered `RANGE` frame uses
+    /// value peers, an ordered `GROUPS` frame uses group peers, and everything
+    /// else compares physical row positions.
+    #[must_use]
+    pub fn compile(frame: &WindowFrame, has_order_by: bool) -> Self {
+        let peers = if !has_order_by {
+            PeerDetection::None
+        } else {
+            match frame.mode {
+                WindowFrameMode::Range => PeerDetection::RangePeers,
+                WindowFrameMode::Groups => PeerDetection::GroupsPeers,
+                WindowFrameMode::Rows => PeerDetection::None,
+            }
+        };
+        Self {
+            mode: frame.mode,
+            start: FrameBoundDescriptor::compile(&frame.start),
+            end: FrameBoundDescriptor::compile(&frame.end),
+            exclusion: frame.exclusion,
+            peers,
+        }
+    }
+}
+
+/// One compiled frame bound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameBoundDescriptor {
+    /// Which bound operator.
+    pub kind: FrameBoundKind,
+    /// The offset expression for `n PRECEDING`/`n FOLLOWING`.
+    pub offset: Option<Expr>,
+}
+
+impl FrameBoundDescriptor {
+    /// Compiles a resolved bound.
+    #[must_use]
+    pub fn compile(bound: &WindowFrameBound) -> Self {
+        match bound {
+            WindowFrameBound::UnboundedPreceding => Self {
+                kind: FrameBoundKind::UnboundedPreceding,
+                offset: None,
+            },
+            WindowFrameBound::Preceding(expr) => Self {
+                kind: FrameBoundKind::Preceding,
+                offset: Some((**expr).clone()),
+            },
+            WindowFrameBound::CurrentRow => Self {
+                kind: FrameBoundKind::CurrentRow,
+                offset: None,
+            },
+            WindowFrameBound::Following(expr) => Self {
+                kind: FrameBoundKind::Following,
+                offset: Some((**expr).clone()),
+            },
+            WindowFrameBound::UnboundedFollowing => Self {
+                kind: FrameBoundKind::UnboundedFollowing,
+                offset: None,
+            },
+        }
+    }
+}
+
+/// The operator of a compiled frame bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBoundKind {
+    /// `UNBOUNDED PRECEDING`
+    UnboundedPreceding,
+    /// `n PRECEDING`
+    Preceding,
+    /// `CURRENT ROW`
+    CurrentRow,
+    /// `n FOLLOWING`
+    Following,
+    /// `UNBOUNDED FOLLOWING`
+    UnboundedFollowing,
+}
+
+impl FrameBoundKind {
+    /// Returns the executor-facing operator name.
+    #[must_use]
+    pub const fn operator(self) -> &'static str {
+        match self {
+            Self::UnboundedPreceding => "unbounded_preceding",
+            Self::Preceding => "preceding",
+            Self::CurrentRow => "current_row",
+            Self::Following => "following",
+            Self::UnboundedFollowing => "unbounded_following",
+        }
+    }
+}
+
+/// How a frame finds peer rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerDetection {
+    /// Compare physical row positions (`ROWS`, or no ordering).
+    None,
+    /// Compare `ORDER BY` values (`RANGE`).
+    RangePeers,
+    /// Compare peer groups (`GROUPS`).
+    GroupsPeers,
+}
+
+impl PeerDetection {
+    /// Returns the executor-facing mode name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RangePeers => "range_peers",
+            Self::GroupsPeers => "groups_peers",
+        }
+    }
+}
+
 /// One `ORDER BY`/`GROUP BY` resolved item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortGroupClause {
@@ -1376,6 +1545,8 @@ pub struct SelectQuery {
     pub distinct_on: Vec<Expr>,
     /// Set operation producing this query's rows, when it is a set operation.
     pub set_op: Option<Box<SetOperation>>,
+    /// Common table expressions visible to this query.
+    pub ctes: Vec<CteQuery>,
 }
 
 /// A resolved set operation.
@@ -1548,6 +1719,52 @@ pub struct CreateColumn {
     pub not_null: bool,
 }
 
+/// A resolved `MERGE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeQuery {
+    /// The target relation (range-table index 1).
+    pub target: RangeTblEntry,
+    /// Target plus source range table.
+    pub rtable: Vec<RangeTblEntry>,
+    /// Left join of target and source with the `ON` condition.
+    pub jointree: JoinTree,
+    /// The analyzed `ON` condition.
+    pub on: Expr,
+    /// The `WHEN` clauses, in source order.
+    pub whens: Vec<MergeWhenPlan>,
+    /// `RETURNING` target list.
+    pub returning: Vec<TargetEntry>,
+}
+
+/// One resolved `WHEN ... THEN ...` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeWhenPlan {
+    /// `true` for `WHEN MATCHED`.
+    pub matched: bool,
+    /// Optional `AND` condition.
+    pub condition: Option<Expr>,
+    /// The action to take.
+    pub action: MergeActionPlan,
+}
+
+/// A resolved `MERGE` action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeActionPlan {
+    /// `UPDATE SET ...`
+    Update(Vec<Assignment>),
+    /// `DELETE`
+    Delete,
+    /// `DO NOTHING`
+    DoNothing,
+    /// `INSERT (...) VALUES (...)`
+    Insert {
+        /// Target columns.
+        columns: Vec<ResolvedColumn>,
+        /// Values, one per column.
+        values: Vec<Expr>,
+    },
+}
+
 /// A fully analyzed statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -1559,13 +1776,15 @@ pub enum Query {
     Update(UpdateQuery),
     /// A `DELETE`.
     Delete(DeleteQuery),
+    /// A `MERGE`.
+    Merge(MergeQuery),
     /// A `CREATE TABLE`.
     CreateTable(CreateTableQuery),
 }
 
 impl Query {
     /// Returns the command tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-    /// `CREATE TABLE`).
+    /// `MERGE`, `CREATE TABLE`).
     #[must_use]
     pub const fn command_name(&self) -> &'static str {
         match self {
@@ -1573,6 +1792,7 @@ impl Query {
             Self::Insert(_) => "INSERT",
             Self::Update(_) => "UPDATE",
             Self::Delete(_) => "DELETE",
+            Self::Merge(_) => "MERGE",
             Self::CreateTable(_) => "CREATE TABLE",
         }
     }
@@ -1585,6 +1805,7 @@ impl Query {
             Self::Insert(query) => std::slice::from_ref(&query.relation),
             Self::Update(query) => &query.rtable,
             Self::Delete(query) => &query.rtable,
+            Self::Merge(query) => &query.rtable,
             Self::CreateTable(_) => &[],
         }
     }

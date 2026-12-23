@@ -41,11 +41,15 @@ use std::sync::Arc;
 
 mod budget;
 mod fragmentation;
+mod profiler;
 mod registry;
+mod shared;
 
 pub use budget::{CallbackId, MemoryBudget, MemoryPressure, Reservation};
 pub use fragmentation::FragmentationStats;
+pub use profiler::{CallsiteStats, Location, OVERFLOW_LOCATION, Profiler};
 pub use registry::{ContextStats, MemoryRegistry};
+pub use shared::{SharedContextStats, SharedMemoryContext, SharedReadMutGuard};
 
 use registry::ContextShared;
 
@@ -514,6 +518,7 @@ pub struct MemoryContext {
     allocation_count: usize,
     children: Vec<MemoryContext>,
     sensitive: bool,
+    profile_enabled: bool,
     #[cfg(test)]
     drop_probe: Option<Rc<std::cell::Cell<usize>>>,
     account: Rc<RefCell<TreeAccount>>,
@@ -547,6 +552,7 @@ impl MemoryContext {
             allocation_count: 0,
             children: Vec::new(),
             sensitive: false,
+            profile_enabled: false,
             #[cfg(test)]
             drop_probe: None,
             account: Rc::new(RefCell::new(TreeAccount {
@@ -706,6 +712,20 @@ impl MemoryContext {
         self.sensitive
     }
 
+    /// Enables or disables allocation profiling for this context.
+    ///
+    /// When enabled, successful allocations are recorded in
+    /// [`Profiler::global`] under the caller's source location.
+    pub fn profile(&mut self, enabled: bool) {
+        self.profile_enabled = enabled;
+    }
+
+    /// Returns whether allocation profiling is enabled for this context.
+    #[must_use]
+    pub fn is_profiling(&self) -> bool {
+        self.profile_enabled
+    }
+
     /// Sets the bump block size, clamped to the supported 64-256 KiB range.
     pub fn set_block_size(&mut self, block_size: usize) {
         self.bump_block_size = block_size.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
@@ -719,6 +739,7 @@ impl MemoryContext {
         let mut child = Self::with_kind(name, kind);
         child.account = Rc::clone(&self.account);
         child.sensitive = self.sensitive;
+        child.profile_enabled = self.profile_enabled;
         self.shared.add_child(&child.shared);
         self.children.push(child);
         self.children.len() - 1
@@ -770,6 +791,7 @@ impl MemoryContext {
     /// [`MemoryError::LimitExceeded`] when the context limit would be crossed,
     /// and [`MemoryError::OutOfMemory`] when the allocator cannot reserve the
     /// memory. It never panics for oversized or over-limit input.
+    #[track_caller]
     pub fn alloc(&mut self, len: usize) -> Result<AllocId, MemoryError> {
         self.alloc_inner(len, false)
     }
@@ -779,6 +801,7 @@ impl MemoryContext {
     /// # Errors
     ///
     /// Same as [`alloc`](Self::alloc).
+    #[track_caller]
     pub fn alloc_zeroed(&mut self, len: usize) -> Result<AllocId, MemoryError> {
         self.alloc_inner(len, true)
     }
@@ -813,6 +836,7 @@ impl MemoryContext {
         Ok(())
     }
 
+    #[track_caller]
     fn alloc_inner(&mut self, len: usize, zeroed: bool) -> Result<AllocId, MemoryError> {
         if len > MAX_ALLOC_SIZE {
             return Err(MemoryError::TooLarge);
@@ -850,6 +874,9 @@ impl MemoryContext {
         self.peak_bytes = self.peak_bytes.max(self.total_bytes);
         self.allocation_count += 1;
         self.publish_stats();
+        if self.profile_enabled {
+            Profiler::global().record(Location::from(std::panic::Location::caller()), len);
+        }
         Ok(AllocId {
             index,
             generation: self.generation,
@@ -1414,7 +1441,7 @@ impl<const N: usize> Default for ScratchArena<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALIGN, ContextKind, InlineVec, MemoryBudget, ScratchArena, SlotKind};
+    use super::{ALIGN, ContextKind, InlineVec, MemoryBudget, Profiler, ScratchArena, SlotKind};
     use super::{AllocId, MemoryContext, MemoryError, zeroize_bytes};
     use std::sync::Arc;
 
@@ -2189,5 +2216,68 @@ mod tests {
             assert_eq!(budget.used(), 25);
         }
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn memory_context_profile_records_counts_and_bytes() {
+        let _guard = crate::profiler::profile_test_guard();
+        let profiler = Profiler::global();
+        profiler.reset();
+        profiler.set_enabled(true);
+
+        let mut ctx = MemoryContext::new("profiled");
+        assert!(!ctx.is_profiling());
+        ctx.profile(true);
+        assert!(ctx.is_profiling());
+        for _ in 0..10 {
+            ctx.alloc(4).unwrap();
+        }
+
+        let stats = profiler.snapshot();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].allocations, 10);
+        assert_eq!(stats[0].bytes, 40);
+        assert_eq!(stats[0].peak_bytes, 4);
+    }
+
+    #[test]
+    fn memory_context_profile_disabled_records_nothing() {
+        let _guard = crate::profiler::profile_test_guard();
+        let profiler = Profiler::global();
+        profiler.reset();
+        profiler.set_enabled(true);
+
+        let mut ctx = MemoryContext::new("unprofiled");
+        ctx.alloc(16).unwrap();
+        assert!(profiler.snapshot().is_empty());
+
+        ctx.profile(true);
+        ctx.alloc(16).unwrap();
+        assert_eq!(profiler.snapshot().len(), 1);
+        ctx.profile(false);
+        ctx.alloc(16).unwrap();
+        assert_eq!(profiler.snapshot()[0].allocations, 1);
+    }
+
+    #[test]
+    fn track_caller_reports_the_caller_line() {
+        let _guard = crate::profiler::profile_test_guard();
+        let profiler = Profiler::global();
+        profiler.reset();
+        profiler.set_enabled(true);
+
+        let mut ctx = MemoryContext::new("caller");
+        ctx.profile(true);
+        let expected_line = line!() + 1;
+        ctx.alloc(8).unwrap();
+
+        let stats = profiler.snapshot();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].location.file, file!());
+        assert_eq!(stats[0].location.line, expected_line);
+        assert_ne!(
+            stats[0].location.line, 0,
+            "location must not come from the allocation implementation"
+        );
     }
 }
