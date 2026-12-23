@@ -52,6 +52,7 @@ Informational
   \z [PATTERN]           alias for \dp
   \dd [PATTERN]          list object descriptions
   \dT [PATTERN]          list data types
+  \dD [PATTERN]          list domains
   \l                     list databases
   \ef [NAME]             edit a function definition
   \ev [NAME]             edit a view definition

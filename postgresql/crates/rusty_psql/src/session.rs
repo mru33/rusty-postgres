@@ -97,6 +97,7 @@ Informational
   \z [PATTERN]           alias for \dp
   \dd [PATTERN]          list object descriptions
   \dT [PATTERN]          list data types
+  \dD [PATTERN]          list domains
   \l                     list databases
 
 Formatting
@@ -805,7 +806,24 @@ impl Session {
     }
 
     fn print_result(&self, result: &QueryResult, out: &mut dyn Write) -> io::Result<()> {
-        let text = self.render_result(result);
+        self.print_result_titled(result, None, out)
+    }
+
+    /// Prints a result, optionally with psql's catalog-command title.
+    fn print_result_titled(
+        &self,
+        result: &QueryResult,
+        title: Option<&str>,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let text = match title {
+            Some(title) => {
+                let mut settings = self.settings.clone();
+                settings.title = Some(title.to_owned());
+                render(result, &settings)
+            }
+            None => self.render_result(result),
+        };
         if text.is_empty() {
             return Ok(());
         }
@@ -895,7 +913,8 @@ impl Session {
             | MetaCommand::ListExtensions { .. }
             | MetaCommand::ListPrivileges { .. }
             | MetaCommand::ListComments { .. }
-            | MetaCommand::ListTypes { .. } => self.run_catalog(&command, out, err),
+            | MetaCommand::ListTypes { .. }
+            | MetaCommand::ListDomains { .. } => self.run_catalog(&command, out, err),
             MetaCommand::Connect(database) => self.reconnect(database, out, err),
             MetaCommand::ConnectionInfo => {
                 writeln!(out, "{}", self.connection_info())?;
@@ -1074,7 +1093,8 @@ impl Session {
             | MetaCommand::ListExtensions { pattern, .. }
             | MetaCommand::ListPrivileges { pattern }
             | MetaCommand::ListComments { pattern }
-            | MetaCommand::ListTypes { pattern, .. } => pattern.as_deref(),
+            | MetaCommand::ListTypes { pattern, .. }
+            | MetaCommand::ListDomains { pattern, .. } => pattern.as_deref(),
             _ => None,
         };
         if let MetaCommand::Describe {
@@ -1085,10 +1105,10 @@ impl Session {
             && is_name_pattern(name)
         {
             let sql = crate::catalog::all_relations(*verbose, *system);
-            return self.query_meta(&sql, Some(name), out, err);
+            return self.query_meta(Some(command), &sql, Some(name), out, err);
         }
         match catalog_query(command) {
-            Some(CatalogQuery::Single(sql)) => self.query_meta(&sql, pattern, out, err),
+            Some(CatalogQuery::Single(sql)) => self.query_meta(Some(command), &sql, pattern, out, err),
             Some(CatalogQuery::Describe {
                 check,
                 columns,
@@ -1111,6 +1131,7 @@ impl Session {
 
     fn query_meta(
         &mut self,
+        command: Option<&MetaCommand>,
         sql: &str,
         pattern: Option<&str>,
         out: &mut dyn Write,
@@ -1128,7 +1149,23 @@ impl Session {
                     if let Some(pattern) = pattern {
                         filter_rows(&mut result, pattern);
                     }
-                    self.print_result(&result, out)?;
+                    if result.rows.is_empty() {
+                        if let Some(noun) = command.and_then(crate::catalog::catalog_not_found_noun) {
+                            match pattern {
+                                Some(pattern) => {
+                                    writeln!(out, "Did not find any {noun} named \"{pattern}\".")?
+                                }
+                                None => writeln!(out, "Did not find any {noun}.")?,
+                            }
+                            continue;
+                        }
+                        if let Some(MetaCommand::Describe { name: Some(name), .. }) = command {
+                            writeln!(out, "Did not find any relation named \"{name}\".")?;
+                            continue;
+                        }
+                    }
+                    let title = command.and_then(crate::catalog::catalog_title);
+                    self.print_result_titled(&result, title, out)?;
                 }
                 Ok(MetaOutcome::Continue)
             }
@@ -1179,7 +1216,7 @@ impl Session {
                 if !self.settings.quiet {
                     writeln!(out, "{} \"{}.{}\"", relation_title(&kind), schema, relation)?;
                 }
-                self.query_meta(&columns, pattern.as_deref(), out, err)?;
+                self.query_meta(None, &columns, pattern.as_deref(), out, err)?;
                 self.describe_details(&kind, Some(&schema), &relation, out, err)
             }
             Err(error) => {

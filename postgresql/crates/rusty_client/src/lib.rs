@@ -63,6 +63,8 @@ mod protocol;
 mod replication;
 mod socket;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod tests;
 mod transaction;
 mod value;

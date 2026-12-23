@@ -109,6 +109,13 @@ pub enum MetaCommand {
         /// Optional client-side name filter.
         pattern: Option<String>,
     },
+    /// `\dD[+] [pattern]`: list domains.
+    ListDomains {
+        /// Show extra columns.
+        verbose: bool,
+        /// Optional client-side name filter.
+        pattern: Option<String>,
+    },
     /// `\c [database]`: reconnect, keeping host, port, user and password.
     Connect(Option<String>),
     /// `\conninfo`: show connection details.
@@ -302,6 +309,10 @@ pub fn parse_meta_command(line: &str) -> Option<MetaCommand> {
             pattern: optional(),
         },
         "dT" => MetaCommand::ListTypes {
+            verbose,
+            pattern: optional(),
+        },
+        "dD" => MetaCommand::ListDomains {
             verbose,
             pattern: optional(),
         },
@@ -591,6 +602,13 @@ mod tests {
             Some(MetaCommand::ListTypes {
                 verbose: true,
                 pattern: None
+            })
+        );
+        assert_eq!(
+            parse_meta_command("\\dD app"),
+            Some(MetaCommand::ListDomains {
+                verbose: false,
+                pattern: Some("app".to_owned())
             })
         );
     }

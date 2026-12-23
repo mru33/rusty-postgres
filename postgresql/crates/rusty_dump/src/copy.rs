@@ -109,6 +109,42 @@ pub fn write_insert(
     type_oids: &[i32],
     on_conflict_do_nothing: bool,
 ) {
+    write_insert_header(out, table, columns);
+    out.extend_from_slice(b" VALUES (");
+    write_insert_row_values(out, row, type_oids);
+    out.push(b')');
+    write_insert_footer(out, on_conflict_do_nothing);
+}
+
+/// Appends one multi-row `INSERT` statement for `rows`.
+///
+/// All rows share the statement's table, column list and conflict clause, so
+/// they must have the same width. An empty slice writes nothing.
+pub fn write_insert_rows(
+    out: &mut Vec<u8>,
+    table: &str,
+    columns: Option<&[String]>,
+    rows: &[Vec<Option<Vec<u8>>>],
+    type_oids: &[i32],
+    on_conflict_do_nothing: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    write_insert_header(out, table, columns);
+    out.extend_from_slice(b" VALUES ");
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(b", ");
+        }
+        out.push(b'(');
+        write_insert_row_values(out, row, type_oids);
+        out.push(b')');
+    }
+    write_insert_footer(out, on_conflict_do_nothing);
+}
+
+fn write_insert_header(out: &mut Vec<u8>, table: &str, columns: Option<&[String]>) {
     out.extend_from_slice(b"INSERT INTO ");
     out.extend_from_slice(table.as_bytes());
     if let Some(columns) = columns {
@@ -121,7 +157,9 @@ pub fn write_insert(
         }
         out.push(b')');
     }
-    out.extend_from_slice(b" VALUES (");
+}
+
+fn write_insert_row_values(out: &mut Vec<u8>, row: &[Option<Vec<u8>>], type_oids: &[i32]) {
     for (index, value) in row.iter().enumerate() {
         if index > 0 {
             out.extend_from_slice(b", ");
@@ -132,7 +170,9 @@ pub fn write_insert(
             Some(value) => write_insert_value(out, value, oid),
         }
     }
-    out.push(b')');
+}
+
+fn write_insert_footer(out: &mut Vec<u8>, on_conflict_do_nothing: bool) {
     if on_conflict_do_nothing {
         out.extend_from_slice(b" ON CONFLICT DO NOTHING");
     }
@@ -270,6 +310,27 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "INSERT INTO \"t\" (\"a\", \"b\") VALUES (1, 'x') ON CONFLICT DO NOTHING;\n"
         );
+    }
+
+    #[test]
+    fn multi_row_inserts_share_one_statement() {
+        let rows = vec![
+            vec![Some(b"1".to_vec()), Some(b"a".to_vec())],
+            vec![None, Some(b"b".to_vec())],
+        ];
+        let mut out = Vec::new();
+        write_insert_rows(&mut out, "\"t\"", None, &rows, &[INT4_OID, 25], false);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "INSERT INTO \"t\" VALUES (1, 'a'), (NULL, 'b');\n"
+        );
+    }
+
+    #[test]
+    fn empty_multi_row_insert_writes_nothing() {
+        let mut out = Vec::new();
+        write_insert_rows(&mut out, "\"t\"", None, &[], &[], true);
+        assert!(out.is_empty());
     }
 
     #[test]

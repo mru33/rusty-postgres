@@ -56,6 +56,8 @@ Output options:
       --column-inserts    use INSERT with column names
       --on-conflict-do-nothing
                           add ON CONFLICT DO NOTHING to inserts
+      --rows-per-insert=NROWS
+                          rows per INSERT; implies --inserts
   -O, --no-owner          do not emit owner changes
   -x, --no-acl            do not emit privilege changes
       --no-tablespaces    do not emit tablespace assignments
@@ -140,6 +142,7 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         inserts: options.inserts,
         column_inserts: options.column_inserts,
         on_conflict_do_nothing: options.on_conflict_do_nothing,
+        rows_per_insert: options.rows_per_insert,
         no_owner: options.no_owner,
         no_acl: options.no_acl,
         clean: options.clean,

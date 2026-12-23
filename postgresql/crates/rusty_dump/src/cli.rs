@@ -209,6 +209,8 @@ pub struct DumpOptions {
     pub column_inserts: bool,
     /// `--on-conflict-do-nothing`.
     pub on_conflict_do_nothing: bool,
+    /// `--rows-per-insert`, which also implies `--inserts`.
+    pub rows_per_insert: Option<usize>,
     /// `-O`/`--no-owner`.
     pub no_owner: bool,
     /// `-x`/`--no-acl`.
@@ -468,6 +470,11 @@ impl DumpOptions {
             "on-conflict-do-nothing" => {
                 reject_inline(inline, &option)?;
                 self.on_conflict_do_nothing = true;
+            }
+            "rows-per-insert" => {
+                let value = take_value(inline, arguments, index, &option)?;
+                self.rows_per_insert = Some(parse_rows_per_insert(&option, &value)?);
+                self.inserts = true;
             }
             "no-owner" => {
                 reject_inline(inline, &option)?;
@@ -998,6 +1005,22 @@ fn parse_compress(option: &str, value: &str) -> Result<u8, CliError> {
     Ok(level)
 }
 
+fn parse_rows_per_insert(option: &str, value: &str) -> Result<usize, CliError> {
+    let rows: usize = value.parse().map_err(|_| CliError::InvalidValue {
+        option: option.to_owned(),
+        value: value.to_owned(),
+        expected: "a positive number of rows",
+    })?;
+    if rows == 0 {
+        return Err(CliError::InvalidValue {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            expected: "a positive number of rows",
+        });
+    }
+    Ok(rows)
+}
+
 fn parse_jobs(option: &str, value: &str) -> Result<usize, CliError> {
     let jobs: usize = value.parse().map_err(|_| CliError::InvalidValue {
         option: option.to_owned(),
@@ -1267,6 +1290,17 @@ mod tests {
         assert!(options.data_only);
         let columns = dump(&["--column-inserts"]).unwrap();
         assert!(columns.column_inserts);
+        let batched = dump(&["--rows-per-insert=8"]).unwrap();
+        assert_eq!(batched.rows_per_insert, Some(8));
+        assert!(batched.inserts, "--rows-per-insert implies --inserts");
+        assert!(matches!(
+            dump(&["--rows-per-insert=0"]),
+            Err(CliError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            dump(&["--rows-per-insert=many"]),
+            Err(CliError::InvalidValue { .. })
+        ));
     }
 
     #[test]

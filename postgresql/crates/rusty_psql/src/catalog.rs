@@ -62,9 +62,52 @@ pub fn catalog_query(command: &MetaCommand) -> Option<CatalogQuery> {
         MetaCommand::ListPrivileges { .. } => list_privileges(),
         MetaCommand::ListComments { .. } => list_comments(),
         MetaCommand::ListTypes { verbose, .. } => list_types(*verbose),
+        MetaCommand::ListDomains { verbose, .. } => list_domains(*verbose),
         _ => return None,
     };
     Some(CatalogQuery::Single(single))
+}
+
+/// Title psql shows above a catalog command's table, if any.
+#[must_use]
+pub fn catalog_title(command: &MetaCommand) -> Option<&'static str> {
+    match command {
+        MetaCommand::ListDatabases { .. } => Some("List of databases"),
+        MetaCommand::ListRelations { kind, .. } => Some(match kind {
+            RelationKind::Table => "List of tables",
+            RelationKind::Index => "List of indexes",
+            RelationKind::Sequence => "List of sequences",
+            RelationKind::View => "List of views",
+            RelationKind::MaterializedView => "List of materialized views",
+        }),
+        MetaCommand::Describe { name: None, .. } => Some("List of relations"),
+        MetaCommand::ListSchemas { .. } => Some("List of schemas"),
+        MetaCommand::ListRoles { .. } => Some("List of roles"),
+        MetaCommand::ListFunctions { .. } => Some("List of functions"),
+        MetaCommand::ListExtensions { .. } => Some("List of installed extensions"),
+        MetaCommand::ListPrivileges { .. } => Some("Access privileges"),
+        MetaCommand::ListComments { .. } => Some("Object descriptions"),
+        MetaCommand::ListTypes { .. } => Some("List of data types"),
+        MetaCommand::ListDomains { .. } => Some("List of domains"),
+        _ => None,
+    }
+}
+
+/// Plural noun for the "Did not find any ..." message psql prints instead of
+/// an empty table, for the commands that use it.
+#[must_use]
+pub fn catalog_not_found_noun(command: &MetaCommand) -> Option<&'static str> {
+    match command {
+        MetaCommand::ListRelations { kind, .. } => Some(match kind {
+            RelationKind::Table => "tables",
+            RelationKind::Index => "indexes",
+            RelationKind::Sequence => "sequences",
+            RelationKind::View => "views",
+            RelationKind::MaterializedView => "materialized views",
+        }),
+        MetaCommand::Describe { name: None, .. } => Some("relations"),
+        _ => None,
+    }
 }
 
 /// Quotes `value` as a SQL string literal.
@@ -318,6 +361,37 @@ pub fn list_types(verbose: bool) -> String {
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
          LEFT JOIN pg_catalog.pg_authid r ON r.oid = t.typowner \
          WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
+    );
+    sql
+}
+
+/// `\dD` and `\dD+`: list domains.
+#[must_use]
+pub fn list_domains(verbose: bool) -> String {
+    let mut sql = String::from(
+        "SELECT n.nspname AS \"Schema\", t.typname AS \"Name\", \
+         pg_catalog.format_type(t.typbasetype, t.typtypmod) AS \"Type\", \
+         (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type bt \
+          WHERE c.oid = t.typcollation AND bt.oid = t.typbasetype \
+          AND t.typcollation <> bt.typcollation) AS \"Collation\", \
+         CASE WHEN t.typnotnull THEN 'not null' END AS \"Nullable\", \
+         t.typdefault AS \"Default\", \
+         pg_catalog.array_to_string(ARRAY( \
+           SELECT pg_catalog.pg_get_constraintdef(r.oid, true) \
+           FROM pg_catalog.pg_constraint r WHERE t.oid = r.contypid), ' ') AS \"Check\"",
+    );
+    if verbose {
+        sql.push_str(
+            ", pg_catalog.array_to_string(t.typacl, E'\\n') AS \"Access privileges\", \
+             pg_catalog.pg_get_userbyid(t.typowner) AS \"Owner\", \
+             pg_catalog.col_description(t.oid, 0) AS \"Description\"",
+        );
+    }
+    sql.push_str(
+        " FROM pg_catalog.pg_type t \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+         WHERE t.typtype = 'd' \
+         AND n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     );
     sql
 }
@@ -656,6 +730,12 @@ mod tests {
         assert!(list_privileges().contains("c.relacl AS \"Access privileges\""));
         assert!(list_comments().contains("FROM pg_catalog.pg_description d"));
         assert!(list_types(true).contains("t.typcategory AS \"Category\""));
+        assert!(list_domains(false).contains("WHERE t.typtype = 'd'"));
+        assert!(list_domains(false).contains("pg_catalog.format_type(t.typbasetype, t.typtypmod)"));
+        assert!(list_domains(false).contains("AS \"Check\""));
+        assert!(!list_domains(false).contains("AS \"Owner\""));
+        assert!(list_domains(true).contains("AS \"Owner\""));
+        assert!(list_domains(true).contains("AS \"Description\""));
     }
 
     #[test]

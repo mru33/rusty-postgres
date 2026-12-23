@@ -25,6 +25,8 @@ pub struct RenderOptions {
     pub column_inserts: bool,
     /// Add `ON CONFLICT DO NOTHING` to inserts.
     pub on_conflict_do_nothing: bool,
+    /// Rows per multi-row `INSERT`; `None` writes one row per statement.
+    pub rows_per_insert: Option<usize>,
     /// Leave out owner changes.
     pub no_owner: bool,
     /// Leave out privilege changes.
@@ -1765,20 +1767,23 @@ fn data_block(table: &TableData, options: &RenderOptions) -> Option<DataBlock> {
     let inserts = options.inserts || options.column_inserts;
     let mut data = Vec::new();
     let mut rows = 0u64;
-    for row in &table.rows {
+    let rows_per_insert = options.rows_per_insert.unwrap_or(1).max(1);
+    for chunk in table.rows.chunks(rows_per_insert) {
         if inserts {
-            copy::write_insert(
+            copy::write_insert_rows(
                 &mut data,
                 &qualified,
                 options.column_inserts.then_some(columns.as_slice()),
-                row,
+                chunk,
                 &table.type_oids,
                 options.on_conflict_do_nothing,
             );
         } else {
-            copy::write_copy_row(&mut data, row);
+            for row in chunk {
+                copy::write_copy_row(&mut data, row);
+            }
         }
-        rows += 1;
+        rows += chunk.len() as u64;
     }
     if inserts {
         if rows == 0 {
@@ -2349,6 +2354,17 @@ mod tests {
         });
         assert!(!sql.contains("COPY "));
         assert!(sql.contains("INSERT INTO \"public\".\"child\" VALUES (1);"));
+    }
+
+    #[test]
+    fn rows_per_insert_groups_rows() {
+        let sql = planned(RenderOptions {
+            inserts: true,
+            rows_per_insert: Some(2),
+            ..RenderOptions::default()
+        });
+        assert!(sql.contains("INSERT INTO \"public\".\"child\" VALUES (1), (2);"));
+        assert!(!sql.contains("INSERT INTO \"public\".\"child\" VALUES (1);"));
     }
 
     #[test]
