@@ -46,9 +46,15 @@ the caller's segment size and requires it to be non-zero.
 MAX_RECORD_SIZE - HEADER_SIZE` and `MIN_COMPRESSION_SAVING = 32`
 (`rusty_wal/src/record.rs:MAX_RECORD_SIZE`).
 
-There is no magic number, version field, page header, padding or alignment:
-the writer concatenates encoded records and a record may span segments
-(`rusty_wal/src/writer.rs:WalWriter::write_bytes`). `WalRecord::peek_len`
+The serialized header is parsed into `RecordHeader` (length, compression flag,
+prev, xid, rmid, info, CRC) while `WalRecord` stays the in-memory record used by
+redo and the index; the payload is opaque to the header parser
+(`rusty_wal/src/record.rs:RecordHeader`).
+
+The record layout itself has no magic or version field, and records may span
+segments (`rusty_wal/src/writer.rs:WalWriter::write_bytes`). Versioning lives in
+the WAL directory marker (§6.1), so an old log without a marker still scans as
+legacy version 1 while a future version fails closed. `WalRecord::peek_len`
 rejects a zero length, a length below the header size and a length above the
 16 MiB cap, bounding allocation from a corrupt length field.
 
@@ -142,6 +148,13 @@ before flushing it (`rusty_storage/src/buffer.rs:prepare_wal`).
   `recycle` removes `.ready` if present, else the active file, fsyncs and
   treats a missing file as success.
 
+The directory format marker (`rusty_wal/src/format.rs`) is a 16-byte
+`wal-format` file: magic `0x5250_5746`, format version, CRC32C and zero reserved
+bytes. This build writes version 2. A directory without the marker is treated
+as legacy version 1 and still accepted; a newer version is rejected with
+`Corrupt` before any segment is scanned. The marker is written atomically, so a
+crash leaves either the legacy interpretation or a complete marker.
+
 `TimelineId(u32)` uses `INVALID = 0`, `FIRST = 1` and prints as eight hex
 digits (`rusty_wal/src/timeline.rs`). A timeline history file
 `<timeline>.history` holds lines `timeline<TAB>LSN<TAB>reason`; malformed lines
@@ -194,6 +207,13 @@ the codec and appends. `flush_upto(lsn)`:
 
 The reported durable LSN can therefore understate what the fsyncs made durable.
 Sealing keeps the dirty set to one segment.
+
+`RelationFile` now distinguishes `fsync` from `fdatasync` through
+`Disk::datasync` (file-backed disks call the real `fdatasync`). A benchmark
+note matters here: appending to a WAL segment changes its size metadata, so
+`fdatasync` is not automatically cheaper than `fsync`; the two should be
+measured separately for appends and in-place overwrites on the target
+filesystem (`rusty_storage::bench::sync_benchmark`).
 
 `GroupCommitWriter` (`rusty_wal/src/group_commit.rs`) runs one writer thread:
 
@@ -274,6 +294,17 @@ The buffer pool's `BufferPool::checkpoint` (`rusty_storage/src/buffer.rs`) is a
 separate mechanism: it records the durable WAL LSN as `redo_lsn`, flushes all
 dirty buffers, and returns `Checkpoint { redo_lsn, end_lsn, flushed }`. The two
 are not wired together in these crates; a server must do that.
+
+`rusty_wal/src/checkpoint.rs` adds the durable checkpoint descriptor. A
+`CheckpointManifest` carries a lineage (checkpoint id, parent, timeline,
+cluster id, seed id), redo/end LSNs, segment size, creation time and server
+version in a fixed 85-byte little-endian layout with a format version and
+CRC32C; equal manifests serialize to identical bytes. `publish_checkpoint`
+enforces the crash-safe order: data durable, then manifest (temp, fsync,
+rename, directory fsync), then the control file, and only then WAL retirement
+below the redo LSN. `recover_checkpoint` refuses to mix the two sources: it
+reports `Installed`, `ManifestAhead` or `ControlAhead`, and fails closed when
+the control checkpoint claims an LSN past the durable WAL end.
 
 ## 11. Replay, tail classification and crash recovery
 

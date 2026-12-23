@@ -5,6 +5,10 @@
 //! meant for relative comparison, not for regression thresholds.
 
 use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +82,121 @@ impl BenchReport {
         }
         table
     }
+}
+
+/// One `fsync`/`fdatasync` measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncBenchRow {
+    /// `"fsync"` or `"fdatasync"`.
+    pub primitive: &'static str,
+    /// `"append"` (file grows) or `"overwrite"` (same size).
+    pub mode: &'static str,
+    /// Median latency.
+    pub p50: Duration,
+    /// 99th-percentile latency.
+    pub p99: Duration,
+}
+
+impl SyncBenchRow {
+    fn render(&self) -> String {
+        format!(
+            "{:<10} {:<10} p50 {:>10} us  p99 {:>10} us",
+            self.primitive,
+            self.mode,
+            self.p50.as_micros(),
+            self.p99.as_micros()
+        )
+    }
+}
+
+fn percentile(mut samples: Vec<Duration>, fraction: f64) -> Duration {
+    if samples.is_empty() {
+        return Duration::ZERO;
+    }
+    samples.sort_unstable();
+    let index = ((samples.len() - 1) as f64 * fraction).round() as usize;
+    samples[index]
+}
+
+fn sync_samples(
+    path: &PathBuf,
+    mode: &'static str,
+    datsync: bool,
+    iterations: usize,
+) -> Vec<Duration> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .expect("benchmark file");
+    let block = [0x5Au8; 8192];
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        if mode == "append" {
+            file.seek(SeekFrom::End(0)).expect("seek end");
+        } else {
+            file.seek(SeekFrom::Start(0)).expect("seek start");
+        }
+        file.write_all(&block).expect("benchmark write");
+        let start = Instant::now();
+        if datsync {
+            rusty_sys::fdatasync(file.as_raw_fd()).expect("fdatasync");
+        } else {
+            rusty_sys::fsync(file.as_raw_fd()).expect("fsync");
+        }
+        samples.push(start.elapsed());
+    }
+    samples
+}
+
+/// Measures `fsync` against `fdatasync` for appends and in-place overwrites.
+///
+/// Appending changes the file size, so `fdatasync` may have to flush the same
+/// metadata as `fsync`; overwriting a fixed-size file is where the two usually
+/// diverge.  Run this on the target filesystem and compare p50/p99 rather than
+/// assuming one is cheaper.
+#[must_use]
+pub fn sync_benchmark(iterations: usize) -> Vec<SyncBenchRow> {
+    let iterations = iterations.max(1);
+    let base = std::env::temp_dir().join(format!(
+        "rusty-sync-bench-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut rows = Vec::new();
+    for mode in ["append", "overwrite"] {
+        for (primitive, datsync) in [("fsync", false), ("fdatasync", true)] {
+            let path = base.with_extension(format!("{mode}-{primitive}"));
+            let samples = sync_samples(&path, mode, datsync, iterations);
+            rows.push(SyncBenchRow {
+                primitive,
+                mode,
+                p50: percentile(samples.clone(), 0.5),
+                p99: percentile(samples, 0.99),
+            });
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    rows
+}
+
+/// Renders a sync benchmark as a table with a short interpretation note.
+#[must_use]
+pub fn render_sync_benchmark(rows: &[SyncBenchRow]) -> String {
+    let mut table = String::from("sync benchmark\n");
+    for row in rows {
+        table.push_str(&row.render());
+        table.push('\n');
+    }
+    table.push_str(
+        "note: appends update size metadata, so fdatasync may not be cheaper; measure both.\n",
+    );
+    table
 }
 
 fn blank_page(tag: BufferTag) -> Result<Page, StorageError> {
@@ -200,7 +319,7 @@ pub fn run_benchmarks(config: BenchConfig) -> BenchReport {
 
 #[cfg(test)]
 mod tests {
-    use super::{BenchConfig, run_benchmarks};
+    use super::{BenchConfig, render_sync_benchmark, run_benchmarks, sync_benchmark};
 
     #[test]
     fn benchmark_smoke() {
@@ -223,5 +342,20 @@ mod tests {
         let table = report.render();
         assert!(table.contains("random buffer hits"));
         assert!(table.contains("sharded scaling  8 thr"));
+    }
+
+    #[test]
+    fn sync_benchmark_smoke() {
+        let rows = sync_benchmark(2);
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert!(row.p50 <= row.p99, "{row:?}");
+        }
+        let table = render_sync_benchmark(&rows);
+        assert!(table.contains("fsync"));
+        assert!(table.contains("fdatasync"));
+        assert!(table.contains("append"));
+        assert!(table.contains("overwrite"));
+        assert!(table.contains("may not be cheaper"));
     }
 }

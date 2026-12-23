@@ -153,8 +153,10 @@ default `Off` in `rusty_storage/src/buffer.rs`) and per heap
 - `nblocks` returns the highest occupied block across segments; a sparse hole
   below the last segment is counted in the address space.
 - `extend_to`/`extend` `ftruncate` each affected segment to the exact length.
-- `fsync`/`fdatasync` iterate every open segment; `Drop` closes descriptors by
-  clearing the map.
+- `fsync`/`fdatasync` iterate every open segment; `fdatasync` reaches
+  `Disk::datasync`, which file-backed disks implement with the real
+  `fdatasync`, while other disks fall back to a full sync. `Drop` closes
+  descriptors by clearing the map.
 
 ### 4.1 Direct I/O
 

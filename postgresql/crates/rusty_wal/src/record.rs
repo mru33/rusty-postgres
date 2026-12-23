@@ -57,6 +57,90 @@ const RMID_OFFSET: usize = 16;
 const INFO_OFFSET: usize = 17;
 const CRC_OFFSET: usize = 18;
 
+/// The fixed, checksummed header of one on-disk record.
+///
+/// This is the parsed view of the serialized bytes; [`WalRecord`] is the
+/// in-memory record the rest of the system uses.  The payload between the
+/// header and `total_len` is opaque to the header parser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordHeader {
+    /// Total stored length, including the header and payload.
+    pub total_len: usize,
+    /// Whether the payload is stored compressed.
+    pub compressed: bool,
+    /// LSN of the previous record in the log.
+    pub prev: Lsn,
+    /// Transaction id that produced the record.
+    pub xid: u32,
+    /// Resource-manager id.
+    pub rmid: u8,
+    /// Resource-manager specific info tag.
+    pub info: u8,
+    /// Stored CRC32C.
+    pub checksum: u32,
+}
+
+impl RecordHeader {
+    /// Parses and validates the header at the start of `buf`.
+    ///
+    /// Only the fixed fields are read; the caller must still check that
+    /// `total_len` bytes are present and verify the checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Corrupt`] for a truncated or invalid length field.
+    pub fn parse(buf: &[u8]) -> Result<Self, WalError> {
+        let total_len = WalRecord::peek_len(buf)?;
+        Ok(Self {
+            total_len,
+            compressed: WalRecord::is_compressed(buf),
+            prev: Lsn::new(u64::from_le_bytes(
+                buf[PREV_OFFSET..PREV_OFFSET + 8]
+                    .try_into()
+                    .expect("header slice has exactly eight bytes"),
+            )),
+            xid: u32::from_le_bytes(
+                buf[XID_OFFSET..XID_OFFSET + 4]
+                    .try_into()
+                    .expect("header slice has exactly four bytes"),
+            ),
+            rmid: buf[RMID_OFFSET],
+            info: buf[INFO_OFFSET],
+            checksum: u32::from_le_bytes(
+                buf[CRC_OFFSET..CRC_OFFSET + 4]
+                    .try_into()
+                    .expect("header slice has exactly four bytes"),
+            ),
+        })
+    }
+
+    /// Verifies the stored checksum against the first `total_len` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Corrupt`] when the buffer is short or the checksum
+    /// does not match.
+    pub fn verify_checksum(&self, buf: &[u8]) -> Result<(), WalError> {
+        if buf.len() < self.total_len {
+            return Err(WalError::corrupt(format!(
+                "truncated record: have {} of {} bytes",
+                buf.len(),
+                self.total_len
+            )));
+        }
+        let mut checked = buf[..self.total_len].to_vec();
+        checked[CRC_OFFSET..CRC_OFFSET + 4].fill(0);
+        let actual = crc32c(&checked);
+        if actual != self.checksum {
+            return Err(WalError::corrupt(format!(
+                "record checksum mismatch: stored {:#010X}, computed {actual:#010X}",
+                self.checksum
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A decoded WAL record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalRecord {
@@ -240,38 +324,10 @@ impl WalRecord {
     /// [`MAX_UNCOMPRESSED_PAYLOAD`] and codec failures all return
     /// [`WalError::Corrupt`].
     pub fn decode_with(buf: &[u8], lsn: Lsn, codec: &dyn WalCodec) -> Result<Self, WalError> {
-        let total = Self::peek_len(buf)?;
-        let compressed = Self::is_compressed(buf);
-        if buf.len() < total {
-            return Err(WalError::corrupt(format!(
-                "truncated record: have {} of {total} bytes",
-                buf.len()
-            )));
-        }
-        let stored_crc = u32::from_le_bytes([
-            buf[CRC_OFFSET],
-            buf[CRC_OFFSET + 1],
-            buf[CRC_OFFSET + 2],
-            buf[CRC_OFFSET + 3],
-        ]);
-        let mut checked = buf[..total].to_vec();
-        checked[CRC_OFFSET..CRC_OFFSET + 4].fill(0);
-        let actual_crc = crc32c(&checked);
-        if actual_crc != stored_crc {
-            return Err(WalError::corrupt(format!(
-                "record checksum mismatch: stored {stored_crc:#010X}, computed {actual_crc:#010X}"
-            )));
-        }
-        let prev = Lsn::new(u64::from_le_bytes(
-            buf[PREV_OFFSET..PREV_OFFSET + 8]
-                .try_into()
-                .expect("header slice has exactly eight bytes"),
-        ));
-        let xid = u32::from_le_bytes(
-            buf[XID_OFFSET..XID_OFFSET + 4]
-                .try_into()
-                .expect("header slice has exactly four bytes"),
-        );
+        let header = RecordHeader::parse(buf)?;
+        header.verify_checksum(buf)?;
+        let total = header.total_len;
+        let compressed = header.compressed;
         let payload = if compressed {
             if total < HEADER_SIZE + UNCOMPRESSED_LEN_SIZE {
                 return Err(WalError::corrupt(
@@ -302,10 +358,10 @@ impl WalRecord {
         };
         Ok(Self {
             lsn,
-            prev,
-            xid,
-            rmid: buf[RMID_OFFSET],
-            info: buf[INFO_OFFSET],
+            prev: header.prev,
+            xid: header.xid,
+            rmid: header.rmid,
+            info: header.info,
             payload,
         })
     }
@@ -313,7 +369,7 @@ impl WalRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER_SIZE, MAX_RECORD_SIZE, WalRecord};
+    use super::{HEADER_SIZE, MAX_RECORD_SIZE, RecordHeader, WalRecord};
     use crate::error::WalError;
     use crate::lsn::Lsn;
 
@@ -334,6 +390,26 @@ mod tests {
         assert_eq!(decoded.rmid, record.rmid);
         assert_eq!(decoded.info, record.info);
         assert_eq!(decoded.payload, record.payload);
+    }
+
+    #[test]
+    fn record_header_exposes_the_on_disk_fields() {
+        let record = sample();
+        let encoded = record.encode().unwrap();
+        let header = RecordHeader::parse(&encoded).unwrap();
+        assert_eq!(header.total_len, encoded.len());
+        assert!(!header.compressed);
+        assert_eq!(header.prev, record.prev);
+        assert_eq!(header.xid, record.xid);
+        assert_eq!(header.rmid, record.rmid);
+        assert_eq!(header.info, record.info);
+        header.verify_checksum(&encoded).unwrap();
+
+        let mut corrupt = encoded;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        assert!(header.verify_checksum(&corrupt).unwrap_err().is_corrupt());
+        assert!(RecordHeader::parse(&corrupt[..2]).unwrap_err().is_corrupt());
     }
 
     #[test]

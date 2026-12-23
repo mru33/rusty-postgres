@@ -772,15 +772,17 @@ impl RelationFile {
     /// Flushes every segment's data (but not necessarily metadata) to stable
     /// storage.
     ///
-    /// The [`Disk`] interface has one durability barrier, so this performs the
-    /// same operation as [`fsync`](Self::fsync).
+    /// File-backed segments issue `fdatasync`; other [`Disk`] implementations
+    /// fall back to their full sync.  Use this for WAL appends and page
+    /// overwrites, and [`fsync`](Self::fsync) when file size or directory
+    /// metadata must be durable too.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError::Io`] when a sync fails.
     pub fn fdatasync(&mut self) -> Result<(), StorageError> {
         for disk in self.segments.values_mut() {
-            disk.sync()?;
+            disk.datasync()?;
         }
         Ok(())
     }

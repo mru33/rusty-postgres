@@ -177,6 +177,7 @@ impl WalWriter {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let naming = SegmentNaming::new(config.timeline, config.segment_size)?;
+        crate::format::WalFormat::current().write(&dir)?;
         let file = open_segment(&naming, &dir, 0)?;
         fsync_dir(&dir)?;
         Ok(Self {
