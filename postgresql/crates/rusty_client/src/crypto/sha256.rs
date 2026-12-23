@@ -69,8 +69,8 @@ const ROUND: [u32; 64] = [
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
     let mut schedule = [0u32; 64];
-    for (word, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*chunk);
+    for (word, chunk) in schedule.iter_mut().zip(block.chunks(4)) {
+        *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     for i in 16..64 {
         let s0 = schedule[i - 15].rotate_right(7)
@@ -140,13 +140,13 @@ pub(crate) fn digest(input: &[u8]) -> [u8; 32] {
     let bit_len = (input.len() as u64).wrapping_mul(8);
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.as_chunks::<64>().0 {
+    for block in padded.chunks(64) {
         compress(&mut state, block);
     }
 
     let mut out = [0u8; 32];
-    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *chunk = word.to_be_bytes();
+    for (chunk, word) in out.chunks_mut(4).zip(state) {
+        chunk.copy_from_slice(&word.to_be_bytes());
     }
     out
 }

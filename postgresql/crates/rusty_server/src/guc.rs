@@ -280,8 +280,7 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         name: "client_min_messages",
         default_value: "notice",
         kind: GucKind::Enum(&[
-            "debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning",
-            "error",
+            "debug5", "debug4", "debug3", "debug2", "debug1", "log", "notice", "warning", "error",
         ]),
         context: GucContext::User,
         description: "Minimum message level sent to the client.",

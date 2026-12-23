@@ -91,7 +91,7 @@ fn run(options: &DumpOptions) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("pg_dump: connected to database \"{}\"", params.database);
     }
 
-    let mut snapshot = Snapshot::begin(client)?;
+    let mut snapshot = Snapshot::begin_in(client, &params.database)?;
     let catalog = snapshot.discover()?;
     if options.verbose {
         eprintln!(

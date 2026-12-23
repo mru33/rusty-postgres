@@ -502,6 +502,11 @@ impl Session {
             out.extend(ready_for_query(self.state.tx_status));
             return;
         }
+        if let Some(error) = unsupported_create(sql) {
+            self.report_error(out, &error);
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
         if let Some(target) = parse_reset(sql) {
             let outcome = target.and_then(|target| match target {
                 Some(name) => self
@@ -1014,6 +1019,21 @@ fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
         target = Some(word.trim_matches('"').to_owned());
     }
     Some(Ok(target))
+}
+
+/// Recognized `CREATE` forms that have no engine implementation.
+fn unsupported_create(sql: &str) -> Option<DbError> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("create") {
+        return None;
+    }
+    let object = words.next()?.to_ascii_lowercase();
+    let supported = matches!(
+        object.as_str(),
+        "function" | "view" | "domain" | "type" | "role" | "schema"
+    );
+    supported.then(|| DbError::feature_not_supported(&format!("CREATE {object}")))
 }
 
 /// Parses `RESET name` and `RESET ALL`, which the SQL parser does not model.

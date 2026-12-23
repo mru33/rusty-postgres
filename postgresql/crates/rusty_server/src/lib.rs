@@ -59,17 +59,33 @@
 //! `CREATE TABLE` grammar has no `USING` clause, so that parameter is the only
 //! selector.
 //!
+//! ## Utility statements
+//!
+//! `DROP TABLE` and `DROP INDEX` remove storage, indexes and catalog rows;
+//! `IF EXISTS`, multiple names and `CASCADE`/`RESTRICT` are accepted. Other
+//! `DROP` object kinds report their PostgreSQL SQLSTATE or `0A000` when the
+//! object cannot be removed through the current catalog API.
+//!
+//! `ALTER TABLE` supports `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN` and
+//! `RENAME TO` (the actions `rusty_sql` parses). `CREATE TEMPORARY TABLE`
+//! creates a normal relation tracked for removal when the session ends.
+//! `TRUNCATE`, `ANALYZE`, `VACUUM` and `COMMENT ON` are wired to the storage and
+//! catalog layers. `SET` accepts the usual parameter forms and `RESET name` /
+//! `RESET ALL` are handled by the session. Planner `enable_*` toggles are
+//! accepted as no-ops.
+//!
 //! ## Current limits
 //!
-//! Catalog changes made by `CREATE TABLE`, `CREATE INDEX` and `DROP INDEX`
-//! are not undone by `ROLLBACK`, and savepoints are rejected.
-//! `COPY ... FROM STDIN` and `COPY ... TO STDOUT` support text and CSV.
-//! B-tree indexes back ordinary and bitmap heap scans on both access methods;
-//! index-only scans are rewritten to heap-fetching index scans because the
-//! index adapter does not store covering payloads. `CREATE INDEX
+//! Catalog changes made by DDL are not undone by `ROLLBACK`, and savepoints
+//! are rejected. `COPY ... FROM STDIN` and `COPY ... TO STDOUT` support text
+//! and CSV. B-tree indexes back ordinary and bitmap heap scans on both access
+//! methods; index-only scans are rewritten to heap-fetching index scans because
+//! the index adapter does not store covering payloads. `CREATE INDEX
 //! CONCURRENTLY`, non-B-tree index methods, expression indexes and partial
 //! indexes return `0A000`. Set operations, subqueries and window functions
-//! also return `0A000`.
+//! also return `0A000`. `CREATE FUNCTION`, `CREATE VIEW`, `CREATE DOMAIN`,
+//! `CREATE TYPE`, `CREATE ROLE` and `CREATE SCHEMA` return `0A000` because the
+//! statement forms are not modeled by the server engine.
 //!
 //! ## Authentication and TLS
 //!

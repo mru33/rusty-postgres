@@ -1,0 +1,287 @@
+//! End-to-end tests for DDL and utility statements.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusty_client::{Client, ClientOptions, QueryResult, SslMode};
+use rusty_initdb::{AuthMethod, Options, initialize};
+use rusty_server::{Config, Server, ServerHandle};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct Cluster {
+    directory: PathBuf,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "rusty_server_utility_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut options = Options::with_pgdata(&directory);
+        options.username = Some("postgres".to_owned());
+        options.auth_local = AuthMethod::Trust;
+        options.auth_host = AuthMethod::Trust;
+        options.no_locale = true;
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        initialize(&options, &mut input, &mut out, &mut err).expect("initdb creates the cluster");
+        Self { directory }
+    }
+
+    fn path(&self) -> &Path {
+        &self.directory
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn start_server(cluster: &Cluster) -> ServerHandle {
+    let mut config = Config::new();
+    config.set("port", "0").expect("ephemeral port");
+    config
+        .set("listen_addresses", "127.0.0.1")
+        .expect("loopback");
+    config
+        .set("unix_socket_directories", "")
+        .expect("no unix socket");
+    config
+        .set(
+            "data_directory",
+            cluster.path().to_str().expect("utf-8 path"),
+        )
+        .expect("data directory");
+    config.set("log_statement", "none").expect("quiet logs");
+    Server::start(config).expect("server starts")
+}
+
+fn connect(handle: &ServerHandle) -> Client {
+    let port = handle.local_addr().expect("TCP listener").port();
+    let options = ClientOptions::new("postgres")
+        .with_host("127.0.0.1")
+        .with_port(port)
+        .with_database("postgres")
+        .with_sslmode(SslMode::Disable);
+    Client::connect(options).expect("client connects")
+}
+
+fn run(client: &mut Client, sql: &str) -> Vec<QueryResult> {
+    client.simple_query(sql).expect("query succeeds")
+}
+
+fn text(result: &QueryResult, row: usize, column: usize) -> Option<String> {
+    result.rows[row][column]
+        .as_ref()
+        .map(|bytes| String::from_utf8(bytes.clone()).expect("utf-8 value"))
+}
+
+#[test]
+fn drop_table_removes_storage_and_catalog_rows() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE dropped (id int)");
+    run(&mut client, "INSERT INTO dropped VALUES (1)");
+    run(&mut client, "CREATE INDEX dropped_id ON dropped (id)");
+    run(&mut client, "DROP TABLE dropped");
+
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_class WHERE relname::text = 'dropped'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+    let error = client
+        .simple_query("SELECT * FROM dropped")
+        .expect_err("table is gone");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    run(&mut client, "DROP TABLE IF EXISTS missing");
+    let error = client
+        .simple_query("DROP TABLE missing")
+        .expect_err("missing table");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    // The name can be reused.
+    run(&mut client, "CREATE TABLE dropped (id int)");
+    run(&mut client, "INSERT INTO dropped VALUES (2)");
+    let results = run(&mut client, "SELECT id FROM dropped");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn alter_table_supports_the_parsed_actions() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(&mut client, "CREATE TABLE altered (id int)");
+    run(&mut client, "INSERT INTO altered VALUES (1)");
+    run(&mut client, "ALTER TABLE altered ADD COLUMN name text");
+    let results = run(&mut client, "SELECT name IS NULL FROM altered");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    run(
+        &mut client,
+        "ALTER TABLE altered RENAME COLUMN name TO label",
+    );
+    run(&mut client, "ALTER TABLE altered RENAME TO renamed");
+    run(
+        &mut client,
+        "INSERT INTO renamed (id, label) VALUES (2, 'x')",
+    );
+    let results = run(&mut client, "SELECT label FROM renamed WHERE id = 2");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("x"));
+
+    run(&mut client, "ALTER TABLE renamed DROP COLUMN label");
+    let results = run(&mut client, "SELECT * FROM renamed ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(results[0].rows[0].len(), 1);
+    run(
+        &mut client,
+        "ALTER TABLE renamed ADD COLUMN IF NOT EXISTS id int",
+    );
+    run(
+        &mut client,
+        "ALTER TABLE renamed DROP COLUMN IF EXISTS nope",
+    );
+    let error = client
+        .simple_query("ALTER TABLE renamed DROP COLUMN nope")
+        .expect_err("missing column");
+    assert_eq!(error.sqlstate(), Some("42703"));
+
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_class WHERE relname::text = 'renamed'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+         WHERE c.relname::text = 'renamed' AND a.attname::text = 'label'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn truncate_analyze_vacuum_and_comment() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE utility (id int, name text)");
+    run(&mut client, "INSERT INTO utility VALUES (1, 'a'), (2, 'b')");
+    run(&mut client, "TRUNCATE TABLE utility");
+    let results = run(&mut client, "SELECT count(*) FROM utility");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "INSERT INTO utility VALUES (1, 'a')");
+    run(&mut client, "ANALYZE utility");
+    run(&mut client, "VACUUM utility");
+    run(&mut client, "CREATE INDEX utility_id ON utility (id)");
+    let before = run(&mut client, "SELECT count(*) FROM pg_description");
+    let before = text(&before[0], 0, 0).unwrap().parse::<i64>().unwrap();
+    run(&mut client, "COMMENT ON TABLE utility IS 'a table'");
+    run(&mut client, "COMMENT ON COLUMN utility.id IS 'identifier'");
+    run(&mut client, "COMMENT ON INDEX utility_id IS 'an index'");
+    let results = run(&mut client, "SELECT count(*) FROM pg_description");
+    let after = text(&results[0], 0, 0).unwrap().parse::<i64>().unwrap();
+    assert_eq!(after, before + 3);
+    run(&mut client, "COMMENT ON TABLE utility IS NULL");
+    let results = run(&mut client, "SELECT count(*) FROM pg_description");
+    let removed = text(&results[0], 0, 0).unwrap().parse::<i64>().unwrap();
+    assert_eq!(removed, before + 2);
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn set_and_reset_forms() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "SET synchronous_commit = off");
+    let results = run(&mut client, "SHOW synchronous_commit");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("off"));
+    run(&mut client, "SET enable_seqscan = false");
+    let results = run(&mut client, "SHOW enable_seqscan");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("off"));
+    run(&mut client, "SET statement_timeout = 1000");
+    run(&mut client, "SET client_min_messages = debug1");
+    let results = run(&mut client, "SHOW client_min_messages");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("debug1"));
+
+    run(&mut client, "RESET synchronous_commit");
+    let results = run(&mut client, "SHOW synchronous_commit");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("on"));
+    run(&mut client, "RESET ALL");
+    let results = run(&mut client, "SHOW enable_seqscan");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("on"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn short_values_insert_uses_defaults() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE short (a int, b int)");
+    run(&mut client, "INSERT INTO short VALUES (1)");
+    run(&mut client, "INSERT INTO short VALUES (2, 3), (4)");
+    let results = run(&mut client, "SELECT count(*) FROM short");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("3"));
+    let results = run(&mut client, "SELECT b IS NULL FROM short WHERE a = 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn temporary_table_disappears_with_the_session() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut first = connect(&handle);
+    run(&mut first, "CREATE TEMPORARY TABLE temp_only (id int)");
+    run(&mut first, "INSERT INTO temp_only VALUES (1)");
+    let results = run(&mut first, "SELECT count(*) FROM temp_only");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    first.close().expect("clean termination");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let mut second = connect(&handle);
+    let error = second
+        .simple_query("SELECT * FROM temp_only")
+        .expect_err("temporary table is gone");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+    second.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

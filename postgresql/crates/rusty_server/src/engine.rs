@@ -62,10 +62,10 @@ use rusty_sql::ast::{
     CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt, ExprKind, IndexColumn,
     InsertSource, ObjectName, Statement, TruncateStmt, VacuumStmt,
 };
-use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_storage::BufferPool;
 use rusty_types::Datum;
 use rusty_types::oid;
+use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_wal::{WalConfig, WalWriter};
 
 use crate::dispatch::{QueryResult, field_description};
@@ -1584,6 +1584,7 @@ impl EngineInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         statement: &Statement,
@@ -1600,12 +1601,8 @@ impl EngineInner {
             }
             Statement::CreateIndex(create) => self.create_index(create, snapshot, xid, command_id),
             Statement::Drop(drop) => self.drop_statement(drop, snapshot, xid, command_id),
-            Statement::AlterTable(alter) => {
-                self.alter_table(alter, snapshot, xid, command_id)
-            }
-            Statement::Truncate(truncate) => {
-                self.truncate(truncate, snapshot, xid, command_id)
-            }
+            Statement::AlterTable(alter) => self.alter_table(alter, snapshot, xid, command_id),
+            Statement::Truncate(truncate) => self.truncate(truncate, snapshot, xid, command_id),
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
@@ -2029,15 +2026,12 @@ impl EngineInner {
                 .relation(&name.parts[0].value)
                 .map_err(|_| undefined_relation(&name.parts[0].value)),
             2 => {
-                let namespace = self
-                    .catalog
-                    .namespace(&name.parts[0].value)
-                    .map_err(|_| {
-                        DbError::new(
-                            sqlstate::INVALID_SCHEMA_NAME,
-                            format!("schema \"{}\" does not exist", name.parts[0].value),
-                        )
-                    })?;
+                let namespace = self.catalog.namespace(&name.parts[0].value).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{}\" does not exist", name.parts[0].value),
+                    )
+                })?;
                 self.catalog
                     .relation_in(namespace.oid, &name.parts[1].value)
                     .map_err(|_| undefined_relation(&name.parts[1].value))
@@ -2067,7 +2061,7 @@ impl EngineInner {
                 while row.len() < count {
                     let span = row.last().map_or(insert.span, |expression| expression.span);
                     row.push(rusty_sql::ast::Expr {
-                        kind: ExprKind::Default,
+                        kind: ExprKind::Literal(rusty_sql::ast::Literal::Null),
                         span,
                     });
                 }
@@ -2251,13 +2245,17 @@ impl EngineInner {
             let source = &self.catalog;
             let mut target = Catalog::new();
             for namespace in source.namespaces() {
-                target.add_namespace(namespace.clone()).map_err(catalog_error)?;
+                target
+                    .add_namespace(namespace.clone())
+                    .map_err(catalog_error)?;
             }
             for role in source.roles() {
                 target.add_role(role.clone()).map_err(catalog_error)?;
             }
             for database in source.databases() {
-                target.add_database(database.clone()).map_err(catalog_error)?;
+                target
+                    .add_database(database.clone())
+                    .map_err(catalog_error)?;
             }
             for entry in source.types() {
                 target.add_type(entry.clone()).map_err(catalog_error)?;
@@ -2271,7 +2269,9 @@ impl EngineInner {
                 }
             }
             for function in source.functions() {
-                target.add_function(function.clone()).map_err(catalog_error)?;
+                target
+                    .add_function(function.clone())
+                    .map_err(catalog_error)?;
             }
             for relation in kept {
                 for index in source.indexes_on(relation) {
@@ -2280,12 +2280,16 @@ impl EngineInner {
                     }
                 }
                 for constraint in source.constraints_on(relation) {
-                    target.add_constraint(constraint.clone()).map_err(catalog_error)?;
+                    target
+                        .add_constraint(constraint.clone())
+                        .map_err(catalog_error)?;
                 }
             }
             let search_path: Vec<String> = source.search_path().to_vec();
             let search_path: Vec<&str> = search_path.iter().map(String::as_str).collect();
-            target.set_search_path(&search_path).map_err(catalog_error)?;
+            target
+                .set_search_path(&search_path)
+                .map_err(catalog_error)?;
             target
         };
         self.catalog = target;
@@ -2338,12 +2342,7 @@ impl EngineInner {
             for index_oid in index_oids {
                 self.indexes.remove(&index_oid);
                 let _ = fs::remove_file(index_path(&self.data_dir, index_oid));
-                self.remove_index_rows(
-                    Oid::new(index_oid),
-                    &snapshot,
-                    xid,
-                    CommandId::MAX,
-                )?;
+                self.remove_index_rows(Oid::new(index_oid), &snapshot, xid, CommandId::MAX)?;
                 excluded_indexes.insert(index_oid);
             }
             self.remove_relation_rows(relation_oid, &snapshot, xid, CommandId::MAX)?;
@@ -2362,7 +2361,10 @@ impl EngineInner {
                 }
             }
         }
-        self.rebuild_catalog(|relation| !oids.contains(&relation.oid.value()), &excluded_indexes)?;
+        self.rebuild_catalog(
+            |relation| !oids.contains(&relation.oid.value()),
+            &excluded_indexes,
+        )?;
         self.clog
             .set_status(xid, TransactionStatus::Committed)
             .map_err(mvcc_error)?;
@@ -2386,7 +2388,10 @@ impl EngineInner {
         }
         tables
             .iter()
-            .map(|relation| self.resolve_relation(&relation.table).map(|relation| relation.oid))
+            .map(|relation| {
+                self.resolve_relation(&relation.table)
+                    .map(|relation| relation.oid)
+            })
             .collect()
     }
 
@@ -2458,8 +2463,7 @@ impl EngineInner {
         let oids = self.target_relation_oids(&analyze.tables)?;
         for oid in oids {
             let method = self.relation_method(oid)?;
-            let storage =
-                ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+            let storage = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
             match storage {
                 TableStorage::Heap(table) => {
                     table
@@ -2487,7 +2491,11 @@ impl EngineInner {
             .map(|raw| TransactionId::from_u32(*raw))
             .unwrap_or(self.next_xid);
         for oid in oids {
-            let relation = self.catalog.relation_by_oid(oid).map_err(catalog_error)?.clone();
+            let relation = self
+                .catalog
+                .relation_by_oid(oid)
+                .map_err(catalog_error)?
+                .clone();
             if relation.is_system() {
                 continue;
             }
@@ -2496,10 +2504,8 @@ impl EngineInner {
                 AccessMethod::Heap => {
                     let path = relation_path(&self.data_dir, oid.value());
                     self.relations.remove(&oid.value());
-                    let driver = VacuumDriver::new(
-                        &path,
-                        VacuumOptions::new().with_analyze(vacuum.analyze),
-                    );
+                    let driver =
+                        VacuumDriver::new(&path, VacuumOptions::new().with_analyze(vacuum.analyze));
                     let params = VacuumParams::new(snapshot, &self.clog, xid, oldest_xmin);
                     let outcome = driver.vacuum(&params).map_err(vacuum_error)?;
                     let table = HeapTable::open(&path).map_err(heap_error)?;
@@ -2522,12 +2528,13 @@ impl EngineInner {
                     }
                 }
                 AccessMethod::Columnar => {
-                    let storage =
-                        ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let storage = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
                     let TableStorage::Columnar(table) = storage else {
                         return Err(wrong_storage());
                     };
-                    table.vacuum_mvcc(oldest_xmin, &self.clog).map_err(columnar_error)?;
+                    table
+                        .vacuum_mvcc(oldest_xmin, &self.clog)
+                        .map_err(columnar_error)?;
                 }
             }
         }
@@ -2745,7 +2752,10 @@ impl EngineInner {
                         }
                         return Err(DbError::new(
                             "42701",
-                            format!("column \"{}\" of relation \"{}\" already exists", column.name.value, relation.name),
+                            format!(
+                                "column \"{}\" of relation \"{}\" already exists",
+                                column.name.value, relation.name
+                            ),
                         ));
                     }
                     let mut not_null = false;
@@ -3908,10 +3918,7 @@ fn index_error(error: rusty_index::IndexError) -> DbError {
 }
 
 fn vacuum_error(error: rusty_vacuum::VacuumError) -> DbError {
-    DbError::new(
-        sqlstate::INTERNAL_ERROR,
-        format!("vacuum error: {error}"),
-    )
+    DbError::new(sqlstate::INTERNAL_ERROR, format!("vacuum error: {error}"))
 }
 
 fn columnar_error(error: rusty_columnar::TableError) -> DbError {
@@ -4474,11 +4481,7 @@ fn alias_value(name: &str) -> Datum {
 
 /// Projects a stored row onto the visible schema, filling compatibility
 /// columns that have no stored data.
-fn project_row(
-    row: Vec<Datum>,
-    schema: &[PlanColumn],
-    mapping: &[Option<usize>],
-) -> Vec<Datum> {
+fn project_row(row: Vec<Datum>, schema: &[PlanColumn], mapping: &[Option<usize>]) -> Vec<Datum> {
     schema
         .iter()
         .enumerate()

@@ -276,7 +276,12 @@ fn execute_set(state: &mut SessionState, set: &SetStmt) -> Result<QueryResult, D
             }
             let mut parts = Vec::with_capacity(expressions.len());
             for expression in expressions {
-                let value = eval_expr(state, expression)?;
+                let value = match &expression.kind {
+                    ExprKind::ColumnRef(reference) if reference.parts.len() == 1 => {
+                        Value::from_datum(Datum::Text(reference.parts[0].value.clone()))
+                    }
+                    _ => eval_expr(state, expression)?,
+                };
                 match value.datum {
                     Datum::Null => {
                         return Err(DbError::invalid_parameter_value(&name, "NULL"));

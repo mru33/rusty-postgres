@@ -7,7 +7,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusty_client::{
@@ -18,6 +18,7 @@ use rusty_initdb::{AuthMethod, Options, initialize};
 use rusty_server::{Config, Server, ServerHandle};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
 struct Cluster {
     directory: PathBuf,
@@ -57,10 +58,14 @@ impl Drop for Cluster {
 struct TestServer {
     handle: ServerHandle,
     _cluster: Cluster,
+    _guard: MutexGuard<'static, ()>,
 }
 
 impl TestServer {
     fn start() -> Self {
+        let guard = SERVER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cluster = Cluster::new();
         let sockets = cluster.path().join("sockets");
         std::fs::create_dir_all(&sockets).expect("socket directory");
@@ -86,6 +91,7 @@ impl TestServer {
         Self {
             handle,
             _cluster: cluster,
+            _guard: guard,
         }
     }
 
@@ -205,6 +211,21 @@ fn named_portal_roundtrip() {
         .expect("statement closes");
     run(&mut client, "COMMIT");
 
+    client.close().expect("clean termination");
+}
+
+#[test]
+fn text_query_parameters_are_rejected_cleanly() {
+    let server = TestServer::start();
+    let mut client = server.connect_tcp();
+
+    let error = client
+        .execute("SELECT $1::int4", &[Some("7")])
+        .expect_err("the server does not accept query parameters");
+    assert_eq!(error.sqlstate(), Some("0A000"));
+
+    let results = run(&mut client, "SELECT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
     client.close().expect("clean termination");
 }
 

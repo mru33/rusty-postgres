@@ -29,6 +29,7 @@ enum Flavor {
 pub struct Snapshot {
     client: Client,
     flavor: Flavor,
+    database_hint: String,
 }
 
 /// Table rows read for a data block.
@@ -68,7 +69,25 @@ impl Snapshot {
         Ok(Self {
             client,
             flavor: Flavor::Postgres,
+            database_hint: String::new(),
         })
+    }
+
+    /// Opens the snapshot transaction and records the database name.
+    ///
+    /// Servers whose `pg_database` catalog is not exposed as rows still get a
+    /// correct database identity in the dump.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server rejects the transaction statement.
+    pub fn begin_in(
+        client: Client,
+        database: impl Into<String>,
+    ) -> Result<Self, DumpError> {
+        let mut snapshot = Self::begin(client)?;
+        snapshot.database_hint = database.into();
+        Ok(snapshot)
     }
 
     /// Begins a snapshot that reuses an exported snapshot identifier.
@@ -89,6 +108,7 @@ impl Snapshot {
         Ok(Self {
             client,
             flavor: Flavor::Postgres,
+            database_hint: String::new(),
         })
     }
 
@@ -237,6 +257,17 @@ impl Snapshot {
             DATABASE_SQL
         };
         let rows = Rows::fetch(&mut self.client, sql)?;
+        if rows.rows.is_empty() && self.flavor == Flavor::Rusty {
+            return Ok(Database {
+                name: if self.database_hint.is_empty() {
+                    "postgres".to_owned()
+                } else {
+                    self.database_hint.clone()
+                },
+                encoding: "UTF8".to_owned(),
+                ..Database::default()
+            });
+        }
         let row = rows.first()?;
         Ok(Database {
             name: rows.text(row, "name")?.to_owned(),
@@ -286,15 +317,41 @@ impl Snapshot {
         Ok(extensions)
     }
 
+    fn rusty_types(&mut self) -> Result<Vec<Type>, DumpError> {
+        let rows = Rows::fetch(&mut self.client, ENUM_TYPES_RUSTY_SQL)?;
+        let mut types: Vec<Type> = Vec::new();
+        for row in &rows.rows {
+            let oid = rows.oid(row, "oid")?;
+            let label = rows.text(row, "label")?.to_owned();
+            if let Some(last) = types.last_mut() {
+                if last.oid == oid {
+                    if let TypeKind::Enum(labels) = &mut last.kind {
+                        labels.push(label);
+                    }
+                    continue;
+                }
+            }
+            let schema = schema_name(
+                rows.text(row, "namespace_oid")?.parse().unwrap_or(0),
+                rows.text(row, "schema")?,
+            );
+            types.push(Type {
+                oid,
+                schema,
+                name: rows.text(row, "name")?.to_owned(),
+                owner: rows.text(row, "owner")?.to_owned(),
+                acl: split_acl(rows.text(row, "acl")?),
+                comment: None,
+                kind: TypeKind::Enum(vec![label]),
+            });
+        }
+        Ok(types)
+    }
+
     fn types(&mut self) -> Result<Vec<Type>, DumpError> {
         let mut types = Vec::new();
 
-        let enum_sql = if self.flavor == Flavor::Rusty {
-            ENUM_TYPES_RUSTY_SQL
-        } else {
-            ENUM_TYPES_SQL
-        };
-        let rows = Rows::fetch(&mut self.client, enum_sql)?;
+        let rows = Rows::fetch(&mut self.client, ENUM_TYPES_SQL)?;
         for row in &rows.rows {
             let labels = rows
                 .text(row, "labels")?
@@ -311,11 +368,6 @@ impl Snapshot {
                 kind: TypeKind::Enum(labels),
             });
         }
-        if self.flavor == Flavor::Rusty {
-            types.sort_by_key(|entry| entry.oid);
-            return Ok(types);
-        }
-
         let rows = Rows::fetch(&mut self.client, COMPOSITE_TYPES_SQL)?;
         for row in &rows.rows {
             types.push(Type {
@@ -441,6 +493,11 @@ impl Snapshot {
         let rows = Rows::fetch(&mut self.client, sql)?;
         let mut relations = Vec::new();
         for row in &rows.rows {
+            let schema = if self.flavor == Flavor::Rusty {
+                schema_name(rows.oid(row, "namespace_oid")?, rows.text(row, "schema")?)
+            } else {
+                rows.text(row, "schema")?.to_owned()
+            };
             let parent_schema = rows.text(row, "parent_schema")?;
             let parent_table = rows.text(row, "parent_table")?;
             let partition_parent = if parent_schema.is_empty() || parent_table.is_empty() {
@@ -462,7 +519,7 @@ impl Snapshot {
             };
             relations.push(Relation {
                 oid: rows.oid(row, "oid")?,
-                schema: rows.text(row, "schema")?.to_owned(),
+                schema,
                 name: rows.text(row, "name")?.to_owned(),
                 owner: rows.text(row, "owner")?.to_owned(),
                 acl: split_acl(rows.text(row, "acl")?),
@@ -1098,17 +1155,23 @@ impl Snapshot {
             .map(|(index, relation)| ((relation.schema.clone(), relation.name.clone()), index))
             .collect();
         for row in &rows.rows {
-            let key = (
-                rows.text(row, "schema")?.to_owned(),
-                rows.text(row, "table_name")?.to_owned(),
-            );
+            let schema = if self.flavor == Flavor::Rusty {
+                schema_name(rows.oid(row, "namespace_oid")?, rows.text(row, "schema")?)
+            } else {
+                rows.text(row, "schema")?.to_owned()
+            };
+            let key = (schema, rows.text(row, "table_name")?.to_owned());
             let Some(&index) = positions.get(&key) else {
                 continue;
             };
             let mut type_name = rows.text(row, "type_name")?.to_owned();
             if type_name.is_empty() {
-                type_name = format_type_rusty(
+                let type_schema = schema_name(
+                    rows.oid(row, "type_namespace_oid")?,
                     rows.text(row, "type_schema")?,
+                );
+                type_name = format_type_rusty(
+                    &type_schema,
                     rows.text(row, "base_type")?,
                     rows.text(row, "type_category")?,
                     rows.text(row, "element_type")?,
@@ -1169,10 +1232,12 @@ impl Snapshot {
             .map(|(index, relation)| ((relation.schema.clone(), relation.name.clone()), index))
             .collect();
         for row in &rows.rows {
-            let key = (
-                rows.text(row, "schema")?.to_owned(),
-                rows.text(row, "table_name")?.to_owned(),
-            );
+            let schema = if self.flavor == Flavor::Rusty {
+                schema_name(rows.oid(row, "namespace_oid")?, rows.text(row, "schema")?)
+            } else {
+                rows.text(row, "schema")?.to_owned()
+            };
+            let key = (schema, rows.text(row, "table_name")?.to_owned());
             let Some(&index) = positions.get(&key) else {
                 continue;
             };
@@ -1189,12 +1254,17 @@ impl Snapshot {
                 }
             };
             let (definition, referenced) = if self.flavor == Flavor::Rusty {
-                let referenced_schema = rows.text(row, "referenced_schema")?;
+                let referenced_schema = schema_name(
+                    rows.text(row, "referenced_namespace_oid")?
+                        .parse()
+                        .unwrap_or(0),
+                    rows.text(row, "referenced_schema")?,
+                );
                 let referenced_table = rows.text(row, "referenced_table")?;
                 let referenced = if referenced_schema.is_empty() || referenced_table.is_empty() {
                     String::new()
                 } else {
-                    qualified_name(referenced_schema, referenced_table)
+                    qualified_name(&referenced_schema, referenced_table)
                 };
                 let Some(definition) = rusty_constraint_definition(
                     &catalog.relations[index],
@@ -1237,10 +1307,12 @@ impl Snapshot {
             .map(|(index, relation)| ((relation.schema.clone(), relation.name.clone()), index))
             .collect();
         for row in &rows.rows {
-            let key = (
-                rows.text(row, "schema")?.to_owned(),
-                rows.text(row, "table_name")?.to_owned(),
-            );
+            let schema = if self.flavor == Flavor::Rusty {
+                schema_name(rows.oid(row, "namespace_oid")?, rows.text(row, "schema")?)
+            } else {
+                rows.text(row, "schema")?.to_owned()
+            };
+            let key = (schema, rows.text(row, "table_name")?.to_owned());
             let Some(&index) = positions.get(&key) else {
                 continue;
             };
@@ -1455,7 +1527,7 @@ fn format_named_type(schema: &str, name: &str, typmod: i32) -> String {
     let mut out = if schema.is_empty() || schema == "pg_catalog" {
         name.to_owned()
     } else {
-        format!("{}.{}", quote_ident(schema), name)
+        format!("{}.{}", quote_ident(schema), quote_ident(name))
     };
     if typmod < 0 {
         return out;
@@ -1532,8 +1604,48 @@ fn encoding_name(code: i64) -> String {
     name.to_owned()
 }
 
+/// Resolves a namespace name, falling back to the built-in OID mapping when
+/// the server does not expose `pg_namespace` rows for implicit schemas.
+fn schema_name(oid: u32, discovered: &str) -> String {
+    if !discovered.is_empty() {
+        return discovered.to_owned();
+    }
+    match oid {
+        11 => "pg_catalog".to_owned(),
+        99 => "pg_toast".to_owned(),
+        2200 => "public".to_owned(),
+        other => format!("schema_{other}"),
+    }
+}
+
 fn split_acl(acl: &str) -> Vec<String> {
-    acl.split_whitespace().map(str::to_owned).collect()
+    let acl = acl.trim();
+    let Some(inner) = acl.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else {
+        return acl.split_whitespace().map(str::to_owned).collect();
+    };
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => {
+                if quoted && chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            ',' if !quoted => items.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    items.push(current);
+    items
 }
 
 fn none_if_empty(value: &str) -> Option<String> {
@@ -1692,6 +1804,20 @@ mod tests {
     }
 
     #[test]
+    fn acl_arrays_are_split_in_both_forms() {
+        assert_eq!(
+            split_acl("{owner=arwdDxt/owner,=r/owner}"),
+            ["owner=arwdDxt/owner", "=r/owner"]
+        );
+        assert_eq!(
+            split_acl("owner=arwdDxt/owner =r/owner"),
+            ["owner=arwdDxt/owner", "=r/owner"]
+        );
+        assert!(split_acl("{}").is_empty());
+        assert_eq!(split_acl("{\"a b\"=r/owner}"), ["a b=r/owner"]);
+    }
+
+    #[test]
     fn encoding_names_are_mapped() {
         assert_eq!(encoding_name(6), "UTF8");
         assert_eq!(encoding_name(0), "SQL_ASCII");
@@ -1816,35 +1942,37 @@ mod tests {
 }
 
 const DATABASE_SQL: &str = r#"
-SELECT d.datname AS name,
-       d.encoding AS encoding_code,
+SELECT d.datname AS "name",
+       d.encoding AS "encoding_code",
        pg_get_userbyid(d.datdba) AS "owner",
-       coalesce(array_to_string(d.datacl, ' '), '') AS acl,
-       coalesce(shobj_description(d.oid, 'pg_database'), '') AS comment,
-       d.datcollate AS collate,
-       d.datctype AS ctype
+       d.datacl AS "acl",
+       coalesce(shobj_description(d.oid, 'pg_database'), '') AS "comment",
+       d.datcollate AS "collate",
+       d.datctype AS "ctype"
 FROM pg_catalog.pg_database d
 WHERE d.datname = pg_catalog.current_database()
 "#;
 
 const DATABASE_RUSTY_SQL: &str = r#"
-SELECT d.datname AS name,
-       d.encoding AS encoding_code,
-       coalesce(u.rolname, '') AS "owner",
-       coalesce(array_to_string(d.datacl, ' '), '') AS acl,
-       '' AS comment,
-       '' AS collate,
-       '' AS ctype
+SELECT d.datname AS "name",
+       d.encoding AS "encoding_code",
+       coalesce(u.rolname::text, '') AS "owner",
+       d.datacl AS "acl",
+       '' AS "comment",
+       '' AS "collate",
+       '' AS "ctype"
 FROM pg_catalog.pg_database d
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = d.datdba
-WHERE d.datname = pg_catalog.current_database()
+WHERE d.datallowconn AND NOT d.datistemplate
+ORDER BY d.oid
+LIMIT 1
 "#;
 
 const SCHEMAS_SQL: &str = r#"
-SELECT n.nspname AS name,
+SELECT n.nspname AS "name",
        pg_get_userbyid(n.nspowner) AS "owner",
-       coalesce(array_to_string(n.nspacl, ' '), '') AS acl,
-       coalesce(obj_description(n.oid, 'pg_namespace'), '') AS comment
+       n.nspacl AS "acl",
+       coalesce(obj_description(n.oid, 'pg_namespace'), '') AS "comment"
 FROM pg_catalog.pg_namespace n
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_toast%'
@@ -1853,22 +1981,22 @@ ORDER BY n.nspname
 "#;
 
 const SCHEMAS_RUSTY_SQL: &str = r#"
-SELECT n.nspname AS name,
-       coalesce(u.rolname, '') AS "owner",
-       coalesce(array_to_string(n.nspacl, ' '), '') AS acl,
-       '' AS comment
+SELECT n.nspname::text AS "name",
+       coalesce(u.rolname::text, '') AS "owner",
+       n.nspacl AS "acl",
+       '' AS "comment"
 FROM pg_catalog.pg_namespace n
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = n.nspowner
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-  AND n.nspname NOT LIKE 'pg_temp_%'
-ORDER BY n.nspname
+WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname::text NOT LIKE 'pg_toast%'
+  AND n.nspname::text NOT LIKE 'pg_temp_%'
+ORDER BY n.nspname::text
 "#;
 
 const EXTENSIONS_SQL: &str = r#"
-SELECT e.extname AS name,
-       n.nspname AS schema,
-       coalesce(obj_description(e.oid, 'pg_extension'), '') AS comment
+SELECT e.extname AS "name",
+       n.nspname AS "schema",
+       coalesce(obj_description(e.oid, 'pg_extension'), '') AS "comment"
 FROM pg_catalog.pg_extension e
 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
 WHERE e.extname <> 'plpgsql'
@@ -1876,25 +2004,25 @@ ORDER BY e.extname
 "#;
 
 const EXTENSIONS_RUSTY_SQL: &str = r#"
-SELECT e.extname AS name,
-       n.nspname AS schema,
-       '' AS comment
+SELECT e.extname AS "name",
+       n.nspname AS "schema",
+       '' AS "comment"
 FROM pg_catalog.pg_extension e
 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-WHERE e.extname <> 'plpgsql'
-ORDER BY e.extname
+WHERE e.extname::text <> 'plpgsql'
+ORDER BY e.extname::text
 "#;
 
 const ENUM_TYPES_SQL: &str = r#"
-SELECT t.oid::bigint AS oid,
-       n.nspname AS schema,
-       t.typname AS name,
+SELECT t.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       t.typname AS "name",
        pg_get_userbyid(t.typowner) AS "owner",
-       coalesce(array_to_string(t.typacl, ' '), '') AS acl,
-       coalesce(obj_description(t.oid, 'pg_type'), '') AS comment,
+       t.typacl AS "acl",
+       coalesce(obj_description(t.oid, 'pg_type'), '') AS "comment",
        (SELECT string_agg(ordered.label, E'\n') FROM
-          (SELECT e.enumlabel AS label FROM pg_catalog.pg_enum e
-           WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) ordered) AS labels
+          (SELECT e.enumlabel AS "label" FROM pg_catalog.pg_enum e
+           WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) ordered) AS "labels"
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 WHERE t.typtype = 'e'
@@ -1907,30 +2035,28 @@ ORDER BY t.oid
 "#;
 
 const ENUM_TYPES_RUSTY_SQL: &str = r#"
-SELECT t.oid::text AS oid,
-       n.nspname AS schema,
-       t.typname AS name,
+SELECT t.oid::text AS "oid",
+       coalesce(n.nspname::text, '') AS "schema",
+       t.typnamespace::text AS namespace_oid,
+       t.typname::text AS "name",
        '' AS "owner",
-       '' AS acl,
-       '' AS comment,
-       (SELECT string_agg(ordered.label, E'\n') FROM
-          (SELECT e.enumlabel AS label FROM pg_catalog.pg_enum e
-           WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) ordered) AS labels
+       '' AS "acl",
+       e.enumlabel::text AS "label"
 FROM pg_catalog.pg_type t
-JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-  AND EXISTS (SELECT 1 FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid)
-ORDER BY t.oid
+JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+WHERE coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
+ORDER BY t.oid, e.enumsortorder
 "#;
 
 const COMPOSITE_TYPES_SQL: &str = r#"
-SELECT t.oid::bigint AS oid,
-       n.nspname AS schema,
-       t.typname AS name,
+SELECT t.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       t.typname AS "name",
        pg_get_userbyid(t.typowner) AS "owner",
-       coalesce(array_to_string(t.typacl, ' '), '') AS acl,
-       coalesce(obj_description(t.oid, 'pg_type'), '') AS comment
+       t.typacl AS "acl",
+       coalesce(obj_description(t.oid, 'pg_type'), '') AS "comment"
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
@@ -1945,10 +2071,10 @@ ORDER BY t.oid
 "#;
 
 const COMPOSITE_FIELDS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       t.typname AS name,
-       a.attname AS field,
-       pg_catalog.format_type(a.atttypid, a.atttypmod) AS type_name
+SELECT n.nspname AS "schema",
+       t.typname AS "name",
+       a.attname AS "field",
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS "type_name"
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_type t ON t.typrelid = c.oid
@@ -1958,15 +2084,15 @@ ORDER BY n.nspname, t.typname, a.attnum
 "#;
 
 const DOMAIN_TYPES_SQL: &str = r#"
-SELECT t.oid::bigint AS oid,
-       n.nspname AS schema,
-       t.typname AS name,
+SELECT t.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       t.typname AS "name",
        pg_get_userbyid(t.typowner) AS "owner",
-       coalesce(array_to_string(t.typacl, ' '), '') AS acl,
-       coalesce(obj_description(t.oid, 'pg_type'), '') AS comment,
-       pg_catalog.format_type(t.typbasetype, t.typtypmod) AS base_type,
-       t.typnotnull AS not_null,
-       coalesce(t.typdefault, '') AS default_expr
+       t.typacl AS "acl",
+       coalesce(obj_description(t.oid, 'pg_type'), '') AS "comment",
+       pg_catalog.format_type(t.typbasetype, t.typtypmod) AS "base_type",
+       t.typnotnull AS "not_null",
+       coalesce(t.typdefault::text, '') AS "default_expr"
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 WHERE t.typtype = 'd'
@@ -1979,11 +2105,11 @@ ORDER BY t.oid
 "#;
 
 const DOMAIN_CONSTRAINTS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       t.typname AS name,
-       con.conname AS constraint_name,
-       pg_get_constraintdef(con.oid, true) AS definition,
-       coalesce(obj_description(con.oid, 'pg_constraint'), '') AS comment
+SELECT n.nspname AS "schema",
+       t.typname AS "name",
+       con.conname AS "constraint_name",
+       pg_get_constraintdef(con.oid, true) AS "definition",
+       coalesce(obj_description(con.oid, 'pg_constraint'), '') AS "comment"
 FROM pg_catalog.pg_constraint con
 JOIN pg_catalog.pg_type t ON t.oid = con.contypid
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
@@ -1996,36 +2122,36 @@ ORDER BY n.nspname, t.typname, con.conname
 "#;
 
 const SEQUENCES_SQL: &str = r#"
-SELECT c.oid::bigint AS oid,
-       n.nspname AS schema,
-       c.relname AS name,
+SELECT c.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       c.relname AS "name",
        pg_get_userbyid(c.relowner) AS "owner",
-       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
-       coalesce(obj_description(c.oid, 'pg_class'), '') AS comment,
-       s.seqstart AS start,
-       s.seqincrement AS increment,
-       s.seqmin AS min,
-       s.seqmax AS max,
-       s.seqcache AS cache,
-       s.seqcycle AS cycle,
+       c.relacl AS "acl",
+       coalesce(obj_description(c.oid, 'pg_class'), '') AS "comment",
+       s.seqstart AS "start",
+       s.seqincrement AS "increment",
+       s.seqmin AS "min",
+       s.seqmax AS "max",
+       s.seqcache AS "cache",
+       s.seqcycle AS "cycle",
        coalesce((SELECT pn.nspname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                    AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
-                 LIMIT 1), '') AS owned_by_schema,
+                 LIMIT 1), '') AS "owned_by_schema",
        coalesce((SELECT pc.relname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                    AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
-                 LIMIT 1), '') AS owned_by_table,
+                 LIMIT 1), '') AS "owned_by_table",
        coalesce((SELECT pa.attname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                    AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
-                 LIMIT 1), '') AS owned_by_column,
+                 LIMIT 1), '') AS "owned_by_column",
        coalesce((SELECT ps.last_value::text FROM pg_catalog.pg_sequences ps
-                 WHERE ps.schemaname = n.nspname AND ps.sequencename = c.relname), '') AS last_value
+                 WHERE ps.schemaname = n.nspname AND ps.sequencename = c.relname), '') AS "last_value"
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_sequence s ON s.seqrelid = c.oid
@@ -2039,61 +2165,65 @@ ORDER BY n.nspname, c.relname
 "#;
 
 const SEQUENCES_RUSTY_SQL: &str = r#"
-SELECT c.oid::text AS oid,
-       n.nspname AS schema,
-       c.relname AS name,
-       coalesce(u.rolname, '') AS "owner",
-       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
-       '' AS comment,
-       1 AS start,
-       1 AS increment,
-       1 AS min,
-       1000 AS max,
-       1 AS cache,
-       false AS cycle,
-       coalesce((SELECT pn.nspname FROM pg_catalog.pg_depend d
+SELECT c.oid::text AS "oid",
+       coalesce(n.nspname::text, '') AS "schema",
+       c.relnamespace::text AS namespace_oid,
+       c.relname AS "name",
+       coalesce(u.rolname::text, '') AS "owner",
+       c.relacl AS "acl",
+       '' AS "comment",
+       1 AS "start",
+       1 AS "increment",
+       1 AS "min",
+       1000 AS "max",
+       1 AS "cache",
+       false AS "cycle",
+       coalesce((SELECT pn.nspname::text FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
                  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
-                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_schema,
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_schema",
+       coalesce((SELECT pc.relnamespace::text FROM pg_catalog.pg_depend d
+                 JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_namespace_oid,
        coalesce((SELECT pc.relname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_class pc ON pc.oid = d.refobjid
-                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_table,
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_table",
        coalesce((SELECT pa.attname FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
-                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS owned_by_column,
-       '' AS last_value
+                 WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_column",
+       '' AS "last_value"
 FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
 WHERE c.relkind = 'S'
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-ORDER BY n.nspname, c.relname
+  AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
+ORDER BY coalesce(n.nspname::text, ''), c.relname
 "#;
 
 const RELATIONS_SQL: &str = r#"
-SELECT c.oid::bigint AS oid,
-       n.nspname AS schema,
-       c.relname AS name,
-       c.relkind::text AS relkind,
+SELECT c.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       c.relname AS "name",
+       c.relkind::text AS "relkind",
        pg_get_userbyid(c.relowner) AS "owner",
-       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
-       coalesce(obj_description(c.oid, 'pg_class'), '') AS comment,
-       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END AS definition,
-       CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid, true) ELSE '' END AS partition_bound,
-       CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END AS partition_key,
+       c.relacl AS "acl",
+       coalesce(obj_description(c.oid, 'pg_class'), '') AS "comment",
+       CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END AS "definition",
+       CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid, true) ELSE '' END AS "partition_bound",
+       CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END AS "partition_key",
        coalesce((SELECT pn.nspname FROM pg_catalog.pg_inherits i
                  JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent
                  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
-                 WHERE i.inhrelid = c.oid LIMIT 1), '') AS parent_schema,
+                 WHERE i.inhrelid = c.oid LIMIT 1), '') AS "parent_schema",
        coalesce((SELECT pc.relname FROM pg_catalog.pg_inherits i
                  JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent
-                 WHERE i.inhrelid = c.oid LIMIT 1), '') AS parent_table,
+                 WHERE i.inhrelid = c.oid LIMIT 1), '') AS "parent_table",
        coalesce((SELECT s.srvname FROM pg_catalog.pg_foreign_table ft
                  JOIN pg_catalog.pg_foreign_server s ON s.oid = ft.ftserver
-                 WHERE ft.ftrelid = c.oid), '') AS foreign_server,
+                 WHERE ft.ftrelid = c.oid), '') AS "foreign_server",
        EXISTS (SELECT 1 FROM pg_catalog.pg_extension e
-               WHERE c.oid = ANY(e.extconfig)) AS extension_config
+               WHERE c.oid = ANY(e.extconfig)) AS "extension_config"
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
@@ -2108,47 +2238,48 @@ ORDER BY n.nspname, c.relname
 "#;
 
 const RELATIONS_RUSTY_SQL: &str = r#"
-SELECT c.oid::text AS oid,
-       n.nspname AS schema,
-       c.relname AS name,
-       c.relkind::text AS relkind,
-       coalesce(u.rolname, '') AS "owner",
-       coalesce(array_to_string(c.relacl, ' '), '') AS acl,
-       '' AS comment,
+SELECT c.oid::text AS "oid",
+       coalesce(n.nspname::text, '') AS "schema",
+       c.relnamespace::text AS namespace_oid,
+       c.relname AS "name",
+       c.relkind::text AS "relkind",
+       coalesce(u.rolname::text, '') AS "owner",
+       c.relacl AS "acl",
+       '' AS "comment",
        coalesce((SELECT rw.ev_action FROM pg_catalog.pg_rewrite rw
-                 WHERE rw.ev_class = c.oid AND rw.ev_action IS NOT NULL LIMIT 1), '') AS definition,
-       '' AS partition_bound,
-       '' AS partition_key,
-       '' AS parent_schema,
-       '' AS parent_table,
-       '' AS foreign_server,
-       false AS extension_config
+                 WHERE rw.ev_class = c.oid AND rw.ev_action IS NOT NULL LIMIT 1), '') AS "definition",
+       '' AS "partition_bound",
+       '' AS "partition_key",
+       '' AS "parent_schema",
+       '' AS "parent_table",
+       '' AS "foreign_server",
+       false AS "extension_config"
 FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
 WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-  AND n.nspname NOT LIKE 'pg_temp_%'
+  AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_temp_%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
       WHERE d.objid = c.oid AND d.deptype = 'e')
-ORDER BY n.nspname, c.relname
+ORDER BY coalesce(n.nspname::text, ''), c.relname
 "#;
 
 const COLUMNS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       a.attname AS name,
-       pg_catalog.format_type(a.atttypid, a.atttypmod) AS type_name,
-       a.attnotnull AS not_null,
-       coalesce(pg_get_expr(d.adbin, d.adrelid, true), '') AS default_expr,
-       a.attidentity::text AS identity,
-       a.attgenerated::text AS generated,
-       coalesce(col_description(a.attrelid, a.attnum), '') AS comment,
-       coalesce(array_to_string(a.attacl, ' '), '') AS acl,
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       a.attname AS "name",
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS "type_name",
+       a.attnotnull AS "not_null",
+       coalesce(pg_get_expr(d.adbin, d.adrelid, true), '') AS "default_expr",
+       a.attidentity::text AS "identity",
+       a.attgenerated::text AS "generated",
+       coalesce(col_description(a.attrelid, a.attnum), '') AS "comment",
+       a.attacl AS "acl",
        coalesce(pg_get_serial_sequence(
-           quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname), '') AS serial_sequence
+           quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname), '') AS "serial_sequence"
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2167,47 +2298,49 @@ ORDER BY n.nspname, c.relname, a.attnum
 "#;
 
 const COLUMNS_RUSTY_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       a.attname AS name,
-       '' AS type_name,
-       a.attnotnull AS not_null,
-       coalesce(d.adbin, '') AS default_expr,
-       '' AS identity,
-       '' AS generated,
-       '' AS comment,
-       coalesce(array_to_string(a.attacl, ' '), '') AS acl,
-       '' AS serial_sequence,
-       tn.nspname AS type_schema,
-       t.typname AS base_type,
-       t.typcategory::text AS type_category,
-       coalesce(et.typname, '') AS element_type,
-       a.atttypmod AS type_mod
+SELECT coalesce(n.nspname::text, '') AS "schema",
+       c.relnamespace::text AS namespace_oid,
+       c.relname AS "table_name",
+       a.attname AS "name",
+       '' AS "type_name",
+       a.attnotnull AS "not_null",
+       coalesce(d.adbin::text, '') AS "default_expr",
+       '' AS "identity",
+       '' AS "generated",
+       '' AS "comment",
+       a.attacl AS "acl",
+       '' AS "serial_sequence",
+       coalesce(tn.nspname::text, '') AS "type_schema",
+       t.typnamespace::text AS type_namespace_oid,
+       t.typname AS "base_type",
+       t.typcategory::text AS "type_category",
+       coalesce(et.typname::text, '') AS "element_type",
+       coalesce(a.atttypmod, -1) AS "type_mod"
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
-JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
 LEFT JOIN pg_catalog.pg_type et ON et.oid = t.typelem
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE a.attnum > 0
   AND NOT a.attisdropped
   AND c.relkind IN ('r', 'p', 'f', 'm', 'v')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-  AND n.nspname NOT LIKE 'pg_temp_%'
-ORDER BY n.nspname, c.relname, a.attnum
+  AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_temp_%'
+ORDER BY coalesce(n.nspname::text, ''), c.relname, a.attnum
 "#;
 
 const CONSTRAINTS_SQL: &str = r#"
 
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       con.conname AS name,
-       con.contype::text AS kind,
-       pg_get_constraintdef(con.oid, true) AS definition,
-       coalesce(obj_description(con.oid, 'pg_constraint'), '') AS comment,
-       coalesce(fn.nspname || '.' || fc.relname, '') AS referenced_table
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       con.conname AS "name",
+       con.contype::text AS "kind",
+       pg_get_constraintdef(con.oid, true) AS "definition",
+       coalesce(obj_description(con.oid, 'pg_constraint'), '') AS "comment",
+       coalesce(fn.nspname || '.' || fc.relname, '') AS "referenced_table"
 FROM pg_catalog.pg_constraint con
 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2227,33 +2360,35 @@ ORDER BY n.nspname, c.relname, con.conname
 "#;
 
 const CONSTRAINTS_RUSTY_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       con.conname AS name,
-       con.contype::text AS kind,
-       '' AS definition,
-       '' AS comment,
-       coalesce(fn.nspname, '') AS referenced_schema,
-       coalesce(fc.relname, '') AS referenced_table,
-       coalesce(con.conkey, '') AS conkey,
-       coalesce(con.consrc, '') AS consrc
+SELECT coalesce(n.nspname::text, '') AS "schema",
+       c.relnamespace::text AS namespace_oid,
+       c.relname AS "table_name",
+       con.conname AS "name",
+       con.contype::text AS "kind",
+       '' AS "definition",
+       '' AS "comment",
+       coalesce(fn.nspname::text, '') AS "referenced_schema",
+       fc.relnamespace::text AS referenced_namespace_oid,
+       coalesce(fc.relname::text, '') AS "referenced_table",
+       coalesce(con.conkey::text, '') AS "conkey",
+       coalesce(con.consrc::text, '') AS "consrc"
 FROM pg_catalog.pg_constraint con
 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
-JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
 LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
 WHERE con.contype IN ('p', 'u', 'f', 'c', 'x')
-  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND n.nspname NOT LIKE 'pg_toast%'
-ORDER BY n.nspname, c.relname, con.conname
+  AND coalesce(n.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(n.nspname::text, '') NOT LIKE 'pg_toast%'
+ORDER BY coalesce(n.nspname::text, ''), c.relname, con.conname
 "#;
 
 const INDEXES_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       ic.relname AS name,
-       pg_get_indexdef(i.indexrelid) AS definition,
-       coalesce(obj_description(i.indexrelid, 'pg_class'), '') AS comment,
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       ic.relname AS "name",
+       pg_get_indexdef(i.indexrelid) AS "definition",
+       coalesce(obj_description(i.indexrelid, 'pg_class'), '') AS "comment",
        pg_get_userbyid(ic.relowner) AS "owner"
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
@@ -2278,43 +2413,44 @@ ORDER BY n.nspname, c.relname, ic.relname
 "#;
 
 const INDEXES_RUSTY_SQL: &str = r#"
-SELECT tn.nspname AS schema,
-       tc.relname AS table_name,
-       ic.relname AS name,
-       '' AS definition,
-       '' AS comment,
-       coalesce(u.rolname, '') AS "owner",
-       am.amname AS access_method,
-       i.indisunique AS is_unique,
-       i.indisprimary AS is_primary,
-       coalesce(i.indkey, '') AS indkey,
-       coalesce(i.indexprs, '') AS indexprs,
-       coalesce(i.indpred, '') AS indpred
+SELECT coalesce(tn.nspname::text, '') AS "schema",
+       tc.relnamespace::text AS namespace_oid,
+       tc.relname AS "table_name",
+       ic.relname AS "name",
+       '' AS "definition",
+       '' AS "comment",
+       coalesce(u.rolname::text, '') AS "owner",
+       am.amname AS "access_method",
+       i.indisunique AS "is_unique",
+       i.indisprimary AS "is_primary",
+       coalesce(i.indkey::text, '') AS "indkey",
+       coalesce(i.indexprs::text, '') AS "indexprs",
+       coalesce(i.indpred::text, '') AS "indpred"
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
-JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = ic.relowner
 JOIN pg_catalog.pg_am am ON am.oid = i.indam
 WHERE i.indisvalid
   AND NOT i.indisprimary
-  AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
-  AND tn.nspname NOT LIKE 'pg_toast%'
+  AND coalesce(tn.nspname::text, '') NOT IN ('pg_catalog', 'information_schema')
+  AND coalesce(tn.nspname::text, '') NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid)
-ORDER BY tn.nspname, tc.relname, ic.relname
+ORDER BY coalesce(tn.nspname::text, ''), tc.relname, ic.relname
 "#;
 
 const FUNCTIONS_SQL: &str = r#"
-SELECT p.oid::bigint AS oid,
-       n.nspname AS schema,
-       p.proname AS name,
-       pg_get_function_identity_arguments(p.oid) AS arguments,
+SELECT p.oid::bigint AS "oid",
+       n.nspname AS "schema",
+       p.proname AS "name",
+       pg_get_function_identity_arguments(p.oid) AS "arguments",
        pg_get_userbyid(p.proowner) AS "owner",
-       coalesce(array_to_string(p.proacl, ' '), '') AS acl,
-       coalesce(obj_description(p.oid, 'pg_proc'), '') AS comment,
-       pg_get_functiondef(p.oid) AS definition,
-       p.prokind::text AS kind
+       p.proacl AS "acl",
+       coalesce(obj_description(p.oid, 'pg_proc'), '') AS "comment",
+       pg_get_functiondef(p.oid) AS "definition",
+       p.prokind::text AS "kind"
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 WHERE p.prokind IN ('f', 'p')
@@ -2327,11 +2463,11 @@ ORDER BY p.oid
 "#;
 
 const TYPE_NAMES_RUSTY_SQL: &str = r#"
-SELECT t.oid::text AS oid,
-       n.nspname AS schema,
-       t.typname AS name,
-       t.typcategory::text AS category,
-       coalesce(et.typname, '') AS element_type
+SELECT t.oid::text AS "oid",
+       n.nspname AS "schema",
+       t.typname AS "name",
+       t.typcategory::text AS "category",
+       coalesce(et.typname::text, '') AS "element_type"
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 LEFT JOIN pg_catalog.pg_type et ON et.oid = t.typelem
@@ -2339,15 +2475,15 @@ ORDER BY t.oid
 "#;
 
 const FUNCTIONS_RUSTY_SQL: &str = r#"
-SELECT p.oid::text AS oid,
-       n.nspname AS schema,
-       p.proname AS name,
-       coalesce(u.rolname, '') AS "owner",
-       coalesce(array_to_string(p.proacl, ' '), '') AS acl,
-       p.prorettype::text AS rettype,
-       p.proargtypes AS argtypes,
-       p.prosrc AS source,
-       p.prokind::text AS kind
+SELECT p.oid::text AS "oid",
+       n.nspname AS "schema",
+       p.proname AS "name",
+       coalesce(u.rolname::text, '') AS "owner",
+       p.proacl AS "acl",
+       p.prorettype::text AS "rettype",
+       p.proargtypes AS "argtypes",
+       p.prosrc AS "source",
+       p.prokind::text AS "kind"
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = p.proowner
@@ -2358,11 +2494,11 @@ ORDER BY p.oid
 "#;
 
 const TRIGGERS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       t.tgname AS name,
-       pg_get_triggerdef(t.oid, true) AS definition,
-       coalesce(obj_description(t.oid, 'pg_trigger'), '') AS comment
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       t.tgname AS "name",
+       pg_get_triggerdef(t.oid, true) AS "definition",
+       coalesce(obj_description(t.oid, 'pg_trigger'), '') AS "comment"
 FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2380,15 +2516,15 @@ ORDER BY n.nspname, c.relname, t.tgname
 "#;
 
 const TRIGGERS_RUSTY_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       t.tgname AS name,
-       '' AS definition,
-       '' AS comment,
-       t.tgtype AS tgtype,
-       t.tgenabled::text AS enabled,
-       pn.nspname AS function_schema,
-       p.proname AS function_name
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       t.tgname AS "name",
+       '' AS "definition",
+       '' AS "comment",
+       t.tgtype AS "tgtype",
+       t.tgenabled::text AS "enabled",
+       pn.nspname AS "function_schema",
+       p.proname AS "function_name"
 FROM pg_catalog.pg_trigger t
 JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2401,18 +2537,18 @@ ORDER BY n.nspname, c.relname, t.tgname
 "#;
 
 const POLICIES_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS table_name,
-       p.polname AS name,
-       p.polpermissive AS permissive,
-       p.polcmd::text AS command,
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       p.polname AS "name",
+       p.polpermissive AS "permissive",
+       p.polcmd::text AS "command",
        coalesce((SELECT string_agg(CASE WHEN r = 0::oid THEN 'PUBLIC'
                                        ELSE quote_ident(pg_get_userbyid(r)) END,
                                   ', ' ORDER BY r)
-                 FROM unnest(p.polroles) r), 'PUBLIC') AS roles,
-       coalesce(pg_get_expr(p.polqual, p.polrelid), '') AS using_expr,
-       coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '') AS check_expr,
-       coalesce(obj_description(p.oid, 'pg_policy'), '') AS comment
+                 FROM unnest(p.polroles) r), 'PUBLIC') AS "roles",
+       coalesce(pg_get_expr(p.polqual, p.polrelid), '') AS "using_expr",
+       coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '') AS "check_expr",
+       coalesce(obj_description(p.oid, 'pg_policy'), '') AS "comment"
 FROM pg_catalog.pg_policy p
 JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2425,33 +2561,33 @@ ORDER BY n.nspname, c.relname, p.polname
 "#;
 
 const PUBLICATIONS_SQL: &str = r#"
-SELECT p.pubname AS name,
+SELECT p.pubname AS "name",
        pg_get_userbyid(p.pubowner) AS "owner",
-       p.puballtables AS all_tables,
-       p.pubinsert AS do_insert,
-       p.pubupdate AS do_update,
-       p.pubdelete AS do_delete,
-       p.pubtruncate AS do_truncate,
-       coalesce(obj_description(p.oid, 'pg_publication'), '') AS comment,
+       p.puballtables AS "all_tables",
+       p.pubinsert AS "do_insert",
+       p.pubupdate AS "do_update",
+       p.pubdelete AS "do_delete",
+       p.pubtruncate AS "do_truncate",
+       coalesce(obj_description(p.oid, 'pg_publication'), '') AS "comment",
        coalesce((SELECT string_agg(quote_ident(n.nspname) || '.' || quote_ident(c.relname),
                                   ', ' ORDER BY n.nspname, c.relname)
                  FROM pg_catalog.pg_publication_rel pr
                  JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 WHERE pr.prpubid = p.oid), '') AS tables
+                 WHERE pr.prpubid = p.oid), '') AS "tables"
 FROM pg_catalog.pg_publication p
 ORDER BY p.pubname
 "#;
 
 const SUBSCRIPTIONS_SQL: &str = r#"
-SELECT s.subname AS name,
+SELECT s.subname AS "name",
        pg_get_userbyid(s.subowner) AS "owner",
-       s.subenabled AS enabled,
-       s.subconninfo AS conninfo,
-       coalesce(s.subslotname, '') AS slot,
+       s.subenabled AS "enabled",
+       s.subconninfo AS "conninfo",
+       coalesce(s.subslotname::text, '') AS "slot",
        coalesce((SELECT string_agg(quote_ident(p), ', ' ORDER BY p)
-                 FROM unnest(s.subpublications) p), '') AS publications,
-       coalesce(obj_description(s.oid, 'pg_subscription'), '') AS comment
+                 FROM unnest(s.subpublications) p), '') AS "publications",
+       coalesce(obj_description(s.oid, 'pg_subscription'), '') AS "comment"
 FROM pg_catalog.pg_subscription s
 WHERE s.subdbid = (SELECT oid FROM pg_catalog.pg_database
                    WHERE datname = pg_catalog.current_database())
@@ -2459,15 +2595,15 @@ ORDER BY s.subname
 "#;
 
 const COLLATIONS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.collname AS name,
+SELECT n.nspname AS "schema",
+       c.collname AS "name",
        pg_get_userbyid(c.collowner) AS "owner",
-       c.collprovider::text AS provider,
-       coalesce(c.collcollate, '') AS collate,
-       coalesce(c.collctype, '') AS ctype,
-       coalesce(c.colllocale, '') AS locale,
-       coalesce(c.collicurules, '') AS rules,
-       coalesce(obj_description(c.oid, 'pg_collation'), '') AS comment
+       c.collprovider::text AS "provider",
+       coalesce(c.collcollate::text, '') AS "collate",
+       coalesce(c.collctype::text, '') AS "ctype",
+       coalesce(c.colllocale::text, '') AS "locale",
+       coalesce(c.collicurules::text, '') AS "rules",
+       coalesce(obj_description(c.oid, 'pg_collation'), '') AS "comment"
 FROM pg_catalog.pg_collation c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -2479,12 +2615,12 @@ ORDER BY n.nspname, c.collname
 "#;
 
 const STATISTICS_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       s.stxname AS name,
-       coalesce(c.relname, '') AS table_name,
+SELECT n.nspname AS "schema",
+       s.stxname AS "name",
+       coalesce(c.relname::text, '') AS "table_name",
        pg_get_userbyid(s.stxowner) AS "owner",
-       coalesce(pg_get_statisticsobjdef(s.oid), '') AS definition,
-       coalesce(obj_description(s.oid, 'pg_statistic_ext'), '') AS comment
+       coalesce(pg_get_statisticsobjdef(s.oid), '') AS "definition",
+       coalesce(obj_description(s.oid, 'pg_statistic_ext'), '') AS "comment"
 FROM pg_catalog.pg_statistic_ext s
 JOIN pg_catalog.pg_namespace n ON n.oid = s.stxnamespace
 LEFT JOIN pg_catalog.pg_class c ON c.oid = s.stxrelid
@@ -2497,12 +2633,12 @@ ORDER BY n.nspname, s.stxname
 "#;
 
 const STORAGE_SQL: &str = r#"
-SELECT n.nspname AS schema,
-       c.relname AS name,
-       c.relkind::text AS relkind,
-       array_to_string(c.reloptions, ', ') AS options,
-       coalesce(tn.nspname, '') AS table_schema,
-       coalesce(tc.relname, '') AS table_name
+SELECT n.nspname AS "schema",
+       c.relname AS "name",
+       c.relkind::text AS "relkind",
+       array_to_string(c.reloptions, ', ') AS "options",
+       coalesce(tn.nspname::text, '') AS "table_schema",
+       coalesce(tc.relname::text, '') AS "table_name"
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
@@ -2518,8 +2654,8 @@ ORDER BY n.nspname, c.relname
 "#;
 
 const SECURITY_LABELS_SQL: &str = r#"
-SELECT 'TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS target,
-       quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS table_name,
+SELECT 'TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS "target",
+       quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS "table_name",
        l.provider, l.label
 FROM pg_catalog.pg_seclabel l
 JOIN pg_catalog.pg_class c ON c.oid = l.objoid
@@ -2561,15 +2697,15 @@ ORDER BY 1
 "#;
 
 const EVENT_TRIGGERS_SQL: &str = r#"
-SELECT e.evtname AS name,
+SELECT e.evtname AS "name",
        pg_get_userbyid(e.evtowner) AS "owner",
-       e.evtevent AS event,
-       e.evtenabled::text AS enabled,
+       e.evtevent AS "event",
+       e.evtenabled::text AS "enabled",
        coalesce((SELECT string_agg(quote_literal(t), ', ' ORDER BY t)
-                 FROM unnest(e.evttags) t), '') AS tags,
+                 FROM unnest(e.evttags) t), '') AS "tags",
        quote_ident(pn.nspname) || '.' || quote_ident(p.proname)
-       || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS function,
-       coalesce(obj_description(e.oid, 'pg_event_trigger'), '') AS comment
+       || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS "function",
+       coalesce(obj_description(e.oid, 'pg_event_trigger'), '') AS "comment"
 FROM pg_catalog.pg_event_trigger e
 JOIN pg_catalog.pg_proc p ON p.oid = e.evtfoid
 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
@@ -2580,28 +2716,28 @@ ORDER BY e.evtname
 "#;
 
 const FOREIGN_SERVERS_SQL: &str = r#"
-SELECT s.srvname AS name,
+SELECT s.srvname AS "name",
        pg_get_userbyid(s.srvowner) AS "owner",
-       f.fdwname AS fdw,
-       coalesce(s.srvtype, '') AS server_type,
-       coalesce(s.srvversion, '') AS version,
+       f.fdwname AS "fdw",
+       coalesce(s.srvtype::text, '') AS "server_type",
+       coalesce(s.srvversion::text, '') AS "version",
        coalesce((SELECT string_agg(quote_ident(split_part(o, '=', 1)) || ' '
                                   || quote_literal(substr(o, strpos(o, '=') + 1)),
                                   ', ' ORDER BY o)
-                 FROM unnest(s.srvoptions) o), '') AS options,
-       coalesce(obj_description(s.oid, 'pg_foreign_server'), '') AS comment
+                 FROM unnest(s.srvoptions) o), '') AS "options",
+       coalesce(obj_description(s.oid, 'pg_foreign_server'), '') AS "comment"
 FROM pg_catalog.pg_foreign_server s
 JOIN pg_catalog.pg_foreign_data_wrapper f ON f.oid = s.srvfdw
 ORDER BY s.srvname
 "#;
 
 const USER_MAPPINGS_SQL: &str = r#"
-SELECT s.srvname AS server,
-       CASE WHEN u.umuser = 0::oid THEN '' ELSE pg_get_userbyid(u.umuser) END AS username,
+SELECT s.srvname AS "server",
+       CASE WHEN u.umuser = 0::oid THEN '' ELSE pg_get_userbyid(u.umuser) END AS "username",
        coalesce((SELECT string_agg(quote_ident(split_part(o, '=', 1)) || ' '
                                   || quote_literal(substr(o, strpos(o, '=') + 1)),
                                   ', ' ORDER BY o)
-                 FROM unnest(u.umoptions) o), '') AS options
+                 FROM unnest(u.umoptions) o), '') AS "options"
 FROM pg_catalog.pg_user_mapping u
 JOIN pg_catalog.pg_foreign_server s ON s.oid = u.umserver
 ORDER BY s.srvname, u.umuser
