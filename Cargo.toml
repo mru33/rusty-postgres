@@ -51,3 +51,11 @@ panic = "abort"
 
 [profile.bench]
 inherits = "release"
+
+[profile.dev]
+# Faster codegen and linking: line tables only, debug info left in object files.
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.test]
+inherits = "dev"
