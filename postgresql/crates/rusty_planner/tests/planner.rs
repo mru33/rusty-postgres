@@ -261,8 +261,13 @@ fn error_ambiguous_column() {
 }
 
 #[test]
-fn error_ambiguous_alias() {
-    assert_eq!(error("SELECT * FROM users u, orders u").code(), "42P09");
+fn error_duplicate_alias() {
+    let err = error("SELECT * FROM users u, orders u");
+    assert_eq!(err.code(), "42712");
+    assert!(
+        err.to_string()
+            .starts_with("table name \"u\" specified more than once")
+    );
 }
 
 #[test]
@@ -349,7 +354,25 @@ fn error_insert_duplicate_column() {
 
 #[test]
 fn error_insert_arity() {
-    assert_eq!(error("INSERT INTO users VALUES (1)").code(), "42601");
+    assert_eq!(
+        error("INSERT INTO users (id, name) VALUES (1)").code(),
+        "42601"
+    );
+}
+
+#[test]
+fn short_values_row_without_column_list_is_defaulted() {
+    let query = analyze("INSERT INTO users VALUES (1)").unwrap();
+    let Query::Insert(insert) = query else {
+        panic!("expected INSERT");
+    };
+    let rusty_planner::InsertSource::Values(rows) = insert.source else {
+        panic!("expected VALUES");
+    };
+    assert_eq!(rows[0].len(), 3);
+    // Missing trailing values become typed NULLs (no catalog default exists).
+    assert!(matches!(rows[0][2], rusty_planner::Expr::Const(_)));
+    assert_eq!(rows[0][2].expr_type(), OID_BOOL);
 }
 
 #[test]
@@ -1042,6 +1065,29 @@ fn union_column_count_mismatch_is_42601() {
 fn union_type_mismatch_is_42804() {
     let err = error("SELECT id FROM users UNION SELECT active FROM users");
     assert_eq!(err.code(), "42804");
+}
+
+#[test]
+fn union_resolves_unknown_literals_to_text() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "SELECT 'a' UNION SELECT 'b'").unwrap();
+    let Query::Select(select) = query else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(select.target_list[0].type_oid(), OID_TEXT);
+}
+
+#[test]
+fn union_order_by_must_use_output_columns() {
+    plan("SELECT id FROM users UNION SELECT id FROM orders ORDER BY id");
+    assert_eq!(
+        error("SELECT id FROM users UNION SELECT id FROM orders ORDER BY name").code(),
+        "42703"
+    );
+    assert_eq!(
+        error("SELECT id FROM users UNION SELECT id FROM orders ORDER BY id + 1").code(),
+        "0A000"
+    );
 }
 
 #[test]

@@ -12,6 +12,8 @@
 //! | [`PlannerError::AmbiguousColumn`] | `42702` | `ambiguous_column` |
 //! | [`PlannerError::DuplicateAlias`] | `42712` | `duplicate_alias` |
 //! | [`PlannerError::DuplicateColumn`] | `42701` | `duplicate_column` |
+//! | [`PlannerError::UndefinedColumnOfRelation`] | `42703` | `undefined_column` |
+//! | [`PlannerError::Message`] | as stored | any |
 //! | [`PlannerError::TypeMismatch`] | `42804` | `datatype_mismatch` |
 //! | [`PlannerError::Grouping`] | `42803` | `grouping_error` |
 //! | [`PlannerError::InvalidColumnReference`] | `42P10` | `invalid_column_reference` |
@@ -144,6 +146,25 @@ pub enum PlannerError {
         /// 1-based source position, when known.
         position: Option<usize>,
     },
+    /// A column of a named relation could not be resolved (for example an
+    /// `INSERT` column list or an `UPDATE` `SET` target).
+    UndefinedColumnOfRelation {
+        /// The column name that was looked up.
+        name: String,
+        /// The relation that was searched.
+        relation: String,
+        /// 1-based source position, when known.
+        position: Option<usize>,
+    },
+    /// A PostgreSQL-style diagnostic that has no dedicated variant.
+    Message {
+        /// The SQLSTATE to report.
+        sqlstate: SqlState,
+        /// The primary message text.
+        message: String,
+        /// 1-based source position, when known.
+        position: Option<usize>,
+    },
     /// An expression has a type that cannot be coerced to the required one.
     TypeMismatch {
         /// Description of the mismatch.
@@ -243,6 +264,8 @@ impl PlannerError {
             Self::AmbiguousColumn { .. } => SqlState::AmbiguousColumn,
             Self::DuplicateAlias { .. } => SqlState::DuplicateAlias,
             Self::DuplicateColumn { .. } => SqlState::DuplicateColumn,
+            Self::UndefinedColumnOfRelation { .. } => SqlState::UndefinedColumn,
+            Self::Message { sqlstate, .. } => *sqlstate,
             Self::TypeMismatch { .. } => SqlState::DatatypeMismatch,
             Self::Grouping { .. } => SqlState::GroupingError,
             Self::InvalidColumnReference { .. } => SqlState::InvalidColumnReference,
@@ -269,6 +292,8 @@ impl PlannerError {
             | Self::AmbiguousColumn { position, .. }
             | Self::DuplicateAlias { position, .. }
             | Self::DuplicateColumn { position, .. }
+            | Self::UndefinedColumnOfRelation { position, .. }
+            | Self::Message { position, .. }
             | Self::TypeMismatch { position, .. }
             | Self::Grouping { position, .. }
             | Self::InvalidColumnReference { position, .. }
@@ -290,6 +315,20 @@ impl PlannerError {
             Self::AmbiguousColumn { name, .. } => Self::AmbiguousColumn { name, position },
             Self::DuplicateAlias { name, .. } => Self::DuplicateAlias { name, position },
             Self::DuplicateColumn { name, .. } => Self::DuplicateColumn { name, position },
+            Self::UndefinedColumnOfRelation { name, relation, .. } => {
+                Self::UndefinedColumnOfRelation {
+                    name,
+                    relation,
+                    position,
+                }
+            }
+            Self::Message {
+                sqlstate, message, ..
+            } => Self::Message {
+                sqlstate,
+                message,
+                position,
+            },
             Self::TypeMismatch { message, .. } => Self::TypeMismatch { message, position },
             Self::Grouping { message, .. } => Self::Grouping { message, position },
             Self::InvalidColumnReference { message, .. } => {
@@ -320,11 +359,15 @@ impl fmt::Display for PlannerError {
             Self::DuplicateColumn { name, .. } => {
                 format!("column \"{name}\" specified more than once")
             }
+            Self::UndefinedColumnOfRelation { name, relation, .. } => {
+                format!("column \"{name}\" of relation \"{relation}\" does not exist")
+            }
             Self::TypeMismatch { message, .. }
             | Self::Grouping { message, .. }
             | Self::InvalidColumnReference { message, .. }
             | Self::Window { message, .. }
             | Self::Syntax { message, .. } => message.clone(),
+            Self::Message { message, .. } => message.clone(),
             Self::UndefinedObject { name, .. } => format!("{name} does not exist"),
             Self::Unsupported { feature, .. } => format!("{feature} is not supported"),
         };
