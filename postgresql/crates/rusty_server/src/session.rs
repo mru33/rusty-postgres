@@ -313,8 +313,9 @@ pub fn run<Stream: Read + Write + Send + 'static>(
 
 /// Reads startup packets until a real `StartupMessage` arrives.
 ///
-/// `SSLRequest` and `GSSENCRequest` are answered with a single `'N'` (no
-/// encryption is available yet); a `CancelRequest` ends the connection.
+/// An `SSLRequest` is answered with `'S'` and upgraded to TLS when `ssl` is
+/// enabled, and with `'N'` otherwise. A `GSSENCRequest` is answered with `'N'`
+/// and a `CancelRequest` ends the connection.
 fn startup_phase(
     mut transport: Box<dyn Connection>,
     shared: &ServerState,
