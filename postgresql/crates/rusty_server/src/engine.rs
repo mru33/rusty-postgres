@@ -32,7 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::thread;
 
@@ -59,12 +59,17 @@ use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
 use rusty_sql::ast::{
     AlterTableAction, AlterTableStmt, AnalyzeStmt, ColumnConstraintKind, CommentStmt, CopyStmt,
-    CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt, ExprKind, IndexColumn,
-    InsertSource, ObjectName, Statement, TruncateStmt, VacuumStmt,
+    CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt, Expr, ExprKind, FromItem,
+    FromRelation, IndexColumn, InsertSource, ObjectName, SelectBody, SelectStmt, Statement,
+    TruncateStmt, VacuumStmt,
 };
 use rusty_storage::BufferPool;
 use rusty_types::Datum;
 use rusty_types::oid;
+use rusty_txn::{
+    IsolationLevel, LockMode as TxnLockMode, LockOwner, LockRequest, LockTag, SavepointStack,
+    SharedTransactions, WaitPolicy,
+};
 use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_wal::{WalConfig, WalWriter};
 
@@ -75,6 +80,8 @@ use crate::error::{DbError, sqlstate};
 const RELATIONS_FILE: &str = "relations.catalog";
 /// File holding the next transaction id, stored in `global/`.
 const NEXT_XID_FILE: &str = "next_xid";
+/// Database OID used in lock tags; the server hosts one database.
+const DATABASE_OID: u32 = 1;
 /// Magic that starts the relation metadata file.
 const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
@@ -90,21 +97,30 @@ pub(crate) struct TxnContext {
     pub open: bool,
     /// Whether the client wrote `BEGIN`.
     pub explicit: bool,
-    /// The transaction id, assigned on the first write.
+    /// The transaction id, assigned on the first write or lock.
     pub xid: Option<TransactionId>,
-    /// Snapshot kept for `REPEATABLE READ`.
+    /// Snapshot kept for `REPEATABLE READ` and `SERIALIZABLE`.
     pub snapshot: Option<Snapshot>,
-    /// Whether the isolation level is `REPEATABLE READ` (or stricter).
-    pub repeatable_read: bool,
+    /// Isolation level requested for the transaction.
+    pub isolation: IsolationLevel,
+    /// Whether the transaction is read-only.
+    pub read_only: bool,
+    /// Whether a serializable read-only transaction may wait for a safe
+    /// snapshot.
+    pub deferrable: bool,
     /// Current command id within the transaction.
     pub command_id: u32,
     /// Backend pid owning the session, used for temporary relations.
     pub backend_pid: i32,
+    /// Savepoints created in the transaction.
+    pub savepoints: SavepointStack,
+    /// Relations locked by the transaction and the strongest mode taken.
+    pub table_locks: BTreeMap<u32, TxnLockMode>,
 }
 
 impl TxnContext {
     /// Starts a transaction context.
-    pub(crate) fn begin(&mut self, explicit: bool, repeatable_read: bool) {
+    pub(crate) fn begin(&mut self, explicit: bool, isolation: IsolationLevel) {
         if self.open {
             return;
         }
@@ -112,8 +128,12 @@ impl TxnContext {
         self.explicit = explicit;
         self.xid = None;
         self.snapshot = None;
-        self.repeatable_read = repeatable_read;
+        self.isolation = isolation;
+        self.read_only = false;
+        self.deferrable = false;
         self.command_id = 0;
+        self.savepoints.clear();
+        self.table_locks.clear();
     }
 
     /// Clears the transaction context, keeping the session identity.
@@ -121,6 +141,11 @@ impl TxnContext {
         let backend_pid = self.backend_pid;
         *self = Self::default();
         self.backend_pid = backend_pid;
+    }
+
+    /// The savepoint nesting level, used as the lock level.
+    pub(crate) fn level(&self) -> u32 {
+        self.savepoints.level()
     }
 }
 
@@ -153,6 +178,7 @@ type CopyShape = (Oid, Vec<CopyColumn>, usize);
 enum Request {
     Open {
         data_dir: PathBuf,
+        transactions: Arc<SharedTransactions>,
         reply: SyncSender<Result<(), DbError>>,
     },
     Commit {
@@ -204,6 +230,7 @@ enum Request {
 struct EngineInner {
     data_dir: PathBuf,
     catalog: Catalog,
+    transactions: Arc<SharedTransactions>,
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     clog: Clog,
@@ -225,7 +252,10 @@ impl Engine {
     ///
     /// Returns a [`DbError`] when the snapshot, catalog metadata, commit log or
     /// WAL cannot be read or created.
-    fn open_inner(data_dir: PathBuf) -> Result<EngineInner, DbError> {
+    fn open_inner(
+        data_dir: PathBuf,
+        transactions: Arc<SharedTransactions>,
+    ) -> Result<EngineInner, DbError> {
         for directory in ["base", "global", "pg_wal", "pg_xact"] {
             let path = data_dir.join(directory);
             fs::create_dir_all(&path).map_err(|error| io_error(&path, &error))?;
@@ -408,6 +438,7 @@ impl Engine {
         let mut inner = EngineInner {
             data_dir,
             catalog,
+            transactions,
             relations,
             indexes,
             clog,
@@ -420,6 +451,7 @@ impl Engine {
             _wal: wal,
             _buffers: buffers,
         };
+        inner.recover_prepared()?;
         inner.reconcile_indexes()?;
         Ok(inner)
     }
@@ -429,7 +461,10 @@ impl Engine {
     /// # Errors
     ///
     /// Returns a [`DbError`] when the data directory cannot be opened.
-    pub(crate) fn open(data_dir: PathBuf) -> Result<Self, DbError> {
+    pub(crate) fn open(
+        data_dir: PathBuf,
+        transactions: Arc<SharedTransactions>,
+    ) -> Result<Self, DbError> {
         let (request_tx, request_rx) = std::sync::mpsc::channel();
         thread::spawn(move || engine_loop(request_rx));
         let engine = Self {
@@ -438,6 +473,7 @@ impl Engine {
         let (reply_tx, reply_rx) = sync_channel(0);
         engine.send(Request::Open {
             data_dir,
+            transactions,
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| engine_gone())??;
@@ -455,8 +491,8 @@ impl Engine {
     }
 
     /// Starts an explicit transaction.
-    pub(crate) fn begin(&self, context: &mut TxnContext, repeatable_read: bool) {
-        context.begin(true, repeatable_read);
+    pub(crate) fn begin(&self, context: &mut TxnContext, isolation: IsolationLevel) {
+        context.begin(true, isolation);
     }
 
     /// Commits the session's transaction, returning the command tag.
@@ -640,8 +676,12 @@ fn engine_loop(requests: Receiver<Request>) {
     let mut inner: Option<EngineInner> = None;
     while let Ok(request) = requests.recv() {
         match request {
-            Request::Open { data_dir, reply } => {
-                let result = match Engine::open_inner(data_dir) {
+            Request::Open {
+                data_dir,
+                transactions,
+                reply,
+            } => {
+                let result = match Engine::open_inner(data_dir, transactions) {
                     Ok(opened) => {
                         inner = Some(opened);
                         Ok(())
@@ -1513,6 +1553,14 @@ impl EngineInner {
                 return (context, Err(error));
             }
         };
+        if let Err(error) = self.acquire_statement_locks(&statement, &mut context) {
+            // A pending lock wait leaves the transaction open so the session
+            // can wait and retry the statement; any other error ends it.
+            if error.wait.is_none() {
+                self.end_statement(&mut context, implicit, false);
+            }
+            return (context, Err(error));
+        }
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
 
         let result = self.run(
@@ -1537,15 +1585,15 @@ impl EngineInner {
     ) -> Result<(bool, CommandId, Snapshot), DbError> {
         let implicit = !context.open;
         if implicit {
-            let repeatable_read = context.repeatable_read;
-            context.begin(false, repeatable_read);
+            let isolation = context.isolation;
+            context.begin(false, isolation);
         }
         if write && context.xid.is_none() {
             context.xid = Some(self.assign_xid()?);
         }
         context.command_id = context.command_id.saturating_add(1);
         let command_id = CommandId::from_u32(context.command_id);
-        let snapshot = match (&context.snapshot, context.repeatable_read) {
+        let snapshot = match (&context.snapshot, context.isolation.uses_transaction_snapshot()) {
             (Some(snapshot), true) => {
                 let mut snapshot = snapshot.clone();
                 snapshot.set_curcid(command_id);
@@ -1553,7 +1601,7 @@ impl EngineInner {
             }
             _ => {
                 let snapshot = self.snapshot(command_id);
-                if context.repeatable_read {
+                if context.isolation.uses_transaction_snapshot() {
                     context.snapshot = Some(snapshot.clone());
                 }
                 snapshot
@@ -1573,6 +1621,175 @@ impl EngineInner {
             let _ = self.abort(context);
         }
         context.clear();
+    }
+
+    /// Takes the heavyweight table locks and predicate locks a statement
+    /// needs, assigning a transaction id first if the statement has none.
+    ///
+    /// When a lock is held elsewhere the returned error carries a
+    /// [`crate::error::LockWait`]; the session blocks on the lock and retries
+    /// the statement. Nothing has been executed at that point, so a retry is
+    /// safe.
+    fn acquire_statement_locks(
+        &mut self,
+        statement: &Statement,
+        context: &mut TxnContext,
+    ) -> Result<(), DbError> {
+        let mode = statement_lock_mode(statement);
+        let (reads, writes) = self.statement_relations(statement)?;
+        if mode.is_none() && reads.is_empty() && writes.is_empty() {
+            return Ok(());
+        }
+        if context.xid.is_none() {
+            context.xid = Some(self.assign_xid()?);
+        }
+        let xid = context.xid.expect("assigned above");
+        let owner = LockOwner::transaction(context.backend_pid, xid.as_u32());
+        let level = context.level();
+        if let Some(mode) = mode {
+            for relation in reads.iter().chain(writes.iter()) {
+                let request = LockRequest::new(
+                    owner,
+                    LockTag::relation(DATABASE_OID, relation.value()),
+                    mode,
+                )
+                .with_level(level);
+                match self.transactions.locks.acquire(
+                    request,
+                    WaitPolicy::NoWait,
+                    None,
+                    None,
+                ) {
+                    Ok(()) => {
+                        let entry = context
+                            .table_locks
+                            .entry(relation.value())
+                            .or_insert(mode);
+                        if mode > *entry {
+                            *entry = mode;
+                        }
+                    }
+                    Err(rusty_txn::TxnError::LockNotAvailable { .. }) => {
+                        return Err(DbError::lock_wait(request));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if context.isolation.uses_ssi() {
+            let mut ssi = self
+                .transactions
+                .ssi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ssi.begin(xid, true);
+            for relation in &reads {
+                ssi.read_relation(xid, relation.value())?;
+            }
+            for relation in &writes {
+                ssi.write_relation(xid, relation.value())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the relations a statement reads and writes.
+    fn statement_relations(
+        &self,
+        statement: &Statement,
+    ) -> Result<(Vec<Oid>, Vec<Oid>), DbError> {
+        let mut read_names = Vec::new();
+        let mut write_names = Vec::new();
+        match statement {
+            Statement::Select(select) => collect_select_relations(select, &mut read_names),
+            Statement::Insert(insert) => {
+                write_names.push(insert.table.clone());
+                read_names.push(insert.table.clone());
+                if let InsertSource::Select(select) = &insert.source {
+                    collect_select_relations(select, &mut read_names);
+                }
+            }
+            Statement::Update(update) => {
+                write_names.push(update.table.clone());
+                read_names.push(update.table.clone());
+                collect_from_items(&update.from, &mut read_names);
+            }
+            Statement::Delete(delete) => {
+                write_names.push(delete.table.clone());
+                read_names.push(delete.table.clone());
+                collect_from_items(&delete.using, &mut read_names);
+            }
+            Statement::CreateIndex(create) => read_names.push(create.table.clone()),
+            Statement::Drop(drop) => {
+                for object in &drop.names {
+                    read_names.push(object.clone());
+                }
+            }
+            Statement::AlterTable(alter) => read_names.push(alter.table.clone()),
+            Statement::Truncate(truncate) => read_names.extend(truncate.tables.iter().cloned()),
+            Statement::Vacuum(vacuum) => {
+                for relation in &vacuum.tables {
+                    read_names.push(relation.table.clone());
+                }
+            }
+            Statement::Analyze(analyze) => {
+                for relation in &analyze.tables {
+                    read_names.push(relation.table.clone());
+                }
+            }
+            Statement::Copy(copy) => {
+                if let Some(table) = &copy.table {
+                    read_names.push(table.clone());
+                }
+                if let Some(query) = &copy.query {
+                    collect_select_relations(query, &mut read_names);
+                }
+            }
+            _ => {}
+        }
+        let resolve = |names: Vec<ObjectName>| -> Result<Vec<Oid>, DbError> {
+            let mut oids: Vec<Oid> = Vec::new();
+            for name in names {
+                if let Ok(relation) = self.resolve_relation(&name)
+                    && !oids.contains(&relation.oid)
+                {
+                    oids.push(relation.oid);
+                }
+            }
+            Ok(oids)
+        };
+        Ok((resolve(read_names)?, resolve(write_names)?))
+    }
+
+    /// Re-acquires the table locks of prepared transactions and keeps their
+    /// transaction ids in the active set so snapshots treat them as running.
+    fn recover_prepared(&mut self) -> Result<(), DbError> {
+        for entry in self.transactions.prepared.recover() {
+            let xid = TransactionId::from_u32(entry.xid);
+            if xid.is_normal() {
+                self.active.insert(entry.xid);
+                if !xid.is_older_than(self.next_xid) {
+                    self.next_xid = xid.next();
+                }
+            }
+            let owner = LockOwner::transaction(0, entry.xid);
+            for (relation, mode) in &entry.relations {
+                self.transactions
+                    .locks
+                    .acquire(
+                        LockRequest::new(
+                            owner,
+                            LockTag::relation(DATABASE_OID, *relation),
+                            *mode,
+                        ),
+                        WaitPolicy::Block,
+                        None,
+                        None,
+                    )
+                    .map_err(txn_error)?;
+            }
+        }
+        Ok(())
     }
 
     fn assign_xid(&mut self) -> Result<TransactionId, DbError> {
@@ -1597,24 +1814,51 @@ impl EngineInner {
 
     fn commit(&mut self, context: &TxnContext) -> Result<(), DbError> {
         if let Some(xid) = context.xid {
+            if context.isolation.uses_ssi() {
+                let outcome = {
+                    let mut ssi = self
+                        .transactions
+                        .ssi
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ssi.commit(xid)
+                };
+                if let Err(error) = outcome {
+                    self.abort(context)?;
+                    return Err(error.into());
+                }
+            }
             self.clog
                 .set_status(xid, TransactionStatus::Committed)
                 .map_err(mvcc_error)?;
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
+            self.transactions.locks.release_owner(LockOwner::transaction(
+                context.backend_pid,
+                xid.as_u32(),
+            ));
         }
         Ok(())
     }
 
     fn abort(&mut self, context: &TxnContext) -> Result<(), DbError> {
         if let Some(xid) = context.xid {
+            self.transactions
+                .ssi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .abort(xid);
             self.clog
                 .set_status(xid, TransactionStatus::Aborted)
                 .map_err(mvcc_error)?;
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
+            self.transactions.locks.release_owner(LockOwner::transaction(
+                context.backend_pid,
+                xid.as_u32(),
+            ));
         }
         Ok(())
     }
@@ -4841,6 +5085,138 @@ fn encode_row_id(id: RowId) -> u64 {
     (id.part << 32) | u64::from(id.row)
 }
 
+/// The strongest relation lock a statement needs.
+fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
+    match statement {
+        Statement::Select(select) => Some(if select.locking.is_empty() {
+            TxnLockMode::AccessShare
+        } else {
+            TxnLockMode::RowShare
+        }),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            Some(TxnLockMode::RowExclusive)
+        }
+        Statement::CreateIndex(_) => Some(TxnLockMode::Share),
+        Statement::Drop(_)
+        | Statement::AlterTable(_)
+        | Statement::Truncate(_) => Some(TxnLockMode::AccessExclusive),
+        Statement::Vacuum(_) | Statement::Analyze(_) => {
+            Some(TxnLockMode::ShareUpdateExclusive)
+        }
+        Statement::Copy(copy) => Some(match copy.direction {
+            rusty_sql::ast::CopyDirection::From => TxnLockMode::RowExclusive,
+            rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
+        }),
+        Statement::Comment(_) => Some(TxnLockMode::AccessShare),
+        _ => None,
+    }
+}
+
+fn collect_select_relations(select: &SelectStmt, out: &mut Vec<ObjectName>) {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            if let Statement::Select(select) = cte.query.as_ref() {
+                collect_select_relations(select, out);
+            }
+        }
+    }
+    collect_body_relations(&select.body, out);
+}
+
+fn collect_body_relations(body: &SelectBody, out: &mut Vec<ObjectName>) {
+    match body {
+        SelectBody::Simple(simple) => {
+            collect_from_items(&simple.from, out);
+            for item in &simple.targets {
+                if let rusty_sql::ast::SelectItemKind::Expr(expr) = &item.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+            if let Some(selection) = &simple.selection {
+                collect_expr_relations(selection, out);
+            }
+            for group in &simple.group_by {
+                if let rusty_sql::ast::GroupByItemKind::Expr(expr) = &group.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+            if let Some(having) = &simple.having {
+                collect_expr_relations(having, out);
+            }
+        }
+        SelectBody::SetOp(set) => {
+            collect_body_relations(&set.left, out);
+            collect_body_relations(&set.right, out);
+        }
+        SelectBody::Nested(select) => collect_select_relations(select, out),
+    }
+}
+
+fn collect_from_items(items: &[FromItem], out: &mut Vec<ObjectName>) {
+    for item in items {
+        collect_from_relation(&item.relation, out);
+        for join in &item.joins {
+            collect_from_relation(&join.relation, out);
+            if let rusty_sql::ast::JoinConstraint::On(expr) = &join.constraint {
+                collect_expr_relations(expr, out);
+            }
+        }
+    }
+}
+
+fn collect_from_relation(relation: &FromRelation, out: &mut Vec<ObjectName>) {
+    match relation {
+        FromRelation::Table { name, .. } => out.push(name.clone()),
+        FromRelation::Subquery { query, .. } => collect_select_relations(query, out),
+    }
+}
+
+fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
+    match &expr.kind {
+        ExprKind::Subquery(select)
+        | ExprKind::Exists(select)
+        | ExprKind::ArraySubquery(select) => collect_select_relations(select, out),
+        ExprKind::InSubquery { expr, subquery, .. } => {
+            collect_expr_relations(expr, out);
+            collect_select_relations(subquery, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_relations(left, out);
+            collect_expr_relations(right, out);
+        }
+        ExprKind::Unary { expr, .. } => collect_expr_relations(expr, out),
+        ExprKind::Function(call) => {
+            for arg in &call.args {
+                if let rusty_sql::ast::FunctionArg::Expr(expr) = arg {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Array(items) => {
+            for item in items {
+                collect_expr_relations(item, out);
+            }
+        }
+        ExprKind::Cast { expr, .. } => collect_expr_relations(expr, out),
+        ExprKind::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_expr_relations(operand, out);
+            }
+            for branch in &case.whens {
+                collect_expr_relations(&branch.condition, out);
+                collect_expr_relations(&branch.result, out);
+            }
+            if let Some(else_result) = &case.else_result {
+                collect_expr_relations(else_result, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn undefined_relation(name: &str) -> DbError {
     DbError::new("42P01", format!("relation \"{name}\" does not exist"))
 }
@@ -5991,6 +6367,10 @@ fn catalog_error(error: CatalogError) -> DbError {
 
 fn heap_error(error: rusty_heap::HeapError) -> DbError {
     DbError::new(sqlstate::INTERNAL_ERROR, format!("storage error: {error}"))
+}
+
+fn txn_error(error: rusty_txn::TxnError) -> DbError {
+    error.into()
 }
 
 fn mvcc_error(error: rusty_mvcc::MvccError) -> DbError {

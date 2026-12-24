@@ -380,7 +380,7 @@ pub fn is_transaction_end(statement: &Statement) -> bool {
     match statement {
         Statement::Transaction(transaction) => matches!(
             transaction.kind,
-            TransactionKind::Commit | TransactionKind::Rollback
+            TransactionKind::Commit | TransactionKind::Rollback | TransactionKind::RollbackTo
         ),
         _ => false,
     }

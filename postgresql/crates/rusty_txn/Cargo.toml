@@ -1,0 +1,10 @@
+[package]
+name = "rusty_txn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Transaction state, heavyweight locking, serializable conflict detection and two-phase commit for Rusty PostgreSQL."
+
+[dependencies]
+rusty_mvcc = { path = "../rusty_mvcc" }

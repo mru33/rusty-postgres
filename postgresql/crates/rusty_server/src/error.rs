@@ -7,6 +7,7 @@
 use std::fmt;
 
 use rusty_pgwire::ErrorFields;
+use rusty_txn::{LockRequest, WaitPolicy};
 
 /// SQLSTATE codes used by the server.
 pub mod sqlstate {
@@ -78,6 +79,15 @@ impl Severity {
     }
 }
 
+/// A pending heavyweight lock request that a session must wait for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockWait {
+    /// The lock to acquire.
+    pub request: LockRequest,
+    /// How to wait; the engine always asks for a blocking wait.
+    pub policy: WaitPolicy,
+}
+
 /// A database error ready to be reported as a protocol `ErrorResponse`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbError {
@@ -93,6 +103,9 @@ pub struct DbError {
     pub hint: Option<String>,
     /// Optional 1-based character position in the query.
     pub position: Option<i32>,
+    /// Set when the statement stopped because it must wait for a lock. The
+    /// session waits and retries instead of reporting this to the client.
+    pub wait: Option<LockWait>,
 }
 
 impl DbError {
@@ -105,6 +118,24 @@ impl DbError {
             detail: None,
             hint: None,
             position: None,
+            wait: None,
+        }
+    }
+
+    /// Creates the internal marker a session turns into a lock wait.
+    #[must_use]
+    pub fn lock_wait(request: LockRequest) -> Self {
+        Self {
+            severity: Severity::Error,
+            code: "55P03",
+            message: format!("waiting for lock on {}", request.tag.describe()),
+            detail: None,
+            hint: None,
+            position: None,
+            wait: Some(LockWait {
+                request,
+                policy: WaitPolicy::Block,
+            }),
         }
     }
 
@@ -206,3 +237,29 @@ impl fmt::Display for DbError {
 }
 
 impl std::error::Error for DbError {}
+
+impl From<rusty_txn::TxnError> for DbError {
+    fn from(error: rusty_txn::TxnError) -> Self {
+        use rusty_txn::TxnError;
+        let code: &'static str = match &error {
+            TxnError::Deadlock { .. } => "40P01",
+            TxnError::LockTimeout | TxnError::LockNotAvailable { .. } => "55P03",
+            TxnError::StatementTimeout | TxnError::Cancelled => "57014",
+            TxnError::Serialization { .. } => "40001",
+            TxnError::Skipped => sqlstate::INTERNAL_ERROR,
+            TxnError::DuplicateGid(_) => "42710",
+            TxnError::UnknownGid(_) => "42704",
+            TxnError::NoTransaction(_) => "25P01",
+            TxnError::SavepointNotFound(_) => "3B001",
+            TxnError::Io(_) | TxnError::Corrupt(_) => sqlstate::INTERNAL_ERROR,
+        };
+        let mut converted = Self::new(code, error.message());
+        if let Some(detail) = error.detail() {
+            converted = converted.with_detail(detail);
+        }
+        if let Some(hint) = error.hint() {
+            converted = converted.with_hint(hint);
+        }
+        converted
+    }
+}
