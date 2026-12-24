@@ -346,9 +346,9 @@ fn parse_metadata(text: &str) -> Result<BTreeMap<String, PreparedEntry>, TxnErro
             fields[4]
                 .split(',')
                 .map(|raw| {
-                    let (relation, mode) = raw.split_once(':').ok_or_else(|| {
-                        TxnError::Corrupt("bad prepared relation entry".into())
-                    })?;
+                    let (relation, mode) = raw
+                        .split_once(':')
+                        .ok_or_else(|| TxnError::Corrupt("bad prepared relation entry".into()))?;
                     let relation = relation
                         .parse::<u32>()
                         .map_err(|_| TxnError::Corrupt("bad prepared relation id".into()))?;

@@ -908,7 +908,13 @@ impl LockManager {
         }
         if state.waiting.get(&from).is_some() {
             state.waiting.remove(&from);
-            state.waiting.insert(to, LockTag::VirtualXid { pid: to.pid, local: 0 });
+            state.waiting.insert(
+                to,
+                LockTag::VirtualXid {
+                    pid: to.pid,
+                    local: 0,
+                },
+            );
         }
         self.changed.notify_all();
     }

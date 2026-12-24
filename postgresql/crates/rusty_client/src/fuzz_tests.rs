@@ -182,9 +182,7 @@ fn text_and_csv_copy_decoders_never_panic() {
     let alphabet = b"ab,\t\n\r\"\\N0123";
     for _ in 0..4_000 {
         let len = rng.below(48);
-        let data: Vec<u8> = (0..len)
-            .map(|_| *rng.pick(alphabet.as_slice()))
-            .collect();
+        let data: Vec<u8> = (0..len).map(|_| *rng.pick(alphabet.as_slice())).collect();
         let options = CopyOptions {
             header: rng.below(4) == 0,
             null: if rng.below(4) == 0 {

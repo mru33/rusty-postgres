@@ -1108,7 +1108,9 @@ impl Session {
             return self.query_meta(Some(command), &sql, Some(name), out, err);
         }
         match catalog_query(command) {
-            Some(CatalogQuery::Single(sql)) => self.query_meta(Some(command), &sql, pattern, out, err),
+            Some(CatalogQuery::Single(sql)) => {
+                self.query_meta(Some(command), &sql, pattern, out, err)
+            }
             Some(CatalogQuery::Describe {
                 check,
                 columns,
@@ -1150,7 +1152,8 @@ impl Session {
                         filter_rows(&mut result, pattern);
                     }
                     if result.rows.is_empty() {
-                        if let Some(noun) = command.and_then(crate::catalog::catalog_not_found_noun) {
+                        if let Some(noun) = command.and_then(crate::catalog::catalog_not_found_noun)
+                        {
                             match pattern {
                                 Some(pattern) => {
                                     writeln!(out, "Did not find any {noun} named \"{pattern}\".")?
@@ -1159,7 +1162,10 @@ impl Session {
                             }
                             continue;
                         }
-                        if let Some(MetaCommand::Describe { name: Some(name), .. }) = command {
+                        if let Some(MetaCommand::Describe {
+                            name: Some(name), ..
+                        }) = command
+                        {
                             writeln!(out, "Did not find any relation named \"{name}\".")?;
                             continue;
                         }

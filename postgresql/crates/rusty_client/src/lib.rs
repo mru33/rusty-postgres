@@ -57,13 +57,13 @@ mod config;
 mod copy;
 mod crypto;
 mod error;
+#[cfg(test)]
+mod fuzz_tests;
 mod options;
 mod pool;
 mod protocol;
 mod replication;
 mod socket;
-#[cfg(test)]
-mod fuzz_tests;
 #[cfg(test)]
 mod tests;
 mod transaction;

@@ -206,6 +206,8 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         txn: TxnContext {
             isolation,
             backend_pid,
+            user: state.user.clone(),
+            database: state.database.clone(),
             ..TxnContext::default()
         },
         transactions,
@@ -1505,6 +1507,10 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Vacuum(_)
             | Statement::Analyze(_)
             | Statement::Comment(_)
+            | Statement::CreatePublication(_)
+            | Statement::AlterPublication(_)
+            | Statement::CreateSubscription(_)
+            | Statement::AlterSubscription(_)
     ) || matches!(statement, Statement::Drop(_))
 }
 
@@ -1522,7 +1528,11 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::Truncate(_)
         | Statement::Vacuum(_)
         | Statement::Analyze(_)
-        | Statement::Comment(_) => true,
+        | Statement::Comment(_)
+        | Statement::CreatePublication(_)
+        | Statement::AlterPublication(_)
+        | Statement::CreateSubscription(_)
+        | Statement::AlterSubscription(_) => true,
         Statement::Drop(_) => true,
         Statement::Select(select) => select_needs_engine(select),
         _ => false,

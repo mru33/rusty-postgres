@@ -40,7 +40,9 @@ use rusty_catalog::{
     Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry, IndexEntry,
     Namespace, Oid, PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION,
     PG_DATABASE_RELATION, PG_DESCRIPTION_RELATION, PG_INDEX_RELATION, PG_NAMESPACE_RELATION,
-    RelKind, Relation, RelationOptions, RoleEntry,
+    PG_PUBLICATION_NAMESPACE_RELATION, PG_PUBLICATION_REL_RELATION, PG_PUBLICATION_RELATION,
+    PG_SUBSCRIPTION_REL_RELATION, PG_SUBSCRIPTION_RELATION, RelKind, Relation, RelationOptions,
+    RoleEntry,
 };
 use rusty_columnar::{
     ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
@@ -58,10 +60,12 @@ use rusty_planner::plan::{Plan, PlanColumn, Project};
 use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
 use rusty_sql::ast::{
+    AlterPublicationAction, AlterPublicationStmt, AlterSubscriptionAction, AlterSubscriptionStmt,
     AlterTableAction, AlterTableStmt, AnalyzeStmt, ColumnConstraintKind, CommentStmt, CopyStmt,
-    CreateIndexStmt, CreateTableStmt, DropObjectType, DropStmt, Expr, ExprKind, FromItem,
-    FromRelation, IndexColumn, InsertSource, ObjectName, SelectBody, SelectStmt, Statement,
-    TruncateStmt, VacuumStmt,
+    CreateIndexStmt, CreatePublicationStmt, CreateSubscriptionStmt, CreateTableStmt,
+    DropObjectType, DropStmt, Expr, ExprKind, FromItem, FromRelation, IndexColumn, InsertSource,
+    ObjectName, PublicationTarget, RawOption, SelectBody, SelectStmt, Statement, TruncateStmt,
+    VacuumStmt,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -116,6 +120,10 @@ pub(crate) struct TxnContext {
     pub savepoints: SavepointStack,
     /// Relations locked by the transaction and the strongest mode taken.
     pub table_locks: BTreeMap<u32, TxnLockMode>,
+    /// Authenticated user name, used as the owner of new objects.
+    pub user: String,
+    /// Current database name, recorded in catalog rows.
+    pub database: String,
 }
 
 impl TxnContext {
@@ -139,8 +147,12 @@ impl TxnContext {
     /// Clears the transaction context, keeping the session identity.
     pub(crate) fn clear(&mut self) {
         let backend_pid = self.backend_pid;
+        let user = std::mem::take(&mut self.user);
+        let database = std::mem::take(&mut self.database);
         *self = Self::default();
         self.backend_pid = backend_pid;
+        self.user = user;
+        self.database = database;
     }
 
     /// The savepoint nesting level, used as the lock level.
@@ -806,7 +818,11 @@ fn describe_statement(
     statement: &Statement,
 ) -> Result<Option<Vec<rusty_pgwire::FieldDescription>>, DbError> {
     match statement {
-        Statement::CreateTable(_) => Ok(None),
+        Statement::CreateTable(_)
+        | Statement::CreatePublication(_)
+        | Statement::AlterPublication(_)
+        | Statement::CreateSubscription(_)
+        | Statement::AlterSubscription(_) => Ok(None),
         Statement::Explain(_) => Ok(Some(vec![field_description("QUERY PLAN", oid::OID_TEXT)])),
         Statement::Select(_)
         | Statement::Insert(_)
@@ -1571,6 +1587,8 @@ impl EngineInner {
             batch_size.max(1),
             access_method,
             context.backend_pid,
+            &context.user,
+            &context.database,
         );
 
         self.end_statement(&mut context, implicit, result.is_ok());
@@ -1863,6 +1881,8 @@ impl EngineInner {
         batch_size: usize,
         access_method: &str,
         session_id: i32,
+        user: &str,
+        database: &str,
     ) -> Result<QueryResult, DbError> {
         match statement {
             Statement::CreateTable(create) => {
@@ -1880,6 +1900,18 @@ impl EngineInner {
                 self.modify(statement, snapshot, xid, command_id, batch_size, session_id)
             }
             Statement::Explain(explain) => self.explain(&explain.statement, session_id),
+            Statement::CreatePublication(create) => {
+                self.create_publication(create, snapshot, xid, command_id, &user)
+            }
+            Statement::AlterPublication(alter) => {
+                self.alter_publication(alter, snapshot, xid, command_id)
+            }
+            Statement::CreateSubscription(create) => {
+                self.create_subscription(create, snapshot, xid, command_id, &user, &database)
+            }
+            Statement::AlterSubscription(alter) => {
+                self.alter_subscription(alter, snapshot, xid, command_id)
+            }
             other => Err(DbError::feature_not_supported(statement_name(other))),
         }
     }
@@ -2384,6 +2416,634 @@ impl EngineInner {
             }
         }
         Ok(removed)
+    }
+
+    /// Reads every visible row of a system catalog.
+    fn system_rows(
+        &mut self,
+        relation_oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<Vec<Vec<Datum>>, DbError> {
+        Ok(self
+            .relation_rows_for_index(relation_oid, snapshot, xid)?
+            .into_iter()
+            .map(|(values, _, _)| values)
+            .collect())
+    }
+
+    /// Allocates an OID above every row already stored in the replication
+    /// catalogs, so OIDs stay unique across restarts without an extra file.
+    fn next_replication_oid(
+        &mut self,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<Oid, DbError> {
+        let mut highest = 0u32;
+        for relation in [
+            PG_PUBLICATION_RELATION,
+            PG_PUBLICATION_REL_RELATION,
+            PG_PUBLICATION_NAMESPACE_RELATION,
+            PG_SUBSCRIPTION_RELATION,
+        ] {
+            for row in self.system_rows(relation, snapshot, xid)? {
+                if let Some(Datum::Oid(value)) = row.first() {
+                    highest = highest.max(*value);
+                }
+            }
+        }
+        let candidate = self.catalog.allocate_oid().map_err(catalog_error)?;
+        if candidate.value() > highest {
+            Ok(candidate)
+        } else {
+            self.catalog.reserve_oid(Oid::new(highest));
+            self.catalog.allocate_oid().map_err(catalog_error)
+        }
+    }
+
+    /// Finds a `pg_publication` row by name.
+    fn publication_row(
+        &mut self,
+        name: &str,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<Option<Vec<Datum>>, DbError> {
+        let position = self.system_column(PG_PUBLICATION_RELATION, "pubname")?;
+        Ok(self
+            .system_rows(PG_PUBLICATION_RELATION, snapshot, xid)?
+            .into_iter()
+            .find(|row| row_text(row, position) == Some(name)))
+    }
+
+    /// Finds a `pg_subscription` row by name.
+    fn subscription_row(
+        &mut self,
+        name: &str,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<Option<Vec<Datum>>, DbError> {
+        let position = self.system_column(PG_SUBSCRIPTION_RELATION, "subname")?;
+        Ok(self
+            .system_rows(PG_SUBSCRIPTION_RELATION, snapshot, xid)?
+            .into_iter()
+            .find(|row| row_text(row, position) == Some(name)))
+    }
+
+    /// Resolves a schema name (one identifier, never a relation path).
+    fn resolve_schema(&self, name: &ObjectName) -> Result<Oid, DbError> {
+        let schema = match name.parts.as_slice() {
+            [part] => part.value.as_str(),
+            _ => {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    "improper qualified name (too many dotted names)",
+                ));
+            }
+        };
+        self.catalog
+            .namespace(schema)
+            .map(|namespace| namespace.oid)
+            .map_err(|_| {
+                DbError::new(
+                    sqlstate::INVALID_SCHEMA_NAME,
+                    format!("schema \"{schema}\" does not exist"),
+                )
+            })
+    }
+
+    fn create_publication(
+        &mut self,
+        create: &CreatePublicationStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        let name = &create.name.value;
+        if self.publication_row(name, snapshot, xid)?.is_some() {
+            return Err(DbError::new(
+                "42710",
+                format!("publication \"{name}\" already exists"),
+            ));
+        }
+        let owner = self.role_oid(user);
+        let options = PublicationOptions::parse(&create.options)?;
+        let mut all_tables = false;
+        let mut tables = Vec::new();
+        let mut schemas = Vec::new();
+        match &create.target {
+            Some(PublicationTarget::AllTables) => all_tables = true,
+            Some(PublicationTarget::Tables(names)) => {
+                for name in names {
+                    tables.push(self.publication_relation_oid(name)?);
+                }
+            }
+            Some(PublicationTarget::TablesInSchema(names)) => {
+                for name in names {
+                    schemas.push(self.resolve_schema(name)?.value());
+                }
+            }
+            None => {}
+        }
+        let oid = self.next_replication_oid(snapshot, xid)?;
+        self.insert_system_row(
+            PG_PUBLICATION_RELATION,
+            &[
+                ("oid", Datum::Oid(oid.value())),
+                ("pubname", Datum::Text(name.clone())),
+                ("pubowner", Datum::Oid(owner)),
+                ("puballtables", Datum::Bool(all_tables)),
+                ("pubinsert", Datum::Bool(options.insert)),
+                ("pubupdate", Datum::Bool(options.update)),
+                ("pubdelete", Datum::Bool(options.delete)),
+                ("pubtruncate", Datum::Bool(options.truncate)),
+                ("pubviaroot", Datum::Bool(options.via_root)),
+            ],
+            xid,
+            command_id,
+        )?;
+        for relation in tables {
+            let row_oid = self.next_replication_oid(snapshot, xid)?;
+            self.insert_publication_relation(row_oid, oid, relation, xid, command_id)?;
+        }
+        for namespace in schemas {
+            let row_oid = self.next_replication_oid(snapshot, xid)?;
+            self.insert_system_row(
+                PG_PUBLICATION_NAMESPACE_RELATION,
+                &[
+                    ("oid", Datum::Oid(row_oid.value())),
+                    ("pnpubid", Datum::Oid(oid.value())),
+                    ("pnnspid", Datum::Oid(namespace)),
+                ],
+                xid,
+                command_id,
+            )?;
+        }
+        Ok(QueryResult::command("CREATE PUBLICATION"))
+    }
+
+    fn role_oid(&self, user: &str) -> u32 {
+        self.catalog
+            .role(user)
+            .map(|role| role.oid.value())
+            .unwrap_or(BOOTSTRAP_SUPERUSER.value())
+    }
+
+    fn publication_relation_oid(&self, name: &ObjectName) -> Result<u32, DbError> {
+        let relation = self.resolve_relation(name)?;
+        match relation.relkind {
+            RelKind::Table | RelKind::PartitionedTable => Ok(relation.oid.value()),
+            kind => {
+                let display = name
+                    .parts
+                    .last()
+                    .map(|part| part.value.as_str())
+                    .unwrap_or("");
+                Err(DbError::new(
+                    "22023",
+                    format!("cannot add relation \"{display}\" to publication"),
+                )
+                .with_detail(format!(
+                    "This operation is not supported for {}s.",
+                    relation_kind_name(kind)
+                )))
+            }
+        }
+    }
+
+    fn insert_publication_relation(
+        &mut self,
+        oid: Oid,
+        publication: Oid,
+        relation: u32,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        self.insert_system_row(
+            PG_PUBLICATION_REL_RELATION,
+            &[
+                ("oid", Datum::Oid(oid.value())),
+                ("prpubid", Datum::Oid(publication.value())),
+                ("prrelid", Datum::Oid(relation)),
+            ],
+            xid,
+            command_id,
+        )
+    }
+
+    fn alter_publication(
+        &mut self,
+        alter: &AlterPublicationStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let name = &alter.name.value;
+        let row = self.publication_row(name, snapshot, xid)?.ok_or_else(|| {
+            DbError::new("42704", format!("publication \"{name}\" does not exist"))
+        })?;
+        let oid_pos = self.system_column(PG_PUBLICATION_RELATION, "oid")?;
+        let all_pos = self.system_column(PG_PUBLICATION_RELATION, "puballtables")?;
+        let publication_oid = row_oid(&row, oid_pos)
+            .ok_or_else(|| DbError::new(sqlstate::INTERNAL_ERROR, "publication row has no oid"))?;
+        let all_tables = row_bool(&row, all_pos).unwrap_or(false);
+        match &alter.action {
+            AlterPublicationAction::AddTables(names)
+            | AlterPublicationAction::SetTables(names)
+            | AlterPublicationAction::DropTables(names) => {
+                if all_tables {
+                    return Err(DbError::new(
+                        "55000",
+                        format!("publication \"{name}\" is defined as FOR ALL TABLES"),
+                    )
+                    .with_detail(
+                        "Tables cannot be added to or dropped from FOR ALL TABLES publications.",
+                    ));
+                }
+                let set = matches!(&alter.action, AlterPublicationAction::SetTables(_));
+                let drop = matches!(&alter.action, AlterPublicationAction::DropTables(_));
+                if set {
+                    self.delete_publication_members(publication_oid, snapshot, xid, command_id)?;
+                }
+                for relation_name in names {
+                    let relation = self.publication_relation_oid(relation_name)?;
+                    let present =
+                        self.publication_has_relation(publication_oid, relation, snapshot, xid)?;
+                    if drop {
+                        if !present {
+                            let display = relation_name
+                                .parts
+                                .last()
+                                .map(|part| part.value.as_str())
+                                .unwrap_or("");
+                            return Err(DbError::new(
+                                "42704",
+                                format!(
+                                    "relation \"{display}\" is not part of publication \"{name}\""
+                                ),
+                            ));
+                        }
+                        self.delete_publication_relation(
+                            publication_oid,
+                            relation,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    } else if !present {
+                        let row_oid = self.next_replication_oid(snapshot, xid)?;
+                        self.insert_publication_relation(
+                            row_oid,
+                            Oid::new(publication_oid),
+                            relation,
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                }
+            }
+            AlterPublicationAction::AddTablesInSchema(names)
+            | AlterPublicationAction::SetTablesInSchema(names)
+            | AlterPublicationAction::DropTablesInSchema(names) => {
+                if all_tables {
+                    return Err(DbError::new(
+                        "55000",
+                        format!("publication \"{name}\" is defined as FOR ALL TABLES"),
+                    )
+                    .with_detail(
+                        "Tables cannot be added to or dropped from FOR ALL TABLES publications.",
+                    ));
+                }
+                let set = matches!(&alter.action, AlterPublicationAction::SetTablesInSchema(_));
+                let drop = matches!(&alter.action, AlterPublicationAction::DropTablesInSchema(_));
+                if set {
+                    self.delete_publication_members(publication_oid, snapshot, xid, command_id)?;
+                }
+                for schema_name in names {
+                    let namespace = self.resolve_schema(schema_name)?.value();
+                    let present =
+                        self.publication_has_namespace(publication_oid, namespace, snapshot, xid)?;
+                    if drop {
+                        if !present {
+                            return Err(DbError::new(
+                                "42704",
+                                format!(
+                                    "schema \"{}\" is not part of publication \"{name}\"",
+                                    schema_name.parts[0].value
+                                ),
+                            ));
+                        }
+                        self.delete_publication_namespace(
+                            publication_oid,
+                            namespace,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    } else if !present {
+                        let row_oid = self.next_replication_oid(snapshot, xid)?;
+                        self.insert_system_row(
+                            PG_PUBLICATION_NAMESPACE_RELATION,
+                            &[
+                                ("oid", Datum::Oid(row_oid.value())),
+                                ("pnpubid", Datum::Oid(publication_oid)),
+                                ("pnnspid", Datum::Oid(namespace)),
+                            ],
+                            xid,
+                            command_id,
+                        )?;
+                    }
+                }
+            }
+            AlterPublicationAction::SetOptions(options) => {
+                let mut updated = row.clone();
+                let parsed = PublicationOptions::parse(options)?;
+                for (column, value) in [
+                    ("pubinsert", parsed.insert),
+                    ("pubupdate", parsed.update),
+                    ("pubdelete", parsed.delete),
+                    ("pubtruncate", parsed.truncate),
+                    ("pubviaroot", parsed.via_root),
+                ] {
+                    let position = self.system_column(PG_PUBLICATION_RELATION, column)?;
+                    updated[position] = Datum::Bool(value);
+                }
+                self.replace_system_row(PG_PUBLICATION_RELATION, &row, &updated, xid, command_id)?;
+            }
+            AlterPublicationAction::RenameTo(new_name) => {
+                let mut updated = row.clone();
+                let position = self.system_column(PG_PUBLICATION_RELATION, "pubname")?;
+                updated[position] = Datum::Text(new_name.value.clone());
+                self.replace_system_row(PG_PUBLICATION_RELATION, &row, &updated, xid, command_id)?;
+            }
+            AlterPublicationAction::OwnerTo(role) => {
+                let owner = self.role_oid(&role.value);
+                let mut updated = row.clone();
+                let position = self.system_column(PG_PUBLICATION_RELATION, "pubowner")?;
+                updated[position] = Datum::Oid(owner);
+                self.replace_system_row(PG_PUBLICATION_RELATION, &row, &updated, xid, command_id)?;
+            }
+        }
+        Ok(QueryResult::command("ALTER PUBLICATION"))
+    }
+
+    fn publication_has_relation(
+        &mut self,
+        publication: u32,
+        relation: u32,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<bool, DbError> {
+        let pub_pos = self.system_column(PG_PUBLICATION_REL_RELATION, "prpubid")?;
+        let rel_pos = self.system_column(PG_PUBLICATION_REL_RELATION, "prrelid")?;
+        Ok(self
+            .system_rows(PG_PUBLICATION_REL_RELATION, snapshot, xid)?
+            .iter()
+            .any(|row| {
+                row_oid(row, pub_pos) == Some(publication)
+                    && row_oid(row, rel_pos) == Some(relation)
+            }))
+    }
+
+    fn publication_has_namespace(
+        &mut self,
+        publication: u32,
+        namespace: u32,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<bool, DbError> {
+        let pub_pos = self.system_column(PG_PUBLICATION_NAMESPACE_RELATION, "pnpubid")?;
+        let ns_pos = self.system_column(PG_PUBLICATION_NAMESPACE_RELATION, "pnnspid")?;
+        Ok(self
+            .system_rows(PG_PUBLICATION_NAMESPACE_RELATION, snapshot, xid)?
+            .iter()
+            .any(|row| {
+                row_oid(row, pub_pos) == Some(publication)
+                    && row_oid(row, ns_pos) == Some(namespace)
+            }))
+    }
+
+    fn delete_publication_members(
+        &mut self,
+        publication: u32,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let pub_pos = self.system_column(PG_PUBLICATION_REL_RELATION, "prpubid")?;
+        self.delete_system_rows(
+            PG_PUBLICATION_REL_RELATION,
+            |row| row_oid(row, pub_pos) == Some(publication),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        let pub_pos = self.system_column(PG_PUBLICATION_NAMESPACE_RELATION, "pnpubid")?;
+        self.delete_system_rows(
+            PG_PUBLICATION_NAMESPACE_RELATION,
+            |row| row_oid(row, pub_pos) == Some(publication),
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    fn delete_publication_relation(
+        &mut self,
+        publication: u32,
+        relation: u32,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let pub_pos = self.system_column(PG_PUBLICATION_REL_RELATION, "prpubid")?;
+        let rel_pos = self.system_column(PG_PUBLICATION_REL_RELATION, "prrelid")?;
+        self.delete_system_rows(
+            PG_PUBLICATION_REL_RELATION,
+            |row| {
+                row_oid(row, pub_pos) == Some(publication)
+                    && row_oid(row, rel_pos) == Some(relation)
+            },
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    fn delete_publication_namespace(
+        &mut self,
+        publication: u32,
+        namespace: u32,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let pub_pos = self.system_column(PG_PUBLICATION_NAMESPACE_RELATION, "pnpubid")?;
+        let ns_pos = self.system_column(PG_PUBLICATION_NAMESPACE_RELATION, "pnnspid")?;
+        self.delete_system_rows(
+            PG_PUBLICATION_NAMESPACE_RELATION,
+            |row| {
+                row_oid(row, pub_pos) == Some(publication)
+                    && row_oid(row, ns_pos) == Some(namespace)
+            },
+            snapshot,
+            xid,
+            command_id,
+        )?;
+        Ok(())
+    }
+
+    /// Marks the old row deleted and inserts its replacement in one command.
+    fn replace_system_row(
+        &mut self,
+        relation: Oid,
+        old: &[Datum],
+        new: &[Datum],
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let key = old.first().cloned().unwrap_or(Datum::Null);
+        self.delete_system_rows(
+            relation,
+            |row| row.first() == Some(&key),
+            &self.current_snapshot(command_id),
+            xid,
+            command_id,
+        )?;
+        let names: Vec<String> = self
+            .catalog
+            .relation_by_oid(relation)
+            .map_err(catalog_error)?
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        let values: Vec<(&str, Datum)> = names
+            .iter()
+            .zip(new.iter())
+            .filter(|(_, value)| !matches!(value, Datum::Null))
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        self.insert_system_row(relation, &values, xid, command_id)
+    }
+
+    fn current_snapshot(&self, command_id: CommandId) -> Snapshot {
+        self.snapshot(command_id)
+    }
+
+    fn create_subscription(
+        &mut self,
+        create: &CreateSubscriptionStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+        database: &str,
+    ) -> Result<QueryResult, DbError> {
+        let name = &create.name.value;
+        if self.subscription_row(name, snapshot, xid)?.is_some() {
+            return Err(DbError::new(
+                "42710",
+                format!("subscription \"{name}\" already exists"),
+            ));
+        }
+        let owner = self.role_oid(user);
+        let database_oid = self
+            .catalog
+            .database(database)
+            .map(|entry| entry.oid.value())
+            .unwrap_or(0);
+        let options = SubscriptionOptions::parse(&create.options)?;
+        let publications = create
+            .publications
+            .iter()
+            .map(|publication| publication.value.clone())
+            .collect::<Vec<_>>();
+        let oid = self.next_replication_oid(snapshot, xid)?;
+        self.insert_system_row(
+            PG_SUBSCRIPTION_RELATION,
+            &[
+                ("oid", Datum::Oid(oid.value())),
+                ("subdbid", Datum::Oid(database_oid)),
+                ("subname", Datum::Text(name.clone())),
+                ("subowner", Datum::Oid(owner)),
+                ("subenabled", Datum::Bool(options.enabled)),
+                ("subconninfo", Datum::Text(create.connection.clone())),
+                ("subslotname", Datum::Text(options.slot_name)),
+                ("subsynccommit", Datum::Text(options.synchronous_commit)),
+                (
+                    "subpublications",
+                    Datum::Text(format_publication_array(&publications)),
+                ),
+            ],
+            xid,
+            command_id,
+        )?;
+        Ok(QueryResult::command("CREATE SUBSCRIPTION"))
+    }
+
+    fn alter_subscription(
+        &mut self,
+        alter: &AlterSubscriptionStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let name = &alter.name.value;
+        let row = self.subscription_row(name, snapshot, xid)?.ok_or_else(|| {
+            DbError::new("42704", format!("subscription \"{name}\" does not exist"))
+        })?;
+        let mut updated = row.clone();
+        match &alter.action {
+            AlterSubscriptionAction::Enable | AlterSubscriptionAction::Disable => {
+                let position = self.system_column(PG_SUBSCRIPTION_RELATION, "subenabled")?;
+                updated[position] =
+                    Datum::Bool(matches!(alter.action, AlterSubscriptionAction::Enable));
+            }
+            AlterSubscriptionAction::Connection(connection) => {
+                let position = self.system_column(PG_SUBSCRIPTION_RELATION, "subconninfo")?;
+                updated[position] = Datum::Text(connection.clone());
+            }
+            AlterSubscriptionAction::SetPublication(publications)
+            | AlterSubscriptionAction::AddPublication(publications)
+            | AlterSubscriptionAction::DropPublication(publications) => {
+                let position = self.system_column(PG_SUBSCRIPTION_RELATION, "subpublications")?;
+                let mut current = parse_publication_array(row_text(&row, position).unwrap_or("{}"));
+                match &alter.action {
+                    AlterSubscriptionAction::SetPublication(_) => {
+                        current = publications
+                            .iter()
+                            .map(|publication| publication.value.clone())
+                            .collect();
+                    }
+                    AlterSubscriptionAction::AddPublication(_) => {
+                        for publication in publications {
+                            if !current.contains(&publication.value) {
+                                current.push(publication.value.clone());
+                            }
+                        }
+                    }
+                    AlterSubscriptionAction::DropPublication(_) => {
+                        current.retain(|existing| {
+                            !publications
+                                .iter()
+                                .any(|publication| &publication.value == existing)
+                        });
+                    }
+                    _ => {}
+                }
+                updated[position] = Datum::Text(format_publication_array(&current));
+            }
+            AlterSubscriptionAction::RenameTo(new_name) => {
+                let position = self.system_column(PG_SUBSCRIPTION_RELATION, "subname")?;
+                updated[position] = Datum::Text(new_name.value.clone());
+            }
+            AlterSubscriptionAction::RefreshPublication
+            | AlterSubscriptionAction::SetOptions(_) => {}
+        }
+        self.replace_system_row(PG_SUBSCRIPTION_RELATION, &row, &updated, xid, command_id)?;
+        Ok(QueryResult::command("ALTER SUBSCRIPTION"))
     }
 
     /// Returns the position of a column in a system relation.
@@ -3606,6 +4266,72 @@ impl EngineInner {
                 }
                 self.persist_relations()?;
                 Ok(QueryResult::command("DROP INDEX"))
+            }
+            DropObjectType::Publication => {
+                for name in &drop.names {
+                    let name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    match self.publication_row(&name, snapshot, xid)? {
+                        Some(row) => {
+                            let oid = row_oid(&row, 0).unwrap_or(0);
+                            self.delete_publication_members(oid, snapshot, xid, command_id)?;
+                            self.delete_system_rows(
+                                PG_PUBLICATION_RELATION,
+                                |candidate| row_oid(candidate, 0) == Some(oid),
+                                snapshot,
+                                xid,
+                                command_id,
+                            )?;
+                        }
+                        None if drop.if_exists => {}
+                        None => {
+                            return Err(DbError::new(
+                                "42704",
+                                format!("publication \"{name}\" does not exist"),
+                            ));
+                        }
+                    }
+                }
+                Ok(QueryResult::command("DROP PUBLICATION"))
+            }
+            DropObjectType::Subscription => {
+                for name in &drop.names {
+                    let name = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.clone())
+                        .unwrap_or_default();
+                    match self.subscription_row(&name, snapshot, xid)? {
+                        Some(row) => {
+                            let oid = row_oid(&row, 0).unwrap_or(0);
+                            self.delete_system_rows(
+                                PG_SUBSCRIPTION_REL_RELATION,
+                                |candidate| row_oid(candidate, 0) == Some(oid),
+                                snapshot,
+                                xid,
+                                command_id,
+                            )?;
+                            self.delete_system_rows(
+                                PG_SUBSCRIPTION_RELATION,
+                                |candidate| row_oid(candidate, 0) == Some(oid),
+                                snapshot,
+                                xid,
+                                command_id,
+                            )?;
+                        }
+                        None if drop.if_exists => {}
+                        None => {
+                            return Err(DbError::new(
+                                "42704",
+                                format!("subscription \"{name}\" does not exist"),
+                            ));
+                        }
+                    }
+                }
+                Ok(QueryResult::command("DROP SUBSCRIPTION"))
             }
             other => {
                 let tag = match other {
@@ -4939,10 +5665,17 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterTable(_)
         | Statement::Truncate(_)
         | Statement::Vacuum(_)
-        | Statement::Comment(_) => true,
+        | Statement::Comment(_)
+        | Statement::CreatePublication(_)
+        | Statement::AlterPublication(_)
+        | Statement::CreateSubscription(_)
+        | Statement::AlterSubscription(_) => true,
         Statement::Drop(drop) => matches!(
             drop.object_type,
-            DropObjectType::Index | DropObjectType::Table
+            DropObjectType::Index
+                | DropObjectType::Table
+                | DropObjectType::Publication
+                | DropObjectType::Subscription
         ),
         _ => false,
     }
@@ -6378,4 +7111,213 @@ fn planner_error(error: PlannerError) -> DbError {
         converted = converted.with_position(i32::try_from(position).unwrap_or(1));
     }
     converted
+}
+
+/// A text value at `position`, if the column holds text.
+fn row_text(row: &[Datum], position: usize) -> Option<&str> {
+    match row.get(position) {
+        Some(Datum::Text(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// An OID value at `position`.
+fn row_oid(row: &[Datum], position: usize) -> Option<u32> {
+    match row.get(position) {
+        Some(Datum::Oid(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// A boolean value at `position`.
+fn row_bool(row: &[Datum], position: usize) -> Option<bool> {
+    match row.get(position) {
+        Some(Datum::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// The PostgreSQL name for a relation kind, used in error details.
+fn relation_kind_name(kind: RelKind) -> &'static str {
+    match kind {
+        RelKind::Table => "table",
+        RelKind::Index => "index",
+        RelKind::Sequence => "sequence",
+        RelKind::ToastTable => "TOAST table",
+        RelKind::View => "view",
+        RelKind::MaterializedView => "materialized view",
+        RelKind::CompositeType => "composite type",
+        RelKind::ForeignTable => "foreign table",
+        RelKind::PartitionedTable => "partitioned table",
+        RelKind::PartitionedIndex => "partitioned index",
+    }
+}
+
+/// Strips the single quotes the parser keeps in a raw option value.
+fn unquote_option(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_owned()
+    }
+}
+
+fn parse_option_bool(name: &str, value: &str) -> Result<bool, DbError> {
+    match unquote_option(value).to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        other => Err(DbError::new(
+            "22023",
+            format!("invalid value for parameter \"{name}\": \"{other}\""),
+        )),
+    }
+}
+
+fn format_publication_array(publications: &[String]) -> String {
+    format!("{{{}}}", publications.join(","))
+}
+
+fn parse_publication_array(text: &str) -> Vec<String> {
+    text.trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Operation flags of a publication.
+struct PublicationOptions {
+    insert: bool,
+    update: bool,
+    delete: bool,
+    truncate: bool,
+    via_root: bool,
+}
+
+impl PublicationOptions {
+    fn parse(options: &[RawOption]) -> Result<Self, DbError> {
+        let mut parsed = Self {
+            insert: true,
+            update: true,
+            delete: true,
+            truncate: true,
+            via_root: false,
+        };
+        for option in options {
+            match option.name.as_str() {
+                "PUBLISH" => {
+                    let value = option.value.as_deref().ok_or_else(|| {
+                        DbError::new("42601", "PUBLISH requires a value".to_owned())
+                    })?;
+                    let value = unquote_option(value);
+                    let mut insert = false;
+                    let mut update = false;
+                    let mut delete = false;
+                    let mut truncate = false;
+                    for operation in value.split(',') {
+                        match operation.trim().to_ascii_lowercase().as_str() {
+                            "insert" => insert = true,
+                            "update" => update = true,
+                            "delete" => delete = true,
+                            "truncate" => truncate = true,
+                            other => {
+                                return Err(DbError::new(
+                                    "42601",
+                                    format!(
+                                        "unrecognized value for publication option \"publish\": \"{other}\""
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    parsed.insert = insert;
+                    parsed.update = update;
+                    parsed.delete = delete;
+                    parsed.truncate = truncate;
+                }
+                "PUBLISH_VIA_PARTITION_ROOT" => {
+                    let value = option.value.as_deref().ok_or_else(|| {
+                        DbError::new("42601", "PUBLISH_VIA_PARTITION_ROOT requires a value")
+                    })?;
+                    parsed.via_root = parse_option_bool("publish_via_partition_root", value)?;
+                }
+                other => {
+                    return Err(DbError::new(
+                        "42601",
+                        format!(
+                            "unrecognized publication parameter: \"{}\"",
+                            other.to_ascii_lowercase()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// Connection settings of a subscription.
+struct SubscriptionOptions {
+    enabled: bool,
+    slot_name: String,
+    synchronous_commit: String,
+}
+
+impl SubscriptionOptions {
+    fn parse(options: &[RawOption]) -> Result<Self, DbError> {
+        let mut parsed = Self {
+            enabled: true,
+            slot_name: String::new(),
+            synchronous_commit: "off".to_owned(),
+        };
+        for option in options {
+            match option.name.as_str() {
+                "ENABLED" => {
+                    let value = option.value.as_deref().unwrap_or("true");
+                    parsed.enabled = parse_option_bool("enabled", value)?;
+                }
+                "SLOT_NAME" => {
+                    parsed.slot_name = unquote_option(option.value.as_deref().unwrap_or_default());
+                }
+                "SYNCHRONOUS_COMMIT" => {
+                    parsed.synchronous_commit =
+                        unquote_option(option.value.as_deref().unwrap_or("off"));
+                }
+                "CONNECT"
+                | "CREATE_SLOT"
+                | "COPY_DATA"
+                | "BINARY"
+                | "STREAMING"
+                | "TWO_PHASE"
+                | "DISABLE_ON_ERROR"
+                | "PASSWORD_REQUIRED"
+                | "RUN_AS_OWNER"
+                | "ORIGIN"
+                | "FAILOVER"
+                | "RETAIN_DEAD_TUPLES"
+                | "MAX_RETENTION_DURATION" => {
+                    if let Some(value) = &option.value {
+                        let _ = parse_option_bool(&option.name.to_ascii_lowercase(), value);
+                    }
+                }
+                other => {
+                    return Err(DbError::new(
+                        "42601",
+                        format!(
+                            "unrecognized subscription parameter: \"{}\"",
+                            other.to_ascii_lowercase()
+                        ),
+                    ));
+                }
+            }
+        }
+        if parsed.slot_name.is_empty() {
+            parsed.slot_name = String::new();
+        }
+        Ok(parsed)
+    }
 }
