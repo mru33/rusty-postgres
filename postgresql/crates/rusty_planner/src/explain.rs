@@ -174,6 +174,9 @@ fn node_label(plan: &Plan) -> String {
         Plan::CreateSchema(node) => format!("Create Schema {}", node.name),
         Plan::CreateView(node) => format!("Create View {}", node.name),
         Plan::CreateIndex(node) => format!("Create Index {} on {}", node.name, node.relation_name),
+        Plan::CreateSequence(node) => format!("Create Sequence {}", node.name),
+        Plan::CreateType(node) => format!("Create Type {}", node.name),
+        Plan::CreateDomain(node) => format!("Create Domain {}", node.name),
         Plan::DropObject(node) => format!("Drop {}", node.kind.as_str()),
         Plan::Truncate(node) => {
             if node.relation_names.len() == 1 {
@@ -324,6 +327,29 @@ fn node_details(plan: &Plan) -> Vec<String> {
                 details.push("Partial: true".to_owned());
             }
             details
+        }
+        Plan::CreateSequence(node) => {
+            let mut details = vec![format!("Schema: {}", node.namespace_name)];
+            if node.if_not_exists {
+                details.push("If Not Exists: true".to_owned());
+            }
+            if node.temporary {
+                details.push("Temporary: true".to_owned());
+            }
+            details
+        }
+        Plan::CreateType(node) => {
+            let mut details = vec![format!("Schema: {}", node.namespace_name)];
+            if !node.labels.is_empty() {
+                details.push(format!("Labels: {}", node.labels.join(", ")));
+            }
+            details
+        }
+        Plan::CreateDomain(node) => {
+            vec![
+                format!("Schema: {}", node.namespace_name),
+                format!("Base Type: {}", node.base_type_oid),
+            ]
         }
         Plan::DropObject(node) => {
             let mut details = Vec::new();

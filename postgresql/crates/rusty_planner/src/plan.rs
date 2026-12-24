@@ -685,6 +685,47 @@ pub struct CreateIndexPlan {
     pub stats: NodeStats,
 }
 
+/// A `CREATE SEQUENCE` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSequencePlan {
+    /// Sequence name.
+    pub name: String,
+    /// Target schema name.
+    pub namespace_name: String,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Whether the sequence is temporary.
+    pub temporary: bool,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `CREATE TYPE` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTypePlan {
+    /// Type name.
+    pub name: String,
+    /// Target schema name.
+    pub namespace_name: String,
+    /// Enum labels.
+    pub labels: Vec<String>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `CREATE DOMAIN` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateDomainPlan {
+    /// Domain name.
+    pub name: String,
+    /// Target schema name.
+    pub namespace_name: String,
+    /// Base type OID.
+    pub base_type_oid: u32,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
 /// A `DROP` utility node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DropObjectPlan {
@@ -780,6 +821,12 @@ pub enum Plan {
     CreateView(CreateViewPlan),
     /// Create index.
     CreateIndex(CreateIndexPlan),
+    /// Create sequence.
+    CreateSequence(CreateSequencePlan),
+    /// Create type.
+    CreateType(CreateTypePlan),
+    /// Create domain.
+    CreateDomain(CreateDomainPlan),
     /// Drop object.
     DropObject(DropObjectPlan),
     /// Truncate.
@@ -827,7 +874,13 @@ impl Plan {
             Self::Values(node) => &node.schema,
             Self::WindowAgg(node) => &node.schema,
             Self::CreateTable(node) => &node.columns,
-            Self::CreateSchema(_) | Self::CreateIndex(_) | Self::DropObject(_) | Self::Truncate(_) => &[],
+            Self::CreateSchema(_)
+            | Self::CreateIndex(_)
+            | Self::CreateSequence(_)
+            | Self::CreateType(_)
+            | Self::CreateDomain(_)
+            | Self::DropObject(_)
+            | Self::Truncate(_) => &[],
             Self::CreateView(node) => &node.schema,
             Self::Insert(node) => &node.columns,
             Self::Update(node) => node.input.schema(),
@@ -901,6 +954,9 @@ impl Plan {
             Self::CreateSchema(node) => node.stats,
             Self::CreateView(node) => node.stats,
             Self::CreateIndex(node) => node.stats,
+            Self::CreateSequence(node) => node.stats,
+            Self::CreateType(node) => node.stats,
+            Self::CreateDomain(node) => node.stats,
             Self::DropObject(node) => node.stats,
             Self::Truncate(node) => node.stats,
             Self::Insert(node) => node.stats,
@@ -945,6 +1001,9 @@ impl Plan {
             Self::CreateSchema(_) => "Create Schema",
             Self::CreateView(_) => "Create View",
             Self::CreateIndex(_) => "Create Index",
+            Self::CreateSequence(_) => "Create Sequence",
+            Self::CreateType(_) => "Create Type",
+            Self::CreateDomain(_) => "Create Domain",
             Self::DropObject(_) => "Drop",
             Self::Truncate(_) => "Truncate",
             Self::Insert(_) => "Insert",
@@ -968,6 +1027,9 @@ impl Plan {
             Self::CreateTable(_)
             | Self::CreateSchema(_)
             | Self::CreateIndex(_)
+            | Self::CreateSequence(_)
+            | Self::CreateType(_)
+            | Self::CreateDomain(_)
             | Self::DropObject(_)
             | Self::Truncate(_) => Vec::new(),
             Self::CreateView(_) => Vec::new(),

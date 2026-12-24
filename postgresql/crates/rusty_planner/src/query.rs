@@ -2029,6 +2029,47 @@ pub struct CreateIndexQuery {
     pub predicate: Option<Expr>,
 }
 
+/// A resolved `CREATE SEQUENCE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSequenceQuery {
+    /// Sequence name.
+    pub name: String,
+    /// Target namespace OID.
+    pub namespace: Oid,
+    /// Target namespace name.
+    pub namespace_name: String,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Whether the sequence is temporary.
+    pub temporary: bool,
+}
+
+/// A resolved `CREATE TYPE ... AS ENUM`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTypeQuery {
+    /// Type name.
+    pub name: String,
+    /// Target namespace OID.
+    pub namespace: Oid,
+    /// Target namespace name.
+    pub namespace_name: String,
+    /// Enum labels in source order.
+    pub labels: Vec<String>,
+}
+
+/// A resolved `CREATE DOMAIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateDomainQuery {
+    /// Domain name.
+    pub name: String,
+    /// Target namespace OID.
+    pub namespace: Oid,
+    /// Target namespace name.
+    pub namespace_name: String,
+    /// Base type OID.
+    pub base_type_oid: u32,
+}
+
 /// Kind of object targeted by a supported `DROP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropObjectKind {
@@ -2040,6 +2081,12 @@ pub enum DropObjectKind {
     Index,
     /// `DROP SCHEMA`
     Schema,
+    /// `DROP SEQUENCE`
+    Sequence,
+    /// `DROP TYPE`
+    Type,
+    /// `DROP DOMAIN`
+    Domain,
 }
 
 impl DropObjectKind {
@@ -2051,6 +2098,9 @@ impl DropObjectKind {
             Self::View => "VIEW",
             Self::Index => "INDEX",
             Self::Schema => "SCHEMA",
+            Self::Sequence => "SEQUENCE",
+            Self::Type => "TYPE",
+            Self::Domain => "DOMAIN",
         }
     }
 }
@@ -2118,6 +2168,12 @@ pub enum Query {
     CreateView(CreateViewQuery),
     /// A `CREATE INDEX`.
     CreateIndex(CreateIndexQuery),
+    /// A `CREATE SEQUENCE`.
+    CreateSequence(CreateSequenceQuery),
+    /// A `CREATE TYPE`.
+    CreateType(CreateTypeQuery),
+    /// A `CREATE DOMAIN`.
+    CreateDomain(CreateDomainQuery),
     /// A `DROP`.
     DropObject(DropObjectQuery),
     /// A `TRUNCATE`.
@@ -2138,6 +2194,9 @@ impl Query {
             Self::CreateSchema(_) => "CREATE SCHEMA",
             Self::CreateView(_) => "CREATE VIEW",
             Self::CreateIndex(_) => "CREATE INDEX",
+            Self::CreateSequence(_) => "CREATE SEQUENCE",
+            Self::CreateType(_) => "CREATE TYPE",
+            Self::CreateDomain(_) => "CREATE DOMAIN",
             Self::DropObject(_) => "DROP",
             Self::Truncate(_) => "TRUNCATE",
         }
@@ -2156,6 +2215,9 @@ impl Query {
             | Self::CreateSchema(_)
             | Self::CreateView(_)
             | Self::CreateIndex(_)
+            | Self::CreateSequence(_)
+            | Self::CreateType(_)
+            | Self::CreateDomain(_)
             | Self::DropObject(_)
             | Self::Truncate(_) => &[],
         }
