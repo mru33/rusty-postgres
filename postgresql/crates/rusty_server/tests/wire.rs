@@ -807,3 +807,95 @@ fn v30_startup_does_not_negotiate_protocol_version() {
     handle.shutdown();
     handle.wait();
 }
+
+fn backend_key_data(messages: &[(u8, Vec<u8>)]) -> Option<(i32, i32)> {
+    for (tag, payload) in messages {
+        if *tag == b'K' && payload.len() == 8 {
+            let pid = i32::from_be_bytes(payload[0..4].try_into().ok()?);
+            let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
+            return Some((pid, secret));
+        }
+    }
+    None
+}
+
+#[test]
+fn cancel_request_cancels_idle_session_next_query() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    stream
+        .write_all(&encode_startup(&[
+            ("user", "tester"),
+            ("database", "testdb"),
+        ]))
+        .unwrap();
+    let messages = read_until_ready(&mut stream);
+    let (pid, secret) = backend_key_data(&messages).expect("BackendKeyData");
+
+    let mut cancel = connect(&handle);
+    cancel
+        .write_all(&rusty_pgwire::encode_cancel_request(pid, secret))
+        .unwrap();
+    // The server closes the cancel connection after processing.
+    cancel.shutdown(std::net::Shutdown::Write).ok();
+    let mut buf = [0u8; 1];
+    let _ = cancel.read(&mut buf);
+
+    stream.write_all(&encode_query("SELECT 1;")).unwrap();
+    let messages = read_until_ready(&mut stream);
+    let err = messages
+        .iter()
+        .find(|(tag, _)| *tag == b'E')
+        .expect("query canceled error");
+    assert_eq!(error_code(&err.1), "57014");
+    assert!(
+        error_field(&err.1, b'M')
+            .unwrap_or_default()
+            .contains("canceling statement due to user request")
+    );
+    assert_eq!(*tags(&messages).last().unwrap(), b'Z');
+
+    // The cancel flag is consumed; the next query should succeed.
+    stream.write_all(&encode_query("SELECT 1;")).unwrap();
+    let messages = read_until_ready(&mut stream);
+    assert!(messages.iter().any(|(tag, _)| *tag == b'T'));
+    assert!(!messages.iter().any(|(tag, _)| *tag == b'E'));
+
+    stream.write_all(&encode_terminate()).unwrap();
+    drop(stream);
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn cancel_request_with_wrong_secret_is_ignored() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+    stream
+        .write_all(&encode_startup(&[
+            ("user", "tester"),
+            ("database", "testdb"),
+        ]))
+        .unwrap();
+    let messages = read_until_ready(&mut stream);
+    let (pid, secret) = backend_key_data(&messages).expect("BackendKeyData");
+
+    let mut cancel = connect(&handle);
+    cancel
+        .write_all(&rusty_pgwire::encode_cancel_request(pid, secret.wrapping_add(1)))
+        .unwrap();
+    cancel.shutdown(std::net::Shutdown::Write).ok();
+    let mut buf = [0u8; 1];
+    let _ = cancel.read(&mut buf);
+
+    // Wrong secret must not cancel the session.
+    stream.write_all(&encode_query("SELECT 1;")).unwrap();
+    let messages = read_until_ready(&mut stream);
+    assert!(messages.iter().any(|(tag, _)| *tag == b'T'));
+    assert!(!messages.iter().any(|(tag, _)| *tag == b'E'));
+
+    stream.write_all(&encode_terminate()).unwrap();
+    drop(stream);
+    handle.shutdown();
+    handle.wait();
+}
