@@ -126,6 +126,11 @@ impl<'a> Planner<'a> {
             Query::Delete(query) => self.plan_delete(query),
             Query::Merge(query) => self.plan_merge(query),
             Query::CreateTable(query) => self.plan_create_table(query),
+            Query::CreateSchema(query) => self.plan_create_schema(query),
+            Query::CreateView(query) => self.plan_create_view(query),
+            Query::CreateIndex(query) => self.plan_create_index(query),
+            Query::DropObject(query) => self.plan_drop_object(query),
+            Query::Truncate(query) => self.plan_truncate(query),
         }
     }
 
@@ -2020,6 +2025,110 @@ impl<'a> Planner<'a> {
             stats: NodeStats::new(Cost::ZERO, 0.0, width),
         }))
     }
+
+    fn plan_create_schema(
+        &self,
+        query: &crate::query::CreateSchemaQuery,
+    ) -> Result<Plan, PlannerError> {
+        Ok(Plan::CreateSchema(crate::plan::CreateSchemaPlan {
+            name: query.name.clone(),
+            if_not_exists: query.if_not_exists,
+            authorization: query.authorization.clone(),
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
+
+    fn plan_create_view(
+        &self,
+        query: &crate::query::CreateViewQuery,
+    ) -> Result<Plan, PlannerError> {
+        let schema = query
+            .query
+            .target_list
+            .iter()
+            .map(|entry| PlanColumn::new(entry.name.clone(), entry.type_oid()))
+            .collect::<Vec<_>>();
+        let width = schema_width(&schema).max(1);
+        Ok(Plan::CreateView(crate::plan::CreateViewPlan {
+            name: query.name.clone(),
+            namespace_name: query.namespace_name.clone(),
+            or_replace: query.or_replace,
+            query: query.query.clone(),
+            schema,
+            stats: NodeStats::new(Cost::ZERO, 0.0, width),
+        }))
+    }
+
+    fn plan_create_index(
+        &self,
+        query: &crate::query::CreateIndexQuery,
+    ) -> Result<Plan, PlannerError> {
+        let columns = query
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let width = columns.len().max(1) as u32 * 8;
+        Ok(Plan::CreateIndex(crate::plan::CreateIndexPlan {
+            name: query.name.clone(),
+            relation_name: query.relation.relation_name.clone(),
+            relation_oid: query.relation.relation_oid,
+            unique: query.unique,
+            concurrent: query.concurrent,
+            if_not_exists: query.if_not_exists,
+            access_method: query.access_method.clone(),
+            columns,
+            has_predicate: query.predicate.is_some(),
+            stats: NodeStats::new(Cost::ZERO, 0.0, width),
+        }))
+    }
+
+    fn plan_drop_object(
+        &self,
+        query: &crate::query::DropObjectQuery,
+    ) -> Result<Plan, PlannerError> {
+        let names = query
+            .names
+            .iter()
+            .map(|target| {
+                if let Some(schema) = &target.namespace_name {
+                    format!("{schema}.{}", target.name)
+                } else {
+                    target.name.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Plan::DropObject(crate::plan::DropObjectPlan {
+            kind: query.kind,
+            if_exists: query.if_exists,
+            names,
+            cascade: query.cascade,
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
+
+    fn plan_truncate(
+        &self,
+        query: &crate::query::TruncateQuery,
+    ) -> Result<Plan, PlannerError> {
+        let relation_names = query
+            .targets
+            .iter()
+            .map(|target| target.relation.relation_name.clone())
+            .collect::<Vec<_>>();
+        let relation_oids = query
+            .targets
+            .iter()
+            .map(|target| target.relation.relation_oid)
+            .collect::<Vec<_>>();
+        Ok(Plan::Truncate(crate::plan::TruncatePlan {
+            relation_names,
+            relation_oids,
+            cascade: query.cascade,
+            restart_identity: query.restart_identity,
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
 }
 
 /// Plans an analyzed query with a default [`Planner`].
@@ -2368,7 +2477,12 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
             collect_plan_rtes(&node.recursive_term, out);
         }
         Plan::WindowAgg(node) => collect_plan_rtes(&node.input, out),
-        Plan::CreateTable(_) => {}
+        Plan::CreateTable(_)
+        | Plan::CreateSchema(_)
+        | Plan::CreateView(_)
+        | Plan::CreateIndex(_)
+        | Plan::DropObject(_)
+        | Plan::Truncate(_) => {}
         Plan::Insert(node) => collect_plan_rtes(&node.source, out),
         Plan::Update(node) => collect_plan_rtes(&node.input, out),
         Plan::Delete(node) => collect_plan_rtes(&node.input, out),

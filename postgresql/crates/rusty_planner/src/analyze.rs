@@ -38,11 +38,13 @@ use rusty_types::oid::{
 use crate::error::{PlannerError, SqlState};
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
-    CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan, OnConflictTarget,
-    OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
-    UnaryKind, UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion,
-    WindowFrameMode, WindowFuncExpr,
+    CreateIndexColumn, CreateIndexQuery, CreateSchemaQuery, CreateTableQuery, CreateViewQuery,
+    DeleteQuery, DropObjectKind, DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource,
+    JoinNode, JoinTree, JoinType, MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction,
+    OnConflictPlan, OnConflictTarget, OpKind, Param, Query, RangeTblEntry, ResolvedColumn,
+    SelectQuery, SortGroupClause, TargetEntry, TruncateQuery, TruncateTarget, UnaryKind,
+    UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode,
+    WindowFuncExpr,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -115,6 +117,13 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
         Statement::CreateTable(create) => {
             Query::CreateTable(analyze_create_table(catalog, create)?)
         }
+        Statement::CreateSchema(create) => {
+            Query::CreateSchema(analyze_create_schema(catalog, create)?)
+        }
+        Statement::CreateView(create) => Query::CreateView(analyze_create_view(catalog, create)?),
+        Statement::CreateIndex(create) => Query::CreateIndex(analyze_create_index(catalog, create)?),
+        Statement::Drop(drop) => Query::DropObject(analyze_drop(catalog, drop)?),
+        Statement::Truncate(truncate) => Query::Truncate(analyze_truncate(catalog, truncate)?),
         Statement::Explain(explain) => return analyze(catalog, &explain.statement),
         Statement::Empty(span) => {
             return Err(PlannerError::Syntax {
@@ -4900,6 +4909,327 @@ fn analyze_limit(expr: &SqlExpr) -> Result<i64, PlannerError> {
 // ---------------------------------------------------------------------------
 // INSERT / UPDATE / DELETE
 // ---------------------------------------------------------------------------
+
+fn analyze_create_schema(
+    _catalog: &Catalog,
+    stmt: &sql::CreateSchemaStmt,
+) -> Result<CreateSchemaQuery, PlannerError> {
+    if !stmt.elements.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE SCHEMA with schema elements".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let name = match (&stmt.name, &stmt.authorization) {
+        (Some(name), _) => name.value.clone(),
+        (None, Some(auth)) => auth.value.clone(),
+        (None, None) => {
+            return Err(PlannerError::Syntax {
+                message: "CREATE SCHEMA requires a schema name or AUTHORIZATION".to_owned(),
+                position: position(stmt.span),
+            });
+        }
+    };
+    if name.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "CREATE SCHEMA requires a schema name".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    Ok(CreateSchemaQuery {
+        name,
+        if_not_exists: stmt.if_not_exists,
+        authorization: stmt.authorization.as_ref().map(|ident| ident.value.clone()),
+    })
+}
+
+fn analyze_create_view(
+    catalog: &Catalog,
+    stmt: &sql::CreateViewStmt,
+) -> Result<CreateViewQuery, PlannerError> {
+    if stmt.check_option.is_some() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE VIEW ... WITH CHECK OPTION".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
+    let name = stmt
+        .name
+        .last()
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    let mut query = analyze_select(catalog, &stmt.query)?;
+    resolve_unknown_outputs(&mut query);
+    let columns = stmt
+        .columns
+        .iter()
+        .map(|column| column.value.clone())
+        .collect::<Vec<_>>();
+    if !columns.is_empty() && columns.len() != query.target_list.len() {
+        return Err(PlannerError::InvalidColumnReference {
+            message: format!(
+                "CREATE VIEW specifies {} column name(s), but query has {} column(s)",
+                columns.len(),
+                query.target_list.len()
+            ),
+            position: position(stmt.span),
+        });
+    }
+    Ok(CreateViewQuery {
+        name,
+        namespace,
+        namespace_name,
+        or_replace: stmt.or_replace,
+        temporary: stmt.temporary,
+        columns,
+        query: Box::new(query),
+    })
+}
+
+fn analyze_create_index(
+    catalog: &Catalog,
+    stmt: &sql::CreateIndexStmt,
+) -> Result<CreateIndexQuery, PlannerError> {
+    if stmt.only {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE INDEX ... ONLY".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    if !stmt.include.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE INDEX ... INCLUDE".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    if !stmt.storage_parameters.is_empty() || stmt.tablespace.is_some() || stmt.nulls_not_distinct {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE INDEX storage parameters/tablespace/NULLS NOT DISTINCT".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let relation = resolve_relation(catalog, &stmt.table)?;
+    let rte = base_rte(catalog, relation, 1)?;
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for (idx, column) in stmt.columns.iter().enumerate() {
+        if column.collate.is_some()
+            || column.opclass.is_some()
+            || !column.opclass_options.is_empty()
+        {
+            return Err(PlannerError::Unsupported {
+                feature: "CREATE INDEX collation/operator class options".to_owned(),
+                position: position(column.span),
+            });
+        }
+        let expr = analyze_expr(
+            &column.expr,
+            &Ctx::new(catalog, std::slice::from_ref(&rte), &[]).in_clause(Clause::IndexExpression),
+            false,
+        )?;
+        let name = match &column.expr.kind {
+            ExprKind::ColumnRef(ColumnRef { parts, .. }) => parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_else(|| format!("expr{}", idx + 1)),
+            _ => format!("expr{}", idx + 1),
+        };
+        let descending = matches!(column.order, Some(sql::SortOrder::Desc));
+        let nulls_first = match column.nulls {
+            Some(sql::NullsOrder::First) => true,
+            Some(sql::NullsOrder::Last) => false,
+            None => descending,
+        };
+        columns.push(CreateIndexColumn {
+            expr,
+            name,
+            descending,
+            nulls_first,
+        });
+    }
+    let predicate = match &stmt.where_clause {
+        Some(expr) => {
+            let span = expr.span;
+            let analyzed = analyze_expr(
+                expr,
+                &Ctx::new(catalog, std::slice::from_ref(&rte), &[]).in_clause(Clause::Where),
+                false,
+            )?;
+            Some(coerce_to(analyzed, OID_BOOL, position(span))?)
+        }
+        None => None,
+    };
+    let name = stmt
+        .name
+        .as_ref()
+        .and_then(|name| name.last())
+        .map(|ident| ident.value.clone())
+        .unwrap_or_else(|| {
+            let col = columns
+                .first()
+                .map(|column| column.name.as_str())
+                .unwrap_or("expr");
+            format!("{}_{}_idx", rte.relation_name, col)
+        });
+    Ok(CreateIndexQuery {
+        name,
+        relation: rte,
+        unique: stmt.unique,
+        concurrent: stmt.concurrently,
+        if_not_exists: stmt.if_not_exists,
+        access_method: stmt
+            .method
+            .as_ref()
+            .map(|method| method.value.clone())
+            .unwrap_or_else(|| "btree".to_owned()),
+        columns,
+        predicate,
+    })
+}
+
+fn drop_object_name(object_type: sql::DropObjectType) -> &'static str {
+    match object_type {
+        sql::DropObjectType::Table => "TABLE",
+        sql::DropObjectType::Index => "INDEX",
+        sql::DropObjectType::View => "VIEW",
+        sql::DropObjectType::MaterializedView => "MATERIALIZED VIEW",
+        sql::DropObjectType::Sequence => "SEQUENCE",
+        sql::DropObjectType::Schema => "SCHEMA",
+        sql::DropObjectType::Database => "DATABASE",
+        sql::DropObjectType::Type => "TYPE",
+        sql::DropObjectType::Function => "FUNCTION",
+        sql::DropObjectType::Publication => "PUBLICATION",
+        sql::DropObjectType::Subscription => "SUBSCRIPTION",
+        sql::DropObjectType::Aggregate => "AGGREGATE",
+        sql::DropObjectType::Statistics => "STATISTICS",
+        _ => "object",
+    }
+}
+
+fn analyze_drop(catalog: &Catalog, stmt: &sql::DropStmt) -> Result<DropObjectQuery, PlannerError> {
+    let kind = match stmt.object_type {
+        sql::DropObjectType::Table => DropObjectKind::Table,
+        sql::DropObjectType::View => DropObjectKind::View,
+        sql::DropObjectType::Index => DropObjectKind::Index,
+        sql::DropObjectType::Schema => DropObjectKind::Schema,
+        _ => {
+            return Err(PlannerError::Unsupported {
+                feature: format!("DROP {} statements", drop_object_name(stmt.object_type)),
+                position: position(stmt.span),
+            });
+        }
+    };
+    if stmt.concurrently {
+        return Err(PlannerError::Unsupported {
+            feature: "DROP ... CONCURRENTLY".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let mut names = Vec::with_capacity(stmt.names.len());
+    for name in &stmt.names {
+        match kind {
+            DropObjectKind::Schema => {
+                if name.parts.len() != 1 {
+                    return Err(PlannerError::Syntax {
+                        message: "improper qualified name (too many dotted names)".to_owned(),
+                        position: position(name.span),
+                    });
+                }
+                let schema_name = lookup_name(&name.parts[0]);
+                match catalog.namespace(&schema_name) {
+                    Ok(ns) => names.push(DropTarget {
+                        name: ns.name.clone(),
+                        namespace_name: None,
+                        oid: Some(ns.oid),
+                    }),
+                    Err(_) if stmt.if_exists => names.push(DropTarget {
+                        name: object_display(name),
+                        namespace_name: None,
+                        oid: None,
+                    }),
+                    Err(_) => {
+                        return Err(PlannerError::UndefinedObject {
+                            name: format!("schema \"{}\"", object_display(name)),
+                            position: position(name.span),
+                        });
+                    }
+                }
+            }
+            _ => match resolve_relation(catalog, name) {
+                Ok(rel) => {
+                    let ok = matches!(
+                        (kind, rel.relkind),
+                        (DropObjectKind::Table, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable)
+                            | (DropObjectKind::View, RelKind::View | RelKind::MaterializedView)
+                            | (DropObjectKind::Index, RelKind::Index | RelKind::PartitionedIndex)
+                    );
+                    if !ok {
+                        return Err(PlannerError::Message {
+                            sqlstate: SqlState::WrongObjectType,
+                            message: format!("\"{}\" is not a {}", object_display(name), kind.as_str().to_lowercase()),
+                            position: position(name.span),
+                        });
+                    }
+                    let ns = catalog
+                        .namespace_by_oid(rel.namespace)
+                        .map_err(|e| catalog_error(e, position(name.span)))?;
+                    names.push(DropTarget {
+                        name: rel.name.clone(),
+                        namespace_name: Some(ns.name.clone()),
+                        oid: Some(rel.oid),
+                    });
+                }
+                Err(PlannerError::UndefinedTable { .. }) if stmt.if_exists => {
+                    names.push(DropTarget {
+                        name: object_display(name),
+                        namespace_name: None,
+                        oid: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    Ok(DropObjectQuery {
+        kind,
+        if_exists: stmt.if_exists,
+        names,
+        cascade: stmt.cascade,
+    })
+}
+
+fn analyze_truncate(
+    catalog: &Catalog,
+    stmt: &sql::TruncateStmt,
+) -> Result<TruncateQuery, PlannerError> {
+    if stmt.only {
+        return Err(PlannerError::Unsupported {
+            feature: "TRUNCATE ONLY".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let mut targets = Vec::with_capacity(stmt.tables.len());
+    for (index, name) in stmt.tables.iter().enumerate() {
+        let relation = resolve_relation(catalog, name)?;
+        match relation.relkind {
+            RelKind::Table | RelKind::PartitionedTable => {}
+            _ => {
+                return Err(PlannerError::Message {
+                    sqlstate: SqlState::WrongObjectType,
+                    message: format!("\"{}\" is not a table", object_display(name)),
+                    position: position(name.span),
+                });
+            }
+        }
+        let rte = base_rte(catalog, relation, index + 1)?;
+        targets.push(TruncateTarget { relation: rte });
+    }
+    Ok(TruncateQuery {
+        targets,
+        cascade: stmt.cascade,
+        restart_identity: stmt.restart_identity,
+    })
+}
 
 fn resolve_target_column(
     relation: &RangeTblEntry,

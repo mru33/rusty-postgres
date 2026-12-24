@@ -630,6 +630,91 @@ pub struct DeletePlan {
     pub stats: NodeStats,
 }
 
+/// A `CREATE SCHEMA` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSchemaPlan {
+    /// Schema name.
+    pub name: String,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional authorization role.
+    pub authorization: Option<String>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `CREATE VIEW` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewPlan {
+    /// View name.
+    pub name: String,
+    /// Target schema name.
+    pub namespace_name: String,
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// The analyzed view query.
+    pub query: Box<crate::query::SelectQuery>,
+    /// Output columns.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `CREATE INDEX` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexPlan {
+    /// Index name.
+    pub name: String,
+    /// Relation name.
+    pub relation_name: String,
+    /// Relation OID.
+    pub relation_oid: Oid,
+    /// Whether the index is unique.
+    pub unique: bool,
+    /// Whether `CONCURRENTLY` was written.
+    pub concurrent: bool,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Access method.
+    pub access_method: String,
+    /// Indexed column/expression names.
+    pub columns: Vec<String>,
+    /// Whether a predicate was supplied.
+    pub has_predicate: bool,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `DROP` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropObjectPlan {
+    /// Object kind.
+    pub kind: crate::query::DropObjectKind,
+    /// Whether `IF EXISTS` was written.
+    pub if_exists: bool,
+    /// Target names.
+    pub names: Vec<String>,
+    /// Whether `CASCADE` was written.
+    pub cascade: bool,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
+/// A `TRUNCATE` utility node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TruncatePlan {
+    /// Target relation names.
+    pub relation_names: Vec<String>,
+    /// Target relation OIDs.
+    pub relation_oids: Vec<Oid>,
+    /// Whether `CASCADE` was written.
+    pub cascade: bool,
+    /// `RESTART IDENTITY` / `CONTINUE IDENTITY` choice.
+    pub restart_identity: Option<bool>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
 /// A planned query tree node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
@@ -689,6 +774,16 @@ pub enum Plan {
     WindowAgg(WindowAggPlan),
     /// Create table.
     CreateTable(CreateTablePlan),
+    /// Create schema.
+    CreateSchema(CreateSchemaPlan),
+    /// Create view.
+    CreateView(CreateViewPlan),
+    /// Create index.
+    CreateIndex(CreateIndexPlan),
+    /// Drop object.
+    DropObject(DropObjectPlan),
+    /// Truncate.
+    Truncate(TruncatePlan),
     /// Insert.
     Insert(InsertPlan),
     /// Update.
@@ -732,6 +827,8 @@ impl Plan {
             Self::Values(node) => &node.schema,
             Self::WindowAgg(node) => &node.schema,
             Self::CreateTable(node) => &node.columns,
+            Self::CreateSchema(_) | Self::CreateIndex(_) | Self::DropObject(_) | Self::Truncate(_) => &[],
+            Self::CreateView(node) => &node.schema,
             Self::Insert(node) => &node.columns,
             Self::Update(node) => node.input.schema(),
             Self::Delete(node) => node.input.schema(),
@@ -801,6 +898,11 @@ impl Plan {
             Self::Values(node) => node.stats,
             Self::WindowAgg(node) => node.stats,
             Self::CreateTable(node) => node.stats,
+            Self::CreateSchema(node) => node.stats,
+            Self::CreateView(node) => node.stats,
+            Self::CreateIndex(node) => node.stats,
+            Self::DropObject(node) => node.stats,
+            Self::Truncate(node) => node.stats,
             Self::Insert(node) => node.stats,
             Self::Update(node) => node.stats,
             Self::Delete(node) => node.stats,
@@ -840,6 +942,11 @@ impl Plan {
             Self::Values(_) => "Values Scan",
             Self::WindowAgg(_) => "WindowAgg",
             Self::CreateTable(_) => "Create Table",
+            Self::CreateSchema(_) => "Create Schema",
+            Self::CreateView(_) => "Create View",
+            Self::CreateIndex(_) => "Create Index",
+            Self::DropObject(_) => "Drop",
+            Self::Truncate(_) => "Truncate",
             Self::Insert(_) => "Insert",
             Self::Update(_) => "Update",
             Self::Delete(_) => "Delete",
@@ -858,7 +965,12 @@ impl Plan {
             | Self::Result(_)
             | Self::Values(_) => Vec::new(),
             Self::WindowAgg(node) => vec![&node.input],
-            Self::CreateTable(_) => Vec::new(),
+            Self::CreateTable(_)
+            | Self::CreateSchema(_)
+            | Self::CreateIndex(_)
+            | Self::DropObject(_)
+            | Self::Truncate(_) => Vec::new(),
+            Self::CreateView(_) => Vec::new(),
             Self::BitmapHeapScan(node) => vec![&node.input],
             Self::SubqueryScan(node) => vec![&node.subplan],
             Self::Unique(node) => vec![&node.input],
