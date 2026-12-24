@@ -123,6 +123,7 @@
 
 mod auth;
 pub mod config;
+mod ddl;
 pub mod dispatch;
 mod engine;
 pub mod error;

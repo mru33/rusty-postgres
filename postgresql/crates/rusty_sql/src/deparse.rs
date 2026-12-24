@@ -78,6 +78,14 @@ pub fn deparse_statement(statement: &Statement) -> String {
     deparse_statement_with(statement, &DeparseOptions::default())
 }
 
+/// Deparses one expression with default options.
+#[must_use]
+pub fn deparse_expr(expr: &Expr) -> String {
+    let mut deparser = Deparser::new(DeparseOptions::default());
+    deparser.expr(expr);
+    deparser.out
+}
+
 /// Deparses one statement with the given options.
 #[must_use]
 pub fn deparse_statement_with(statement: &Statement, options: &DeparseOptions) -> String {
@@ -5054,6 +5062,11 @@ impl Deparser {
             DropObjectType::Table => self.kw("TABLE"),
             DropObjectType::Index => self.kw("INDEX"),
             DropObjectType::View => self.kw("VIEW"),
+            DropObjectType::MaterializedView => {
+                self.kw("MATERIALIZED");
+                self.space();
+                self.kw("VIEW");
+            }
             DropObjectType::Sequence => self.kw("SEQUENCE"),
             DropObjectType::Schema => self.kw("SCHEMA"),
             DropObjectType::Database => self.kw("DATABASE"),
@@ -5090,6 +5103,8 @@ impl Deparser {
                 self.space();
                 self.kw("METHOD");
             }
+            DropObjectType::Tablespace => self.kw("TABLESPACE"),
+            DropObjectType::Trigger => self.kw("TRIGGER"),
             DropObjectType::Collation => self.kw("COLLATION"),
             DropObjectType::Conversion => self.kw("CONVERSION"),
             DropObjectType::Language => self.kw("LANGUAGE"),
@@ -5099,13 +5114,6 @@ impl Deparser {
                 self.space();
                 self.kw("TRIGGER");
             }
-            DropObjectType::MaterializedView => {
-                self.kw("MATERIALIZED");
-                self.space();
-                self.kw("VIEW");
-            }
-            DropObjectType::Tablespace => self.kw("TABLESPACE"),
-            DropObjectType::Trigger => self.kw("TRIGGER"),
             DropObjectType::Rule => self.kw("RULE"),
             DropObjectType::TextSearchParser => {
                 self.kw("TEXT");
@@ -5185,8 +5193,28 @@ impl Deparser {
                     self.push(", ");
                 }
                 self.object_name(name);
+                if drop.object_type == DropObjectType::Function
+                    && let Some(signature) = drop.signatures.get(index)
+                    && !signature.is_empty()
+                {
+                    self.push("(");
+                    for (position, type_name) in signature.iter().enumerate() {
+                        if position > 0 {
+                            self.push(", ");
+                        }
+                        self.type_name(type_name);
+                    }
+                    self.push(")");
+                }
             }
-            if let Some(relation) = &drop.relation {
+            if drop.object_type == DropObjectType::Trigger
+                && let Some(table) = &drop.on_object
+            {
+                self.space();
+                self.kw("ON");
+                self.space();
+                self.object_name(table);
+            } else if let Some(relation) = &drop.relation {
                 self.space();
                 self.kw("ON");
                 self.space();
@@ -5613,19 +5641,19 @@ impl Deparser {
                     self.space();
                     self.kw(if *logged { "LOGGED" } else { "UNLOGGED" });
                 }
-                AlterTableAction::SetTablespace(tablespace) => {
-                    self.kw("SET");
-                    self.space();
-                    self.kw("TABLESPACE");
-                    self.space();
-                    self.object_name(tablespace);
-                }
                 AlterTableAction::SetSchema(schema) => {
                     self.kw("SET");
                     self.space();
                     self.kw("SCHEMA");
                     self.space();
                     self.ident(schema);
+                }
+                AlterTableAction::SetTablespace(tablespace) => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw("TABLESPACE");
+                    self.space();
+                    self.object_name(tablespace);
                 }
                 AlterTableAction::SetAccessMethod(method) => {
                     self.kw("SET");

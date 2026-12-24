@@ -1322,10 +1322,14 @@ pub struct DropStmt {
     /// Relation named after `ON` for `DROP TRIGGER`, `DROP RULE` and
     /// `DROP POLICY`.
     pub relation: Option<ObjectName>,
+    /// Table of a `DROP TRIGGER name ON table`.
+    pub on_object: Option<ObjectName>,
     /// Whether `DROP INDEX CONCURRENTLY` was written.
     pub concurrently: bool,
     /// Access method of `DROP OPERATOR CLASS/FAMILY ... USING method`.
     pub using: Option<Ident>,
+    /// Function signatures written after each name, aligned with `names`.
+    pub signatures: Vec<Vec<TypeName>>,
     /// Source span.
     pub span: Span,
 }
@@ -1339,6 +1343,8 @@ pub enum DropObjectType {
     Index,
     /// `VIEW`
     View,
+    /// `MATERIALIZED VIEW`
+    MaterializedView,
     /// `SEQUENCE`
     Sequence,
     /// `SCHEMA`
@@ -1379,6 +1385,10 @@ pub enum DropObjectType {
     UserMapping,
     /// `ACCESS METHOD`
     AccessMethod,
+    /// `TABLESPACE`
+    Tablespace,
+    /// `TRIGGER`
+    Trigger,
     /// `COLLATION`
     Collation,
     /// `CONVERSION`
@@ -1389,12 +1399,6 @@ pub enum DropObjectType {
     Transform,
     /// `EVENT TRIGGER`
     EventTrigger,
-    /// `MATERIALIZED VIEW`
-    MaterializedView,
-    /// `TABLESPACE`
-    Tablespace,
-    /// `TRIGGER`
-    Trigger,
     /// `RULE`
     Rule,
     /// `TEXT SEARCH PARSER`
@@ -1580,10 +1584,10 @@ pub enum AlterTableAction {
     },
     /// `SET LOGGED` / `SET UNLOGGED`
     SetLogged(bool),
-    /// `SET TABLESPACE name`
-    SetTablespace(ObjectName),
     /// `SET SCHEMA name`
     SetSchema(Ident),
+    /// `SET TABLESPACE name`
+    SetTablespace(ObjectName),
     /// `SET ACCESS METHOD name` or `SET ACCESS METHOD DEFAULT`
     SetAccessMethod(Option<Ident>),
     /// `RESET (name = value, ...)`

@@ -1516,15 +1516,17 @@ impl CatalogRow {
         values: &[Datum],
         access_methods: &BTreeMap<Oid, String>,
     ) -> Result<Self, CatalogError> {
-        if let Some(width) = system_relation_width(relation)
-            && values.len() != width
-        {
-            return Err(CatalogError::Corrupt(format!(
-                "{}: row has {} columns, expected {width}",
-                relation_name(relation),
-                values.len()
-            )));
-        }
+        let values = match system_relation_width(relation) {
+            Some(width) if values.len() < width => {
+                return Err(CatalogError::Corrupt(format!(
+                    "{}: row has {} columns, expected {width}",
+                    relation_name(relation),
+                    values.len()
+                )));
+            }
+            Some(width) if values.len() > width => &values[..width],
+            _ => values,
+        };
         if aux_catalog(relation).is_some() {
             return Ok(Self::Aux(AuxRow {
                 catalog: relation,

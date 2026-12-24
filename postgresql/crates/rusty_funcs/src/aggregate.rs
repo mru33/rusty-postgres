@@ -965,7 +965,13 @@ impl AggregateState {
             State::Percentile {
                 mut values,
                 fraction,
-            } => finalize_percentile(kind, &mut values, fraction, order_descending, preserve_order),
+            } => finalize_percentile(
+                kind,
+                &mut values,
+                fraction,
+                order_descending,
+                preserve_order,
+            ),
             State::Mode(counts) => {
                 let mut best: Option<(Datum, usize)> = None;
                 for (value, count) in counts {
