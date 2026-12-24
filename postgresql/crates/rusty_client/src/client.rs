@@ -445,6 +445,11 @@ impl Client {
                         secret_key,
                     });
                 }
+                BackendMessage::NegotiateProtocolVersion { .. } => {
+                    // v3.2 servers may negotiate protocol options down to v3.0.
+                    // This client does not advertise v3.2 options, so any
+                    // unrecognized options reported here are safely ignored.
+                }
                 BackendMessage::ReadyForQuery(status) => {
                     if !authenticated {
                         return Err(ClientError::Protocol(
@@ -986,6 +991,7 @@ impl Client {
                 | BackendMessage::PortalSuspended
                 | BackendMessage::CopyBothResponse(_)
                 | BackendMessage::FunctionCallResponse(_)
+                | BackendMessage::NegotiateProtocolVersion { .. }
                 | BackendMessage::Unknown { .. } => {}
                 BackendMessage::Authentication(_) => {
                     return Err(ClientError::Protocol(
@@ -1723,6 +1729,7 @@ impl Client {
                 | BackendMessage::NoData
                 | BackendMessage::ParameterDescription(_)
                 | BackendMessage::PortalSuspended
+                | BackendMessage::NegotiateProtocolVersion { .. }
                 | BackendMessage::Unknown { .. } => {}
                 BackendMessage::CopyInResponse(_) => {
                     if error.is_none() {

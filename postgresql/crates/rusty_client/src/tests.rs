@@ -2789,6 +2789,31 @@ fn startup_parameters_reach_server() {
 }
 
 #[test]
+fn startup_tolerates_negotiate_protocol_version() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+
+        // A v3.2 server negotiates down and reports unrecognized options.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&2i32.to_be_bytes());
+        payload.extend_from_slice(b"_pq_.unsupported\0");
+        payload.extend_from_slice(b"another_option\0");
+        let mut msg = vec![b'v'];
+        msg.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+        msg.extend_from_slice(&payload);
+        write_message(&mut stream, &msg);
+
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+
+    let client = connect_plain(port);
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn parameter_status_updates_and_handler() {
     let changes = Arc::new(Mutex::new(Vec::new()));
     let handler_changes = Arc::clone(&changes);

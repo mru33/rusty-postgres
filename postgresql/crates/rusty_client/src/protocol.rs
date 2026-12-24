@@ -461,6 +461,11 @@ pub(crate) enum BackendMessage {
     CopyDone,
     FunctionCallResponse(Option<Vec<u8>>),
     NotificationResponse(Notification),
+    /// Protocol version negotiation (`'v'`, protocol v3.2+).
+    NegotiateProtocolVersion {
+        newest_minor: i32,
+        unrecognized_options: Vec<String>,
+    },
     Unknown { tag: u8, payload: Vec<u8> },
 }
 
@@ -658,6 +663,24 @@ fn decode_backend(tag: u8, payload: Vec<u8>) -> Result<BackendMessage, ClientErr
                 channel,
                 payload,
             })
+        }
+        b'v' => {
+            let newest_minor = cursor.i32()?;
+            let option_count = cursor.i32()?;
+            if option_count < 0 {
+                return Err(ClientError::Protocol(format!(
+                    "negative unrecognized-option count {option_count} in NegotiateProtocolVersion"
+                )));
+            }
+            let mut unrecognized_options = Vec::with_capacity(option_count as usize);
+            for _ in 0..option_count {
+                unrecognized_options.push(cursor.cstring()?);
+            }
+            cursor.finish()?;
+            BackendMessage::NegotiateProtocolVersion {
+                newest_minor,
+                unrecognized_options,
+            }
         }
         _ => BackendMessage::Unknown {
             tag,
@@ -1277,5 +1300,71 @@ mod tests {
             read_backend_message(&mut bytes.as_slice()).unwrap(),
             BackendMessage::FunctionCallResponse(None)
         );
+    }
+
+    #[test]
+    fn decodes_negotiate_protocol_version() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&2i32.to_be_bytes());
+        payload.extend_from_slice(b"_pq_.foo\0");
+        payload.extend_from_slice(b"some_option\0");
+        let bytes = frame(b'v', &payload);
+        assert_eq!(
+            read_backend_message(&mut bytes.as_slice()).unwrap(),
+            BackendMessage::NegotiateProtocolVersion {
+                newest_minor: 0,
+                unrecognized_options: vec!["_pq_.foo".to_owned(), "some_option".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_negotiate_protocol_version_with_no_options() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        let bytes = frame(b'v', &payload);
+        assert_eq!(
+            read_backend_message(&mut bytes.as_slice()).unwrap(),
+            BackendMessage::NegotiateProtocolVersion {
+                newest_minor: 0,
+                unrecognized_options: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn negotiate_protocol_version_rejects_malformed_payloads() {
+        let cases: Vec<Vec<u8>> = vec![
+            frame(b'v', &{
+                let mut p = Vec::new();
+                p.extend_from_slice(&0i32.to_be_bytes());
+                p.extend_from_slice(&(-1i32).to_be_bytes());
+                p
+            }),
+            frame(b'v', &{
+                let mut p = Vec::new();
+                p.extend_from_slice(&0i32.to_be_bytes());
+                p.extend_from_slice(&1i32.to_be_bytes());
+                p
+            }),
+            frame(b'v', &{
+                let mut p = Vec::new();
+                p.extend_from_slice(&0i32.to_be_bytes());
+                p.extend_from_slice(&0i32.to_be_bytes());
+                p.push(1);
+                p
+            }),
+        ];
+        for bytes in cases {
+            assert!(
+                matches!(
+                    read_backend_message(&mut bytes.as_slice()),
+                    Err(ClientError::Protocol(_))
+                ),
+                "expected Protocol error for {bytes:?}"
+            );
+        }
     }
 }
