@@ -39,9 +39,7 @@ use rusty_pgwire::{
 };
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
-use rusty_txn::{
-    IsolationLevel, LockOwner, LockRequest, LockTag, SharedTransactions, WaitPolicy,
-};
+use rusty_txn::{IsolationLevel, LockOwner, SharedTransactions};
 use rusty_types::Datum;
 
 use crate::auth;
@@ -1088,12 +1086,7 @@ impl Session {
                     .unwrap_or("rustycolumnar")
                     .to_owned();
                 self.statement_started = Instant::now();
-                return self.execute_with_locks(
-                    &engine,
-                    statement,
-                    batch_size,
-                    &access_method,
-                );
+                return self.execute_with_locks(&engine, statement, batch_size, &access_method);
             }
         }
         let result = dispatch::execute(&mut self.state, statement);
@@ -1151,9 +1144,9 @@ impl Session {
     /// `statement_timeout`, or `None` when both are disabled.
     fn lock_wait_timeout(&self) -> Option<Duration> {
         let lock = self.timeout_guc("lock_timeout");
-        let statement = self.timeout_guc("statement_timeout").map(|limit| {
-            limit.saturating_sub(self.statement_started.elapsed())
-        });
+        let statement = self
+            .timeout_guc("statement_timeout")
+            .map(|limit| limit.saturating_sub(self.statement_started.elapsed()));
         match (lock, statement) {
             (Some(lock), Some(statement)) => Some(lock.min(statement)),
             (lock, statement) => lock.or(statement),
@@ -1224,10 +1217,11 @@ impl Session {
                 self.txn.isolation = isolation;
                 self.txn.read_only = read_only;
                 self.txn.deferrable = deferrable;
-                let _ = self
-                    .state
-                    .gucs
-                    .set("transaction_isolation", isolation.name(), GucSource::Session);
+                let _ = self.state.gucs.set(
+                    "transaction_isolation",
+                    isolation.name(),
+                    GucSource::Session,
+                );
                 let _ = self.state.gucs.set(
                     "transaction_read_only",
                     if read_only { "on" } else { "off" },
@@ -1252,11 +1246,7 @@ impl Session {
 
     /// Commits or rolls back the session's transaction, releasing its locks
     /// and clearing savepoints.
-    fn end_transaction(
-        &mut self,
-        engine: &Engine,
-        commit: bool,
-    ) -> Result<QueryResult, DbError> {
+    fn end_transaction(&mut self, engine: &Engine, commit: bool) -> Result<QueryResult, DbError> {
         use rusty_pgwire::TransactionStatus;
 
         if !self.txn.open {
@@ -1301,10 +1291,9 @@ impl Session {
     /// Releases the transaction-scoped heavyweight locks of one xid.
     fn release_transaction_locks(&self, xid: Option<rusty_mvcc::TransactionId>) {
         if let Some(xid) = xid {
-            self.transactions.locks.release_owner(LockOwner::transaction(
-                self.state.backend_pid,
-                xid.as_u32(),
-            ));
+            self.transactions
+                .locks
+                .release_owner(LockOwner::transaction(self.state.backend_pid, xid.as_u32()));
         }
     }
 
@@ -1328,9 +1317,7 @@ impl Session {
             .savepoint
             .as_ref()
             .map(|ident| ident.value.clone())
-            .ok_or_else(|| {
-                DbError::new(sqlstate::SYNTAX_ERROR, "SAVEPOINT requires a name")
-            })?;
+            .ok_or_else(|| DbError::new(sqlstate::SYNTAX_ERROR, "SAVEPOINT requires a name"))?;
         self.txn.savepoints.begin(
             name,
             self.txn.command_id,

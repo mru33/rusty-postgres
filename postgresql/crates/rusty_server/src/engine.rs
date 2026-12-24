@@ -32,8 +32,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rusty_catalog::{
@@ -64,12 +64,12 @@ use rusty_sql::ast::{
     TruncateStmt, VacuumStmt,
 };
 use rusty_storage::BufferPool;
-use rusty_types::Datum;
-use rusty_types::oid;
 use rusty_txn::{
     IsolationLevel, LockMode as TxnLockMode, LockOwner, LockRequest, LockTag, SavepointStack,
     SharedTransactions, WaitPolicy,
 };
+use rusty_types::Datum;
+use rusty_types::oid;
 use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_wal::{WalConfig, WalWriter};
 
@@ -1593,7 +1593,10 @@ impl EngineInner {
         }
         context.command_id = context.command_id.saturating_add(1);
         let command_id = CommandId::from_u32(context.command_id);
-        let snapshot = match (&context.snapshot, context.isolation.uses_transaction_snapshot()) {
+        let snapshot = match (
+            &context.snapshot,
+            context.isolation.uses_transaction_snapshot(),
+        ) {
             (Some(snapshot), true) => {
                 let mut snapshot = snapshot.clone();
                 snapshot.set_curcid(command_id);
@@ -1654,17 +1657,13 @@ impl EngineInner {
                     mode,
                 )
                 .with_level(level);
-                match self.transactions.locks.acquire(
-                    request,
-                    WaitPolicy::NoWait,
-                    None,
-                    None,
-                ) {
+                match self
+                    .transactions
+                    .locks
+                    .acquire(request, WaitPolicy::NoWait, None, None)
+                {
                     Ok(()) => {
-                        let entry = context
-                            .table_locks
-                            .entry(relation.value())
-                            .or_insert(mode);
+                        let entry = context.table_locks.entry(relation.value()).or_insert(mode);
                         if mode > *entry {
                             *entry = mode;
                         }
@@ -1694,10 +1693,7 @@ impl EngineInner {
     }
 
     /// Returns the relations a statement reads and writes.
-    fn statement_relations(
-        &self,
-        statement: &Statement,
-    ) -> Result<(Vec<Oid>, Vec<Oid>), DbError> {
+    fn statement_relations(&self, statement: &Statement) -> Result<(Vec<Oid>, Vec<Oid>), DbError> {
         let mut read_names = Vec::new();
         let mut write_names = Vec::new();
         match statement {
@@ -1777,11 +1773,7 @@ impl EngineInner {
                 self.transactions
                     .locks
                     .acquire(
-                        LockRequest::new(
-                            owner,
-                            LockTag::relation(DATABASE_OID, *relation),
-                            *mode,
-                        ),
+                        LockRequest::new(owner, LockTag::relation(DATABASE_OID, *relation), *mode),
                         WaitPolicy::Block,
                         None,
                         None,
@@ -1834,10 +1826,9 @@ impl EngineInner {
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
-            self.transactions.locks.release_owner(LockOwner::transaction(
-                context.backend_pid,
-                xid.as_u32(),
-            ));
+            self.transactions
+                .locks
+                .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
         }
         Ok(())
     }
@@ -1855,10 +1846,9 @@ impl EngineInner {
             self.active.remove(&xid.as_u32());
             self.clog.checkpoint().map_err(mvcc_error)?;
             write_next_xid(&self.next_xid_path, self.next_xid)?;
-            self.transactions.locks.release_owner(LockOwner::transaction(
-                context.backend_pid,
-                xid.as_u32(),
-            ));
+            self.transactions
+                .locks
+                .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
         }
         Ok(())
     }
@@ -5097,12 +5087,10 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
             Some(TxnLockMode::RowExclusive)
         }
         Statement::CreateIndex(_) => Some(TxnLockMode::Share),
-        Statement::Drop(_)
-        | Statement::AlterTable(_)
-        | Statement::Truncate(_) => Some(TxnLockMode::AccessExclusive),
-        Statement::Vacuum(_) | Statement::Analyze(_) => {
-            Some(TxnLockMode::ShareUpdateExclusive)
+        Statement::Drop(_) | Statement::AlterTable(_) | Statement::Truncate(_) => {
+            Some(TxnLockMode::AccessExclusive)
         }
+        Statement::Vacuum(_) | Statement::Analyze(_) => Some(TxnLockMode::ShareUpdateExclusive),
         Statement::Copy(copy) => Some(match copy.direction {
             rusty_sql::ast::CopyDirection::From => TxnLockMode::RowExclusive,
             rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
@@ -5149,6 +5137,13 @@ fn collect_body_relations(body: &SelectBody, out: &mut Vec<ObjectName>) {
             collect_body_relations(&set.right, out);
         }
         SelectBody::Nested(select) => collect_select_relations(select, out),
+        SelectBody::Values { rows, .. } => {
+            for row in rows {
+                for expr in row {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
     }
 }
 
@@ -5168,14 +5163,15 @@ fn collect_from_relation(relation: &FromRelation, out: &mut Vec<ObjectName>) {
     match relation {
         FromRelation::Table { name, .. } => out.push(name.clone()),
         FromRelation::Subquery { query, .. } => collect_select_relations(query, out),
+        FromRelation::Function { call, .. } => collect_expr_relations(call, out),
     }
 }
 
 fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
     match &expr.kind {
-        ExprKind::Subquery(select)
-        | ExprKind::Exists(select)
-        | ExprKind::ArraySubquery(select) => collect_select_relations(select, out),
+        ExprKind::Subquery(select) | ExprKind::Exists(select) | ExprKind::ArraySubquery(select) => {
+            collect_select_relations(select, out)
+        }
         ExprKind::InSubquery { expr, subquery, .. } => {
             collect_expr_relations(expr, out);
             collect_select_relations(subquery, out);
@@ -5187,9 +5183,8 @@ fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
         ExprKind::Unary { expr, .. } => collect_expr_relations(expr, out),
         ExprKind::Function(call) => {
             for arg in &call.args {
-                if let rusty_sql::ast::FunctionArg::Expr(expr) = arg {
-                    collect_expr_relations(expr, out);
-                }
+                let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+                collect_expr_relations(expr, out);
             }
         }
         ExprKind::Coalesce(items)
