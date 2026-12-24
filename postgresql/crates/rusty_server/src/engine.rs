@@ -2809,12 +2809,28 @@ impl EngineInner {
             return Ok((oid, oid));
         }
         let name = words.join(" ");
+        // The parser joins schema-qualified type names into one dotted word.
+        if let Some((schema, type_name)) = name.rsplit_once('.') {
+            if let Ok(namespace) = self.catalog.namespace(schema) {
+                if let Ok(entry) = self.catalog.type_in(namespace.oid, type_name) {
+                    let oid = entry.oid.value();
+                    if oid >= rusty_catalog::FIRST_NORMAL_OBJECT_ID.value() {
+                        return Ok((oid, self.exec_type_oid(oid)));
+                    }
+                    return Ok((oid, oid));
+                }
+            }
+        }
         match self.catalog.type_entry(&name) {
             Ok(entry) if entry.oid.value() >= rusty_catalog::FIRST_NORMAL_OBJECT_ID.value() => {
                 let oid = entry.oid.value();
                 Ok((oid, self.exec_type_oid(oid)))
             }
-            _ => Err(DbError::new(
+            Ok(entry) => {
+                let oid = entry.oid.value();
+                Ok((oid, oid))
+            }
+            Err(_) => Err(DbError::new(
                 "42704",
                 format!("type \"{name}\" does not exist"),
             )),
