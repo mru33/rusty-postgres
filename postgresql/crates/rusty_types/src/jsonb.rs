@@ -282,7 +282,36 @@ impl Jsonb {
 
 impl fmt::Display for Jsonb {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        render_jsonb(&self.0, f)
+    }
+}
+
+/// Renders a value the way PostgreSQL prints `jsonb`: a space after every
+/// comma and colon, with no other whitespace.
+fn render_jsonb(value: &JsonValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match value {
+        JsonValue::Array(items) => {
+            f.write_str("[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index != 0 {
+                    f.write_str(", ")?;
+                }
+                render_jsonb(item, f)?;
+            }
+            f.write_str("]")
+        }
+        JsonValue::Object(entries) => {
+            f.write_str("{")?;
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index != 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{}: ", JsonValue::String(key.clone()))?;
+                render_jsonb(item, f)?;
+            }
+            f.write_str("}")
+        }
+        other => write!(f, "{other}"),
     }
 }
 
@@ -645,8 +674,19 @@ fn value_text(value: &JsonValue) -> Option<String> {
     match value {
         JsonValue::Null => None,
         JsonValue::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
+        other => Some(render_jsonb_string(other)),
     }
+}
+
+/// Renders a JSON value with PostgreSQL's `jsonb` output spacing.
+fn render_jsonb_string(value: &JsonValue) -> String {
+    struct Rendered<'a>(&'a JsonValue);
+    impl fmt::Display for Rendered<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            render_jsonb(self.0, f)
+        }
+    }
+    Rendered(value).to_string()
 }
 
 /// Deletes the value at `path`, returning the modified value.

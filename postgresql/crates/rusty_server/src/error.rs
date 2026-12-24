@@ -34,6 +34,8 @@ pub mod sqlstate {
     pub const UNDEFINED_OBJECT: &str = "42704";
     /// `undefined_function`
     pub const UNDEFINED_FUNCTION: &str = "42883";
+    /// `cannot_coerce`
+    pub const CANNOT_COERCE: &str = "42846";
     /// `invalid_authorization_specification`
     pub const INVALID_AUTHORIZATION_SPECIFICATION: &str = "28000";
     /// `invalid_catalog_name`

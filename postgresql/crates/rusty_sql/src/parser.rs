@@ -2195,14 +2195,16 @@ impl<'a> Parser<'a> {
         }
         let mut offset = 1;
         // Skip an optional type modifier list such as the `(2)` in
-        // `timestamp(2) without time zone`.
+        // `timestamp(2) without time zone` or `(10, 2)` in `numeric(10, 2)`.
+        // Anything other than numeric modifiers means this is a function
+        // call, not a typed literal.
         if matches!(
             self.token_at(offset).kind,
             TokenKind::Punct(Punct::LeftParen)
         ) {
             let mut depth = 0usize;
-            while offset < 16 {
-                match self.token_at(offset).kind {
+            loop {
+                match &self.token_at(offset).kind {
                     TokenKind::Punct(Punct::LeftParen) => depth += 1,
                     TokenKind::Punct(Punct::RightParen) => {
                         depth -= 1;
@@ -2211,8 +2213,8 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    TokenKind::Eof => return false,
-                    _ => {}
+                    TokenKind::Number(_) | TokenKind::Punct(Punct::Comma) => {}
+                    _ => return false,
                 }
                 offset += 1;
             }
@@ -2539,8 +2541,168 @@ impl<'a> Parser<'a> {
                 self.expect_punct(Punct::RightParen)?;
                 Ok(Some(args))
             }
+            "xmlelement" => {
+                if self.check_word("name") {
+                    self.advance();
+                }
+                let name = self.parse_word_ident()?;
+                let name_span = name.span;
+                let mut args = vec![arg(Expr {
+                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![name] }),
+                    span: name_span,
+                })];
+                while self.eat_punct(Punct::Comma) {
+                    if self.check_word("xmlattributes") {
+                        let attributes = self.parse_xml_attributes()?;
+                        args.push(arg(attributes));
+                    } else {
+                        args.push(arg(self.parse_expr()?));
+                    }
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlforest" => {
+                let mut args = Vec::new();
+                loop {
+                    let expression = self.parse_expr()?;
+                    if self.eat_keyword(Keyword::As) {
+                        let _alias = self.parse_ident()?;
+                    }
+                    args.push(arg(expression));
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlparse" => {
+                let mode = self.parse_word_ident()?;
+                let mode_span = mode.span;
+                let mut args = vec![arg(Expr {
+                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![mode] }),
+                    span: mode_span,
+                })];
+                args.push(arg(self.parse_expr()?));
+                if self.eat_word("preserve") || self.eat_word("strip") {
+                    let _ = self.eat_word("whitespace");
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlpi" => {
+                if self.check_word("name") {
+                    self.advance();
+                }
+                let name = self.parse_word_ident()?;
+                let name_span = name.span;
+                let mut args = vec![arg(Expr {
+                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![name] }),
+                    span: name_span,
+                })];
+                if self.eat_punct(Punct::Comma) {
+                    args.push(arg(self.parse_expr()?));
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlroot" => {
+                let mut args = vec![arg(self.parse_expr()?)];
+                if self.eat_punct(Punct::Comma) {
+                    loop {
+                        if self.eat_word("version") {
+                            if self.check_punct(Punct::Comma) || self.check_punct(Punct::RightParen)
+                            {
+                                args.push(arg(Expr {
+                                    kind: ExprKind::Literal(crate::ast::Literal::Null),
+                                    span: self.peek().span,
+                                }));
+                            } else {
+                                args.push(arg(self.parse_expr()?));
+                            }
+                        } else if self.eat_word("standalone") {
+                            if self.check_word("yes") || self.check_word("no") {
+                                let word = self.parse_word_ident()?;
+                                let span = word.span;
+                                args.push(arg(Expr {
+                                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![word] }),
+                                    span,
+                                }));
+                            } else {
+                                args.push(arg(Expr {
+                                    kind: ExprKind::Literal(crate::ast::Literal::Null),
+                                    span: self.peek().span,
+                                }));
+                            }
+                        } else {
+                            args.push(arg(self.parse_expr()?));
+                        }
+                        if !self.eat_punct(Punct::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
+            "xmlserialize" => {
+                let mode = self.parse_word_ident()?;
+                let mode_span = mode.span;
+                let mut args = vec![arg(Expr {
+                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![mode] }),
+                    span: mode_span,
+                })];
+                args.push(arg(self.parse_expr()?));
+                self.expect_keyword(Keyword::As)?;
+                let _type_name = self.parse_type_name()?;
+                self.expect_punct(Punct::RightParen)?;
+                Ok(Some(args))
+            }
             _ => Ok(None),
         }
+    }
+
+    /// Parses `XMLATTRIBUTES (expr [AS name], ...)` inside `XMLELEMENT`.
+    fn parse_xml_attributes(&mut self) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
+        self.advance();
+        self.expect_punct(Punct::LeftParen)?;
+        let mut args = Vec::new();
+        if !self.check_punct(Punct::RightParen) {
+            loop {
+                let expression = self.parse_expr()?;
+                if self.eat_keyword(Keyword::As) {
+                    let _alias = self.parse_ident()?;
+                }
+                args.push(FunctionArg::Expr(expression));
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        let span = self.span_from(start);
+        Ok(Expr {
+            kind: ExprKind::Function(FunctionCall {
+                name: ObjectName {
+                    parts: vec![Ident {
+                        value: "xmlattributes".to_owned(),
+                        quoted: false,
+                        span,
+                    }],
+                    span,
+                },
+                args,
+                distinct: false,
+                star: false,
+                order_by: Vec::new(),
+                filter: None,
+                over: None,
+                span,
+            }),
+            span,
+        })
     }
 
     fn parse_json_function(

@@ -47,6 +47,8 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "trim", text_text, OID_TEXT, true, btrim_with)?;
     scalar(registry, "replace", text_text_text, OID_TEXT, true, replace)?;
     scalar(registry, "concat", &[OID_ANY], OID_TEXT, false, concat)?;
+    scalar(registry, "||", text_text, OID_TEXT, true, textcat)?;
+    scalar(registry, "textcat", text_text, OID_TEXT, true, textcat)?;
     scalar(
         registry,
         "concat_ws",
@@ -334,6 +336,16 @@ fn replace(args: &[Datum]) -> Result<Datum, FuncError> {
     let from = text_arg(args, 1)?;
     let to = text_arg(args, 2)?;
     Ok(Datum::Text(text.replace(from, to)))
+}
+
+/// `text || text` and `textcat(text, text)`.
+fn textcat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = text_arg(args, 0)?;
+    let right = text_arg(args, 1)?;
+    let mut out = String::with_capacity(left.len() + right.len());
+    out.push_str(left);
+    out.push_str(right);
+    Ok(Datum::Text(out))
 }
 
 /// `concat(any, ...)`, ignoring `NULL` arguments.

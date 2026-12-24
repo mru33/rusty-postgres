@@ -72,7 +72,7 @@ fn json_build_array_from_values() {
             "jsonb_build_array",
             &[Datum::Int4(1), text("two"), Datum::Null]
         ),
-        jsonb(r#"[1,"two",null]"#)
+        jsonb(r#"[1, "two", null]"#)
     );
     assert_eq!(
         call(&registry, "json_build_array", &[Datum::Null]),
@@ -90,7 +90,7 @@ fn json_object_from_one_array() {
     );
     assert_eq!(
         call(&registry, "jsonb_object", &[pairs]),
-        jsonb(r#"{"a":"1","b":"2"}"#)
+        jsonb(r#"{"a": "1", "b": "2"}"#)
     );
     assert!(matches!(
         call_err(&registry, "json_object", &[text_array(&["a", "1", "b"])]),
@@ -206,7 +206,7 @@ fn json_extract_path_variants() {
     assert_eq!(call(&registry, "json_extract_path", &args), json("20"));
     assert_eq!(call(&registry, "json_extract_path_text", &args), text("20"));
 
-    let binary = jsonb(r#"{"a":{"b":[10,20]}}"#);
+    let binary = jsonb(r#"{"a": {"b": [10, 20]}}"#);
     let mut binary_args = vec![binary];
     binary_args.extend_from_slice(&path);
     assert_eq!(
@@ -227,14 +227,14 @@ fn json_extract_path_variants() {
 #[test]
 fn jsonb_set_replaces_and_creates() {
     let registry = Registry::bootstrap();
-    let target = jsonb(r#"{"a":{"b":1}}"#);
+    let target = jsonb(r#"{"a": {"b": 1}}"#);
     assert_eq!(
         call(
             &registry,
             "jsonb_set",
             &[target.clone(), text_array(&["a", "b"]), jsonb("2")]
         ),
-        jsonb(r#"{"a":{"b":2}}"#)
+        jsonb(r#"{"a": {"b": 2}}"#)
     );
     assert_eq!(
         call(
@@ -242,7 +242,7 @@ fn jsonb_set_replaces_and_creates() {
             "jsonb_set",
             &[target.clone(), text_array(&["a", "c"]), jsonb("3")]
         ),
-        jsonb(r#"{"a":{"b":1,"c":3}}"#)
+        jsonb(r#"{"a": {"b": 1, "c": 3}}"#)
     );
     assert_eq!(
         call(
@@ -261,9 +261,9 @@ fn jsonb_set_replaces_and_creates() {
         call(
             &registry,
             "jsonb_set",
-            &[jsonb("[1,2,3]"), text("{-1}"), jsonb("9")]
+            &[jsonb("[1, 2, 3]"), text("{-1}"), jsonb("9")]
         ),
-        jsonb("[1,2,9]")
+        jsonb("[1, 2, 9]")
     );
 }
 
@@ -274,38 +274,38 @@ fn jsonb_insert_positions_values() {
         call(
             &registry,
             "jsonb_insert",
-            &[jsonb("[1,3]"), text_array(&["1"]), jsonb("2")]
+            &[jsonb("[1, 3]"), text_array(&["1"]), jsonb("2")]
         ),
-        jsonb("[1,2,3]")
+        jsonb("[1, 2, 3]")
     );
     assert_eq!(
         call(
             &registry,
             "jsonb_insert",
             &[
-                jsonb("[1,3]"),
+                jsonb("[1, 3]"),
                 text_array(&["1"]),
                 jsonb("2"),
                 Datum::Bool(true)
             ]
         ),
-        jsonb("[1,3,2]")
+        jsonb("[1, 3, 2]")
     );
     assert_eq!(
         call(
             &registry,
             "jsonb_insert",
-            &[jsonb(r#"{"a":1}"#), text_array(&["b"]), jsonb("2")]
+            &[jsonb(r#"{"a": 1}"#), text_array(&["b"]), jsonb("2")]
         ),
-        jsonb(r#"{"a":1,"b":2}"#)
+        jsonb(r#"{"a": 1, "b": 2}"#)
     );
     assert_eq!(
         call(
             &registry,
             "jsonb_insert",
-            &[jsonb(r#"{"a":1}"#), text_array(&["a"]), jsonb("2")]
+            &[jsonb(r#"{"a": 1}"#), text_array(&["a"]), jsonb("2")]
         ),
-        jsonb(r#"{"a":1}"#)
+        jsonb(r#"{"a": 1}"#)
     );
 }
 
@@ -316,21 +316,21 @@ fn jsonb_delete_path_and_concat_aliases() {
         call(
             &registry,
             "jsonb_delete_path",
-            &[jsonb(r#"{"a":{"b":1,"c":2}}"#), text_array(&["a", "b"])]
+            &[jsonb(r#"{"a": {"b": 1, "c": 2}}"#), text_array(&["a", "b"])]
         ),
-        jsonb(r#"{"a":{"c":2}}"#)
+        jsonb(r#"{"a": {"c": 2}}"#)
     );
     assert_eq!(
         call(
             &registry,
             "jsonb_concat",
-            &[jsonb(r#"{"a":1}"#), jsonb(r#"{"b":2}"#)]
+            &[jsonb(r#"{"a": 1}"#), jsonb(r#"{"b": 2}"#)]
         ),
-        jsonb(r#"{"a":1,"b":2}"#)
+        jsonb(r#"{"a": 1, "b": 2}"#)
     );
     assert_eq!(
         call(&registry, "jsonb_concat", &[jsonb("[1]"), jsonb("[2]")]),
-        jsonb("[1,2]")
+        jsonb("[1, 2]")
     );
 }
 

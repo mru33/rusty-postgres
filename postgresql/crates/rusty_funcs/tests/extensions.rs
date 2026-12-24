@@ -552,11 +552,11 @@ fn jsonb_arrow_object_fields() {
     let value = jsonb(r#"{"a": {"b": [1, 2]}, "c": null}"#);
     assert_eq!(
         call(&registry, "->", &[value.clone(), text("a")]),
-        jsonb(r#"{"b":[1,2]}"#)
+        jsonb(r#"{"b": [1, 2]}"#)
     );
     assert_eq!(
         call(&registry, "->>", &[value.clone(), text("a")]),
-        text(r#"{"b":[1,2]}"#)
+        text(r#"{"b": [1, 2]}"#)
     );
     assert_eq!(
         call(&registry, "->", &[value.clone(), text("c")]),
@@ -678,11 +678,11 @@ fn jsonb_concatenation() {
             "||",
             &[jsonb(r#"{"a": 1}"#), jsonb(r#"{"b": 2}"#)]
         ),
-        jsonb(r#"{"a":1,"b":2}"#)
+        jsonb(r#"{"a": 1, "b": 2}"#)
     );
     assert_eq!(
         call(&registry, "||", &[jsonb("[1]"), jsonb("[2]")]),
-        jsonb("[1,2]")
+        jsonb("[1, 2]")
     );
 }
 
@@ -691,11 +691,11 @@ fn jsonb_delete_variants() {
     let registry = Registry::bootstrap();
     assert_eq!(
         call(&registry, "-", &[jsonb(r#"{"a": 1, "b": 2}"#), text("a")]),
-        jsonb(r#"{"b":2}"#)
+        jsonb(r#"{"b": 2}"#)
     );
     assert_eq!(
         call(&registry, "-", &[jsonb("[10, 20, 30]"), Datum::Int4(1)]),
-        jsonb("[10,30]")
+        jsonb("[10, 30]")
     );
     assert_eq!(
         call(
@@ -703,7 +703,7 @@ fn jsonb_delete_variants() {
             "#-",
             &[jsonb(r#"{"a": {"b": 1, "c": 2}}"#), text("{a,b}")]
         ),
-        jsonb(r#"{"a":{"c":2}}"#)
+        jsonb(r#"{"a": {"c": 2}}"#)
     );
 }
 
@@ -749,7 +749,7 @@ fn jsonb_each_flattens_pairs() {
     let registry = Registry::bootstrap();
     assert_eq!(
         call(&registry, "jsonb_each", &[jsonb(r#"{"a": 1}"#)]),
-        Datum::Array(vec![Datum::Jsonb("[\"a\",1]".to_owned())])
+        Datum::Array(vec![Datum::Jsonb("[\"a\", 1]".to_owned())])
     );
 }
 
@@ -764,7 +764,7 @@ fn jsonb_array_elements_flattens_elements() {
         ),
         Datum::Array(vec![
             Datum::Jsonb("1".to_owned()),
-            Datum::Jsonb(r#"{"a":2}"#.to_owned())
+            Datum::Jsonb(r#"{"a": 2}"#.to_owned())
         ])
     );
     assert!(matches!(
@@ -784,7 +784,7 @@ fn jsonb_strip_nulls_is_recursive() {
                 r#"{"a": null, "b": {"c": null, "d": 1}, "e": [null]}"#
             )]
         ),
-        jsonb(r#"{"b":{"d":1},"e":[null]}"#)
+        jsonb(r#"{"b": {"d": 1}, "e": [null]}"#)
     );
 }
 
@@ -792,7 +792,7 @@ fn jsonb_strip_nulls_is_recursive() {
 fn to_jsonb_converts_core_datums() {
     let registry = Registry::bootstrap();
     assert_eq!(call(&registry, "to_jsonb", &[Datum::Int4(1)]), jsonb("1"));
-    assert_eq!(call(&registry, "to_jsonb", &[text("x")]), jsonb("\"x\""));
+    assert_eq!(call(&registry, "to_jsonb", &[text("x")]), jsonb(r#""x""#));
     assert_eq!(
         call(&registry, "to_jsonb", &[Datum::Bool(true)]),
         jsonb("true")
@@ -834,7 +834,7 @@ fn jsonb_build_object_is_canonical() {
             "jsonb_build_object",
             &[text("b"), Datum::Int4(1), text("a"), Datum::Int4(2)]
         ),
-        jsonb(r#"{"a":2,"b":1}"#)
+        jsonb(r#"{"a": 2, "b": 1}"#)
     );
 }
 
@@ -844,7 +844,7 @@ fn jsonb_agg_collects_rows() {
     state.accumulate(&[Datum::Int4(1)]).unwrap();
     state.accumulate(&[Datum::Null]).unwrap();
     state.accumulate(&[text("x")]).unwrap();
-    assert_eq!(state.finalize().unwrap(), jsonb(r#"[1,null,"x"]"#));
+    assert_eq!(state.finalize().unwrap(), jsonb(r#"[1, null, "x"]"#));
 
     let empty = AggregateState::init(AggregateKind::JsonbAgg);
     assert_eq!(empty.finalize().unwrap(), Datum::Null);
@@ -904,11 +904,11 @@ fn jsonb_invalid_input_is_reported() {
 fn jsonb_casts_normalize_text() {
     assert_eq!(
         cast(&text(r#"{"b": 2, "a": 1}"#), OID_JSONB).unwrap(),
-        jsonb(r#"{"a":1,"b":2}"#)
+        jsonb(r#"{"a": 1, "b": 2}"#)
     );
     assert_eq!(
         cast(&jsonb(r#"{"a": 1}"#), OID_TEXT).unwrap(),
-        text(r#"{"a":1}"#)
+        text(r#"{"a": 1}"#)
     );
     assert!(cast(&text("not json"), OID_JSONB).is_err());
 }

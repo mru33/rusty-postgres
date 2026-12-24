@@ -845,8 +845,12 @@ fn array_elements(args: &[Datum]) -> Result<Datum, FuncError> {
         value
             .array_elements()
             .into_iter()
-            .map(|element| Datum::Jsonb(element.to_string()))
-            .collect(),
+            .map(|element| {
+                Jsonb::from_value(element.clone())
+                    .map(|element| Datum::Jsonb(element.to_string()))
+                    .map_err(|_| invalid_json("element"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
     ))
 }
 
@@ -1132,7 +1136,7 @@ fn row_to_json(args: &[Datum]) -> Result<Datum, FuncError> {
 fn to_json(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().unwrap_or(&Datum::Null);
     let json = datum_to_jsonb(value).map_err(|_| invalid_json(&value.to_string()))?;
-    Ok(Datum::Json(json.to_string()))
+    Ok(Datum::Json(json.as_value().to_string()))
 }
 
 /// `json_typeof(json)`.

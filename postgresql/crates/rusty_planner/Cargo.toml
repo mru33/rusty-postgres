@@ -10,3 +10,4 @@ description = "Query analysis, rewriting and planning for Rusty PostgreSQL."
 rusty_sql = { path = "../rusty_sql" }
 rusty_types = { path = "../rusty_types" }
 rusty_catalog = { path = "../rusty_catalog" }
+rusty_funcs = { path = "../rusty_funcs" }

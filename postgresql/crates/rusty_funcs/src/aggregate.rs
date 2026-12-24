@@ -899,9 +899,11 @@ impl AggregateState {
                 if values.is_empty() {
                     Ok(Datum::Null)
                 } else {
-                    Ok(Datum::Jsonb(
-                        rusty_types::json::JsonValue::Array(values).to_string(),
-                    ))
+                    let array = rusty_types::jsonb::Jsonb::from_value(
+                        rusty_types::json::JsonValue::Array(values),
+                    )
+                    .map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))?;
+                    Ok(Datum::Jsonb(array.to_string()))
                 }
             }
             State::Array(values) => {

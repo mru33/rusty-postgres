@@ -11,8 +11,8 @@
 
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_UUID,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_TEXT,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
 };
 
 use crate::error::PlannerError;
@@ -51,6 +51,9 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_UUID => "uuid",
         OID_JSON => "json",
         OID_JSONB => "jsonb",
+        OID_JSONPATH => "jsonpath",
+        OID_TSVECTOR => "tsvector",
+        OID_TSQUERY => "tsquery",
         OID_BYTEA => "bytea",
         OID_NAME => "name",
         OID_CHAR => "\"char\"",

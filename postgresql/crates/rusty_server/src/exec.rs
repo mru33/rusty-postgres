@@ -8,9 +8,12 @@
 //! function/operator) instead of being guessed at.
 
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
+use rusty_funcs::{FuncError, Registry};
 use rusty_sql::ast::{BinaryOp, Expr, ExprKind, FunctionArg, Literal, UnaryOp};
 use rusty_types::oid;
+use rusty_types::typeio::TypeIo;
 use rusty_types::{Datum, Numeric};
 
 use crate::error::DbError;
@@ -160,7 +163,25 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
         }
         ExprKind::Cast { expr, type_name } => {
             let value = eval_expr(state, expr)?;
-            cast_value(value, &type_name.words.join(" "))
+            cast_value(value, &type_name.words)
+        }
+        ExprKind::Array(items) => {
+            let mut datums = Vec::with_capacity(items.len());
+            let mut element_oid = None;
+            for item in items {
+                let value = eval_expr(state, item)?;
+                if !value.datum.is_null() && element_oid.is_none() {
+                    element_oid = Some(value.type_oid);
+                }
+                datums.push(value.datum);
+            }
+            let type_oid = element_oid
+                .and_then(rusty_types::typeio::array_type_oid)
+                .unwrap_or(oid::OID_TEXT_ARRAY);
+            Ok(Value {
+                datum: Datum::Array(datums),
+                type_oid,
+            })
         }
         ExprKind::Nested(inner) => eval_expr(state, inner),
         ExprKind::Default => Err(DbError::new(
@@ -278,19 +299,54 @@ fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbErro
             Ok(Value::from_datum(Datum::Bool(result)))
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            let non_numeric = as_i64(&left.datum).is_none() && as_numeric(&left.datum).is_none()
+                || as_i64(&right.datum).is_none() && as_numeric(&right.datum).is_none();
+            if non_numeric {
+                let datums = [left.datum.clone(), right.datum.clone()];
+                if let Ok(datum) = registry().call(operator_symbol(op), &datums) {
+                    return Ok(Value::from_datum(datum));
+                }
+            }
             arithmetic(op, left, right)
         }
-        BinaryOp::Other(operator) if operator == "||" => {
-            if left.datum.is_null() || right.datum.is_null() {
-                return Ok(Value::null(oid::OID_TEXT));
+        BinaryOp::Other(operator) => {
+            let datums = [left.datum.clone(), right.datum.clone()];
+            match registry().call(operator, &datums) {
+                Ok(datum) => Ok(Value::from_datum(datum)),
+                Err(FuncError::UndefinedFunction { .. }) if operator == "||" => {
+                    if left.datum.is_null() || right.datum.is_null() {
+                        return Ok(Value::null(oid::OID_TEXT));
+                    }
+                    Ok(text(format!("{}{}", left.datum, right.datum)))
+                }
+                Err(FuncError::UndefinedFunction { .. }) => Err(DbError::new(
+                    crate::error::sqlstate::UNDEFINED_FUNCTION,
+                    format!(
+                        "operator does not exist: {} {} {}",
+                        left.datum.type_name(),
+                        operator,
+                        right.datum.type_name()
+                    ),
+                )),
+                Err(error) => Err(function_error(error)),
             }
-            Ok(text(format!("{}{}", left.datum, right.datum)))
         }
         other => Err(DbError::new(
             crate::error::sqlstate::UNDEFINED_FUNCTION,
             format!("operator {other:?} is not supported yet"),
         )),
     }
+}
+
+/// The shared built-in function registry used by constant expressions.
+fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(Registry::bootstrap)
+}
+
+/// Converts a function error into a server error with its SQLSTATE.
+fn function_error(error: FuncError) -> DbError {
+    DbError::new(error.sqlstate(), error.to_string())
 }
 
 fn expect_bool(value: &Value) -> Result<bool, DbError> {
@@ -525,7 +581,14 @@ fn eval_function(state: &SessionState, name: &str, args: &[Value]) -> Result<Val
                 }
             }
         }
-        _ => Err(undefined_function(name)),
+        _ => {
+            let datums: Vec<Datum> = args.iter().map(|arg| arg.datum.clone()).collect();
+            match registry().call(name, &datums) {
+                Ok(datum) => Ok(Value::from_datum(datum)),
+                Err(FuncError::UndefinedFunction { .. }) => Err(undefined_function(name)),
+                Err(error) => Err(function_error(error)),
+            }
+        }
     }
 }
 
@@ -553,17 +616,11 @@ fn undefined_function(name: &str) -> DbError {
     )
 }
 
-fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
-    let word = type_name.split_whitespace().next().unwrap_or("");
-    let target = match word {
-        "text" | "varchar" | "char" | "bpchar" | "name" => oid::OID_TEXT,
-        "int" | "int4" | "integer" => oid::OID_INT4,
-        "int2" | "smallint" => oid::OID_INT2,
-        "int8" | "bigint" => oid::OID_INT8,
-        "bool" | "boolean" => oid::OID_BOOL,
-        "numeric" | "decimal" => oid::OID_NUMERIC,
-        "oid" => oid::OID_OID,
-        _ => {
+fn cast_value(value: Value, words: &[String]) -> Result<Value, DbError> {
+    let type_name = words.join(" ");
+    let target = match cast_target_oid(words) {
+        Some(target) => target,
+        None => {
             return Err(DbError::feature_not_supported(&format!(
                 "cast to type {type_name}"
             )));
@@ -593,7 +650,25 @@ fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
                 Err(_) => return Err(invalid_cast(&value.datum, "numeric")),
             },
         },
-        _ => return Err(DbError::feature_not_supported("cast")),
+        other => {
+            let source = value.datum.type_oid();
+            let compatible = matches!(value.datum, Datum::Text(_))
+                || source == other
+                || matches!(
+                    (source, other),
+                    (oid::OID_JSON, oid::OID_JSONB) | (oid::OID_JSONB, oid::OID_JSON)
+                );
+            if !compatible {
+                return Err(invalid_cast(&value.datum, rusty_funcs::type_name(other)));
+            }
+            let text = value.datum.to_string();
+            match TypeIo::from_text(other, &text) {
+                Ok(datum) => datum,
+                Err(error) => {
+                    return Err(DbError::new(error.sqlstate(), error.message().to_owned()));
+                }
+            }
+        }
     };
     Ok(Value::from_datum(datum))
 }
@@ -617,6 +692,46 @@ fn parse_oid(datum: &Datum) -> Result<Datum, DbError> {
         ));
     }
     Ok(Datum::Oid(parsed as u32))
+}
+
+/// Maps a SQL type name to its PostgreSQL OID for casts.
+fn cast_target_oid(words: &[String]) -> Option<u32> {
+    let first = words.first()?.to_ascii_lowercase();
+    let joined = words.join(" ").to_ascii_lowercase();
+    let target = match first.as_str() {
+        "text" | "varchar" | "char" | "character" | "bpchar" | "name" => oid::OID_TEXT,
+        "int" | "int4" | "integer" => oid::OID_INT4,
+        "int2" | "smallint" => oid::OID_INT2,
+        "int8" | "bigint" => oid::OID_INT8,
+        "bool" | "boolean" => oid::OID_BOOL,
+        "numeric" | "decimal" => oid::OID_NUMERIC,
+        "float4" | "real" => oid::OID_FLOAT4,
+        "float8" | "double" => oid::OID_FLOAT8,
+        "oid" => oid::OID_OID,
+        "bytea" => oid::OID_BYTEA,
+        "date" => oid::OID_DATE,
+        "time" => oid::OID_TIME,
+        "timestamp" if joined.contains("time zone") => oid::OID_TIMESTAMPTZ,
+        "timestamp" => oid::OID_TIMESTAMP,
+        "timestamptz" => oid::OID_TIMESTAMPTZ,
+        "interval" => oid::OID_INTERVAL,
+        "json" => oid::OID_JSON,
+        "jsonb" => oid::OID_JSONB,
+        "jsonpath" => oid::OID_JSONPATH,
+        "tsvector" => oid::OID_TSVECTOR,
+        "tsquery" => oid::OID_TSQUERY,
+        "uuid" => oid::OID_UUID,
+        "inet" => oid::OID_INET,
+        "cidr" => oid::OID_CIDR,
+        "macaddr" => oid::OID_MACADDR,
+        "macaddr8" => oid::OID_MACADDR8,
+        "money" => oid::OID_MONEY,
+        "xml" => oid::OID_XML,
+        "bit" => oid::OID_BIT,
+        "varbit" | "bit varying" => oid::OID_VARBIT,
+        _ => return None,
+    };
+    Some(target)
 }
 
 fn parse_i32(datum: &Datum) -> Result<i32, DbError> {
@@ -675,8 +790,8 @@ fn parse_bool(datum: &Datum) -> Result<bool, DbError> {
 
 fn invalid_cast(datum: &Datum, target: &str) -> DbError {
     DbError::new(
-        crate::error::sqlstate::INVALID_TEXT_REPRESENTATION,
-        format!("cannot cast {} to {target}: \"{datum}\"", datum.type_name()),
+        crate::error::sqlstate::CANNOT_COERCE,
+        format!("cannot cast type {} to {target}", datum.type_name()),
     )
 }
 
