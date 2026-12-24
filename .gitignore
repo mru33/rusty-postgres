@@ -5,3 +5,5 @@
 *.log
 *.pid
 .DS_Store
+/.verify/
+/targets/
