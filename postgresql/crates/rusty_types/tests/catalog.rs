@@ -251,7 +251,7 @@ fn datum_to_jsonb() {
             .to_jsonb()
             .unwrap()
             .to_string(),
-        "[1,2]"
+        "[1, 2]"
     );
     assert_eq!(
         Datum::PgLsn(PgLsn(1)).to_jsonb().unwrap().to_string(),

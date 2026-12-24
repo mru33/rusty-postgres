@@ -665,6 +665,18 @@ impl Parser {
                     case_insensitive: false,
                 },
             ])),
+            'x' | 'u' | 'U' => {
+                let ch = self.parse_hex_escape(c)?;
+                Ok(self.literal(ch))
+            }
+            '0' => {
+                let ch = self.parse_octal_escape(c);
+                Ok(self.literal(ch))
+            }
+            '1'..='7' if self.peek().is_some_and(|next| ('0'..='7').contains(&next)) => {
+                let ch = self.parse_octal_escape(c);
+                Ok(self.literal(ch))
+            }
             '1'..='9' => Ok(Ast::Backref(u32::from(c as u8 - b'0'))),
             'n' => Ok(self.literal('\n')),
             't' => Ok(self.literal('\t')),
@@ -686,6 +698,47 @@ impl Parser {
             }
             _ => Ok(self.literal(c)),
         }
+    }
+
+    /// Parses the hex digits after `\x`, `\u` or `\U`: `\x` takes one or two
+    /// digits, `\u` exactly four and `\U` exactly eight.
+    fn parse_hex_escape(&mut self, kind: char) -> Result<char, RegexError> {
+        let (min, max) = match kind {
+            'x' => (1, 2),
+            'u' => (4, 4),
+            _ => (8, 8),
+        };
+        let mut value: u32 = 0;
+        let mut digits = 0;
+        while digits < max {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) else {
+                break;
+            };
+            value = value.saturating_mul(16).saturating_add(digit);
+            digits += 1;
+            self.pos += 1;
+        }
+        if digits < min {
+            return Err(self.error("invalid escape \\ sequence"));
+        }
+        if self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            return Err(self.error("invalid escape \\ sequence"));
+        }
+        char::from_u32(value).ok_or_else(|| self.error("invalid escape \\ sequence"))
+    }
+
+    /// Parses up to two more octal digits after the first one already
+    /// consumed. Values are truncated to a byte, as PostgreSQL does.
+    fn parse_octal_escape(&mut self, first: char) -> char {
+        let mut value = first.to_digit(8).unwrap_or(0);
+        for _ in 0..2 {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(8)) else {
+                break;
+            };
+            value = value.wrapping_mul(8).wrapping_add(digit);
+            self.pos += 1;
+        }
+        char::from_u32(value & 0xFF).unwrap_or('\u{FFFD}')
     }
 
     fn parse_property(&mut self) -> Result<CharClass, RegexError> {
@@ -927,7 +980,9 @@ impl Parser {
             'v' => Ok(ClassUnit::Char('\u{b}')),
             'a' => Ok(ClassUnit::Char('\u{7}')),
             'e' => Ok(ClassUnit::Char('\u{1b}')),
-            '1'..='9' => Err(self.error("backreferences are not allowed inside character classes")),
+            'x' | 'u' | 'U' => Ok(ClassUnit::Char(self.parse_hex_escape(c)?)),
+            '0'..='7' => Ok(ClassUnit::Char(self.parse_octal_escape(c))),
+            '8' | '9' => Err(self.error("backreferences are not allowed inside character classes")),
             _ if c.is_ascii_alphanumeric() => {
                 Err(self.error(format!("invalid escape sequence '\\{c}'")))
             }

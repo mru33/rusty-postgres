@@ -369,3 +369,23 @@ fn posix_word_boundary_classes() {
     assert!(!matched("[[:<:]][0-9]", "a1"));
     assert!(matched("[[:<:]]", "abc "));
 }
+
+#[test]
+fn hex_unicode_and_octal_escapes() {
+    assert!(matched(r"\u0041", "A"));
+    assert!(matched(r"\U00000041", "A"));
+    assert!(matched(r"\x41", "A"));
+    assert!(matched(r"\x4", "\u{4}"));
+    assert!(matched(r"\101", "A"));
+    assert!(matched(r"\60", "0"));
+    assert!(matched(r"[\u0041]", "A"));
+    assert!(matched(r"[\x41]", "A"));
+    assert!(matched(r"[\101]", "A"));
+    assert!(matched(r"[\x4]", "\u{4}"));
+    assert!(Regex::new(r"\u041").is_err());
+    assert!(Regex::new(r"\U0000041").is_err());
+    assert!(Regex::new(r"\xzz").is_err());
+    assert!(Regex::new(r"[\xzz]").is_err());
+    assert!(matched(r"(A)\1", "AA"));
+    assert!(matched(r"(A)\101", "AA"));
+}
