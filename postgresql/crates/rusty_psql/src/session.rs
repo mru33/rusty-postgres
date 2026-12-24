@@ -20,7 +20,9 @@ use crate::completion;
 use crate::conditional::{ConditionalStack, evaluate_condition};
 use crate::copy::{CopyDirection, parse_copy, read_copy_data};
 use crate::edit;
-use crate::error::{render_client_error, render_connection_error, render_notice};
+use crate::error::{
+    DEFAULT_VERBOSITY, render_client_error_with, render_connection_error, render_notice_with,
+};
 use crate::format::{OutputFormat, PrintSettings, format_timing, render};
 use crate::history::{DEFAULT_HISTORY_MAX, History};
 use crate::interrupt;
@@ -780,7 +782,11 @@ impl Session {
                 Ok((ExecOutcome::Ok, results))
             }
             Err(error) => {
-                writeln!(err, "{}", render_client_error(&error))?;
+                writeln!(
+                    err,
+                    "{}",
+                    render_client_error_with(&error, Some(&sql), &self.verbosity())
+                )?;
                 if is_connection_loss(&error) {
                     self.lost = true;
                     Ok((ExecOutcome::ConnectionLost, Vec::new()))
@@ -846,9 +852,17 @@ impl Session {
         out.write_all(text.as_bytes())
     }
 
+    fn verbosity(&self) -> String {
+        self.variables
+            .get("VERBOSITY")
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_VERBOSITY.to_owned())
+    }
+
     fn print_pending(&mut self, err: &mut dyn Write) -> io::Result<()> {
+        let verbosity = self.verbosity();
         for notice in self.client.notices() {
-            writeln!(err, "{}", render_notice(&notice))?;
+            writeln!(err, "{}", render_notice_with(&notice, None, &verbosity))?;
         }
         for notification in self.client.notifications() {
             writeln!(
@@ -1111,6 +1125,16 @@ impl Session {
             Some(CatalogQuery::Single(sql)) => {
                 self.query_meta(Some(command), &sql, pattern, out, err)
             }
+            Some(CatalogQuery::Fallback { primary, fallback }) => {
+                self.query_meta_with_fallback(
+                    Some(command),
+                    &primary,
+                    &fallback,
+                    pattern,
+                    out,
+                    err,
+                )
+            }
             Some(CatalogQuery::Describe {
                 check,
                 columns,
@@ -1143,6 +1167,43 @@ impl Session {
             writeln!(out, "{sql}")?;
         }
         let result = self.client.simple_query(sql);
+        self.finish_query_meta(command, sql, result, pattern, out, err)
+    }
+
+    fn query_meta_with_fallback(
+        &mut self,
+        command: Option<&MetaCommand>,
+        primary: &str,
+        fallback: &str,
+        pattern: Option<&str>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
+        if self.echo_hidden {
+            writeln!(out, "{primary}")?;
+        }
+        match self.client.simple_query(primary) {
+            Ok(results) => {
+                self.finish_query_meta(command, primary, Ok(results), pattern, out, err)
+            }
+            Err(error) if error.sqlstate().is_some() => {
+                self.query_meta(command, fallback, pattern, out, err)
+            }
+            Err(error) => {
+                self.finish_query_meta(command, primary, Err(error), pattern, out, err)
+            }
+        }
+    }
+
+    fn finish_query_meta(
+        &mut self,
+        command: Option<&MetaCommand>,
+        sql: &str,
+        result: Result<Vec<QueryResult>, ClientError>,
+        pattern: Option<&str>,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> io::Result<MetaOutcome> {
         self.update_special_variables(&result);
         self.print_pending(err)?;
         match result {
@@ -1176,7 +1237,11 @@ impl Session {
                 Ok(MetaOutcome::Continue)
             }
             Err(error) => {
-                writeln!(err, "{}", render_client_error(&error))?;
+                writeln!(
+                    err,
+                    "{}",
+                    render_client_error_with(&error, Some(sql), &self.verbosity())
+                )?;
                 if is_connection_loss(&error) {
                     self.lost = true;
                 }
@@ -1226,7 +1291,11 @@ impl Session {
                 self.describe_details(&kind, Some(&schema), &relation, out, err)
             }
             Err(error) => {
-                writeln!(err, "{}", render_client_error(&error))?;
+                writeln!(
+                    err,
+                    "{}",
+                    render_client_error_with(&error, Some(&check), &self.verbosity())
+                )?;
                 if is_connection_loss(&error) {
                     self.lost = true;
                 }
@@ -1248,12 +1317,21 @@ impl Session {
             title,
             sql,
             optional,
+            fallback,
         } in crate::catalog::describe_details(kind, schema, name)
         {
             if self.echo_hidden {
                 writeln!(out, "{sql}")?;
             }
-            let result = self.client.simple_query(&sql);
+            let mut used_sql = sql;
+            let mut result = self.client.simple_query(&used_sql);
+            if result.is_err()
+                && optional
+                && let Some(fallback_sql) = fallback
+            {
+                used_sql = fallback_sql;
+                result = self.client.simple_query(&used_sql);
+            }
             self.update_special_variables(&result);
             self.print_pending(err)?;
             match result {
@@ -1274,7 +1352,11 @@ impl Session {
                     if optional {
                         continue;
                     }
-                    writeln!(err, "{}", render_client_error(&error))?;
+                    writeln!(
+                        err,
+                        "{}",
+                        render_client_error_with(&error, Some(&used_sql), &self.verbosity())
+                    )?;
                     had_error = true;
                     if is_connection_loss(&error) {
                         self.lost = true;
@@ -1596,7 +1678,11 @@ impl Session {
             }
             Err(error) => {
                 self.set_error_variables(&error);
-                writeln!(err, "{}", render_client_error(&error))?;
+                writeln!(
+                    err,
+                    "{}",
+                    render_client_error_with(&error, Some(sql), &self.verbosity())
+                )?;
                 if is_connection_loss(&error) {
                     self.lost = true;
                 }
@@ -1736,7 +1822,11 @@ impl Session {
                     }
                     Err(error) => {
                         self.copy_failed(&error);
-                        writeln!(err, "{}", render_client_error(&error))?;
+                        writeln!(
+                            err,
+                            "{}",
+                            render_client_error_with(&error, Some(&sql), &self.verbosity())
+                        )?;
                         if is_connection_loss(&error) {
                             self.lost = true;
                         }
@@ -1767,7 +1857,11 @@ impl Session {
                 }
                 Err(error) => {
                     self.copy_failed(&error);
-                    writeln!(err, "{}", render_client_error(&error))?;
+                    writeln!(
+                        err,
+                        "{}",
+                        render_client_error_with(&error, Some(&sql), &self.verbosity())
+                    )?;
                     if is_connection_loss(&error) {
                         self.lost = true;
                     }
@@ -2504,6 +2598,9 @@ mod tests {
                 message: "missing".to_owned(),
                 detail: None,
                 hint: None,
+                position: None,
+                context: None,
+                location: None,
             }),
             "42P01"
         );
@@ -2526,6 +2623,9 @@ mod tests {
             message: "relation does not exist".to_owned(),
             detail: None,
             hint: None,
+            position: None,
+            context: None,
+            location: None,
         };
         assert_eq!(client_error_message(&error), "relation does not exist");
     }

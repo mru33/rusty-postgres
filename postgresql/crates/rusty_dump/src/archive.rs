@@ -118,6 +118,12 @@ pub enum EntryKind {
     ForeignServer,
     /// A user mapping.
     UserMapping,
+    /// A rewrite rule.
+    Rule,
+    /// A large object's metadata.
+    LargeObject,
+    /// A large object's data.
+    LargeObjectData,
     /// An object that belongs to an extension.
     ExtensionMember,
     /// Anything else.
@@ -157,6 +163,9 @@ impl EntryKind {
             Self::EventTrigger => 27,
             Self::ForeignServer => 28,
             Self::UserMapping => 29,
+            Self::Rule => 31,
+            Self::LargeObject => 32,
+            Self::LargeObjectData => 33,
             Self::ExtensionMember => 30,
             Self::Other => 17,
         }
@@ -198,6 +207,9 @@ impl EntryKind {
             28 => Self::ForeignServer,
             29 => Self::UserMapping,
             30 => Self::ExtensionMember,
+            31 => Self::Rule,
+            32 => Self::LargeObject,
+            33 => Self::LargeObjectData,
             17 => Self::Other,
             other => return Err(ArchiveError::BadEntryKind(other)),
         })
@@ -234,6 +246,9 @@ impl EntryKind {
             Self::EventTrigger => "EVENT TRIGGER",
             Self::ForeignServer => "FOREIGN SERVER",
             Self::UserMapping => "USER MAPPING",
+            Self::Rule => "RULE",
+            Self::LargeObject => "LARGE OBJECT",
+            Self::LargeObjectData => "LARGE OBJECT DATA",
             Self::ExtensionMember => "EXTENSION MEMBER",
             Self::Other => "OTHER",
         }
@@ -1131,6 +1146,9 @@ mod tests {
             EntryKind::EventTrigger,
             EntryKind::ForeignServer,
             EntryKind::UserMapping,
+            EntryKind::Rule,
+            EntryKind::LargeObject,
+            EntryKind::LargeObjectData,
             EntryKind::ExtensionMember,
             EntryKind::Other,
         ];

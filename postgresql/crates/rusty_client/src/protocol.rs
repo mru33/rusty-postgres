@@ -337,6 +337,12 @@ pub struct Notice {
     pub detail: Option<String>,
     /// Hint suggesting how to fix the problem.
     pub hint: Option<String>,
+    /// 1-based character position in the query, when the server reported one.
+    pub position: Option<i32>,
+    /// Context in which the notice was raised, when reported.
+    pub context: Option<String>,
+    /// Source location in the server, when reported.
+    pub location: Option<String>,
 }
 
 /// An asynchronous `NotificationResponse` from LISTEN/NOTIFY.
@@ -358,26 +364,54 @@ pub(crate) struct ErrorFields {
     pub(crate) message: String,
     pub(crate) detail: Option<String>,
     pub(crate) hint: Option<String>,
+    pub(crate) position: Option<i32>,
+    pub(crate) context: Option<String>,
+    pub(crate) source_file: Option<String>,
+    pub(crate) source_line: Option<String>,
+    pub(crate) source_function: Option<String>,
 }
 
 impl ErrorFields {
+    fn location(&self) -> Option<String> {
+        match (
+            self.source_function.as_deref(),
+            self.source_file.as_deref(),
+            self.source_line.as_deref(),
+        ) {
+            (Some(function), Some(file), Some(line)) => Some(format!("{function}, {file}:{line}")),
+            (None, Some(file), Some(line)) => Some(format!("{file}:{line}")),
+            (Some(function), Some(file), None) => Some(format!("{function}, {file}")),
+            (Some(function), None, _) => Some(function.to_owned()),
+            (None, Some(file), None) => Some(file.to_owned()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn into_notice(self) -> Notice {
+        let location = self.location();
         Notice {
             severity: self.severity,
             code: self.code,
             message: self.message,
             detail: self.detail,
             hint: self.hint,
+            position: self.position,
+            context: self.context,
+            location,
         }
     }
 
     pub(crate) fn into_client_error(self) -> ClientError {
+        let location = self.location();
         ClientError::Db {
             severity: self.severity,
             code: self.code,
             message: self.message,
             detail: self.detail,
             hint: self.hint,
+            position: self.position,
+            context: self.context,
+            location,
         }
     }
 }
@@ -723,6 +757,11 @@ impl<'a> Payload<'a> {
                 b'M' => fields.message = value,
                 b'D' => fields.detail = Some(value),
                 b'H' => fields.hint = Some(value),
+                b'P' => fields.position = value.parse().ok(),
+                b'W' => fields.context = Some(value),
+                b'F' => fields.source_file = Some(value),
+                b'L' => fields.source_line = Some(value),
+                b'R' => fields.source_function = Some(value),
                 _ => {}
             }
         }
@@ -1150,7 +1189,9 @@ mod tests {
     fn decodes_error_response_fields() {
         let fields = rusty_pgwire::ErrorFields::new("ERROR", "42P01", "missing table")
             .with_detail("no such relation")
-            .with_hint("create it first");
+            .with_hint("create it first")
+            .with_position(15)
+            .with_where("PL/pgSQL function f() line 2 at RAISE");
         let bytes = rusty_pgwire::error_response(&fields);
         match read_backend_message(&mut bytes.as_slice()).unwrap() {
             BackendMessage::ErrorResponse(fields) => {
@@ -1159,6 +1200,11 @@ mod tests {
                 assert_eq!(fields.message, "missing table");
                 assert_eq!(fields.detail.as_deref(), Some("no such relation"));
                 assert_eq!(fields.hint.as_deref(), Some("create it first"));
+                assert_eq!(fields.position, Some(15));
+                assert_eq!(
+                    fields.context.as_deref(),
+                    Some("PL/pgSQL function f() line 2 at RAISE")
+                );
             }
             other => panic!("expected ErrorResponse, got {other:?}"),
         }

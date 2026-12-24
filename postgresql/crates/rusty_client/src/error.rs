@@ -25,6 +25,12 @@ pub enum ClientError {
         detail: Option<String>,
         /// Hint, when the server sent one.
         hint: Option<String>,
+        /// 1-based character position in the query, when the server sent one.
+        position: Option<i32>,
+        /// Context in which the error occurred, when the server sent one.
+        context: Option<String>,
+        /// Source location (`function, file:line`), when the server sent one.
+        location: Option<String>,
     },
     /// The peer sent something that does not follow the v3 protocol.
     Protocol(String),
@@ -65,6 +71,7 @@ impl fmt::Display for ClientError {
                 message,
                 detail,
                 hint,
+                ..
             } => {
                 write!(f, "{severity} {code}: {message}")?;
                 if let Some(detail) = detail {
@@ -121,6 +128,9 @@ mod tests {
             message: "missing table".to_owned(),
             detail: Some("no such relation".to_owned()),
             hint: Some("create it".to_owned()),
+            position: None,
+            context: None,
+            location: None,
         };
         assert_eq!(error.sqlstate(), Some("42P01"));
         assert_eq!(
