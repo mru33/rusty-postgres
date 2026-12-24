@@ -1242,6 +1242,10 @@ pub struct DropStmt {
     pub transform_type: Option<TypeName>,
     /// Language of a `DROP TRANSFORM`.
     pub transform_language: Option<Ident>,
+    /// Table of a `DROP TRIGGER name ON table`.
+    pub on_object: Option<ObjectName>,
+    /// Function signatures written after each name, aligned with `names`.
+    pub signatures: Vec<Vec<TypeName>>,
     /// Source span.
     pub span: Span,
 }
@@ -1255,6 +1259,8 @@ pub enum DropObjectType {
     Index,
     /// `VIEW`
     View,
+    /// `MATERIALIZED VIEW`
+    MaterializedView,
     /// `SEQUENCE`
     Sequence,
     /// `SCHEMA`
@@ -1295,6 +1301,10 @@ pub enum DropObjectType {
     UserMapping,
     /// `ACCESS METHOD`
     AccessMethod,
+    /// `TABLESPACE`
+    Tablespace,
+    /// `TRIGGER`
+    Trigger,
     /// `COLLATION`
     Collation,
     /// `CONVERSION`
@@ -1476,6 +1486,8 @@ pub enum AlterTableAction {
     },
     /// `SET LOGGED` / `SET UNLOGGED`
     SetLogged(bool),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
     /// `SET TABLESPACE name`
     SetTablespace(ObjectName),
     /// `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE ROW LEVEL SECURITY`

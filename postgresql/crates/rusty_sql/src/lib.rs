@@ -23,8 +23,8 @@ pub mod parser;
 pub mod span;
 
 pub use deparse::{
-    DeparseOptions, KeywordCase, QuoteIdentifiers, deparse_statement, deparse_statements,
-    roundtrip_ok,
+    DeparseOptions, KeywordCase, QuoteIdentifiers, deparse_expr, deparse_statement,
+    deparse_statements, roundtrip_ok,
 };
 pub use diagnostic::{Diagnostic, DiagnosticLevel, SpanLabel};
 pub use parser::{ERROR_BUDGET, ParseError, ParseResult, parse_sql, parse_sql_recover};

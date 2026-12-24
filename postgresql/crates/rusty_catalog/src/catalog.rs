@@ -1317,6 +1317,199 @@ impl Catalog {
     }
 
     // -----------------------------------------------------------------------
+    // Replacement
+    // -----------------------------------------------------------------------
+
+    /// Replaces or inserts a namespace by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Duplicate`] when another namespace already uses
+    /// the name and [`CatalogError::InvalidName`] for an invalid name.
+    pub fn replace_namespace(&mut self, mut namespace: Namespace) -> Result<(), CatalogError> {
+        namespace.name = Ident::stored(&namespace.name)?.into_string();
+        if let Some(existing) = self.namespaces.get(&namespace.oid)
+            && self.namespace_names.get(&existing.name) == Some(&namespace.oid)
+        {
+            self.namespace_names.remove(&existing.name);
+        }
+        if let Some(other) = self.namespace_names.get(&namespace.name)
+            && *other != namespace.oid
+        {
+            return Err(CatalogError::Duplicate(format!(
+                "namespace \"{}\"",
+                namespace.name
+            )));
+        }
+        self.oid_allocator.reserve(namespace.oid);
+        self.namespace_names
+            .insert(namespace.name.clone(), namespace.oid);
+        self.namespaces.insert(namespace.oid, namespace);
+        Ok(())
+    }
+
+    /// Replaces or inserts a relation by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] when the namespace is unknown,
+    /// [`CatalogError::Duplicate`] when another relation in the namespace uses
+    /// the name and [`CatalogError::InvalidName`] for an invalid name.
+    pub fn replace_relation(&mut self, mut relation: Relation) -> Result<(), CatalogError> {
+        relation.name = Ident::stored(&relation.name)?.into_string();
+        if !self.namespaces.contains_key(&relation.namespace) {
+            return Err(CatalogError::NotFound(format!(
+                "namespace OID {}",
+                relation.namespace.value()
+            )));
+        }
+        if let Some(existing) = self.relations.get(&relation.oid)
+            && let Some(by_name) = self.relation_names.get_mut(&existing.namespace)
+            && by_name.get(&existing.name) == Some(&relation.oid)
+        {
+            by_name.remove(&existing.name);
+        }
+        if let Some(other) = self
+            .relation_names
+            .get(&relation.namespace)
+            .and_then(|by_name| by_name.get(&relation.name))
+            && *other != relation.oid
+        {
+            return Err(CatalogError::Duplicate(format!(
+                "relation \"{}\" in namespace OID {}",
+                relation.name,
+                relation.namespace.value()
+            )));
+        }
+        self.oid_allocator.reserve(relation.oid);
+        self.relation_names
+            .entry(relation.namespace)
+            .or_default()
+            .insert(relation.name.clone(), relation.oid);
+        self.relations.insert(relation.oid, relation);
+        Ok(())
+    }
+
+    /// Replaces or inserts a type by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Duplicate`] when another type in the namespace
+    /// uses the name and [`CatalogError::InvalidName`] for an invalid name.
+    pub fn replace_type(&mut self, mut entry: TypeEntry) -> Result<(), CatalogError> {
+        entry.name = Ident::stored(&entry.name)?.into_string();
+        if let Some(existing) = self.types.get(&entry.oid)
+            && let Some(by_name) = self.type_names.get_mut(&existing.namespace)
+            && by_name.get(&existing.name) == Some(&entry.oid)
+        {
+            by_name.remove(&existing.name);
+        }
+        if let Some(other) = self
+            .type_names
+            .get(&entry.namespace)
+            .and_then(|by_name| by_name.get(&entry.name))
+            && *other != entry.oid
+        {
+            return Err(CatalogError::Duplicate(format!(
+                "type \"{}\" in namespace OID {}",
+                entry.name,
+                entry.namespace.value()
+            )));
+        }
+        self.oid_allocator.reserve(entry.oid);
+        self.type_names
+            .entry(entry.namespace)
+            .or_default()
+            .insert(entry.name.clone(), entry.oid);
+        self.types.insert(entry.oid, entry);
+        Ok(())
+    }
+
+    /// Replaces or inserts a function by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::InvalidName`] for an invalid name.
+    pub fn replace_function(&mut self, mut entry: FunctionEntry) -> Result<(), CatalogError> {
+        entry.name = Ident::stored(&entry.name)?.into_string();
+        if let Some(existing) = self.functions.get(&entry.oid) {
+            if let Some(overloads) = self
+                .function_names
+                .get_mut(&existing.namespace)
+                .and_then(|by_name| by_name.get_mut(&existing.name))
+            {
+                overloads.retain(|candidate| *candidate != entry.oid);
+                if overloads.is_empty()
+                    && let Some(by_name) = self.function_names.get_mut(&existing.namespace)
+                {
+                    by_name.remove(&existing.name);
+                }
+            }
+        }
+        let overloads = self
+            .function_names
+            .entry(entry.namespace)
+            .or_default()
+            .entry(entry.name.clone())
+            .or_default();
+        if !overloads.contains(&entry.oid) {
+            overloads.push(entry.oid);
+        }
+        self.oid_allocator.reserve(entry.oid);
+        self.functions.insert(entry.oid, entry);
+        Ok(())
+    }
+
+    /// Replaces or inserts a database by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Duplicate`] when another database uses the name.
+    pub fn replace_database(&mut self, mut entry: DatabaseEntry) -> Result<(), CatalogError> {
+        entry.name = Ident::stored(&entry.name)?.into_string();
+        if let Some(existing) = self.databases.get(&entry.oid)
+            && self.database_names.get(&existing.name) == Some(&entry.oid)
+        {
+            self.database_names.remove(&existing.name);
+        }
+        if let Some(other) = self.database_names.get(&entry.name)
+            && *other != entry.oid
+        {
+            return Err(CatalogError::Duplicate(format!(
+                "database \"{}\"",
+                entry.name
+            )));
+        }
+        self.oid_allocator.reserve(entry.oid);
+        self.database_names.insert(entry.name.clone(), entry.oid);
+        self.databases.insert(entry.oid, entry);
+        Ok(())
+    }
+
+    /// Replaces or inserts a role by OID, keeping name lookups in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Duplicate`] when another role uses the name.
+    pub fn replace_role(&mut self, mut entry: RoleEntry) -> Result<(), CatalogError> {
+        entry.name = Ident::stored(&entry.name)?.into_string();
+        if let Some(existing) = self.roles.get(&entry.oid)
+            && self.role_names.get(&existing.name) == Some(&entry.oid)
+        {
+            self.role_names.remove(&existing.name);
+        }
+        if let Some(other) = self.role_names.get(&entry.name)
+            && *other != entry.oid
+        {
+            return Err(CatalogError::Duplicate(format!("role \"{}\"", entry.name)));
+        }
+        self.oid_allocator.reserve(entry.oid);
+        self.role_names.insert(entry.name.clone(), entry.oid);
+        self.roles.insert(entry.oid, entry);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Dependencies
     // -----------------------------------------------------------------------
 

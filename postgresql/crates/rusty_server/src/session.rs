@@ -650,11 +650,6 @@ impl Session {
             out.extend(ready_for_query(self.state.tx_status));
             return;
         }
-        if let Some(error) = unsupported_create(sql) {
-            self.report_error(out, &error);
-            out.extend(ready_for_query(self.state.tx_status));
-            return;
-        }
         if let Some(tag) = parse_grant_revoke(sql) {
             if self.state.failed() {
                 let error = DbError::new(
@@ -1597,21 +1592,6 @@ fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
     Some(Ok(target))
 }
 
-/// Recognized `CREATE` forms that have no engine implementation.
-fn unsupported_create(sql: &str) -> Option<DbError> {
-    let text = sql.trim().trim_end_matches(';').trim();
-    let mut words = text.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("create") {
-        return None;
-    }
-    let object = words.next()?.to_ascii_lowercase();
-    let supported = matches!(
-        object.as_str(),
-        "function" | "view" | "domain" | "type" | "role" | "schema"
-    );
-    supported.then(|| DbError::feature_not_supported(&format!("CREATE {object}")))
-}
-
 /// Recognizes a single `GRANT` or `REVOKE` statement.
 ///
 /// Privileges are not enforced by the engine yet, so the statement succeeds as
@@ -1669,8 +1649,28 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Delete(_)
             | Statement::Explain(_)
             | Statement::CreateTable(_)
+            | Statement::CreateTableAs(_)
+            | Statement::CreateMaterializedView(_)
             | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
+            | Statement::CreateSchema(_)
+            | Statement::CreateSequence(_)
+            | Statement::CreateType(_)
+            | Statement::CreateDomain(_)
+            | Statement::CreateFunction(_)
+            | Statement::CreateLanguage(_)
+            | Statement::CreateTablespace(_)
+            | Statement::CreateDatabase(_)
+            | Statement::CreateRole(_)
+            | Statement::CreateTrigger(_)
+            | Statement::CreatePolicy(_)
             | Statement::AlterTable(_)
+            | Statement::AlterSchema(_)
+            | Statement::AlterSequence(_)
+            | Statement::AlterType(_)
+            | Statement::AlterDatabase(_)
+            | Statement::AlterRole(_)
+            | Statement::AlterPolicy(_)
             | Statement::Truncate(_)
             | Statement::Vacuum(_)
             | Statement::Analyze(_)
@@ -1679,7 +1679,8 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::AlterPublication(_)
             | Statement::CreateSubscription(_)
             | Statement::AlterSubscription(_)
-    ) || matches!(statement, Statement::Drop(_))
+            | Statement::Drop(_)
+    ) || matches!(statement, Statement::Utility(utility) if utility.kind == "REFRESH")
 }
 
 /// Whether a statement needs the storage engine instead of the constant
@@ -1687,12 +1688,31 @@ fn engine_describes(statement: &Statement) -> bool {
 fn needs_engine(statement: &Statement) -> bool {
     match statement {
         Statement::CreateTable(_)
+        | Statement::CreateMaterializedView(_)
         | Statement::CreateIndex(_)
+        | Statement::CreateView(_)
+        | Statement::CreateSchema(_)
+        | Statement::CreateSequence(_)
+        | Statement::CreateType(_)
+        | Statement::CreateDomain(_)
+        | Statement::CreateFunction(_)
+        | Statement::CreateLanguage(_)
+        | Statement::CreateTablespace(_)
+        | Statement::CreateDatabase(_)
+        | Statement::CreateRole(_)
+        | Statement::CreateTrigger(_)
+        | Statement::CreatePolicy(_)
+        | Statement::AlterTable(_)
+        | Statement::AlterSchema(_)
+        | Statement::AlterSequence(_)
+        | Statement::AlterType(_)
+        | Statement::AlterDatabase(_)
+        | Statement::AlterRole(_)
+        | Statement::AlterPolicy(_)
         | Statement::Insert(_)
         | Statement::Update(_)
         | Statement::Delete(_)
         | Statement::Explain(_)
-        | Statement::AlterTable(_)
         | Statement::Truncate(_)
         | Statement::Vacuum(_)
         | Statement::Analyze(_)
@@ -1702,6 +1722,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateSubscription(_)
         | Statement::AlterSubscription(_) => true,
         Statement::Drop(_) => true,
+        Statement::Utility(utility) if utility.kind == "REFRESH" => true,
         Statement::Select(select) => select_needs_engine(select),
         _ => false,
     }

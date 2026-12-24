@@ -37,10 +37,7 @@ pub struct RewriteOutcome {
 /// recursion and missing rule definitions will report errors here as well.
 pub fn rewrite(query: Query) -> Result<RewriteOutcome, PlannerError> {
     for entry in query.rtable() {
-        if matches!(
-            entry.relkind,
-            rusty_catalog::RelKind::View | rusty_catalog::RelKind::MaterializedView
-        ) {
+        if entry.relkind == rusty_catalog::RelKind::View {
             return Err(PlannerError::unsupported(format!(
                 "view \"{}\" expansion (query rewriting is a stub)",
                 entry.relation_name

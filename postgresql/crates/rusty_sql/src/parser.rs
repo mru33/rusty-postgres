@@ -6387,7 +6387,14 @@ impl<'a> Parser<'a> {
 
     fn parse_drop(&mut self, start: usize) -> Result<DropStmt, ParseError> {
         self.expect_keyword(Keyword::Drop)?;
-        let object_type = if let Some(keyword) = self.peek_keyword() {
+        let object_type = if self.eat_word("materialized") {
+            self.expect_keyword(Keyword::View)?;
+            DropObjectType::MaterializedView
+        } else if self.eat_word("trigger") {
+            DropObjectType::Trigger
+        } else if self.eat_word("tablespace") {
+            DropObjectType::Tablespace
+        } else if let Some(keyword) = self.peek_keyword() {
             let object_type = match keyword {
                 Keyword::Table => DropObjectType::Table,
                 Keyword::Index => DropObjectType::Index,
@@ -6469,11 +6476,18 @@ impl<'a> Parser<'a> {
         };
         let if_exists = self.parse_if_exists()?;
         let mut names = Vec::new();
+        let mut signatures = Vec::new();
         let mut user = None;
         let mut server = None;
         let mut transform_type = None;
         let mut transform_language = None;
-        if object_type == DropObjectType::UserMapping {
+        let mut on_object = None;
+        if object_type == DropObjectType::Trigger {
+            names.push(self.parse_object_name()?);
+            signatures.push(Vec::new());
+            self.expect_keyword(Keyword::On)?;
+            on_object = Some(self.parse_object_name()?);
+        } else if object_type == DropObjectType::UserMapping {
             self.expect_keyword(Keyword::For)?;
             user = Some(self.parse_word_ident()?);
             self.expect_word("server")?;
@@ -6501,6 +6515,7 @@ impl<'a> Parser<'a> {
                     }],
                     span: self.span_from(object_start),
                 });
+                signatures.push(Vec::new());
                 if self.check_punct(Punct::LeftParen) {
                     self.skip_balanced_parens()?;
                 }
@@ -6509,14 +6524,23 @@ impl<'a> Parser<'a> {
                 }
             }
         } else {
-            names.push(self.parse_object_name()?);
-            if self.check_punct(Punct::LeftParen) {
-                self.skip_balanced_parens()?;
-            }
-            while self.eat_punct(Punct::Comma) {
+            loop {
                 names.push(self.parse_object_name()?);
-                if self.check_punct(Punct::LeftParen) {
-                    self.skip_balanced_parens()?;
+                let mut signature = Vec::new();
+                if self.eat_punct(Punct::LeftParen) {
+                    if !self.check_punct(Punct::RightParen) {
+                        loop {
+                            signature.push(self.parse_type_name()?);
+                            if !self.eat_punct(Punct::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_punct(Punct::RightParen)?;
+                }
+                signatures.push(signature);
+                if !self.eat_punct(Punct::Comma) {
+                    break;
                 }
             }
         }
@@ -6535,6 +6559,8 @@ impl<'a> Parser<'a> {
             server,
             transform_type,
             transform_language,
+            on_object,
+            signatures,
             span: self.span_from(start),
         })
     }
@@ -6619,6 +6645,8 @@ impl<'a> Parser<'a> {
                     AlterTableAction::SetLogged(true)
                 } else if self.eat_word("unlogged") {
                     AlterTableAction::SetLogged(false)
+                } else if self.eat_keyword(Keyword::Schema) {
+                    AlterTableAction::SetSchema(self.parse_ident()?)
                 } else if self.eat_keyword(Keyword::Tablespace) {
                     AlterTableAction::SetTablespace(self.parse_object_name()?)
                 } else {
