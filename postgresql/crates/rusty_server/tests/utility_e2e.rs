@@ -332,3 +332,74 @@ fn temporary_table_disappears_with_the_session() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn create_and_drop_sequence_round_trip() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CREATE SEQUENCE myseq");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE SEQUENCE"));
+
+    // IF NOT EXISTS on existing sequence is a no-op.
+    let results = run(&mut client, "CREATE SEQUENCE IF NOT EXISTS myseq");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE SEQUENCE"));
+
+    let results = run(
+        &mut client,
+        "SELECT relkind::text, relname::text FROM pg_class WHERE relname::text = 'myseq'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("S"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("myseq"));
+
+    let results = run(&mut client, "DROP SEQUENCE myseq");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP SEQUENCE"));
+
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_class WHERE relname::text = 'myseq'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    // IF EXISTS on missing sequence is a no-op.
+    let results = run(&mut client, "DROP SEQUENCE IF EXISTS myseq");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP SEQUENCE"));
+
+    let error = client
+        .simple_query("DROP SEQUENCE missing_seq")
+        .expect_err("missing sequence");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn sequence_catalog_persists_across_restart() {
+    let cluster = Cluster::new();
+    {
+        let handle = start_server(&cluster);
+        let mut client = connect(&handle);
+        run(&mut client, "CREATE SEQUENCE persisted_seq");
+        client.close().expect("clean termination");
+        handle.shutdown();
+        handle.wait();
+    }
+
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let results = run(
+        &mut client,
+        "SELECT relkind::text FROM pg_class WHERE relname::text = 'persisted_seq'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("S"));
+
+    run(&mut client, "DROP SEQUENCE persisted_seq");
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

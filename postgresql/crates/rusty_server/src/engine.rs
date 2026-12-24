@@ -345,12 +345,12 @@ impl Engine {
         for relation in stored {
             let oid = relation.oid.value();
             if catalog.relation_by_oid(relation.oid).is_err() {
-                catalog
-                    .add_relation(relation.clone())
-                    .map_err(catalog_error)?;
-                for attribute in &relation.columns {
+                let mut rel = relation.clone();
+                let columns = std::mem::take(&mut rel.columns);
+                catalog.add_relation(rel).map_err(catalog_error)?;
+                for attribute in columns {
                     catalog
-                        .add_attribute(relation.oid, attribute.clone())
+                        .add_attribute(relation.oid, attribute)
                         .map_err(catalog_error)?;
                 }
             } else {
@@ -5743,6 +5743,7 @@ impl EngineInner {
         }
         let _ = self.catalog.drop_relation(oid);
         self.persist_relations()?;
+        self.persist_ddl()?;
         Ok(())
     }
 
