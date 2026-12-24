@@ -268,7 +268,7 @@ fn write_message(stream: &mut TcpStream, bytes: &[u8]) {
 
 fn read_startup(stream: &mut TcpStream) -> Vec<(String, String)> {
     match pgwire::read_startup(stream).expect("startup") {
-        pgwire::StartupRequest::Startup { parameters } => parameters,
+        pgwire::StartupRequest::Startup { parameters, .. } => parameters,
         other => panic!("expected startup packet, got {other:?}"),
     }
 }
