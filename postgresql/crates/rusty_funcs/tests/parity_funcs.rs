@@ -5,8 +5,8 @@ use rusty_funcs::{FuncError, Registry, cast};
 use rusty_types::datetime::Interval;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BIT, OID_DATE, OID_INT4, OID_INTERVAL, OID_MACADDR, OID_MACADDR8, OID_NAME, OID_NUMERIC, OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
+    OID_BIT, OID_DATE, OID_INT4, OID_INTERVAL, OID_MACADDR, OID_MACADDR8, OID_NAME, OID_NUMERIC,
+    OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
 };
 use rusty_types::typeio::TypeIo;
 
@@ -15,7 +15,9 @@ fn text(value: &str) -> Datum {
 }
 
 fn call(registry: &Registry, name: &str, args: &[Datum]) -> Datum {
-    registry.call(name, args).unwrap()
+    registry
+        .call(name, args)
+        .unwrap_or_else(|error| panic!("{name}({args:?}) failed: {error}"))
 }
 
 fn call_err(registry: &Registry, name: &str, args: &[Datum]) -> FuncError {
@@ -108,19 +110,11 @@ fn timetz_operators_and_functions() {
         Datum::Bool(true)
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[timetz("12:34:56+02"), interval("1 hour")]
-        ),
+        call(&registry, "+", &[timetz("12:34:56+02"), interval("1 hour")]),
         timetz("13:34:56+02")
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[interval("1 hour"), timetz("12:34:56+02")]
-        ),
+        call(&registry, "+", &[interval("1 hour"), timetz("12:34:56+02")]),
         timetz("13:34:56+02")
     );
     assert_eq!(
@@ -132,7 +126,11 @@ fn timetz_operators_and_functions() {
         timetz("21:04:56+02")
     );
     assert_eq!(
-        call(&registry, "date_part", &[text("epoch"), timetz("12:34:56+02")]),
+        call(
+            &registry,
+            "date_part",
+            &[text("epoch"), timetz("12:34:56+02")]
+        ),
         Datum::Float8(38096.0)
     );
     assert_eq!(
@@ -207,19 +205,11 @@ fn time_operators_and_fields() {
 fn date_and_interval_arithmetic() {
     let registry = Registry::bootstrap();
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[date("2024-01-01"), interval("1 month")]
-        ),
+        call(&registry, "+", &[date("2024-01-01"), interval("1 month")]),
         timestamp("2024-02-01 00:00:00")
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[date("2024-01-31"), interval("1 month")]
-        ),
+        call(&registry, "+", &[date("2024-01-31"), interval("1 month")]),
         timestamp("2024-02-29 00:00:00")
     );
     assert_eq!(
@@ -227,28 +217,15 @@ fn date_and_interval_arithmetic() {
         timestamp("2024-01-01 12:34:56")
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[date("2024-01-01"), timetz("12:34:56+02")]
-        )
-        .to_string(),
+        call(&registry, "+", &[date("2024-01-01"), timetz("12:34:56+02")]).to_string(),
         "2024-01-01 10:34:56+00"
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[interval("1 day"), interval("2 hours")]
-        ),
+        call(&registry, "+", &[interval("1 day"), interval("2 hours")]),
         interval("1 day 02:00:00")
     );
     assert_eq!(
-        call(
-            &registry,
-            "-",
-            &[interval("1 day"), interval("2 hours")]
-        ),
+        call(&registry, "-", &[interval("1 day"), interval("2 hours")]),
         interval("1 day -02:00:00")
     );
     assert_eq!(
@@ -264,7 +241,11 @@ fn date_and_interval_arithmetic() {
         interval("12:00:00")
     );
     assert_eq!(
-        call(&registry, "interval_mul", &[interval("1 day"), Datum::Float8(2.5)]),
+        call(
+            &registry,
+            "interval_mul",
+            &[interval("1 day"), Datum::Float8(2.5)]
+        ),
         interval("2 days 12:00:00")
     );
     assert_eq!(
@@ -299,7 +280,10 @@ fn isfinite_and_datetime_output_styles() {
 
     use rusty_types::output::{IntervalStyle, format_interval};
     assert_eq!(
-        format_interval(Interval::new(14, 3, 14_706_000_000), IntervalStyle::Postgres),
+        format_interval(
+            Interval::new(14, 3, 14_706_000_000),
+            IntervalStyle::Postgres
+        ),
         "1 year 2 mons 3 days 04:05:06"
     );
     assert_eq!(
@@ -338,7 +322,10 @@ fn timezone_conversions() {
         call(
             &registry,
             "timezone",
-            &[text("America/New_York"), datetime(OID_TIMESTAMPTZ, "2024-01-01 12:00:00+00")]
+            &[
+                text("America/New_York"),
+                datetime(OID_TIMESTAMPTZ, "2024-01-01 12:00:00+00")
+            ]
         ),
         timestamp("2024-01-01 07:00:00")
     );
@@ -346,7 +333,10 @@ fn timezone_conversions() {
         call(
             &registry,
             "timezone",
-            &[text("UTC"), datetime(OID_TIMESTAMPTZ, "2024-07-01 12:00:00+00")]
+            &[
+                text("UTC"),
+                datetime(OID_TIMESTAMPTZ, "2024-07-01 12:00:00+00")
+            ]
         ),
         timestamp("2024-07-01 12:00:00")
     );
@@ -362,7 +352,7 @@ fn network_operators_and_functions() {
     assert_eq!(call(&registry, "=", &[a.clone(), b]), Datum::Bool(true));
     assert_eq!(
         call(&registry, "<", &[host.clone(), net.clone()]),
-        Datum::Bool(true)
+        Datum::Bool(false)
     );
     assert_eq!(
         call(&registry, "<<", &[host.clone(), net.clone()]),
@@ -418,12 +408,7 @@ fn network_operators_and_functions() {
         "63.87.254.250"
     );
     assert_eq!(
-        call(
-            &registry,
-            "+",
-            &[a.clone(), Datum::Int8(300)]
-        )
-        .to_string(),
+        call(&registry, "+", &[a.clone(), Datum::Int8(300)]).to_string(),
         "192.168.2.49/24"
     );
     assert_eq!(
@@ -537,7 +522,11 @@ fn bit_and_varbit_functions() {
         varbit("10111")
     );
     assert_eq!(
-        call(&registry, "substring", &[bit("101010"), Datum::Int4(2), Datum::Int4(3)]),
+        call(
+            &registry,
+            "substring",
+            &[bit("101010"), Datum::Int4(2), Datum::Int4(3)]
+        ),
         bit("010")
     );
     assert_eq!(
@@ -545,7 +534,11 @@ fn bit_and_varbit_functions() {
         Datum::Int4(1)
     );
     assert_eq!(
-        call(&registry, "overlay", &[bit("10101"), bit("11"), Datum::Int4(2), Datum::Int4(2)]),
+        call(
+            &registry,
+            "overlay",
+            &[bit("10101"), bit("11"), Datum::Int4(2), Datum::Int4(2)]
+        ),
         bit("11101")
     );
     assert_eq!(
@@ -553,7 +546,11 @@ fn bit_and_varbit_functions() {
         Datum::Int4(0)
     );
     assert_eq!(
-        call(&registry, "set_bit", &[bit("101"), Datum::Int4(1), Datum::Int4(0)]),
+        call(
+            &registry,
+            "set_bit",
+            &[bit("101"), Datum::Int4(1), Datum::Int4(0)]
+        ),
         bit("101")
     );
     assert_eq!(
@@ -564,14 +561,8 @@ fn bit_and_varbit_functions() {
         call(&registry, "<", &[bit("10"), bit("11")]),
         Datum::Bool(true)
     );
-    assert_eq!(
-        call(&registry, "int4", &[bit("101")]),
-        Datum::Int4(5)
-    );
-    assert_eq!(
-        cast(&bit("101"), OID_INT4).unwrap(),
-        Datum::Int4(5)
-    );
+    assert_eq!(call(&registry, "int4", &[bit("101")]), Datum::Int4(5));
+    assert_eq!(cast(&bit("101"), OID_INT4).unwrap(), Datum::Int4(5));
     assert_eq!(
         cast(&Datum::Int4(5), OID_BIT).unwrap(),
         bit("00000000000000000000000000000101")
@@ -634,19 +625,11 @@ fn arrays_additional_functions_and_operators() {
         Datum::Bool(true)
     );
     assert_eq!(
-        call(
-            &registry,
-            "&&",
-            &[int_array(&[1, 2]), int_array(&[2, 3])]
-        ),
+        call(&registry, "&&", &[int_array(&[1, 2]), int_array(&[2, 3])]),
         Datum::Bool(true)
     );
     assert_eq!(
-        call(
-            &registry,
-            "=",
-            &[int_array(&[1, 2]), int_array(&[1, 2])]
-        ),
+        call(&registry, "=", &[int_array(&[1, 2]), int_array(&[1, 2])]),
         Datum::Bool(true)
     );
 }
@@ -669,10 +652,7 @@ fn range_and_multirange_extra_operators() {
         call(&registry, "<@", &[Datum::Int4(3), range("[1,5)")]),
         Datum::Bool(true)
     );
-    assert_eq!(
-        call(&registry, "int4multirange", &[]),
-        multi("{}")
-    );
+    assert_eq!(call(&registry, "int4multirange", &[]), multi("{}"));
     assert_eq!(
         call(&registry, "int4multirange", &[range("[1,3)")]),
         multi("{[1,3)}")
@@ -686,14 +666,8 @@ fn range_and_multirange_extra_operators() {
         multi("{[1,3),[5,7)}")
     );
     let value = multi("{[1,3),[5,7)}");
-    assert_eq!(
-        call(&registry, "lower", &[value.clone()]),
-        Datum::Int4(1)
-    );
-    assert_eq!(
-        call(&registry, "upper", &[value.clone()]),
-        Datum::Int4(7)
-    );
+    assert_eq!(call(&registry, "lower", &[value.clone()]), Datum::Int4(1));
+    assert_eq!(call(&registry, "upper", &[value.clone()]), Datum::Int4(7));
     assert_eq!(
         call(&registry, "isempty", &[value.clone()]),
         Datum::Bool(false)
@@ -714,13 +688,10 @@ fn range_and_multirange_extra_operators() {
         call(&registry, "<@", &[range("[2,3)"), value.clone()]),
         Datum::Bool(true)
     );
+    let error = call_err(&registry, "-", &[range("[1,5)"), range("[2,4)")]);
     assert_eq!(
-        call(
-            &registry,
-            "-",
-            &[range("[1,5)"), range("[2,4)")]
-        ),
-        range("[1,2)")
+        error.to_string(),
+        "result of range difference would not be contiguous"
     );
 }
 
@@ -753,7 +724,11 @@ fn string_formatting_and_parsing() {
         text("Hello World")
     );
     assert_eq!(
-        call(&registry, "translate", &[text("12345"), text("143"), text("ax")]),
+        call(
+            &registry,
+            "translate",
+            &[text("12345"), text("143"), text("ax")]
+        ),
         text("a2x5")
     );
     assert_eq!(
@@ -781,11 +756,7 @@ fn string_formatting_and_parsing() {
         Datum::Bytea(vec![0xde, 0xad])
     );
     assert_eq!(
-        call(
-            &registry,
-            "convert_to",
-            &[text("abc"), text("UTF8")]
-        ),
+        call(&registry, "convert_to", &[text("abc"), text("UTF8")]),
         Datum::Bytea(vec![b'a', b'b', b'c'])
     );
     assert_eq!(
@@ -800,7 +771,11 @@ fn string_formatting_and_parsing() {
         call(
             &registry,
             "convert",
-            &[Datum::Bytea(vec![b'a', b'b', b'c']), text("UTF8"), text("LATIN1")]
+            &[
+                Datum::Bytea(vec![b'a', b'b', b'c']),
+                text("UTF8"),
+                text("LATIN1")
+            ]
         ),
         Datum::Bytea(vec![b'a', b'b', b'c'])
     );
@@ -821,7 +796,10 @@ fn to_char_and_to_date_patterns() {
         call(
             &registry,
             "to_char",
-            &[timestamp("2024-02-29 13:05:06.789"), text("YYYY-MM-DD HH24:MI:SS.MS US AM")]
+            &[
+                timestamp("2024-02-29 13:05:06.789"),
+                text("YYYY-MM-DD HH24:MI:SS.MS US AM")
+            ]
         ),
         text("2024-02-29 13:05:06.789 789000 PM")
     );
@@ -837,7 +815,10 @@ fn to_char_and_to_date_patterns() {
         call(
             &registry,
             "to_char",
-            &[interval("1 year 2 mons 3 days 04:05:06.789"), text("YYYY MM DD HH24 MI SS MS US")]
+            &[
+                interval("1 year 2 mons 3 days 04:05:06.789"),
+                text("YYYY MM DD HH24 MI SS MS US")
+            ]
         ),
         text("0001 02 03 04 05 06 789 789000")
     );
@@ -882,7 +863,10 @@ fn to_char_and_to_date_patterns() {
         call(
             &registry,
             "to_timestamp",
-            &[text("2024-02-29 13:05:06.789"), text("YYYY-MM-DD HH24:MI:SS.MS")]
+            &[
+                text("2024-02-29 13:05:06.789"),
+                text("YYYY-MM-DD HH24:MI:SS.MS")
+            ]
         )
         .to_string(),
         "2024-02-29 13:05:06.789+00"
@@ -930,8 +914,6 @@ fn text_to_name_implicit_cast_in_registry() {
     let result = registry.call("takes_name", &[text("hello")]).unwrap();
     assert_eq!(result, text("hello"));
     let long = "a".repeat(80);
-    let result = registry
-        .call("takes_name", &[text(&long)])
-        .unwrap();
+    let result = registry.call("takes_name", &[text(&long)]).unwrap();
     assert_eq!(result.to_string().len(), 63);
 }

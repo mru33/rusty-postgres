@@ -156,7 +156,15 @@ impl Date {
     /// Returns the civil calendar date as `(year, month, day)`.
     pub fn to_ymd(&self) -> (i32, u32, u32) {
         if !self.is_finite() {
-            return (if self.0 == i32::MAX { i32::MAX } else { i32::MIN }, 1, 1);
+            return (
+                if self.0 == i32::MAX {
+                    i32::MAX
+                } else {
+                    i32::MIN
+                },
+                1,
+                1,
+            );
         }
         let (year, month, day) = civil_from_days(i64::from(self.0) + UNIX_TO_POSTGRES_DAYS);
         (year as i32, month, day)
@@ -531,10 +539,7 @@ fn split_time_offset(text: &str) -> Result<(&str, i32), TypeError> {
     let (time_text, offset_text) = match sign_index {
         Some(index) => (&text[..index], Some(&text[index..])),
         None => {
-            if let Some(stripped) = text
-                .strip_suffix('Z')
-                .or_else(|| text.strip_suffix('z'))
-            {
+            if let Some(stripped) = text.strip_suffix('Z').or_else(|| text.strip_suffix('z')) {
                 (stripped, Some("+00"))
             } else {
                 (text, None)
@@ -845,8 +850,8 @@ fn add_months_days_micros(
         .and_then(|value| value.checked_add(i64::from(month) - 1))
         .and_then(|value| value.checked_add(i64::from(months)))
         .ok_or(TypeError::NumericOverflow)?;
-    let new_year = i32::try_from(total_months.div_euclid(12))
-        .map_err(|_| TypeError::NumericOverflow)?;
+    let new_year =
+        i32::try_from(total_months.div_euclid(12)).map_err(|_| TypeError::NumericOverflow)?;
     if !(1..=9999).contains(&new_year) {
         return Err(TypeError::OutOfRange("timestamp out of range".into()));
     }

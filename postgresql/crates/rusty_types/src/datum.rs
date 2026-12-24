@@ -172,9 +172,14 @@ impl Datum {
     /// [`Datum::Null`] and [`Datum::Array`] return [`OID_INVALID`]: a bare
     /// null has no concrete type, and array OIDs depend on the element type
     /// and are not modelled yet.
-    pub const fn type_oid(&self) -> u32 {
+    pub fn type_oid(&self) -> u32 {
         match self {
-            Self::Null | Self::Array(_) => OID_INVALID,
+            Self::Null => OID_INVALID,
+            Self::Array(values) => values
+                .iter()
+                .find(|value| !value.is_null())
+                .and_then(|value| crate::typeio::array_type_oid(value.type_oid()))
+                .unwrap_or(OID_INVALID),
             Self::Bool(_) => OID_BOOL,
             Self::Int2(_) => OID_INT2,
             Self::Int4(_) => OID_INT4,

@@ -154,28 +154,58 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         array_sample,
     )?;
     for (name, function) in [
-        ("@>", array_contains as fn(&[Datum]) -> Result<Datum, FuncError>),
+        (
+            "@>",
+            array_contains as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
         ("<@", array_contained),
         ("&&", array_overlaps),
     ] {
-        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+        scalar(
+            registry,
+            name,
+            &[OID_ANY, OID_ANY],
+            OID_BOOL,
+            true,
+            function,
+        )?;
     }
     for (name, function) in [
-        ("arraycontains", array_contains as fn(&[Datum]) -> Result<Datum, FuncError>),
+        (
+            "arraycontains",
+            array_contains as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
         ("arraycontained", array_contained),
         ("arrayoverlap", array_overlaps),
     ] {
-        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+        scalar(
+            registry,
+            name,
+            &[OID_ANY, OID_ANY],
+            OID_BOOL,
+            true,
+            function,
+        )?;
     }
     for (name, function) in [
-        ("array_eq", array_eq as fn(&[Datum]) -> Result<Datum, FuncError>),
+        (
+            "array_eq",
+            array_eq as fn(&[Datum]) -> Result<Datum, FuncError>,
+        ),
         ("array_ne", array_ne),
         ("array_lt", array_lt),
         ("array_le", array_le),
         ("array_gt", array_gt),
         ("array_ge", array_ge),
     ] {
-        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+        scalar(
+            registry,
+            name,
+            &[OID_ANY, OID_ANY],
+            OID_BOOL,
+            true,
+            function,
+        )?;
     }
     scalar(registry, "unnest", &[OID_ANY], OID_ANY, true, unnest)?;
     scalar(
@@ -596,9 +626,7 @@ fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> 
 fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError> {
     let mut total: usize = 1;
     for dimension in dimensions {
-        total = total
-            .checked_mul(*dimension)
-            .ok_or(FuncError::Overflow)?;
+        total = total.checked_mul(*dimension).ok_or(FuncError::Overflow)?;
         if total > MAX_ARRAY_ELEMENTS {
             return Err(FuncError::InvalidArgument(format!(
                 "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
@@ -608,11 +636,9 @@ fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError>
     fn build(value: &Datum, dimensions: &[usize]) -> Datum {
         match dimensions {
             [] => value.clone(),
-            [count, rest @ ..] => Datum::Array(
-                (0..*count)
-                    .map(|_| build(value, rest))
-                    .collect::<Vec<_>>(),
-            ),
+            [count, rest @ ..] => {
+                Datum::Array((0..*count).map(|_| build(value, rest)).collect::<Vec<_>>())
+            }
         }
     }
     Ok(build(value, dimensions))
@@ -666,10 +692,7 @@ fn array_sample(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// Extracts two array arguments or reports the operator as undefined so more
 /// specific operator overloads can be selected.
-fn array_pair<'a>(
-    name: &str,
-    args: &'a [Datum],
-) -> Result<(&'a [Datum], &'a [Datum]), FuncError> {
+fn array_pair<'a>(name: &str, args: &'a [Datum]) -> Result<(&'a [Datum], &'a [Datum]), FuncError> {
     match (args.first(), args.get(1)) {
         (Some(Datum::Array(left)), Some(Datum::Array(right))) => Ok((left, right)),
         _ => Err(FuncError::UndefinedFunction {
@@ -710,9 +733,7 @@ macro_rules! array_compare {
             let left = args.first().cloned().unwrap_or(Datum::Null);
             let right = args.get(1).cloned().unwrap_or(Datum::Null);
             let predicate: fn(std::cmp::Ordering) -> bool = $predicate;
-            Ok(Datum::Bool(predicate(
-                compare_values(&left, &right)?,
-            )))
+            Ok(Datum::Bool(predicate(compare_values(&left, &right)?)))
         }
     };
 }

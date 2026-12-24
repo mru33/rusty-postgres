@@ -23,6 +23,12 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "le", any_pair, OID_BOOL, true, le)?;
     scalar(registry, "gt", any_pair, OID_BOOL, true, gt)?;
     scalar(registry, "ge", any_pair, OID_BOOL, true, ge)?;
+    scalar(registry, "=", any_pair, OID_BOOL, true, eq)?;
+    scalar(registry, "<>", any_pair, OID_BOOL, true, ne)?;
+    scalar(registry, "<", any_pair, OID_BOOL, true, lt)?;
+    scalar(registry, "<=", any_pair, OID_BOOL, true, le)?;
+    scalar(registry, ">", any_pair, OID_BOOL, true, gt)?;
+    scalar(registry, ">=", any_pair, OID_BOOL, true, ge)?;
     scalar(registry, "not", &[OID_BOOL], OID_BOOL, true, not)?;
     scalar(
         registry,
@@ -75,22 +81,18 @@ pub(crate) fn compare_values(left: &Datum, right: &Datum) -> Result<Ordering, Fu
         (Datum::Uuid(a), Datum::Uuid(b)) => Ok(a.cmp(b)),
         (Datum::Inet(a), Datum::Inet(b)) => Ok(compare_inet(a, b)),
         (Datum::Cidr(a), Datum::Cidr(b)) => Ok(compare_cidr(a, b)),
-        (Datum::Inet(a), Datum::Cidr(b)) => Ok(compare_inet(
-            a,
-            &Inet::from(*b),
-        )),
+        (Datum::Inet(a), Datum::Cidr(b)) => Ok(compare_inet(a, &Inet::from(*b))),
         (Datum::Cidr(a), Datum::Inet(b)) => Ok(compare_inet(&Inet::from(*a), b)),
         (Datum::MacAddr(a), Datum::MacAddr(b)) => Ok(a.as_bytes().cmp(b.as_bytes())),
         (Datum::MacAddr8(a), Datum::MacAddr8(b)) => Ok(a.as_bytes().cmp(b.as_bytes())),
-        (Datum::MacAddr(a), Datum::MacAddr8(b)) => Ok(
-            rusty_types::network::MacAddr8::from_macaddr(*a)
+        (Datum::MacAddr(a), Datum::MacAddr8(b)) => {
+            Ok(rusty_types::network::MacAddr8::from_macaddr(*a)
                 .as_bytes()
-                .cmp(b.as_bytes()),
-        ),
-        (Datum::MacAddr8(a), Datum::MacAddr(b)) => Ok(
-            a.as_bytes()
-                .cmp(rusty_types::network::MacAddr8::from_macaddr(*b).as_bytes()),
-        ),
+                .cmp(b.as_bytes()))
+        }
+        (Datum::MacAddr8(a), Datum::MacAddr(b)) => Ok(a
+            .as_bytes()
+            .cmp(rusty_types::network::MacAddr8::from_macaddr(*b).as_bytes())),
         (Datum::Money(a), Datum::Money(b)) => Ok(a.cents().cmp(&b.cents())),
         (Datum::PgLsn(a), Datum::PgLsn(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::Xid(a), Datum::Xid(b)) => Ok(a.0.cmp(&b.0)),
@@ -102,13 +104,19 @@ pub(crate) fn compare_values(left: &Datum, right: &Datum) -> Result<Ordering, Fu
         (Datum::RegProc(a), Datum::RegProc(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::RegNamespace(a), Datum::RegNamespace(b)) => Ok(a.0.cmp(&b.0)),
         (Datum::RegRole(a), Datum::RegRole(b)) => Ok(a.0.cmp(&b.0)),
-        (Datum::Enum { oid: a_oid, label: a }, Datum::Enum { oid: b_oid, label: b })
-            if a_oid == b_oid => Ok(a.cmp(b)),
+        (
+            Datum::Enum {
+                oid: a_oid,
+                label: a,
+            },
+            Datum::Enum {
+                oid: b_oid,
+                label: b,
+            },
+        ) if a_oid == b_oid => Ok(a.cmp(b)),
         (Datum::Array(a), Datum::Array(b)) => compare_arrays(a, b),
         (Datum::Range(a), Datum::Range(b)) => compare_range_datums(a, b),
-        (Datum::Multirange(a), Datum::Multirange(b)) => {
-            Ok(a.to_string().cmp(&b.to_string()))
-        }
+        (Datum::Multirange(a), Datum::Multirange(b)) => Ok(a.to_string().cmp(&b.to_string())),
         _ => {
             if let (Some(left), Some(right)) = (temporal_micros(left), temporal_micros(right)) {
                 return Ok(left.cmp(&right));
@@ -159,7 +167,10 @@ fn compare_range_datums(left: &RangeDatum, right: &RangeDatum) -> Result<Orderin
 }
 
 /// Compares two ranges by emptiness, lower bound and upper bound.
-fn compare_ranges<T: Ord>(left: &rusty_types::range::Range<T>, right: &rusty_types::range::Range<T>) -> Ordering {
+fn compare_ranges<T: Ord>(
+    left: &rusty_types::range::Range<T>,
+    right: &rusty_types::range::Range<T>,
+) -> Ordering {
     match (left.is_empty(), right.is_empty()) {
         (true, true) => return Ordering::Equal,
         (true, false) => return Ordering::Less,
@@ -174,7 +185,10 @@ fn compare_ranges<T: Ord>(left: &rusty_types::range::Range<T>, right: &rusty_typ
 }
 
 /// Compares two range bounds using PostgreSQL's ordering.
-fn compare_bounds<T: Ord>(left: &rusty_types::range::Bound<T>, right: &rusty_types::range::Bound<T>) -> Ordering {
+fn compare_bounds<T: Ord>(
+    left: &rusty_types::range::Bound<T>,
+    right: &rusty_types::range::Bound<T>,
+) -> Ordering {
     use rusty_types::range::Bound;
     match (left, right) {
         (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
@@ -232,17 +246,21 @@ fn temporal_micros(value: &Datum) -> Option<i128> {
             i128::MIN
         }),
         Datum::Date(date) => Some(i128::from(date.days()) * MICROS_PER_DAY),
-        Datum::Timestamp(timestamp) if !timestamp.is_finite() => Some(if timestamp.micros() == i64::MAX {
-            i128::MAX
-        } else {
-            i128::MIN
-        }),
+        Datum::Timestamp(timestamp) if !timestamp.is_finite() => {
+            Some(if timestamp.micros() == i64::MAX {
+                i128::MAX
+            } else {
+                i128::MIN
+            })
+        }
         Datum::Timestamp(timestamp) => Some(i128::from(timestamp.micros())),
-        Datum::TimestampTz(timestamp) if !timestamp.is_finite() => Some(if timestamp.micros() == i64::MAX {
-            i128::MAX
-        } else {
-            i128::MIN
-        }),
+        Datum::TimestampTz(timestamp) if !timestamp.is_finite() => {
+            Some(if timestamp.micros() == i64::MAX {
+                i128::MAX
+            } else {
+                i128::MIN
+            })
+        }
         Datum::TimestampTz(timestamp) => Some(i128::from(timestamp.micros())),
         _ => None,
     }
@@ -308,7 +326,9 @@ fn cmp_f64(left: f64, right: f64) -> Ordering {
 /// Compares intervals as PostgreSQL does, treating a month as 30 days.
 fn compare_intervals(left: &Interval, right: &Interval) -> Ordering {
     match (left.is_finite(), right.is_finite()) {
-        (false, false) => left.is_positive_infinity().cmp(&right.is_positive_infinity()),
+        (false, false) => left
+            .is_positive_infinity()
+            .cmp(&right.is_positive_infinity()),
         (false, true) => {
             if left.is_positive_infinity() {
                 Ordering::Greater

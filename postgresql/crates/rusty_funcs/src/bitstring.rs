@@ -13,9 +13,23 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         ($oid:expr) => {{
             scalar(registry, "bit_length", &[$oid], OID_INT4, true, bit_length)?;
             scalar(registry, "length", &[$oid], OID_INT4, true, bit_length)?;
-            scalar(registry, "octet_length", &[$oid], OID_INT4, true, octet_length)?;
+            scalar(
+                registry,
+                "octet_length",
+                &[$oid],
+                OID_INT4,
+                true,
+                octet_length,
+            )?;
             scalar(registry, "bit_count", &[$oid], OID_INT8, true, bit_count)?;
-            scalar(registry, "get_bit", &[$oid, OID_INT4], OID_INT4, true, get_bit)?;
+            scalar(
+                registry,
+                "get_bit",
+                &[$oid, OID_INT4],
+                OID_INT4,
+                true,
+                get_bit,
+            )?;
             scalar(
                 registry,
                 "set_bit",
@@ -24,7 +38,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
                 true,
                 set_bit,
             )?;
-            scalar(registry, "substring", &[$oid, OID_INT4], $oid, true, substring)?;
+            scalar(
+                registry,
+                "substring",
+                &[$oid, OID_INT4],
+                $oid,
+                true,
+                substring,
+            )?;
             scalar(
                 registry,
                 "substring",
@@ -42,7 +63,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
                 true,
                 substring_length,
             )?;
-            scalar(registry, "position", &[$oid, $oid], OID_INT4, true, position)?;
+            scalar(
+                registry,
+                "position",
+                &[$oid, $oid],
+                OID_INT4,
+                true,
+                position,
+            )?;
             scalar(
                 registry,
                 "overlay",
@@ -74,14 +102,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
                 (">", bit_gt),
                 (">=", bit_ge),
             ] {
-                scalar(
-                    registry,
-                    symbol,
-                    &[$oid, $oid],
-                    OID_BOOL,
-                    true,
-                    function,
-                )?;
+                scalar(registry, symbol, &[$oid, $oid], OID_BOOL, true, function)?;
             }
         }};
     }
@@ -105,14 +126,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         )?;
     }
     scalar(registry, "bitnot", &[OID_BIT], OID_BIT, true, bitnot)?;
-    scalar(
-        registry,
-        "bitnot",
-        &[OID_VARBIT],
-        OID_VARBIT,
-        true,
-        bitnot,
-    )?;
+    scalar(registry, "bitnot", &[OID_VARBIT], OID_VARBIT, true, bitnot)?;
     scalar(
         registry,
         "bitshiftleft",
@@ -294,14 +308,15 @@ fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError>
         None => replacement_text.chars().count(),
     };
     let prefix_len = start_index.min(source_chars.len());
-    let replace_end = prefix_len.saturating_add(replace_len).min(source_chars.len());
+    let replace_end = prefix_len
+        .saturating_add(replace_len)
+        .min(source_chars.len());
     let mut result = String::new();
     result.extend(&source_chars[..prefix_len]);
     result.push_str(&replacement_text);
     result.extend(&source_chars[replace_end..]);
-    let bits = BitString::parse(&result).map_err(|_| {
-        FuncError::InvalidArgument("invalid bit string result from overlay".into())
-    })?;
+    let bits = BitString::parse(&result)
+        .map_err(|_| FuncError::InvalidArgument("invalid bit string result from overlay".into()))?;
     Ok(same_variant(&args[0], bits))
 }
 

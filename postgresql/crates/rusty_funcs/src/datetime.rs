@@ -336,64 +336,435 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         justify_interval,
     )?;
     scalar(registry, "isfinite", &[OID_DATE], OID_BOOL, true, isfinite)?;
-    scalar(registry, "isfinite", &[OID_TIMESTAMP], OID_BOOL, true, isfinite)?;
-    scalar(registry, "isfinite", &[OID_TIMESTAMPTZ], OID_BOOL, true, isfinite)?;
-    scalar(registry, "isfinite", &[OID_INTERVAL], OID_BOOL, true, isfinite)?;
-    scalar(registry, "time", &[OID_TIMETZ], OID_TIME, true, time_from_timetz)?;
-    scalar(registry, "timetz", &[OID_TIME], OID_TIMETZ, true, timetz_from_time)?;
-    scalar(registry, "timetz", &[OID_TIMESTAMP], OID_TIMETZ, true, timetz_from_timestamp)?;
-    scalar(registry, "timetz", &[OID_TIMESTAMPTZ], OID_TIMETZ, true, timetz_from_timestamptz)?;
+    scalar(
+        registry,
+        "isfinite",
+        &[OID_TIMESTAMP],
+        OID_BOOL,
+        true,
+        isfinite,
+    )?;
+    scalar(
+        registry,
+        "isfinite",
+        &[OID_TIMESTAMPTZ],
+        OID_BOOL,
+        true,
+        isfinite,
+    )?;
+    scalar(
+        registry,
+        "isfinite",
+        &[OID_INTERVAL],
+        OID_BOOL,
+        true,
+        isfinite,
+    )?;
+    scalar(
+        registry,
+        "time",
+        &[OID_TIMETZ],
+        OID_TIME,
+        true,
+        time_from_timetz,
+    )?;
+    scalar(
+        registry,
+        "timetz",
+        &[OID_TIME],
+        OID_TIMETZ,
+        true,
+        timetz_from_time,
+    )?;
+    scalar(
+        registry,
+        "timetz",
+        &[OID_TIMESTAMP],
+        OID_TIMETZ,
+        true,
+        timetz_from_timestamp,
+    )?;
+    scalar(
+        registry,
+        "timetz",
+        &[OID_TIMESTAMPTZ],
+        OID_TIMETZ,
+        true,
+        timetz_from_timestamptz,
+    )?;
 
-    scalar(registry, "time_pl_interval", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_plus_interval)?;
-    scalar(registry, "time_mi_interval", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_minus_interval)?;
-    scalar(registry, "interval_pl_time", &[OID_INTERVAL, OID_TIME], OID_TIME, true, interval_plus_time)?;
-    scalar(registry, "time_mi_time", &[OID_TIME, OID_TIME], OID_INTERVAL, true, time_minus_time)?;
-    scalar(registry, "timetz_pl_interval", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_plus_interval)?;
-    scalar(registry, "timetz_mi_interval", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_minus_interval)?;
-    scalar(registry, "interval_pl_timetz", &[OID_INTERVAL, OID_TIMETZ], OID_TIMETZ, true, interval_plus_timetz)?;
+    scalar(
+        registry,
+        "time_pl_interval",
+        &[OID_TIME, OID_INTERVAL],
+        OID_TIME,
+        true,
+        time_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "time_mi_interval",
+        &[OID_TIME, OID_INTERVAL],
+        OID_TIME,
+        true,
+        time_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "interval_pl_time",
+        &[OID_INTERVAL, OID_TIME],
+        OID_TIME,
+        true,
+        interval_plus_time,
+    )?;
+    scalar(
+        registry,
+        "time_mi_time",
+        &[OID_TIME, OID_TIME],
+        OID_INTERVAL,
+        true,
+        time_minus_time,
+    )?;
+    scalar(
+        registry,
+        "timetz_pl_interval",
+        &[OID_TIMETZ, OID_INTERVAL],
+        OID_TIMETZ,
+        true,
+        timetz_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "timetz_mi_interval",
+        &[OID_TIMETZ, OID_INTERVAL],
+        OID_TIMETZ,
+        true,
+        timetz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "interval_pl_timetz",
+        &[OID_INTERVAL, OID_TIMETZ],
+        OID_TIMETZ,
+        true,
+        interval_plus_timetz,
+    )?;
 
-    scalar(registry, "interval_pl", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_add)?;
-    scalar(registry, "interval_mi", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_sub)?;
-    scalar(registry, "interval_mul", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_mul)?;
-    scalar(registry, "interval_div", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_div)?;
-    scalar(registry, "interval_um", &[OID_INTERVAL], OID_INTERVAL, true, interval_neg)?;
+    scalar(
+        registry,
+        "interval_pl",
+        &[OID_INTERVAL, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        interval_add,
+    )?;
+    scalar(
+        registry,
+        "interval_mi",
+        &[OID_INTERVAL, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        interval_sub,
+    )?;
+    scalar(
+        registry,
+        "interval_mul",
+        &[OID_INTERVAL, OID_FLOAT8],
+        OID_INTERVAL,
+        true,
+        interval_mul,
+    )?;
+    scalar(
+        registry,
+        "interval_div",
+        &[OID_INTERVAL, OID_FLOAT8],
+        OID_INTERVAL,
+        true,
+        interval_div,
+    )?;
+    scalar(
+        registry,
+        "interval_um",
+        &[OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        interval_neg,
+    )?;
 
-    scalar(registry, "date_pl_interval", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_plus_interval)?;
-    scalar(registry, "date_mi_interval", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_minus_interval)?;
-    scalar(registry, "datetime_pl", &[OID_DATE, OID_TIME], OID_TIMESTAMP, true, date_plus_time)?;
-    scalar(registry, "timedate_pl", &[OID_TIME, OID_DATE], OID_TIMESTAMP, true, time_plus_date)?;
-    scalar(registry, "datetimetz_pl", &[OID_DATE, OID_TIMETZ], OID_TIMESTAMPTZ, true, date_plus_timetz)?;
-    scalar(registry, "timetzdate_pl", &[OID_TIMETZ, OID_DATE], OID_TIMESTAMPTZ, true, timetz_plus_date)?;
-    scalar(registry, "timestamptz_pl_interval", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_plus_interval)?;
-    scalar(registry, "timestamptz_mi_interval", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_minus_interval)?;
-    scalar(registry, "timestamptz_mi", &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ], OID_INTERVAL, true, timestamptz_minus_timestamptz)?;
+    scalar(
+        registry,
+        "date_pl_interval",
+        &[OID_DATE, OID_INTERVAL],
+        OID_TIMESTAMP,
+        true,
+        date_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "date_mi_interval",
+        &[OID_DATE, OID_INTERVAL],
+        OID_TIMESTAMP,
+        true,
+        date_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "datetime_pl",
+        &[OID_DATE, OID_TIME],
+        OID_TIMESTAMP,
+        true,
+        date_plus_time,
+    )?;
+    scalar(
+        registry,
+        "timedate_pl",
+        &[OID_TIME, OID_DATE],
+        OID_TIMESTAMP,
+        true,
+        time_plus_date,
+    )?;
+    scalar(
+        registry,
+        "datetimetz_pl",
+        &[OID_DATE, OID_TIMETZ],
+        OID_TIMESTAMPTZ,
+        true,
+        date_plus_timetz,
+    )?;
+    scalar(
+        registry,
+        "timetzdate_pl",
+        &[OID_TIMETZ, OID_DATE],
+        OID_TIMESTAMPTZ,
+        true,
+        timetz_plus_date,
+    )?;
+    scalar(
+        registry,
+        "timestamptz_pl_interval",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "timestamptz_mi_interval",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "timestamptz_mi",
+        &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ],
+        OID_INTERVAL,
+        true,
+        timestamptz_minus_timestamptz,
+    )?;
 
-    scalar(registry, "+", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_plus_interval)?;
-    scalar(registry, "-", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_minus_interval)?;
-    scalar(registry, "+", &[OID_DATE, OID_TIME], OID_TIMESTAMP, true, date_plus_time)?;
-    scalar(registry, "+", &[OID_TIME, OID_DATE], OID_TIMESTAMP, true, time_plus_date)?;
-    scalar(registry, "+", &[OID_DATE, OID_TIMETZ], OID_TIMESTAMPTZ, true, date_plus_timetz)?;
-    scalar(registry, "+", &[OID_TIMETZ, OID_DATE], OID_TIMESTAMPTZ, true, timetz_plus_date)?;
-    scalar(registry, "+", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_plus_interval)?;
-    scalar(registry, "+", &[OID_INTERVAL, OID_TIME], OID_TIME, true, interval_plus_time)?;
-    scalar(registry, "-", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_minus_interval)?;
-    scalar(registry, "-", &[OID_TIME, OID_TIME], OID_INTERVAL, true, time_minus_time)?;
-    scalar(registry, "+", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_plus_interval)?;
-    scalar(registry, "+", &[OID_INTERVAL, OID_TIMETZ], OID_TIMETZ, true, interval_plus_timetz)?;
-    scalar(registry, "-", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_minus_interval)?;
-    scalar(registry, "+", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_add)?;
-    scalar(registry, "-", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_sub)?;
-    scalar(registry, "*", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_mul)?;
-    scalar(registry, "*", &[OID_FLOAT8, OID_INTERVAL], OID_INTERVAL, true, float_mul_interval)?;
-    scalar(registry, "/", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_div)?;
-    scalar(registry, "+", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_plus_interval)?;
-    scalar(registry, "-", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_minus_interval)?;
-    scalar(registry, "-", &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ], OID_INTERVAL, true, timestamptz_minus_timestamptz)?;
+    scalar(
+        registry,
+        "+",
+        &[OID_DATE, OID_INTERVAL],
+        OID_TIMESTAMP,
+        true,
+        date_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_DATE, OID_INTERVAL],
+        OID_TIMESTAMP,
+        true,
+        date_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_DATE, OID_TIME],
+        OID_TIMESTAMP,
+        true,
+        date_plus_time,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_TIME, OID_DATE],
+        OID_TIMESTAMP,
+        true,
+        time_plus_date,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_DATE, OID_TIMETZ],
+        OID_TIMESTAMPTZ,
+        true,
+        date_plus_timetz,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_TIMETZ, OID_DATE],
+        OID_TIMESTAMPTZ,
+        true,
+        timetz_plus_date,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_TIME, OID_INTERVAL],
+        OID_TIME,
+        true,
+        time_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_INTERVAL, OID_TIME],
+        OID_TIME,
+        true,
+        interval_plus_time,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_TIME, OID_INTERVAL],
+        OID_TIME,
+        true,
+        time_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_TIME, OID_TIME],
+        OID_INTERVAL,
+        true,
+        time_minus_time,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_TIMETZ, OID_INTERVAL],
+        OID_TIMETZ,
+        true,
+        timetz_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_INTERVAL, OID_TIMETZ],
+        OID_TIMETZ,
+        true,
+        interval_plus_timetz,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_TIMETZ, OID_INTERVAL],
+        OID_TIMETZ,
+        true,
+        timetz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_INTERVAL, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        interval_add,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_INTERVAL, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        interval_sub,
+    )?;
+    scalar(
+        registry,
+        "*",
+        &[OID_INTERVAL, OID_FLOAT8],
+        OID_INTERVAL,
+        true,
+        interval_mul,
+    )?;
+    scalar(
+        registry,
+        "*",
+        &[OID_FLOAT8, OID_INTERVAL],
+        OID_INTERVAL,
+        true,
+        float_mul_interval,
+    )?;
+    scalar(
+        registry,
+        "/",
+        &[OID_INTERVAL, OID_FLOAT8],
+        OID_INTERVAL,
+        true,
+        interval_div,
+    )?;
+    scalar(
+        registry,
+        "+",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_plus_interval,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_TIMESTAMPTZ, OID_INTERVAL],
+        OID_TIMESTAMPTZ,
+        true,
+        timestamptz_minus_interval,
+    )?;
+    scalar(
+        registry,
+        "-",
+        &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ],
+        OID_INTERVAL,
+        true,
+        timestamptz_minus_timestamptz,
+    )?;
 
-    scalar(registry, "timezone", &[OID_TEXT, OID_TIMETZ], OID_TIMETZ, true, timezone_text_timetz)?;
-    scalar(registry, "timezone", &[OID_TIMETZ], OID_TIMETZ, true, timezone_timetz_utc)?;
-    scalar(registry, "timezone", &[OID_TEXT, OID_TIMESTAMPTZ], OID_TIMESTAMP, true, timezone_text_timestamptz)?;
-    scalar(registry, "timezone", &[OID_TEXT, OID_TIMESTAMP], OID_TIMESTAMPTZ, true, timezone_text_timestamp)?;
+    scalar(
+        registry,
+        "timezone",
+        &[OID_TEXT, OID_TIMETZ],
+        OID_TIMETZ,
+        true,
+        timezone_text_timetz,
+    )?;
+    scalar(
+        registry,
+        "timezone",
+        &[OID_TIMETZ],
+        OID_TIMETZ,
+        true,
+        timezone_timetz_utc,
+    )?;
+    scalar(
+        registry,
+        "timezone",
+        &[OID_TEXT, OID_TIMESTAMPTZ],
+        OID_TIMESTAMP,
+        true,
+        timezone_text_timestamptz,
+    )?;
+    scalar(
+        registry,
+        "timezone",
+        &[OID_TEXT, OID_TIMESTAMP],
+        OID_TIMESTAMPTZ,
+        true,
+        timezone_text_timestamp,
+    )?;
     Ok(())
 }
 
@@ -605,7 +976,7 @@ fn time_field(field: &str, time: Time, value: &Datum) -> Result<Datum, FuncError
         "hour" => Ok(numeric_int(i64::from(hour))),
         "minute" => Ok(numeric_int(i64::from(minute))),
         "second" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 6),
-        "millisecond" => numeric_scaled(i128::from(second) * 1_000 + i128::from(micro) / 1_000, 3),
+        "millisecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 3),
         "microsecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 0),
         "epoch" => numeric_scaled(i128::from(time.micros()), 6),
         _ => Err(unknown_unit(field, value)),
@@ -619,7 +990,7 @@ fn timetz_field(field: &str, time: TimeTz, value: &Datum) -> Result<Datum, FuncE
         "hour" => Ok(numeric_int(i64::from(hour))),
         "minute" => Ok(numeric_int(i64::from(minute))),
         "second" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 6),
-        "millisecond" => numeric_scaled(i128::from(second) * 1_000 + i128::from(micro) / 1_000, 3),
+        "millisecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 3),
         "microsecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 0),
         "epoch" => numeric_scaled(i128::from(time.utc_micros()), 6),
         "timezone" => Ok(numeric_int(i64::from(time.offset_seconds()))),
@@ -639,13 +1010,14 @@ fn interval_field(field: &str, interval: &Interval, value: &Datum) -> Result<Dat
         "hour" => Ok(numeric_int(micros / MICROS_PER_HOUR)),
         "minute" => Ok(numeric_int(micros / MICROS_PER_MINUTE % 60)),
         "second" => numeric_scaled(i128::from(micros % MICROS_PER_MINUTE), 6),
-        "millisecond" => numeric_scaled(i128::from(micros % MICROS_PER_MINUTE) / 1_000, 3),
+        "millisecond" => numeric_scaled(i128::from(micros % MICROS_PER_MINUTE), 3),
         "microsecond" => numeric_scaled(i128::from(micros % MICROS_PER_MINUTE), 0),
         "epoch" => {
+            let years = i128::from(interval.months / 12);
+            let months = i128::from(interval.months % 12);
             let seconds =
-                (i128::from(interval.months) * 30 + i128::from(interval.days)) * 86_400 * 1_000_000
-                    + i128::from(micros);
-            numeric_scaled(seconds, 6)
+                years * 31_557_600 + months * 2_592_000 + i128::from(interval.days) * 86_400;
+            numeric_scaled(seconds * 1_000_000 + i128::from(micros), 6)
         }
         "quarter" => Ok(numeric_int(i64::from(interval.months / 3 + 1))),
         "century" => Ok(numeric_int(i64::from(interval.months / 1200))),
@@ -773,16 +1145,14 @@ fn timestamp_shift(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
         other => return Err(wrong_type("interval", other)),
     };
     let interval = scale_interval(interval, sign)?;
-    Ok(Datum::Timestamp(
-        timestamp
-            .add_interval(interval)
-            .map_err(|error| match error {
-                rusty_types::TypeError::OutOfRange(_) => {
-                    FuncError::InvalidArgument("timestamp out of range".into())
-                }
-                _ => FuncError::Overflow,
-            })?,
-    ))
+    Ok(Datum::Timestamp(timestamp.add_interval(interval).map_err(
+        |error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        },
+    )?))
 }
 
 /// Multiplies an interval's fields by an integer sign.
@@ -800,7 +1170,10 @@ fn scale_interval(interval: Interval, sign: i64) -> Result<Interval, FuncError> 
                 .ok_or(FuncError::Overflow)?,
         )
         .map_err(|_| FuncError::Overflow)?,
-        interval.micros.checked_mul(sign).ok_or(FuncError::Overflow)?,
+        interval
+            .micros
+            .checked_mul(sign)
+            .ok_or(FuncError::Overflow)?,
     ))
 }
 
@@ -1191,9 +1564,9 @@ fn timetz_from_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
 /// Maps a `TimeTz` construction error.
 fn timetz_error(error: rusty_types::TypeError) -> FuncError {
     match error {
-        rusty_types::TypeError::TimeZoneOutOfRange(message) => {
-            FuncError::TimeZoneOutOfRange(format!("time zone displacement out of range: \"{message}\""))
-        }
+        rusty_types::TypeError::TimeZoneOutOfRange(message) => FuncError::TimeZoneOutOfRange(
+            format!("time zone displacement out of range: \"{message}\""),
+        ),
         _ => FuncError::InvalidArgument(error.to_string()),
     }
 }
@@ -1256,9 +1629,7 @@ fn interval_add(args: &[Datum]) -> Result<Datum, FuncError> {
             if left.is_positive_infinity() == right.is_positive_infinity() {
                 return Ok(Datum::Interval(left));
             }
-            return Err(FuncError::InvalidArgument(
-                "interval out of range".into(),
-            ));
+            return Err(FuncError::InvalidArgument("interval out of range".into()));
         }
         let infinite = if left.is_finite() { right } else { left };
         let finite = if left.is_finite() { left } else { right };
@@ -1312,10 +1683,7 @@ fn interval_neg_value(interval: Interval) -> Result<Interval, FuncError> {
         });
     }
     Ok(Interval::new(
-        interval
-            .months
-            .checked_neg()
-            .ok_or(FuncError::Overflow)?,
+        interval.months.checked_neg().ok_or(FuncError::Overflow)?,
         interval.days.checked_neg().ok_or(FuncError::Overflow)?,
         interval.micros.checked_neg().ok_or(FuncError::Overflow)?,
     ))
@@ -1542,8 +1910,8 @@ fn timezone_text_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
     let zone = resolve_timezone(name)?;
     let offset = zone.utc_offset_at(current_epoch_seconds());
     let utc_micros = value.time().micros() - i64::from(value.offset_seconds()) * MICROS_PER_SECOND;
-    let local_micros = (utc_micros + i64::from(offset) * MICROS_PER_SECOND)
-        .rem_euclid(MICROS_PER_DAY);
+    let local_micros =
+        (utc_micros + i64::from(offset) * MICROS_PER_SECOND).rem_euclid(MICROS_PER_DAY);
     let time = Time::from_micros(local_micros).map_err(timetz_error)?;
     TimeTz::from_time(time, offset)
         .map(Datum::TimeTz)
@@ -1580,7 +1948,9 @@ fn timezone_text_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     let name = text_arg(args, 0)?;
     let timestamp = timestamp_arg(args, 1)?;
     if !timestamp.is_finite() {
-        return Ok(Datum::TimestampTz(TimestampTz::from_micros(timestamp.micros())));
+        return Ok(Datum::TimestampTz(TimestampTz::from_micros(
+            timestamp.micros(),
+        )));
     }
     let zone = resolve_timezone(name)?;
     timestamp

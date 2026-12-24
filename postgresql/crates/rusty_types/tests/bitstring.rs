@@ -83,12 +83,12 @@ fn bitwise_length_mismatch() {
 #[test]
 fn shifts_preserve_length() {
     let value = bits("1010");
-    assert_eq!(value.shift_left(1).to_string(), "0101");
-    assert_eq!(value.shift_right(1).to_string(), "0100");
-    assert_eq!(value.shift_left(-1).to_string(), "0100");
-    assert_eq!(value.shift_right(-1).to_string(), "0101");
-    assert_eq!((&value << 1).to_string(), "0101");
-    assert_eq!((&value >> 1).to_string(), "0100");
+    assert_eq!(value.shift_left(1).to_string(), "0100");
+    assert_eq!(value.shift_right(1).to_string(), "0101");
+    assert_eq!(value.shift_left(-1).to_string(), "0101");
+    assert_eq!(value.shift_right(-1).to_string(), "0100");
+    assert_eq!((&value << 1).to_string(), "0100");
+    assert_eq!((&value >> 1).to_string(), "0101");
 }
 
 #[test]

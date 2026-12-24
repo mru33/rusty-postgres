@@ -319,11 +319,46 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     register_family!(registry, OID_DATERANGE, OID_DATEMULTIRANGE, OID_DATE);
     register_family!(registry, OID_TSRANGE, OID_TSMULTIRANGE, OID_TIMESTAMP);
 
-    scalar(registry, "int4multirange", &[crate::registry::OID_ANY], OID_INT4MULTIRANGE, true, int4multirange_ctor)?;
-    scalar(registry, "int8multirange", &[crate::registry::OID_ANY], OID_INT8MULTIRANGE, true, int8multirange_ctor)?;
-    scalar(registry, "nummultirange", &[crate::registry::OID_ANY], OID_NUMMULTIRANGE, true, nummultirange_ctor)?;
-    scalar(registry, "datemultirange", &[crate::registry::OID_ANY], OID_DATEMULTIRANGE, true, datemultirange_ctor)?;
-    scalar(registry, "tsmultirange", &[crate::registry::OID_ANY], OID_TSMULTIRANGE, true, tsmultirange_ctor)?;
+    scalar(
+        registry,
+        "int4multirange",
+        &[crate::registry::OID_ANY],
+        OID_INT4MULTIRANGE,
+        true,
+        int4multirange_ctor,
+    )?;
+    scalar(
+        registry,
+        "int8multirange",
+        &[crate::registry::OID_ANY],
+        OID_INT8MULTIRANGE,
+        true,
+        int8multirange_ctor,
+    )?;
+    scalar(
+        registry,
+        "nummultirange",
+        &[crate::registry::OID_ANY],
+        OID_NUMMULTIRANGE,
+        true,
+        nummultirange_ctor,
+    )?;
+    scalar(
+        registry,
+        "datemultirange",
+        &[crate::registry::OID_ANY],
+        OID_DATEMULTIRANGE,
+        true,
+        datemultirange_ctor,
+    )?;
+    scalar(
+        registry,
+        "tsmultirange",
+        &[crate::registry::OID_ANY],
+        OID_TSMULTIRANGE,
+        true,
+        tsmultirange_ctor,
+    )?;
 
     registry.register_builtin(
         "range_agg",
@@ -915,11 +950,31 @@ fn upper_included<T: Ord>(range: &Range<T>) -> bool {
 fn range_lower(args: &[Datum]) -> Result<Datum, FuncError> {
     if let Some(Datum::Multirange(multirange)) = args.first() {
         return Ok(match &**multirange {
-            MultirangeDatum::Int4(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Int4(*value)),
-            MultirangeDatum::Int8(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Int8(*value)),
-            MultirangeDatum::Numeric(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
-            MultirangeDatum::Date(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Date(*value)),
-            MultirangeDatum::Timestamp(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Timestamp(*value)),
+            MultirangeDatum::Int4(r) => r
+                .ranges()
+                .first()
+                .and_then(lower_endpoint)
+                .map_or(Datum::Null, |value| Datum::Int4(*value)),
+            MultirangeDatum::Int8(r) => r
+                .ranges()
+                .first()
+                .and_then(lower_endpoint)
+                .map_or(Datum::Null, |value| Datum::Int8(*value)),
+            MultirangeDatum::Numeric(r) => r
+                .ranges()
+                .first()
+                .and_then(lower_endpoint)
+                .map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
+            MultirangeDatum::Date(r) => r
+                .ranges()
+                .first()
+                .and_then(lower_endpoint)
+                .map_or(Datum::Null, |value| Datum::Date(*value)),
+            MultirangeDatum::Timestamp(r) => r
+                .ranges()
+                .first()
+                .and_then(lower_endpoint)
+                .map_or(Datum::Null, |value| Datum::Timestamp(*value)),
         });
     }
     Ok(match range_arg(args, 0)? {
@@ -945,11 +1000,31 @@ fn range_lower(args: &[Datum]) -> Result<Datum, FuncError> {
 fn range_upper(args: &[Datum]) -> Result<Datum, FuncError> {
     if let Some(Datum::Multirange(multirange)) = args.first() {
         return Ok(match &**multirange {
-            MultirangeDatum::Int4(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Int4(*value)),
-            MultirangeDatum::Int8(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Int8(*value)),
-            MultirangeDatum::Numeric(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
-            MultirangeDatum::Date(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Date(*value)),
-            MultirangeDatum::Timestamp(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Timestamp(*value)),
+            MultirangeDatum::Int4(r) => r
+                .ranges()
+                .last()
+                .and_then(upper_endpoint)
+                .map_or(Datum::Null, |value| Datum::Int4(*value)),
+            MultirangeDatum::Int8(r) => r
+                .ranges()
+                .last()
+                .and_then(upper_endpoint)
+                .map_or(Datum::Null, |value| Datum::Int8(*value)),
+            MultirangeDatum::Numeric(r) => r
+                .ranges()
+                .last()
+                .and_then(upper_endpoint)
+                .map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
+            MultirangeDatum::Date(r) => r
+                .ranges()
+                .last()
+                .and_then(upper_endpoint)
+                .map_or(Datum::Null, |value| Datum::Date(*value)),
+            MultirangeDatum::Timestamp(r) => r
+                .ranges()
+                .last()
+                .and_then(upper_endpoint)
+                .map_or(Datum::Null, |value| Datum::Timestamp(*value)),
         });
     }
     Ok(match range_arg(args, 0)? {
@@ -1107,7 +1182,10 @@ fn range_element_mismatch(range: &RangeDatum, element: &Datum) -> FuncError {
 
 /// `element <@ range`.
 fn element_contained_range(args: &[Datum]) -> Result<Datum, FuncError> {
-    range_contains_element(&[args.get(1).cloned().unwrap_or(Datum::Null), args.first().cloned().unwrap_or(Datum::Null)])
+    range_contains_element(&[
+        args.get(1).cloned().unwrap_or(Datum::Null),
+        args.first().cloned().unwrap_or(Datum::Null),
+    ])
 }
 
 /// Checks whether a multirange contains a value datum.
@@ -1232,7 +1310,9 @@ fn nummultirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
             _ => return Err(FuncError::InvalidArgument("expected numrange".into())),
         }
     }
-    Ok(Datum::Multirange(Box::new(MultirangeDatum::Numeric(result))))
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Numeric(
+        result,
+    ))))
 }
 
 /// Builds a `datemultirange` from ranges.
@@ -1278,7 +1358,9 @@ fn tsmultirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
             _ => return Err(FuncError::InvalidArgument("expected tsrange".into())),
         }
     }
-    Ok(Datum::Multirange(Box::new(MultirangeDatum::Timestamp(result))))
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Timestamp(
+        result,
+    ))))
 }
 
 /// Flattens array arguments into individual range datums.

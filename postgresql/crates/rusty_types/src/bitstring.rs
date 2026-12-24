@@ -222,13 +222,7 @@ impl BitString {
         }
         let count = count as usize;
         let bits: Vec<bool> = (0..self.length)
-            .map(|index| {
-                if index < count {
-                    false
-                } else {
-                    self.bit(index - count).unwrap_or(false)
-                }
-            })
+            .map(|index| self.bit(index + count).unwrap_or(false))
             .collect();
         Self::from_bits(&bits)
     }
@@ -242,7 +236,13 @@ impl BitString {
         }
         let count = count as usize;
         let bits: Vec<bool> = (0..self.length)
-            .map(|index| self.bit(index + count).unwrap_or(false))
+            .map(|index| {
+                if index < count {
+                    false
+                } else {
+                    self.bit(index - count).unwrap_or(false)
+                }
+            })
             .collect();
         Self::from_bits(&bits)
     }

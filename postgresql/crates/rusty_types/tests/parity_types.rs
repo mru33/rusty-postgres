@@ -5,8 +5,8 @@ use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_CIDR, OID_DATE, OID_INET, OID_INTERVAL, OID_MACADDR, OID_MONEY, OID_NAME,
-    OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
-    OID_TIMETZ_ARRAY, OID_UUID, OID_VARBIT,
+    OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_UUID,
+    OID_VARBIT,
 };
 use rusty_types::typeio::TypeIo;
 
@@ -116,7 +116,10 @@ fn infinite_date_time_values() {
     assert_eq!(date, Date::INFINITY);
     assert!(!date.is_finite());
     assert_eq!(date.to_string(), "infinity");
-    assert_eq!("-infinity".parse::<Date>().unwrap().to_string(), "-infinity");
+    assert_eq!(
+        "-infinity".parse::<Date>().unwrap().to_string(),
+        "-infinity"
+    );
     assert_eq!(date.add_days(1).unwrap(), Date::INFINITY);
 
     let timestamp: Timestamp = "infinity".parse().unwrap();
@@ -126,7 +129,10 @@ fn infinite_date_time_values() {
         "-infinity".parse::<Timestamp>().unwrap().to_string(),
         "-infinity"
     );
-    assert_eq!(timestamp.add_interval(Interval::new(0, 1, 0)).unwrap(), timestamp);
+    assert_eq!(
+        timestamp.add_interval(Interval::new(0, 1, 0)).unwrap(),
+        timestamp
+    );
 
     let timestamptz: TimestampTz = "infinity".parse().unwrap();
     assert!(!timestamptz.is_finite());
@@ -139,7 +145,10 @@ fn infinite_date_time_values() {
     let interval: Interval = "infinity".parse().unwrap();
     assert!(!interval.is_finite());
     assert_eq!(interval.to_string(), "infinity");
-    assert_eq!("-infinity".parse::<Interval>().unwrap().to_string(), "-infinity");
+    assert_eq!(
+        "-infinity".parse::<Interval>().unwrap().to_string(),
+        "-infinity"
+    );
 
     assert_eq!(
         TypeIo::to_binary(&Datum::Date(Date::INFINITY)).unwrap(),

@@ -223,10 +223,9 @@ fn format(args: &[Datum]) -> Result<Datum, FuncError> {
         if !digits.is_empty() {
             if characters.peek() == Some(&'$') {
                 characters.next();
-                let position: usize =
-                    digits.parse().map_err(|_| {
-                        FuncError::InvalidArgument("invalid format() position".into())
-                    })?;
+                let position: usize = digits
+                    .parse()
+                    .map_err(|_| FuncError::InvalidArgument("invalid format() position".into()))?;
                 if position == 0 {
                     return Err(FuncError::InvalidArgument(
                         "format() position must be at least 1".into(),
@@ -277,9 +276,9 @@ fn format(args: &[Datum]) -> Result<Datum, FuncError> {
                 index
             }
         };
-        let value = values.get(index).ok_or_else(|| {
-            FuncError::InvalidArgument("too few arguments for format()".into())
-        })?;
+        let value = values
+            .get(index)
+            .ok_or_else(|| FuncError::InvalidArgument("too few arguments for format()".into()))?;
         let rendered = match specifier {
             's' => {
                 if value.is_null() {
@@ -632,12 +631,7 @@ impl Default for TemplateFields {
 }
 
 /// Reads between `min` and `max` digits from `input` at `position`.
-fn take_digits(
-    input: &str,
-    position: usize,
-    min: usize,
-    max: usize,
-) -> Option<(u32, usize)> {
+fn take_digits(input: &str, position: usize, min: usize, max: usize) -> Option<(u32, usize)> {
     let bytes = input.as_bytes();
     let mut end = position;
     while end < bytes.len() && end - position < max && bytes[end].is_ascii_digit() {
@@ -661,70 +655,77 @@ fn parse_template_fields(input: &str, pattern: &str) -> Result<TemplateFields, F
             pattern_pos += 2;
             continue;
         }
-        let token = ["YYYY", "Month", "HH24", "HH12", "DDD", "Mon", "YY", "MM", "DD", "HH", "MI", "SS", "MS", "US"]
-            .iter()
-            .copied()
-            .find(|token| rest.len() >= token.len() && rest[..token.len()].eq_ignore_ascii_case(token));
+        let token = [
+            "YYYY", "Month", "HH24", "HH12", "DDD", "Mon", "YY", "MM", "DD", "HH", "MI", "SS",
+            "MS", "US",
+        ]
+        .iter()
+        .copied()
+        .find(|token| rest.len() >= token.len() && rest[..token.len()].eq_ignore_ascii_case(token));
         if let Some(token) = token {
             let upper = token.to_ascii_uppercase();
             match upper.as_str() {
                 "YYYY" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 4, 4).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 4, 4)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.year = value as i32;
                     input_pos = next;
                 }
                 "YY" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 2, 2).ok_or_else(|| template_error(input, token))?;
-                    fields.year = if value < 70 { 2000 + value as i32 } else { 1900 + value as i32 };
+                    let (value, next) = take_digits(input, input_pos, 2, 2)
+                        .ok_or_else(|| template_error(input, token))?;
+                    fields.year = if value < 70 {
+                        2000 + value as i32
+                    } else {
+                        1900 + value as i32
+                    };
                     input_pos = next;
                 }
                 "MM" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 2)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.month = value;
                     input_pos = next;
                 }
                 "DD" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 2)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.day = value;
                     input_pos = next;
                 }
                 "DDD" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 3).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 3)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.day_of_year = Some(value);
                     input_pos = next;
                 }
                 "HH24" | "HH12" | "HH" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 2)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.hour = value;
                     input_pos = next;
                 }
                 "MI" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 2)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.minute = value;
                     input_pos = next;
                 }
                 "SS" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 2)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.second = value;
                     input_pos = next;
                 }
                 "MS" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 3).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 3)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.micro = value * 1_000;
                     input_pos = next;
                 }
                 "US" => {
-                    let (value, next) =
-                        take_digits(input, input_pos, 1, 6).ok_or_else(|| template_error(input, token))?;
+                    let (value, next) = take_digits(input, input_pos, 1, 6)
+                        .ok_or_else(|| template_error(input, token))?;
                     fields.micro = value;
                     input_pos = next;
                 }
@@ -749,13 +750,14 @@ fn parse_template_fields(input: &str, pattern: &str) -> Result<TemplateFields, F
                         .iter()
                         .position(|name| lowered.starts_with(&name.to_ascii_lowercase()))
                         .or_else(|| {
-                            MONTH_NAMES
-                                .iter()
-                                .position(|name| lowered.starts_with(&name[..3].to_ascii_lowercase()))
+                            MONTH_NAMES.iter().position(|name| {
+                                lowered.starts_with(&name[..3].to_ascii_lowercase())
+                            })
                         })
                         .ok_or_else(|| template_error(input, token))?;
                     fields.month = index as u32 + 1;
-                    let name_len = if lowered.starts_with(&MONTH_NAMES[index].to_ascii_lowercase()) {
+                    let name_len = if lowered.starts_with(&MONTH_NAMES[index].to_ascii_lowercase())
+                    {
                         MONTH_NAMES[index].len()
                     } else {
                         3
@@ -764,6 +766,7 @@ fn parse_template_fields(input: &str, pattern: &str) -> Result<TemplateFields, F
                 }
                 _ => {}
             }
+            pattern_pos += token.len();
         } else {
             let character = rest.chars().next().unwrap_or(' ');
             if input[input_pos..].starts_with(character) {
@@ -779,29 +782,23 @@ fn parse_template_fields(input: &str, pattern: &str) -> Result<TemplateFields, F
 
 /// Builds a template parse error.
 fn template_error(input: &str, token: &str) -> FuncError {
-    FuncError::InvalidDatetimeFormat(format!(
-        "invalid value for \"{token}\" in \"{input}\""
-    ))
+    FuncError::InvalidDatetimeFormat(format!("invalid value for \"{token}\" in \"{input}\""))
 }
 
 /// Converts parsed template fields into a calendar date.
 fn template_date(fields: &TemplateFields, input: &str) -> Result<Date, FuncError> {
     if let Some(day_of_year) = fields.day_of_year {
-        let jan1 = Date::from_ymd(fields.year, 1, 1)
-            .map_err(|_| date_out_of_range(input))?;
+        let jan1 = Date::from_ymd(fields.year, 1, 1).map_err(|_| date_out_of_range(input))?;
         return jan1
             .add_days(day_of_year as i32 - 1)
             .map_err(|_| date_out_of_range(input));
     }
-    Date::from_ymd(fields.year, fields.month, fields.day)
-        .map_err(|_| date_out_of_range(input))
+    Date::from_ymd(fields.year, fields.month, fields.day).map_err(|_| date_out_of_range(input))
 }
 
 /// Builds PostgreSQL's date/time field out-of-range error.
 fn date_out_of_range(input: &str) -> FuncError {
-    FuncError::DateTimeFieldOutOfRange(format!(
-        "date/time field value out of range: \"{input}\""
-    ))
+    FuncError::DateTimeFieldOutOfRange(format!("date/time field value out of range: \"{input}\""))
 }
 
 /// `to_date(text, template)`.

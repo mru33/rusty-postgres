@@ -1061,7 +1061,7 @@ fn extract_interval_fields() {
     );
     assert_eq!(
         call(&registry, "extract", &[text("epoch"), interval]).to_string(),
-        "36561906.789000"
+        "37015506.789000"
     );
 }
 

@@ -91,8 +91,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         (">", "network_gt", inet_gt),
         (">=", "network_ge", inet_ge),
     ] {
-        scalar(registry, symbol, &[OID_INET, OID_INET], OID_BOOL, true, function)?;
-        scalar(registry, name, &[OID_INET, OID_INET], OID_BOOL, true, function)?;
+        scalar(
+            registry,
+            symbol,
+            &[OID_INET, OID_INET],
+            OID_BOOL,
+            true,
+            function,
+        )?;
+        scalar(
+            registry,
+            name,
+            &[OID_INET, OID_INET],
+            OID_BOOL,
+            true,
+            function,
+        )?;
     }
     scalar(
         registry,
@@ -127,8 +141,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         (">>=", "network_supeq", inet_contains),
         ("&&", "network_overlap", inet_overlaps),
     ] {
-        scalar(registry, symbol, &[OID_INET, OID_INET], OID_BOOL, true, function)?;
-        scalar(registry, name, &[OID_INET, OID_INET], OID_BOOL, true, function)?;
+        scalar(
+            registry,
+            symbol,
+            &[OID_INET, OID_INET],
+            OID_BOOL,
+            true,
+            function,
+        )?;
+        scalar(
+            registry,
+            name,
+            &[OID_INET, OID_INET],
+            OID_BOOL,
+            true,
+            function,
+        )?;
     }
 
     // cidr uses the inet operators through an implicit cast, but keep explicit
@@ -149,16 +177,23 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     }
 
     // inet bitwise and arithmetic operators.
-    scalar(registry, "&", &[OID_INET, OID_INET], OID_INET, true, inet_and)?;
-    scalar(registry, "|", &[OID_INET, OID_INET], OID_INET, true, inet_or)?;
     scalar(
         registry,
-        "~",
-        &[OID_INET],
+        "&",
+        &[OID_INET, OID_INET],
         OID_INET,
         true,
-        inet_not,
+        inet_and,
     )?;
+    scalar(
+        registry,
+        "|",
+        &[OID_INET, OID_INET],
+        OID_INET,
+        true,
+        inet_or,
+    )?;
+    scalar(registry, "~", &[OID_INET], OID_INET, true, inet_not)?;
     scalar(
         registry,
         "inetand",
@@ -633,7 +668,11 @@ fn common_prefix_bits(left: IpAddr, right: IpAddr) -> Option<u8> {
     match (left, right) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             let diff = u32::from(a) ^ u32::from(b);
-            Some(if diff == 0 { 32 } else { diff.leading_zeros() as u8 })
+            Some(if diff == 0 {
+                32
+            } else {
+                diff.leading_zeros() as u8
+            })
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
             let diff = u128::from(a) ^ u128::from(b);
@@ -665,12 +704,10 @@ fn inet_merge(args: &[Datum]) -> Result<Datum, FuncError> {
 fn inet_same_family(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = inet_arg(args, 0)?;
     let right = inet_arg(args, 1)?;
-    Ok(Datum::Bool(
-        matches!(
-            (left.address(), right.address()),
-            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-        ),
-    ))
+    Ok(Datum::Bool(matches!(
+        (left.address(), right.address()),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    )))
 }
 
 /// `family(inet)`.
@@ -862,10 +899,9 @@ fn address_binary(
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             IpAddr::V4(Ipv4Addr::from(operation(u32::from(a), u32::from(b))))
         }
-        (IpAddr::V6(a), IpAddr::V6(b)) => IpAddr::V6(Ipv6Addr::from(operation6(
-            u128::from(a),
-            u128::from(b),
-        ))),
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            IpAddr::V6(Ipv6Addr::from(operation6(u128::from(a), u128::from(b))))
+        }
         _ => {
             return Err(FuncError::InvalidArgument(
                 "cannot perform operation on addresses of different families".into(),
@@ -880,14 +916,24 @@ fn address_binary(
 
 /// `inet & inet`.
 fn inet_and(args: &[Datum]) -> Result<Datum, FuncError> {
-    address_binary(inet_arg(args, 0)?, inet_arg(args, 1)?, |a, b| a & b, |a, b| a & b)
-        .map(Datum::Inet)
+    address_binary(
+        inet_arg(args, 0)?,
+        inet_arg(args, 1)?,
+        |a, b| a & b,
+        |a, b| a & b,
+    )
+    .map(Datum::Inet)
 }
 
 /// `inet | inet`.
 fn inet_or(args: &[Datum]) -> Result<Datum, FuncError> {
-    address_binary(inet_arg(args, 0)?, inet_arg(args, 1)?, |a, b| a | b, |a, b| a | b)
-        .map(Datum::Inet)
+    address_binary(
+        inet_arg(args, 0)?,
+        inet_arg(args, 1)?,
+        |a, b| a | b,
+        |a, b| a | b,
+    )
+    .map(Datum::Inet)
 }
 
 /// `~ inet`.
@@ -927,8 +973,7 @@ fn shift_inet(value: Inet, delta: i64) -> Result<Inet, FuncError> {
 
 /// `inet + bigint`.
 fn inet_add(args: &[Datum]) -> Result<Datum, FuncError> {
-    shift_inet(inet_arg(args, 0)?, int8_arg(args, 1)?)
-        .map(Datum::Inet)
+    shift_inet(inet_arg(args, 0)?, int8_arg(args, 1)?).map(Datum::Inet)
 }
 
 /// `bigint + inet`.
@@ -985,10 +1030,7 @@ fn macaddr_arg(args: &[Datum], index: usize) -> Result<rusty_types::network::Mac
 }
 
 /// Extracts a `macaddr8` argument.
-fn macaddr8_arg(
-    args: &[Datum],
-    index: usize,
-) -> Result<rusty_types::network::MacAddr8, FuncError> {
+fn macaddr8_arg(args: &[Datum], index: usize) -> Result<rusty_types::network::MacAddr8, FuncError> {
     match args.get(index) {
         Some(Datum::MacAddr8(value)) => Ok(*value),
         other => Err(wrong_type("macaddr8", other)),
@@ -1036,7 +1078,9 @@ fn macaddr_and(args: &[Datum]) -> Result<Datum, FuncError> {
         left[4] & right[4],
         left[5] & right[5],
     ];
-    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(bytes)))
+    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(
+        bytes,
+    )))
 }
 
 /// `macaddr | macaddr`.
@@ -1053,7 +1097,9 @@ fn macaddr_or(args: &[Datum]) -> Result<Datum, FuncError> {
         left[4] | right[4],
         left[5] | right[5],
     ];
-    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(bytes)))
+    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(
+        bytes,
+    )))
 }
 
 /// `~ macaddr`.
@@ -1063,7 +1109,9 @@ fn macaddr_not(args: &[Datum]) -> Result<Datum, FuncError> {
     let bytes = [
         !bytes[0], !bytes[1], !bytes[2], !bytes[3], !bytes[4], !bytes[5],
     ];
-    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(bytes)))
+    Ok(Datum::MacAddr(rusty_types::network::MacAddr::from_bytes(
+        bytes,
+    )))
 }
 
 /// `trunc(macaddr)`.
@@ -1160,7 +1208,11 @@ fn macaddr8_text(args: &[Datum]) -> Result<Datum, FuncError> {
     };
     text.parse::<rusty_types::network::MacAddr8>()
         .map(Datum::MacAddr8)
-        .map_err(|_| FuncError::InvalidTextRepresentation(format!("invalid input syntax for type macaddr8: {text:?}")))
+        .map_err(|_| {
+            FuncError::InvalidTextRepresentation(format!(
+                "invalid input syntax for type macaddr8: {text:?}"
+            ))
+        })
 }
 
 /// `macaddr8(macaddr)`.

@@ -43,10 +43,10 @@ use crate::oid::{
     OID_MACADDR8, OID_MONEY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_OIDVECTOR,
     OID_PATH, OID_PG_LSN, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC,
-    OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY,
-    OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE,
-    OID_TSQUERY, OID_TSRANGE, OID_TSRANGE_ARRAY, OID_TSVECTOR, OID_UUID, OID_UUID_ARRAY,
-    OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
+    OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY,
+    OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TIMETZ,
+    OID_TIMETZ_ARRAY, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSRANGE_ARRAY, OID_TSVECTOR,
+    OID_UUID, OID_UUID_ARRAY, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
 };
 use crate::range::{
     DateRange, Int4Range, Int8Range, Multirange, MultirangeDatum, NumericRange, Range, RangeDatum,
@@ -589,9 +589,7 @@ impl TypeIo {
             (OID_TEXT | OID_VARCHAR | OID_BPCHAR, Datum::Text(value)) => {
                 Ok(value.as_bytes().to_vec())
             }
-            (OID_NAME, Datum::Text(value)) => {
-                Ok(truncate_name(value).into_bytes())
-            }
+            (OID_NAME, Datum::Text(value)) => Ok(truncate_name(value).into_bytes()),
             (OID_CHAR, Datum::Text(value)) => {
                 let byte = value.bytes().next().unwrap_or(0);
                 Ok(vec![byte])
@@ -1349,7 +1347,9 @@ fn convert_text_error(oid: u32, text: &str, error: TypeError) -> TypeIoError {
             ),
         },
         OID_INET | OID_CIDR | OID_MACADDR | OID_MACADDR8 => match error {
-            TypeError::InvalidInput(message) if oid == OID_CIDR && message.contains("host bits") => {
+            TypeError::InvalidInput(message)
+                if oid == OID_CIDR && message.contains("host bits") =>
+            {
                 TypeIoError::invalid_input(format!("invalid cidr value: {text:?}"))
             }
             _ => TypeIoError::invalid_input(format!(
@@ -1482,6 +1482,17 @@ fn type_label(oid: u32) -> &'static str {
         OID_POLYGON => "polygon",
         OID_LINE => "line",
         OID_CIRCLE => "circle",
+        OID_MONEY => "money",
+        OID_MACADDR8 => "macaddr8",
+        OID_BIT => "bit",
+        OID_VARBIT => "bit varying",
+        OID_NAME => "name",
+        OID_CHAR => "\"char\"",
+        OID_PG_LSN => "pg_lsn",
+        OID_TSVECTOR => "tsvector",
+        OID_TSQUERY => "tsquery",
+        OID_JSONPATH => "jsonpath",
+        OID_XML => "xml",
         _ => "unknown",
     }
 }

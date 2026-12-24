@@ -654,7 +654,11 @@ fn array_fill_builds_arrays() {
         int_array(&[7, 7])
     );
     assert_eq!(
-        call(&registry, "array_fill", &[Datum::Int4(7), int_array(&[2, 2])]),
+        call(
+            &registry,
+            "array_fill",
+            &[Datum::Int4(7), int_array(&[2, 2])]
+        ),
         Datum::Array(vec![int_array(&[7, 7]), int_array(&[7, 7])])
     );
 }

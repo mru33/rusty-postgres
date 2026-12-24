@@ -1,8 +1,8 @@
 //! Explicit casts between the core [`Datum`] types.
 
 use rusty_types::TypeError;
-use rusty_types::catalog::{PgLsn, Xid8};
 use rusty_types::bitstring::BitString;
+use rusty_types::catalog::{PgLsn, Xid8};
 use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::money::Money;
@@ -11,9 +11,8 @@ use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
     OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MACADDR8, OID_MONEY,
-    OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XID8,
-    OID_XML,
+    OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -395,10 +394,12 @@ fn to_timetz(value: &Datum) -> Result<Datum, FuncError> {
     let timetz = match value {
         Datum::TimeTz(timetz) => *timetz,
         Datum::Time(time) => TimeTz::from_time(*time, 0).map_err(map_timetz_error)?,
-        Datum::Timestamp(timestamp) => TimeTz::from_time(timestamp.time(), 0)
-            .map_err(map_timetz_error)?,
-        Datum::TimestampTz(timestamp) => TimeTz::from_time(timestamp.as_timestamp().time(), 0)
-            .map_err(map_timetz_error)?,
+        Datum::Timestamp(timestamp) => {
+            TimeTz::from_time(timestamp.time(), 0).map_err(map_timetz_error)?
+        }
+        Datum::TimestampTz(timestamp) => {
+            TimeTz::from_time(timestamp.as_timestamp().time(), 0).map_err(map_timetz_error)?
+        }
         Datum::Text(text) => text
             .parse::<TimeTz>()
             .map_err(|error| map_type_error(error, "time with time zone", text))?,
@@ -587,12 +588,8 @@ fn to_bit(value: &Datum, target: u32) -> Result<Datum, FuncError> {
         Datum::Int2(value) => {
             BitString::from_i32(i32::from(*value), 16).map_err(|_| FuncError::Overflow)?
         }
-        Datum::Int4(value) => {
-            BitString::from_i32(*value, 32).map_err(|_| FuncError::Overflow)?
-        }
-        Datum::Int8(value) => {
-            BitString::from_i64(*value, 64).map_err(|_| FuncError::Overflow)?
-        }
+        Datum::Int4(value) => BitString::from_i32(*value, 32).map_err(|_| FuncError::Overflow)?,
+        Datum::Int8(value) => BitString::from_i64(*value, 64).map_err(|_| FuncError::Overflow)?,
         other => return Err(undefined_cast(other, target)),
     };
     if target == OID_BIT {
