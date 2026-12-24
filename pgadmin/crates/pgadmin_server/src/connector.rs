@@ -352,6 +352,7 @@ fn map_client_error(error: ClientError) -> Error {
             message,
             detail,
             hint,
+            ..
         } => {
             let mut text = format!("{severity} {code}: {message}");
             if let Some(detail) = detail {
