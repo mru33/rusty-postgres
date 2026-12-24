@@ -127,6 +127,7 @@ mod oid_names;
 mod pattern;
 mod range;
 mod registry;
+mod session;
 mod size;
 mod text;
 mod textsearch;

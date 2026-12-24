@@ -23,6 +23,7 @@ use crate::network;
 use crate::pattern;
 use crate::range;
 use crate::registry::Registry;
+use crate::session;
 use crate::size;
 use crate::text;
 use crate::textsearch;
@@ -55,6 +56,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     geometry::register(registry)?;
     hooks::register(registry)?;
     misc::register(registry)?;
+    session::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
     Ok(())
