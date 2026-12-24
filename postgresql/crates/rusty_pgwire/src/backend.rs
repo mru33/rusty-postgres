@@ -549,6 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn negotiate_protocol_version_golden() {
+        let message = negotiate_protocol_version(crate::PROTOCOL_VERSION_3_0, &["_pq_.foo", "_pq_.bar"]);
+        let mut expected = Vec::new();
+        expected.push(b'v');
+        expected.extend_from_slice(&30i32.to_be_bytes());
+        expected.extend_from_slice(&crate::PROTOCOL_VERSION_3_0.to_be_bytes());
+        expected.extend_from_slice(&2i32.to_be_bytes());
+        expected.extend_from_slice(b"_pq_.foo\0");
+        expected.extend_from_slice(b"_pq_.bar\0");
+        assert_eq!(message, expected);
+    }
+
+    #[test]
     fn row_description_and_data_row_golden() {
         let field = FieldDescription {
             name: "id".to_owned(),

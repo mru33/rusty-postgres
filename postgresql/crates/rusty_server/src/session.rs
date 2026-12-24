@@ -32,11 +32,12 @@ use std::time::{Duration, Instant};
 use rusty_tls::{ServerConfig, TlsAcceptor};
 
 use rusty_pgwire::{
-    CopyFormat, FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
-    TransactionStatus, authentication_ok, backend_key_data, bind_complete, close_complete,
-    command_complete, copy_in_response, copy_out_response, data_row, empty_query_response,
-    error_response, no_data, parameter_description, parameter_status, parse_complete,
-    portal_suspended, read_frontend_message, read_startup, ready_for_query, row_description,
+    CopyFormat, FieldDescription, FrontendMessage, PROTOCOL_VERSION_3_0, PgWireError,
+    StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
+    bind_complete, close_complete, command_complete, copy_in_response, copy_out_response, data_row,
+    empty_query_response, error_response, negotiate_protocol_version, no_data,
+    parameter_description, parameter_status, parse_complete, portal_suspended,
+    read_frontend_message, read_startup, ready_for_query, row_description,
 };
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
@@ -318,9 +319,21 @@ fn startup_phase(
     loop {
         match read_startup(&mut transport) {
             Ok(StartupRequest::Startup {
+                protocol_version,
                 parameters,
-                ..
             }) => {
+                if (protocol_version >> 16) == 3 && (protocol_version & 0xffff) > 0 {
+                    let unrecognized: Vec<&str> = parameters
+                        .iter()
+                        .filter(|(key, _)| key.starts_with("_pq_."))
+                        .map(|(key, _)| key.as_str())
+                        .collect();
+                    transport.write_all(&negotiate_protocol_version(
+                        PROTOCOL_VERSION_3_0,
+                        &unrecognized,
+                    ))?;
+                    transport.flush()?;
+                }
                 return Ok(Some((transport, parameters, tls)));
             }
             Ok(StartupRequest::Ssl) => {
