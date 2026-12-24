@@ -96,6 +96,33 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(version),
     )?;
+    registry.register_builtin(
+        "current_setting",
+        &[OID_TEXT],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(current_setting),
+    )?;
+    registry.register_builtin(
+        "current_setting",
+        &[OID_TEXT, OID_BOOL],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(current_setting),
+    )?;
+    registry.register_builtin(
+        "set_config",
+        &[OID_TEXT, OID_TEXT, OID_BOOL],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(set_config),
+    )?;
     Ok(())
 }
 
@@ -163,4 +190,73 @@ fn version(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text(
         "PostgreSQL 16.0 (Rusty PostgreSQL) on unknown, compiled by rustc".to_owned(),
     ))
+}
+
+/// `current_setting(name [, missing_ok])`: returns a configuration value.
+fn current_setting(args: &[Datum]) -> Result<Datum, FuncError> {
+    let name = text_arg(args, 0)?;
+    let missing_ok = match args.get(1) {
+        None => false,
+        Some(Datum::Bool(value)) => *value,
+        Some(other) => return Err(wrong_type("boolean", Some(other))),
+    };
+    match setting_value(name) {
+        Some(value) => Ok(Datum::Text(value)),
+        None if missing_ok => Ok(Datum::Null),
+        None => Err(FuncError::InvalidArgument(format!(
+            "unrecognized configuration parameter \"{}\"",
+            name
+        ))),
+    }
+}
+
+/// `set_config(name, value, is_local)`: minimal stub that echoes the value.
+fn set_config(args: &[Datum]) -> Result<Datum, FuncError> {
+    let _name = text_arg(args, 0)?;
+    let value = text_arg(args, 1)?;
+    let _is_local = bool_arg(args, 2)?;
+    // Minimal stub: accept the request and return the requested value.
+    Ok(Datum::Text(value.to_owned()))
+}
+
+fn setting_value(name: &str) -> Option<String> {
+    match name.to_ascii_lowercase().as_str() {
+        "server_version" => Some("16.0".to_owned()),
+        "server_version_num" => Some("160000".to_owned()),
+        "search_path" => Some("\"$user\", public".to_owned()),
+        "server_encoding" => Some("UTF8".to_owned()),
+        "client_encoding" => Some("UTF8".to_owned()),
+        "timezone" | "time zone" => Some("UTC".to_owned()),
+        "datestyle" | "date style" => Some("ISO, MDY".to_owned()),
+        "integer_datetimes" => Some("on".to_owned()),
+        "standard_conforming_strings" => Some("on".to_owned()),
+        "application_name" => Some(String::new()),
+        "is_superuser" => Some("on".to_owned()),
+        "session_authorization" => Some("postgres".to_owned()),
+        _ => None,
+    }
+}
+
+fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
+    match args.get(index) {
+        Some(Datum::Text(value)) => Ok(value),
+        other => Err(wrong_type("text", other)),
+    }
+}
+
+fn bool_arg(args: &[Datum], index: usize) -> Result<bool, FuncError> {
+    match args.get(index) {
+        Some(Datum::Bool(value)) => Ok(*value),
+        other => Err(wrong_type("boolean", other)),
+    }
+}
+
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => FuncError::InvalidArgument(format!(
+            "expected {expected}, got {}",
+            value.type_name()
+        )),
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
 }
