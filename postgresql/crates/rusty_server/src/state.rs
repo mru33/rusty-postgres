@@ -3,6 +3,7 @@
 use rusty_pgwire::TransactionStatus;
 
 use crate::guc::GucMap;
+use crate::stats::{StatsHandle, StatsShared};
 
 /// Everything a session carries between statements.
 #[derive(Clone, Debug)]
@@ -19,6 +20,8 @@ pub struct SessionState {
     pub backend_pid: i32,
     /// Secret key advertised in `BackendKeyData`.
     pub secret_key: i32,
+    /// Server statistics, present when the session belongs to a server.
+    stats: Option<StatsHandle>,
 }
 
 impl SessionState {
@@ -38,7 +41,19 @@ impl SessionState {
             database,
             backend_pid,
             secret_key,
+            stats: None,
         }
+    }
+
+    /// Attaches the server's shared statistics.
+    pub(crate) fn with_stats(mut self, stats: StatsHandle) -> Self {
+        self.stats = Some(stats);
+        self
+    }
+
+    /// Returns the server's shared statistics, if attached.
+    pub(crate) fn stats(&self) -> Option<&StatsShared> {
+        self.stats.as_deref()
     }
 
     /// Whether the session is inside a failed transaction block.

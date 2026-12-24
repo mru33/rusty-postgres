@@ -378,6 +378,16 @@ fn as_numeric(datum: &Datum) -> Option<Numeric> {
     }
 }
 
+/// Interprets a datum as an object OID.
+fn as_oid(datum: &Datum) -> Option<u32> {
+    match datum {
+        Datum::Oid(value) => Some(*value),
+        Datum::Int4(value) => u32::try_from(*value).ok(),
+        Datum::Int8(value) => u32::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
 fn arithmetic(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbError> {
     if left.datum.is_null() || right.datum.is_null() {
         let type_oid = if left.datum.is_null() {
@@ -532,6 +542,15 @@ fn numeric_compare(a: &Numeric, b: &Numeric) -> Result<Ordering, DbError> {
 }
 
 fn eval_function(state: &SessionState, name: &str, args: &[Value]) -> Result<Value, DbError> {
+    let started = std::time::Instant::now();
+    let result = eval_function_inner(state, name, args);
+    if let Some(stats) = state.stats() {
+        stats.record_function(name, started.elapsed());
+    }
+    result
+}
+
+fn eval_function_inner(state: &SessionState, name: &str, args: &[Value]) -> Result<Value, DbError> {
     match name {
         "version" => {
             expect_arg_count(name, args, 0)?;
@@ -556,6 +575,42 @@ fn eval_function(state: &SessionState, name: &str, args: &[Value]) -> Result<Val
         "pg_backend_pid" => {
             expect_arg_count(name, args, 0)?;
             Ok(Value::from_datum(Datum::Int4(state.backend_pid)))
+        }
+        "pg_postmaster_start_time" => {
+            expect_arg_count(name, args, 0)?;
+            let started = state
+                .stats()
+                .map_or_else(std::time::SystemTime::now, |stats| stats.started());
+            let micros = started
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_micros() as i128)
+                - 946_684_800_i128 * 1_000_000;
+            let micros = i64::try_from(micros).unwrap_or(0);
+            Ok(Value::from_datum(Datum::TimestampTz(
+                rusty_types::datetime::TimestampTz::from_micros(micros),
+            )))
+        }
+        "pg_stat_reset" => {
+            expect_arg_count(name, args, 0)?;
+            if let Some(stats) = state.stats() {
+                stats.reset();
+            }
+            Ok(Value {
+                datum: Datum::Null,
+                type_oid: oid::OID_VOID,
+            })
+        }
+        "pg_stat_reset_single_table_counters" => {
+            expect_arg_count(name, args, 1)?;
+            if let Some(stats) = state.stats()
+                && let Some(oid_value) = as_oid(&args[0].datum)
+            {
+                stats.reset_table(oid_value);
+            }
+            Ok(Value {
+                datum: Datum::Null,
+                type_oid: oid::OID_VOID,
+            })
         }
         "current_setting" => {
             if args.is_empty() || args.len() > 2 {

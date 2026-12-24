@@ -9,9 +9,9 @@ use rusty_types::network::{Cidr, Inet, MacAddr};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
-    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NUMERIC, OID_OID,
-    OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR,
-    OID_UUID, OID_XID8, OID_XML,
+    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC,
+    OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY,
+    OID_TSVECTOR, OID_UUID, OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -52,6 +52,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
     }
     match target_oid {
         OID_TEXT => to_text(value),
+        OID_NAME => to_name(value),
         OID_OID => to_oid(value),
         OID_BOOL => to_bool(value),
         OID_INT2 => to_integer(value, OID_INT2, i128::from(i16::MIN), i128::from(i16::MAX)),
@@ -110,6 +111,21 @@ fn to_bool(value: &Datum) -> Result<Datum, FuncError> {
             .ok_or_else(|| invalid_text("boolean", text)),
         other => Err(undefined_cast(other, OID_BOOL)),
     }
+}
+
+/// Renders a value as `name` (a text-like type truncated to 63 bytes at a
+/// character boundary, as PostgreSQL stores it).
+fn to_name(value: &Datum) -> Result<Datum, FuncError> {
+    let text = match value {
+        Datum::Text(text) => text.clone(),
+        other => other.to_string(),
+    };
+    // A name holds at most 63 bytes; truncate on a character boundary.
+    let mut end = text.len().min(63);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(Datum::Text(text[..end].to_owned()))
 }
 
 /// Parses or converts a value to `oid` (an unsigned 32-bit object identifier).

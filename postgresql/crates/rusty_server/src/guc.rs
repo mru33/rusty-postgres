@@ -186,6 +186,20 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         description: "Which statements are logged.",
     },
     GucDef {
+        name: "log_min_duration_statement",
+        default_value: "-1",
+        kind: GucKind::Integer,
+        context: GucContext::Superuser,
+        description: "Log statements that run at least this many milliseconds (-1 disables).",
+    },
+    GucDef {
+        name: "log_error_verbosity",
+        default_value: "default",
+        kind: GucKind::Enum(&["terse", "default", "verbose"]),
+        context: GucContext::Superuser,
+        description: "How much detail logged error messages carry.",
+    },
+    GucDef {
         name: "log_min_messages",
         default_value: "warning",
         kind: GucKind::Enum(&[

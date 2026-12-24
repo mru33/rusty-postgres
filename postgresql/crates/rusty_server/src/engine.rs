@@ -79,6 +79,7 @@ use rusty_wal::{WalConfig, WalWriter};
 
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, sqlstate};
+use crate::stats::{self, StatsHandle};
 
 /// Catalog metadata file for user relations, stored in `global/`.
 const RELATIONS_FILE: &str = "relations.catalog";
@@ -191,6 +192,7 @@ enum Request {
     Open {
         data_dir: PathBuf,
         transactions: Arc<SharedTransactions>,
+        stats: StatsHandle,
         reply: SyncSender<Result<(), DbError>>,
     },
     Commit {
@@ -241,6 +243,7 @@ enum Request {
 
 struct EngineInner {
     data_dir: PathBuf,
+    stats: StatsHandle,
     catalog: Catalog,
     transactions: Arc<SharedTransactions>,
     relations: BTreeMap<u32, TableStorage>,
@@ -267,6 +270,7 @@ impl Engine {
     fn open_inner(
         data_dir: PathBuf,
         transactions: Arc<SharedTransactions>,
+        stats: StatsHandle,
     ) -> Result<EngineInner, DbError> {
         for directory in ["base", "global", "pg_wal", "pg_xact"] {
             let path = data_dir.join(directory);
@@ -315,6 +319,8 @@ impl Engine {
             }
         };
         add_system_aliases(&mut catalog)?;
+        stats::install(&mut catalog).map_err(catalog_error)?;
+        register_catalog(&stats, &catalog);
 
         let relations_path = data_dir.join("global").join(RELATIONS_FILE);
         let (stored, stored_indexes) = read_relations_file(&relations_path)?;
@@ -449,6 +455,7 @@ impl Engine {
 
         let mut inner = EngineInner {
             data_dir,
+            stats,
             catalog,
             transactions,
             relations,
@@ -476,6 +483,7 @@ impl Engine {
     pub(crate) fn open(
         data_dir: PathBuf,
         transactions: Arc<SharedTransactions>,
+        stats: StatsHandle,
     ) -> Result<Self, DbError> {
         let (request_tx, request_rx) = std::sync::mpsc::channel();
         thread::spawn(move || engine_loop(request_rx));
@@ -486,6 +494,7 @@ impl Engine {
         engine.send(Request::Open {
             data_dir,
             transactions,
+            stats,
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| engine_gone())??;
@@ -691,9 +700,10 @@ fn engine_loop(requests: Receiver<Request>) {
             Request::Open {
                 data_dir,
                 transactions,
+                stats,
                 reply,
             } => {
-                let result = match Engine::open_inner(data_dir, transactions) {
+                let result = match Engine::open_inner(data_dir, transactions, stats) {
                     Ok(opened) => {
                         inner = Some(opened);
                         Ok(())
@@ -943,6 +953,8 @@ impl IndexStorage {
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
     data_dir: PathBuf,
+    stats: StatsHandle,
+    backend_pid: i32,
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     clog: Clog,
@@ -990,15 +1002,27 @@ impl HeapStore {
         column_count: usize,
         batch_size: usize,
     ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
+        if let Some(relation) = stats::builtin_relation(oid.value()) {
+            let rows = self.stats.rows_for(relation.kind);
+            return Ok(rows.into_iter().map(|row| (row, 0)).collect());
+        }
         match method {
             AccessMethod::Heap => {
-                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
-                let TableStorage::Heap(table) = table else {
-                    return Err(wrong_storage());
+                let (tuples, blocks) = {
+                    let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Heap(table) = table else {
+                        return Err(wrong_storage());
+                    };
+                    let blocks = u64::from(table.nblocks());
+                    let tuples = table
+                        .scan(&self.snapshot, &self.clog, self.xid)
+                        .map_err(heap_error)?;
+                    (tuples, blocks)
                 };
-                let tuples = table
-                    .scan(&self.snapshot, &self.clog, self.xid)
-                    .map_err(heap_error)?;
+                self.stats
+                    .record_table_scan(oid.value(), tuples.len() as u64, blocks.max(1));
+                self.stats
+                    .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
                 Ok(tuples
                     .into_iter()
                     .map(|tuple| (tuple.values, encode_heap_tid(tuple.tid)))
@@ -1020,6 +1044,13 @@ impl HeapStore {
                         rows.push((row, encode_row_id(id)));
                     }
                 }
+                self.stats.record_table_scan(
+                    oid.value(),
+                    rows.len() as u64,
+                    rows.len().div_ceil(1024) as u64,
+                );
+                self.stats
+                    .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
                 Ok(rows)
             }
         }
@@ -1054,6 +1085,9 @@ impl HeapStore {
         self.index_add(oid, row, raw_tid, xid)?;
         self.inserted += 1;
         self.dirty.insert(oid.value());
+        self.stats.record_modification(oid.value(), 1, 0, 0);
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
         Ok(())
     }
 
@@ -1103,6 +1137,9 @@ impl HeapStore {
         self.index_add(oid, &new, new_tid, xid)?;
         self.updated += 1;
         self.dirty.insert(oid.value());
+        self.stats.record_modification(oid.value(), 0, 1, 0);
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
         Ok(())
     }
 
@@ -1135,6 +1172,9 @@ impl HeapStore {
         self.index_remove(oid, row, raw_tid)?;
         self.deleted += 1;
         self.dirty.insert(oid.value());
+        self.stats.record_modification(oid.value(), 0, 0, 1);
+        self.stats
+            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
         Ok(())
     }
 
@@ -1422,6 +1462,7 @@ impl IndexProvider for ServerIndexProvider {
             .get(&self.oid.value())
             .ok_or_else(|| ExecError::Plan(format!("index {} is not open", self.oid.value())))?;
         let registry = Registry::bootstrap();
+        let table_oid = index.entry.relation.value();
         let mut tids = Vec::new();
         for row in &index.rows {
             if row.xmin != store.xid && snapshot.xid_in_progress(row.xmin) {
@@ -1434,6 +1475,12 @@ impl IndexProvider for ServerIndexProvider {
                 tids.push(ExecTid::new(row.tid));
             }
         }
+        store
+            .stats
+            .record_index_scan(self.oid.value(), table_oid, tids.len() as u64);
+        store
+            .stats
+            .acquire_relation_lock(store.backend_pid, table_oid, "AccessShareLock");
         Ok(tids)
     }
 
@@ -1590,6 +1637,13 @@ impl EngineInner {
             &context.user,
             &context.database,
         );
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == "40P01")
+        {
+            self.stats.record_deadlock();
+        }
 
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
@@ -1823,6 +1877,7 @@ impl EngineInner {
     }
 
     fn commit(&mut self, context: &TxnContext) -> Result<(), DbError> {
+        self.stats.release_locks(context.backend_pid);
         if let Some(xid) = context.xid {
             if context.isolation.uses_ssi() {
                 let outcome = {
@@ -1852,6 +1907,7 @@ impl EngineInner {
     }
 
     fn abort(&mut self, context: &TxnContext) -> Result<(), DbError> {
+        self.stats.release_locks(context.backend_pid);
         if let Some(xid) = context.xid {
             self.transactions
                 .ssi
@@ -3528,6 +3584,18 @@ impl EngineInner {
             storage.insert(key, tid, xmin)?;
         }
         self.indexes.insert(index_oid.value(), storage);
+        let schema_name = self
+            .catalog
+            .namespace_by_oid(namespace)
+            .map_or_else(|_| "public".to_owned(), |entry| entry.name.clone());
+        self.stats.register_relation(
+            index_oid.value(),
+            &name,
+            &schema_name,
+            true,
+            false,
+            Some(relation_oid.value()),
+        );
         self.persist_relations()?;
         self.write_index_rows(
             index_oid,
@@ -4194,9 +4262,11 @@ impl EngineInner {
             .collect();
         for index_oid in &index_oids {
             self.indexes.remove(index_oid);
+            self.stats.unregister_relation(*index_oid);
             let _ = fs::remove_file(index_path(&self.data_dir, *index_oid));
             self.remove_index_rows(Oid::new(*index_oid), snapshot, xid, command_id)?;
         }
+        self.stats.unregister_relation(oid.value());
         self.remove_relation_rows(oid, snapshot, xid, command_id)?;
         if let Some(storage) = self.relations.remove(&oid.value()) {
             match storage {
@@ -4248,6 +4318,7 @@ impl EngineInner {
                     match oid {
                         Some(oid) => {
                             self.indexes.remove(&oid);
+                            self.stats.unregister_relation(oid);
                             let _ = fs::remove_file(index_path(&self.data_dir, oid));
                             self.remove_index_rows(Oid::new(oid), snapshot, xid, command_id)?;
                             dropped.insert(oid);
@@ -4564,8 +4635,15 @@ impl EngineInner {
         session_id: i32,
     ) -> Result<QueryResult, DbError> {
         let plan = self.plan(statement, session_id)?;
-        let (batches, _) =
-            self.execute_plan(&plan, snapshot, xid, CommandId::FIRST, batch_size, None)?;
+        let (batches, _) = self.execute_plan(
+            &plan,
+            snapshot,
+            xid,
+            CommandId::FIRST,
+            batch_size,
+            None,
+            session_id,
+        )?;
         let fields = plan
             .schema()
             .iter()
@@ -4637,6 +4715,7 @@ impl EngineInner {
             command_id,
             batch_size,
             Some(relation_oid),
+            session_id,
         )?;
         let tag = match &plan {
             Plan::Insert(_) => format!("INSERT 0 {}", counts.inserted),
@@ -4661,12 +4740,15 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         sink_oid: Option<Oid>,
+        backend_pid: i32,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
         let store = Rc::new(RefCell::new(HeapStore {
             data_dir: self.data_dir.clone(),
+            stats: std::sync::Arc::clone(&self.stats),
+            backend_pid,
             relations,
             indexes,
             clog,
@@ -6051,6 +6133,43 @@ fn add_system_aliases(catalog: &mut Catalog) -> Result<(), DbError> {
             .map_err(catalog_error)?;
     }
     Ok(())
+}
+
+/// Copies the catalog's databases, roles, relations and indexes into the
+/// statistics directory so the `pg_stat_*` relations can render names.
+fn register_catalog(stats: &StatsHandle, catalog: &Catalog) {
+    for database in catalog.databases() {
+        stats.register_database(database.oid.value(), &database.name);
+    }
+    for role in catalog.roles() {
+        stats.register_role(role.oid.value(), &role.name);
+    }
+    for relation in catalog.relations() {
+        let schema = catalog
+            .namespace_by_oid(relation.namespace)
+            .map_or("pg_catalog", |namespace| namespace.name.as_str());
+        stats.register_relation(
+            relation.oid.value(),
+            &relation.name,
+            schema,
+            false,
+            relation.is_system(),
+            None,
+        );
+    }
+    for index in catalog.indexes() {
+        let schema = catalog
+            .namespace_by_oid(index.namespace)
+            .map_or("pg_catalog", |namespace| namespace.name.as_str());
+        stats.register_relation(
+            index.oid.value(),
+            &index.name,
+            schema,
+            true,
+            true,
+            Some(index.relation.value()),
+        );
+    }
 }
 
 /// Returns the value of a compatibility column that has no stored data.

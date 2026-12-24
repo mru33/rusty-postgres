@@ -49,6 +49,7 @@ use crate::error::{DbError, sqlstate};
 use crate::guc::{GucError, GucMap, GucSource};
 use crate::server::ServerState;
 use crate::state::SessionState;
+use crate::stats::{StatsHandle, fingerprint};
 
 /// Where a connection came from.
 #[derive(Clone, Debug)]
@@ -173,7 +174,27 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     let _ = gucs.set("session_authorization", &user, GucSource::Startup);
 
     let (backend_pid, secret_key) = shared.next_backend_key();
-    let state = SessionState::new(gucs, user, database, backend_pid, secret_key);
+    let stats = shared.stats().clone();
+    let state =
+        SessionState::new(gucs, user, database, backend_pid, secret_key).with_stats(stats.clone());
+    let client_port = info
+        .peer
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<i32>().ok())
+        .unwrap_or(-1);
+    stats.session_connected(
+        backend_pid,
+        &state.database,
+        &state.user,
+        state.gucs.get("application_name").unwrap_or(""),
+        info.address,
+        client_port,
+        tls,
+    );
+    let _activity = ActivityGuard {
+        stats: stats.clone(),
+        pid: backend_pid,
+    };
 
     if state.gucs.get("log_connections") == Some("on") {
         eprintln!(
@@ -203,6 +224,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     let cancel = transactions.register_backend(backend_pid);
     let mut session = Session {
         engine: shared.engine(),
+        stats,
         txn: TxnContext {
             isolation,
             backend_pid,
@@ -502,10 +524,23 @@ struct CopyInState {
     data: Vec<u8>,
 }
 
+/// Removes a session from `pg_stat_activity` when the connection ends.
+struct ActivityGuard {
+    stats: StatsHandle,
+    pid: i32,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.stats.session_disconnected(self.pid);
+    }
+}
+
 /// The state of one connection after startup.
 struct Session {
     state: SessionState,
     engine: Option<Arc<Engine>>,
+    stats: StatsHandle,
     txn: TxnContext,
     transactions: Arc<SharedTransactions>,
     cancel: Arc<AtomicBool>,
@@ -691,7 +726,7 @@ impl Session {
                     }
                 }
             }
-            match self.execute_statement(&statement) {
+            match self.execute_instrumented(&statement, sql) {
                 Ok(result) => encode_result(out, &result, true),
                 Err(error) => {
                     self.report_error(out, &error);
@@ -700,6 +735,84 @@ impl Session {
             }
         }
         out.extend(ready_for_query(self.state.tx_status));
+    }
+
+    /// Runs one statement, recording its timing, rows and activity.
+    fn execute_instrumented(
+        &mut self,
+        statement: &Statement,
+        sql: &str,
+    ) -> Result<QueryResult, DbError> {
+        let span = statement.span();
+        let query = sql
+            .get(span.start..span.end)
+            .unwrap_or(sql)
+            .trim()
+            .to_owned();
+        let pid = self.state.backend_pid;
+        let xid = self.txn.xid.map(|xid| xid.as_u32());
+        self.stats.statement_started(pid, &query, xid);
+        let failed_before = self.state.failed();
+        let start = Instant::now();
+        let result = self.execute_statement(statement);
+        let elapsed = start.elapsed();
+        let success = result.is_ok();
+        let rows = result.as_ref().map_or(0, |result| result.rows.len() as u64);
+        let database_oid = self.stats.database_oid(&self.state.database);
+        let in_transaction = matches!(
+            self.state.tx_status,
+            TransactionStatus::InTransaction | TransactionStatus::FailedTransaction
+        );
+        let transaction_end = matches!(statement, Statement::Transaction(_));
+        self.stats.record_statement(
+            database_oid,
+            &fingerprint(&query),
+            &query,
+            elapsed,
+            rows,
+            success,
+            in_transaction || transaction_end,
+        );
+        if let Statement::Transaction(transaction) = statement {
+            use rusty_sql::ast::TransactionKind;
+            match transaction.kind {
+                TransactionKind::Commit => {
+                    self.stats
+                        .record_transaction(database_oid, success && !failed_before);
+                }
+                TransactionKind::Rollback => {
+                    self.stats.record_transaction(database_oid, false);
+                }
+                _ => {}
+            }
+        }
+        self.log_duration(&query, elapsed, success);
+        self.stats
+            .statement_finished(pid, in_transaction, !success, &query, xid);
+        result
+    }
+
+    /// Logs a statement that exceeded `log_min_duration_statement`.
+    fn log_duration(&self, query: &str, elapsed: std::time::Duration, success: bool) {
+        let threshold = self
+            .state
+            .gucs
+            .get("log_min_duration_statement")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(-1);
+        if threshold < 0 {
+            return;
+        }
+        let millis = elapsed.as_secs_f64() * 1_000.0;
+        if millis < threshold as f64 {
+            return;
+        }
+        let display: String = query.chars().take(200).collect();
+        eprintln!(
+            "[rusty_server] pid {} duration: {millis:.3} ms statement: {display}{}",
+            self.state.backend_pid,
+            if success { "" } else { " (failed)" }
+        );
     }
 
     // -- COPY ---------------------------------------------------------------
@@ -1378,13 +1491,36 @@ impl Session {
     }
 
     fn report_error(&mut self, out: &mut Vec<u8>, error: &DbError) {
-        eprintln!(
-            "[rusty_server] pid {} {}: {} ({})",
-            self.state.backend_pid,
-            error.severity.as_str(),
-            error.message,
-            error.code
-        );
+        let verbosity = self
+            .state
+            .gucs
+            .get("log_error_verbosity")
+            .unwrap_or("default");
+        match verbosity {
+            "terse" => eprintln!(
+                "[rusty_server] pid {} {}: {}",
+                self.state.backend_pid,
+                error.severity.as_str(),
+                error.message
+            ),
+            "verbose" => eprintln!(
+                "[rusty_server] pid {} {}: {} ({}) detail={:?} hint={:?} position={:?}",
+                self.state.backend_pid,
+                error.severity.as_str(),
+                error.message,
+                error.code,
+                error.detail,
+                error.hint,
+                error.position
+            ),
+            _ => eprintln!(
+                "[rusty_server] pid {} {}: {} ({})",
+                self.state.backend_pid,
+                error.severity.as_str(),
+                error.message,
+                error.code
+            ),
+        }
         out.extend(error_response(&error.to_fields()));
         self.state.mark_failed();
     }
@@ -1395,7 +1531,39 @@ impl Session {
     }
 
     fn log_statement(&self, sql: &str) {
-        if self.state.gucs.get("log_statement") != Some("all") {
+        let level = self.state.gucs.get("log_statement").unwrap_or("none");
+        let first = sql
+            .trim_start()
+            .split(|character: char| character.is_whitespace() || character == '(')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ddl = matches!(
+            first.as_str(),
+            "create"
+                | "alter"
+                | "drop"
+                | "truncate"
+                | "comment"
+                | "grant"
+                | "revoke"
+                | "reindex"
+                | "vacuum"
+                | "analyze"
+                | "cluster"
+                | "refresh"
+        );
+        let modification = matches!(
+            first.as_str(),
+            "insert" | "update" | "delete" | "merge" | "copy" | "call" | "do"
+        );
+        let log = match level {
+            "all" => true,
+            "ddl" => ddl,
+            "mod" => ddl || modification,
+            _ => false,
+        };
+        if !log {
             return;
         }
         let display: String = sql.trim().chars().take(200).collect();

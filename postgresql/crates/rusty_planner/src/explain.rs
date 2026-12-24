@@ -107,6 +107,12 @@ fn render(plan: &Plan, depth: usize, out: &mut String) {
     }
 }
 
+/// Returns a node's PostgreSQL label and its detail lines (`Filter:`, ...).
+#[must_use]
+pub fn describe_node(plan: &Plan) -> (String, Vec<String>) {
+    (node_label(plan), node_details(plan))
+}
+
 fn node_label(plan: &Plan) -> String {
     match plan {
         Plan::SeqScan(node) => {

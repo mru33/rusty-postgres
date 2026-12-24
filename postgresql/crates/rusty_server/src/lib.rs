@@ -131,6 +131,7 @@ pub mod guc;
 pub mod server;
 mod session;
 pub mod state;
+mod stats;
 pub mod version;
 
 pub use config::{CliAction, CliError, Config, USAGE, parse_args};

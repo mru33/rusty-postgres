@@ -48,6 +48,18 @@ pub struct NodeMetrics {
     pub time: Duration,
     /// Peak bytes accounted by the node's memory context.
     pub memory_peak: usize,
+    /// Shared buffer blocks found in cache.
+    pub shared_hit: u64,
+    /// Shared buffer blocks read from storage.
+    pub shared_read: u64,
+    /// Shared buffer blocks dirtied.
+    pub shared_dirtied: u64,
+    /// Shared buffer blocks written.
+    pub shared_written: u64,
+    /// Temporary blocks read.
+    pub temp_read: u64,
+    /// Temporary blocks written.
+    pub temp_written: u64,
 }
 
 /// The analyzed result of one executed plan.

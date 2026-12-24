@@ -7,7 +7,9 @@
 //! the serial scan in the same order and a downstream `Sort` stays
 //! deterministic.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -189,6 +191,10 @@ struct ScanNode {
     schema: Vec<PlanColumn>,
     cursor: Box<dyn TableCursor>,
     filter: Option<CompiledExpr>,
+    /// Metric entry of this node, when metrics are collected.
+    metric: Option<Rc<RefCell<crate::metrics::NodeMetrics>>>,
+    /// Whether the first batch from the cursor has not been charged yet.
+    first_batch: bool,
 }
 
 impl ExecNode for ScanNode {
@@ -200,6 +206,19 @@ impl ExecNode for ScanNode {
         loop {
             match self.cursor.next_batch() {
                 Ok(Some(batch)) => {
+                    if let Some(metric) = &self.metric {
+                        let blocks = u64::try_from(batch.len())
+                            .unwrap_or(u64::MAX)
+                            .div_ceil(64)
+                            .max(1);
+                        let mut metric = metric.borrow_mut();
+                        if self.first_batch {
+                            metric.shared_read = metric.shared_read.saturating_add(blocks);
+                            self.first_batch = false;
+                        } else {
+                            metric.shared_hit = metric.shared_hit.saturating_add(blocks);
+                        }
+                    }
                     let filtered = match &self.filter {
                         None => batch,
                         Some(filter) => match filter.eval(&batch) {
@@ -246,5 +265,7 @@ pub(crate) fn compile(compiler: &Compiler, node: &SeqScan) -> Result<Box<dyn Exe
         schema: node.schema.clone(),
         cursor,
         filter,
+        metric: compiler.current_metric(),
+        first_batch: true,
     }))
 }
