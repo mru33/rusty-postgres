@@ -1,6 +1,6 @@
 //! HMAC keyed-hash message authentication (RFC 2104).
 
-use crate::{Sha1, Sha256, Sha384, Sha512};
+use crate::{Sha1, Sha256, Sha384, Sha512, zeroize};
 
 /// Generic HMAC over a hash function with the given block and output sizes.
 fn hmac<const BLOCK: usize, const OUT: usize>(
@@ -10,8 +10,9 @@ fn hmac<const BLOCK: usize, const OUT: usize>(
 ) -> [u8; OUT] {
     let mut padded_key = [0u8; BLOCK];
     if key.len() > BLOCK {
-        let hashed = hash(key);
+        let mut hashed = hash(key);
         padded_key[..hashed.len()].copy_from_slice(&hashed);
+        zeroize(&mut hashed);
     } else {
         padded_key[..key.len()].copy_from_slice(key);
     }
@@ -19,15 +20,20 @@ fn hmac<const BLOCK: usize, const OUT: usize>(
     let mut inner = Vec::with_capacity(BLOCK + data.len());
     inner.extend(padded_key.iter().map(|b| b ^ 0x36));
     inner.extend_from_slice(data);
-    let inner_hash = hash(&inner);
+    let mut inner_hash = hash(&inner);
+    zeroize(&mut inner);
 
     let mut outer = Vec::with_capacity(BLOCK + inner_hash.len());
     outer.extend(padded_key.iter().map(|b| b ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
+    zeroize(&mut inner_hash);
 
-    let result = hash(&outer);
+    let mut result = hash(&outer);
+    zeroize(&mut outer);
+    zeroize(&mut padded_key);
     let mut out = [0u8; OUT];
     out.copy_from_slice(&result);
+    zeroize(&mut result);
     out
 }
 

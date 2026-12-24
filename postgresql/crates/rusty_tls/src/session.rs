@@ -1,14 +1,17 @@
 //! Resumption sessions and the cache used by clients and servers.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Mutex;
+
+use rusty_crypto::zeroize;
 
 /// A resumable TLS session.
 ///
 /// Clients store sessions under the server name; servers store them under the
 /// opaque ticket. The PSK is derived from the resumption master secret and
 /// the ticket nonce, so both sides compute the same value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     /// The opaque ticket sent to the client.
     pub ticket: Vec<u8>,
@@ -22,6 +25,29 @@ pub struct Session {
     pub ticket_lifetime: u32,
     /// Maximum amount of 0-RTT data, zero when early data is not allowed.
     pub max_early_data: u32,
+    /// Channel-binding data for the server certificate of the original
+    /// connection, preserved across resumption.
+    pub channel_binding: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("ticket", &self.ticket)
+            .field("psk", &"<redacted>")
+            .field("cipher_suite", &self.cipher_suite)
+            .field("alpn_protocol", &self.alpn_protocol)
+            .field("ticket_lifetime", &self.ticket_lifetime)
+            .field("max_early_data", &self.max_early_data)
+            .field("channel_binding", &self.channel_binding)
+            .finish()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        zeroize(&mut self.psk);
+    }
 }
 
 /// Storage for resumption sessions.
@@ -92,6 +118,7 @@ mod tests {
             alpn_protocol: Some("postgresql".into()),
             ticket_lifetime: 86_400,
             max_early_data: 0,
+            channel_binding: Some(vec![ticket; 32]),
         }
     }
 
@@ -112,5 +139,14 @@ mod tests {
     fn memory_cache_misses_unknown_keys() {
         let cache = MemorySessionCache::new();
         assert!(cache.get(b"absent").is_none());
+    }
+
+    #[test]
+    fn debug_redacts_the_psk() {
+        let mut value = session(7);
+        value.psk = vec![0xab; 32];
+        let rendered = format!("{value:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("171, 171"));
     }
 }

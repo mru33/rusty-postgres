@@ -51,6 +51,10 @@ pub(crate) struct ServerState {
     ssl: bool,
     /// Identity presented during a TLS handshake.
     tls_identity: ServerIdentity,
+    /// CA bundle for optional client certificate validation.
+    tls_client_ca: Option<Vec<u8>>,
+    /// `tls-server-end-point` data for the server certificate.
+    tls_channel_binding: Option<Vec<u8>>,
     /// Set when the server should stop accepting connections.
     shutdown: Arc<AtomicBool>,
     /// Base for the `BackendKeyData` process id.
@@ -62,6 +66,7 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         shutdown: Arc<AtomicBool>,
@@ -70,6 +75,8 @@ impl ServerState {
         auth: AuthConfig,
         ssl: bool,
         tls_identity: ServerIdentity,
+        tls_client_ca: Option<Vec<u8>>,
+        tls_channel_binding: Option<Vec<u8>>,
         stats: StatsHandle,
     ) -> Self {
         Self {
@@ -79,6 +86,8 @@ impl ServerState {
             auth,
             ssl,
             tls_identity,
+            tls_client_ca,
+            tls_channel_binding,
             shutdown,
             base_pid: (std::process::id() as i32) & 0x3fff_ffff,
             next_backend: AtomicI32::new(0),
@@ -114,6 +123,17 @@ impl ServerState {
     /// Returns the identity to present during a TLS handshake.
     pub(crate) fn tls_identity(&self) -> ServerIdentity {
         self.tls_identity.clone()
+    }
+
+    /// Returns the CA bundle used to verify client certificates, if any.
+    pub(crate) fn tls_client_ca(&self) -> Option<&[u8]> {
+        self.tls_client_ca.as_deref()
+    }
+
+    /// Returns the `tls-server-end-point` channel-binding data, if a
+    /// certificate is configured.
+    pub(crate) fn tls_channel_binding(&self) -> Option<&[u8]> {
+        self.tls_channel_binding.as_deref()
     }
 
     /// Whether a shutdown was requested.
@@ -271,9 +291,17 @@ impl Server {
             None => None,
         };
 
-        let ssl = config.gucs().get("ssl") == Some("on");
+        let requested_ssl = config.gucs().get("ssl") == Some("on");
+        let tls13_enabled = tls13_protocol_enabled(&config)?;
+        let ssl = requested_ssl && tls13_enabled;
+        if requested_ssl && !tls13_enabled {
+            eprintln!(
+                "[rusty_server] ssl is on but ssl_min_protocol_version/ssl_max_protocol_version \
+                 excludes TLSv1.3; SSLRequest will be declined"
+            );
+        }
         let auth = load_auth_config(&config)?;
-        let tls_identity = load_tls_identity(&config)?;
+        let tls = load_tls_config(&config, ssl)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(ServerState::new(
             config,
@@ -282,7 +310,9 @@ impl Server {
             transactions,
             auth,
             ssl,
-            tls_identity,
+            tls.identity,
+            tls.client_ca,
+            tls.channel_binding,
             stats,
         ));
         let mut threads = Vec::new();
@@ -364,24 +394,136 @@ fn load_auth_config(config: &Config) -> io::Result<AuthConfig> {
     Ok(AuthConfig { rules, credentials })
 }
 
-/// Loads the TLS identity from `ssl_cert_file`/`ssl_key_file`.
-fn load_tls_identity(config: &Config) -> io::Result<ServerIdentity> {
+/// TLS material loaded at server startup.
+struct TlsMaterial {
+    identity: ServerIdentity,
+    client_ca: Option<Vec<u8>>,
+    channel_binding: Option<Vec<u8>>,
+}
+
+/// Maps a PostgreSQL `ssl_*_protocol_version` spelling to an ordinal.
+fn protocol_version_rank(value: &str) -> Option<u8> {
+    match value {
+        "TLSv1" => Some(1),
+        "TLSv1.1" => Some(2),
+        "TLSv1.2" => Some(3),
+        "TLSv1.3" => Some(4),
+        _ => None,
+    }
+}
+
+/// Checks that the configured TLS version range is valid and contains
+/// TLSv1.3, the only protocol version implemented.
+fn tls13_protocol_enabled(config: &Config) -> io::Result<bool> {
+    let minimum_text = config
+        .gucs()
+        .get("ssl_min_protocol_version")
+        .unwrap_or("TLSv1.2");
+    let maximum_text = config.gucs().get("ssl_max_protocol_version").unwrap_or("");
+    let minimum = protocol_version_rank(minimum_text).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid ssl_min_protocol_version {minimum_text:?}"),
+        )
+    })?;
+    let maximum = if maximum_text.is_empty() {
+        4
+    } else {
+        protocol_version_rank(maximum_text).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid ssl_max_protocol_version {maximum_text:?}"),
+            )
+        })?
+    };
+    if maximum < minimum {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ssl_max_protocol_version ({maximum_text}) is lower than ssl_min_protocol_version ({minimum_text})"
+            ),
+        ));
+    }
+    Ok(minimum <= 4 && maximum >= 4)
+}
+
+/// Resolves a TLS file setting relative to the data directory.
+fn resolve_tls_path(config: &Config, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else if let Some(directory) = config.data_dir() {
+        directory.join(path)
+    } else {
+        path
+    }
+}
+
+/// Loads the TLS identity and optional client CA bundle.
+fn load_tls_config(config: &Config, ssl: bool) -> io::Result<TlsMaterial> {
+    if !ssl {
+        return Ok(TlsMaterial {
+            identity: ServerIdentity::Anonymous(AnonymousIdentity),
+            client_ca: None,
+            channel_binding: None,
+        });
+    }
     let certificate = config.gucs().get("ssl_cert_file").unwrap_or("");
     let key = config.gucs().get("ssl_key_file").unwrap_or("");
-    match (certificate.is_empty(), key.is_empty()) {
-        (true, true) => Ok(ServerIdentity::Anonymous(AnonymousIdentity)),
-        (false, false) => {
-            let certificate_pem = std::fs::read_to_string(certificate)?;
-            let key_pem = std::fs::read_to_string(key)?;
-            CertificateKey::from_pem(&certificate_pem, &key_pem)
-                .map(ServerIdentity::Certificate)
-                .map_err(io::Error::other)
-        }
-        _ => Err(io::Error::new(
+    if certificate.is_empty() || key.is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ssl_cert_file and ssl_key_file must be set together",
-        )),
+            "ssl_cert_file and ssl_key_file must be set when ssl is on",
+        ));
     }
+    let certificate_path = resolve_tls_path(config, certificate);
+    let key_path = resolve_tls_path(config, key);
+    let certificate_pem = std::fs::read_to_string(&certificate_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not read ssl_cert_file {}: {error}",
+                certificate_path.display()
+            ),
+        )
+    })?;
+    let key_pem = std::fs::read_to_string(&key_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not read ssl_key_file {}: {error}",
+                key_path.display()
+            ),
+        )
+    })?;
+    let identity = CertificateKey::from_pem(&certificate_pem, &key_pem)
+        .map(ServerIdentity::Certificate)
+        .map_err(io::Error::other)?;
+    let channel_binding = match &identity {
+        ServerIdentity::Certificate(material) => material
+            .certificate_chain
+            .first()
+            .map(|leaf| rusty_crypto::tls_server_end_point(leaf).map_err(io::Error::other))
+            .transpose()?,
+        ServerIdentity::Anonymous(_) => None,
+    };
+    let ca_name = config.gucs().get("ssl_ca_file").unwrap_or("");
+    let client_ca = if ca_name.is_empty() {
+        None
+    } else {
+        let ca_path = resolve_tls_path(config, ca_name);
+        Some(std::fs::read(&ca_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not read ssl_ca_file {}: {error}", ca_path.display()),
+            )
+        })?)
+    };
+    Ok(TlsMaterial {
+        identity,
+        client_ca,
+        channel_binding,
+    })
 }
 
 /// Parses one `listen_addresses` entry.

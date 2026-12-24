@@ -172,6 +172,13 @@ impl Transport {
             }
         }
     }
+
+    fn channel_binding_data(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(stream) => stream.channel_binding_data().map(<[u8]>::to_vec),
+        }
+    }
 }
 
 impl Read for Transport {
@@ -269,6 +276,8 @@ impl Client {
     /// # TLS modes
     ///
     /// - [`SslMode::Disable`] never sends `SSLRequest`.
+    /// - [`SslMode::Allow`] tries plaintext first and retries with TLS when the
+    ///   server refuses the plaintext connection.
     /// - [`SslMode::Prefer`] asks for TLS and continues in plaintext when the
     ///   server answers `'N'`.
     /// - [`SslMode::Require`] fails when the server answers `'N'`.
@@ -291,12 +300,25 @@ impl Client {
         {
             options.password = Some(password);
         }
-        let target = Target::from_options(&options);
+        match options.sslmode {
+            SslMode::Allow => match Self::connect_with_mode(&options, SslMode::Disable) {
+                Ok(client) => Ok(client),
+                Err(error) if should_retry_with_ssl(&error) => {
+                    Self::connect_with_mode(&options, SslMode::Require)
+                }
+                Err(error) => Err(error),
+            },
+            mode => Self::connect_with_mode(&options, mode),
+        }
+    }
+
+    fn connect_with_mode(options: &ClientOptions, mode: SslMode) -> Result<Self, ClientError> {
+        let target = Target::from_options(options);
         let connection = target.connect()?;
         if options.connect_timeout.is_some() {
             connection.set_timeout(options.connect_timeout)?;
         }
-        let stream = negotiate_tls(connection, &options)?;
+        let stream = negotiate_tls(connection, options, mode)?;
 
         let mut client = Self {
             stream,
@@ -316,7 +338,7 @@ impl Client {
             pending_sync: false,
         };
 
-        let startup = client.startup(&options);
+        let startup = client.startup(options);
         // The connect timeout only covers connection and startup, like libpq.
         let cleared = client.stream.set_timeout(None);
         startup?;
@@ -360,17 +382,26 @@ impl Client {
                         self.send_bytes(&encode_password(&payload))?;
                     }
                     Authentication::Sasl(mechanisms) => {
-                        if !mechanisms.iter().any(|name| name == scram::MECHANISM) {
+                        let binding = self.stream.channel_binding_data();
+                        let use_plus = binding.is_some()
+                            && mechanisms.iter().any(|name| name == scram::MECHANISM_PLUS);
+                        if !use_plus && !mechanisms.iter().any(|name| name == scram::MECHANISM) {
                             return Err(ClientError::Unsupported(format!(
-                                "no supported SASL mechanism in {mechanisms:?}; \
-                                 SCRAM-SHA-256-PLUS channel binding is not implemented"
+                                "no supported SASL mechanism in {mechanisms:?}"
                             )));
                         }
                         let password = required_password(options)?;
-                        let scram = ScramClient::new(password);
+                        let (mechanism, scram) = if use_plus {
+                            (
+                                scram::MECHANISM_PLUS,
+                                ScramClient::new_with_channel_binding(password, binding.as_deref()),
+                            )
+                        } else {
+                            (scram::MECHANISM, ScramClient::new(password))
+                        };
                         let first = scram.client_first();
                         self.send_bytes(&protocol::sasl_initial_response(
-                            scram::MECHANISM,
+                            mechanism,
                             first.as_bytes(),
                         ))?;
                         auth_state = AuthState::Scram(scram);
@@ -2061,12 +2092,30 @@ impl Client {
     }
 }
 
-/// Negotiates TLS according to `sslmode`, returning the transport to use.
+/// Whether an `sslmode=allow` plaintext attempt failed because the server
+/// requires SSL.
+fn should_retry_with_ssl(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Db {
+            code,
+            message,
+            ..
+        } if code == "28000"
+            && (message.contains("no pg_hba.conf entry")
+                || message.contains("no encryption")
+                || message.contains("requires SSL"))
+    )
+}
+
+/// Negotiates TLS according to the effective mode, returning the transport to
+/// use.
 fn negotiate_tls(
     mut connection: Connection,
     options: &ClientOptions,
+    mode: SslMode,
 ) -> Result<Transport, ClientError> {
-    if options.sslmode == SslMode::Disable {
+    if mode == SslMode::Disable {
         return Ok(Transport::Plain(connection));
     }
 
@@ -2081,7 +2130,7 @@ fn negotiate_tls(
 
     match answer[0] {
         b'N' => {
-            if options.sslmode == SslMode::Prefer {
+            if matches!(mode, SslMode::Prefer | SslMode::Allow) {
                 Ok(Transport::Plain(connection))
             } else {
                 Err(ClientError::Unsupported(format!(
@@ -2091,7 +2140,7 @@ fn negotiate_tls(
             }
         }
         b'S' => {
-            if matches!(options.sslmode, SslMode::VerifyCa | SslMode::VerifyFull)
+            if matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull)
                 && options.sslrootcert.is_none()
             {
                 return Err(ClientError::Tls(format!(
@@ -2100,15 +2149,17 @@ fn negotiate_tls(
                 )));
             }
             let ca = load_ca_bundle(options)?;
-            // The material is validated here; the connector has no client
-            // authentication parameter to send it with.
-            let _identity = load_client_identity(options)?;
+            let identity = load_client_identity(options)?;
             let server_name = tls_server_name(options);
-            // libpq checks the host name only for verify-full (and require
-            // degrades to verify-ca when a root certificate is present).
+            // libpq checks the host name only for verify-full; require and
+            // prefer verify the chain when a root certificate is present and
+            // otherwise encrypt without authenticating the server.
             let config = ClientConfig {
                 ca: ca.as_deref(),
-                verify_hostname: options.sslmode == SslMode::VerifyFull,
+                client_identity: identity.as_ref(),
+                verify_hostname: mode == SslMode::VerifyFull,
+                allow_unverified_certificate: ca.is_none()
+                    && !matches!(mode, SslMode::VerifyCa | SslMode::VerifyFull),
                 ..ClientConfig::default()
             };
             let stream = TlsConnector::connect_with_config(connection, &server_name, &config)?;
@@ -2123,6 +2174,7 @@ fn negotiate_tls(
 fn sslmode_name(mode: SslMode) -> &'static str {
     match mode {
         SslMode::Disable => "disable",
+        SslMode::Allow => "allow",
         SslMode::Prefer => "prefer",
         SslMode::Require => "require",
         SslMode::VerifyCa => "verify-ca",

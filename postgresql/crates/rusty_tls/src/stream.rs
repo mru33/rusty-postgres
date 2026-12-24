@@ -189,6 +189,13 @@ pub struct ClientConfig<'a> {
     /// requested server name. Set this to false to validate the chain only
     /// (`sslmode=verify-ca`); the name is still sent as SNI.
     pub verify_hostname: bool,
+    /// Whether to accept a server certificate without a CA bundle.
+    ///
+    /// This is the encryption-only behavior of `sslmode=require` and
+    /// `sslmode=prefer` when no root certificate is configured. The handshake
+    /// still verifies the CertificateVerify signature with the certificate's
+    /// public key, but the certificate is not chained to a trust anchor.
+    pub allow_unverified_certificate: bool,
     /// Whether to offer `psk_dhe_ke` or `psk_ke` when resuming.
     pub psk_mode: PskMode,
     /// Whether the first ClientHello carries an X25519 key share. Sending no
@@ -206,6 +213,7 @@ impl Default for ClientConfig<'_> {
             session_cache: None,
             crl: None,
             verify_hostname: true,
+            allow_unverified_certificate: false,
             psk_mode: PskMode::PskDheKe,
             send_initial_key_share: true,
             provider: default_provider(),
@@ -320,6 +328,7 @@ pub struct TlsStream<S> {
     alpn_protocol: Option<String>,
     cipher_suite: u16,
     server_name: Option<String>,
+    channel_binding_data: Option<Vec<u8>>,
     session_cache: Option<Arc<dyn SessionCache>>,
     resumption_master_secret: Option<Vec<u8>>,
     resumed: bool,
@@ -343,6 +352,7 @@ impl<S> TlsStream<S> {
             alpn_protocol: None,
             cipher_suite: default_provider().cipher_suite(),
             server_name: None,
+            channel_binding_data: None,
             session_cache: None,
             resumption_master_secret: None,
             resumed: false,
@@ -379,6 +389,11 @@ impl<S> TlsStream<S> {
         self.alpn_protocol.as_deref()
     }
 
+    /// The SNI server name: offered by the client, or received by the server.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
+    }
+
     /// The negotiated cipher suite code point.
     pub fn cipher_suite(&self) -> u16 {
         self.cipher_suite
@@ -397,6 +412,12 @@ impl<S> TlsStream<S> {
     /// Certificate policy OIDs accepted during peer certificate validation.
     pub fn peer_policies(&self) -> &[String] {
         &self.peer_policies
+    }
+
+    /// Channel-binding data (`tls-server-end-point`, RFC 5929) for the
+    /// server certificate, when one was presented.
+    pub fn channel_binding_data(&self) -> Option<&[u8]> {
+        self.channel_binding_data.as_deref()
     }
 }
 
@@ -537,6 +558,7 @@ impl<S: Read + Write> TlsStream<S> {
             alpn_protocol: self.alpn_protocol.clone(),
             ticket_lifetime: ticket.ticket_lifetime,
             max_early_data: ticket.max_early_data,
+            channel_binding: self.channel_binding_data.clone(),
         };
         cache.put(server_name.as_bytes(), session);
         Ok(())
@@ -629,6 +651,7 @@ impl<S: Read + Write> TlsStream<S> {
     fn server_handshake(&mut self, config: &ServerConfig<'_>) -> Result<(), TlsError> {
         self.provider = config.provider;
         self.session_cache = config.session_cache.clone();
+        self.channel_binding_data = None;
         self.cipher_suite = config.provider.cipher_suite();
         let certificate_material = load_server_certificate(config.identity)?;
         let client_ca_certificates = match config.client_ca {
@@ -641,6 +664,7 @@ impl<S: Read + Write> TlsStream<S> {
             return Err(TlsError::Alert(10));
         }
         let (mut hello, mut binder_offset) = ClientHello::parse_with_binder_offset(&body)?;
+        self.server_name = hello.server_name.clone();
         if !hello.supported_versions.contains(&TLS13_VERSION) {
             return Err(TlsError::Alert(70));
         }
@@ -690,6 +714,7 @@ impl<S: Read + Write> TlsStream<S> {
                 return Err(TlsError::Alert(40));
             }
             hello = second;
+            self.server_name = hello.server_name.clone();
             raw = second_raw;
             binder_offset = second_offset;
             retried = true;
@@ -937,6 +962,7 @@ impl<S: Read + Write> TlsStream<S> {
             alpn_protocol: self.alpn_protocol.clone(),
             ticket_lifetime: 86_400,
             max_early_data: 0,
+            channel_binding: self.channel_binding_data.clone(),
         };
         let Some(cache) = &self.session_cache else {
             return Ok(());
@@ -1113,6 +1139,7 @@ impl<S: Read + Write> TlsStream<S> {
         self.provider = config.provider;
         self.session_cache = config.session_cache.clone();
         self.server_name = Some(server_name.to_string());
+        self.channel_binding_data = None;
         self.cipher_suite = config.provider.cipher_suite();
         if let Some(ca) = config.ca {
             parse_ca_bundle(ca)?;
@@ -1217,6 +1244,11 @@ impl<S: Read + Write> TlsStream<S> {
         {
             return Err(TlsError::Alert(47));
         }
+        if resumed {
+            self.channel_binding_data = session
+                .as_ref()
+                .and_then(|session| session.channel_binding.clone());
+        }
         let shared = match server_hello.key_share {
             Some(share) => {
                 if share.group != X25519_GROUP || share.key_exchange.len() != 32 {
@@ -1286,22 +1318,38 @@ impl<S: Read + Write> TlsStream<S> {
                 .into_iter()
                 .map(|entry| entry.certificate)
                 .collect();
-            let ca = config.ca.ok_or_else(|| {
-                TlsError::Unsupported("server certificate received without a CA bundle".into())
-            })?;
-            let validated = verify_server_certificate_full(
-                &chain,
-                ca,
-                if config.verify_hostname {
-                    Some(server_name)
-                } else {
-                    None
-                },
-                now,
-                config.crl,
-            )?;
-            self.peer_policies = validated.policies;
-            leaf_certificate = Some(validated.leaf);
+            let leaf_der = chain.first().ok_or(TlsError::Alert(42))?;
+            self.channel_binding_data = Some(
+                rusty_crypto::tls_server_end_point(leaf_der)
+                    .map_err(|error| TlsError::Crypto(format!("channel binding data: {error}")))?,
+            );
+            let leaf = match config.ca {
+                Some(ca) => {
+                    let validated = verify_server_certificate_full(
+                        &chain,
+                        ca,
+                        if config.verify_hostname {
+                            Some(server_name)
+                        } else {
+                            None
+                        },
+                        now,
+                        config.crl,
+                    )?;
+                    self.peer_policies = validated.policies;
+                    validated.leaf
+                }
+                None if config.allow_unverified_certificate => {
+                    rusty_crypto::parse_certificate(leaf_der)
+                        .map_err(|error| TlsError::Crypto(format!("server certificate: {error}")))?
+                }
+                None => {
+                    return Err(TlsError::Unsupported(
+                        "server certificate received without a CA bundle".into(),
+                    ));
+                }
+            };
+            leaf_certificate = Some(leaf);
 
             let (verify_type, verify_body, verify_raw) = self.read_handshake_message()?;
             if verify_type != MESSAGE_CERTIFICATE_VERIFY {

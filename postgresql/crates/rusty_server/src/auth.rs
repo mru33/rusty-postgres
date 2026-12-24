@@ -157,13 +157,13 @@ impl AuthConfig {
         user: &str,
     ) -> Option<AuthMethod> {
         if self.rules.is_empty() {
-            return Some(
-                if local || address.is_some_and(|address| address.is_loopback()) {
-                    AuthMethod::Trust
-                } else {
-                    AuthMethod::ScramSha256
-                },
-            );
+            return if local || address.is_some_and(|address| address.is_loopback()) {
+                Some(AuthMethod::Trust)
+            } else if tls {
+                Some(AuthMethod::ScramSha256)
+            } else {
+                None
+            };
         }
         for rule in &self.rules {
             let kind_matches = if local {
@@ -287,36 +287,58 @@ fn hba_error(line: usize, reason: &str) -> DbError {
 /// Returns `28P01` for bad credentials (including an unknown user, with the
 /// same message), `28000` when no rule accepts the connection, and `08P01`
 /// for malformed SASL messages.
+pub(crate) struct ConnectionContext {
+    pub(crate) local: bool,
+    pub(crate) address: Option<IpAddr>,
+    pub(crate) tls: bool,
+}
+
 pub(crate) fn authenticate<S: Read + Write>(
     stream: &mut S,
     config: &AuthConfig,
-    local: bool,
-    address: Option<IpAddr>,
-    tls: bool,
+    connection: &ConnectionContext,
+    channel_binding: Option<&[u8]>,
     database: &str,
     user: &str,
 ) -> Result<(), DbError> {
     let method = config
-        .method(local, address, tls, database, user)
+        .method(
+            connection.local,
+            connection.address,
+            connection.tls,
+            database,
+            user,
+        )
         .ok_or_else(|| {
             DbError::new(
                 "28000",
                 format!(
                     "no pg_hba.conf entry for host \"{}\", user \"{user}\", database \"{database}\", {}",
-                    address.map_or_else(|| "local".to_owned(), |address| address.to_string()),
-                    if tls { "SSL encryption" } else { "no encryption" }
+                    connection
+                        .address
+                        .map_or_else(|| "local".to_owned(), |address| address.to_string()),
+                    if connection.tls {
+                        "SSL encryption"
+                    } else {
+                        "no encryption"
+                    }
                 ),
             )
         })?;
     match method {
         AuthMethod::Trust => Ok(()),
-        AuthMethod::ScramSha256 => scram(stream, config, user),
+        AuthMethod::ScramSha256 => scram(stream, config, user, channel_binding),
         AuthMethod::Password => cleartext(stream, config, user),
         AuthMethod::Md5 => md5(stream, config, user),
     }
 }
 
-fn scram<S: Read + Write>(stream: &mut S, config: &AuthConfig, user: &str) -> Result<(), DbError> {
+fn scram<S: Read + Write>(
+    stream: &mut S,
+    config: &AuthConfig,
+    user: &str,
+    channel_binding: Option<&[u8]>,
+) -> Result<(), DbError> {
     let known = config.credentials.get(user);
     let verifier = match known {
         Some(verifier) => verifier.clone(),
@@ -324,9 +346,15 @@ fn scram<S: Read + Write>(stream: &mut S, config: &AuthConfig, user: &str) -> Re
             .map_err(internal)?,
     };
     let nonce = base64_encode(&random_array::<18>().map_err(internal)?);
-    let mut server = ScramServer::new(&verifier, &nonce).map_err(internal)?;
+    let mut server = ScramServer::new_with_channel_binding(&verifier, &nonce, channel_binding)
+        .map_err(internal)?;
 
-    send(stream, &authentication_sasl(&["SCRAM-SHA-256"]))?;
+    let mechanisms: &[&str] = if channel_binding.is_some() {
+        &["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]
+    } else {
+        &["SCRAM-SHA-256"]
+    };
+    send(stream, &authentication_sasl(mechanisms))?;
     let message =
         read_frontend_message_with(stream, DEFAULT_MAX_MESSAGE_LEN, PasswordMode::SaslInitial)
             .map_err(protocol)?;
@@ -334,7 +362,9 @@ fn scram<S: Read + Write>(stream: &mut S, config: &AuthConfig, user: &str) -> Re
         FrontendMessage::SaslInitialResponse { mechanism, data } => (mechanism, data),
         _ => return Err(sasl_error("expected SASL initial response")),
     };
-    if mechanism != "SCRAM-SHA-256" {
+    let supported = mechanism == "SCRAM-SHA-256"
+        || (mechanism == "SCRAM-SHA-256-PLUS" && channel_binding.is_some());
+    if !supported {
         return Err(sasl_error(&format!(
             "unsupported SASL mechanism {mechanism}"
         )));
@@ -508,6 +538,17 @@ mod tests {
                 "postgres"
             ),
             Some(AuthMethod::ScramSha256)
+        );
+        assert_eq!(
+            config.method(
+                false,
+                Some(address("10.0.0.5")),
+                false,
+                "postgres",
+                "postgres"
+            ),
+            None,
+            "remote plaintext is refused without an explicit HBA rule"
         );
     }
 

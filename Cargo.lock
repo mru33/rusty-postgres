@@ -123,6 +123,7 @@ name = "rusty_initdb"
 version = "0.1.0"
 dependencies = [
  "rusty_catalog",
+ "rusty_crypto",
  "rusty_storage",
  "rusty_wal",
 ]

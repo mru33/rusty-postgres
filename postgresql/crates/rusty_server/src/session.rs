@@ -7,11 +7,12 @@
 //!
 //! ## Authentication
 //!
-//! The server uses **trust** authentication, and only for local connections:
-//! the Unix socket, or a TCP peer whose address is a loopback address. A
-//! non-loopback TCP connection is refused with a `FATAL` error because TLS is
-//! not implemented yet. This is insecure by design outside loopback and must
-//! not be exposed to a network.
+//! `SSLRequest` is answered with `'S'` when `ssl` is on and the connection is
+//! upgraded with TLS 1.3 before the startup packet is read. Authentication is
+//! selected by the `pg_hba.conf` rules (see [`crate::auth`]); without rules,
+//! local and loopback connections use trust and remote connections require
+//! TLS plus SCRAM-SHA-256. Remote plaintext connections are refused with
+//! `28000` unless an HBA rule explicitly accepts them.
 //!
 //! ## Secrets
 //!
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rusty_tls::TlsAcceptor;
+use rusty_tls::{ServerConfig, TlsAcceptor};
 
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PgWireError, StartupRequest, StatementTarget,
@@ -129,28 +130,21 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         .filter(|database| !database.is_empty())
         .unwrap_or_else(|| user.clone());
 
-    if let Some(address) = info.address
-        && !address.is_loopback()
-        && !tls
-    {
-        let error = DbError::new(
-            "28000",
-            format!(
-                "no pg_hba.conf entry for host \"{address}\", user \"{user}\", database \"{database}\", no encryption"
-            ),
-        )
-        .fatal();
-        let _ = transport.write_all(&error_response(&error.to_fields()));
-        let _ = transport.flush();
-        return Ok(());
-    }
-
+    let channel_binding = if tls {
+        shared.tls_channel_binding()
+    } else {
+        None
+    };
+    let connection = auth::ConnectionContext {
+        local: info.local,
+        address: info.address,
+        tls,
+    };
     if let Err(error) = auth::authenticate(
         &mut transport,
         shared.auth(),
-        info.local,
-        info.address,
-        tls,
+        &connection,
+        channel_binding,
         &database,
         &user,
     ) {
@@ -327,11 +321,20 @@ fn startup_phase(
                 return Ok(Some((transport, parameters, tls)));
             }
             Ok(StartupRequest::Ssl) => {
+                if tls {
+                    let error =
+                        DbError::new(sqlstate::PROTOCOL_VIOLATION, "duplicate SSLRequest").fatal();
+                    let _ = transport.write_all(&error_response(&error.to_fields()));
+                    let _ = transport.flush();
+                    return Ok(None);
+                }
                 if shared.ssl_enabled() {
                     transport.write_all(b"S")?;
                     transport.flush()?;
                     let identity = shared.tls_identity();
-                    match TlsAcceptor::accept(transport, &identity) {
+                    let mut tls_config = ServerConfig::new(&identity);
+                    tls_config.client_ca = shared.tls_client_ca();
+                    match TlsAcceptor::accept_with_config(transport, &tls_config) {
                         Ok(stream) => {
                             transport = Box::new(stream);
                             tls = true;
@@ -467,6 +470,13 @@ fn startup_parameters(state: &SessionState) -> Vec<(&'static str, String)> {
         ("is_superuser", get("is_superuser")),
         ("session_authorization", state.user.clone()),
         ("application_name", get("application_name")),
+        ("in_hot_standby", get("in_hot_standby")),
+        ("search_path", get("search_path")),
+        (
+            "default_transaction_read_only",
+            get("default_transaction_read_only"),
+        ),
+        ("scram_iterations", get("scram_iterations")),
     ]
 }
 

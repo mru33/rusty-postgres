@@ -1,9 +1,9 @@
 //! End-to-end authentication and transport tests.
 //!
 //! Clusters are created with `rusty_initdb`, the server runs on an ephemeral
-//! port, and `rusty_client` drives SCRAM-SHA-256. TLS is exercised with
-//! `rusty_tls` directly because the client library has no TLS path.
+//! port, and `rusty_client` drives TLS and SCRAM-SHA-256.
 
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -84,16 +84,33 @@ fn connect(
     user: &str,
     password: Option<&str>,
 ) -> Result<Client, rusty_client::ClientError> {
+    connect_with_mode(handle, user, password, SslMode::Disable)
+}
+
+fn connect_with_mode(
+    handle: &ServerHandle,
+    user: &str,
+    password: Option<&str>,
+    sslmode: SslMode,
+) -> Result<Client, rusty_client::ClientError> {
     let port = handle.local_addr().expect("TCP listener").port();
     let mut options = ClientOptions::new(user)
         .with_host("127.0.0.1")
         .with_port(port)
         .with_database("postgres")
-        .with_sslmode(SslMode::Disable);
+        .with_sslmode(sslmode);
     if let Some(password) = password {
         options = options.with_password(password);
     }
     Client::connect(options)
+}
+
+fn write_hba(cluster: &Cluster, contents: &str) {
+    fs::write(cluster.path().join("pg_hba.conf"), contents).expect("write pg_hba.conf");
+}
+
+fn hostssl_only_hba(method: &str) -> String {
+    format!("local all all trust\nhostssl all all 127.0.0.1/32 {method}\n")
 }
 
 fn read_message<R: Read>(stream: &mut R) -> (u8, Vec<u8>) {
@@ -255,7 +272,9 @@ fn tls_handshake_then_startup_succeeds() {
     stream.read_exact(&mut answer).unwrap();
     assert_eq!(&answer, b"S");
 
-    let mut tls = TlsConnector::connect(stream, "localhost", None).expect("TLS handshake");
+    let certificate = fs::read(cluster.path().join("server.crt")).expect("server certificate");
+    let mut tls =
+        TlsConnector::connect(stream, "localhost", Some(&certificate)).expect("TLS handshake");
     tls.write_all(&encode_startup(&[
         ("user", "postgres"),
         ("database", "postgres"),
@@ -315,6 +334,324 @@ fn non_loopback_address() -> Option<IpAddr> {
     socket.connect("192.0.2.1:9").ok()?;
     let address = socket.local_addr().ok()?.ip();
     (!address.is_loopback()).then_some(address)
+}
+
+#[test]
+fn client_connects_with_sslmode_require() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    let handle = start_server(&cluster, true);
+    let mut client = connect_with_mode(&handle, "postgres", None, SslMode::Require)
+        .expect("sslmode=require connects");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    assert_eq!(client.parameter("server_version"), Some("18.0"));
+    assert_eq!(client.parameter("scram_iterations"), Some("4096"));
+    assert_eq!(client.parameter("in_hot_standby"), Some("off"));
+    assert_eq!(
+        client.parameter("default_transaction_read_only"),
+        Some("off")
+    );
+    assert_eq!(client.parameter("search_path"), Some("\"$user\", public"));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn client_connects_with_sslmode_prefer() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    let handle = start_server(&cluster, true);
+    let mut client = connect_with_mode(&handle, "postgres", None, SslMode::Prefer)
+        .expect("sslmode=prefer connects");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn client_connects_with_sslmode_verify_full() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    let handle = start_server(&cluster, true);
+    let port = handle.local_addr().expect("TCP listener").port();
+    let mut client = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(cluster.path().join("server.crt")),
+    )
+    .expect("sslmode=verify-full connects with the generated certificate");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    assert_eq!(client.parameter("server_version"), Some("18.0"));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn verify_full_rejects_a_wrong_ca() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    let handle = start_server(&cluster, true);
+    let port = handle.local_addr().expect("TCP listener").port();
+    let other = rusty_crypto::self_signed_certificate(
+        &[0x55; 32],
+        "localhost",
+        &["localhost"],
+        &[],
+        unix_now(),
+        unix_now() + 86_400,
+    )
+    .expect("other certificate");
+    let other_path = std::env::temp_dir().join(format!(
+        "rusty_wrong_ca_{}_{}.crt",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&other_path, other.certificate_pem()).expect("write wrong CA");
+    let result = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(&other_path),
+    );
+    let _ = fs::remove_file(&other_path);
+    let error = result.expect_err("verify-full must reject an untrusted server");
+    assert!(
+        matches!(error, rusty_client::ClientError::Tls(_)),
+        "got {error:?}"
+    );
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn plaintext_is_refused_when_hba_requires_ssl() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    write_hba(&cluster, &hostssl_only_hba("trust"));
+    let handle = start_server(&cluster, true);
+
+    let error = connect_with_mode(&handle, "postgres", None, SslMode::Disable)
+        .expect_err("plaintext must be refused by a hostssl-only rule");
+    assert_eq!(error.sqlstate(), Some("28000"), "got {error}");
+    assert!(
+        error.to_string().contains("no pg_hba.conf entry"),
+        "got {error}"
+    );
+
+    let mut client = connect_with_mode(&handle, "postgres", None, SslMode::Require)
+        .expect("TLS satisfies the hostssl rule");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn sslmode_allow_retries_with_tls_after_plaintext_refusal() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    write_hba(&cluster, &hostssl_only_hba("trust"));
+    let handle = start_server(&cluster, true);
+
+    let mut client = connect_with_mode(&handle, "postgres", None, SslMode::Allow)
+        .expect("sslmode=allow retries with TLS");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn channel_binding_plus_is_offered_and_used_over_tls() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::ScramSha256, Some("secret"));
+    write_hba(&cluster, &hostssl_only_hba("scram-sha-256"));
+    let handle = start_server(&cluster, true);
+    let address = handle.local_addr().expect("TCP address");
+    let certificate = fs::read(cluster.path().join("server.crt")).expect("server certificate");
+
+    let mut stream = TcpStream::connect(address).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(&encode_ssl_request()).unwrap();
+    let mut answer = [0u8; 1];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"S");
+    let mut tls =
+        TlsConnector::connect(stream, "localhost", Some(&certificate)).expect("TLS handshake");
+    tls.write_all(&encode_startup(&[
+        ("user", "postgres"),
+        ("database", "postgres"),
+    ]))
+    .unwrap();
+    let (tag, payload) = read_message(&mut tls);
+    assert_eq!(tag, b'R');
+    assert_eq!(&payload[..4], &[0, 0, 0, 10], "AuthenticationSASL");
+    let mechanisms = &payload[4..];
+    assert!(
+        mechanisms
+            .split(|byte| *byte == 0)
+            .any(|name| name == b"SCRAM-SHA-256-PLUS"),
+        "server must advertise SCRAM-SHA-256-PLUS over TLS"
+    );
+    assert!(
+        mechanisms
+            .split(|byte| *byte == 0)
+            .any(|name| name == b"SCRAM-SHA-256"),
+        "server must also advertise SCRAM-SHA-256"
+    );
+    drop(tls);
+
+    let mut client = connect_with_mode(&handle, "postgres", Some("secret"), SslMode::Require)
+        .expect("channel-binding SCRAM exchange succeeds");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn ssl_ca_file_validates_the_client_certificate() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    let handle = {
+        let mut config = Config::new();
+        config.set("port", "0").expect("ephemeral port");
+        config
+            .set("listen_addresses", "127.0.0.1")
+            .expect("loopback");
+        config
+            .set("unix_socket_directories", "")
+            .expect("no unix socket");
+        config
+            .set(
+                "data_directory",
+                cluster.path().to_str().expect("utf-8 path"),
+            )
+            .expect("data directory");
+        config.set("ssl", "on").expect("ssl on");
+        config
+            .set(
+                "ssl_ca_file",
+                cluster
+                    .path()
+                    .join("server.crt")
+                    .to_str()
+                    .expect("utf-8 path"),
+            )
+            .expect("ssl_ca_file");
+        Server::start(config).expect("server starts")
+    };
+    let port = handle.local_addr().expect("TCP listener").port();
+    let certificate_path = cluster.path().join("server.crt");
+    let key_path = cluster.path().join("server.key");
+
+    let other = rusty_crypto::self_signed_certificate(
+        &[0x77; 32],
+        "localhost",
+        &["localhost"],
+        &[],
+        unix_now(),
+        unix_now() + 86_400,
+    )
+    .expect("untrusted client certificate");
+    let other_cert = std::env::temp_dir().join(format!(
+        "rusty_bad_client_cert_{}_{}.crt",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let other_key = std::env::temp_dir().join(format!(
+        "rusty_bad_client_key_{}_{}.key",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&other_cert, other.certificate_pem()).expect("write cert");
+    fs::write(&other_key, other.private_key_pem()).expect("write key");
+
+    let rejected = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(&certificate_path)
+            .with_sslcert(&other_cert)
+            .with_sslkey(&other_key),
+    );
+    let _ = fs::remove_file(&other_cert);
+    let _ = fs::remove_file(&other_key);
+    assert!(
+        rejected.is_err(),
+        "an untrusted client certificate must fail"
+    );
+
+    let mut client = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(&certificate_path)
+            .with_sslcert(&certificate_path)
+            .with_sslkey(&key_path),
+    )
+    .expect("trusted client certificate is accepted");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn ssl_protocol_version_range_controls_ssl_request() {
+    for (setting, expected) in [("TLSv1.2", b"N"), ("TLSv1.3", b"S")] {
+        let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+        let mut config = Config::new();
+        config.set("port", "0").expect("ephemeral port");
+        config
+            .set("listen_addresses", "127.0.0.1")
+            .expect("loopback");
+        config
+            .set("unix_socket_directories", "")
+            .expect("no unix socket");
+        config
+            .set(
+                "data_directory",
+                cluster.path().to_str().expect("utf-8 path"),
+            )
+            .expect("data directory");
+        config.set("ssl", "on").expect("ssl on");
+        config
+            .set("ssl_max_protocol_version", setting)
+            .expect("protocol version");
+        let handle = Server::start(config).expect("server starts");
+        let address = handle.local_addr().expect("TCP address");
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(&encode_ssl_request()).unwrap();
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[0], expected[0], "ssl_max_protocol_version={setting}");
+        handle.shutdown();
+        handle.wait();
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(unix)]
