@@ -2379,6 +2379,9 @@ impl Deparser {
                 self.space();
                 self.reference(references);
             }
+            TableConstraintKind::Exclude(raw) => {
+                self.push(raw);
+            }
         }
     }
 
@@ -4051,6 +4054,13 @@ impl Deparser {
                 self.space();
                 self.kw("VERSION");
             }
+            AlterDatabaseAction::SetTablespace(tablespace) => {
+                self.kw("SET");
+                self.space();
+                self.kw("TABLESPACE");
+                self.space();
+                self.object_name(tablespace);
+            }
         }
     }
 
@@ -5653,6 +5663,83 @@ impl Deparser {
                     self.kw("DROP");
                     self.space();
                     self.kw("IDENTITY");
+                    if *if_exists {
+                        self.space();
+                        self.kw("IF");
+                        self.space();
+                        self.kw("EXISTS");
+                    }
+                }
+                AlterTableAction::ResetColumnStorageParameters { column, parameters } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("RESET");
+                    self.space();
+                    self.push_char('(');
+                    for (index, parameter) in parameters.iter().enumerate() {
+                        if index > 0 {
+                            self.push(", ");
+                        }
+                        self.ident(&parameter.name);
+                        if !matches!(parameter.value.kind, ExprKind::Default) {
+                            self.space();
+                            self.push_char('=');
+                            self.space();
+                            self.loose_value(&parameter.value);
+                        }
+                    }
+                    self.push_char(')');
+                }
+                AlterTableAction::SetGenerated { column, always } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("SET");
+                    self.space();
+                    self.kw("GENERATED");
+                    self.space();
+                    if *always {
+                        self.kw("ALWAYS");
+                    } else {
+                        self.kw("BY");
+                        self.space();
+                        self.kw("DEFAULT");
+                    }
+                }
+                AlterTableAction::SetExpression { column, expr } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("SET");
+                    self.space();
+                    self.kw("EXPRESSION");
+                    self.space();
+                    self.kw("AS");
+                    self.space();
+                    self.push_char('(');
+                    self.expr(expr);
+                    self.push_char(')');
+                }
+                AlterTableAction::DropExpression { column, if_exists } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("DROP");
+                    self.space();
+                    self.kw("EXPRESSION");
                     if *if_exists {
                         self.space();
                         self.kw("IF");

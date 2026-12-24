@@ -779,7 +779,9 @@ impl<'a> Parser<'a> {
             return Ok(Statement::Cursor(self.parse_cursor_command()?));
         }
         match self.peek_keyword() {
-            Some(Keyword::Select | Keyword::Table) => Ok(Statement::Select(self.parse_select_stmt()?)),
+            Some(Keyword::Select | Keyword::Table) => {
+                Ok(Statement::Select(self.parse_select_stmt()?))
+            }
             Some(Keyword::Insert) => Ok(Statement::Insert(self.parse_insert()?)),
             Some(Keyword::Update) => Ok(Statement::Update(self.parse_update()?)),
             Some(Keyword::Delete) => Ok(Statement::Delete(self.parse_delete()?)),
@@ -795,8 +797,8 @@ impl<'a> Parser<'a> {
                     self.parse_utility("ALTER DEFAULT PRIVILEGES")?,
                 )),
                 Some(
-                    "function" | "procedure" | "aggregate" | "routine" | "conversion"
-                    | "collation" | "trigger" | "tablespace" | "large",
+                    "function" | "procedure" | "aggregate" | "routine" | "conversion" | "collation"
+                    | "trigger" | "tablespace" | "large",
                 ) => Ok(Statement::Utility(self.parse_utility("ALTER")?)),
                 Some("foreign") if self.word_at(2).as_deref() == Some("data") => {
                     Ok(Statement::Utility(self.parse_utility("ALTER")?))
@@ -845,9 +847,9 @@ impl<'a> Parser<'a> {
             Some(Keyword::Show) => Ok(Statement::Show(self.parse_show()?)),
             Some(Keyword::Explain) => Ok(Statement::Explain(self.parse_explain()?)),
             Some(Keyword::Copy) => Ok(Statement::Copy(self.parse_copy()?)),
-            Some(Keyword::Prepare) if self.word_at(1).as_deref() == Some("transaction") => {
-                Ok(Statement::Utility(self.parse_utility("PREPARE TRANSACTION")?))
-            }
+            Some(Keyword::Prepare) if self.word_at(1).as_deref() == Some("transaction") => Ok(
+                Statement::Utility(self.parse_utility("PREPARE TRANSACTION")?),
+            ),
             Some(Keyword::Prepare) => Ok(Statement::Prepare(self.parse_prepare()?)),
             Some(Keyword::Execute) => Ok(Statement::Execute(self.parse_execute()?)),
             Some(Keyword::Deallocate) => Ok(Statement::Deallocate(self.parse_deallocate()?)),
@@ -1838,10 +1840,7 @@ impl<'a> Parser<'a> {
         if !matches!(word.as_str(), "nfc" | "nfd" | "nfkc" | "nfkd") {
             return None;
         }
-        if !matches!(
-            self.word_at(1).as_deref(),
-            Some("normalized")
-        ) {
+        if !matches!(self.word_at(1).as_deref(), Some("normalized")) {
             return None;
         }
         let form = self.parse_word_ident().ok()?;
@@ -2260,16 +2259,14 @@ impl<'a> Parser<'a> {
                         }],
                         self.span_from(start),
                     );
-                    expr = Self::system_function(
-                        "timezone",
-                        vec![zone, expr],
-                        self.span_from(start),
-                    );
+                    expr =
+                        Self::system_function("timezone", vec![zone, expr], self.span_from(start));
                 } else {
                     self.expect_word("time")?;
                     self.expect_word("zone")?;
                     let zone = self.parse_unary()?;
-                    expr = Self::system_function("timezone", vec![zone, expr], self.span_from(start));
+                    expr =
+                        Self::system_function("timezone", vec![zone, expr], self.span_from(start));
                 }
             } else {
                 break;
@@ -2672,9 +2669,7 @@ impl<'a> Parser<'a> {
         }
         matches!(
             self.token_at(offset).kind,
-            TokenKind::Keyword(
-                Keyword::Select | Keyword::Values | Keyword::With | Keyword::Table
-            )
+            TokenKind::Keyword(Keyword::Select | Keyword::Values | Keyword::With | Keyword::Table)
         )
     }
 
@@ -3619,7 +3614,9 @@ impl<'a> Parser<'a> {
                     words.push(value.clone());
                     self.advance();
                 }
-                TokenKind::Keyword(Keyword::With | Keyword::Without | Keyword::Zone | Keyword::To) => {
+                TokenKind::Keyword(
+                    Keyword::With | Keyword::Without | Keyword::Zone | Keyword::To,
+                ) => {
                     let keyword = self.peek_keyword().unwrap_or(Keyword::With);
                     let text = keyword.as_str().to_ascii_lowercase();
                     if stop(&text) {
@@ -3913,12 +3910,13 @@ impl<'a> Parser<'a> {
                 }
                 let mut subscripts = Vec::new();
                 while self.eat_punct(Punct::LeftBracket) {
-                    let lower =
-                        if self.check_punct(Punct::RightBracket) || self.check_punct(Punct::Colon) {
-                            None
-                        } else {
-                            Some(Box::new(self.parse_expr()?))
-                        };
+                    let lower = if self.check_punct(Punct::RightBracket)
+                        || self.check_punct(Punct::Colon)
+                    {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
                     let is_slice = self.eat_punct(Punct::Colon);
                     let upper = if is_slice {
                         if self.check_punct(Punct::RightBracket) {
@@ -3958,9 +3956,7 @@ impl<'a> Parser<'a> {
         if !self.eat_keyword(Keyword::Where) {
             return Ok(None);
         }
-        if self.check_keyword(Keyword::Current)
-            && self.word_at(1).as_deref() == Some("of")
-        {
+        if self.check_keyword(Keyword::Current) && self.word_at(1).as_deref() == Some("of") {
             let start = self.peek().span.start;
             self.advance();
             self.expect_keyword(Keyword::Of)?;
@@ -3969,7 +3965,9 @@ impl<'a> Parser<'a> {
             return Ok(Some(Self::system_function(
                 "current_of",
                 vec![Expr {
-                    kind: ExprKind::ColumnRef(ColumnRef { parts: vec![cursor] }),
+                    kind: ExprKind::ColumnRef(ColumnRef {
+                        parts: vec![cursor],
+                    }),
                     span: cursor_span,
                 }],
                 self.span_from(start),
@@ -5161,9 +5159,7 @@ impl<'a> Parser<'a> {
                     value: Some(value),
                     span: self.span_from(option_start),
                 });
-            } else if self.check_word("begin")
-                && self.word_at(1).as_deref() == Some("atomic")
-            {
+            } else if self.check_word("begin") && self.word_at(1).as_deref() == Some("atomic") {
                 self.advance();
                 self.advance();
                 loop {
@@ -6877,9 +6873,7 @@ impl<'a> Parser<'a> {
             if self.eat_keyword(Keyword::Deferrable) {
                 continue;
             }
-            if self.check_keyword(Keyword::No)
-                && self.word_at(1).as_deref() == Some("inherit")
-            {
+            if self.check_keyword(Keyword::No) && self.word_at(1).as_deref() == Some("inherit") {
                 self.advance();
                 self.advance();
                 continue;
@@ -7200,7 +7194,10 @@ impl<'a> Parser<'a> {
         }
         let value = if self.eat_operator("=") {
             self.parse_loose_value()?
-        } else if matches!(self.peek().kind, TokenKind::String(_) | TokenKind::Number(_)) {
+        } else if matches!(
+            self.peek().kind,
+            TokenKind::String(_) | TokenKind::Number(_)
+        ) {
             let token = self.advance();
             let literal = match token.kind {
                 TokenKind::String(value) => Literal::String(value),
@@ -7354,8 +7351,8 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.syntax_error());
         };
-        let concurrently = object_type == DropObjectType::Index
-            && self.eat_keyword(Keyword::Concurrently);
+        let concurrently =
+            object_type == DropObjectType::Index && self.eat_keyword(Keyword::Concurrently);
         let if_exists = self.parse_if_exists()?;
         let mut names = Vec::new();
         let mut user = None;
@@ -7629,7 +7626,7 @@ impl<'a> Parser<'a> {
                             let always = if self.eat_word("always") {
                                 true
                             } else {
-                                self.expect_keyword(By)?;
+                                self.expect_keyword(Keyword::By)?;
                                 self.expect_keyword(Keyword::Default)?;
                                 false
                             };
@@ -7675,31 +7672,19 @@ impl<'a> Parser<'a> {
                         }
                     } else if self.eat_keyword(Keyword::Reset) {
                         let parameters = self.parse_storage_parameters()?;
-                        AlterTableAction::ResetColumnStorageParameters {
-                            column,
-                            parameters,
-                        }
+                        AlterTableAction::ResetColumnStorageParameters { column, parameters }
                     } else if self.eat_word("expression") {
                         let if_exists = self.parse_if_exists()?;
-                        AlterTableAction::DropExpression {
-                            column,
-                            if_exists,
-                        }
+                        AlterTableAction::DropExpression { column, if_exists }
                     } else if self.eat_keyword(Keyword::Drop) {
                         if self.eat_keyword(Keyword::Default) {
                             AlterTableAction::DropDefault { column }
                         } else if self.eat_word("identity") {
                             let if_exists = self.parse_if_exists()?;
-                            AlterTableAction::DropIdentity {
-                                column,
-                                if_exists,
-                            }
+                            AlterTableAction::DropIdentity { column, if_exists }
                         } else if self.eat_word("expression") {
                             let if_exists = self.parse_if_exists()?;
-                            AlterTableAction::DropExpression {
-                                column,
-                                if_exists,
-                            }
+                            AlterTableAction::DropExpression { column, if_exists }
                         } else {
                             self.expect_keyword(Keyword::Not)?;
                             self.expect_keyword(Keyword::Null)?;
@@ -8787,18 +8772,10 @@ impl<'a> Parser<'a> {
         let (table, query, statement, columns) = if self.eat_punct(Punct::LeftParen) {
             let source = if matches!(
                 self.peek_keyword(),
-                Some(
-                    Keyword::Select
-                        | Keyword::With
-                        | Keyword::Values
-                        | Keyword::Table
-                )
+                Some(Keyword::Select | Keyword::With | Keyword::Values | Keyword::Table)
             ) || self.check_punct(Punct::LeftParen)
             {
-                (
-                    Some(Box::new(self.parse_select_stmt()?)),
-                    None,
-                )
+                (Some(Box::new(self.parse_select_stmt()?)), None)
             } else {
                 (None, Some(Box::new(self.parse_statement()?)))
             };

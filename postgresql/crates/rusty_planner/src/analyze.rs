@@ -30,9 +30,9 @@ use rusty_sql::ast::{
 };
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
-    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
+    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MACADDR8,
+    OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -1369,38 +1369,22 @@ fn analyze_from_relation(
         }
         FromRelation::RowsFrom { functions, .. } => Err(PlannerError::Unsupported {
             feature: "set-returning functions in FROM".to_owned(),
-            position: functions
-                .first()
-                .map_or(None, |call| position(call.span)),
+            position: functions.first().map_or(None, |call| position(call.span)),
         }),
-        FromRelation::Join { item, .. } => {
-            let mut tree =
-                analyze_from_relation(catalog, &item.relation, rtable, outer, ctes)?;
-            for join in &item.joins {
-                let right =
-                    analyze_from_relation(catalog, &join.relation, rtable, outer, ctes)?;
-                tree = match (&join.kind, &join.constraint) {
-                    (sql::JoinKind::Cross, _) | (_, sql::JoinConstraint::None) => {
-                        JoinTree::Join {
-                            left: Box::new(tree),
-                            right: Box::new(right),
-                            kind: match join.kind {
-                                sql::JoinKind::Inner | sql::JoinKind::Cross => JoinType::Inner,
-                                sql::JoinKind::Left => JoinType::Left,
-                                sql::JoinKind::Right => JoinType::Right,
-                                sql::JoinKind::Full => JoinType::Full,
-                            },
-                            condition: None,
-                            using: Vec::new(),
-                        }
+        FromRelation::Join { item, alias } => {
+            let tree = analyze_from_item(catalog, item, rtable, outer, ctes)?;
+            if let Some(alias) = alias {
+                let indexes = tree.rtes();
+                if indexes.len() == 1 {
+                    if let Some(rte) = rtable.iter_mut().find(|rte| rte.rte_index == indexes[0]) {
+                        apply_alias(rte, alias)?;
                     }
-                    _ => {
-                        return Err(PlannerError::Unsupported {
-                            feature: "parenthesized joins".to_owned(),
-                            position: None,
-                        });
-                    }
-                };
+                } else {
+                    return Err(PlannerError::Unsupported {
+                        feature: "aliases on parenthesized multi-table joins".to_owned(),
+                        position: position(alias.span),
+                    });
+                }
             }
             Ok(tree)
         }
@@ -2240,12 +2224,7 @@ fn analyze_binary(
                 coerce_pair(left_expr, right_expr, position(span))?;
             let datetime = matches!(
                 result_type,
-                OID_DATE
-                    | OID_TIME
-                    | OID_TIMETZ
-                    | OID_TIMESTAMP
-                    | OID_TIMESTAMPTZ
-                    | OID_INTERVAL
+                OID_DATE | OID_TIME | OID_TIMETZ | OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_INTERVAL
             );
             if !crate::types::is_numeric(result_type) && !datetime {
                 return Err(PlannerError::TypeMismatch {
