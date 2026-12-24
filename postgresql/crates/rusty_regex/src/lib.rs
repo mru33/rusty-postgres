@@ -18,9 +18,11 @@
 //!
 //! - Literals; `.`; anchors `^` and `$`.
 //! - Bracket expressions: `[a-z]`, `[^...]`, POSIX classes such as
-//!   `[[:alpha:]]`, nested brackets, and the set operators `&&`
-//!   (intersection), `~~` (symmetric difference) and `--` (difference), as in
-//!   `[a-z&&[^aeiou]]`.
+//!   `[[:alpha:]]`, collating elements `[.a.]`, equivalence classes `[=a=]`,
+//!   nested brackets, and the set operators `&&` (intersection), `~~`
+//!   (symmetric difference) and `--` (difference), as in `[a-z&&[^aeiou]]`.
+//!   The word-boundary classes `[[:<:]]` and `[[:>:]]` are supported as
+//!   zero-width assertions.
 //! - Unicode properties: `\p{L}`, `\p{Lu}`, `\p{Greek}`, `\p{Script=Han}`,
 //!   `\P{...}`, the `key=value` forms `General_Category=...`, `Script=...` and
 //!   `Block=...`, and block shorthands such as `\p{InBasicLatin}`.

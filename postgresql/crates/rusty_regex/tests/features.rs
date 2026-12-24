@@ -356,3 +356,16 @@ fn newline_matching_modes() {
     assert!(!matched("(?p:a.b)", "a\nb"));
     assert!(matched("(?w:^b)", "a\nb"));
 }
+
+#[test]
+fn posix_word_boundary_classes() {
+    assert!(matched("[[:<:]]ab", "ab cd"));
+    assert!(matched("[[:<:]]cd", "ab cd"));
+    assert!(!matched("[[:<:]]cd", "abcd"));
+    assert!(!matched("[[:>:]]d", "ab cd"));
+    assert!(!matched("[[:>:]]ab", "ab cd"));
+    assert!(matched("[[:>:]]", "abc"));
+    assert!(matched("[[:<:]][0-9]", "1 2"));
+    assert!(!matched("[[:<:]][0-9]", "a1"));
+    assert!(matched("[[:<:]]", "abc "));
+}

@@ -119,6 +119,13 @@ impl Parser {
         self.chars.get(self.pos + offset).copied()
     }
 
+    /// Returns `true` when the upcoming characters are exactly `text`.
+    fn starts_with(&self, text: &str) -> bool {
+        text.chars()
+            .enumerate()
+            .all(|(offset, ch)| self.peek_at(offset) == Some(ch))
+    }
+
     fn eat(&mut self, c: char) -> bool {
         if self.peek() == Some(c) {
             self.pos += 1;
@@ -341,7 +348,19 @@ impl Parser {
         };
         match c {
             '(' => self.parse_group(depth),
-            '[' => self.parse_class(depth),
+            '[' => {
+                // PostgreSQL's word-boundary character classes are zero-width
+                // assertions rather than sets of characters.
+                if self.starts_with("[[:<:]]") {
+                    self.pos += 7;
+                    return Ok(Ast::Assert(AssertKind::WordStart));
+                }
+                if self.starts_with("[[:>:]]") {
+                    self.pos += 7;
+                    return Ok(Ast::Assert(AssertKind::WordEnd));
+                }
+                self.parse_class(depth)
+            }
             '.' => {
                 self.pos += 1;
                 Ok(Ast::Any {
