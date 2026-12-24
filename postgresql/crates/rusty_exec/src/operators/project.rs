@@ -30,7 +30,13 @@ impl ExecNode for ProjectNode {
             .map(|expression| expression.eval(&batch))
             .collect::<Result<Vec<_>, _>>();
         match columns.and_then(|columns| Batch::try_new_with_len(columns, batch.len())) {
-            Ok(projected) => Some(Ok(projected)),
+            Ok(projected) => {
+                let projected = match batch.tids() {
+                    Some(tids) => projected.with_tids(tids.to_vec()),
+                    None => projected,
+                };
+                Some(Ok(projected))
+            }
             Err(error) => Some(Err(error)),
         }
     }

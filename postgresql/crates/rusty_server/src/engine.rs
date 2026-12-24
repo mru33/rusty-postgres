@@ -1378,15 +1378,17 @@ impl TableProvider for HeapProvider {
 
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let rows = store
-            .scan_rows(self.oid, self.method, self.schema.len(), batch_size)
+        let scanned = store
+            .scan_rows_with_tids(self.oid, self.method, self.schema.len(), batch_size)
             .map_err(exec_from_db)?;
-        let rows = rows
-            .into_iter()
-            .map(|row| project_row(row, &self.schema, &self.mapping))
+        let rows = scanned
+            .iter()
+            .map(|(row, _)| project_row(row.clone(), &self.schema, &self.mapping))
             .collect();
+        let tids = scanned.into_iter().map(|(_, tid)| tid).collect();
         Ok(Box::new(HeapCursor {
             rows,
+            tids,
             types: self.schema.iter().map(|column| column.type_oid).collect(),
             position: 0,
             batch_size: batch_size.max(1),
@@ -1415,6 +1417,7 @@ impl TableProvider for HeapProvider {
 /// A [`TableCursor`] over materialized relation rows.
 struct HeapCursor {
     rows: Vec<Vec<Datum>>,
+    tids: Vec<u64>,
     types: Vec<u32>,
     position: usize,
     batch_size: usize,
@@ -1422,6 +1425,10 @@ struct HeapCursor {
 
 impl TableCursor for HeapCursor {
     fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        Ok(self.next_batch_with_tids()?.map(|(batch, _)| batch))
+    }
+
+    fn next_batch_with_tids(&mut self) -> Result<Option<(Batch, Vec<ExecTid>)>, ExecError> {
         if self.position >= self.rows.len() {
             return Ok(None);
         }
@@ -1430,8 +1437,12 @@ impl TableCursor for HeapCursor {
             .saturating_add(self.batch_size)
             .min(self.rows.len());
         let batch = Batch::from_rows(&self.rows[self.position..end], &self.types)?;
+        let tids = self.tids[self.position..end]
+            .iter()
+            .map(|raw| ExecTid::new(*raw))
+            .collect();
         self.position = end;
-        Ok(Some(batch))
+        Ok(Some((batch, tids)))
     }
 }
 
@@ -1592,6 +1603,71 @@ impl TableSink for HeapSink {
     fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
         let mut store = self.store.borrow_mut();
         store.delete_row(self.method, row).map_err(exec_from_db)?;
+        Ok(row.to_vec())
+    }
+
+    fn update_at(
+        &mut self,
+        tid: ExecTid,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<Vec<Datum>, ExecError> {
+        if self.method != AccessMethod::Heap {
+            return self.update(old, new);
+        }
+        let mut store = self.store.borrow_mut();
+        let heap_tid = decode_heap_tid(tid);
+        let oid = store.sink_oid;
+        let xid = store.xid;
+        let command_id = store.command_id;
+        store
+            .check_unique(oid, &new, Some(tid.raw()))
+            .map_err(exec_from_db)?;
+        let new_tid = {
+            let data_dir = store.data_dir.clone();
+            let table = ensure_storage(&mut store.relations, &data_dir, oid, self.method)
+                .map_err(exec_from_db)?;
+            let TableStorage::Heap(table) = table else {
+                return Err(exec_from_db(wrong_storage()));
+            };
+            table
+                .update(heap_tid, xid, command_id, &new)
+                .map_err(|error| exec_from_db(heap_error(error)))?
+        };
+        store.index_remove(oid, old, tid.raw()).map_err(exec_from_db)?;
+        store
+            .index_add(oid, &new, encode_heap_tid(new_tid), xid)
+            .map_err(exec_from_db)?;
+        store.updated += 1;
+        store.dirty.insert(oid.value());
+        store.stats.record_modification(oid.value(), 0, 1, 0);
+        Ok(new)
+    }
+
+    fn delete_at(&mut self, tid: ExecTid, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        if self.method != AccessMethod::Heap {
+            return self.delete(row);
+        }
+        let mut store = self.store.borrow_mut();
+        let heap_tid = decode_heap_tid(tid);
+        let oid = store.sink_oid;
+        let xid = store.xid;
+        let command_id = store.command_id;
+        {
+            let data_dir = store.data_dir.clone();
+            let table = ensure_storage(&mut store.relations, &data_dir, oid, self.method)
+                .map_err(exec_from_db)?;
+            let TableStorage::Heap(table) = table else {
+                return Err(exec_from_db(wrong_storage()));
+            };
+            table
+                .delete(heap_tid, xid, command_id)
+                .map_err(|error| exec_from_db(heap_error(error)))?;
+        }
+        store.index_remove(oid, row, tid.raw()).map_err(exec_from_db)?;
+        store.deleted += 1;
+        store.dirty.insert(oid.value());
+        store.stats.record_modification(oid.value(), 0, 0, 1);
         Ok(row.to_vec())
     }
 }
@@ -5883,6 +5959,11 @@ fn index_key(index: &IndexStorage, values: &[Datum]) -> Vec<Datum> {
 /// Encodes a heap tuple identifier as the executor's opaque 64-bit value.
 fn encode_heap_tid(tid: Tid) -> u64 {
     (u64::from(tid.block()) << 16) | u64::from(tid.offset())
+}
+
+/// Decodes an executor tuple id into a heap tuple identifier.
+fn decode_heap_tid(tid: ExecTid) -> Tid {
+    Tid::new((tid.raw() >> 16) as u32, (tid.raw() & 0xffff) as u16)
 }
 
 /// Encodes a columnar row identifier as the executor's opaque 64-bit value.

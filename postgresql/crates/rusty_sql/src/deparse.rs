@@ -559,6 +559,7 @@ impl Deparser {
                 pattern,
                 escape,
                 case_insensitive,
+                similar,
                 negated,
             } => {
                 self.expr(expr);
@@ -567,7 +568,11 @@ impl Deparser {
                     self.kw("NOT");
                     self.space();
                 }
-                if *case_insensitive {
+                if *similar {
+                    self.kw("SIMILAR");
+                    self.space();
+                    self.kw("TO");
+                } else if *case_insensitive {
                     self.kw("ILIKE");
                 } else {
                     self.kw("LIKE");
@@ -964,7 +969,7 @@ impl Deparser {
                     FunctionArg::Expr(expr) => self.expr(expr),
                 }
             }
-            if !call.order_by.is_empty() {
+            if !call.order_by.is_empty() && !call.within_group {
                 if !call.args.is_empty() {
                     self.space();
                 }
@@ -976,6 +981,20 @@ impl Deparser {
             }
         }
         self.push_char(')');
+        if !call.order_by.is_empty() && call.within_group {
+            self.space();
+            self.kw("WITHIN");
+            self.space();
+            self.kw("GROUP");
+            self.space();
+            self.push_char('(');
+            self.kw("ORDER");
+            self.space();
+            self.kw("BY");
+            self.space();
+            self.order_by_list(&call.order_by);
+            self.push_char(')');
+        }
         if let Some(filter) = &call.filter {
             self.space();
             self.kw("FILTER");

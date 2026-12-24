@@ -1340,7 +1340,8 @@ fn type_label(oid: u32) -> &'static str {
 }
 
 /// Maps an array type OID to its element OID.
-fn array_element_oid(oid: u32) -> Option<u32> {
+#[must_use]
+pub fn array_element_oid(oid: u32) -> Option<u32> {
     Some(match oid {
         OID_BOOL_ARRAY => OID_BOOL,
         OID_BYTEA_ARRAY => OID_BYTEA,

@@ -464,6 +464,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 pub struct AggregateState {
     kind: AggregateKind,
     state: State,
+    preserve_order: bool,
 }
 
 /// The type-specific accumulator behind an [`AggregateState`].
@@ -596,7 +597,20 @@ impl AggregateState {
                 fractions: Vec::new(),
             },
         };
-        Self { kind, state }
+        Self {
+            kind,
+            state,
+            preserve_order: false,
+        }
+    }
+
+    /// Creates a fresh state for one aggregate kind whose input order is
+    /// significant (for `WITHIN GROUP (ORDER BY ...)`).
+    #[must_use]
+    pub fn init_ordered(kind: AggregateKind) -> Self {
+        let mut state = Self::init(kind);
+        state.preserve_order = true;
+        state
     }
 
     /// Returns the aggregate this state belongs to.
@@ -865,6 +879,7 @@ impl AggregateState {
     /// empty average is `NULL`.
     pub fn finalize(self) -> Result<Datum, FuncError> {
         let kind = self.kind;
+        let preserve_order = self.preserve_order;
         match self.state {
             State::Count(count) => Ok(Datum::Int8(count)),
             State::Sum { accumulator, count } => {
@@ -939,7 +954,7 @@ impl AggregateState {
             State::Percentile {
                 mut values,
                 fraction,
-            } => finalize_percentile(kind, &mut values, fraction),
+            } => finalize_percentile(kind, &mut values, fraction, preserve_order),
             State::Mode(counts) => {
                 let mut best: Option<(Datum, usize)> = None;
                 for (value, count) in counts {
@@ -981,7 +996,7 @@ impl AggregateState {
             State::PercentileArray {
                 mut values,
                 fractions,
-            } => finalize_percentile_array(&mut values, &fractions),
+            } => finalize_percentile_array(&mut values, &fractions, preserve_order),
             State::Unsupported => Err(FuncError::Unsupported(
                 "json_objectagg is not supported".into(),
             )),
@@ -993,9 +1008,12 @@ impl AggregateState {
 fn finalize_percentile_array(
     values: &mut Vec<Datum>,
     fractions: &[f64],
+    preserve_order: bool,
 ) -> Result<Datum, FuncError> {
     values.retain(|value| !value.is_null());
-    sort_values(values)?;
+    if !preserve_order {
+        sort_values(values)?;
+    }
     if values.is_empty() || fractions.is_empty() {
         return Ok(Datum::Array(Vec::new()));
     }
@@ -1150,6 +1168,7 @@ fn finalize_percentile(
     kind: AggregateKind,
     values: &mut Vec<Datum>,
     fraction: Option<f64>,
+    preserve_order: bool,
 ) -> Result<Datum, FuncError> {
     let Some(fraction) = fraction else {
         return Ok(Datum::Null);
@@ -1158,16 +1177,18 @@ fn finalize_percentile(
     if values.is_empty() {
         return Ok(Datum::Null);
     }
-    let mut failure = None;
-    values.sort_by(|left, right| match compare_values(left, right) {
-        Ok(ordering) => ordering,
-        Err(error) => {
-            failure = Some(error);
-            Ordering::Equal
+    if !preserve_order {
+        let mut failure = None;
+        values.sort_by(|left, right| match compare_values(left, right) {
+            Ok(ordering) => ordering,
+            Err(error) => {
+                failure = Some(error);
+                Ordering::Equal
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
         }
-    });
-    if let Some(error) = failure {
-        return Err(error);
     }
     let length = values.len();
     if kind == AggregateKind::PercentileDisc {

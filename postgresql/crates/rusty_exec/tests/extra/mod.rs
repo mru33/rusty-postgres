@@ -146,6 +146,7 @@ fn push_insert_with_returning_matches_pull() {
             vec![vec![int4_const(9), text_const("z"), int4_const(90)]],
             main_schema(),
         )),
+        on_conflict: None,
         returning: vec![
             target(1, "id", var(1, 1, "id", OID_INT4)),
             target(2, "value", var(1, 3, "value", OID_INT4)),

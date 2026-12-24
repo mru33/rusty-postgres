@@ -265,6 +265,7 @@ define_keywords! {
     Where => "WHERE",
     Window => "WINDOW",
     With => "WITH",
+    Within => "WITHIN",
     Without => "WITHOUT",
     Work => "WORK",
     Write => "WRITE",

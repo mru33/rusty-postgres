@@ -38,7 +38,8 @@ use crate::error::{PlannerError, SqlState};
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
     CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    MergeActionPlan, MergeQuery, MergeWhenPlan, OpKind, Param, Query, RangeTblEntry,
+    MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan,
+    OnConflictTarget, OpKind, Param, Query, RangeTblEntry,
     ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UnaryKind, UpdateQuery, Var,
     WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
 };
@@ -722,7 +723,23 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_subquery(expr) || list.iter().any(contains_subquery)
         }
-        Expr::Like { expr, pattern, .. } => contains_subquery(expr) || contains_subquery(pattern),
+        Expr::Subscript {
+            expr, lower, upper, ..
+        } => {
+            contains_subquery(expr)
+                || lower.as_deref().is_some_and(contains_subquery)
+                || upper.as_deref().is_some_and(contains_subquery)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            contains_subquery(expr)
+                || contains_subquery(pattern)
+                || escape.as_deref().is_some_and(contains_subquery)
+        }
         Expr::Bool { args, .. }
         | Expr::Row(args)
         | Expr::Greatest { args, .. }
@@ -1797,22 +1814,26 @@ fn analyze_expr(
             pattern,
             escape,
             case_insensitive,
+            similar,
             negated,
         } => {
-            if escape.is_some() {
-                return Err(PlannerError::Unsupported {
-                    feature: "LIKE ... ESCAPE".to_owned(),
-                    position: position(expr.span),
-                });
-            }
             let inner = analyze_expr(inner, ctx, allow_aggregates)?;
             let pattern = analyze_expr(pattern, ctx, allow_aggregates)?;
             let inner = coerce_to(inner, OID_TEXT, position(expr.span))?;
             let pattern = coerce_to(pattern, OID_TEXT, position(expr.span))?;
+            let escape = escape
+                .as_ref()
+                .map(|escape| {
+                    let analyzed = analyze_expr(escape, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_TEXT, position(escape.span)).map(Box::new)
+                })
+                .transpose()?;
             Ok(Expr::Like {
                 expr: Box::new(inner),
                 pattern: Box::new(pattern),
+                escape,
                 case_insensitive: *case_insensitive,
+                similar: *similar,
                 negated: *negated,
             })
         }
@@ -2014,10 +2035,41 @@ fn analyze_expr(
                 }
             }
         }
-        ExprKind::Subscript { .. } => Err(PlannerError::Unsupported {
-            feature: "array subscripts".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::Subscript {
+            expr: inner,
+            lower,
+            upper,
+            is_slice,
+        } => {
+            let base = analyze_expr(inner, ctx, allow_aggregates)?;
+            let lower = lower
+                .as_ref()
+                .map(|item| {
+                    let analyzed = analyze_expr(item, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_INT4, position(item.span)).map(Box::new)
+                })
+                .transpose()?;
+            let upper = upper
+                .as_ref()
+                .map(|item| {
+                    let analyzed = analyze_expr(item, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_INT4, position(item.span)).map(Box::new)
+                })
+                .transpose()?;
+            let base_type = base.expr_type();
+            let result_type = if *is_slice {
+                base_type
+            } else {
+                rusty_types::typeio::array_element_oid(base_type).unwrap_or(base_type)
+            };
+            Ok(Expr::Subscript {
+                expr: Box::new(base),
+                lower,
+                upper,
+                is_slice: *is_slice,
+                result_type,
+            })
+        }
         ExprKind::FieldAccess { .. } => Err(PlannerError::Unsupported {
             feature: "composite field access".to_owned(),
             position: position(expr.span),
@@ -2195,7 +2247,9 @@ fn analyze_binary(
             Ok(Expr::Like {
                 expr: Box::new(left_expr),
                 pattern: Box::new(right_expr),
+                escape: None,
                 case_insensitive,
+                similar: false,
                 negated,
             })
         }
@@ -2318,6 +2372,9 @@ fn is_aggregate_name(name: &str) -> bool {
             | "jsonb_agg"
             | "json_object_agg"
             | "jsonb_object_agg"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "mode"
     )
 }
 
@@ -2392,14 +2449,13 @@ fn analyze_function(
     let name = function_basename(&call.name);
     let position = position(call.span);
 
-    if !call.order_by.is_empty() {
-        return Err(PlannerError::Unsupported {
-            feature: format!("ORDER BY inside function \"{name}\""),
-            position,
-        });
-    }
-
     if let Some(over) = &call.over {
+        if !call.order_by.is_empty() {
+            return Err(PlannerError::Unsupported {
+                feature: format!("ORDER BY inside function \"{name}\""),
+                position,
+            });
+        }
         return analyze_window_function(call, over, ctx);
     }
 
@@ -2446,7 +2502,36 @@ fn analyze_function(
                 }
             }
         }
-        if name == "count" {
+        let order_by = if call.order_by.is_empty() {
+            Vec::new()
+        } else {
+            analyze_order_by(&call.order_by, ctx, &[], false)?
+        };
+        let ordered_set = matches!(
+            name.as_str(),
+            "percentile_cont" | "percentile_disc" | "mode"
+        );
+        if ordered_set {
+            if order_by.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: format!("{name} requires WITHIN GROUP (ORDER BY ...)"),
+                    position,
+                });
+            }
+            if name == "mode" {
+                if !args.is_empty() {
+                    return Err(PlannerError::Syntax {
+                        message: "mode() takes no direct arguments".to_owned(),
+                        position,
+                    });
+                }
+            } else if args.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: format!("{name} requires exactly one direct argument"),
+                    position,
+                });
+            }
+        } else if name == "count" {
             if !call.star && args.len() != 1 {
                 return Err(PlannerError::Syntax {
                     message: "count must have exactly one argument or *".to_owned(),
@@ -2487,15 +2572,31 @@ fn analyze_function(
             }
             None => None,
         };
-        let result_type = aggregate_result_type(&name, &args);
+        let result_type = if name == "percentile_cont" {
+            OID_FLOAT8
+        } else if ordered_set {
+            order_by
+                .first()
+                .map_or(OID_UNKNOWN, |key| key.expr.expr_type())
+        } else {
+            aggregate_result_type(&name, &args)
+        };
         return Ok(Expr::Aggregate(AggregateExpr {
             name,
             args,
             distinct: call.distinct,
             filter,
+            order_by,
             star: call.star,
             result_type,
         }));
+    }
+
+    if !call.order_by.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: format!("ORDER BY inside function \"{name}\""),
+            position,
+        });
     }
 
     // Scalar functions.
@@ -4272,12 +4373,126 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         }
     };
 
-    if let Some(on_conflict) = &stmt.on_conflict {
-        return Err(PlannerError::Unsupported {
-            feature: "ON CONFLICT".to_owned(),
-            position: position(on_conflict.span),
-        });
-    }
+    let on_conflict = match &stmt.on_conflict {
+        None => None,
+        Some(on_conflict) => {
+            let target = match &on_conflict.target {
+                None => catalog
+                    .indexes_on(relation.oid)
+                    .filter(|index| index.unique && index.predicate.is_none())
+                    .min_by_key(|index| if index.primary { 0 } else { 1 })
+                    .and_then(|index| {
+                        let columns: Vec<ResolvedColumn> = index
+                            .columns
+                            .iter()
+                            .map(|attnum| {
+                                rte.columns
+                                    .iter()
+                                    .find(|column| column.attnum == *attnum)
+                                    .cloned()
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        (!columns.is_empty()).then_some(OnConflictTarget::Columns(columns))
+                    }),
+                Some(sql::ConflictTarget::Columns(idents)) => Some(OnConflictTarget::Columns(
+                    idents
+                        .iter()
+                        .map(|ident| {
+                            resolve_target_column(
+                                &rte,
+                                std::slice::from_ref(&sql::Ident {
+                                    value: ident.value.clone(),
+                                    quoted: ident.quoted,
+                                    span: ident.span,
+                                }),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                )),
+                Some(sql::ConflictTarget::Constraint(name)) => {
+                    let constraint = catalog
+                        .constraints_on(relation.oid)
+                        .find(|constraint| constraint.name == name.value)
+                        .ok_or_else(|| PlannerError::UndefinedObject {
+                            name: format!("constraint \"{}\" for table \"{}\"", name.value, relation.name),
+                            position: position(name.span),
+                        })?;
+                    let columns: Vec<ResolvedColumn> = constraint
+                        .columns
+                        .iter()
+                        .map(|attnum| {
+                            rte.columns
+                                .iter()
+                                .find(|column| column.attnum == *attnum)
+                                .cloned()
+                                .ok_or_else(|| PlannerError::UndefinedColumn {
+                                    name: format!("constraint column {attnum}"),
+                                    position: position(name.span),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(OnConflictTarget::Columns(columns))
+                }
+            };
+            let mut excluded = rte.clone();
+            excluded.rte_index = 2;
+            excluded.alias = "excluded".to_owned();
+            excluded.relation_name = "excluded".to_owned();
+            excluded.relation_oid = rusty_catalog::Oid::INVALID;
+            let conflict_rtable = [rte.clone(), excluded];
+            let conflict_ctx = Ctx::new(catalog, &conflict_rtable, &[]);
+            let action = match &on_conflict.action {
+                sql::ConflictAction::DoNothing => OnConflictAction::DoNothing,
+                sql::ConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } => {
+                    let mut resolved = Vec::with_capacity(assignments.len());
+                    for assignment in assignments {
+                        let column = resolve_target_column(&rte, &assignment.target)?;
+                        if resolved
+                            .iter()
+                            .any(|existing: &Assignment| existing.column.attnum == column.attnum)
+                        {
+                            return Err(PlannerError::Syntax {
+                                message: format!(
+                                    "multiple assignments to same column \"{}\"",
+                                    column.name
+                                ),
+                                position: position(assignment.target[0].span),
+                            });
+                        }
+                        let value = analyze_expr(&assignment.value, &conflict_ctx, false)?;
+                        let value = if matches!(value, Expr::Default) {
+                            value
+                        } else {
+                            coerce_to(value, column.type_oid, position(assignment.value.span))?
+                        };
+                        resolved.push(Assignment { column, value });
+                    }
+                    let where_clause = match where_clause {
+                        Some(where_clause) => {
+                            let analyzed = analyze_expr(where_clause, &conflict_ctx, false)?;
+                            Some(analyze_boolean(
+                                analyzed,
+                                where_clause.span,
+                                "ON CONFLICT WHERE",
+                            )?)
+                        }
+                        None => None,
+                    };
+                    OnConflictAction::DoUpdate {
+                        assignments: resolved,
+                        where_clause,
+                    }
+                }
+            };
+            Some(OnConflictPlan {
+                target,
+                action,
+            })
+        }
+    };
 
     let returning_ctx = Ctx::new(catalog, std::slice::from_ref(&rte), &[]);
     let returning = analyze_target_list(&stmt.returning, &returning_ctx, false)?;
@@ -4286,6 +4501,7 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         relation: rte,
         columns,
         source,
+        on_conflict,
         returning,
     })
 }

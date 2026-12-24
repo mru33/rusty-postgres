@@ -475,6 +475,8 @@ pub struct RecursiveUnionPlan {
     pub working_table: Box<Plan>,
     /// Recursive term.
     pub recursive_term: Box<Plan>,
+    /// `true` for `UNION ALL` (keep duplicates), `false` for `UNION`.
+    pub union_all: bool,
     /// Maximum number of iterations before the union stops.
     pub max_depth: usize,
     /// Output schema.
@@ -587,6 +589,8 @@ pub struct InsertPlan {
     pub columns: Vec<PlanColumn>,
     /// Plan producing the rows to insert.
     pub source: Box<Plan>,
+    /// Optional `ON CONFLICT` clause.
+    pub on_conflict: Option<crate::query::OnConflictPlan>,
     /// `RETURNING` expressions.
     pub returning: Vec<TargetEntry>,
     /// Cost and cardinality (rows inserted).

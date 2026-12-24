@@ -121,7 +121,7 @@ pub(crate) fn compile_work_table_scan(
     }))
 }
 
-/// Iterates the recursive term over the working table, deduplicating rows.
+/// Iterates the recursive term over the working table.
 struct RecursiveUnionNode {
     schema: Vec<PlanColumn>,
     types: Vec<u32>,
@@ -129,6 +129,7 @@ struct RecursiveUnionNode {
     runtime: Runtime,
     recursive_plan: Plan,
     working: Rc<RefCell<Vec<Vec<Datum>>>>,
+    union_all: bool,
     max_depth: usize,
     batch_size: usize,
     output: Option<Vec<Vec<Datum>>>,
@@ -163,7 +164,7 @@ impl RecursiveUnionNode {
         let mut working = Vec::new();
         while let Some(batch) = self.seed.next_batch() {
             for row in batch?.rows() {
-                if seen.insert(HashKey::from_row(&row)) {
+                if self.union_all || seen.insert(HashKey::from_row(&row)) {
                     working.push(row);
                 }
             }
@@ -184,7 +185,7 @@ impl RecursiveUnionNode {
             let mut next = Vec::new();
             while let Some(batch) = node.next_batch() {
                 for row in batch?.rows() {
-                    if seen.insert(HashKey::from_row(&row)) {
+                    if self.union_all || seen.insert(HashKey::from_row(&row)) {
                         next.push(row);
                     }
                 }
@@ -243,6 +244,7 @@ pub(crate) fn compile_recursive_union(
         runtime: compiler.runtime(),
         recursive_plan: (*node.recursive_term).clone(),
         working: Rc::new(RefCell::new(Vec::new())),
+        union_all: node.union_all,
         max_depth: node.max_depth,
         batch_size: compiler.batch_size(),
         output: None,

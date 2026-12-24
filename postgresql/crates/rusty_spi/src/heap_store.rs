@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rusty_catalog::Oid;
-use rusty_exec::{Batch, ExecError, TableCursor, TableProvider, TableSink};
+use rusty_exec::{Batch, ExecError, TableCursor, TableProvider, TableSink, Tid as ExecTid};
 use rusty_heap::{HeapTable, Tid, fork_path};
 use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId};
 use rusty_planner::plan::PlanColumn;
@@ -125,7 +125,8 @@ impl TableProvider for HeapProvider {
             .map_err(exec_heap)?;
         let types: Vec<u32> = self.schema.iter().map(|column| column.type_oid).collect();
         Ok(Box::new(HeapCursor {
-            rows: tuples.into_iter().map(|tuple| tuple.values).collect(),
+            rows: tuples.iter().map(|tuple| tuple.values.clone()).collect(),
+            tids: tuples.iter().map(|tuple| encode_heap_tid(tuple.tid)).collect(),
             types,
             position: 0,
             batch_size: batch_size.max(1),
@@ -136,6 +137,7 @@ impl TableProvider for HeapProvider {
 /// A [`TableCursor`] over materialized heap rows.
 struct HeapCursor {
     rows: Vec<Vec<Datum>>,
+    tids: Vec<u64>,
     types: Vec<u32>,
     position: usize,
     batch_size: usize,
@@ -143,6 +145,10 @@ struct HeapCursor {
 
 impl TableCursor for HeapCursor {
     fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        Ok(self.next_batch_with_tids()?.map(|(batch, _)| batch))
+    }
+
+    fn next_batch_with_tids(&mut self) -> Result<Option<(Batch, Vec<ExecTid>)>, ExecError> {
         if self.position >= self.rows.len() {
             return Ok(None);
         }
@@ -151,9 +157,23 @@ impl TableCursor for HeapCursor {
             .saturating_add(self.batch_size)
             .min(self.rows.len());
         let batch = Batch::from_rows(&self.rows[self.position..end], &self.types)?;
+        let tids = self.tids[self.position..end]
+            .iter()
+            .map(|raw| ExecTid::new(*raw))
+            .collect();
         self.position = end;
-        Ok(Some(batch))
+        Ok(Some((batch, tids)))
     }
+}
+
+/// Encodes a heap tuple identifier as an executor tuple id.
+fn encode_heap_tid(tid: Tid) -> u64 {
+    (u64::from(tid.block()) << 16) | u64::from(tid.offset())
+}
+
+/// Decodes an executor tuple id into a heap tuple identifier.
+fn decode_heap_tid(tid: ExecTid) -> Tid {
+    Tid::new((tid.raw() >> 16) as u32, (tid.raw() & 0xffff) as u16)
 }
 
 /// A [`TableSink`] that writes through the heap using the statement's MVCC
@@ -210,6 +230,39 @@ impl TableSink for HeapSink {
             HeapStore::relation(&mut heap.relations, &heap.paths, oid).map_err(exec_bridge)?;
         table
             .delete(tid, heap.xid, heap.command_id)
+            .map_err(exec_heap)?;
+        heap.deleted += 1;
+        Ok(row.to_vec())
+    }
+
+    fn update_at(
+        &mut self,
+        tid: ExecTid,
+        _old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<Vec<Datum>, ExecError> {
+        let mut store = self.store.borrow_mut();
+        let heap = &mut *store;
+        let oid = heap.sink_oid;
+        let heap_tid = decode_heap_tid(tid);
+        let table =
+            HeapStore::relation(&mut heap.relations, &heap.paths, oid).map_err(exec_bridge)?;
+        table
+            .update(heap_tid, heap.xid, heap.command_id, &new)
+            .map_err(exec_heap)?;
+        heap.updated += 1;
+        Ok(new)
+    }
+
+    fn delete_at(&mut self, tid: ExecTid, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        let mut store = self.store.borrow_mut();
+        let heap = &mut *store;
+        let oid = heap.sink_oid;
+        let heap_tid = decode_heap_tid(tid);
+        let table =
+            HeapStore::relation(&mut heap.relations, &heap.paths, oid).map_err(exec_bridge)?;
+        table
+            .delete(heap_tid, heap.xid, heap.command_id)
             .map_err(exec_heap)?;
         heap.deleted += 1;
         Ok(row.to_vec())

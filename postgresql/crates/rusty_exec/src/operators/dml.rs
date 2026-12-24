@@ -9,19 +9,20 @@
 //! column-default catalog interface.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
-use rusty_funcs::cast;
+use rusty_funcs::{Registry, cast};
 use rusty_planner::plan::{DeletePlan, InsertPlan, PlanColumn, UpdatePlan};
-use rusty_planner::query::{Expr, TargetEntry};
+use rusty_planner::query::{Expr, OnConflictAction, OnConflictTarget, TargetEntry};
 use rusty_types::datum::Datum;
 use rusty_types::oid::OID_INVALID;
 
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
-use crate::expr::{CompiledExpr, Layout};
-use crate::provider::TableSink;
+use crate::expr::{CompiledExpr, Layout, compare_values};
+use crate::index::Tid;
+use crate::provider::{TableProvider, TableSink};
 use crate::vector::Batch;
 
 /// Builds the output schema of a `RETURNING` list.
@@ -69,6 +70,60 @@ fn project_returning(
     Ok(batches)
 }
 
+/// What a compiled `ON CONFLICT` clause does.
+enum ConflictAction {
+    DoNothing,
+    DoUpdate {
+        assignments: Vec<(usize, CompiledExpr)>,
+        where_clause: Option<CompiledExpr>,
+    },
+}
+
+/// A compiled `ON CONFLICT` clause.
+struct ConflictPlan {
+    target: Vec<usize>,
+    action: ConflictAction,
+}
+
+/// One row visible to conflict detection.
+struct ConflictRow {
+    tid: Option<Tid>,
+    row: Vec<Datum>,
+}
+
+/// Evaluates one compiled expression over a single row.
+fn eval_single(
+    expression: &CompiledExpr,
+    row: &[Datum],
+    types: &[u32],
+) -> Result<Datum, ExecError> {
+    let owned = row.to_vec();
+    let batch = Batch::from_rows(std::slice::from_ref(&owned), types)?;
+    let vector = expression.eval(&batch)?;
+    Ok(vector.get(0).unwrap_or(Datum::Null))
+}
+
+/// Returns whether two rows conflict on the target columns. NULL values never
+/// conflict, matching unique-index semantics.
+fn conflict_match(
+    registry: &Registry,
+    target: &[usize],
+    left: &[Datum],
+    right: &[Datum],
+) -> Result<bool, ExecError> {
+    for index in target {
+        let left_value = left.get(*index).unwrap_or(&Datum::Null);
+        let right_value = right.get(*index).unwrap_or(&Datum::Null);
+        if left_value.is_null() || right_value.is_null() {
+            return Ok(false);
+        }
+        if compare_values(registry, left_value, right_value)? != std::cmp::Ordering::Equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Pulls one source batch at a time through a sink.
 struct InsertNode {
     schema: Vec<PlanColumn>,
@@ -79,26 +134,169 @@ struct InsertNode {
     targets: Vec<usize>,
     returning: Vec<CompiledExpr>,
     pending: VecDeque<Batch>,
+    on_conflict: Option<ConflictPlan>,
+    provider: Option<Rc<dyn TableProvider>>,
+    conflict_rows: Option<Vec<ConflictRow>>,
+    affected: HashSet<usize>,
+    combined_types: Vec<u32>,
+    registry: Rc<Registry>,
     finished: bool,
     batch_size: usize,
 }
 
 impl InsertNode {
-    /// Inserts one source batch.
-    fn apply(&mut self, batch: Batch) -> Result<Vec<Batch>, ExecError> {
-        let mut rows = Vec::with_capacity(batch.len());
-        for row in batch.rows() {
-            let mut full = vec![Datum::Null; self.sink_schema.len()];
-            for (source, target) in self.targets.iter().enumerate() {
-                full[*target] = row.get(source).cloned().unwrap_or(Datum::Null);
-            }
-            rows.push(cast_row(&full, &self.sink_schema)?);
+    /// Loads the target relation's current rows on first use.
+    fn ensure_conflict_rows(&mut self) -> Result<(), ExecError> {
+        if self.conflict_rows.is_some() {
+            return Ok(());
         }
-        let stored = self.sink.borrow_mut().insert(&rows)?;
+        let mut rows = Vec::new();
+        if let Some(provider) = &self.provider {
+            let mut cursor = provider.scan(self.batch_size)?;
+            loop {
+                match cursor.next_batch_with_tids()? {
+                    Some((batch, tids)) => {
+                        for (index, row) in batch.rows().into_iter().enumerate() {
+                            let tid = tids
+                                .get(index)
+                                .copied()
+                                .filter(|tid| *tid != Tid::INVALID);
+                            rows.push(ConflictRow { tid, row });
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.conflict_rows = Some(rows);
+        Ok(())
+    }
+
+    /// Builds a full-width target row from one source row.
+    fn full_row(&self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        let mut full = vec![Datum::Null; self.sink_schema.len()];
+        for (source, target) in self.targets.iter().enumerate() {
+            full[*target] = row.get(source).cloned().unwrap_or(Datum::Null);
+        }
+        cast_row(&full, &self.sink_schema)
+    }
+
+    /// Inserts one source batch, resolving conflicts when requested.
+    fn apply(&mut self, batch: Batch) -> Result<Vec<Batch>, ExecError> {
+        let stored = if self.on_conflict.is_none() {
+            let mut rows = Vec::with_capacity(batch.len());
+            for row in batch.rows() {
+                rows.push(self.full_row(&row)?);
+            }
+            self.sink.borrow_mut().insert(&rows)?
+        } else {
+            self.apply_conflict(batch)?
+        };
         if self.returning.is_empty() {
             return Ok(Vec::new());
         }
         project_returning(&self.returning, &stored, &self.sink_types, self.batch_size)
+    }
+
+    /// Inserts one source batch with `ON CONFLICT` handling.
+    fn apply_conflict(&mut self, batch: Batch) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let Some(conflict) = self.on_conflict.as_ref() else {
+            return Err(ExecError::Plan("missing conflict plan".into()));
+        };
+        let target = conflict.target.clone();
+        let action = match &conflict.action {
+            ConflictAction::DoNothing => ConflictAction::DoNothing,
+            ConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            } => ConflictAction::DoUpdate {
+                assignments: assignments.clone(),
+                where_clause: where_clause.clone(),
+            },
+        };
+        self.ensure_conflict_rows()?;
+        let mut stored_rows = Vec::new();
+        for row in batch.rows() {
+            let full = self.full_row(&row)?;
+            let mut conflict_index = None;
+            if let Some(rows) = &self.conflict_rows {
+                for (index, candidate) in rows.iter().enumerate() {
+                    if conflict_match(&self.registry, &target, &candidate.row, &full)? {
+                        conflict_index = Some(index);
+                        break;
+                    }
+                }
+            }
+            match conflict_index {
+                Some(index) => match &action {
+                    ConflictAction::DoNothing => {}
+                    ConflictAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } => {
+                        let existing = self
+                            .conflict_rows
+                            .as_ref()
+                            .and_then(|rows| rows.get(index))
+                            .map(|row| row.row.clone())
+                            .unwrap_or_default();
+                        let mut combined = existing.clone();
+                        combined.extend(full.iter().cloned());
+                        if let Some(where_clause) = where_clause {
+                            if !matches!(
+                                eval_single(where_clause, &combined, &self.combined_types)?,
+                                Datum::Bool(true)
+                            ) {
+                                continue;
+                            }
+                        }
+                        if self.affected.contains(&index) {
+                            return Err(ExecError::CardinalityViolation(
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .into(),
+                            ));
+                        }
+                        let mut new = existing.clone();
+                        for (column, expression) in assignments {
+                            new[*column] =
+                                eval_single(expression, &combined, &self.combined_types)?;
+                        }
+                        let new = cast_row(&new, &self.sink_schema)?;
+                        let tid = self
+                            .conflict_rows
+                            .as_ref()
+                            .and_then(|rows| rows.get(index))
+                            .and_then(|row| row.tid);
+                        let stored = match tid {
+                            Some(tid) => self
+                                .sink
+                                .borrow_mut()
+                                .update_at(tid, &existing, new)?,
+                            None => self.sink.borrow_mut().update(&existing, new)?,
+                        };
+                        self.affected.insert(index);
+                        if let Some(rows) = &mut self.conflict_rows {
+                            rows[index].row = stored.clone();
+                        }
+                        stored_rows.push(stored);
+                    }
+                },
+                None => {
+                    let stored = self.sink.borrow_mut().insert(std::slice::from_ref(&full))?;
+                    let stored_row = stored.into_iter().next().unwrap_or(full);
+                    let index = self.conflict_rows.as_ref().map_or(0, Vec::len);
+                    if let Some(rows) = &mut self.conflict_rows {
+                        rows.push(ConflictRow {
+                            tid: None,
+                            row: stored_row.clone(),
+                        });
+                    }
+                    self.affected.insert(index);
+                    stored_rows.push(stored_row);
+                }
+            }
+        }
+        Ok(stored_rows)
     }
 }
 
@@ -147,6 +345,7 @@ struct UpdateNode {
     assignments: Vec<(usize, Option<CompiledExpr>)>,
     returning: Vec<CompiledExpr>,
     pending: VecDeque<Batch>,
+    seen: HashSet<Tid>,
     finished: bool,
     batch_size: usize,
 }
@@ -166,6 +365,12 @@ impl UpdateNode {
             .collect::<Result<Vec<_>, _>>()?;
         let mut stored_rows = Vec::with_capacity(batch.len());
         for row in 0..batch.len() {
+            let tid = batch.tid(row);
+            if let Some(tid) = tid {
+                if !self.seen.insert(tid) {
+                    continue;
+                }
+            }
             let input_row = batch.row(row).unwrap_or_default();
             let old: Vec<Datum> = self
                 .target_indices
@@ -180,7 +385,11 @@ impl UpdateNode {
                     .unwrap_or(Datum::Null);
             }
             let new = cast_row(&new, &self.sink_schema)?;
-            stored_rows.push(self.sink.borrow_mut().update(&old, new)?);
+            let stored = match tid {
+                Some(tid) => self.sink.borrow_mut().update_at(tid, &old, new)?,
+                None => self.sink.borrow_mut().update(&old, new)?,
+            };
+            stored_rows.push(stored);
         }
         if self.returning.is_empty() {
             return Ok(Vec::new());
@@ -237,6 +446,7 @@ struct DeleteNode {
     target_indices: Vec<usize>,
     returning: Vec<CompiledExpr>,
     pending: VecDeque<Batch>,
+    seen: HashSet<Tid>,
     finished: bool,
     batch_size: usize,
 }
@@ -246,13 +456,23 @@ impl DeleteNode {
     fn apply(&mut self, batch: Batch) -> Result<Vec<Batch>, ExecError> {
         let mut deleted_rows = Vec::with_capacity(batch.len());
         for row in 0..batch.len() {
+            let tid = batch.tid(row);
+            if let Some(tid) = tid {
+                if !self.seen.insert(tid) {
+                    continue;
+                }
+            }
             let input_row = batch.row(row).unwrap_or_default();
             let target: Vec<Datum> = self
                 .target_indices
                 .iter()
                 .map(|index| input_row.get(*index).cloned().unwrap_or(Datum::Null))
                 .collect();
-            deleted_rows.push(self.sink.borrow_mut().delete(&target)?);
+            let deleted = match tid {
+                Some(tid) => self.sink.borrow_mut().delete_at(tid, &target)?,
+                None => self.sink.borrow_mut().delete(&target)?,
+            };
+            deleted_rows.push(deleted);
         }
         if self.returning.is_empty() {
             return Ok(Vec::new());
@@ -351,7 +571,69 @@ pub(crate) fn compile_insert(
         .iter()
         .map(|entry| compiler.expr(&returning_layout, &entry.expr))
         .collect::<Result<Vec<_>, _>>()?;
-    let sink_types = schema.iter().map(|column| column.type_oid).collect();
+    let sink_types: Vec<u32> = schema.iter().map(|column| column.type_oid).collect();
+    let on_conflict = match &node.on_conflict {
+        None => None,
+        Some(on_conflict) => {
+            let target = match &on_conflict.target {
+                Some(OnConflictTarget::Columns(columns)) => columns
+                    .iter()
+                    .map(|column| resolve_insert_column(&schema, column.attnum, &column.name))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(OnConflictTarget::Constraint(name)) => {
+                    let index = schema
+                        .iter()
+                        .position(|column| column.name == *name)
+                        .unwrap_or(0);
+                    vec![index]
+                }
+                None => (0..schema.len()).collect(),
+            };
+            let conflict_layout = Layout::concat(
+                &Layout::from_relation(&schema),
+                &Layout::from_scan(2, &schema),
+            );
+            let action = match &on_conflict.action {
+                OnConflictAction::DoNothing => ConflictAction::DoNothing,
+                OnConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } => {
+                    let assignments = assignments
+                        .iter()
+                        .map(|assignment| {
+                            let column =
+                                resolve_insert_column(&schema, assignment.column.attnum, &assignment.column.name)?;
+                            let value = match &assignment.value {
+                                Expr::Default => Expr::Const(rusty_planner::query::Const {
+                                    value: rusty_planner::query::ConstValue::Null,
+                                    const_type: assignment.column.type_oid,
+                                }),
+                                other => other.clone(),
+                            };
+                            Ok((column, compiler.expr(&conflict_layout, &value)?))
+                        })
+                        .collect::<Result<Vec<_>, ExecError>>()?;
+                    let where_clause = where_clause
+                        .as_ref()
+                        .map(|clause| compiler.expr(&conflict_layout, clause))
+                        .transpose()?;
+                    ConflictAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    }
+                }
+            };
+            Some(ConflictPlan { target, action })
+        }
+    };
+    let provider = if on_conflict.is_some() {
+        compiler.provider(node.relation_oid).ok()
+    } else {
+        None
+    };
+    let mut combined_types = sink_types.clone();
+    combined_types.extend(sink_types.iter().copied());
     Ok(Box::new(InsertNode {
         schema: returning_schema(&node.returning),
         source,
@@ -361,9 +643,29 @@ pub(crate) fn compile_insert(
         targets,
         returning,
         pending: VecDeque::new(),
+        on_conflict,
+        provider,
+        conflict_rows: None,
+        affected: HashSet::new(),
+        combined_types,
+        registry: compiler.registry(),
         finished: false,
         batch_size: compiler.batch_size(),
     }))
+}
+
+/// Resolves an insert target column by attribute number, then by name.
+fn resolve_insert_column(
+    schema: &[PlanColumn],
+    attnum: i16,
+    name: &str,
+) -> Result<usize, ExecError> {
+    usize::try_from(attnum)
+        .ok()
+        .and_then(|attnum| attnum.checked_sub(1))
+        .filter(|index| *index < schema.len())
+        .or_else(|| schema.iter().position(|column| column.name == name))
+        .ok_or_else(|| ExecError::Plan(format!("insert target column {name} does not exist")))
 }
 
 /// Compiles an [`UpdatePlan`].
@@ -419,6 +721,7 @@ pub(crate) fn compile_update(
         assignments,
         returning,
         pending: VecDeque::new(),
+        seen: HashSet::new(),
         finished: false,
         batch_size: compiler.batch_size(),
     }))
@@ -449,6 +752,7 @@ pub(crate) fn compile_delete(
         target_indices: indices,
         returning,
         pending: VecDeque::new(),
+        seen: HashSet::new(),
         finished: false,
         batch_size: compiler.batch_size(),
     }))

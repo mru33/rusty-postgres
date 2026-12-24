@@ -171,8 +171,34 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             pattern,
             escape,
             case_insensitive,
+            similar,
             negated,
         } => {
+            if *similar {
+                let value = eval(expr, context)?;
+                let pattern_value = eval(pattern, context)?;
+                if value.is_null() || pattern_value.is_null() {
+                    return Ok(Datum::Null);
+                }
+                let escape_value = match escape {
+                    Some(escape) => eval(escape, context)?,
+                    None => Datum::Text("\\".into()),
+                };
+                let name = if escape.is_some() {
+                    "similar_to_escape"
+                } else {
+                    "similar_to"
+                };
+                let mut args = vec![value, pattern_value];
+                if escape.is_some() {
+                    args.push(escape_value);
+                }
+                let result = context.registry().call(name, &args).map_err(func_error)?;
+                return Ok(match result {
+                    Datum::Bool(matched) => Datum::Bool(matched != *negated),
+                    other => other,
+                });
+            }
             let value = eval(expr, context)?;
             let pattern_value = eval(pattern, context)?;
             if value.is_null() || pattern_value.is_null() {

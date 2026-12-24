@@ -1736,17 +1736,16 @@ impl<'a> Parser<'a> {
                         span: self.span_from(start),
                     };
                 }
-            } else if self.eat_keyword(Keyword::Like) || self.eat_keyword(Keyword::Ilike) || {
-                let similar = self.eat_keyword(Keyword::Similar);
-                if similar {
-                    self.expect_keyword(Keyword::To)?;
-                }
-                similar
+            } else if let Some((similar, case_insensitive)) = if self.eat_keyword(Keyword::Like) {
+                Some((false, false))
+            } else if self.eat_keyword(Keyword::Ilike) {
+                Some((false, true))
+            } else if self.eat_keyword(Keyword::Similar) {
+                self.expect_keyword(Keyword::To)?;
+                Some((true, false))
+            } else {
+                None
             } {
-                let case_insensitive = matches!(
-                    &self.tokens[self.index.saturating_sub(1)].kind,
-                    TokenKind::Keyword(Keyword::Ilike)
-                );
                 let pattern = self.parse_other_operator()?;
                 let escape = if self.eat_keyword(Keyword::Escape) {
                     Some(Box::new(self.parse_other_operator()?))
@@ -1759,6 +1758,7 @@ impl<'a> Parser<'a> {
                         pattern: Box::new(pattern),
                         escape,
                         case_insensitive,
+                        similar,
                         negated,
                     },
                     span: self.span_from(start),
@@ -2378,6 +2378,7 @@ impl<'a> Parser<'a> {
                     distinct: false,
                     star: false,
                     order_by: Vec::new(),
+                    within_group: false,
                     filter: None,
                     over: None,
                     span,
@@ -2410,6 +2411,17 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RightParen)?;
+        let within_group = if self.eat_keyword(Keyword::Within) {
+            self.expect_keyword(Keyword::Group)?;
+            self.expect_punct(Punct::LeftParen)?;
+            self.expect_keyword(Keyword::Order)?;
+            self.expect_keyword(Keyword::By)?;
+            order_by = self.parse_order_by_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            true
+        } else {
+            false
+        };
         let filter = if self.eat_keyword(Keyword::Filter) {
             self.expect_punct(Punct::LeftParen)?;
             self.expect_keyword(Keyword::Where)?;
@@ -2438,6 +2450,7 @@ impl<'a> Parser<'a> {
                 distinct,
                 star,
                 order_by,
+                within_group,
                 filter,
                 over,
                 span,
@@ -2697,6 +2710,7 @@ impl<'a> Parser<'a> {
                 distinct: false,
                 star: false,
                 order_by: Vec::new(),
+                within_group: false,
                 filter: None,
                 over: None,
                 span,

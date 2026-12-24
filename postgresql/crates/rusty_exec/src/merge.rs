@@ -224,6 +224,7 @@ pub(crate) fn execute(runtime: &Runtime, merge: &MergePlan) -> Result<Vec<Batch>
     let source_rows = runtime_rows(runtime, &merge.source)?;
 
     let mut working: Vec<Option<Vec<Datum>>> = target_rows.into_iter().map(Some).collect();
+    let mut affected = vec![false; working.len()];
     let mut returned: Vec<Vec<Datum>> = Vec::new();
 
     for source in &source_rows {
@@ -257,17 +258,29 @@ pub(crate) fn execute(runtime: &Runtime, merge: &MergePlan) -> Result<Vec<Batch>
                     match &when.action {
                         CompiledAction::DoNothing => {}
                         CompiledAction::Update(assignments) => {
+                            if affected[index] {
+                                return Err(ExecError::CardinalityViolation(
+                                    "MERGE command cannot affect row a second time".into(),
+                                ));
+                            }
                             let mut new = target.clone();
                             for (column, expression) in assignments {
                                 new[*column] = eval(expression, &combined, &match_types)?;
                             }
                             let new = cast_row(&new, &sink_schema)?;
                             let stored = sink.borrow_mut().update(&target, new)?;
+                            affected[index] = true;
                             working[index] = Some(stored.clone());
                             returned.push(stored);
                         }
                         CompiledAction::Delete => {
+                            if affected[index] {
+                                return Err(ExecError::CardinalityViolation(
+                                    "MERGE command cannot affect row a second time".into(),
+                                ));
+                            }
                             let deleted = sink.borrow_mut().delete(&target)?;
+                            affected[index] = true;
                             working[index] = None;
                             returned.push(deleted);
                         }
@@ -425,6 +438,7 @@ pub(crate) fn execute_planner(
 
     let rows = runtime_rows(runtime, &merge.input)?;
     let target_width = sink_schema.len();
+    let mut affected: Vec<Vec<Datum>> = Vec::new();
     let mut returned = Vec::new();
     for row in &rows {
         let target: Vec<Datum> = row.iter().take(target_width).cloned().collect();
@@ -441,14 +455,26 @@ pub(crate) fn execute_planner(
             match &when.action {
                 CompiledAction::DoNothing => {}
                 CompiledAction::Update(assignments) => {
+                    if affected.contains(&target) {
+                        return Err(ExecError::CardinalityViolation(
+                            "MERGE command cannot affect row a second time".into(),
+                        ));
+                    }
                     let mut new = target.clone();
                     for (column, expression) in assignments {
                         new[*column] = eval(expression, row, &input_types)?;
                     }
                     let new = cast_row(&new, &sink_schema)?;
+                    affected.push(target.clone());
                     returned.push(sink.borrow_mut().update(&target, new)?);
                 }
                 CompiledAction::Delete => {
+                    if affected.contains(&target) {
+                        return Err(ExecError::CardinalityViolation(
+                            "MERGE command cannot affect row a second time".into(),
+                        ));
+                    }
+                    affected.push(target.clone());
                     returned.push(sink.borrow_mut().delete(&target)?);
                 }
                 CompiledAction::Insert(entries) => {

@@ -913,7 +913,7 @@ pub fn selectivity(expr: &Expr) -> f64 {
         Expr::InSubquery { .. } => DEFAULT_EQ_SEL,
         Expr::AnyAllSubquery { .. } | Expr::AnyAllArray { .. } => DEFAULT_EQ_SEL,
         Expr::Unary { .. } => DEFAULT_UNKNOWN_SEL,
-        Expr::Row(_) | Expr::Array { .. } => DEFAULT_UNKNOWN_SEL,
+        Expr::Row(_) | Expr::Array { .. } | Expr::Subscript { .. } => DEFAULT_UNKNOWN_SEL,
         Expr::Default => 1.0,
     };
     clamp_selectivity(result)

@@ -587,6 +587,7 @@ impl<'a> Planner<'a> {
                     seed: Box::new(seed),
                     working_table: Box::new(working_table),
                     recursive_term: Box::new(recursive_term),
+                    union_all: set_op.all,
                     max_depth: crate::plan::DEFAULT_RECURSION_DEPTH,
                     schema,
                     stats: NodeStats::new(cost, rows, width),
@@ -1875,6 +1876,7 @@ impl<'a> Planner<'a> {
             relation_oid: query.relation.relation_oid,
             columns,
             source: Box::new(source),
+            on_conflict: query.on_conflict.clone(),
             returning: query.returning.clone(),
             stats: NodeStats::new(cost, rows, width),
         }))

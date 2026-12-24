@@ -3280,7 +3280,7 @@ pub enum ExprKind {
         /// Whether `NOT` was written.
         negated: bool,
     },
-    /// `expr [NOT] LIKE/ILIKE pattern [ESCAPE escape]`
+    /// `expr [NOT] LIKE/ILIKE/SIMILAR TO pattern [ESCAPE escape]`
     Like {
         /// The tested expression.
         expr: Box<Expr>,
@@ -3290,6 +3290,8 @@ pub enum ExprKind {
         escape: Option<Box<Expr>>,
         /// Whether the match is case-insensitive (`ILIKE`).
         case_insensitive: bool,
+        /// Whether the match is `SIMILAR TO`.
+        similar: bool,
         /// Whether `NOT` was written.
         negated: bool,
     },
@@ -3590,8 +3592,10 @@ pub struct FunctionCall {
     pub distinct: bool,
     /// Whether the argument was `*`.
     pub star: bool,
-    /// `ORDER BY` inside the argument list.
+    /// `ORDER BY` inside the argument list or `WITHIN GROUP (ORDER BY ...)`.
     pub order_by: Vec<OrderByItem>,
+    /// Whether `order_by` came from `WITHIN GROUP`.
+    pub within_group: bool,
     /// `FILTER (WHERE ...)`.
     pub filter: Option<Box<Expr>>,
     /// `OVER` window specification or window name.

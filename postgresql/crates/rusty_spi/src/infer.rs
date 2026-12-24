@@ -208,9 +208,28 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
             let item_type = list.first().map(Expr::expr_type).unwrap_or(0);
             hint(expr, item_type, context);
         }
-        Expr::Like { expr, pattern, .. } => {
+        Expr::Subscript {
+            expr, lower, upper, ..
+        } => {
+            infer_expr(expr, context);
+            if let Some(lower) = lower {
+                infer_expr(lower, context);
+            }
+            if let Some(upper) = upper {
+                infer_expr(upper, context);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
             infer_expr(expr, context);
             infer_expr(pattern, context);
+            if let Some(escape) = escape {
+                infer_expr(escape, context);
+            }
             hint(expr, OID_TEXT, context);
             hint(pattern, OID_TEXT, context);
         }

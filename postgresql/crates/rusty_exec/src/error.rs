@@ -39,6 +39,8 @@ pub enum ExecError {
     LockNotAvailable(String),
     /// A lock wait would deadlock.
     Deadlock(String),
+    /// A statement would affect the same row more than once.
+    CardinalityViolation(String),
     /// An underlying storage or I/O operation failed.
     Io(io::Error),
 }
@@ -61,6 +63,7 @@ impl ExecError {
             Self::Cancelled => "57014",
             Self::LockNotAvailable(_) => "55P03",
             Self::Deadlock(_) => "40P01",
+            Self::CardinalityViolation(_) => "21000",
             Self::Io(_) => "58030",
         }
     }
@@ -88,6 +91,7 @@ impl fmt::Display for ExecError {
             Self::Cancelled => write!(f, "canceling statement due to user request"),
             Self::LockNotAvailable(message) => write!(f, "could not obtain lock: {message}"),
             Self::Deadlock(message) => write!(f, "deadlock detected: {message}"),
+            Self::CardinalityViolation(message) => f.write_str(message),
             Self::Io(error) => write!(f, "i/o error: {error}"),
         }
     }

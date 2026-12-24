@@ -467,6 +467,7 @@ impl Executor {
                         batch_size: compiler.batch_size(),
                         memory: compiler.memory_account("hash aggregate (push)", work_mem),
                         cancel: compiler.cancel_flag(),
+                        registry: compiler.registry(),
                     },
                 );
                 let types = node.schema.iter().map(|column| column.type_oid).collect();

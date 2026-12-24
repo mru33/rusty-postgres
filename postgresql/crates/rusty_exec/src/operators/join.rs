@@ -23,6 +23,7 @@ use rusty_types::datum::Datum;
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, HashKey};
+use crate::index::Tid;
 use crate::memory::{MemoryAccount, row_width};
 use crate::operators::scan::WorkStealingQueue;
 use crate::vector::Batch;
@@ -78,12 +79,14 @@ struct HashJoinNode {
     hash_pairs: Vec<(CompiledExpr, CompiledExpr)>,
     join_filter: Option<CompiledExpr>,
     build_rows: Vec<Vec<Datum>>,
+    build_tids: Vec<Tid>,
     hash: HashMap<Vec<HashKey>, Vec<usize>>,
     matched_build: Vec<bool>,
     built: bool,
     finished_probe: bool,
     build_cursor: usize,
     output: Vec<Vec<Datum>>,
+    output_tids: Vec<Tid>,
     memory: MemoryAccount,
     batch_size: usize,
     build_width: usize,
@@ -119,6 +122,8 @@ impl HashJoinNode {
                     .collect();
                 let position = self.build_rows.len();
                 self.build_rows.push(row);
+                self.build_tids
+                    .push(batch.tid(index).unwrap_or(Tid::INVALID));
                 self.hash.entry(key).or_default().push(position);
             }
         }
@@ -137,6 +142,7 @@ impl HashJoinNode {
         let (probe_is_left, preservation) = self.sides();
 
         let mut candidates: Vec<Vec<Datum>> = Vec::new();
+        let mut candidate_tids: Vec<Tid> = Vec::new();
         let mut owner: Vec<usize> = Vec::new();
         let mut build_index: Vec<usize> = Vec::new();
         for row in 0..batch.len() {
@@ -151,18 +157,39 @@ impl HashJoinNode {
                 continue;
             };
             let probe_row = batch.row(row).unwrap_or_default();
+            let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
             for &index in matches {
                 let build_row = self.build_rows[index].clone();
-                let combined = if self.build_first {
+                let build_tid = self
+                    .build_tids
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Tid::INVALID);
+                let (combined, tid) = if self.build_first {
                     let mut combined = build_row;
                     combined.extend(probe_row.iter().cloned());
-                    combined
+                    (
+                        combined,
+                        if build_tid != Tid::INVALID {
+                            build_tid
+                        } else {
+                            probe_tid
+                        },
+                    )
                 } else {
                     let mut combined = probe_row.clone();
                     combined.extend(build_row);
-                    combined
+                    (
+                        combined,
+                        if probe_tid != Tid::INVALID {
+                            probe_tid
+                        } else {
+                            build_tid
+                        },
+                    )
                 };
                 candidates.push(combined);
+                candidate_tids.push(tid);
                 owner.push(row);
                 build_index.push(index);
             }
@@ -194,6 +221,7 @@ impl HashJoinNode {
 
         for (row, matches) in surviving.iter().enumerate() {
             let probe_row = batch.row(row).unwrap_or_default();
+            let probe_tid = batch.tid(row).unwrap_or(Tid::INVALID);
             if matches.is_empty() {
                 let preserve = if probe_is_left {
                     preservation.left
@@ -202,10 +230,12 @@ impl HashJoinNode {
                 };
                 if preserve {
                     self.output.push(self.probe_only(probe_row));
+                    self.output_tids.push(probe_tid);
                 }
             } else {
                 for &candidate in matches {
                     self.output.push(candidates[candidate].clone());
+                    self.output_tids.push(candidate_tids[candidate]);
                 }
             }
         }
@@ -249,7 +279,8 @@ impl ExecNode for HashJoinNode {
             if !self.output.is_empty() {
                 let take = self.batch_size.min(self.output.len());
                 let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
-                return Some(Batch::from_rows(&rows, &self.types));
+                let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
+                return Some(Batch::from_rows(&rows, &self.types).map(|b| b.with_tids(tids)));
             }
             if !self.built {
                 if let Err(error) = self.build_side() {
@@ -270,6 +301,8 @@ impl ExecNode for HashJoinNode {
                     if !self.matched_build[index] {
                         let row = self.build_only(self.build_rows[index].clone());
                         self.output.push(row);
+                        self.output_tids
+                            .push(self.build_tids.get(index).copied().unwrap_or(Tid::INVALID));
                     }
                     continue;
                 }
@@ -649,12 +682,14 @@ pub(crate) fn compile_hash(
         hash_pairs,
         join_filter,
         build_rows: Vec::new(),
+        build_tids: Vec::new(),
         hash: HashMap::new(),
         matched_build: Vec::new(),
         built: false,
         finished_probe: false,
         build_cursor: 0,
         output: Vec::new(),
+        output_tids: Vec::new(),
         memory: compiler.memory_account("hash join", compiler.work_mem()),
         batch_size: compiler.batch_size(),
         build_width,
@@ -675,10 +710,12 @@ struct NestedLoopNode {
     join_type: JoinType,
     condition: Option<CompiledExpr>,
     right_rows: Option<Vec<Vec<Datum>>>,
+    right_tids: Vec<Tid>,
     right_matched: Vec<bool>,
     left_batch: Option<Batch>,
     left_row: usize,
     output: Vec<Vec<Datum>>,
+    output_tids: Vec<Tid>,
     finished_left: bool,
     right_cursor: usize,
     right_width: usize,
@@ -690,6 +727,7 @@ impl NestedLoopNode {
     /// Loads the right input once so it can be rescanned.
     fn load_right(&mut self) -> Result<(), ExecError> {
         let mut rows = Vec::new();
+        let mut tids = Vec::new();
         loop {
             let batch = match self.right.next_batch() {
                 Some(Ok(batch)) => batch,
@@ -699,21 +737,32 @@ impl NestedLoopNode {
             let batch_rows = batch.rows();
             let bytes: usize = batch_rows.iter().map(|row| row_width(row)).sum();
             self.memory.reserve(bytes)?;
-            rows.extend(batch_rows);
+            for (index, row) in batch_rows.into_iter().enumerate() {
+                rows.push(row);
+                tids.push(batch.tid(index).unwrap_or(Tid::INVALID));
+            }
         }
         self.right_matched = vec![false; rows.len()];
+        self.right_tids = tids;
         self.right_rows = Some(rows);
         Ok(())
     }
 
     /// Joins one left row against every buffered right row.
-    fn process_left_row(&mut self, left_row: Vec<Datum>) -> Result<(), ExecError> {
+    fn process_left_row(&mut self, left_row: Vec<Datum>, left_tid: Tid) -> Result<(), ExecError> {
         let right_rows = self.right_rows.as_deref().unwrap_or(&[]);
         let mut combined = Vec::with_capacity(right_rows.len());
-        for right_row in right_rows {
+        let mut candidate_tids = Vec::with_capacity(right_rows.len());
+        for (index, right_row) in right_rows.iter().enumerate() {
             let mut row = left_row.clone();
             row.extend(right_row.iter().cloned());
             combined.push(row);
+            let right_tid = self.right_tids.get(index).copied().unwrap_or(Tid::INVALID);
+            candidate_tids.push(if left_tid != Tid::INVALID {
+                left_tid
+            } else {
+                right_tid
+            });
         }
         let mask = if let Some(condition) = &self.condition {
             let batch = Batch::from_rows(&combined, &self.types)?;
@@ -728,12 +777,14 @@ impl NestedLoopNode {
                 matched = true;
                 self.right_matched[index] = true;
                 self.output.push(row);
+                self.output_tids.push(candidate_tids[index]);
             }
         }
         if !matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
             let mut row = left_row;
             row.extend(null_row(self.right_width));
             self.output.push(row);
+            self.output_tids.push(left_tid);
         }
         Ok(())
     }
@@ -749,7 +800,8 @@ impl ExecNode for NestedLoopNode {
             if !self.output.is_empty() {
                 let take = self.batch_size.min(self.output.len());
                 let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
-                return Some(Batch::from_rows(&rows, &self.types));
+                let tids: Vec<Tid> = self.output_tids.drain(..take).collect();
+                return Some(Batch::from_rows(&rows, &self.types).map(|b| b.with_tids(tids)));
             }
             if self.right_rows.is_none() {
                 if let Err(error) = self.load_right() {
@@ -768,6 +820,8 @@ impl ExecNode for NestedLoopNode {
                         let mut row = null_row(self.types.len() - self.right_width);
                         row.extend(right_rows[index].iter().cloned());
                         self.output.push(row);
+                        self.output_tids
+                            .push(self.right_tids.get(index).copied().unwrap_or(Tid::INVALID));
                     }
                     continue;
                 }
@@ -795,8 +849,9 @@ impl ExecNode for NestedLoopNode {
                 continue;
             }
             let row = batch.row(self.left_row).unwrap_or_default();
+            let tid = batch.tid(self.left_row).unwrap_or(Tid::INVALID);
             self.left_row += 1;
-            if let Err(error) = self.process_left_row(row) {
+            if let Err(error) = self.process_left_row(row, tid) {
                 return Some(Err(error));
             }
         }
@@ -826,10 +881,12 @@ pub(crate) fn compile_nested_loop(
         join_type: node.join_type,
         condition,
         right_rows: None,
+        right_tids: Vec::new(),
         right_matched: Vec::new(),
         left_batch: None,
         left_row: 0,
         output: Vec::new(),
+        output_tids: Vec::new(),
         finished_left: false,
         right_cursor: 0,
         right_width: node.right.schema().len(),

@@ -58,10 +58,17 @@ const PARTITIONS: usize = 16;
 /// Maximum repartition depth before a partition is processed as-is.
 const MAX_REPARTITION_DEPTH: u32 = 6;
 
+/// One row buffered for an aggregate with an ordering key.
+struct OrderedEntry {
+    key: Vec<Datum>,
+    args: Vec<Datum>,
+}
+
 /// One aggregate's state inside a group.
 struct AggregateSlot {
     state: AggregateState,
     seen: Option<HashSet<Vec<HashKey>>>,
+    ordered: Option<Vec<OrderedEntry>>,
 }
 
 /// The accumulated state of one group.
@@ -93,6 +100,7 @@ pub(crate) struct AggregatorConfig {
     pub batch_size: usize,
     pub memory: MemoryAccount,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub registry: Rc<Registry>,
 }
 
 /// Reusable hash-aggregation core.
@@ -111,6 +119,7 @@ pub(crate) struct Aggregator {
     batch_size: usize,
     row_width: usize,
     cancel: Option<Arc<AtomicBool>>,
+    registry: Rc<Registry>,
 }
 
 impl Aggregator {
@@ -141,6 +150,7 @@ impl Aggregator {
             batch_size: config.batch_size.max(1),
             row_width,
             cancel: config.cancel,
+            registry: config.registry,
         }
     }
 
@@ -227,6 +237,17 @@ impl Aggregator {
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let order_vectors = self
+            .aggregates
+            .iter()
+            .map(|aggregate| {
+                aggregate
+                    .order_by
+                    .iter()
+                    .map(|key| key.expr.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         for row in 0..batch.len() {
             let key: Vec<HashKey> = group_vectors
@@ -247,8 +268,13 @@ impl Aggregator {
                         .aggregates
                         .iter()
                         .map(|aggregate| AggregateSlot {
-                            state: AggregateState::init(aggregate.kind),
+                            state: if aggregate.order_by.is_empty() {
+                                AggregateState::init(aggregate.kind)
+                            } else {
+                                AggregateState::init_ordered(aggregate.kind)
+                            },
                             seen: aggregate.distinct.then(HashSet::new),
+                            ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
                         })
                         .collect();
                     self.groups.push(GroupState { values, aggregates });
@@ -275,7 +301,15 @@ impl Aggregator {
                         continue;
                     }
                 }
-                slot.state.accumulate(&args).map_err(ExecError::Function)?;
+                if let Some(ordered) = &mut slot.ordered {
+                    let key = order_vectors[aggregate_index]
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    ordered.push(OrderedEntry { key, args });
+                } else {
+                    slot.state.accumulate(&args).map_err(ExecError::Function)?;
+                }
             }
         }
         Ok(())
@@ -363,8 +397,13 @@ impl Aggregator {
                 .aggregates
                 .iter()
                 .map(|aggregate| AggregateSlot {
-                    state: AggregateState::init(aggregate.kind),
+                    state: if aggregate.order_by.is_empty() {
+                        AggregateState::init(aggregate.kind)
+                    } else {
+                        AggregateState::init_ordered(aggregate.kind)
+                    },
                     seen: None,
+                    ordered: (!aggregate.order_by.is_empty()).then(Vec::new),
                 })
                 .collect();
             self.groups.push(GroupState {
@@ -375,7 +414,15 @@ impl Aggregator {
         let mut output = Vec::with_capacity(self.groups.len());
         for group in std::mem::take(&mut self.groups) {
             let mut row = group.values;
-            for (slot, aggregate) in group.aggregates.into_iter().zip(&self.aggregates) {
+            for (mut slot, aggregate) in group.aggregates.into_iter().zip(&self.aggregates) {
+                if let Some(mut ordered) = slot.ordered.take() {
+                    sort_ordered(&self.registry, &aggregate.order_by, &mut ordered)?;
+                    for entry in ordered {
+                        slot.state
+                            .accumulate(&entry.args)
+                            .map_err(ExecError::Function)?;
+                    }
+                }
                 let mut value = slot.state.finalize().map_err(ExecError::Function)?;
                 if !value.is_null()
                     && aggregate.result_type != OID_INVALID
@@ -439,6 +486,7 @@ impl Aggregator {
                 batch_size: self.batch_size,
                 memory: MemoryAccount::new("aggregate partition", self.budget),
                 cancel: self.cancel.clone(),
+                registry: Rc::clone(&self.registry),
             },
         );
         let mut reader = BufReader::new(File::open(path)?);
@@ -488,6 +536,7 @@ impl AggregateDescriptor {
     /// expressions (no `DISTINCT`, at most one argument).
     fn supports(aggregate: &CompiledAggregate) -> bool {
         !aggregate.distinct
+            && aggregate.order_by.is_empty()
             && aggregate.args.len() <= 1
             && matches!(
                 aggregate.kind,
@@ -734,6 +783,62 @@ fn compare_datums(registry: &Registry, left: &Datum, right: &Datum) -> Result<Or
         return Ok(Ordering::Greater);
     }
     Ok(Ordering::Equal)
+}
+
+/// Sorts buffered aggregate rows by their `WITHIN GROUP` / `ORDER BY` keys.
+fn sort_ordered(
+    registry: &Registry,
+    keys: &[crate::expr::CompiledOrderKey],
+    entries: &mut [OrderedEntry],
+) -> Result<(), ExecError> {
+    let mut failure = None;
+    entries.sort_by(|left, right| {
+        if failure.is_some() {
+            return Ordering::Equal;
+        }
+        for (index, key) in keys.iter().enumerate() {
+            let left_value = left.key.get(index).unwrap_or(&Datum::Null);
+            let right_value = right.key.get(index).unwrap_or(&Datum::Null);
+            let ordering = match (left_value.is_null(), right_value.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if key.nulls_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if key.nulls_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => match compare_datums(registry, left_value, right_value) {
+                    Ok(ordering) => {
+                        if key.ascending {
+                            ordering
+                        } else {
+                            ordering.reverse()
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        return Ordering::Equal;
+                    }
+                },
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Extracts an integer from a datum.
@@ -1013,6 +1118,7 @@ impl ParallelAggregateNode {
                 batch_size: self.batch_size,
                 memory: MemoryAccount::new("parallel aggregate fallback", self.work_mem),
                 cancel: self.cancel.clone(),
+                registry: Rc::new(self.registry.clone()),
             },
         );
         for chunk in rows.chunks(self.batch_size.max(1)) {
@@ -1202,6 +1308,7 @@ pub(crate) fn compile(
                 batch_size: compiler.batch_size(),
                 memory: compiler.memory_account("hash aggregate", work_mem),
                 cancel: compiler.cancel_flag(),
+                registry: compiler.registry(),
             },
         ),
         output: None,

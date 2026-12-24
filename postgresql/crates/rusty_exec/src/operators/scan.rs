@@ -20,11 +20,12 @@ use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, Layout};
 use crate::memory::{MemoryAccount, row_width};
 use crate::operators::predicate_mask;
+use crate::index::Tid;
 use crate::provider::TableCursor;
 use crate::vector::Batch;
 
-/// One morsel: its source order and the produced batch.
-type Morsel = (usize, Batch);
+/// One morsel: its source order, the produced batch and its tuple ids.
+type Morsel = (usize, Batch, Vec<Tid>);
 
 /// A work-stealing deque set: every worker owns a local deque and steals from
 /// the back of another worker's deque when its own is empty.
@@ -77,7 +78,7 @@ struct ParallelCursor {
     workers: usize,
     work_mem: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
-    output: Option<VecDeque<Batch>>,
+    output: Option<VecDeque<(Batch, Vec<Tid>)>>,
 }
 
 impl ParallelCursor {
@@ -98,7 +99,7 @@ impl ParallelCursor {
     }
 
     /// Runs the producer and workers, returning morsels in source order.
-    fn gather(&mut self) -> Result<Vec<Batch>, ExecError> {
+    fn gather(&mut self) -> Result<Vec<(Batch, Vec<Tid>)>, ExecError> {
         let cursor = self
             .cursor
             .take()
@@ -125,9 +126,9 @@ impl ParallelCursor {
                         *producer_error.lock().expect("error lock") = Some(ExecError::Cancelled);
                         break;
                     }
-                    match cursor.next_batch() {
-                        Ok(Some(batch)) => {
-                            producer_queue.push((index, batch));
+                    match cursor.next_batch_with_tids() {
+                        Ok(Some((batch, tids))) => {
+                            producer_queue.push((index, batch, tids));
                             index += 1;
                         }
                         Ok(None) => break,
@@ -165,11 +166,14 @@ impl ParallelCursor {
             return Err(error);
         }
         let mut results: Vec<Morsel> = receiver.into_iter().collect();
-        results.sort_by_key(|(index, _)| *index);
-        let batches: Vec<Batch> = results.into_iter().map(|(_, batch)| batch).collect();
+        results.sort_by_key(|(index, _, _)| *index);
+        let batches: Vec<(Batch, Vec<Tid>)> = results
+            .into_iter()
+            .map(|(_, batch, tids)| (batch, tids))
+            .collect();
 
         let mut memory = MemoryAccount::new("parallel scan", self.work_mem);
-        for batch in &batches {
+        for (batch, _) in &batches {
             let bytes: usize = batch.rows().iter().map(|row| row_width(row)).sum();
             memory.reserve(bytes)?;
         }
@@ -179,6 +183,10 @@ impl ParallelCursor {
 
 impl TableCursor for ParallelCursor {
     fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        Ok(self.next_batch_with_tids()?.map(|(batch, _)| batch))
+    }
+
+    fn next_batch_with_tids(&mut self) -> Result<Option<(Batch, Vec<Tid>)>, ExecError> {
         if self.output.is_none() {
             self.output = Some(self.gather()?.into());
         }
@@ -204,8 +212,8 @@ impl ExecNode for ScanNode {
 
     fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
         loop {
-            match self.cursor.next_batch() {
-                Ok(Some(batch)) => {
+            match self.cursor.next_batch_with_tids() {
+                Ok(Some((batch, tids))) => {
                     if let Some(metric) = &self.metric {
                         let blocks = u64::try_from(batch.len())
                             .unwrap_or(u64::MAX)
@@ -219,11 +227,19 @@ impl ExecNode for ScanNode {
                             metric.shared_hit = metric.shared_hit.saturating_add(blocks);
                         }
                     }
-                    let filtered = match &self.filter {
-                        None => batch,
+                    let (filtered, kept_tids) = match &self.filter {
+                        None => (batch, tids),
                         Some(filter) => match filter.eval(&batch) {
                             Ok(predicate) => match predicate_mask(&predicate) {
-                                Ok(mask) => batch.filter(&mask),
+                                Ok(mask) => {
+                                    let kept_tids = tids
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(index, _)| mask.get(*index).copied().unwrap_or(false))
+                                        .map(|(_, tid)| *tid)
+                                        .collect();
+                                    (batch.filter(&mask), kept_tids)
+                                }
                                 Err(error) => return Some(Err(error)),
                             },
                             Err(error) => return Some(Err(error)),
@@ -232,7 +248,7 @@ impl ExecNode for ScanNode {
                     if filtered.is_empty() {
                         continue;
                     }
-                    return Some(Ok(filtered));
+                    return Some(Ok(filtered.with_tids(kept_tids)));
                 }
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error)),

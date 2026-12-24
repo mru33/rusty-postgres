@@ -242,6 +242,7 @@ fn agg(
         args,
         distinct,
         filter: filter.map(Box::new),
+        order_by: Vec::new(),
         star,
         result_type,
     })
@@ -1049,6 +1050,7 @@ fn insert_with_returning() {
             vec![vec![int4_const(6), text_const("c"), int4_const(60)]],
             main_schema(),
         )),
+        on_conflict: None,
         returning: vec![
             target(1, "id", var(1, 1, "id", OID_INT4)),
             target(2, "grp", var(1, 2, "grp", OID_TEXT)),
