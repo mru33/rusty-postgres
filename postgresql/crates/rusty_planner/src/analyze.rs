@@ -1353,6 +1353,56 @@ fn analyze_from_relation(
             feature: "set-returning functions in FROM".to_owned(),
             position: position(call.span),
         }),
+        FromRelation::TableSample {
+            relation, alias, ..
+        } => {
+            let tree = analyze_from_relation(catalog, relation, rtable, outer, ctes)?;
+            if let Some(alias) = alias {
+                if let JoinTree::RangeTblRef(index) = tree {
+                    if let Some(rte) = rtable.iter_mut().find(|rte| rte.rte_index == index) {
+                        apply_alias(rte, alias)?;
+                    }
+                }
+            }
+            Ok(tree)
+        }
+        FromRelation::RowsFrom { functions, .. } => Err(PlannerError::Unsupported {
+            feature: "set-returning functions in FROM".to_owned(),
+            position: functions
+                .first()
+                .map_or(None, |call| position(call.span)),
+        }),
+        FromRelation::Join { item, .. } => {
+            let mut tree =
+                analyze_from_relation(catalog, &item.relation, rtable, outer, ctes)?;
+            for join in &item.joins {
+                let right =
+                    analyze_from_relation(catalog, &join.relation, rtable, outer, ctes)?;
+                tree = match (&join.kind, &join.constraint) {
+                    (sql::JoinKind::Cross, _) | (_, sql::JoinConstraint::None) => {
+                        JoinTree::Join {
+                            left: Box::new(tree),
+                            right: Box::new(right),
+                            kind: match join.kind {
+                                sql::JoinKind::Inner | sql::JoinKind::Cross => JoinType::Inner,
+                                sql::JoinKind::Left => JoinType::Left,
+                                sql::JoinKind::Right => JoinType::Right,
+                                sql::JoinKind::Full => JoinType::Full,
+                            },
+                            condition: None,
+                            using: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        return Err(PlannerError::Unsupported {
+                            feature: "parenthesized joins".to_owned(),
+                            position: None,
+                        });
+                    }
+                };
+            }
+            Ok(tree)
+        }
     }
 }
 
