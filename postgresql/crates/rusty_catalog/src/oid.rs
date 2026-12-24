@@ -145,6 +145,9 @@ pub const PG_DEPEND_RELATION: Oid = Oid::new(2608);
 /// OID of the `pg_index` relation.
 pub const PG_INDEX_RELATION: Oid = Oid::new(2610);
 
+/// OID of the `pg_inherits` relation.
+pub const PG_INHERITS_RELATION: Oid = Oid::new(2611);
+
 /// OID of the `pg_language` relation.
 pub const PG_LANGUAGE_RELATION: Oid = Oid::new(2612);
 
@@ -177,6 +180,9 @@ pub const PG_EXTENSION_RELATION: Oid = Oid::new(3079);
 
 /// OID of the `pg_policy` relation.
 pub const PG_POLICY_RELATION: Oid = Oid::new(3256);
+
+/// OID of the `pg_partitioned_table` relation.
+pub const PG_PARTITIONED_TABLE_RELATION: Oid = Oid::new(3350);
 
 /// OID of the `pg_collation` relation.
 pub const PG_COLLATION_RELATION: Oid = Oid::new(3456);

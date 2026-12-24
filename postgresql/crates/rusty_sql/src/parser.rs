@@ -1444,7 +1444,7 @@ impl<'a> Parser<'a> {
             })
         } else {
             let start = self.peek().span.start;
-            let _ = self.eat_keyword(Keyword::Only);
+            let only = self.eat_keyword(Keyword::Only);
             let name = self.parse_object_name()?;
             let _ = self.eat_operator("*");
             if self.check_punct(Punct::LeftParen) {
@@ -1467,7 +1467,7 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
                 let alias = self.parse_optional_table_alias()?;
-                Ok(FromRelation::Table { name, alias })
+                Ok(FromRelation::Table { name, alias, only })
             }
         }
     }
@@ -3189,7 +3189,7 @@ impl<'a> Parser<'a> {
     fn parse_update(&mut self) -> Result<UpdateStmt, ParseError> {
         let start = self.peek().span.start;
         self.expect_keyword(Keyword::Update)?;
-        let _ = self.eat_keyword(Keyword::Only);
+        let only = self.eat_keyword(Keyword::Only);
         let table = self.parse_object_name()?;
         let alias = self.parse_optional_alias()?;
         self.expect_keyword(Keyword::Set)?;
@@ -3211,6 +3211,7 @@ impl<'a> Parser<'a> {
         };
         Ok(UpdateStmt {
             with: None,
+            only,
             table,
             alias,
             assignments,
@@ -3225,6 +3226,7 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         self.expect_keyword(Keyword::Delete)?;
         self.expect_keyword(Keyword::From)?;
+        let only = self.eat_keyword(Keyword::Only);
         let table = self.parse_object_name()?;
         let alias = self.parse_optional_alias()?;
         let using = if self.eat_keyword(Keyword::Using) {
@@ -3244,6 +3246,7 @@ impl<'a> Parser<'a> {
         };
         Ok(DeleteStmt {
             with: None,
+            only,
             table,
             alias,
             using,
@@ -5677,7 +5680,14 @@ impl<'a> Parser<'a> {
                 partition_by = Some(self.parse_partition_by()?);
             } else if self.eat_word("inherits") {
                 self.expect_punct(Punct::LeftParen)?;
-                inherits = self.parse_name_list()?;
+                if !self.check_punct(Punct::RightParen) {
+                    loop {
+                        inherits.push(self.parse_object_name()?);
+                        if !self.eat_punct(Punct::Comma) {
+                            break;
+                        }
+                    }
+                }
                 self.expect_punct(Punct::RightParen)?;
             } else if self.eat_keyword(Keyword::On) {
                 self.expect_keyword(Keyword::Commit)?;
@@ -6955,8 +6965,10 @@ impl<'a> Parser<'a> {
     fn parse_truncate(&mut self, start: usize) -> Result<TruncateStmt, ParseError> {
         self.expect_keyword(Keyword::Truncate)?;
         let _ = self.eat_keyword(Keyword::Table);
+        let mut only = self.eat_keyword(Keyword::Only);
         let mut tables = vec![self.parse_object_name()?];
         while self.eat_punct(Punct::Comma) {
+            only |= self.eat_keyword(Keyword::Only);
             tables.push(self.parse_object_name()?);
         }
         let restart_identity = if self.eat_keyword(Keyword::Restart) {
@@ -6976,6 +6988,7 @@ impl<'a> Parser<'a> {
         };
         Ok(TruncateStmt {
             tables,
+            only,
             restart_identity,
             cascade,
             span: self.span_from(start),

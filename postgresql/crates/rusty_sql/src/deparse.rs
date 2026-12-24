@@ -1486,7 +1486,11 @@ impl Deparser {
 
     fn deparse_from_relation(&mut self, relation: &FromRelation) {
         match relation {
-            FromRelation::Table { name, alias } => {
+            FromRelation::Table { name, alias, only } => {
+                if *only {
+                    self.kw("ONLY");
+                    self.space();
+                }
                 self.object_name(name);
                 if let Some(alias) = alias {
                     self.space();
@@ -1854,6 +1858,10 @@ impl Deparser {
         self.dml_with(&update.with);
         self.kw("UPDATE");
         self.space();
+        if update.only {
+            self.kw("ONLY");
+            self.space();
+        }
         self.object_name(&update.table);
         if let Some(alias) = &update.alias {
             self.space();
@@ -1891,6 +1899,10 @@ impl Deparser {
         self.space();
         self.kw("FROM");
         self.space();
+        if delete.only {
+            self.kw("ONLY");
+            self.space();
+        }
         self.object_name(&delete.table);
         if let Some(alias) = &delete.alias {
             self.space();
@@ -5353,6 +5365,10 @@ impl Deparser {
         for (index, table) in truncate.tables.iter().enumerate() {
             if index > 0 {
                 self.push(", ");
+            }
+            if truncate.only {
+                self.kw("ONLY");
+                self.space();
             }
             self.object_name(table);
         }

@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use rusty_catalog::{Catalog, CatalogError, Oid, RelKind, Relation};
+use rusty_catalog::{Catalog, CatalogError, Oid, PartitionKey, RelKind, Relation};
 use rusty_sql::Span;
 use rusty_sql::ast::{
     self as sql, Alias, ColumnRef, Expr as SqlExpr, ExprKind, FromItem, FromRelation, FunctionArg,
@@ -28,8 +28,8 @@ use rusty_sql::ast::{
 };
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_UUID,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -303,22 +303,794 @@ fn base_rte(
 fn apply_alias(rte: &mut RangeTblEntry, alias: &Alias) -> Result<(), PlannerError> {
     rte.alias = alias.name.value.clone();
     if !alias.columns.is_empty() {
-        if alias.columns.len() != rte.columns.len() {
+        let visible = rte
+            .columns
+            .iter()
+            .filter(|column| !column.hidden_from_star)
+            .count();
+        if alias.columns.len() != visible {
             return Err(PlannerError::InvalidColumnReference {
                 message: format!(
                     "table \"{}\" has {} columns available but {} columns specified",
                     alias.name.value,
-                    rte.columns.len(),
+                    visible,
                     alias.columns.len()
                 ),
                 position: position(alias.span),
             });
         }
-        for (column, name) in rte.columns.iter_mut().zip(&alias.columns) {
-            column.name = name.value.clone();
+        let mut names = alias.columns.iter();
+        for column in rte
+            .columns
+            .iter_mut()
+            .filter(|column| !column.hidden_from_star)
+        {
+            if let Some(name) = names.next() {
+                column.name = name.value.clone();
+            }
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Inheritance and partitioning
+// ---------------------------------------------------------------------------
+
+/// Builds the range-table entry of a relation whose inheritance tree is
+/// scanned: a `UNION ALL` of one branch per relation that owns storage.
+///
+/// The branch target lists expose the parent's columns (by attribute number,
+/// falling back to name) and a hidden `tableoid` column, so references written
+/// against the parent resolve as if it were a single relation.
+fn expand_inheritance(
+    catalog: &Catalog,
+    parent: &Relation,
+    rte_index: usize,
+) -> Result<RangeTblEntry, PlannerError> {
+    let mut branches = Vec::new();
+    for oid in catalog.inheritance_tree(parent.oid) {
+        let Ok(relation) = catalog.relation_by_oid(oid) else {
+            continue;
+        };
+        if matches!(
+            relation.relkind,
+            RelKind::Table | RelKind::MaterializedView | RelKind::ForeignTable
+        ) {
+            branches.push(branch_query(catalog, parent, relation)?);
+        }
+    }
+    let target_list = parent_target_list(parent);
+    let query = if branches.is_empty() {
+        empty_query(parent)
+    } else {
+        combine_branches(branches, &target_list)
+    };
+    let namespace = catalog
+        .namespace_by_oid(parent.namespace)
+        .map_err(|error| catalog_error(error, None))?;
+    let columns = parent_rte_columns(&target_list);
+    Ok(RangeTblEntry {
+        rte_index,
+        alias: parent.name.clone(),
+        relation_name: parent.name.clone(),
+        namespace_name: namespace.name.clone(),
+        relation_oid: parent.oid,
+        relkind: parent.relkind,
+        columns,
+        subquery: Some(Box::new(query)),
+        cte: None,
+    })
+}
+
+/// Builds the entry of a partitioned relation scanned with `ONLY`: it has no
+/// storage, so the scan is an empty one-row query filtered out.
+fn empty_relation_rte(
+    catalog: &Catalog,
+    relation: &Relation,
+    rte_index: usize,
+) -> Result<RangeTblEntry, PlannerError> {
+    let namespace = catalog
+        .namespace_by_oid(relation.namespace)
+        .map_err(|error| catalog_error(error, None))?;
+    let target_list = parent_target_list(relation);
+    Ok(RangeTblEntry {
+        rte_index,
+        alias: relation.name.clone(),
+        relation_name: relation.name.clone(),
+        namespace_name: namespace.name.clone(),
+        relation_oid: relation.oid,
+        relkind: relation.relkind,
+        columns: parent_rte_columns(&target_list),
+        subquery: Some(Box::new(empty_query(relation))),
+        cte: None,
+    })
+}
+
+fn parent_target_list(parent: &Relation) -> Vec<TargetEntry> {
+    parent
+        .visible_attributes()
+        .enumerate()
+        .map(|(offset, attribute)| TargetEntry {
+            resno: offset + 1,
+            name: attribute.name.clone(),
+            expr: Expr::Const(Const {
+                value: ConstValue::Null,
+                const_type: attribute.type_oid.value(),
+            }),
+        })
+        .collect()
+}
+
+fn parent_rte_columns(target_list: &[TargetEntry]) -> Vec<ResolvedColumn> {
+    target_list
+        .iter()
+        .enumerate()
+        .map(|(offset, entry)| ResolvedColumn {
+            name: entry.name.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: entry.type_oid(),
+            not_null: false,
+            hidden_from_star: entry.name == "tableoid",
+        })
+        .collect()
+}
+
+/// A one-row query with a false filter, used for relations without storage.
+fn empty_query(relation: &Relation) -> SelectQuery {
+    let mut target_list = parent_target_list(relation);
+    target_list.push(TargetEntry {
+        resno: target_list.len() + 1,
+        name: "tableoid".to_owned(),
+        expr: Expr::Const(Const {
+            value: ConstValue::Number(relation.oid.value().to_string()),
+            const_type: OID_OID,
+        }),
+    });
+    SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list,
+        where_clause: Some(Expr::Const(Const {
+            value: ConstValue::Boolean(false),
+            const_type: OID_BOOL,
+        })),
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        ctes: Vec::new(),
+    }
+}
+
+/// One `SELECT parent_columns, tableoid FROM ONLY child` branch.
+fn branch_query(
+    catalog: &Catalog,
+    parent: &Relation,
+    child: &Relation,
+) -> Result<SelectQuery, PlannerError> {
+    let child_rte = base_rte(catalog, child, 1)?;
+    let mut target_list = Vec::new();
+    for attribute in parent.visible_attributes() {
+        let child_column = child
+            .columns
+            .iter()
+            .find(|column| !column.dropped && column.attnum == attribute.attnum)
+            .or_else(|| {
+                child
+                    .columns
+                    .iter()
+                    .find(|column| !column.dropped && column.name == attribute.name)
+            });
+        let expr = match child_column {
+            Some(column) => {
+                let var = Expr::Var(Var {
+                    varno: 1,
+                    varattno: column.attnum,
+                    relation: child.name.clone(),
+                    name: attribute.name.clone(),
+                    var_type: column.type_oid.value(),
+                    varlevelsup: 0,
+                });
+                if column.type_oid == attribute.type_oid {
+                    var
+                } else {
+                    coerce_to(var, attribute.type_oid.value(), None)?
+                }
+            }
+            None => Expr::Const(Const {
+                value: ConstValue::Null,
+                const_type: attribute.type_oid.value(),
+            }),
+        };
+        target_list.push(TargetEntry {
+            resno: target_list.len() + 1,
+            name: attribute.name.clone(),
+            expr,
+        });
+    }
+    target_list.push(TargetEntry {
+        resno: target_list.len() + 1,
+        name: "tableoid".to_owned(),
+        expr: Expr::Const(Const {
+            value: ConstValue::Number(child.oid.value().to_string()),
+            const_type: OID_OID,
+        }),
+    });
+    Ok(SelectQuery {
+        rtable: vec![child_rte],
+        jointree: JoinTree::RangeTblRef(1),
+        target_list,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        ctes: Vec::new(),
+    })
+}
+
+/// Folds branches into a left-deep `UNION ALL`.
+fn combine_branches(branches: Vec<SelectQuery>, target_list: &[TargetEntry]) -> SelectQuery {
+    let mut branches = branches.into_iter();
+    let Some(first) = branches.next() else {
+        return SelectQuery {
+            rtable: Vec::new(),
+            jointree: JoinTree::Empty,
+            target_list: target_list.to_vec(),
+            where_clause: None,
+            group_by: Vec::new(),
+            grouping_sets: Vec::new(),
+            having: None,
+            sort_clause: Vec::new(),
+            limit: None,
+            offset: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+            set_op: None,
+            ctes: Vec::new(),
+        };
+    };
+    let mut combined = first;
+    for branch in branches {
+        let target = target_list.to_vec();
+        combined = SelectQuery {
+            rtable: Vec::new(),
+            jointree: JoinTree::Empty,
+            target_list: target.clone(),
+            where_clause: None,
+            group_by: Vec::new(),
+            grouping_sets: Vec::new(),
+            having: None,
+            sort_clause: Vec::new(),
+            limit: None,
+            offset: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+            set_op: Some(Box::new(crate::query::SetOperation {
+                op: crate::query::SetOperationKind::Union,
+                all: true,
+                left: Box::new(combined),
+                right: Box::new(branch),
+                target_list: target,
+            })),
+            ctes: Vec::new(),
+        };
+    }
+    combined
+}
+
+/// Returns the query branches of an inheritance entry.
+fn inheritance_branches(query: &SelectQuery) -> Vec<SelectQuery> {
+    match &query.set_op {
+        Some(set_op) => {
+            let mut branches = inheritance_branches(&set_op.left);
+            branches.extend(inheritance_branches(&set_op.right));
+            branches
+        }
+        None => vec![query.clone()],
+    }
+}
+
+/// Pushes predicates that reference only an inheritance parent into its
+/// branches, then drops branches whose partition bound cannot match.
+fn prune_inheritance(
+    catalog: &Catalog,
+    rtable: &mut [RangeTblEntry],
+    where_clause: &Option<Expr>,
+) -> Result<(), PlannerError> {
+    let Some(where_clause) = where_clause else {
+        return Ok(());
+    };
+    let mut conjuncts = Vec::new();
+    flatten_conjuncts(where_clause, &mut conjuncts);
+    for rte in rtable.iter_mut() {
+        if rte.subquery.is_none() || rte.relation_oid == Oid::INVALID {
+            continue;
+        }
+        let Some(query) = rte.subquery.as_deref() else {
+            continue;
+        };
+        if query.rtable.is_empty() {
+            continue;
+        }
+        let index = rte.rte_index;
+        let pushable: Vec<Expr> = conjuncts
+            .iter()
+            .filter(|conjunct| references_only(conjunct, index))
+            .map(|conjunct| (*conjunct).clone())
+            .collect();
+        let mut branches = inheritance_branches(query);
+        for branch in &mut branches {
+            let Some(branch_rte) = branch.rtable.first().cloned() else {
+                continue;
+            };
+            for conjunct in &pushable {
+                if let Some(remapped) = remap_to_branch(conjunct, rte, &branch_rte) {
+                    branch.where_clause = Some(match branch.where_clause.take() {
+                        Some(existing) => Expr::Bool {
+                            op: BoolOp::And,
+                            args: vec![existing, remapped],
+                        },
+                        None => remapped,
+                    });
+                }
+            }
+            if !branch_may_match(catalog, &branch) {
+                branch.where_clause = Some(Expr::Const(Const {
+                    value: ConstValue::Boolean(false),
+                    const_type: OID_BOOL,
+                }));
+                branch.jointree = JoinTree::Empty;
+                branch.rtable.clear();
+            }
+        }
+        let target_list: Vec<TargetEntry> = rte
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(offset, column)| TargetEntry {
+                resno: offset + 1,
+                name: column.name.clone(),
+                expr: Expr::Const(Const {
+                    value: ConstValue::Null,
+                    const_type: column.type_oid,
+                }),
+            })
+            .collect();
+        rte.subquery = Some(Box::new(combine_branches(branches, &target_list)));
+    }
+    Ok(())
+}
+
+fn flatten_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Bool {
+            op: BoolOp::And,
+            args,
+        } => {
+            for arg in args {
+                flatten_conjuncts(arg, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// Returns `true` when every column reference is a level-0 reference to
+/// `index` and the expression contains no subquery or aggregate.
+fn references_only(expr: &Expr, index: usize) -> bool {
+    if contains_subquery(expr) || expr.contains_aggregate() {
+        return false;
+    }
+    let mut vars = Vec::new();
+    expr.collect_vars(&mut vars);
+    !vars.is_empty()
+        && vars
+            .iter()
+            .all(|var| var.varno == index && var.varlevelsup == 0)
+}
+
+fn contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => true,
+        Expr::AnyAllSubquery { .. } => true,
+        Expr::Op { left, right, .. } => contains_subquery(left) || contains_subquery(right),
+        Expr::Unary { expr, .. }
+        | Expr::Not(expr)
+        | Expr::IsNull { expr, .. }
+        | Expr::IsBool { expr, .. }
+        | Expr::Cast { expr, .. } => contains_subquery(expr),
+        Expr::IsDistinctFrom { left, right, .. } => {
+            contains_subquery(left) || contains_subquery(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_subquery(expr) || contains_subquery(low) || contains_subquery(high),
+        Expr::InList { expr, list, .. } => {
+            contains_subquery(expr) || list.iter().any(contains_subquery)
+        }
+        Expr::Like { expr, pattern, .. } => contains_subquery(expr) || contains_subquery(pattern),
+        Expr::Bool { args, .. }
+        | Expr::Row(args)
+        | Expr::Greatest { args, .. }
+        | Expr::Least { args, .. }
+        | Expr::Coalesce { args, .. }
+        | Expr::Func { args, .. } => args.iter().any(contains_subquery),
+        Expr::Aggregate(aggregate) => aggregate.args.iter().any(contains_subquery),
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(contains_subquery)
+                || whens
+                    .iter()
+                    .any(|(when, then)| contains_subquery(when) || contains_subquery(then))
+                || else_result.as_deref().is_some_and(contains_subquery)
+        }
+        Expr::NullIf { left, right, .. } => contains_subquery(left) || contains_subquery(right),
+        Expr::Array { elements, .. } => elements.iter().any(contains_subquery),
+        Expr::AnyAllArray { left, array, .. } => {
+            contains_subquery(left) || contains_subquery(array)
+        }
+        Expr::WindowFunc(window) => window.expressions().into_iter().any(contains_subquery),
+        Expr::Grouping { args, .. } => args.iter().any(contains_subquery),
+        Expr::Var(_) | Expr::Const(_) | Expr::Param(_) | Expr::Default => false,
+    }
+}
+
+/// Rewrites a parent-level predicate so its column references point at the
+/// branch relation with the same column name.
+fn remap_to_branch(expr: &Expr, parent: &RangeTblEntry, branch: &RangeTblEntry) -> Option<Expr> {
+    match expr {
+        Expr::Var(var) => {
+            let offset = usize::try_from(var.varattno.checked_sub(1)?).ok()?;
+            let parent_column = parent.columns.get(offset)?;
+            let branch_column = branch.column(&parent_column.name)?;
+            Some(Expr::Var(Var {
+                varno: branch.rte_index,
+                varattno: branch_column.attnum,
+                relation: branch.alias.clone(),
+                name: branch_column.name.clone(),
+                var_type: branch_column.type_oid,
+                varlevelsup: 0,
+            }))
+        }
+        Expr::Op {
+            op,
+            left,
+            right,
+            result_type,
+        } => Some(Expr::Op {
+            op: *op,
+            left: Box::new(remap_to_branch(left, parent, branch)?),
+            right: Box::new(remap_to_branch(right, parent, branch)?),
+            result_type: *result_type,
+        }),
+        Expr::Unary {
+            op,
+            expr,
+            result_type,
+        } => Some(Expr::Unary {
+            op: *op,
+            expr: Box::new(remap_to_branch(expr, parent, branch)?),
+            result_type: *result_type,
+        }),
+        Expr::Bool { op, args } => {
+            let args = args
+                .iter()
+                .map(|arg| remap_to_branch(arg, parent, branch))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Expr::Bool { op: *op, args })
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+            symmetric,
+        } => Some(Expr::Between {
+            expr: Box::new(remap_to_branch(expr, parent, branch)?),
+            low: Box::new(remap_to_branch(low, parent, branch)?),
+            high: Box::new(remap_to_branch(high, parent, branch)?),
+            negated: *negated,
+            symmetric: *symmetric,
+        }),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Some(Expr::InList {
+            expr: Box::new(remap_to_branch(expr, parent, branch)?),
+            list: list
+                .iter()
+                .map(|item| remap_to_branch(item, parent, branch))
+                .collect::<Option<Vec<_>>>()?,
+            negated: *negated,
+        }),
+        Expr::Cast { expr, target_type } => Some(Expr::Cast {
+            expr: Box::new(remap_to_branch(expr, parent, branch)?),
+            target_type: *target_type,
+        }),
+        Expr::IsNull { expr, negated } => Some(Expr::IsNull {
+            expr: Box::new(remap_to_branch(expr, parent, branch)?),
+            negated: *negated,
+        }),
+        Expr::Const(constant) => Some(Expr::Const(constant.clone())),
+        _ => None,
+    }
+}
+
+/// A per-key-column summary of the equality and range predicates that apply
+/// to one branch.
+#[derive(Default)]
+struct KeyConstraints {
+    equal: Vec<Option<String>>,
+    lower: Vec<Option<(String, bool)>>,
+    upper: Vec<Option<(String, bool)>>,
+    impossible: bool,
+}
+
+impl KeyConstraints {
+    fn ensure(&mut self, index: usize) {
+        if self.equal.len() <= index {
+            self.equal.resize(index + 1, None);
+            self.lower.resize(index + 1, None);
+            self.upper.resize(index + 1, None);
+        }
+    }
+}
+
+/// Returns `false` when the branch's predicates cannot match its partition
+/// bound (or its own predicates contradict each other).
+fn branch_may_match(catalog: &Catalog, branch: &SelectQuery) -> bool {
+    let Some(rte) = branch.rtable.first() else {
+        return true;
+    };
+    let Ok(relation) = catalog.relation_by_oid(rte.relation_oid) else {
+        return true;
+    };
+    let Some(bound) = relation.partition_bound.as_ref() else {
+        return true;
+    };
+    let Some(parent_key) = relation
+        .parents
+        .first()
+        .and_then(|parent| catalog.partition_root(*parent))
+        .and_then(|root| root.partition_key.clone())
+    else {
+        return true;
+    };
+    let mut constraints = KeyConstraints::default();
+    if let Some(where_clause) = &branch.where_clause {
+        collect_key_constraints(where_clause, rte, &parent_key, &mut constraints);
+    }
+    if constraints.impossible {
+        return false;
+    }
+    bound_may_match(bound, &parent_key, &constraints)
+}
+
+fn collect_key_constraints(
+    expr: &Expr,
+    rte: &RangeTblEntry,
+    key: &PartitionKey,
+    constraints: &mut KeyConstraints,
+) {
+    let mut conjuncts = Vec::new();
+    flatten_conjuncts(expr, &mut conjuncts);
+    for conjunct in conjuncts {
+        let Expr::Op {
+            op, left, right, ..
+        } = conjunct
+        else {
+            continue;
+        };
+        let (var, constant, flipped) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Var(var), constant) => (var, constant, false),
+            (constant, Expr::Var(var)) => (var, constant, true),
+            _ => continue,
+        };
+        if var.varno != rte.rte_index {
+            continue;
+        }
+        let Some(index) = key
+            .columns
+            .iter()
+            .position(|column| column.attnum == var.varattno)
+        else {
+            continue;
+        };
+        let Some(text) = constant_text(constant) else {
+            continue;
+        };
+        constraints.ensure(index);
+        let op = if flipped { flip_op(*op) } else { *op };
+        match op {
+            OpKind::Eq => {
+                if let Some(existing) = &constraints.equal[index]
+                    && existing != &text
+                {
+                    constraints.impossible = true;
+                }
+                constraints.equal[index] = Some(text);
+            }
+            OpKind::Lt => set_upper(constraints, index, text, false),
+            OpKind::LtEq => set_upper(constraints, index, text, true),
+            OpKind::Gt => set_lower(constraints, index, text, false),
+            OpKind::GtEq => set_lower(constraints, index, text, true),
+            _ => {}
+        }
+    }
+}
+
+fn flip_op(op: OpKind) -> OpKind {
+    match op {
+        OpKind::Lt => OpKind::Gt,
+        OpKind::LtEq => OpKind::GtEq,
+        OpKind::Gt => OpKind::Lt,
+        OpKind::GtEq => OpKind::LtEq,
+        other => other,
+    }
+}
+
+fn set_lower(constraints: &mut KeyConstraints, index: usize, text: String, inclusive: bool) {
+    match &constraints.lower[index] {
+        Some((existing, existing_inclusive)) => match compare_text(&text, existing) {
+            std::cmp::Ordering::Greater => {
+                constraints.lower[index] = Some((text, inclusive));
+            }
+            std::cmp::Ordering::Equal if !inclusive && *existing_inclusive => {
+                constraints.lower[index] = Some((text, inclusive));
+            }
+            _ => {}
+        },
+        None => constraints.lower[index] = Some((text, inclusive)),
+    }
+}
+
+fn set_upper(constraints: &mut KeyConstraints, index: usize, text: String, inclusive: bool) {
+    match &constraints.upper[index] {
+        Some((existing, existing_inclusive)) => match compare_text(&text, existing) {
+            std::cmp::Ordering::Less => {
+                constraints.upper[index] = Some((text, inclusive));
+            }
+            std::cmp::Ordering::Equal if !inclusive && *existing_inclusive => {
+                constraints.upper[index] = Some((text, inclusive));
+            }
+            _ => {}
+        },
+        None => constraints.upper[index] = Some((text, inclusive)),
+    }
+}
+
+/// Extracts the literal text of a constant operand.
+fn constant_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Const(constant) => match &constant.value {
+            ConstValue::String(value) | ConstValue::Number(value) => Some(value.clone()),
+            ConstValue::Boolean(value) => Some(value.to_string()),
+            ConstValue::Null => None,
+        },
+        Expr::Cast { expr, .. } => constant_text(expr),
+        _ => None,
+    }
+}
+
+/// Compares two bound texts.
+///
+/// Values that both parse as numbers compare numerically; everything else
+/// compares lexicographically, which is the right order for the ISO date and
+/// timestamp forms as well as for text.
+fn compare_text(left: &str, right: &str) -> std::cmp::Ordering {
+    match (left.parse::<f64>(), right.parse::<f64>()) {
+        (Ok(left), Ok(right)) => left
+            .partial_cmp(&right)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        _ => left.cmp(right),
+    }
+}
+
+fn bound_may_match(
+    bound: &rusty_catalog::PartitionBound,
+    key: &PartitionKey,
+    constraints: &KeyConstraints,
+) -> bool {
+    use rusty_catalog::PartitionBound;
+    match bound {
+        PartitionBound::Range { from, to } => {
+            for index in 0..key.columns.len() {
+                let lower = from.get(index);
+                let upper = to.get(index);
+                if let Some(value) = constraints.equal.get(index).and_then(Option::as_ref) {
+                    if let Some(lower) = lower.and_then(bound_lower) {
+                        if compare_text(value, &lower) == std::cmp::Ordering::Less {
+                            return false;
+                        }
+                    }
+                    if let Some(upper) = upper.and_then(bound_upper) {
+                        if compare_text(value, &upper) != std::cmp::Ordering::Less {
+                            return false;
+                        }
+                    }
+                }
+                if let Some((value, _)) = constraints.lower.get(index).and_then(Option::as_ref) {
+                    if let Some(upper) = upper.and_then(bound_upper) {
+                        if compare_text(&upper, value) != std::cmp::Ordering::Greater {
+                            return false;
+                        }
+                    }
+                }
+                if let Some((value, _)) = constraints.upper.get(index).and_then(Option::as_ref) {
+                    if let Some(lower) = lower.and_then(bound_lower) {
+                        if compare_text(&lower, value) == std::cmp::Ordering::Greater {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        PartitionBound::List { values } => values.iter().any(|row| {
+            row.iter().enumerate().all(|(index, value)| {
+                let Some(value) = bound_value_text(value) else {
+                    return true;
+                };
+                if let Some(equal) = constraints.equal.get(index).and_then(Option::as_ref) {
+                    return compare_text(&value, equal) == std::cmp::Ordering::Equal;
+                }
+                if let Some((lower, _)) = constraints.lower.get(index).and_then(Option::as_ref) {
+                    if compare_text(&value, lower) == std::cmp::Ordering::Less {
+                        return false;
+                    }
+                }
+                if let Some((upper, _)) = constraints.upper.get(index).and_then(Option::as_ref) {
+                    if compare_text(&value, upper) == std::cmp::Ordering::Greater {
+                        return false;
+                    }
+                }
+                true
+            })
+        }),
+        // Hash bounds are matched at routing time; pruning them would need
+        // the exact hash function, so every hash partition is kept.
+        PartitionBound::Hash { .. } | PartitionBound::Default => true,
+    }
+}
+
+fn bound_value_text(value: &rusty_catalog::PartitionBoundValue) -> Option<String> {
+    match value {
+        rusty_catalog::PartitionBoundValue::Value(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn bound_lower(value: &rusty_catalog::PartitionBoundValue) -> Option<String> {
+    match value {
+        rusty_catalog::PartitionBoundValue::MinValue => Some(f64::NEG_INFINITY.to_string()),
+        rusty_catalog::PartitionBoundValue::MaxValue => None,
+        other => bound_value_text(other),
+    }
+}
+
+fn bound_upper(value: &rusty_catalog::PartitionBoundValue) -> Option<String> {
+    match value {
+        rusty_catalog::PartitionBoundValue::MaxValue => Some(f64::INFINITY.to_string()),
+        rusty_catalog::PartitionBoundValue::MinValue => None,
+        other => bound_value_text(other),
+    }
 }
 
 fn push_rte(
@@ -470,7 +1242,7 @@ fn analyze_from_relation(
     ctes: &[crate::query::CteQuery],
 ) -> Result<JoinTree, PlannerError> {
     match relation {
-        FromRelation::Table { name, alias } => {
+        FromRelation::Table { name, alias, only } => {
             if name.parts.len() == 1 {
                 if let Some(cte) = ctes.iter().find(|cte| cte.name == name.parts[0].value) {
                     let index = rtable.len() + 1;
@@ -500,7 +1272,19 @@ fn analyze_from_relation(
             }
             let relation = resolve_relation(catalog, name)?;
             let index = rtable.len() + 1;
-            let mut rte = base_rte(catalog, relation, index)?;
+            let mut rte = if *only {
+                if relation.is_partitioned() {
+                    empty_relation_rte(catalog, relation, index)?
+                } else {
+                    base_rte(catalog, relation, index)?
+                }
+            } else if catalog.has_children(relation.oid) {
+                expand_inheritance(catalog, relation, index)?
+            } else if relation.is_partitioned() {
+                empty_relation_rte(catalog, relation, index)?
+            } else {
+                base_rte(catalog, relation, index)?
+            };
             if let Some(alias) = alias {
                 apply_alias(&mut rte, alias)?;
             }
@@ -710,6 +1494,22 @@ fn resolve_column_ref(ctx: &Ctx<'_>, column_ref: &ColumnRef) -> Result<Var, Plan
     }
 }
 
+/// Attribute number PostgreSQL gives the `tableoid` system column.
+const TABLEOID_ATTNUM: i16 = -7;
+
+/// The `tableoid` reference of a relation that does not expose it as a real
+/// column.
+fn system_tableoid_var(rte: &RangeTblEntry) -> Var {
+    Var {
+        varno: rte.rte_index,
+        varattno: TABLEOID_ATTNUM,
+        relation: rte.alias.clone(),
+        name: "tableoid".to_owned(),
+        var_type: OID_OID,
+        varlevelsup: 0,
+    }
+}
+
 /// Resolves a column reference against one range table.
 ///
 /// Returns `Ok(None)` when the name is not present at this level, so the
@@ -727,7 +1527,7 @@ fn resolve_at_level(
             let mut matches = Vec::new();
             for rte in rtable {
                 for column in &rte.columns {
-                    if !column.hidden_from_star && column.name == *name {
+                    if (!column.hidden_from_star || name == "tableoid") && column.name == *name {
                         matches.push(Var {
                             varno: rte.rte_index,
                             relation: rte.alias.clone(),
@@ -737,6 +1537,9 @@ fn resolve_at_level(
                             varlevelsup: 0,
                         });
                     }
+                }
+                if name == "tableoid" && rte.column("tableoid").is_none() {
+                    matches.push(system_tableoid_var(rte));
                 }
             }
             match matches.len() {
@@ -759,20 +1562,23 @@ fn resolve_at_level(
                 0 => Ok(None),
                 1 => {
                     let rte = matching[0];
-                    rte.column(name)
-                        .map(|column| Var {
+                    if let Some(column) = rte.column(name) {
+                        Ok(Some(Var {
                             varno: rte.rte_index,
                             relation: rte.alias.clone(),
                             varattno: column.attnum,
                             name: column.name.clone(),
                             var_type: column.type_oid,
                             varlevelsup: 0,
-                        })
-                        .map(Some)
-                        .ok_or_else(|| PlannerError::UndefinedColumn {
+                        }))
+                    } else if name == "tableoid" {
+                        Ok(Some(system_tableoid_var(rte)))
+                    } else {
+                        Err(PlannerError::UndefinedColumn {
                             name: name.clone(),
                             position,
                         })
+                    }
                 }
                 _ => Err(PlannerError::AmbiguousAlias {
                     name: qualifier.clone(),
@@ -792,20 +1598,23 @@ fn resolve_at_level(
                 0 => Ok(None),
                 1 => {
                     let rte = matching[0];
-                    rte.column(name)
-                        .map(|column| Var {
+                    if let Some(column) = rte.column(name) {
+                        Ok(Some(Var {
                             varno: rte.rte_index,
                             relation: rte.alias.clone(),
                             varattno: column.attnum,
                             name: column.name.clone(),
                             var_type: column.type_oid,
                             varlevelsup: 0,
-                        })
-                        .map(Some)
-                        .ok_or_else(|| PlannerError::UndefinedColumn {
+                        }))
+                    } else if name == "tableoid" {
+                        Ok(Some(system_tableoid_var(rte)))
+                    } else {
+                        Err(PlannerError::UndefinedColumn {
                             name: name.clone(),
                             position,
                         })
+                    }
                 }
                 _ => Err(PlannerError::AmbiguousAlias {
                     name: qualifier.clone(),
@@ -830,7 +1639,28 @@ fn analyze_expr(
     allow_aggregates: bool,
 ) -> Result<Expr, PlannerError> {
     match &expr.kind {
-        ExprKind::ColumnRef(column_ref) => Ok(Expr::Var(resolve_column_ref(ctx, column_ref)?)),
+        ExprKind::ColumnRef(column_ref) => {
+            let var = resolve_column_ref(ctx, column_ref)?;
+            // `tableoid` of a plain relation is a constant; a relation with
+            // inheritance children exposes it as a real subquery column.
+            if var.varattno == TABLEOID_ATTNUM {
+                let rte = ctx
+                    .levels
+                    .get(var.varlevelsup)
+                    .and_then(|level| level.iter().find(|rte| rte.rte_index == var.varno));
+                return match rte {
+                    Some(rte) => Ok(Expr::Const(Const {
+                        value: ConstValue::Number(rte.relation_oid.value().to_string()),
+                        const_type: OID_OID,
+                    })),
+                    None => Err(PlannerError::UndefinedColumn {
+                        name: var.name,
+                        position: None,
+                    }),
+                };
+            }
+            Ok(Expr::Var(var))
+        }
         ExprKind::Collate { expr: inner, .. } => analyze_expr(inner, ctx, allow_aggregates),
         ExprKind::Literal(literal) => Ok(literal_expr(literal)),
         ExprKind::Parameter(number) => Ok(Expr::Param(Param {
@@ -2044,6 +2874,8 @@ fn analyze_simple_query(
         }
     };
 
+    prune_inheritance(catalog, &mut rtable, &where_clause)?;
+
     Ok(SelectQuery {
         rtable,
         jointree,
@@ -3093,12 +3925,6 @@ fn analyze_create_table(
     catalog: &Catalog,
     stmt: &sql::CreateTableStmt,
 ) -> Result<CreateTableQuery, PlannerError> {
-    if let Some(partition) = &stmt.partition_by {
-        return Err(PlannerError::Unsupported {
-            feature: "PARTITION BY in CREATE TABLE".to_owned(),
-            position: position(partition.span),
-        });
-    }
     let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
     let relation_name = stmt
         .name

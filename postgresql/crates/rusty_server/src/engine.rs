@@ -78,7 +78,10 @@ const NEXT_XID_FILE: &str = "next_xid";
 /// Magic that starts the relation metadata file.
 const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
-const RELATIONS_VERSION: u32 = 1;
+///
+/// Version 2 adds inheritance and partition records; version 1 files are
+/// still read for compatibility.
+const RELATIONS_VERSION: u32 = 2;
 
 /// Per-session transaction state.
 #[derive(Clone, Debug, Default)]
@@ -290,6 +293,28 @@ impl Engine {
                         .add_attribute(relation.oid, attribute.clone())
                         .map_err(catalog_error)?;
                 }
+            }
+            // The system catalog rows do not carry the inheritance tree;
+            // restore it from the relation metadata file.
+            if !relation.parents.is_empty() {
+                catalog
+                    .set_relation_parents(relation.oid, relation.parents.clone())
+                    .map_err(catalog_error)?;
+            }
+            if relation.partition_bound.is_some() {
+                catalog
+                    .set_partition_bound(relation.oid, relation.partition_bound.clone())
+                    .map_err(catalog_error)?;
+            }
+            if relation.partition_key.is_some() {
+                catalog
+                    .set_partition_key(relation.oid, relation.partition_key.clone())
+                    .map_err(catalog_error)?;
+            }
+            // A partitioned table has no storage of its own; rows live in
+            // its partitions.
+            if relation.relkind == RelKind::PartitionedTable {
+                continue;
             }
             let method = AccessMethod::from_name(&relation.options.access_method);
             let storage = match method {
@@ -1625,6 +1650,180 @@ impl EngineInner {
         }
     }
 
+    /// Routes each row of an `INSERT` into a partitioned table to the matching
+    /// leaf partition and executes it there.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_partitioned(
+        &mut self,
+        insert: &rusty_sql::ast::InsertStmt,
+        root: &Relation,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        session_id: i32,
+    ) -> Result<QueryResult, DbError> {
+        let InsertSource::Values(rows) = &insert.source else {
+            return Err(DbError::feature_not_supported(
+                "INSERT into a partitioned table from a query",
+            ));
+        };
+        let key = root.partition_key.as_ref().ok_or_else(|| {
+            DbError::new("42809", format!("\"{}\" is not partitioned", root.name))
+        })?;
+        let target_columns: Vec<String> = if insert.columns.is_empty() {
+            root.visible_attributes()
+                .map(|attribute| attribute.name.clone())
+                .collect()
+        } else {
+            insert
+                .columns
+                .iter()
+                .map(|column| column.value.clone())
+                .collect()
+        };
+        let mut all_rows: Vec<Vec<Datum>> = Vec::new();
+        let mut fields = None;
+        let mut inserted: u64 = 0;
+        for row in rows {
+            let mut key_values = Vec::with_capacity(key.columns.len());
+            for column in &key.columns {
+                let attribute = root
+                    .attribute_by_number(column.attnum)
+                    .map_err(catalog_error)?;
+                let value = match target_columns
+                    .iter()
+                    .position(|candidate| *candidate == attribute.name)
+                {
+                    Some(index) => match row.get(index) {
+                        Some(expression) => Some(constant_text(expression)?),
+                        None => None,
+                    },
+                    None => None,
+                };
+                key_values.push(match value {
+                    Some(text) => rusty_catalog::PartitionBoundValue::Value(text),
+                    None => rusty_catalog::PartitionBoundValue::Null,
+                });
+            }
+            let target = self.route_partition(root, &key_values)?;
+            let namespace = self
+                .catalog
+                .namespace_by_oid(target.namespace)
+                .map_err(catalog_error)?;
+            let mut routed = insert.clone();
+            routed.table = ObjectName {
+                parts: vec![
+                    rusty_sql::ast::Ident {
+                        value: namespace.name.clone(),
+                        quoted: false,
+                        span: insert.table.span,
+                    },
+                    rusty_sql::ast::Ident {
+                        value: target.name.clone(),
+                        quoted: false,
+                        span: insert.table.span,
+                    },
+                ],
+                span: insert.table.span,
+            };
+            routed.source = InsertSource::Values(vec![row.clone()]);
+            let result = self.modify(
+                &Statement::Insert(routed),
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+            )?;
+            inserted += result
+                .tag
+                .strip_prefix("INSERT 0 ")
+                .and_then(|count| count.parse::<u64>().ok())
+                .unwrap_or(0);
+            if fields.is_none() {
+                fields = Some(result.fields);
+            }
+            all_rows.extend(result.rows);
+        }
+        let fields = fields.unwrap_or_default();
+        Ok(QueryResult::new(
+            fields,
+            all_rows,
+            format!("INSERT 0 {inserted}"),
+        ))
+    }
+
+    /// Finds the leaf partition of `root` that accepts `key_values`.
+    fn route_partition<'a>(
+        &'a self,
+        root: &'a Relation,
+        key_values: &[rusty_catalog::PartitionBoundValue],
+    ) -> Result<&'a Relation, DbError> {
+        let mut current = root;
+        for _ in 0..64 {
+            let Some(key) = &current.partition_key else {
+                return Ok(current);
+            };
+            let children = self.catalog.partitions(current.oid);
+            let mut chosen: Option<&Relation> = None;
+            let mut default: Option<&Relation> = None;
+            for child in children {
+                let Some(bound) = child.partition_bound.as_ref() else {
+                    continue;
+                };
+                match bound {
+                    rusty_catalog::PartitionBound::Default => default = Some(child),
+                    _ if bound_matches(bound, key, key_values) => {
+                        chosen = Some(child);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let next = match chosen.or(default) {
+                Some(next) => next,
+                None => {
+                    let columns: Vec<String> = key
+                        .columns
+                        .iter()
+                        .map(|column| {
+                            current
+                                .attribute_by_number(column.attnum)
+                                .map(|attribute| attribute.name.clone())
+                                .unwrap_or_else(|_| "?".to_owned())
+                        })
+                        .collect();
+                    let rendered: Vec<String> = key_values
+                        .iter()
+                        .map(|value| match value {
+                            rusty_catalog::PartitionBoundValue::Null => "null".to_owned(),
+                            rusty_catalog::PartitionBoundValue::Value(text) => text.clone(),
+                            other => other.render_display(),
+                        })
+                        .collect();
+                    return Err(DbError::new(
+                        "23514",
+                        format!(
+                            "no partition of relation \"{}\" found for row",
+                            current.name
+                        ),
+                    )
+                    .with_detail(format!(
+                        "Partition key of the failing row contains ({}) = ({}).",
+                        columns.join(", "),
+                        rendered.join(", ")
+                    )));
+                }
+            };
+            current = next;
+        }
+        Err(DbError::new(
+            sqlstate::INTERNAL_ERROR,
+            "partition hierarchy is too deep",
+        ))
+    }
+
     // -- DDL ----------------------------------------------------------------
 
     fn create_table(
@@ -1698,51 +1897,169 @@ impl EngineInner {
             Err(_) => {}
         }
 
-        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
-        let mut relation =
-            Relation::new(oid, &name, namespace, RelKind::Table, BOOTSTRAP_SUPERUSER)
-                .map_err(catalog_error)?;
-        relation.options = method.catalog_options();
-        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        let mut parents: Vec<Oid> = Vec::new();
+        for parent_name in &create.inherits {
+            let parent = self.resolve_relation(parent_name)?.clone();
+            if parent.relkind != RelKind::Table && parent.relkind != RelKind::PartitionedTable {
+                return Err(DbError::new(
+                    "42809",
+                    format!("\"{}\" is not a table", parent.name),
+                ));
+            }
+            parents.push(parent.oid);
+        }
+        let partition_parent = match &create.partition_of {
+            Some(partition) => {
+                if !parents.is_empty() {
+                    return Err(DbError::new(
+                        "42601",
+                        "cannot use INHERITS with PARTITION OF",
+                    ));
+                }
+                let parent = self.resolve_relation(&partition.parent)?.clone();
+                if parent.partition_key.is_none() {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not partitioned", parent.name),
+                    ));
+                }
+                if parent.partition_bound.is_some() && parent.partition_key.is_none() {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not partitioned", parent.name),
+                    ));
+                }
+                Some((parent, partition))
+            }
+            None => None,
+        };
 
-        for (index, column) in create.columns.iter().enumerate() {
-            let type_oid = column_type_oid(&column.type_name.words)?;
-            let attnum = i16::try_from(index + 1).map_err(|_| {
-                DbError::new("54000", format!("relation \"{name}\" has too many columns"))
-            })?;
-            let mut attribute = Attribute::new(&column.name.value, Oid::new(type_oid), attnum)
-                .map_err(catalog_error)?;
-            for constraint in &column.constraints {
-                match &constraint.kind {
-                    ColumnConstraintKind::NotNull => attribute.not_null = true,
-                    ColumnConstraintKind::Null => {}
-                    other => {
-                        return Err(DbError::feature_not_supported(&format!(
-                            "column constraint {}",
-                            constraint_name(other)
-                        )));
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let relkind = if create.partition_by.is_some() {
+            RelKind::PartitionedTable
+        } else {
+            RelKind::Table
+        };
+        let mut relation = Relation::new(oid, &name, namespace, relkind, BOOTSTRAP_SUPERUSER)
+            .map_err(catalog_error)?;
+        relation.options = method.catalog_options();
+        let mut attributes: Vec<Attribute> = Vec::new();
+
+        if let Some((parent, _)) = &partition_parent {
+            if !create.columns.is_empty() {
+                return Err(DbError::new("42601", "cannot add columns to a partition"));
+            }
+            for attribute in &parent.columns {
+                attributes.push(attribute.clone());
+            }
+            parents.push(parent.oid);
+        } else {
+            for parent_oid in &parents {
+                let parent = self
+                    .catalog
+                    .relation_by_oid(*parent_oid)
+                    .map_err(catalog_error)?;
+                for attribute in &parent.columns {
+                    match attributes
+                        .iter_mut()
+                        .find(|existing| existing.name == attribute.name)
+                    {
+                        Some(existing) => {
+                            if existing.type_oid != attribute.type_oid {
+                                return Err(DbError::new(
+                                    "42804",
+                                    format!("column \"{}\" has a type conflict", attribute.name),
+                                ));
+                            }
+                            existing.not_null |= attribute.not_null;
+                        }
+                        None => {
+                            let mut copy = attribute.clone();
+                            copy.attnum = next_attnum(&attributes);
+                            attributes.push(copy);
+                        }
                     }
                 }
             }
+            for column in &create.columns {
+                let type_oid = column_type_oid(&column.type_name.words)?;
+                if attributes
+                    .iter()
+                    .any(|existing| !existing.dropped && existing.name == column.name.value)
+                {
+                    return Err(DbError::new(
+                        "42701",
+                        format!(
+                            "column \"{}\" of relation \"{name}\" already exists",
+                            column.name.value
+                        ),
+                    ));
+                }
+                let attnum = next_attnum(&attributes);
+                let mut attribute = Attribute::new(&column.name.value, Oid::new(type_oid), attnum)
+                    .map_err(catalog_error)?;
+                for constraint in &column.constraints {
+                    match &constraint.kind {
+                        ColumnConstraintKind::NotNull => attribute.not_null = true,
+                        ColumnConstraintKind::Null => {}
+                        other => {
+                            return Err(DbError::feature_not_supported(&format!(
+                                "column constraint {}",
+                                constraint_name(other)
+                            )));
+                        }
+                    }
+                }
+                attributes.push(attribute);
+            }
+        }
+
+        if let Some((parent, partition)) = &partition_parent {
+            let key = parent
+                .partition_key
+                .clone()
+                .ok_or_else(|| DbError::new("42809", "parent is not partitioned"))?;
+            relation.partition_bound =
+                Some(parse_partition_bound(&partition.bound, &key, &attributes)?);
+            self.check_partition_overlap(
+                parent.oid,
+                oid,
+                &name,
+                relation.partition_bound.as_ref(),
+            )?;
+        }
+        if let Some(partition_by) = &create.partition_by {
+            relation.partition_key = Some(parse_partition_key(partition_by, &attributes)?);
+        }
+        relation.parents = parents.clone();
+
+        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        for attribute in &attributes {
             self.catalog
-                .add_attribute(oid, attribute)
+                .add_attribute(oid, attribute.clone())
                 .map_err(catalog_error)?;
         }
 
-        let storage = match method {
-            AccessMethod::Heap => {
-                let path = relation_path(&self.data_dir, oid.value());
-                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
-            }
-            AccessMethod::Columnar => {
-                let path = columnar_path(&self.data_dir, oid.value());
-                TableStorage::Columnar(Box::new(
-                    ColumnarTable::create(&path, create.columns.len(), ColumnarOptions::default())
+        if relkind != RelKind::PartitionedTable {
+            let storage = match method {
+                AccessMethod::Heap => {
+                    let path = relation_path(&self.data_dir, oid.value());
+                    TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+                }
+                AccessMethod::Columnar => {
+                    let path = columnar_path(&self.data_dir, oid.value());
+                    TableStorage::Columnar(Box::new(
+                        ColumnarTable::create(
+                            &path,
+                            attributes.iter().filter(|a| !a.dropped).count(),
+                            ColumnarOptions::default(),
+                        )
                         .map_err(columnar_error)?,
-                ))
-            }
-        };
-        self.relations.insert(oid.value(), storage);
+                    ))
+                }
+            };
+            self.relations.insert(oid.value(), storage);
+        }
         self.persist_relations()?;
         self.write_relation_rows(oid, xid, command_id)?;
         if create.temporary {
@@ -1876,10 +2193,48 @@ impl EngineInner {
                 ("relfilenode", Datum::Oid(oid.value())),
                 ("relpersistence", Datum::Text("p".to_owned())),
                 ("relnatts", Datum::Int2(relnatts)),
+                ("relispartition", Datum::Bool(relation.is_partition())),
+                (
+                    "relpartbound",
+                    relation
+                        .partition_bound
+                        .as_ref()
+                        .map_or(Datum::Null, |bound| Datum::Text(bound.render_display())),
+                ),
             ],
             xid,
             command_id,
         )?;
+        for (sequence, parent) in relation.parents.iter().enumerate() {
+            self.insert_system_row(
+                rusty_catalog::PG_INHERITS_RELATION,
+                &[
+                    ("inhrelid", Datum::Oid(oid.value())),
+                    ("inhparent", Datum::Oid(parent.value())),
+                    (
+                        "inhseqno",
+                        Datum::Int4(i32::try_from(sequence + 1).unwrap_or(i32::MAX)),
+                    ),
+                ],
+                xid,
+                command_id,
+            )?;
+        }
+        if let Some(key) = &relation.partition_key {
+            self.insert_system_row(
+                rusty_catalog::PG_PARTITIONED_TABLE_RELATION,
+                &[
+                    ("partrelid", Datum::Oid(oid.value())),
+                    ("partstrat", Datum::Text(key.strategy.code().to_string())),
+                    (
+                        "partnatts",
+                        Datum::Int2(i16::try_from(key.columns.len()).unwrap_or(i16::MAX)),
+                    ),
+                ],
+                xid,
+                command_id,
+            )?;
+        }
         let attributes: Vec<(String, u32, i16, bool)> = relation
             .visible_attributes()
             .map(|attribute| {
@@ -3286,6 +3641,15 @@ impl EngineInner {
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
         let statement = self.normalize_insert(statement)?;
+        if let Statement::Insert(insert) = &statement
+            && let Ok(relation) = self.resolve_relation(&insert.table)
+            && relation.is_partitioned()
+        {
+            let relation = relation.clone();
+            return self.insert_partitioned(
+                insert, &relation, snapshot, xid, command_id, batch_size, session_id,
+            );
+        }
         let plan = self.plan(&statement, session_id)?;
         let (relation_oid, returning) = match &plan {
             Plan::Insert(node) => (node.relation_oid, &node.returning),
@@ -3722,6 +4086,38 @@ impl EngineInner {
                 put_u32(&mut payload, attribute.type_oid.value());
                 payload.push(u8::from(attribute.not_null));
                 put_str(&mut payload, &attribute.name);
+            }
+            if !relation.parents.is_empty()
+                || relation.partition_bound.is_some()
+                || relation.partition_key.is_some()
+            {
+                payload.push(b'P');
+                put_u32(&mut payload, relation.oid.value());
+                put_u32(&mut payload, relation.parents.len() as u32);
+                for parent in &relation.parents {
+                    put_u32(&mut payload, parent.value());
+                }
+                match &relation.partition_key {
+                    Some(key) => {
+                        payload.push(key.strategy as u8);
+                        put_u32(&mut payload, key.columns.len() as u32);
+                        for column in &key.columns {
+                            payload.extend_from_slice(&column.attnum.to_le_bytes());
+                            match &column.expression {
+                                Some(expression) => {
+                                    payload.push(1);
+                                    put_str(&mut payload, expression);
+                                }
+                                None => payload.push(0),
+                            }
+                        }
+                    }
+                    None => payload.push(u8::MAX),
+                }
+                match &relation.partition_bound {
+                    Some(bound) => encode_partition_bound(&mut payload, bound),
+                    None => payload.push(0),
+                }
             }
         }
         for index in self.indexes.values() {
@@ -4667,7 +5063,7 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
         return Err(corrupt_relations(path, "magic does not match"));
     }
     let version = u32::from_le_bytes(body[8..12].try_into().expect("four-byte slice"));
-    if version != RELATIONS_VERSION {
+    if version != 1 && version != RELATIONS_VERSION {
         return Err(corrupt_relations(
             path,
             &format!("unsupported version {version}"),
@@ -4754,6 +5150,47 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 }
                 indexes.push(entry);
             }
+            b'P' => {
+                let oid = reader.u32()?;
+                let relation = relations
+                    .get_mut(&oid)
+                    .ok_or_else(|| corrupt_relations(path, "inheritance precedes its relation"))?;
+                let parent_count = reader.u32()?;
+                let mut parents = Vec::with_capacity(parent_count as usize);
+                for _ in 0..parent_count {
+                    parents.push(Oid::new(reader.u32()?));
+                }
+                relation.parents = parents;
+                let strategy = reader.u8()?;
+                relation.partition_key = if strategy == u8::MAX {
+                    None
+                } else {
+                    let count = reader.u32()?;
+                    let mut columns = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        let attnum = reader.i16()?;
+                        let expression = if reader.u8()? != 0 {
+                            Some(reader.string()?)
+                        } else {
+                            None
+                        };
+                        columns.push(rusty_catalog::PartitionKeyColumn { attnum, expression });
+                    }
+                    let strategy = match strategy {
+                        0 => rusty_catalog::PartitionStrategy::Range,
+                        1 => rusty_catalog::PartitionStrategy::List,
+                        2 => rusty_catalog::PartitionStrategy::Hash,
+                        other => {
+                            return Err(corrupt_relations(
+                                path,
+                                &format!("unknown partition strategy {other}"),
+                            ));
+                        }
+                    };
+                    Some(rusty_catalog::PartitionKey::new(strategy, columns))
+                };
+                relation.partition_bound = decode_partition_bound(&mut reader)?;
+            }
             other => {
                 return Err(corrupt_relations(
                     path,
@@ -4763,6 +5200,668 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
         }
     }
     Ok((relations.into_values().collect(), indexes))
+}
+
+/// Returns the next attribute number to assign to a new column. Attribute
+/// numbers are never reused, so dropped columns keep theirs.
+fn next_attnum(attributes: &[Attribute]) -> i16 {
+    attributes
+        .iter()
+        .map(|attribute| attribute.attnum)
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Converts a parsed `PARTITION BY` clause into a catalog partition key.
+///
+/// Only column references are supported as key columns; expressions over
+/// columns are rejected. `LIST` partitioning takes exactly one key column,
+/// matching PostgreSQL.
+fn parse_partition_key(
+    partition_by: &rusty_sql::ast::PartitionBy,
+    attributes: &[Attribute],
+) -> Result<rusty_catalog::PartitionKey, DbError> {
+    use rusty_catalog::{PartitionKey, PartitionKeyColumn, PartitionStrategy};
+    use rusty_sql::ast::PartitionStrategy as SqlStrategy;
+
+    let strategy = match partition_by.strategy {
+        SqlStrategy::Range => PartitionStrategy::Range,
+        SqlStrategy::List => PartitionStrategy::List,
+        SqlStrategy::Hash => PartitionStrategy::Hash,
+    };
+    if partition_by.columns.is_empty() {
+        return Err(DbError::new(
+            "42P17",
+            "partition key must have at least one column",
+        ));
+    }
+    if strategy == PartitionStrategy::List && partition_by.columns.len() > 1 {
+        return Err(DbError::new(
+            "42P17",
+            "cannot use \"list\" partition strategy with more than one column",
+        ));
+    }
+    let mut columns = Vec::with_capacity(partition_by.columns.len());
+    for expression in &partition_by.columns {
+        let column = match &expression.kind {
+            ExprKind::ColumnRef(column) if column.parts.len() == 1 => &column.parts[0],
+            _ => {
+                return Err(DbError::feature_not_supported(
+                    "expressions in partition keys",
+                ));
+            }
+        };
+        let attribute = attributes
+            .iter()
+            .find(|attribute| !attribute.dropped && attribute.name == column.value)
+            .ok_or_else(|| {
+                DbError::new(
+                    sqlstate::UNDEFINED_COLUMN,
+                    format!("column \"{}\" named in key does not exist", column.value),
+                )
+            })?;
+        columns.push(PartitionKeyColumn::column(attribute.attnum));
+    }
+    Ok(PartitionKey::new(strategy, columns))
+}
+
+/// Converts one SQL bound expression into a catalog bound value.
+fn partition_bound_value(
+    expression: &rusty_sql::ast::Expr,
+) -> Result<rusty_catalog::PartitionBoundValue, DbError> {
+    use rusty_catalog::PartitionBoundValue;
+    use rusty_sql::ast::{Literal, UnaryOp};
+    match &expression.kind {
+        ExprKind::Literal(Literal::String(text)) | ExprKind::Literal(Literal::Number(text)) => {
+            Ok(PartitionBoundValue::Value(text.clone()))
+        }
+        ExprKind::Literal(Literal::Boolean(value)) => {
+            Ok(PartitionBoundValue::Value(value.to_string()))
+        }
+        ExprKind::Literal(Literal::Null) => Ok(PartitionBoundValue::Null),
+        ExprKind::ColumnRef(column) if column.parts.len() == 1 => {
+            let word = column.parts[0].value.to_ascii_lowercase();
+            match word.as_str() {
+                "minvalue" => Ok(PartitionBoundValue::MinValue),
+                "maxvalue" => Ok(PartitionBoundValue::MaxValue),
+                "null" => Ok(PartitionBoundValue::Null),
+                other => Err(DbError::new(
+                    "42601",
+                    format!("unexpected partition bound value \"{other}\""),
+                )),
+            }
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Literal(Literal::Number(text)) => {
+                Ok(PartitionBoundValue::Value(format!("-{text}")))
+            }
+            _ => Err(DbError::feature_not_supported(
+                "computed partition bound values",
+            )),
+        },
+        ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => partition_bound_value(expr),
+        _ => Err(DbError::feature_not_supported(
+            "computed partition bound values",
+        )),
+    }
+}
+
+fn partition_bound_text(value: &rusty_catalog::PartitionBoundValue) -> String {
+    value.render_display()
+}
+
+/// Compares two bound values for range partitioning.
+fn compare_bound_values(
+    left: &rusty_catalog::PartitionBoundValue,
+    right: &rusty_catalog::PartitionBoundValue,
+) -> std::cmp::Ordering {
+    use rusty_catalog::PartitionBoundValue;
+    use std::cmp::Ordering;
+    match (left, right) {
+        (PartitionBoundValue::MinValue, PartitionBoundValue::MinValue)
+        | (PartitionBoundValue::MaxValue, PartitionBoundValue::MaxValue) => Ordering::Equal,
+        (PartitionBoundValue::MinValue, _) | (_, PartitionBoundValue::MaxValue) => Ordering::Less,
+        (PartitionBoundValue::MaxValue, _) | (_, PartitionBoundValue::MinValue) => {
+            Ordering::Greater
+        }
+        (PartitionBoundValue::Null, PartitionBoundValue::Null) => Ordering::Equal,
+        (PartitionBoundValue::Null, _) => Ordering::Greater,
+        (_, PartitionBoundValue::Null) => Ordering::Less,
+        (PartitionBoundValue::Value(a), PartitionBoundValue::Value(b)) => {
+            match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or_else(|| a.cmp(b)),
+                _ => a.cmp(b),
+            }
+        }
+    }
+}
+
+fn compare_bound_rows(
+    left: &[rusty_catalog::PartitionBoundValue],
+    right: &[rusty_catalog::PartitionBoundValue],
+) -> std::cmp::Ordering {
+    for (a, b) in left.iter().zip(right.iter()) {
+        let ordering = compare_bound_values(a, b);
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+/// Converts a parsed partition bound into a catalog bound, checking the
+/// shape against the parent's partition key.
+fn parse_partition_bound(
+    bound: &rusty_sql::ast::PartitionBound,
+    key: &rusty_catalog::PartitionKey,
+    _attributes: &[Attribute],
+) -> Result<rusty_catalog::PartitionBound, DbError> {
+    use rusty_catalog::{PartitionBound as Out, PartitionStrategy};
+    use rusty_sql::ast::PartitionBound as In;
+
+    let key_count = key.columns.len();
+    match bound {
+        In::In(values) => {
+            if key.strategy != PartitionStrategy::List {
+                return Err(DbError::new(
+                    "42P17",
+                    "cannot use \"FOR VALUES IN\" with non-list partitioning",
+                ));
+            }
+            if key_count != 1 {
+                return Err(DbError::new(
+                    "42P17",
+                    "cannot use \"list\" partition strategy with more than one column",
+                ));
+            }
+            let mut rows = Vec::with_capacity(values.len());
+            for value in values {
+                rows.push(vec![partition_bound_value(value)?]);
+            }
+            Ok(Out::List { values: rows })
+        }
+        In::FromTo { from, to } => {
+            if key.strategy != PartitionStrategy::Range {
+                return Err(DbError::new(
+                    "42P17",
+                    "cannot use \"FOR VALUES FROM\" with non-range partitioning",
+                ));
+            }
+            if from.len() != key_count || to.len() != key_count {
+                return Err(DbError::new(
+                    "42P17",
+                    "FROM must specify exactly one value per partitioning column",
+                ));
+            }
+            let from: Vec<_> = from
+                .iter()
+                .map(partition_bound_value)
+                .collect::<Result<_, _>>()?;
+            let to: Vec<_> = to
+                .iter()
+                .map(partition_bound_value)
+                .collect::<Result<_, _>>()?;
+            if compare_bound_rows(&from, &to) != std::cmp::Ordering::Less {
+                let describe = |values: &[rusty_catalog::PartitionBoundValue]| {
+                    values
+                        .iter()
+                        .map(partition_bound_text)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(DbError::new(
+                    "42P17",
+                    format!("empty range bound specified for partition"),
+                )
+                .with_detail(format!(
+                    "Specified lower bound ({}) is greater than or equal to upper bound ({}).",
+                    describe(&from),
+                    describe(&to)
+                )));
+            }
+            Ok(Out::Range { from, to })
+        }
+        In::With { modulus, remainder } => {
+            if key.strategy != PartitionStrategy::Hash {
+                return Err(DbError::new(
+                    "42P17",
+                    "cannot use \"FOR VALUES WITH\" with non-hash partitioning",
+                ));
+            }
+            if key_count != 1 {
+                return Err(DbError::new(
+                    "42P17",
+                    "cannot use \"hash\" partition strategy with more than one column",
+                ));
+            }
+            let parse_u32 =
+                |expression: &rusty_sql::ast::Expr, what: &str| -> Result<u32, DbError> {
+                    match partition_bound_value(expression)? {
+                        rusty_catalog::PartitionBoundValue::Value(text) => text
+                            .parse::<u32>()
+                            .map_err(|_| {
+                                DbError::new(
+                                    "22P02",
+                                    format!("invalid input syntax for type integer: \"{text}\""),
+                                )
+                            })
+                            .and_then(|value| {
+                                if value == 0 && what == "modulus" {
+                                    Err(DbError::new(
+                                        "42P16",
+                                        "modulus for hash partition must be at least 2",
+                                    ))
+                                } else {
+                                    Ok(value)
+                                }
+                            }),
+                        _ => Err(DbError::new(
+                            "42601",
+                            format!("expected an integer for {what}"),
+                        )),
+                    }
+                };
+            let modulus = parse_u32(modulus, "modulus")?;
+            let remainder = parse_u32(remainder, "remainder")?;
+            if modulus < 2 {
+                return Err(DbError::new(
+                    "42P16",
+                    "modulus for hash partition must be at least 2",
+                ));
+            }
+            if remainder >= modulus {
+                return Err(DbError::new(
+                    "42P16",
+                    "remainder for hash partition must be less than modulus",
+                ));
+            }
+            Ok(Out::Hash { modulus, remainder })
+        }
+        In::Default => Ok(Out::Default),
+    }
+}
+
+impl EngineInner {
+    /// Rejects a new partition whose bound overlaps a sibling's bound or an
+    /// existing default partition.
+    fn check_partition_overlap(
+        &self,
+        parent: Oid,
+        _oid: Oid,
+        name: &str,
+        bound: Option<&rusty_catalog::PartitionBound>,
+    ) -> Result<(), DbError> {
+        use rusty_catalog::PartitionBound;
+        let Some(bound) = bound else {
+            return Ok(());
+        };
+        for other in self.catalog.partitions(parent) {
+            if other.oid.value() == _oid.value() {
+                continue;
+            }
+            let Some(existing) = other.partition_bound.as_ref() else {
+                continue;
+            };
+            let overlaps = match (bound, existing) {
+                (PartitionBound::Default, PartitionBound::Default) => {
+                    return Err(DbError::new(
+                        "42P17",
+                        format!(
+                            "partition \"{name}\" conflicts with existing default partition \"{}\"",
+                            other.name
+                        ),
+                    ));
+                }
+                (
+                    PartitionBound::Range { from, to },
+                    PartitionBound::Range {
+                        from: other_from,
+                        to: other_to,
+                    },
+                ) => {
+                    compare_bound_rows(from, other_to) == std::cmp::Ordering::Less
+                        && compare_bound_rows(other_from, to) == std::cmp::Ordering::Less
+                }
+                (PartitionBound::List { values }, PartitionBound::List { values: other }) => {
+                    values.iter().any(|row| other.contains(row))
+                }
+                (
+                    PartitionBound::Hash { modulus, remainder },
+                    PartitionBound::Hash {
+                        modulus: other_modulus,
+                        remainder: other_remainder,
+                    },
+                ) => modulus == other_modulus && remainder == other_remainder,
+                _ => false,
+            };
+            if overlaps {
+                return Err(DbError::new(
+                    "42P17",
+                    format!(
+                        "partition \"{name}\" would overlap partition \"{}\"",
+                        other.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates a constant SQL expression to its text form for partition
+/// routing.
+fn constant_text(expression: &rusty_sql::ast::Expr) -> Result<String, DbError> {
+    use rusty_sql::ast::{Literal, UnaryOp};
+    match &expression.kind {
+        ExprKind::Literal(Literal::String(text)) | ExprKind::Literal(Literal::Number(text)) => {
+            Ok(text.clone())
+        }
+        ExprKind::Literal(Literal::Boolean(value)) => Ok(value.to_string()),
+        ExprKind::Literal(Literal::Null) => Ok(String::new()),
+        ExprKind::Unary {
+            op: UnaryOp::Minus,
+            expr,
+        } => Ok(format!("-{}", constant_text(expr)?)),
+        ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr,
+        } => constant_text(expr),
+        ExprKind::Cast { expr, .. } => constant_text(expr),
+        _ => Err(DbError::feature_not_supported(
+            "non-constant partition key expressions",
+        )),
+    }
+}
+
+/// Returns whether a partition bound accepts a row's key values.
+fn bound_matches(
+    bound: &rusty_catalog::PartitionBound,
+    _key: &rusty_catalog::PartitionKey,
+    key_values: &[rusty_catalog::PartitionBoundValue],
+) -> bool {
+    use rusty_catalog::{PartitionBound, PartitionBoundValue};
+    if key_values
+        .iter()
+        .any(|value| matches!(value, PartitionBoundValue::Null))
+    {
+        return false;
+    }
+    match bound {
+        PartitionBound::Default => false,
+        PartitionBound::Range { from, to } => {
+            key_values.len() == from.len()
+                && key_values.len() == to.len()
+                && compare_bound_rows(key_values, from) != std::cmp::Ordering::Less
+                && compare_bound_rows(key_values, to) == std::cmp::Ordering::Less
+        }
+        PartitionBound::List { values } => values.iter().any(|row| {
+            row.len() == key_values.len()
+                && row
+                    .iter()
+                    .zip(key_values.iter())
+                    .all(|(a, b)| compare_bound_values(a, b) == std::cmp::Ordering::Equal)
+        }),
+        PartitionBound::Hash { modulus, remainder } => {
+            let mut row_hash: u64 = 0;
+            for value in key_values {
+                let PartitionBoundValue::Value(text) = value else {
+                    continue;
+                };
+                let element_hash = match text.parse::<i32>() {
+                    Ok(value) => hash_bytes_uint32_extended(value as u32, HASH_PARTITION_SEED),
+                    Err(_) => hash_bytes_extended(text.as_bytes(), HASH_PARTITION_SEED),
+                };
+                row_hash = hash_combine64(row_hash, element_hash);
+            }
+            row_hash % u64::from(*modulus) == u64::from(*remainder)
+        }
+    }
+}
+
+/// The seed PostgreSQL mixes into partition-key hashes.
+const HASH_PARTITION_SEED: u64 = 0x7A5B_2236_7996_DCFD;
+
+/// PostgreSQL's `hash_combine64`.
+fn hash_combine64(a: u64, b: u64) -> u64 {
+    a ^ b
+        .wrapping_add(0x49a0_f4dd_15e5_a8e3)
+        .wrapping_add(a << 54)
+        .wrapping_add(a >> 7)
+}
+
+/// PostgreSQL's `hash_bytes_uint32_extended` (the support function of
+/// `hashint4` used for hash partitioning).
+fn hash_bytes_uint32_extended(key: u32, seed: u64) -> u64 {
+    let mut a = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3923095);
+    let mut b = a;
+    let mut c = a;
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        mix(&mut a, &mut b, &mut c);
+    }
+    a = a.wrapping_add(key);
+    final_mix(&mut a, &mut b, &mut c);
+    (u64::from(b) << 32) | u64::from(c)
+}
+
+/// PostgreSQL's `hash_bytes_extended` (the support function of
+/// `hashtextextended` used for hash partitioning).
+fn hash_bytes_extended(bytes: &[u8], seed: u64) -> u64 {
+    let len = bytes.len();
+    let mut a = 0x9e37_79b9u32
+        .wrapping_add(len as u32)
+        .wrapping_add(3923095);
+    let mut b = a;
+    let mut c = a;
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        mix(&mut a, &mut b, &mut c);
+    }
+    let mut chunks = bytes.chunks_exact(12);
+    for chunk in &mut chunks {
+        a = a.wrapping_add(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        b = b.wrapping_add(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        c = c.wrapping_add(u32::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11],
+        ]));
+        mix(&mut a, &mut b, &mut c);
+    }
+    let tail = chunks.remainder();
+    let mut ta = 0u32;
+    let mut tb = 0u32;
+    let mut tc = 0u32;
+    if !tail.is_empty() {
+        ta |= u32::from(tail[0]);
+    }
+    if tail.len() >= 2 {
+        ta |= u32::from(tail[1]) << 8;
+    }
+    if tail.len() >= 3 {
+        ta |= u32::from(tail[2]) << 16;
+    }
+    if tail.len() >= 4 {
+        ta |= u32::from(tail[3]) << 24;
+    }
+    if tail.len() >= 5 {
+        tb |= u32::from(tail[4]);
+    }
+    if tail.len() >= 6 {
+        tb |= u32::from(tail[5]) << 8;
+    }
+    if tail.len() >= 7 {
+        tb |= u32::from(tail[6]) << 16;
+    }
+    if tail.len() >= 8 {
+        tb |= u32::from(tail[7]) << 24;
+    }
+    if tail.len() >= 9 {
+        tc |= u32::from(tail[8]) << 8;
+    }
+    if tail.len() >= 10 {
+        tc |= u32::from(tail[9]) << 16;
+    }
+    if tail.len() >= 11 {
+        tc |= u32::from(tail[10]) << 24;
+    }
+    a = a.wrapping_add(ta);
+    b = b.wrapping_add(tb);
+    c = c.wrapping_add(tc);
+    final_mix(&mut a, &mut b, &mut c);
+    (u64::from(b) << 32) | u64::from(c)
+}
+
+/// PostgreSQL's `final` mixing step.
+fn final_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    let (mut x, mut y, mut z) = (*a, *b, *c);
+    z ^= y;
+    z = z.wrapping_sub(y.rotate_left(14));
+    x ^= z;
+    x = x.wrapping_sub(z.rotate_left(11));
+    y ^= x;
+    y = y.wrapping_sub(x.rotate_left(25));
+    z ^= y;
+    z = z.wrapping_sub(y.rotate_left(16));
+    x ^= z;
+    x = x.wrapping_sub(z.rotate_left(4));
+    y ^= x;
+    y = y.wrapping_sub(x.rotate_left(14));
+    z ^= y;
+    z = z.wrapping_sub(y.rotate_left(24));
+    *a = x;
+    *b = y;
+    *c = z;
+}
+
+/// PostgreSQL's `mix` step.
+fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    let (mut x, mut y, mut z) = (*a, *b, *c);
+    x = x.wrapping_sub(z);
+    x ^= z.rotate_left(4);
+    z = z.wrapping_add(y);
+    y = y.wrapping_sub(x);
+    y ^= x.rotate_left(6);
+    x = x.wrapping_add(z);
+    z = z.wrapping_sub(y);
+    z ^= y.rotate_left(8);
+    y = y.wrapping_add(x);
+    x = x.wrapping_sub(z);
+    x ^= z.rotate_left(16);
+    z = z.wrapping_add(y);
+    y = y.wrapping_sub(x);
+    y ^= x.rotate_left(19);
+    x = x.wrapping_add(z);
+    z = z.wrapping_sub(y);
+    z ^= y.rotate_left(4);
+    y = y.wrapping_add(x);
+    *a = x;
+    *b = y;
+    *c = z;
+}
+
+fn encode_partition_bound(payload: &mut Vec<u8>, bound: &rusty_catalog::PartitionBound) {
+    use rusty_catalog::PartitionBound;
+    match bound {
+        PartitionBound::Range { from, to } => {
+            payload.push(1);
+            encode_bound_values(payload, from);
+            encode_bound_values(payload, to);
+        }
+        PartitionBound::List { values } => {
+            payload.push(2);
+            put_u32(payload, values.len() as u32);
+            for row in values {
+                encode_bound_values(payload, row);
+            }
+        }
+        PartitionBound::Hash { modulus, remainder } => {
+            payload.push(3);
+            put_u32(payload, *modulus);
+            put_u32(payload, *remainder);
+        }
+        PartitionBound::Default => payload.push(4),
+    }
+}
+
+fn encode_bound_values(payload: &mut Vec<u8>, values: &[rusty_catalog::PartitionBoundValue]) {
+    use rusty_catalog::PartitionBoundValue;
+    put_u32(payload, values.len() as u32);
+    for value in values {
+        match value {
+            PartitionBoundValue::MinValue => payload.push(0),
+            PartitionBoundValue::MaxValue => payload.push(1),
+            PartitionBoundValue::Null => payload.push(2),
+            PartitionBoundValue::Value(text) => {
+                payload.push(3);
+                put_str(payload, text);
+            }
+        }
+    }
+}
+
+fn decode_partition_bound(
+    reader: &mut RelationReader<'_>,
+) -> Result<Option<rusty_catalog::PartitionBound>, DbError> {
+    use rusty_catalog::PartitionBound;
+    let tag = reader.u8()?;
+    let bound = match tag {
+        0 => return Ok(None),
+        1 => PartitionBound::Range {
+            from: decode_bound_values(reader)?,
+            to: decode_bound_values(reader)?,
+        },
+        2 => {
+            let count = reader.u32()?;
+            let mut values = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                values.push(decode_bound_values(reader)?);
+            }
+            PartitionBound::List { values }
+        }
+        3 => PartitionBound::Hash {
+            modulus: reader.u32()?,
+            remainder: reader.u32()?,
+        },
+        4 => PartitionBound::Default,
+        other => {
+            return Err(DbError::new(
+                sqlstate::INTERNAL_ERROR,
+                format!("unknown partition bound tag {other}"),
+            ));
+        }
+    };
+    Ok(Some(bound))
+}
+
+fn decode_bound_values(
+    reader: &mut RelationReader<'_>,
+) -> Result<Vec<rusty_catalog::PartitionBoundValue>, DbError> {
+    use rusty_catalog::PartitionBoundValue;
+    let count = reader.u32()?;
+    let mut values = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        values.push(match reader.u8()? {
+            0 => PartitionBoundValue::MinValue,
+            1 => PartitionBoundValue::MaxValue,
+            2 => PartitionBoundValue::Null,
+            3 => PartitionBoundValue::Value(reader.string()?),
+            other => {
+                return Err(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    format!("unknown partition bound value tag {other}"),
+                ));
+            }
+        });
+    }
+    Ok(values)
 }
 
 struct RelationReader<'a> {

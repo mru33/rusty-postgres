@@ -32,7 +32,7 @@ use crate::oid::{
     PG_CLASS_RELATION, PG_CONSTRAINT_RELATION, PG_DATABASE_RELATION, PG_INDEX_RELATION,
     PG_NAMESPACE_RELATION, PG_PROC_RELATION, PG_TYPE_RELATION,
 };
-use crate::relation::{Attribute, RelKind, Relation};
+use crate::relation::{Attribute, PartitionBound, PartitionKey, RelKind, Relation};
 use crate::role::{AuthMemberEntry, RoleEntry, RoleMembershipOptions};
 use crate::system::{AuxRow, datum_oid, encode_index_key, system_index};
 use crate::type_entry::TypeEntry;
@@ -456,6 +456,126 @@ impl Catalog {
         self.relations
             .values()
             .filter(move |relation| relation.namespace == namespace)
+    }
+
+    /// Iterates over the direct children of `parent` in OID order.
+    pub fn children(&self, parent: Oid) -> impl Iterator<Item = &Relation> {
+        self.relations
+            .values()
+            .filter(move |relation| relation.parents.contains(&parent))
+    }
+
+    /// Returns `true` when `parent` has at least one child
+    /// (`pg_class.relhassubclass`).
+    pub fn has_children(&self, parent: Oid) -> bool {
+        self.relations
+            .values()
+            .any(|relation| relation.parents.contains(&parent))
+    }
+
+    /// Collects every descendant of `parent` depth-first, excluding
+    /// `parent` itself.
+    pub fn descendants(&self, parent: Oid) -> Vec<Oid> {
+        let mut out = Vec::new();
+        let mut pending = vec![parent];
+        while let Some(current) = pending.pop() {
+            for child in self.children(current) {
+                if child.oid != parent && !out.contains(&child.oid) {
+                    out.push(child.oid);
+                    pending.push(child.oid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns every relation in the inheritance tree rooted at `oid`,
+    /// including `oid` itself, in depth-first order.
+    pub fn inheritance_tree(&self, oid: Oid) -> Vec<Oid> {
+        let mut out = vec![oid];
+        out.extend(self.descendants(oid));
+        out
+    }
+
+    /// Returns the direct partition children of `parent` in sequence order.
+    pub fn partitions(&self, parent: Oid) -> Vec<&Relation> {
+        let mut children: Vec<&Relation> = self
+            .children(parent)
+            .filter(|relation| relation.is_partition())
+            .collect();
+        children.sort_by_key(|relation| relation.oid);
+        children
+    }
+
+    /// Returns the closest ancestor of `child` that owns a partition key,
+    /// starting with `child` itself.
+    pub fn partition_root(&self, child: Oid) -> Option<&Relation> {
+        let mut current = self.relation_by_oid(child).ok()?;
+        if current.partition_key.is_some() {
+            return Some(current);
+        }
+        for _ in 0..64 {
+            let parent = *current.parents.first()?;
+            current = self.relation_by_oid(parent).ok()?;
+            if current.partition_key.is_some() {
+                return Some(current);
+            }
+        }
+        None
+    }
+
+    /// Sets the parent list of a relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the relation does not exist.
+    pub fn set_relation_parents(
+        &mut self,
+        oid: Oid,
+        parents: Vec<Oid>,
+    ) -> Result<(), CatalogError> {
+        let relation = self
+            .relations
+            .get_mut(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("relation OID {}", oid.value())))?;
+        relation.parents = parents;
+        Ok(())
+    }
+
+    /// Sets the partition bound of a relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the relation does not exist.
+    pub fn set_partition_bound(
+        &mut self,
+        oid: Oid,
+        bound: Option<PartitionBound>,
+    ) -> Result<(), CatalogError> {
+        let relation = self
+            .relations
+            .get_mut(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("relation OID {}", oid.value())))?;
+        relation.partition_bound = bound;
+        Ok(())
+    }
+
+    /// Sets the partition key of a relation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::NotFound`] if the relation does not exist.
+    pub fn set_partition_key(
+        &mut self,
+        oid: Oid,
+        key: Option<PartitionKey>,
+    ) -> Result<(), CatalogError> {
+        let relation = self
+            .relations
+            .get_mut(&oid)
+            .ok_or_else(|| CatalogError::NotFound(format!("relation OID {}", oid.value())))?;
+        relation.partition_key = key;
+        Ok(())
     }
 
     /// Removes a relation together with its indexes, constraints and

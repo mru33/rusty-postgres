@@ -587,6 +587,8 @@ pub enum FromRelation {
         name: ObjectName,
         /// Optional alias.
         alias: Option<Alias>,
+        /// Whether `ONLY` was written, suppressing inheritance children.
+        only: bool,
     },
     /// A parenthesized subquery.
     Subquery {
@@ -791,6 +793,8 @@ pub struct Assignment {
 pub struct UpdateStmt {
     /// An optional leading `WITH` clause.
     pub with: Option<WithClause>,
+    /// Whether `ONLY` was written.
+    pub only: bool,
     /// Target table.
     pub table: ObjectName,
     /// Optional alias.
@@ -812,6 +816,8 @@ pub struct UpdateStmt {
 pub struct DeleteStmt {
     /// An optional leading `WITH` clause.
     pub with: Option<WithClause>,
+    /// Whether `ONLY` was written.
+    pub only: bool,
     /// Target table.
     pub table: ObjectName,
     /// Optional alias.
@@ -1481,6 +1487,8 @@ pub enum AlterTableAction {
 pub struct TruncateStmt {
     /// The tables to truncate.
     pub tables: Vec<ObjectName>,
+    /// Whether `ONLY` was written, suppressing inheritance children.
+    pub only: bool,
     /// `Some(true)` for `RESTART IDENTITY`, `Some(false)` for
     /// `CONTINUE IDENTITY`, `None` when not written.
     pub restart_identity: Option<bool>,

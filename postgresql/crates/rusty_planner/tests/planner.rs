@@ -1505,10 +1505,11 @@ fn create_table_defaults_to_heap() {
 }
 
 #[test]
-fn create_table_with_partition_by_reports_0a000() {
-    let err = error("CREATE TABLE parted (id int) PARTITION BY RANGE (id)");
-    assert_eq!(err.code(), "0A000");
-    assert!(err.to_string().contains("PARTITION BY"));
+fn create_table_with_partition_by_is_planned() {
+    let plan = plan("CREATE TABLE parted (id int) PARTITION BY RANGE (id)");
+    assert_eq!(plan.node_name(), "Create Table");
+    let text = explain(&plan);
+    assert!(text.contains("Create Table on parted"));
 }
 
 #[test]

@@ -562,6 +562,7 @@ fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
         "int8" | "bigint" => oid::OID_INT8,
         "bool" | "boolean" => oid::OID_BOOL,
         "numeric" | "decimal" => oid::OID_NUMERIC,
+        "oid" => oid::OID_OID,
         _ => {
             return Err(DbError::feature_not_supported(&format!(
                 "cast to type {type_name}"
@@ -584,6 +585,7 @@ fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
         })?),
         oid::OID_INT8 => Datum::Int8(parse_i64(&value.datum)?),
         oid::OID_BOOL => Datum::Bool(parse_bool(&value.datum)?),
+        oid::OID_OID => parse_oid(&value.datum)?,
         oid::OID_NUMERIC => match as_numeric(&value.datum) {
             Some(numeric) => Datum::Numeric(numeric),
             None => match Numeric::parse(&value.datum.to_string()) {
@@ -594,6 +596,27 @@ fn cast_value(value: Value, type_name: &str) -> Result<Value, DbError> {
         _ => return Err(DbError::feature_not_supported("cast")),
     };
     Ok(Value::from_datum(datum))
+}
+
+fn parse_oid(datum: &Datum) -> Result<Datum, DbError> {
+    let parsed: i128 = match datum {
+        Datum::Oid(value) => return Ok(Datum::Oid(*value)),
+        Datum::Int2(value) => i128::from(*value),
+        Datum::Int4(value) => i128::from(*value),
+        Datum::Int8(value) => i128::from(*value),
+        Datum::Text(text) => text
+            .trim()
+            .parse::<i128>()
+            .map_err(|_| invalid_cast(datum, "oid"))?,
+        _ => return Err(invalid_cast(datum, "oid")),
+    };
+    if !(0..=i128::from(u32::MAX)).contains(&parsed) {
+        return Err(DbError::new(
+            crate::error::sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            "OID out of range",
+        ));
+    }
+    Ok(Datum::Oid(parsed as u32))
 }
 
 fn parse_i32(datum: &Datum) -> Result<i32, DbError> {
