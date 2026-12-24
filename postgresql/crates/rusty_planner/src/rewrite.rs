@@ -94,6 +94,7 @@ mod tests {
             distinct: false,
             distinct_on: Vec::new(),
             set_op: None,
+            values: None,
             ctes: Vec::new(),
         })
     }

@@ -739,6 +739,7 @@ fn planner_recursive_union_executes() {
         seed: Box::new(int_values(&[Some(1)], "n")),
         working_table: Box::new(working),
         recursive_term: Box::new(recursive),
+        all: false,
         max_depth: 10,
         schema,
         stats: stats(),

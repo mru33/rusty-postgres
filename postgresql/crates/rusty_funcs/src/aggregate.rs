@@ -464,6 +464,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 pub struct AggregateState {
     kind: AggregateKind,
     state: State,
+    order_descending: bool,
 }
 
 /// The type-specific accumulator behind an [`AggregateState`].
@@ -596,7 +597,19 @@ impl AggregateState {
                 fractions: Vec::new(),
             },
         };
-        Self { kind, state }
+        Self {
+            kind,
+            state,
+            order_descending: false,
+        }
+    }
+
+    /// Sets whether an ordered-set aggregate's `WITHIN GROUP` ordering is
+    /// descending.
+    #[must_use]
+    pub fn with_order_descending(mut self, descending: bool) -> Self {
+        self.order_descending = descending;
+        self
     }
 
     /// Returns the aggregate this state belongs to.
@@ -865,6 +878,7 @@ impl AggregateState {
     /// empty average is `NULL`.
     pub fn finalize(self) -> Result<Datum, FuncError> {
         let kind = self.kind;
+        let order_descending = self.order_descending;
         match self.state {
             State::Count(count) => Ok(Datum::Int8(count)),
             State::Sum { accumulator, count } => {
@@ -939,7 +953,7 @@ impl AggregateState {
             State::Percentile {
                 mut values,
                 fraction,
-            } => finalize_percentile(kind, &mut values, fraction),
+            } => finalize_percentile(kind, &mut values, fraction, order_descending),
             State::Mode(counts) => {
                 let mut best: Option<(Datum, usize)> = None;
                 for (value, count) in counts {
@@ -1150,6 +1164,7 @@ fn finalize_percentile(
     kind: AggregateKind,
     values: &mut Vec<Datum>,
     fraction: Option<f64>,
+    descending: bool,
 ) -> Result<Datum, FuncError> {
     let Some(fraction) = fraction else {
         return Ok(Datum::Null);
@@ -1160,7 +1175,13 @@ fn finalize_percentile(
     }
     let mut failure = None;
     values.sort_by(|left, right| match compare_values(left, right) {
-        Ok(ordering) => ordering,
+        Ok(ordering) => {
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
         Err(error) => {
             failure = Some(error);
             Ordering::Equal

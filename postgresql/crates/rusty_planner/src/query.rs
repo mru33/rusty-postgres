@@ -251,6 +251,12 @@ impl BoolOp {
 }
 
 /// A resolved aggregate call.
+///
+/// For an ordered-set aggregate written with `WITHIN GROUP (ORDER BY ...)`,
+/// `args` holds the `WITHIN GROUP` expressions followed by the direct
+/// arguments (the shape the executor's aggregate implementations expect), and
+/// `within_group` keeps the resolved `ORDER BY` items with their direction and
+/// NULL placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateExpr {
     /// Normalized aggregate name (`count`, `sum`, ...).
@@ -263,6 +269,8 @@ pub struct AggregateExpr {
     pub filter: Option<Box<Expr>>,
     /// Whether this is `count(*)`.
     pub star: bool,
+    /// `WITHIN GROUP (ORDER BY ...)` items of an ordered-set aggregate.
+    pub within_group: Vec<SortGroupClause>,
     /// Result type OID.
     pub result_type: u32,
 }
@@ -896,14 +904,21 @@ impl Expr {
         }
     }
 
-    /// Returns the range-table indexes referenced anywhere in the expression.
+    /// Returns the local range-table indexes referenced anywhere in the
+    /// expression. References to enclosing query levels (`varlevelsup > 0`)
+    /// are not part of this query's range table and are excluded.
     #[must_use]
     pub fn referenced_rtes(&self) -> Vec<usize> {
         let mut vars = Vec::new();
         self.collect_vars(&mut vars);
-        vars.sort_by_key(|var| var.varno);
-        vars.dedup_by_key(|var| var.varno);
-        vars.into_iter().map(|var| var.varno).collect()
+        let mut indexes: Vec<usize> = vars
+            .into_iter()
+            .filter(|var| var.varlevelsup == 0)
+            .map(|var| var.varno)
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes
     }
 
     /// Appends every aggregate call in the expression to `out`, without
@@ -1545,6 +1560,8 @@ pub struct SelectQuery {
     pub distinct_on: Vec<Expr>,
     /// Set operation producing this query's rows, when it is a set operation.
     pub set_op: Option<Box<SetOperation>>,
+    /// Row expressions when this query is a `VALUES (...)` list.
+    pub values: Option<Vec<Vec<Expr>>>,
     /// Common table expressions visible to this query.
     pub ctes: Vec<CteQuery>,
 }
@@ -1622,6 +1639,8 @@ pub struct InsertQuery {
     pub source: InsertSource,
     /// `RETURNING` target list.
     pub returning: Vec<TargetEntry>,
+    /// Common table expressions defined by the statement's `WITH` clause.
+    pub ctes: Vec<CteQuery>,
 }
 
 /// One `SET column = value` assignment.
@@ -1648,6 +1667,8 @@ pub struct UpdateQuery {
     pub where_clause: Option<Expr>,
     /// `RETURNING` target list.
     pub returning: Vec<TargetEntry>,
+    /// Common table expressions defined by the statement's `WITH` clause.
+    pub ctes: Vec<CteQuery>,
 }
 
 /// A resolved `DELETE`.
@@ -1663,6 +1684,8 @@ pub struct DeleteQuery {
     pub where_clause: Option<Expr>,
     /// `RETURNING` target list.
     pub returning: Vec<TargetEntry>,
+    /// Common table expressions defined by the statement's `WITH` clause.
+    pub ctes: Vec<CteQuery>,
 }
 
 /// The quantifier of an `ANY`/`ALL` comparison.
@@ -1734,6 +1757,8 @@ pub struct MergeQuery {
     pub whens: Vec<MergeWhenPlan>,
     /// `RETURNING` target list.
     pub returning: Vec<TargetEntry>,
+    /// Common table expressions defined by the statement's `WITH` clause.
+    pub ctes: Vec<CteQuery>,
 }
 
 /// One resolved `WHEN ... THEN ...` clause.
@@ -1837,6 +1862,7 @@ mod tests {
             distinct: false,
             filter: None,
             star: false,
+            within_group: Vec::new(),
             result_type: OID_INT4,
         });
         assert!(aggregate.contains_aggregate());

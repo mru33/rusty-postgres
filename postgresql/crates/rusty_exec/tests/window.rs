@@ -135,6 +135,7 @@ fn aggregate_function(
         distinct: false,
         filter: None,
         star,
+        within_group: Vec::new(),
         result_type,
     })
 }

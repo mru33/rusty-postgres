@@ -53,6 +53,11 @@ pub enum SqlState {
     WindowingError,
     /// `42704`: an object referenced by name does not exist.
     UndefinedObject,
+    /// `42883`: a function with the given name and argument types does not
+    /// exist.
+    UndefinedFunction,
+    /// `42809`: an object is of the wrong kind for the requested operation.
+    WrongObjectType,
     /// `0A000`: the feature is not implemented by this planner.
     FeatureNotSupported,
     /// `42601`: malformed statement.
@@ -75,6 +80,8 @@ impl SqlState {
             Self::InvalidColumnReference => "42P10",
             Self::WindowingError => "42P20",
             Self::UndefinedObject => "42704",
+            Self::UndefinedFunction => "42883",
+            Self::WrongObjectType => "42809",
             Self::FeatureNotSupported => "0A000",
             Self::SyntaxError => "42601",
         }
@@ -95,6 +102,8 @@ impl SqlState {
             Self::InvalidColumnReference => "invalid_column_reference",
             Self::WindowingError => "windowing_error",
             Self::UndefinedObject => "undefined_object",
+            Self::UndefinedFunction => "undefined_function",
+            Self::WrongObjectType => "wrong_object_type",
             Self::FeatureNotSupported => "feature_not_supported",
             Self::SyntaxError => "syntax_error",
         }

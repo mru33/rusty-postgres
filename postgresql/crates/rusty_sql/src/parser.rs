@@ -2378,6 +2378,7 @@ impl<'a> Parser<'a> {
                     distinct: false,
                     star: false,
                     order_by: Vec::new(),
+                    within_group: Vec::new(),
                     filter: None,
                     over: None,
                     span,
@@ -2410,6 +2411,17 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RightParen)?;
+        let within_group = if self.eat_keyword(Keyword::Within) {
+            self.expect_keyword(Keyword::Group)?;
+            self.expect_punct(Punct::LeftParen)?;
+            self.expect_keyword(Keyword::Order)?;
+            self.expect_keyword(Keyword::By)?;
+            let items = self.parse_order_by_list()?;
+            self.expect_punct(Punct::RightParen)?;
+            items
+        } else {
+            Vec::new()
+        };
         let filter = if self.eat_keyword(Keyword::Filter) {
             self.expect_punct(Punct::LeftParen)?;
             self.expect_keyword(Keyword::Where)?;
@@ -2438,6 +2450,7 @@ impl<'a> Parser<'a> {
                 distinct,
                 star,
                 order_by,
+                within_group,
                 filter,
                 over,
                 span,
@@ -2697,6 +2710,7 @@ impl<'a> Parser<'a> {
                 distinct: false,
                 star: false,
                 order_by: Vec::new(),
+                within_group: Vec::new(),
                 filter: None,
                 over: None,
                 span,

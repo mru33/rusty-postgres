@@ -197,6 +197,7 @@ fn dummy_query(result_type: u32) -> SelectQuery {
         distinct: false,
         distinct_on: Vec::new(),
         set_op: None,
+        values: None,
         ctes: Vec::new(),
     }
 }
@@ -835,6 +836,7 @@ fn pk(
         distinct,
         filter: filter.map(Box::new),
         star,
+        within_group: Vec::new(),
         result_type,
     })
 }

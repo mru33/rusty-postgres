@@ -976,6 +976,20 @@ impl Deparser {
             }
         }
         self.push_char(')');
+        if !call.within_group.is_empty() {
+            self.space();
+            self.kw("WITHIN");
+            self.space();
+            self.kw("GROUP");
+            self.space();
+            self.push_char('(');
+            self.kw("ORDER");
+            self.space();
+            self.kw("BY");
+            self.space();
+            self.order_by_list(&call.within_group);
+            self.push_char(')');
+        }
         if let Some(filter) = &call.filter {
             self.space();
             self.kw("FILTER");

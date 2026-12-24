@@ -134,6 +134,31 @@ impl<'a> Planner<'a> {
     // -----------------------------------------------------------------------
 
     fn plan_select(&self, query: &SelectQuery) -> Result<Plan, PlannerError> {
+        if let Some(rows) = &query.values {
+            let schema: Vec<PlanColumn> = query
+                .target_list
+                .iter()
+                .map(|entry| PlanColumn::new(entry.name.clone(), entry.type_oid()))
+                .collect();
+            let width = schema_width(&schema).max(1);
+            let count = rows.len() as f64;
+            let mut plan = Plan::Values(ValuesPlan {
+                rows: rows.clone(),
+                schema,
+                stats: NodeStats::new(
+                    Cost::new(0.0, count * self.model.cpu_tuple_cost),
+                    count,
+                    width,
+                ),
+            });
+            if !query.sort_clause.is_empty() {
+                plan = self.plan_sort(plan, &query.sort_clause);
+            }
+            if query.limit.is_some() || query.offset.is_some() {
+                plan = self.plan_limit(plan, query.limit, query.offset.unwrap_or(0));
+            }
+            return self.wrap_subplans(plan, query, &None);
+        }
         if let Some(set_op) = &query.set_op {
             let mut plan = self.plan_set_operation(set_op)?;
             if !query.sort_clause.is_empty() {
@@ -250,11 +275,16 @@ impl<'a> Planner<'a> {
         where_clause: &Option<Expr>,
     ) -> WhereParts {
         let has_outer = has_outer_join(jointree);
+        let has_correlated = rtable.iter().any(rte_is_correlated);
+        // Outer joins and correlated (LATERAL) subqueries keep the syntactic
+        // join tree: a correlated subquery must stay on the right of a nested
+        // loop and is evaluated per left row.
+        let preserve_tree = has_outer || has_correlated;
         let mut parts = WhereParts {
             scan_filters: BTreeMap::new(),
             join_predicates: Vec::new(),
             top_filters: Vec::new(),
-            has_outer,
+            has_outer: preserve_tree,
         };
 
         if let Some(where_clause) = where_clause {
@@ -262,9 +292,10 @@ impl<'a> Planner<'a> {
                 let refs = conjunct.referenced_rtes();
                 if refs.is_empty() {
                     parts.top_filters.push(conjunct);
-                } else if has_outer {
-                    // WHERE runs after outer joins; pushing it below one
-                    // would change which rows are preserved.
+                } else if preserve_tree {
+                    // WHERE runs after outer joins and correlated joins;
+                    // pushing it below one would change which rows are
+                    // preserved or lose the outer reference.
                     parts.top_filters.push(conjunct);
                 } else if refs.len() == 1 {
                     parts
@@ -281,7 +312,7 @@ impl<'a> Planner<'a> {
             }
         }
 
-        if !has_outer {
+        if !preserve_tree {
             collect_inner_quals(jointree, &mut |qual| {
                 let refs = qual.referenced_rtes();
                 if refs.len() == 1 {
@@ -587,6 +618,7 @@ impl<'a> Planner<'a> {
                     seed: Box::new(seed),
                     working_table: Box::new(working_table),
                     recursive_term: Box::new(recursive_term),
+                    all: set_op.all,
                     max_depth: crate::plan::DEFAULT_RECURSION_DEPTH,
                     schema,
                     stats: NodeStats::new(cost, rows, width),
@@ -777,6 +809,13 @@ impl<'a> Planner<'a> {
         }
         for expr in &query.distinct_on {
             expr.collect_subqueries(&mut subqueries);
+        }
+        if let Some(rows) = &query.values {
+            for row in rows {
+                for expr in row {
+                    expr.collect_subqueries(&mut subqueries);
+                }
+            }
         }
 
         for (index, (subquery, kind)) in subqueries.iter().enumerate().rev() {
@@ -1302,7 +1341,10 @@ impl<'a> Planner<'a> {
                 let condition = combine_conjuncts(node.quals.clone());
                 let left_rtes = mask_of_plan(&left);
                 let right_rtes = mask_of_plan(&right);
-                let hashable = join_type == JoinType::Inner
+                let has_correlated = plan_has_correlated_subquery(&left)
+                    || plan_has_correlated_subquery(&right);
+                let hashable = !has_correlated
+                    && join_type == JoinType::Inner
                     && node
                         .quals
                         .iter()
@@ -1364,7 +1406,7 @@ impl<'a> Planner<'a> {
                     }
                 }
 
-                if self.model.enable_mergejoin {
+                if self.model.enable_mergejoin && !has_correlated {
                     let merge_keys: Vec<(Expr, Expr)> = node
                         .quals
                         .iter()
@@ -2422,6 +2464,27 @@ fn frame_cost_factor(frame: &WindowFrame) -> f64 {
     mode + exclusion
 }
 
+/// Returns `true` when a range-table entry is a subquery that references an
+/// enclosing query level (a correlated `LATERAL` subquery or a correlated
+/// `FROM` subquery in a subplan).
+fn rte_is_correlated(rte: &RangeTblEntry) -> bool {
+    rte.subquery
+        .as_deref()
+        .is_some_and(|subquery| subquery_correlation(subquery).0)
+}
+
+/// Returns `true` when a plan contains a correlated subquery scan.
+fn plan_has_correlated_subquery(plan: &Plan) -> bool {
+    if let Plan::SubqueryScan(node) = plan
+        && node.correlated
+    {
+        return true;
+    }
+    plan.children()
+        .iter()
+        .any(|child| plan_has_correlated_subquery(child))
+}
+
 fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
     let mut vars = Vec::new();
     for entry in &query.target_list {
@@ -2441,6 +2504,13 @@ fn needed_columns(query: &SelectQuery) -> BTreeSet<(usize, i16)> {
     }
     for expr in &query.distinct_on {
         expr.collect_vars(&mut vars);
+    }
+    if let Some(rows) = &query.values {
+        for row in rows {
+            for expr in row {
+                expr.collect_vars(&mut vars);
+            }
+        }
     }
     vars.into_iter()
         .map(|var| (var.varno, var.varattno))
@@ -2959,6 +3029,13 @@ fn subquery_correlation(query: &SelectQuery) -> (bool, Vec<Var>) {
     for expr in &query.distinct_on {
         expr.collect_vars(&mut vars);
     }
+    if let Some(rows) = &query.values {
+        for row in rows {
+            for expr in row {
+                expr.collect_vars(&mut vars);
+            }
+        }
+    }
     let correlated = vars.iter().any(|var| var.varlevelsup > 0);
     let mut params: Vec<Var> = vars
         .into_iter()
@@ -2978,6 +3055,7 @@ fn pushdown_into_subquery(
 ) -> (SelectQuery, Vec<Expr>) {
     let mut subquery = subquery.clone();
     let simple = subquery.set_op.is_none()
+        && subquery.values.is_none()
         && subquery.group_by.is_empty()
         && subquery.having.is_none()
         && !subquery.distinct

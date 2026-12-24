@@ -475,6 +475,9 @@ pub struct RecursiveUnionPlan {
     pub working_table: Box<Plan>,
     /// Recursive term.
     pub recursive_term: Box<Plan>,
+    /// Whether the union keeps duplicate rows (`UNION ALL`) instead of
+    /// deduplicating (`UNION`).
+    pub all: bool,
     /// Maximum number of iterations before the union stops.
     pub max_depth: usize,
     /// Output schema.

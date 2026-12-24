@@ -247,7 +247,7 @@ impl Aggregator {
                         .aggregates
                         .iter()
                         .map(|aggregate| AggregateSlot {
-                            state: AggregateState::init(aggregate.kind),
+                            state: AggregateState::init(aggregate.kind).with_order_descending(aggregate.order_descending),
                             seen: aggregate.distinct.then(HashSet::new),
                         })
                         .collect();
@@ -363,7 +363,7 @@ impl Aggregator {
                 .aggregates
                 .iter()
                 .map(|aggregate| AggregateSlot {
-                    state: AggregateState::init(aggregate.kind),
+                    state: AggregateState::init(aggregate.kind).with_order_descending(aggregate.order_descending),
                     seen: None,
                 })
                 .collect();

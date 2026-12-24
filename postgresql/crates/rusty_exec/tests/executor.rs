@@ -243,6 +243,7 @@ fn agg(
         distinct,
         filter: filter.map(Box::new),
         star,
+        within_group: Vec::new(),
         result_type,
     })
 }
