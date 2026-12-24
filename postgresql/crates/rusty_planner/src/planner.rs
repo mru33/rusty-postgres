@@ -129,6 +129,9 @@ impl<'a> Planner<'a> {
             Query::CreateSchema(query) => self.plan_create_schema(query),
             Query::CreateView(query) => self.plan_create_view(query),
             Query::CreateIndex(query) => self.plan_create_index(query),
+            Query::CreateSequence(query) => self.plan_create_sequence(query),
+            Query::CreateType(query) => self.plan_create_type(query),
+            Query::CreateDomain(query) => self.plan_create_domain(query),
             Query::DropObject(query) => self.plan_drop_object(query),
             Query::Truncate(query) => self.plan_truncate(query),
         }
@@ -2083,6 +2086,43 @@ impl<'a> Planner<'a> {
         }))
     }
 
+    fn plan_create_sequence(
+        &self,
+        query: &crate::query::CreateSequenceQuery,
+    ) -> Result<Plan, PlannerError> {
+        Ok(Plan::CreateSequence(crate::plan::CreateSequencePlan {
+            name: query.name.clone(),
+            namespace_name: query.namespace_name.clone(),
+            if_not_exists: query.if_not_exists,
+            temporary: query.temporary,
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
+
+    fn plan_create_type(
+        &self,
+        query: &crate::query::CreateTypeQuery,
+    ) -> Result<Plan, PlannerError> {
+        Ok(Plan::CreateType(crate::plan::CreateTypePlan {
+            name: query.name.clone(),
+            namespace_name: query.namespace_name.clone(),
+            labels: query.labels.clone(),
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
+
+    fn plan_create_domain(
+        &self,
+        query: &crate::query::CreateDomainQuery,
+    ) -> Result<Plan, PlannerError> {
+        Ok(Plan::CreateDomain(crate::plan::CreateDomainPlan {
+            name: query.name.clone(),
+            namespace_name: query.namespace_name.clone(),
+            base_type_oid: query.base_type_oid,
+            stats: NodeStats::new(Cost::ZERO, 0.0, 0),
+        }))
+    }
+
     fn plan_drop_object(
         &self,
         query: &crate::query::DropObjectQuery,
@@ -2481,6 +2521,9 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
         | Plan::CreateSchema(_)
         | Plan::CreateView(_)
         | Plan::CreateIndex(_)
+        | Plan::CreateSequence(_)
+        | Plan::CreateType(_)
+        | Plan::CreateDomain(_)
         | Plan::DropObject(_)
         | Plan::Truncate(_) => {}
         Plan::Insert(node) => collect_plan_rtes(&node.source, out),

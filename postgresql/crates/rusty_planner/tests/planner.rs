@@ -2750,3 +2750,132 @@ fn truncate_only_unsupported() {
     let err = error("TRUNCATE ONLY users");
     assert!(matches!(err, PlannerError::Unsupported { .. }));
 }
+
+#[test]
+fn analyze_create_sequence_basic() {
+    let query = analyze("CREATE SEQUENCE public.myseq").unwrap();
+    let Query::CreateSequence(seq) = query else {
+        panic!("expected CREATE SEQUENCE");
+    };
+    assert_eq!(seq.name, "myseq");
+    assert_eq!(seq.namespace_name, "public");
+    assert!(!seq.if_not_exists);
+    assert!(!seq.temporary);
+}
+
+#[test]
+fn plan_create_sequence_basic() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "CREATE SEQUENCE IF NOT EXISTS public.myseq").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateSequence(seq) = plan else {
+        panic!("expected CreateSequence plan");
+    };
+    assert_eq!(seq.name, "myseq");
+    assert_eq!(seq.namespace_name, "public");
+    assert!(seq.if_not_exists);
+}
+
+#[test]
+fn create_sequence_options_unsupported() {
+    let err = error("CREATE SEQUENCE myseq START 10");
+    assert!(matches!(err, PlannerError::Unsupported { .. }));
+}
+
+#[test]
+fn analyze_create_type_enum_basic() {
+    let query = analyze("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')").unwrap();
+    let Query::CreateType(ty) = query else {
+        panic!("expected CREATE TYPE");
+    };
+    assert_eq!(ty.name, "mood");
+    assert_eq!(ty.namespace_name, "public");
+    assert_eq!(ty.labels, vec!["sad".to_owned(), "ok".to_owned(), "happy".to_owned()]);
+}
+
+#[test]
+fn plan_create_type_enum_basic() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "CREATE TYPE public.mood AS ENUM ('sad')").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateType(ty) = plan else {
+        panic!("expected CreateType plan");
+    };
+    assert_eq!(ty.name, "mood");
+    assert_eq!(ty.labels, vec!["sad".to_owned()]);
+}
+
+#[test]
+fn create_type_non_enum_unsupported() {
+    let err = error("CREATE TYPE mytype");
+    assert!(matches!(err, PlannerError::Unsupported { .. }));
+}
+
+#[test]
+fn analyze_create_domain_basic() {
+    let query = analyze("CREATE DOMAIN mydom AS integer").unwrap();
+    let Query::CreateDomain(domain) = query else {
+        panic!("expected CREATE DOMAIN");
+    };
+    assert_eq!(domain.name, "mydom");
+    assert_eq!(domain.namespace_name, "public");
+    assert_eq!(domain.base_type_oid, 23);
+}
+
+#[test]
+fn plan_create_domain_basic() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "CREATE DOMAIN public.mydom AS text").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateDomain(domain) = plan else {
+        panic!("expected CreateDomain plan");
+    };
+    assert_eq!(domain.name, "mydom");
+    assert_eq!(domain.namespace_name, "public");
+    assert_eq!(domain.base_type_oid, 25);
+}
+
+#[test]
+fn create_domain_constraint_unsupported() {
+    let err = error("CREATE DOMAIN mydom AS int CHECK (VALUE > 0)");
+    assert!(matches!(err, PlannerError::Unsupported { .. }));
+}
+
+#[test]
+fn analyze_drop_sequence_if_exists() {
+    let query = analyze("DROP SEQUENCE IF EXISTS public.myseq CASCADE").unwrap();
+    let Query::DropObject(drop) = query else {
+        panic!("expected DROP");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::Sequence);
+    assert!(drop.if_exists);
+    assert!(drop.cascade);
+    assert_eq!(drop.names[0].name, "public.myseq");
+    assert_eq!(drop.names[0].oid, None);
+}
+
+#[test]
+fn plan_drop_type_if_exists() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "DROP TYPE IF EXISTS public.mood").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::DropObject(drop) = plan else {
+        panic!("expected DropObject plan");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::Type);
+    assert!(drop.if_exists);
+    assert_eq!(drop.names, vec!["public.mood".to_owned()]);
+}
+
+#[test]
+fn plan_drop_domain_if_exists() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "DROP DOMAIN IF EXISTS public.mydom RESTRICT").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::DropObject(drop) = plan else {
+        panic!("expected DropObject plan");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::Domain);
+    assert!(!drop.cascade);
+    assert_eq!(drop.names, vec!["public.mydom".to_owned()]);
+}

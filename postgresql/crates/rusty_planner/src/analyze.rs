@@ -38,13 +38,13 @@ use rusty_types::oid::{
 use crate::error::{PlannerError, SqlState};
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
-    CreateIndexColumn, CreateIndexQuery, CreateSchemaQuery, CreateTableQuery, CreateViewQuery,
-    DeleteQuery, DropObjectKind, DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource,
-    JoinNode, JoinTree, JoinType, MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction,
-    OnConflictPlan, OnConflictTarget, OpKind, Param, Query, RangeTblEntry, ResolvedColumn,
-    SelectQuery, SortGroupClause, TargetEntry, TruncateQuery, TruncateTarget, UnaryKind,
-    UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode,
-    WindowFuncExpr,
+    CreateDomainQuery, CreateIndexColumn, CreateIndexQuery, CreateSchemaQuery, CreateSequenceQuery,
+    CreateTableQuery, CreateTypeQuery, CreateViewQuery, DeleteQuery, DropObjectKind,
+    DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
+    MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan,
+    OnConflictTarget, OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery,
+    SortGroupClause, TargetEntry, TruncateQuery, TruncateTarget, UnaryKind, UpdateQuery, Var,
+    WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -122,6 +122,13 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
         }
         Statement::CreateView(create) => Query::CreateView(analyze_create_view(catalog, create)?),
         Statement::CreateIndex(create) => Query::CreateIndex(analyze_create_index(catalog, create)?),
+        Statement::CreateSequence(create) => {
+            Query::CreateSequence(analyze_create_sequence(catalog, create)?)
+        }
+        Statement::CreateType(create) => Query::CreateType(analyze_create_type(catalog, create)?),
+        Statement::CreateDomain(create) => {
+            Query::CreateDomain(analyze_create_domain(catalog, create)?)
+        }
         Statement::Drop(drop) => Query::DropObject(analyze_drop(catalog, drop)?),
         Statement::Truncate(truncate) => Query::Truncate(analyze_truncate(catalog, truncate)?),
         Statement::Explain(explain) => return analyze(catalog, &explain.statement),
@@ -5087,6 +5094,116 @@ fn analyze_create_index(
     })
 }
 
+fn analyze_create_sequence(
+    catalog: &Catalog,
+    stmt: &sql::CreateSequenceStmt,
+) -> Result<CreateSequenceQuery, PlannerError> {
+    if stmt.temporary {
+        return Err(PlannerError::Unsupported {
+            feature: "temporary sequences".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    if !stmt.options.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE SEQUENCE options".to_owned(),
+            position: position(stmt.options[0].span),
+        });
+    }
+    let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
+    let name = stmt
+        .name
+        .last()
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "CREATE SEQUENCE requires a sequence name".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    Ok(CreateSequenceQuery {
+        name,
+        namespace,
+        namespace_name,
+        if_not_exists: stmt.if_not_exists,
+        temporary: stmt.temporary,
+    })
+}
+
+fn analyze_create_type(
+    catalog: &Catalog,
+    stmt: &sql::CreateTypeStmt,
+) -> Result<CreateTypeQuery, PlannerError> {
+    if !stmt.attributes.is_empty() || !stmt.options.is_empty() || stmt.labels.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE TYPE forms other than AS ENUM".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
+    let name = stmt
+        .name
+        .last()
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "CREATE TYPE requires a type name".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    Ok(CreateTypeQuery {
+        name,
+        namespace,
+        namespace_name,
+        labels: stmt.labels.clone(),
+    })
+}
+
+fn analyze_create_domain(
+    catalog: &Catalog,
+    stmt: &sql::CreateDomainStmt,
+) -> Result<CreateDomainQuery, PlannerError> {
+    if stmt.collate.is_some() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE DOMAIN COLLATE".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    if stmt.default.is_some() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE DOMAIN DEFAULT".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    if !stmt.constraints.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "CREATE DOMAIN constraints".to_owned(),
+            position: position(stmt.constraints[0].span),
+        });
+    }
+    let (namespace, namespace_name) = creation_namespace(catalog, &stmt.name)?;
+    let name = stmt
+        .name
+        .last()
+        .map(|ident| ident.value.clone())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "CREATE DOMAIN requires a domain name".to_owned(),
+            position: position(stmt.span),
+        });
+    }
+    let base_type_oid = resolve_type_name(&stmt.type_name)?;
+    Ok(CreateDomainQuery {
+        name,
+        namespace,
+        namespace_name,
+        base_type_oid,
+    })
+}
+
 fn drop_object_name(object_type: sql::DropObjectType) -> &'static str {
     match object_type {
         sql::DropObjectType::Table => "TABLE",
@@ -5112,6 +5229,9 @@ fn analyze_drop(catalog: &Catalog, stmt: &sql::DropStmt) -> Result<DropObjectQue
         sql::DropObjectType::View => DropObjectKind::View,
         sql::DropObjectType::Index => DropObjectKind::Index,
         sql::DropObjectType::Schema => DropObjectKind::Schema,
+        sql::DropObjectType::Sequence => DropObjectKind::Sequence,
+        sql::DropObjectType::Type => DropObjectKind::Type,
+        sql::DropObjectType::Domain => DropObjectKind::Domain,
         _ => {
             return Err(PlannerError::Unsupported {
                 feature: format!("DROP {} statements", drop_object_name(stmt.object_type)),
@@ -5155,6 +5275,31 @@ fn analyze_drop(catalog: &Catalog, stmt: &sql::DropStmt) -> Result<DropObjectQue
                     }
                 }
             }
+            DropObjectKind::Type | DropObjectKind::Domain => {
+                // Types/domains are not relation entries; resolve name shape and
+                // schema qualification minimally. Missing-object resolution is
+                // deferred to execution/catalog type lookup.
+                let (namespace_name, local_name) = match name.parts.len() {
+                    1 => (None, lookup_name(&name.parts[0])),
+                    2 => {
+                        let ns = catalog
+                            .namespace(&lookup_name(&name.parts[0]))
+                            .map_err(|error| catalog_error(error, position(name.parts[0].span)))?;
+                        (Some(ns.name.clone()), lookup_name(&name.parts[1]))
+                    }
+                    _ => {
+                        return Err(PlannerError::Syntax {
+                            message: "improper qualified name (too many dotted names)".to_owned(),
+                            position: position(name.span),
+                        });
+                    }
+                };
+                names.push(DropTarget {
+                    name: local_name,
+                    namespace_name,
+                    oid: None,
+                });
+            }
             _ => match resolve_relation(catalog, name) {
                 Ok(rel) => {
                     let ok = matches!(
@@ -5162,6 +5307,7 @@ fn analyze_drop(catalog: &Catalog, stmt: &sql::DropStmt) -> Result<DropObjectQue
                         (DropObjectKind::Table, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable)
                             | (DropObjectKind::View, RelKind::View | RelKind::MaterializedView)
                             | (DropObjectKind::Index, RelKind::Index | RelKind::PartitionedIndex)
+                            | (DropObjectKind::Sequence, RelKind::Sequence)
                     );
                     if !ok {
                         return Err(PlannerError::Message {
