@@ -97,6 +97,12 @@ impl Date {
     /// 2000-01-01, the PostgreSQL epoch.
     pub const POSTGRES_EPOCH: Self = Self(0);
 
+    /// The infinite future date (`infinity`).
+    pub const INFINITY: Self = Self(i32::MAX);
+
+    /// The infinite past date (`-infinity`).
+    pub const NEG_INFINITY: Self = Self(i32::MIN);
+
     /// Creates a date from a day number relative to 2000-01-01.
     pub const fn from_days(days: i32) -> Self {
         Self(days)
@@ -105,6 +111,21 @@ impl Date {
     /// Returns the day number relative to 2000-01-01.
     pub const fn days(&self) -> i32 {
         self.0
+    }
+
+    /// Returns `false` for `infinity` and `-infinity`.
+    pub const fn is_finite(&self) -> bool {
+        self.0 != i32::MAX && self.0 != i32::MIN
+    }
+
+    /// Parses PostgreSQL's special date spellings, if present.
+    fn parse_special(text: &str) -> Option<Self> {
+        let lowered = text.to_ascii_lowercase();
+        match lowered.as_str() {
+            "infinity" | "inf" | "+infinity" | "+inf" => Some(Self::INFINITY),
+            "-infinity" | "-inf" => Some(Self::NEG_INFINITY),
+            _ => None,
+        }
     }
 
     /// Creates a date from a civil calendar date.
@@ -134,6 +155,9 @@ impl Date {
 
     /// Returns the civil calendar date as `(year, month, day)`.
     pub fn to_ymd(&self) -> (i32, u32, u32) {
+        if !self.is_finite() {
+            return (if self.0 == i32::MAX { i32::MAX } else { i32::MIN }, 1, 1);
+        }
         let (year, month, day) = civil_from_days(i64::from(self.0) + UNIX_TO_POSTGRES_DAYS);
         (year as i32, month, day)
     }
@@ -150,15 +174,29 @@ impl Date {
     /// Returns [`TypeError::OutOfRange`] when the result does not fit in an
     /// `i32`.
     pub fn add_days(self, days: i32) -> Result<Self, TypeError> {
-        self.0
+        if !self.is_finite() {
+            return Ok(self);
+        }
+        let sum = self
+            .0
             .checked_add(days)
-            .map(Self)
-            .ok_or_else(|| TypeError::OutOfRange(format!("date plus {days} days")))
+            .ok_or_else(|| TypeError::OutOfRange(format!("date plus {days} days")))?;
+        if !(1..=9999).contains(&Self(sum).to_ymd().0) {
+            return Err(TypeError::OutOfRange(format!("date plus {days} days")));
+        }
+        Ok(Self(sum))
     }
 }
 
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_finite() {
+            return f.write_str(if self.0 == i32::MAX {
+                "infinity"
+            } else {
+                "-infinity"
+            });
+        }
         let (year, month, day) = self.to_ymd();
         if year < 0 {
             write!(f, "-{:04}-{month:02}-{day:02}", -year)
@@ -172,6 +210,9 @@ impl FromStr for Date {
     type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(special) = Self::parse_special(s.trim()) {
+            return Ok(special);
+        }
         let mut parts = s.trim().split('-');
         let year: i32 = parts
             .next()
@@ -205,14 +246,17 @@ impl Time {
     /// Midnight (00:00:00).
     pub const MIDNIGHT: Self = Self(0);
 
+    /// The largest time value, 24:00:00.
+    pub const MAX: Self = Self(MICROS_PER_DAY);
+
     /// Creates a time from microseconds since midnight.
     ///
     /// # Errors
     ///
     /// Returns [`TypeError::OutOfRange`] unless `micros` is in
-    /// `0..86_400_000_000`.
+    /// `0..=86_400_000_000` (PostgreSQL accepts `24:00:00`).
     pub fn from_micros(micros: i64) -> Result<Self, TypeError> {
-        if !(0..MICROS_PER_DAY).contains(&micros) {
+        if !(0..=MICROS_PER_DAY).contains(&micros) {
             return Err(TypeError::OutOfRange(format!(
                 "{micros} microseconds is not a time of day"
             )));
@@ -225,14 +269,16 @@ impl Time {
     /// # Errors
     ///
     /// Returns [`TypeError::OutOfRange`] when a field is outside its range
-    /// (hours 0..=23, minutes and seconds 0..=59, microseconds 0..=999999).
+    /// (hours 0..=24, minutes and seconds 0..=59, microseconds 0..=999999).
+    /// Hour 24 is only valid at exactly 24:00:00.
     pub fn from_hms_micro(
         hour: u32,
         minute: u32,
         second: u32,
         micro: u32,
     ) -> Result<Self, TypeError> {
-        if hour > 23 || minute > 59 || second > 59 || micro > 999_999 {
+        let valid_hour = hour < 24 || (hour == 24 && minute == 0 && second == 0 && micro == 0);
+        if !valid_hour || minute > 59 || second > 59 || micro > 999_999 {
             return Err(TypeError::OutOfRange(format!(
                 "{hour:02}:{minute:02}:{second:02}.{micro:06}"
             )));
@@ -257,6 +303,30 @@ impl Time {
         let micro = self.0 % MICROS_PER_SECOND;
         (hour as u32, minute as u32, second as u32, micro as u32)
     }
+
+    /// Adds an interval's time component, wrapping around midnight.
+    ///
+    /// PostgreSQL ignores an interval's month and day fields when adding it to
+    /// a `time`, as well as fractional parts below one microsecond.
+    pub fn add_interval(self, interval: Interval) -> Self {
+        if interval.micros == 0 {
+            return self;
+        }
+        Self((self.0 + interval.micros).rem_euclid(MICROS_PER_DAY))
+    }
+
+    /// Subtracts an interval's time component, wrapping around midnight.
+    pub fn sub_interval(self, interval: Interval) -> Self {
+        if interval.micros == 0 {
+            return self;
+        }
+        Self((self.0 - interval.micros).rem_euclid(MICROS_PER_DAY))
+    }
+
+    /// Returns the signed difference between two times as an interval.
+    pub fn difference(self, earlier: Self) -> Interval {
+        Interval::new(0, 0, self.0 - earlier.0)
+    }
 }
 
 impl fmt::Display for Time {
@@ -272,13 +342,292 @@ impl FromStr for Time {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (hour, minute, second, micro) = parse_time_fields(s)?;
-        Self::from_hms_micro(hour, minute, second, micro)
+        if minute > 59 || second > 60 {
+            return Err(TypeError::OutOfRange(format!(
+                "date/time field value out of range: {s:?}"
+            )));
+        }
+        let total = i64::from(hour) * 3_600 * MICROS_PER_SECOND
+            + i64::from(minute) * 60 * MICROS_PER_SECOND
+            + i64::from(second) * MICROS_PER_SECOND
+            + i64::from(micro);
+        Self::from_micros(total).map_err(|_| {
+            TypeError::OutOfRange(format!("date/time field value out of range: {s:?}"))
+        })
     }
 }
 
-/// Parses `HH:MM[:SS[.ffffff]]` into fields, without range validation.
+/// A time of day with a time-zone offset, stored as a [`Time`] and an offset
+/// in seconds east of UTC.
+///
+/// PostgreSQL's `timetz` ordering compares the local time first and then the
+/// offset, with larger eastern offsets sorting first for equal times. The text
+/// format is `HH:MM:SS[.ffffff]±HH[:MM[:SS]]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimeTz {
+    time: Time,
+    offset_seconds: i32,
+}
+
+/// Maximum absolute time-zone displacement accepted by PostgreSQL
+/// (`15:59:59`).
+const MAX_TIMEZONE_SECONDS: i32 = 15 * 3600 + 59 * 60 + 59;
+
+impl TimeTz {
+    /// Creates a time with time zone from a [`Time`] and an offset in seconds
+    /// east of UTC (`+02:00` is `7200`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::TimeZoneOutOfRange`] when the offset exceeds
+    /// `±15:59:59`.
+    pub fn from_time(time: Time, offset_seconds: i32) -> Result<Self, TypeError> {
+        if offset_seconds.abs() > MAX_TIMEZONE_SECONDS {
+            return Err(TypeError::TimeZoneOutOfRange(format!(
+                "{:02}:{:02}",
+                offset_seconds / 3600,
+                (offset_seconds.abs() / 60) % 60
+            )));
+        }
+        Ok(Self {
+            time,
+            offset_seconds,
+        })
+    }
+
+    /// Creates a time with time zone from a [`Time`] and an offset in seconds
+    /// east of UTC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::TimeZoneOutOfRange`] when the offset is out of
+    /// range.
+    pub fn new(time: Time, offset_seconds: i32) -> Result<Self, TypeError> {
+        Self::from_time(time, offset_seconds)
+    }
+
+    /// Creates a time with time zone from microseconds since midnight and an
+    /// offset in seconds east of UTC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::OutOfRange`] or [`TypeError::TimeZoneOutOfRange`].
+    pub fn from_micros(micros: i64, offset_seconds: i32) -> Result<Self, TypeError> {
+        Self::from_time(Time::from_micros(micros)?, offset_seconds)
+    }
+
+    /// Creates a time with time zone from hour, minute, second, microsecond
+    /// and an offset in seconds east of UTC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError::OutOfRange`] or [`TypeError::TimeZoneOutOfRange`].
+    pub fn from_hms_micro(
+        hour: u32,
+        minute: u32,
+        second: u32,
+        micro: u32,
+        offset_seconds: i32,
+    ) -> Result<Self, TypeError> {
+        Self::from_time(
+            Time::from_hms_micro(hour, minute, second, micro)?,
+            offset_seconds,
+        )
+    }
+
+    /// Returns the local time of day.
+    pub const fn time(&self) -> Time {
+        self.time
+    }
+
+    /// Returns microseconds since midnight (ignoring the offset).
+    pub const fn micros(&self) -> i64 {
+        self.time.micros()
+    }
+
+    /// Returns the offset in seconds east of UTC.
+    pub const fn offset_seconds(&self) -> i32 {
+        self.offset_seconds
+    }
+
+    /// Returns the offset in seconds east of UTC.
+    pub const fn offset(&self) -> i32 {
+        self.offset_seconds
+    }
+
+    /// Returns the time in UTC as microseconds since midnight, wrapped to one
+    /// day.
+    pub fn utc_micros(&self) -> i64 {
+        (self.time.micros() - i64::from(self.offset_seconds) * MICROS_PER_SECOND)
+            .rem_euclid(MICROS_PER_DAY)
+    }
+
+    /// Adds an interval's time component, preserving the offset.
+    pub fn add_interval(self, interval: Interval) -> Self {
+        let time = self.time.add_interval(interval);
+        Self {
+            time,
+            offset_seconds: self.offset_seconds,
+        }
+    }
+
+    /// Subtracts an interval's time component, preserving the offset.
+    pub fn sub_interval(self, interval: Interval) -> Self {
+        let time = self.time.sub_interval(interval);
+        Self {
+            time,
+            offset_seconds: self.offset_seconds,
+        }
+    }
+}
+
+impl PartialOrd for TimeTz {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimeTz {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.time
+            .cmp(&other.time)
+            .then_with(|| other.offset_seconds.cmp(&self.offset_seconds))
+    }
+}
+
+impl fmt::Display for TimeTz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.time)?;
+        let sign = if self.offset_seconds < 0 { '-' } else { '+' };
+        let absolute = self.offset_seconds.unsigned_abs();
+        let hours = absolute / 3600;
+        let minutes = (absolute / 60) % 60;
+        let seconds = absolute % 60;
+        if seconds != 0 {
+            write!(f, "{sign}{hours:02}:{minutes:02}:{seconds:02}")
+        } else if minutes != 0 {
+            write!(f, "{sign}{hours:02}:{minutes:02}")
+        } else {
+            write!(f, "{sign}{hours:02}")
+        }
+    }
+}
+
+impl FromStr for TimeTz {
+    type Err = TypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let text = s.trim();
+        let (time_text, offset) = split_time_offset(text)?;
+        let time: Time = time_text.parse()?;
+        Self::from_time(time, offset)
+    }
+}
+
+/// Splits a `timetz` literal into its time text and offset in seconds east of
+/// UTC. A missing offset means UTC.
+fn split_time_offset(text: &str) -> Result<(&str, i32), TypeError> {
+    let sign_index = text.rfind(['+', '-']);
+    let (time_text, offset_text) = match sign_index {
+        Some(index) => (&text[..index], Some(&text[index..])),
+        None => {
+            if let Some(stripped) = text
+                .strip_suffix('Z')
+                .or_else(|| text.strip_suffix('z'))
+            {
+                (stripped, Some("+00"))
+            } else {
+                (text, None)
+            }
+        }
+    };
+    let offset = match offset_text {
+        None => 0,
+        Some(offset_text) => parse_offset(offset_text, text)?,
+    };
+    Ok((time_text, offset))
+}
+
+/// Parses a signed offset (`+HH`, `-HH:MM`, `+HH:MM:SS`, `+HHMM`).
+fn parse_offset(offset_text: &str, full_input: &str) -> Result<i32, TypeError> {
+    let bytes = offset_text.as_bytes();
+    if bytes.is_empty() {
+        return Err(TypeError::InvalidInput(format!(
+            "{full_input:?} is not a valid time with time zone"
+        )));
+    }
+    let negative = match bytes[0] {
+        b'+' => false,
+        b'-' => true,
+        _ => {
+            return Err(TypeError::InvalidInput(format!(
+                "{full_input:?} is not a valid time with time zone"
+            )));
+        }
+    };
+    let rest = &offset_text[1..];
+    let parts: Vec<&str> = if rest.contains(':') {
+        rest.split(':').collect()
+    } else if rest.len() == 2 {
+        vec![rest]
+    } else if rest.len() == 4 {
+        vec![&rest[..2], &rest[2..]]
+    } else if rest.len() == 6 {
+        vec![&rest[..2], &rest[2..4], &rest[4..]]
+    } else {
+        vec![rest]
+    };
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(TypeError::TimeZoneOutOfRange(full_input.to_owned()));
+    }
+    let parse_part = |part: Option<&&str>| -> Result<i32, TypeError> {
+        match part {
+            None => Ok(0),
+            Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
+                .parse::<i32>()
+                .map_err(|_| TypeError::TimeZoneOutOfRange(full_input.to_owned())),
+            Some(_) => Err(TypeError::TimeZoneOutOfRange(full_input.to_owned())),
+        }
+    };
+    let hours = parse_part(parts.first())?;
+    let minutes = parse_part(parts.get(1))?;
+    let seconds = parse_part(parts.get(2))?;
+    if minutes > 59 || seconds > 59 {
+        return Err(TypeError::TimeZoneOutOfRange(full_input.to_owned()));
+    }
+    let total = hours
+        .checked_mul(3600)
+        .and_then(|value| value.checked_add(minutes * 60))
+        .and_then(|value| value.checked_add(seconds))
+        .ok_or_else(|| TypeError::TimeZoneOutOfRange(full_input.to_owned()))?;
+    if total > MAX_TIMEZONE_SECONDS {
+        return Err(TypeError::TimeZoneOutOfRange(full_input.to_owned()));
+    }
+    Ok(if negative { -total } else { total })
+}
+
+/// Parses `HH:MM[:SS[.ffffff]]`, `HHMM` or `HHMMSS` into fields, without
+/// range validation.
 fn parse_time_fields(input: &str) -> Result<(u32, u32, u32, u32), TypeError> {
     let text = input.trim();
+    if !text.contains(':') {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid_time(input));
+        }
+        let (hour, rest) = match text.len() {
+            4 => (&text[..2], &text[2..]),
+            6 => (&text[..2], &text[2..]),
+            _ => return Err(invalid_time(input)),
+        };
+        let hour: u32 = hour.parse().map_err(|_| invalid_time(input))?;
+        if rest.len() == 2 {
+            let minute: u32 = rest.parse().map_err(|_| invalid_time(input))?;
+            return Ok((hour, minute, 0, 0));
+        }
+        let minute: u32 = rest[..2].parse().map_err(|_| invalid_time(input))?;
+        let second: u32 = rest[2..4].parse().map_err(|_| invalid_time(input))?;
+        return Ok((hour, minute, second, 0));
+    }
     let mut parts = text.split(':');
     let hour = parts
         .next()
@@ -310,14 +659,20 @@ fn parse_time_fields(input: &str) -> Result<(u32, u32, u32, u32), TypeError> {
     Ok((hour, minute, second, micro))
 }
 
-/// Parses up to six fractional digits into microseconds, padding with zeros.
+/// Parses fractional digits into microseconds, padding or rounding to six
+/// digits.
 fn parse_fraction(fraction: &str) -> Result<u32, TypeError> {
-    if fraction.is_empty() || fraction.len() > 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid_fraction(fraction));
     }
-    let mut value: u32 = fraction.parse().map_err(|_| invalid_fraction(fraction))?;
-    for _ in fraction.len()..6 {
-        value *= 10;
+    let digits: Vec<u8> = fraction.bytes().collect();
+    let mut value: u32 = 0;
+    for index in 0..6 {
+        let digit = digits.get(index).map_or(0, |byte| byte - b'0');
+        value = value * 10 + u32::from(digit);
+    }
+    if digits.get(6).is_some_and(|digit| *digit >= b'5') {
+        value += 1;
     }
     Ok(value)
 }
@@ -359,6 +714,12 @@ impl Timestamp {
     /// 2000-01-01 00:00:00, the PostgreSQL epoch.
     pub const POSTGRES_EPOCH: Self = Self(0);
 
+    /// The infinite future timestamp (`infinity`).
+    pub const INFINITY: Self = Self(i64::MAX);
+
+    /// The infinite past timestamp (`-infinity`).
+    pub const NEG_INFINITY: Self = Self(i64::MIN);
+
     /// Creates a timestamp from microseconds since 2000-01-01.
     pub const fn from_micros(micros: i64) -> Self {
         Self(micros)
@@ -369,6 +730,11 @@ impl Timestamp {
         self.0
     }
 
+    /// Returns `false` for `infinity` and `-infinity`.
+    pub const fn is_finite(&self) -> bool {
+        self.0 != i64::MAX && self.0 != i64::MIN
+    }
+
     /// Combines a date and a time of day.
     ///
     /// # Errors
@@ -376,6 +742,13 @@ impl Timestamp {
     /// Returns [`TypeError::NumericOverflow`] when the result does not fit in
     /// an `i64`.
     pub fn from_date_time(date: Date, time: Time) -> Result<Self, TypeError> {
+        if !date.is_finite() {
+            return Ok(Self(if date.days() == i32::MAX {
+                i64::MAX
+            } else {
+                i64::MIN
+            }));
+        }
         i64::from(date.0)
             .checked_mul(MICROS_PER_DAY)
             .and_then(|days| days.checked_add(time.0))
@@ -385,11 +758,21 @@ impl Timestamp {
 
     /// Returns the date portion.
     pub fn date(&self) -> Date {
+        if !self.is_finite() {
+            return if self.0 == i64::MAX {
+                Date::INFINITY
+            } else {
+                Date::NEG_INFINITY
+            };
+        }
         Date(self.0.div_euclid(MICROS_PER_DAY) as i32)
     }
 
     /// Returns the time-of-day portion.
     pub fn time(&self) -> Time {
+        if !self.is_finite() {
+            return Time::MIDNIGHT;
+        }
         Time(self.0.rem_euclid(MICROS_PER_DAY))
     }
 
@@ -400,12 +783,37 @@ impl Timestamp {
     /// Returns [`LocalTimeError::Ambiguous`] for a repeated local time and
     /// [`LocalTimeError::Gap`] for a skipped local time.
     pub fn at_time_zone(&self, zone: &TimeZone) -> Result<TimestampTz, LocalTimeError> {
+        if !self.is_finite() {
+            return Ok(TimestampTz(self.0));
+        }
         crate::timezone::timestamp_to_tz(*self, zone)
+    }
+
+    /// Adds an interval, handling infinite endpoints.
+    pub fn add_interval(self, interval: Interval) -> Result<Self, TypeError> {
+        if !self.is_finite() {
+            return Ok(self);
+        }
+        if !interval.is_finite() {
+            return Ok(if interval.is_positive_infinity() {
+                Self::INFINITY
+            } else {
+                Self::NEG_INFINITY
+            });
+        }
+        add_months_days_micros(self, interval.months, interval.days, interval.micros)
     }
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_finite() {
+            return f.write_str(if self.0 == i64::MAX {
+                "infinity"
+            } else {
+                "-infinity"
+            });
+        }
         write!(f, "{} {}", self.date(), self.time())
     }
 }
@@ -414,8 +822,49 @@ impl FromStr for Timestamp {
     type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "infinity" | "inf" | "+infinity" | "+inf" => return Ok(Self::INFINITY),
+            "-infinity" | "-inf" => return Ok(Self::NEG_INFINITY),
+            _ => {}
+        }
         Ok(Self::from_micros(parse_timestamp_micros(s)?))
     }
+}
+
+/// Adds a calendar interval to a finite timestamp.
+fn add_months_days_micros(
+    timestamp: Timestamp,
+    months: i32,
+    days: i32,
+    micros: i64,
+) -> Result<Timestamp, TypeError> {
+    let (year, month, day) = timestamp.date().to_ymd();
+    let total_months = i64::from(year)
+        .checked_mul(12)
+        .and_then(|value| value.checked_add(i64::from(month) - 1))
+        .and_then(|value| value.checked_add(i64::from(months)))
+        .ok_or(TypeError::NumericOverflow)?;
+    let new_year = i32::try_from(total_months.div_euclid(12))
+        .map_err(|_| TypeError::NumericOverflow)?;
+    if !(1..=9999).contains(&new_year) {
+        return Err(TypeError::OutOfRange("timestamp out of range".into()));
+    }
+    let new_month =
+        u32::try_from(total_months.rem_euclid(12) + 1).map_err(|_| TypeError::NumericOverflow)?;
+    let new_day = day.min(days_in_month(i64::from(new_year), new_month));
+    let date = Date::from_ymd(new_year, new_month, new_day)?;
+    let base = Timestamp::from_date_time(date, timestamp.time())?;
+    let shifted = base
+        .micros()
+        .checked_add(
+            i64::from(days)
+                .checked_mul(MICROS_PER_DAY)
+                .ok_or(TypeError::NumericOverflow)?,
+        )
+        .and_then(|value| value.checked_add(micros))
+        .ok_or(TypeError::NumericOverflow)?;
+    Ok(Timestamp::from_micros(shifted))
 }
 
 /// Parses `YYYY-MM-DD HH:MM:SS[.ffffff]` (a `T` separator is also accepted).
@@ -450,6 +899,12 @@ impl TimestampTz {
     /// 2000-01-01 00:00:00+00, the PostgreSQL epoch.
     pub const POSTGRES_EPOCH: Self = Self(0);
 
+    /// The infinite future timestamp with time zone (`infinity`).
+    pub const INFINITY: Self = Self(i64::MAX);
+
+    /// The infinite past timestamp with time zone (`-infinity`).
+    pub const NEG_INFINITY: Self = Self(i64::MIN);
+
     /// Creates a timestamp with time zone from microseconds since
     /// 2000-01-01 UTC.
     pub const fn from_micros(micros: i64) -> Self {
@@ -461,6 +916,11 @@ impl TimestampTz {
         self.0
     }
 
+    /// Returns `false` for `infinity` and `-infinity`.
+    pub const fn is_finite(&self) -> bool {
+        self.0 != i64::MAX && self.0 != i64::MIN
+    }
+
     /// Returns the timezone-free timestamp for the same instant.
     pub const fn as_timestamp(&self) -> Timestamp {
         Timestamp(self.0)
@@ -468,12 +928,22 @@ impl TimestampTz {
 
     /// Renders this instant as wall-clock time in `zone`.
     pub fn at_time_zone(&self, zone: &TimeZone) -> Timestamp {
+        if !self.is_finite() {
+            return self.as_timestamp();
+        }
         crate::timezone::tz_to_timestamp(*self, zone)
     }
 }
 
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_finite() {
+            return f.write_str(if self.0 == i64::MAX {
+                "infinity"
+            } else {
+                "-infinity"
+            });
+        }
         write!(f, "{}+00", self.as_timestamp())
     }
 }
@@ -483,6 +953,11 @@ impl FromStr for TimestampTz {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let text = s.trim();
+        match text.to_ascii_lowercase().as_str() {
+            "infinity" | "inf" | "+infinity" | "+inf" => return Ok(Self::INFINITY),
+            "-infinity" | "-inf" => return Ok(Self::NEG_INFINITY),
+            _ => {}
+        }
         let text = text
             .strip_suffix("+00")
             .or_else(|| text.strip_suffix("+0000"))
@@ -508,6 +983,20 @@ pub struct Interval {
 }
 
 impl Interval {
+    /// The infinite interval (`infinity`).
+    pub const INFINITY: Self = Self {
+        months: i32::MAX,
+        days: i32::MAX,
+        micros: i64::MAX,
+    };
+
+    /// The negative infinite interval (`-infinity`).
+    pub const NEG_INFINITY: Self = Self {
+        months: i32::MIN,
+        days: i32::MIN,
+        micros: i64::MIN,
+    };
+
     /// Creates an interval from its parts.
     pub const fn new(months: i32, days: i32, micros: i64) -> Self {
         Self {
@@ -520,6 +1009,17 @@ impl Interval {
     /// Returns `true` when every field is zero.
     pub const fn is_zero(&self) -> bool {
         self.months == 0 && self.days == 0 && self.micros == 0
+    }
+
+    /// Returns `false` for `infinity` and `-infinity`.
+    pub const fn is_finite(&self) -> bool {
+        !(self.months == i32::MAX && self.days == i32::MAX && self.micros == i64::MAX)
+            && !(self.months == i32::MIN && self.days == i32::MIN && self.micros == i64::MIN)
+    }
+
+    /// Returns `true` for positive infinity.
+    pub const fn is_positive_infinity(&self) -> bool {
+        self.months == i32::MAX && self.days == i32::MAX && self.micros == i64::MAX
     }
 
     /// Parses a PostgreSQL-style interval string.
@@ -535,6 +1035,11 @@ impl Interval {
     /// Returns [`TypeError::InvalidInput`] for malformed text and
     /// [`TypeError::NumericOverflow`] when the result does not fit.
     pub fn parse(input: &str) -> Result<Self, TypeError> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "infinity" | "inf" | "+infinity" | "+inf" => return Ok(Self::INFINITY),
+            "-infinity" | "-inf" => return Ok(Self::NEG_INFINITY),
+            _ => {}
+        }
         let tokens: Vec<&str> = input.split_whitespace().collect();
         if tokens.is_empty() {
             return Err(invalid_interval(input));
@@ -714,6 +1219,13 @@ fn write_interval_time(f: &mut fmt::Formatter<'_>, micros: i64) -> fmt::Result {
 
 impl fmt::Display for Interval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_finite() {
+            return f.write_str(if self.is_positive_infinity() {
+                "infinity"
+            } else {
+                "-infinity"
+            });
+        }
         let mut wrote = false;
         if self.months != 0 {
             let years = self.months / 12;

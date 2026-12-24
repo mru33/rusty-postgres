@@ -21,7 +21,7 @@ use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
-    OID_INVALID, OID_NUMERIC, OID_TIMESTAMP,
+    OID_INVALID, OID_NUMERIC, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
 };
 
 use crate::error::ExecError;
@@ -1738,6 +1738,27 @@ fn arithmetic_name(op: OpKind, result_type: u32, left_type: u32, right_type: u32
         (OpKind::Add, OID_TIMESTAMP, OID_INTERVAL) => return "timestamp_pl_interval".into(),
         (OpKind::Sub, OID_TIMESTAMP, OID_INTERVAL) => return "timestamp_mi_interval".into(),
         (OpKind::Sub, OID_TIMESTAMP, OID_TIMESTAMP) => return "timestamp_mi".into(),
+        (OpKind::Add, OID_TIMESTAMPTZ, OID_INTERVAL) => return "timestamptz_pl_interval".into(),
+        (OpKind::Sub, OID_TIMESTAMPTZ, OID_INTERVAL) => return "timestamptz_mi_interval".into(),
+        (OpKind::Sub, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ) => return "timestamptz_mi".into(),
+        (OpKind::Add, OID_DATE, OID_INTERVAL) => return "date_pl_interval".into(),
+        (OpKind::Sub, OID_DATE, OID_INTERVAL) => return "date_mi_interval".into(),
+        (OpKind::Add, OID_DATE, OID_TIME) => return "datetime_pl".into(),
+        (OpKind::Add, OID_TIME, OID_DATE) => return "timedate_pl".into(),
+        (OpKind::Add, OID_DATE, OID_TIMETZ) => return "datetimetz_pl".into(),
+        (OpKind::Add, OID_TIMETZ, OID_DATE) => return "timetzdate_pl".into(),
+        (OpKind::Add, OID_TIME, OID_INTERVAL) => return "time_pl_interval".into(),
+        (OpKind::Sub, OID_TIME, OID_INTERVAL) => return "time_mi_interval".into(),
+        (OpKind::Add, OID_INTERVAL, OID_TIME) => return "interval_pl_time".into(),
+        (OpKind::Sub, OID_TIME, OID_TIME) => return "time_mi_time".into(),
+        (OpKind::Add, OID_TIMETZ, OID_INTERVAL) => return "timetz_pl_interval".into(),
+        (OpKind::Sub, OID_TIMETZ, OID_INTERVAL) => return "timetz_mi_interval".into(),
+        (OpKind::Add, OID_INTERVAL, OID_TIMETZ) => return "interval_pl_timetz".into(),
+        (OpKind::Add, OID_INTERVAL, OID_INTERVAL) => return "interval_pl".into(),
+        (OpKind::Sub, OID_INTERVAL, OID_INTERVAL) => return "interval_mi".into(),
+        (OpKind::Mul, OID_INTERVAL, OID_FLOAT8) => return "interval_mul".into(),
+        (OpKind::Mul, OID_FLOAT8, OID_INTERVAL) => return "float_mul_interval".into(),
+        (OpKind::Div, OID_INTERVAL, OID_FLOAT8) => return "interval_div".into(),
         _ => {}
     }
     let family = if matches!(result_type, OID_INVALID | OID_UNKNOWN) {
@@ -1784,6 +1805,7 @@ fn unary_minus_name(type_oid: u32) -> String {
         OID_FLOAT4 => "float4um".into(),
         OID_FLOAT8 => "float8um".into(),
         OID_NUMERIC => "numeric_uminus".into(),
+        OID_INTERVAL => "interval_um".into(),
         _ => "int4um".into(),
     }
 }

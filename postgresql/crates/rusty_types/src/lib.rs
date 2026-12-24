@@ -10,8 +10,8 @@
 //!   `i128` coefficient and an `i16` scale.
 //! * [`json`] - text JSON parsing and rendering.
 //! * [`jsonb`] - canonical JSON values and PostgreSQL JSON operators.
-//! * [`datetime`] - date, time, timestamp, timestamptz and interval values
-//!   using PostgreSQL's 2000-01-01 epoch.
+//! * [`datetime`] - date, time, timetz, timestamp, timestamptz and interval
+//!   values using PostgreSQL's 2000-01-01 epoch.
 //! * [`TypeError`] - the error type returned by all fallible conversions.
 //!
 //! The crate is `std`-only, has no dependencies, and forbids unsafe code.
@@ -49,7 +49,7 @@ pub use catalog::{
     Cid, DomainType, EnumType, Int2Vector, NameRegistry, OidVector, PgLsn, RegClass, RegKind,
     RegNamespace, RegProc, RegRole, RegType, Tid, Xid, Xid8,
 };
-pub use datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+pub use datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 pub use datum::Datum;
 pub use error::TypeError;
 pub use geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};

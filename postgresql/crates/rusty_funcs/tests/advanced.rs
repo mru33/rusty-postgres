@@ -508,10 +508,10 @@ fn macaddr_cast_and_macaddr8_stub() {
     let registry = Registry::bootstrap();
     let mac: Datum = cast(&text("08:00:2b:01:02:03"), OID_MACADDR).unwrap();
     assert_eq!(mac.to_string(), "08:00:2b:01:02:03");
-    assert!(matches!(
-        call_err(&registry, "macaddr8", &[text("08:00:2b:01:02:03")]),
-        FuncError::Unsupported(_)
-    ));
+    assert_eq!(
+        call(&registry, "macaddr8", &[text("08:00:2b:01:02:03")]),
+        Datum::MacAddr8("08:00:2b:ff:fe:01:02:03".parse().unwrap())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -647,12 +647,16 @@ fn array_position_remove_replace() {
 }
 
 #[test]
-fn array_fill_is_a_stub() {
+fn array_fill_builds_arrays() {
     let registry = Registry::bootstrap();
-    assert!(matches!(
-        call_err(&registry, "array_fill", &[Datum::Int4(7), int_array(&[2])]),
-        FuncError::Unsupported(_)
-    ));
+    assert_eq!(
+        call(&registry, "array_fill", &[Datum::Int4(7), int_array(&[2])]),
+        int_array(&[7, 7])
+    );
+    assert_eq!(
+        call(&registry, "array_fill", &[Datum::Int4(7), int_array(&[2, 2])]),
+        Datum::Array(vec![int_array(&[7, 7]), int_array(&[7, 7])])
+    );
 }
 
 #[test]

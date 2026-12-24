@@ -136,6 +136,9 @@ pub fn format_time(value: Time) -> String {
 
 /// Formats a timestamp without time zone.
 pub fn format_timestamp(value: Timestamp, style: DateStyle, order: DateOrder) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
     let date = format_date(value.date(), style, order);
     let time = format_time(value.time());
     match style {
@@ -162,6 +165,9 @@ pub fn format_timestamp_tz(
     order: DateOrder,
     zone: TimeZone,
 ) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
     let epoch_seconds = value.micros().div_euclid(1_000_000) + POSTGRES_EPOCH_UNIX_SECONDS;
     format!(
         "{} {}",
@@ -172,6 +178,13 @@ pub fn format_timestamp_tz(
 
 /// Formats an interval.
 pub fn format_interval(value: Interval, style: IntervalStyle) -> String {
+    if !value.is_finite() {
+        return if value.is_positive_infinity() {
+            "infinity".to_owned()
+        } else {
+            "-infinity".to_owned()
+        };
+    }
     match style {
         IntervalStyle::Postgres => value.to_string(),
         IntervalStyle::PostgresVerbose => format_interval_verbose(value),

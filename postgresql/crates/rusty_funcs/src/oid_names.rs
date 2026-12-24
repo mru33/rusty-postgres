@@ -6,8 +6,8 @@ use rusty_types::oid::{
     OID_INT4RANGE, OID_INT8, OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID,
     OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSVECTOR, OID_UUID,
-    OID_VARCHAR, OID_XID8, OID_XML,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSVECTOR,
+    OID_UUID, OID_VARCHAR, OID_XID8, OID_XML,
 };
 
 use rusty_types::oid::{
@@ -43,6 +43,7 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_FLOAT8 => "double precision",
         OID_DATE => "date",
         OID_TIME => "time without time zone",
+        OID_TIMETZ => "time with time zone",
         OID_TIMESTAMP => "timestamp without time zone",
         OID_TIMESTAMPTZ => "timestamp with time zone",
         OID_INTERVAL => "interval",

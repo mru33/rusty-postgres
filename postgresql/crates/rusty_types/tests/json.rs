@@ -141,10 +141,7 @@ fn jsonb_sorts_keys_by_length_then_bytes() {
 #[test]
 fn jsonb_normalizes_numbers_and_whitespace() {
     let value = jsonb(r#" { "a" : 1.0 , "b" : 1e2 , "c" : -0 , "d" : 0.0015 } "#);
-    assert_eq!(
-        value.to_string(),
-        r#"{"a": 1, "b": 100, "c": 0, "d": 0.0015}"#
-    );
+    assert_eq!(value.to_string(), r#"{"a": 1, "b": 100, "c": 0, "d": 0.0015}"#);
 }
 
 #[test]
@@ -279,14 +276,14 @@ fn jsonb_containment_arrays() {
     assert!(left.contains(&jsonb("2")));
     assert!(!left.contains(&jsonb("[5]")));
     assert!(jsonb("2").contained_by(&left));
-    assert!(jsonb(r#"{"a":1}"#).contained_by(&jsonb(r#"{"a":1,"b":2}"#)));
+    assert!(jsonb(r#"{"a":1}"#).contained_by(&jsonb(r#"{"a": 1, "b": 2}"#)));
 }
 
 #[test]
 fn jsonb_concat() {
     assert_eq!(
         jsonb(r#"{"a":1}"#)
-            .concat(&jsonb(r#"{"a":2,"b":3}"#))
+            .concat(&jsonb(r#"{"a": 2, "b": 3}"#))
             .to_string(),
         r#"{"a": 2, "b": 3}"#
     );
@@ -302,7 +299,7 @@ fn jsonb_concat() {
 
 #[test]
 fn jsonb_delete_operators() {
-    let object = jsonb(r#"{"a":1,"b":2}"#);
+    let object = jsonb(r#"{"a": 1, "b": 2}"#);
     assert_eq!(object.delete_key("a").to_string(), r#"{"b": 2}"#);
     assert_eq!(object.delete_key("missing"), object);
     let array = jsonb("[1,2,3]");

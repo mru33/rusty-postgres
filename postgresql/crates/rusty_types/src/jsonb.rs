@@ -426,6 +426,7 @@ pub fn to_jsonb(datum: &Datum) -> Result<Jsonb, JsonError> {
         Datum::Bytea(value) => JsonValue::String(bytea_text(value)),
         Datum::Date(value) => JsonValue::String(value.to_string()),
         Datum::Time(value) => JsonValue::String(value.to_string()),
+        Datum::TimeTz(value) => JsonValue::String(value.to_string()),
         Datum::Timestamp(value) => JsonValue::String(value.to_string()),
         Datum::TimestampTz(value) => JsonValue::String(value.to_string()),
         Datum::Interval(value) => JsonValue::String(value.to_string()),

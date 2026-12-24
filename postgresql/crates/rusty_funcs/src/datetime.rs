@@ -2,13 +2,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_DATE, OID_FLOAT8, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT, OID_TIME, OID_TIMESTAMP,
-    OID_TIMESTAMPTZ,
+    OID_BOOL, OID_DATE, OID_FLOAT8, OID_INT4, OID_INTERVAL, OID_NUMERIC, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
 };
+use rusty_types::timezone::TimeZoneDatabase;
 
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility};
@@ -67,6 +68,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(
         registry,
         "date_part",
+        &[OID_TEXT, OID_TIMETZ],
+        OID_FLOAT8,
+        true,
+        date_part_float8,
+    )?;
+    scalar(
+        registry,
+        "date_part",
         &[OID_TEXT, OID_INTERVAL],
         OID_FLOAT8,
         true,
@@ -100,6 +109,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         registry,
         "extract",
         &[OID_TEXT, OID_TIME],
+        OID_NUMERIC,
+        true,
+        date_part,
+    )?;
+    scalar(
+        registry,
+        "extract",
+        &[OID_TEXT, OID_TIMETZ],
         OID_NUMERIC,
         true,
         date_part,
@@ -318,6 +335,65 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         justify_interval,
     )?;
+    scalar(registry, "isfinite", &[OID_DATE], OID_BOOL, true, isfinite)?;
+    scalar(registry, "isfinite", &[OID_TIMESTAMP], OID_BOOL, true, isfinite)?;
+    scalar(registry, "isfinite", &[OID_TIMESTAMPTZ], OID_BOOL, true, isfinite)?;
+    scalar(registry, "isfinite", &[OID_INTERVAL], OID_BOOL, true, isfinite)?;
+    scalar(registry, "time", &[OID_TIMETZ], OID_TIME, true, time_from_timetz)?;
+    scalar(registry, "timetz", &[OID_TIME], OID_TIMETZ, true, timetz_from_time)?;
+    scalar(registry, "timetz", &[OID_TIMESTAMP], OID_TIMETZ, true, timetz_from_timestamp)?;
+    scalar(registry, "timetz", &[OID_TIMESTAMPTZ], OID_TIMETZ, true, timetz_from_timestamptz)?;
+
+    scalar(registry, "time_pl_interval", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_plus_interval)?;
+    scalar(registry, "time_mi_interval", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_minus_interval)?;
+    scalar(registry, "interval_pl_time", &[OID_INTERVAL, OID_TIME], OID_TIME, true, interval_plus_time)?;
+    scalar(registry, "time_mi_time", &[OID_TIME, OID_TIME], OID_INTERVAL, true, time_minus_time)?;
+    scalar(registry, "timetz_pl_interval", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_plus_interval)?;
+    scalar(registry, "timetz_mi_interval", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_minus_interval)?;
+    scalar(registry, "interval_pl_timetz", &[OID_INTERVAL, OID_TIMETZ], OID_TIMETZ, true, interval_plus_timetz)?;
+
+    scalar(registry, "interval_pl", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_add)?;
+    scalar(registry, "interval_mi", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_sub)?;
+    scalar(registry, "interval_mul", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_mul)?;
+    scalar(registry, "interval_div", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_div)?;
+    scalar(registry, "interval_um", &[OID_INTERVAL], OID_INTERVAL, true, interval_neg)?;
+
+    scalar(registry, "date_pl_interval", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_plus_interval)?;
+    scalar(registry, "date_mi_interval", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_minus_interval)?;
+    scalar(registry, "datetime_pl", &[OID_DATE, OID_TIME], OID_TIMESTAMP, true, date_plus_time)?;
+    scalar(registry, "timedate_pl", &[OID_TIME, OID_DATE], OID_TIMESTAMP, true, time_plus_date)?;
+    scalar(registry, "datetimetz_pl", &[OID_DATE, OID_TIMETZ], OID_TIMESTAMPTZ, true, date_plus_timetz)?;
+    scalar(registry, "timetzdate_pl", &[OID_TIMETZ, OID_DATE], OID_TIMESTAMPTZ, true, timetz_plus_date)?;
+    scalar(registry, "timestamptz_pl_interval", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_plus_interval)?;
+    scalar(registry, "timestamptz_mi_interval", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_minus_interval)?;
+    scalar(registry, "timestamptz_mi", &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ], OID_INTERVAL, true, timestamptz_minus_timestamptz)?;
+
+    scalar(registry, "+", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_plus_interval)?;
+    scalar(registry, "-", &[OID_DATE, OID_INTERVAL], OID_TIMESTAMP, true, date_minus_interval)?;
+    scalar(registry, "+", &[OID_DATE, OID_TIME], OID_TIMESTAMP, true, date_plus_time)?;
+    scalar(registry, "+", &[OID_TIME, OID_DATE], OID_TIMESTAMP, true, time_plus_date)?;
+    scalar(registry, "+", &[OID_DATE, OID_TIMETZ], OID_TIMESTAMPTZ, true, date_plus_timetz)?;
+    scalar(registry, "+", &[OID_TIMETZ, OID_DATE], OID_TIMESTAMPTZ, true, timetz_plus_date)?;
+    scalar(registry, "+", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_plus_interval)?;
+    scalar(registry, "+", &[OID_INTERVAL, OID_TIME], OID_TIME, true, interval_plus_time)?;
+    scalar(registry, "-", &[OID_TIME, OID_INTERVAL], OID_TIME, true, time_minus_interval)?;
+    scalar(registry, "-", &[OID_TIME, OID_TIME], OID_INTERVAL, true, time_minus_time)?;
+    scalar(registry, "+", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_plus_interval)?;
+    scalar(registry, "+", &[OID_INTERVAL, OID_TIMETZ], OID_TIMETZ, true, interval_plus_timetz)?;
+    scalar(registry, "-", &[OID_TIMETZ, OID_INTERVAL], OID_TIMETZ, true, timetz_minus_interval)?;
+    scalar(registry, "+", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_add)?;
+    scalar(registry, "-", &[OID_INTERVAL, OID_INTERVAL], OID_INTERVAL, true, interval_sub)?;
+    scalar(registry, "*", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_mul)?;
+    scalar(registry, "*", &[OID_FLOAT8, OID_INTERVAL], OID_INTERVAL, true, float_mul_interval)?;
+    scalar(registry, "/", &[OID_INTERVAL, OID_FLOAT8], OID_INTERVAL, true, interval_div)?;
+    scalar(registry, "+", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_plus_interval)?;
+    scalar(registry, "-", &[OID_TIMESTAMPTZ, OID_INTERVAL], OID_TIMESTAMPTZ, true, timestamptz_minus_interval)?;
+    scalar(registry, "-", &[OID_TIMESTAMPTZ, OID_TIMESTAMPTZ], OID_INTERVAL, true, timestamptz_minus_timestamptz)?;
+
+    scalar(registry, "timezone", &[OID_TEXT, OID_TIMETZ], OID_TIMETZ, true, timezone_text_timetz)?;
+    scalar(registry, "timezone", &[OID_TIMETZ], OID_TIMETZ, true, timezone_timetz_utc)?;
+    scalar(registry, "timezone", &[OID_TEXT, OID_TIMESTAMPTZ], OID_TIMESTAMP, true, timezone_text_timestamptz)?;
+    scalar(registry, "timezone", &[OID_TEXT, OID_TIMESTAMP], OID_TIMESTAMPTZ, true, timezone_text_timestamp)?;
     Ok(())
 }
 
@@ -370,8 +446,12 @@ fn date_part(args: &[Datum]) -> Result<Datum, FuncError> {
     match value {
         Datum::Date(date) => date_field(&field, *date, value),
         Datum::Timestamp(timestamp) => timestamp_field(&field, *timestamp, value),
-        Datum::TimestampTz(timestamp) => timestamp_field(&field, timestamp.as_timestamp(), value),
+        Datum::TimestampTz(timestamp) => match field.as_str() {
+            "timezone" | "timezone_hour" | "timezone_minute" => Ok(numeric_int(0)),
+            _ => timestamp_field(&field, timestamp.as_timestamp(), value),
+        },
         Datum::Time(time) => time_field(&field, *time, value),
+        Datum::TimeTz(time) => timetz_field(&field, *time, value),
         Datum::Interval(interval) => interval_field(&field, interval, value),
         other => Err(wrong_type("date/time value", Some(other))),
     }
@@ -442,6 +522,16 @@ fn iso_year_week(date: Date) -> (i32, i64) {
 
 /// Extracts a field from a date.
 fn date_field(field: &str, date: Date, value: &Datum) -> Result<Datum, FuncError> {
+    if !date.is_finite() {
+        if field == "epoch" {
+            return Ok(Datum::Numeric(if date.days() == i32::MAX {
+                Numeric::infinity()
+            } else {
+                Numeric::neg_infinity()
+            }));
+        }
+        return Err(unknown_unit(field, value));
+    }
     let (year, month, day) = date.to_ymd();
     match field {
         "year" => Ok(numeric_int(i64::from(year))),
@@ -465,6 +555,19 @@ fn date_field(field: &str, date: Date, value: &Datum) -> Result<Datum, FuncError
 
 /// Extracts a field from a timestamp.
 fn timestamp_field(field: &str, timestamp: Timestamp, value: &Datum) -> Result<Datum, FuncError> {
+    if !timestamp.is_finite() {
+        if field == "epoch" {
+            return Ok(Datum::Numeric(if timestamp.micros() == i64::MAX {
+                Numeric::infinity()
+            } else {
+                Numeric::neg_infinity()
+            }));
+        }
+        if field == "timezone" || field == "timezone_hour" || field == "timezone_minute" {
+            return Err(unknown_unit(field, value));
+        }
+        return Err(unknown_unit(field, value));
+    }
     let date = timestamp.date();
     let time = timestamp.time();
     match field {
@@ -509,6 +612,23 @@ fn time_field(field: &str, time: Time, value: &Datum) -> Result<Datum, FuncError
     }
 }
 
+/// Extracts a field from a time with time zone.
+fn timetz_field(field: &str, time: TimeTz, value: &Datum) -> Result<Datum, FuncError> {
+    let (hour, minute, second, micro) = time.time().hms_micro();
+    match field {
+        "hour" => Ok(numeric_int(i64::from(hour))),
+        "minute" => Ok(numeric_int(i64::from(minute))),
+        "second" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 6),
+        "millisecond" => numeric_scaled(i128::from(second) * 1_000 + i128::from(micro) / 1_000, 3),
+        "microsecond" => numeric_scaled(i128::from(second) * 1_000_000 + i128::from(micro), 0),
+        "epoch" => numeric_scaled(i128::from(time.utc_micros()), 6),
+        "timezone" => Ok(numeric_int(i64::from(time.offset_seconds()))),
+        "timezone_hour" => Ok(numeric_int(i64::from(time.offset_seconds() / 3600))),
+        "timezone_minute" => Ok(numeric_int(i64::from((time.offset_seconds() / 60) % 60))),
+        _ => Err(unknown_unit(field, value)),
+    }
+}
+
 /// Extracts a field from an interval.
 fn interval_field(field: &str, interval: &Interval, value: &Datum) -> Result<Datum, FuncError> {
     let micros = interval.micros;
@@ -527,7 +647,10 @@ fn interval_field(field: &str, interval: &Interval, value: &Datum) -> Result<Dat
                     + i128::from(micros);
             numeric_scaled(seconds, 6)
         }
-        "quarter" => Ok(numeric_int(i64::from((interval.months % 12) / 3 + 1))),
+        "quarter" => Ok(numeric_int(i64::from(interval.months / 3 + 1))),
+        "century" => Ok(numeric_int(i64::from(interval.months / 1200))),
+        "decade" => Ok(numeric_int(i64::from(interval.months / 120))),
+        "millennium" => Ok(numeric_int(i64::from(interval.months / 12_000))),
         _ => Err(unknown_unit(field, value)),
     }
 }
@@ -649,51 +772,36 @@ fn timestamp_shift(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
         Some(Datum::Interval(value)) => *value,
         other => return Err(wrong_type("interval", other)),
     };
-    Ok(Datum::Timestamp(add_interval(timestamp, interval, sign)?))
+    let interval = scale_interval(interval, sign)?;
+    Ok(Datum::Timestamp(
+        timestamp
+            .add_interval(interval)
+            .map_err(|error| match error {
+                rusty_types::TypeError::OutOfRange(_) => {
+                    FuncError::InvalidArgument("timestamp out of range".into())
+                }
+                _ => FuncError::Overflow,
+            })?,
+    ))
 }
 
-/// Adds `interval * sign` to a timestamp: months first (with day clamping),
-/// then days and microseconds.
-fn add_interval(
-    timestamp: Timestamp,
-    interval: Interval,
-    sign: i64,
-) -> Result<Timestamp, FuncError> {
-    let months = i64::from(interval.months)
-        .checked_mul(sign)
-        .ok_or(FuncError::Overflow)?;
-    let days = i64::from(interval.days)
-        .checked_mul(sign)
-        .ok_or(FuncError::Overflow)?;
-    let micros = interval
-        .micros
-        .checked_mul(sign)
-        .ok_or(FuncError::Overflow)?;
-
-    let (year, month, day) = timestamp.date().to_ymd();
-    let total_months = i64::from(year)
-        .checked_mul(12)
-        .and_then(|value| value.checked_add(i64::from(month) - 1))
-        .and_then(|value| value.checked_add(months))
-        .ok_or(FuncError::Overflow)?;
-    let new_year = i32::try_from(total_months.div_euclid(12)).map_err(|_| FuncError::Overflow)?;
-    let new_month =
-        u32::try_from(total_months.rem_euclid(12) + 1).map_err(|_| FuncError::Overflow)?;
-    let new_day = day.min(days_in_month(new_year, new_month));
-    let date = Date::from_ymd(new_year, new_month, new_day)
-        .map_err(|_| FuncError::InvalidArgument("timestamp out of range".into()))?;
-
-    let base =
-        Timestamp::from_date_time(date, timestamp.time()).map_err(|_| FuncError::Overflow)?;
-    let shifted = base
-        .micros()
-        .checked_add(
-            days.checked_mul(MICROS_PER_DAY)
+/// Multiplies an interval's fields by an integer sign.
+fn scale_interval(interval: Interval, sign: i64) -> Result<Interval, FuncError> {
+    Ok(Interval::new(
+        i32::try_from(
+            i64::from(interval.months)
+                .checked_mul(sign)
                 .ok_or(FuncError::Overflow)?,
         )
-        .and_then(|value| value.checked_add(micros))
-        .ok_or(FuncError::Overflow)?;
-    Ok(Timestamp::from_micros(shifted))
+        .map_err(|_| FuncError::Overflow)?,
+        i32::try_from(
+            i64::from(interval.days)
+                .checked_mul(sign)
+                .ok_or(FuncError::Overflow)?,
+        )
+        .map_err(|_| FuncError::Overflow)?,
+        interval.micros.checked_mul(sign).ok_or(FuncError::Overflow)?,
+    ))
 }
 
 /// `timestamp - timestamp`, as an interval with days and time.
@@ -1024,4 +1132,459 @@ fn justify_days(args: &[Datum]) -> Result<Datum, FuncError> {
 fn justify_interval(args: &[Datum]) -> Result<Datum, FuncError> {
     let justified = justify_hours(args)?;
     justify_days(&[justified])
+}
+
+/// Extracts a `timetz` argument.
+fn timetz_arg(args: &[Datum], index: usize) -> Result<TimeTz, FuncError> {
+    match args.get(index) {
+        Some(Datum::TimeTz(value)) => Ok(*value),
+        other => Err(wrong_type("time with time zone", other)),
+    }
+}
+
+/// Extracts a `time` argument.
+fn time_arg(args: &[Datum], index: usize) -> Result<Time, FuncError> {
+    match args.get(index) {
+        Some(Datum::Time(value)) => Ok(*value),
+        other => Err(wrong_type("time", other)),
+    }
+}
+
+/// Extracts a `date` argument.
+fn date_arg(args: &[Datum], index: usize) -> Result<Date, FuncError> {
+    match args.get(index) {
+        Some(Datum::Date(value)) => Ok(*value),
+        other => Err(wrong_type("date", other)),
+    }
+}
+
+/// `time(timetz)`.
+fn time_from_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Time(timetz_arg(args, 0)?.time()))
+}
+
+/// `timetz(time)`.
+fn timetz_from_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    TimeTz::from_time(time_arg(args, 0)?, 0)
+        .map(Datum::TimeTz)
+        .map_err(timetz_error)
+}
+
+/// `timetz(timestamp)`.
+fn timetz_from_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamp_arg(args, 0)?;
+    TimeTz::from_time(timestamp.time(), 0)
+        .map(Datum::TimeTz)
+        .map_err(timetz_error)
+}
+
+/// `timetz(timestamptz)`.
+fn timetz_from_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.get(0) {
+        Some(Datum::TimestampTz(value)) => TimeTz::from_time(value.as_timestamp().time(), 0)
+            .map(Datum::TimeTz)
+            .map_err(timetz_error),
+        other => Err(wrong_type("timestamp with time zone", other)),
+    }
+}
+
+/// Maps a `TimeTz` construction error.
+fn timetz_error(error: rusty_types::TypeError) -> FuncError {
+    match error {
+        rusty_types::TypeError::TimeZoneOutOfRange(message) => {
+            FuncError::TimeZoneOutOfRange(format!("time zone displacement out of range: \"{message}\""))
+        }
+        _ => FuncError::InvalidArgument(error.to_string()),
+    }
+}
+
+/// `time + interval`.
+fn time_plus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Time(
+        time_arg(args, 0)?.add_interval(interval_arg(args, 1)?),
+    ))
+}
+
+/// `time - interval`.
+fn time_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Time(
+        time_arg(args, 0)?.sub_interval(interval_arg(args, 1)?),
+    ))
+}
+
+/// `interval + time`.
+fn interval_plus_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Time(
+        time_arg(args, 1)?.add_interval(interval_arg(args, 0)?),
+    ))
+}
+
+/// `time - time`.
+fn time_minus_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Interval(
+        time_arg(args, 0)?.difference(time_arg(args, 1)?),
+    ))
+}
+
+/// `timetz + interval`.
+fn timetz_plus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::TimeTz(
+        timetz_arg(args, 0)?.add_interval(interval_arg(args, 1)?),
+    ))
+}
+
+/// `timetz - interval`.
+fn timetz_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::TimeTz(
+        timetz_arg(args, 0)?.sub_interval(interval_arg(args, 1)?),
+    ))
+}
+
+/// `interval + timetz`.
+fn interval_plus_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::TimeTz(
+        timetz_arg(args, 1)?.add_interval(interval_arg(args, 0)?),
+    ))
+}
+
+/// `interval + interval`.
+fn interval_add(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = interval_arg(args, 0)?;
+    let right = interval_arg(args, 1)?;
+    if !left.is_finite() || !right.is_finite() {
+        if !left.is_finite() && !right.is_finite() {
+            if left.is_positive_infinity() == right.is_positive_infinity() {
+                return Ok(Datum::Interval(left));
+            }
+            return Err(FuncError::InvalidArgument(
+                "interval out of range".into(),
+            ));
+        }
+        let infinite = if left.is_finite() { right } else { left };
+        let finite = if left.is_finite() { left } else { right };
+        let positive = if infinite.is_positive_infinity() {
+            finite.days >= 0 && finite.months >= 0 && finite.micros >= 0
+        } else {
+            finite.days <= 0 && finite.months <= 0 && finite.micros <= 0
+        };
+        return Ok(Datum::Interval(if positive {
+            if infinite.is_positive_infinity() {
+                Interval::INFINITY
+            } else {
+                Interval::NEG_INFINITY
+            }
+        } else if infinite.is_positive_infinity() {
+            Interval::NEG_INFINITY
+        } else {
+            Interval::INFINITY
+        }));
+    }
+    let months = left
+        .months
+        .checked_add(right.months)
+        .ok_or(FuncError::Overflow)?;
+    let days = left
+        .days
+        .checked_add(right.days)
+        .ok_or(FuncError::Overflow)?;
+    let micros = left
+        .micros
+        .checked_add(right.micros)
+        .ok_or(FuncError::Overflow)?;
+    Ok(Datum::Interval(Interval::new(months, days, micros)))
+}
+
+/// `interval - interval`.
+fn interval_sub(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = interval_arg(args, 0)?;
+    let right = interval_arg(args, 1)?;
+    let negated = interval_neg_value(right)?;
+    interval_add(&[Datum::Interval(left), Datum::Interval(negated)])
+}
+
+/// Negates an interval.
+fn interval_neg_value(interval: Interval) -> Result<Interval, FuncError> {
+    if !interval.is_finite() {
+        return Ok(if interval.is_positive_infinity() {
+            Interval::NEG_INFINITY
+        } else {
+            Interval::INFINITY
+        });
+    }
+    Ok(Interval::new(
+        interval
+            .months
+            .checked_neg()
+            .ok_or(FuncError::Overflow)?,
+        interval.days.checked_neg().ok_or(FuncError::Overflow)?,
+        interval.micros.checked_neg().ok_or(FuncError::Overflow)?,
+    ))
+}
+
+/// `- interval`.
+fn interval_neg(args: &[Datum]) -> Result<Datum, FuncError> {
+    interval_neg_value(interval_arg(args, 0)?).map(Datum::Interval)
+}
+
+/// Scales an interval by a `float8` factor following PostgreSQL's field
+/// normalization (a fractional month becomes 30 days, a fractional day becomes
+/// hours).
+fn scale_interval_float(interval: Interval, factor: f64) -> Result<Interval, FuncError> {
+    if !interval.is_finite() {
+        if factor == 0.0 || factor.is_nan() {
+            return Err(FuncError::InvalidArgument("interval out of range".into()));
+        }
+        if (factor > 0.0) == interval.is_positive_infinity() {
+            return Ok(Interval::INFINITY);
+        }
+        return Ok(Interval::NEG_INFINITY);
+    }
+    if !factor.is_finite() {
+        if interval.is_zero() {
+            return Err(FuncError::InvalidArgument("interval out of range".into()));
+        }
+        return Ok(if factor.is_sign_negative() {
+            Interval::NEG_INFINITY
+        } else {
+            Interval::INFINITY
+        });
+    }
+    let months = f64::from(interval.months) * factor;
+    let whole_months = months.trunc();
+    let fractional_months = months - whole_months;
+    let days = f64::from(interval.days) * factor + fractional_months * 30.0;
+    let whole_days = days.trunc();
+    let fractional_days = days - whole_days;
+    let micros = interval.micros as f64 * factor + fractional_days * MICROS_PER_DAY as f64;
+    if !months.is_finite() || !days.is_finite() || !micros.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    let months = i32::try_from(whole_months as i64).map_err(|_| FuncError::Overflow)?;
+    let days = i32::try_from(whole_days as i64).map_err(|_| FuncError::Overflow)?;
+    let micros = i64::try_from(micros.round() as i128).map_err(|_| FuncError::Overflow)?;
+    Ok(Interval::new(months, days, micros))
+}
+
+/// `interval * float8`.
+fn interval_mul(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = interval_arg(args, 0)?;
+    let factor = float8_arg(args, 1)?;
+    scale_interval_float(interval, factor).map(Datum::Interval)
+}
+
+/// `float8 * interval`.
+fn float_mul_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = float8_arg(args, 0)?;
+    let interval = interval_arg(args, 1)?;
+    scale_interval_float(interval, factor).map(Datum::Interval)
+}
+
+/// `interval / float8`.
+fn interval_div(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = interval_arg(args, 0)?;
+    let divisor = float8_arg(args, 1)?;
+    if divisor == 0.0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    scale_interval_float(interval, 1.0 / divisor).map(Datum::Interval)
+}
+
+/// `date + interval`.
+fn date_plus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    date_interval(args, 1)
+}
+
+/// `date - interval`.
+fn date_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    date_interval(args, -1)
+}
+
+/// Adds a signed interval to a date.
+fn date_interval(args: &[Datum], sign: i64) -> Result<Datum, FuncError> {
+    let date = date_arg(args, 0)?;
+    let interval = scale_interval(interval_arg(args, 1)?, sign)?;
+    let base = Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?;
+    base.add_interval(interval)
+        .map(Datum::Timestamp)
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `date + time`.
+fn date_plus_time(args: &[Datum]) -> Result<Datum, FuncError> {
+    let date = date_arg(args, 0)?;
+    let time = time_arg(args, 1)?;
+    Timestamp::from_date_time(date, time)
+        .map(Datum::Timestamp)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `time + date`.
+fn time_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let time = time_arg(args, 0)?;
+    let date = date_arg(args, 1)?;
+    Timestamp::from_date_time(date, time)
+        .map(Datum::Timestamp)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// Adds a `timetz` to a date, producing a `timestamptz`.
+fn date_timetz_impl(date: Date, time: TimeTz) -> Result<Datum, FuncError> {
+    let base = Timestamp::from_date_time(date, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)?;
+    let delta = time.micros() - i64::from(time.offset_seconds()) * MICROS_PER_SECOND;
+    let micros = base
+        .micros()
+        .checked_add(delta)
+        .ok_or(FuncError::Overflow)?;
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(micros)))
+}
+
+/// `date + timetz`.
+fn date_plus_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
+    date_timetz_impl(date_arg(args, 0)?, timetz_arg(args, 1)?)
+}
+
+/// `timetz + date`.
+fn timetz_plus_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    date_timetz_impl(date_arg(args, 1)?, timetz_arg(args, 0)?)
+}
+
+/// `timestamptz + interval`.
+fn timestamptz_plus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamptz_arg(args, 0)?;
+    let interval = interval_arg(args, 1)?;
+    timestamp
+        .as_timestamp()
+        .add_interval(interval)
+        .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `timestamptz - interval`.
+fn timestamptz_minus_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamptz_arg(args, 0)?;
+    let interval = scale_interval(interval_arg(args, 1)?, -1)?;
+    timestamp
+        .as_timestamp()
+        .add_interval(interval)
+        .map(|value| Datum::TimestampTz(TimestampTz::from_micros(value.micros())))
+        .map_err(|error| match error {
+            rusty_types::TypeError::OutOfRange(_) => {
+                FuncError::InvalidArgument("timestamp out of range".into())
+            }
+            _ => FuncError::Overflow,
+        })
+}
+
+/// `timestamptz - timestamptz`.
+fn timestamptz_minus_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = timestamptz_arg(args, 0)?;
+    let right = timestamptz_arg(args, 1)?;
+    let difference = left
+        .micros()
+        .checked_sub(right.micros())
+        .ok_or(FuncError::Overflow)?;
+    let days = difference.div_euclid(MICROS_PER_DAY);
+    let micros = difference.rem_euclid(MICROS_PER_DAY);
+    let days = i32::try_from(days).map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::Interval(Interval::new(0, days, micros)))
+}
+
+/// Extracts a `timestamptz` argument.
+fn timestamptz_arg(args: &[Datum], index: usize) -> Result<TimestampTz, FuncError> {
+    match args.get(index) {
+        Some(Datum::TimestampTz(value)) => Ok(*value),
+        other => Err(wrong_type("timestamp with time zone", other)),
+    }
+}
+
+/// `isfinite(date|timestamp|timestamptz|interval)`.
+fn isfinite(args: &[Datum]) -> Result<Datum, FuncError> {
+    let finite = match args.first() {
+        Some(Datum::Date(value)) => value.is_finite(),
+        Some(Datum::Timestamp(value)) => value.is_finite(),
+        Some(Datum::TimestampTz(value)) => value.is_finite(),
+        Some(Datum::Interval(value)) => value.is_finite(),
+        other => return Err(wrong_type("date/time value", other)),
+    };
+    Ok(Datum::Bool(finite))
+}
+
+/// Returns the current Unix epoch seconds.
+fn current_epoch_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolves a time zone name from the embedded database.
+fn resolve_timezone(name: &str) -> Result<rusty_types::timezone::TimeZone, FuncError> {
+    let mut database = TimeZoneDatabase::embedded();
+    database.resolve(name).map_err(|error| {
+        FuncError::InvalidArgument(format!("time zone \"{name}\" not recognized: {error}"))
+    })
+}
+
+/// `timezone(text, timetz)`: converts the timetz to the named zone.
+fn timezone_text_timetz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let name = text_arg(args, 0)?;
+    let value = timetz_arg(args, 1)?;
+    let zone = resolve_timezone(name)?;
+    let offset = zone.utc_offset_at(current_epoch_seconds());
+    let utc_micros = value.time().micros() - i64::from(value.offset_seconds()) * MICROS_PER_SECOND;
+    let local_micros = (utc_micros + i64::from(offset) * MICROS_PER_SECOND)
+        .rem_euclid(MICROS_PER_DAY);
+    let time = Time::from_micros(local_micros).map_err(timetz_error)?;
+    TimeTz::from_time(time, offset)
+        .map(Datum::TimeTz)
+        .map_err(timetz_error)
+}
+
+/// `timezone(timetz)`: converts the timetz to the session zone (UTC).
+fn timezone_timetz_utc(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = timetz_arg(args, 0)?;
+    let utc_micros = (value.time().micros()
+        - i64::from(value.offset_seconds()) * MICROS_PER_SECOND)
+        .rem_euclid(MICROS_PER_DAY);
+    let time = Time::from_micros(utc_micros).map_err(timetz_error)?;
+    TimeTz::from_time(time, 0)
+        .map(Datum::TimeTz)
+        .map_err(timetz_error)
+}
+
+/// `timezone(text, timestamptz)`: renders the instant as local time in the
+/// named zone.
+fn timezone_text_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let name = text_arg(args, 0)?;
+    let value = timestamptz_arg(args, 1)?;
+    if !value.is_finite() {
+        return Ok(Datum::Timestamp(value.as_timestamp()));
+    }
+    let zone = resolve_timezone(name)?;
+    let local = value.at_time_zone(&zone);
+    Ok(Datum::Timestamp(local))
+}
+
+/// `timezone(text, timestamp)`: interprets the local time in the named zone.
+fn timezone_text_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let name = text_arg(args, 0)?;
+    let timestamp = timestamp_arg(args, 1)?;
+    if !timestamp.is_finite() {
+        return Ok(Datum::TimestampTz(TimestampTz::from_micros(timestamp.micros())));
+    }
+    let zone = resolve_timezone(name)?;
+    timestamp
+        .at_time_zone(&zone)
+        .map(Datum::TimestampTz)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }

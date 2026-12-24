@@ -28,12 +28,12 @@
 use rusty_mvcc::{CommandId, HeapTupleHeader, InfoMask, TransactionId};
 use rusty_storage::crc32c;
 use rusty_types::Datum;
-use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
     OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
 };
 
 use crate::error::HeapError;
@@ -232,6 +232,12 @@ fn encode_datum(datum: &Datum) -> Result<(u32, Vec<u8>), HeapError> {
         Datum::Bytea(value) => Ok((OID_BYTEA, value.clone())),
         Datum::Date(value) => Ok((OID_DATE, value.days().to_le_bytes().to_vec())),
         Datum::Time(value) => Ok((OID_TIME, value.micros().to_le_bytes().to_vec())),
+        Datum::TimeTz(value) => {
+            let mut payload = Vec::with_capacity(12);
+            payload.extend_from_slice(&value.micros().to_le_bytes());
+            payload.extend_from_slice(&value.offset_seconds().to_le_bytes());
+            Ok((OID_TIMETZ, payload))
+        }
         Datum::Timestamp(value) => Ok((OID_TIMESTAMP, value.micros().to_le_bytes().to_vec())),
         Datum::TimestampTz(value) => Ok((OID_TIMESTAMPTZ, value.micros().to_le_bytes().to_vec())),
         Datum::Interval(value) => {
@@ -324,6 +330,12 @@ fn decode_datum(type_oid: u32, payload: &[u8]) -> Result<Datum, HeapError> {
             Time::from_micros(read_i64(payload, 0)?)
                 .map(Datum::Time)
                 .map_err(|err| corrupt(format!("invalid time: {err}")))
+        }
+        OID_TIMETZ => {
+            expect(12)?;
+            TimeTz::from_micros(read_i64(payload, 0)?, read_i32(payload, 8)?)
+                .map(Datum::TimeTz)
+                .map_err(|err| corrupt(format!("invalid timetz: {err}")))
         }
         OID_TIMESTAMP => {
             expect(8)?;

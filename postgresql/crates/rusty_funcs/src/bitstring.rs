@@ -1,0 +1,405 @@
+//! Bit-string (`bit` and `varbit`) functions and operators.
+
+use rusty_types::bitstring::BitString;
+use rusty_types::datum::Datum;
+use rusty_types::oid::{OID_BIT, OID_BOOL, OID_INT4, OID_INT8, OID_VARBIT};
+
+use crate::error::FuncError;
+use crate::registry::{Registry, scalar};
+
+/// Registers bit-string functions and operators.
+pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    macro_rules! register_family {
+        ($oid:expr) => {{
+            scalar(registry, "bit_length", &[$oid], OID_INT4, true, bit_length)?;
+            scalar(registry, "length", &[$oid], OID_INT4, true, bit_length)?;
+            scalar(registry, "octet_length", &[$oid], OID_INT4, true, octet_length)?;
+            scalar(registry, "bit_count", &[$oid], OID_INT8, true, bit_count)?;
+            scalar(registry, "get_bit", &[$oid, OID_INT4], OID_INT4, true, get_bit)?;
+            scalar(
+                registry,
+                "set_bit",
+                &[$oid, OID_INT4, OID_INT4],
+                $oid,
+                true,
+                set_bit,
+            )?;
+            scalar(registry, "substring", &[$oid, OID_INT4], $oid, true, substring)?;
+            scalar(
+                registry,
+                "substring",
+                &[$oid, OID_INT4, OID_INT4],
+                $oid,
+                true,
+                substring_length,
+            )?;
+            scalar(registry, "substr", &[$oid, OID_INT4], $oid, true, substring)?;
+            scalar(
+                registry,
+                "substr",
+                &[$oid, OID_INT4, OID_INT4],
+                $oid,
+                true,
+                substring_length,
+            )?;
+            scalar(registry, "position", &[$oid, $oid], OID_INT4, true, position)?;
+            scalar(
+                registry,
+                "overlay",
+                &[$oid, $oid, OID_INT4],
+                $oid,
+                true,
+                overlay,
+            )?;
+            scalar(
+                registry,
+                "overlay",
+                &[$oid, $oid, OID_INT4, OID_INT4],
+                $oid,
+                true,
+                overlay_length,
+            )?;
+            scalar(registry, "&", &[$oid, $oid], $oid, true, bitand)?;
+            scalar(registry, "|", &[$oid, $oid], $oid, true, bitor)?;
+            scalar(registry, "#", &[$oid, $oid], $oid, true, bitxor)?;
+            scalar(registry, "~", &[$oid], $oid, true, bitnot)?;
+            scalar(registry, "<<", &[$oid, OID_INT4], $oid, true, shift_left)?;
+            scalar(registry, ">>", &[$oid, OID_INT4], $oid, true, shift_right)?;
+            scalar(registry, "||", &[$oid, $oid], OID_VARBIT, true, concat)?;
+            for (symbol, function) in [
+                ("=", bit_eq as fn(&[Datum]) -> Result<Datum, FuncError>),
+                ("<>", bit_ne),
+                ("<", bit_lt),
+                ("<=", bit_le),
+                (">", bit_gt),
+                (">=", bit_ge),
+            ] {
+                scalar(
+                    registry,
+                    symbol,
+                    &[$oid, $oid],
+                    OID_BOOL,
+                    true,
+                    function,
+                )?;
+            }
+        }};
+    }
+    register_family!(OID_BIT);
+    register_family!(OID_VARBIT);
+
+    // Public named entry points.
+    for (name, function) in [
+        ("bitand", bitand as fn(&[Datum]) -> Result<Datum, FuncError>),
+        ("bitor", bitor),
+        ("bitxor", bitxor),
+    ] {
+        scalar(registry, name, &[OID_BIT, OID_BIT], OID_BIT, true, function)?;
+        scalar(
+            registry,
+            name,
+            &[OID_VARBIT, OID_VARBIT],
+            OID_VARBIT,
+            true,
+            function,
+        )?;
+    }
+    scalar(registry, "bitnot", &[OID_BIT], OID_BIT, true, bitnot)?;
+    scalar(
+        registry,
+        "bitnot",
+        &[OID_VARBIT],
+        OID_VARBIT,
+        true,
+        bitnot,
+    )?;
+    scalar(
+        registry,
+        "bitshiftleft",
+        &[OID_BIT, OID_INT4],
+        OID_BIT,
+        true,
+        shift_left,
+    )?;
+    scalar(
+        registry,
+        "bitshiftleft",
+        &[OID_VARBIT, OID_INT4],
+        OID_VARBIT,
+        true,
+        shift_left,
+    )?;
+    scalar(
+        registry,
+        "bitshiftright",
+        &[OID_BIT, OID_INT4],
+        OID_BIT,
+        true,
+        shift_right,
+    )?;
+    scalar(
+        registry,
+        "bitshiftright",
+        &[OID_VARBIT, OID_INT4],
+        OID_VARBIT,
+        true,
+        shift_right,
+    )?;
+    scalar(
+        registry,
+        "bitcat",
+        &[OID_VARBIT, OID_VARBIT],
+        OID_VARBIT,
+        true,
+        concat,
+    )?;
+    scalar(registry, "int4", &[OID_BIT], OID_INT4, true, int4)?;
+    scalar(registry, "int8", &[OID_BIT], OID_INT8, true, int8)?;
+    Ok(())
+}
+
+/// Extracts a bit string argument.
+fn bits_arg(args: &[Datum], index: usize) -> Result<BitString, FuncError> {
+    match args.get(index) {
+        Some(Datum::Bit(value)) | Some(Datum::VarBit(value)) => Ok(value.clone()),
+        other => Err(wrong_type("bit", other)),
+    }
+}
+
+/// Extracts an integer argument.
+fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) => Ok(*value),
+        other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Builds an error for an argument of an unexpected type.
+fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
+    match actual {
+        Some(value) => {
+            FuncError::InvalidArgument(format!("expected {expected}, got {}", value.type_name()))
+        }
+        None => FuncError::InvalidArgument(format!("missing {expected} argument")),
+    }
+}
+
+/// Rebuilds a bit-string result with the same variant as `template`.
+fn same_variant(template: &Datum, value: BitString) -> Datum {
+    match template {
+        Datum::VarBit(_) => Datum::VarBit(value),
+        _ => Datum::Bit(value),
+    }
+}
+
+/// `bit_length(bit)` and `length(bit)`.
+fn bit_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    i32::try_from(bits_arg(args, 0)?.length())
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `octet_length(bit)`.
+fn octet_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    let length = bits_arg(args, 0)?.length().div_ceil(8);
+    i32::try_from(length)
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `bit_count(bit)`.
+fn bit_count(args: &[Datum]) -> Result<Datum, FuncError> {
+    i64::try_from(bits_arg(args, 0)?.bit_count())
+        .map(Datum::Int8)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// `get_bit(bit, integer)`.
+fn get_bit(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let index = int_arg(args, 1)?;
+    match bits.get_bit(index) {
+        Ok(value) => Ok(Datum::Int4(i32::from(value))),
+        Err(_) => Err(FuncError::InvalidArgument(format!(
+            "bit index {index} out of valid range (0..{})",
+            bits.length().saturating_sub(1)
+        ))),
+    }
+}
+
+/// `set_bit(bit, integer, integer)`.
+fn set_bit(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut bits = bits_arg(args, 0)?;
+    let index = int_arg(args, 1)?;
+    let value = int_arg(args, 2)? != 0;
+    if bits.set_bit(index, value).is_err() {
+        return Err(FuncError::InvalidArgument(format!(
+            "bit index {index} out of valid range (0..{})",
+            bits.length().saturating_sub(1)
+        )));
+    }
+    Ok(same_variant(&args[0], bits))
+}
+
+/// `substring(bit, integer)`.
+fn substring(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let start = int_arg(args, 1)?;
+    Ok(same_variant(&args[0], bits.substring(start, None)))
+}
+
+/// `substring(bit, integer, integer)`.
+fn substring_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let start = int_arg(args, 1)?;
+    let length = int_arg(args, 2)?;
+    if length < 0 {
+        return Err(FuncError::InvalidArgument(
+            "negative substring length not allowed".into(),
+        ));
+    }
+    Ok(same_variant(&args[0], bits.substring(start, Some(length))))
+}
+
+/// `position(bit IN bit)`.
+fn position(args: &[Datum]) -> Result<Datum, FuncError> {
+    let needle = bits_arg(args, 0)?;
+    let haystack = bits_arg(args, 1)?;
+    i32::try_from(haystack.position(&needle))
+        .map(Datum::Int4)
+        .map_err(|_| FuncError::Overflow)
+}
+
+/// Replaces a span of a bit string.
+fn overlay_impl(args: &[Datum], length: Option<i32>) -> Result<Datum, FuncError> {
+    let source = bits_arg(args, 0)?;
+    let replacement = bits_arg(args, 1)?;
+    let start = int_arg(args, 2)?;
+    if start < 1 {
+        return Err(FuncError::InvalidArgument(
+            "overlay position must be at least 1".into(),
+        ));
+    }
+    let source_text = source.to_string();
+    let replacement_text = replacement.to_string();
+    let start_index = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    let source_chars: Vec<char> = source_text.chars().collect();
+    let replace_len = match length {
+        Some(length) if length < 0 => {
+            return Err(FuncError::InvalidArgument(
+                "negative substring length not allowed".into(),
+            ));
+        }
+        Some(length) => length as usize,
+        None => replacement_text.chars().count(),
+    };
+    let prefix_len = start_index.min(source_chars.len());
+    let replace_end = prefix_len.saturating_add(replace_len).min(source_chars.len());
+    let mut result = String::new();
+    result.extend(&source_chars[..prefix_len]);
+    result.push_str(&replacement_text);
+    result.extend(&source_chars[replace_end..]);
+    let bits = BitString::parse(&result).map_err(|_| {
+        FuncError::InvalidArgument("invalid bit string result from overlay".into())
+    })?;
+    Ok(same_variant(&args[0], bits))
+}
+
+/// `overlay(bit, bit, integer)`.
+fn overlay(args: &[Datum]) -> Result<Datum, FuncError> {
+    overlay_impl(args, None)
+}
+
+/// `overlay(bit, bit, integer, integer)`.
+fn overlay_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    overlay_impl(args, Some(int_arg(args, 3)?))
+}
+
+/// `bit & bit`.
+fn bitand(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bits_arg(args, 0)?;
+    let right = bits_arg(args, 1)?;
+    left.and(&right)
+        .map(|value| same_variant(&args[0], value))
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// `bit | bit`.
+fn bitor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bits_arg(args, 0)?;
+    let right = bits_arg(args, 1)?;
+    left.or(&right)
+        .map(|value| same_variant(&args[0], value))
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// `bit # bit`.
+fn bitxor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bits_arg(args, 0)?;
+    let right = bits_arg(args, 1)?;
+    left.xor(&right)
+        .map(|value| same_variant(&args[0], value))
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// `~ bit`.
+fn bitnot(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    Ok(same_variant(&args[0], bits.not()))
+}
+
+/// `bit << integer`.
+fn shift_left(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let count = int_arg(args, 1)?;
+    Ok(same_variant(&args[0], bits.shift_left(count)))
+}
+
+/// `bit >> integer`.
+fn shift_right(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bits = bits_arg(args, 0)?;
+    let count = int_arg(args, 1)?;
+    Ok(same_variant(&args[0], bits.shift_right(count)))
+}
+
+/// `bit || bit`: concatenation returns `varbit`.
+fn concat(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = bits_arg(args, 0)?;
+    let right = bits_arg(args, 1)?;
+    Ok(Datum::VarBit(left.concat(&right)))
+}
+
+/// Macro for bit-string comparison operators.
+macro_rules! bit_compare {
+    ($name:ident, $predicate:expr) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = bits_arg(args, 0)?;
+            let right = bits_arg(args, 1)?;
+            let predicate: fn(std::cmp::Ordering) -> bool = $predicate;
+            Ok(Datum::Bool(predicate(left.cmp(&right))))
+        }
+    };
+}
+
+bit_compare!(bit_eq, std::cmp::Ordering::is_eq);
+bit_compare!(bit_ne, std::cmp::Ordering::is_ne);
+bit_compare!(bit_lt, std::cmp::Ordering::is_lt);
+bit_compare!(bit_le, std::cmp::Ordering::is_le);
+bit_compare!(bit_gt, std::cmp::Ordering::is_gt);
+bit_compare!(bit_ge, std::cmp::Ordering::is_ge);
+
+/// `int4(bit)`.
+fn int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    bits_arg(args, 0)?
+        .to_i32()
+        .map(Datum::Int4)
+        .ok_or(FuncError::Overflow)
+}
+
+/// `int8(bit)`.
+fn int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    bits_arg(args, 0)?
+        .to_i64()
+        .map(Datum::Int8)
+        .ok_or(FuncError::Overflow)
+}

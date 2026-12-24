@@ -109,6 +109,9 @@ pub const OID_DATE: u32 = 1082;
 /// `time` (`time without time zone`).
 pub const OID_TIME: u32 = 1083;
 
+/// `timetz` (`time with time zone`).
+pub const OID_TIMETZ: u32 = 1266;
+
 /// `timestamp` (`timestamp without time zone`).
 pub const OID_TIMESTAMP: u32 = 1114;
 
@@ -255,6 +258,9 @@ pub const OID_DATE_ARRAY: u32 = 1182;
 
 /// `time[]`.
 pub const OID_TIME_ARRAY: u32 = 1183;
+
+/// `timetz[]`.
+pub const OID_TIMETZ_ARRAY: u32 = 1270;
 
 /// `timestamptz[]`.
 pub const OID_TIMESTAMPTZ_ARRAY: u32 = 1185;

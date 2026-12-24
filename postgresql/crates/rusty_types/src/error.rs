@@ -17,6 +17,8 @@ pub enum TypeError {
     Scale(String),
     /// Division by zero.
     DivisionByZero,
+    /// A time-zone displacement was outside the supported range.
+    TimeZoneOutOfRange(String),
 }
 
 impl fmt::Display for TypeError {
@@ -27,6 +29,9 @@ impl fmt::Display for TypeError {
             Self::OutOfRange(message) => write!(f, "value out of range: {message}"),
             Self::Scale(message) => write!(f, "numeric scale is out of range: {message}"),
             Self::DivisionByZero => f.write_str("division by zero"),
+            Self::TimeZoneOutOfRange(message) => {
+                write!(f, "time zone displacement out of range: {message}")
+            }
         }
     }
 }

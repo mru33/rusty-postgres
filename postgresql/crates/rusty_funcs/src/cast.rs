@@ -2,16 +2,18 @@
 
 use rusty_types::TypeError;
 use rusty_types::catalog::{PgLsn, Xid8};
-use rusty_types::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use rusty_types::bitstring::BitString;
+use rusty_types::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::money::Money;
-use rusty_types::network::{Cidr, Inet, MacAddr};
+use rusty_types::network::{Cidr, Inet, MacAddr, MacAddr8};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4,
-    OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC,
-    OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY,
-    OID_TSVECTOR, OID_UUID, OID_XID8, OID_XML,
+    OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
+    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MACADDR8, OID_MONEY,
+    OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XID8,
+    OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -63,6 +65,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_FLOAT8 => to_float8(value),
         OID_DATE => to_date(value),
         OID_TIME => to_time(value),
+        OID_TIMETZ => to_timetz(value),
         OID_TIMESTAMP => to_timestamp(value),
         OID_TIMESTAMPTZ => to_timestamptz(value),
         OID_INTERVAL => to_interval(value),
@@ -75,6 +78,8 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_INET => to_inet(value),
         OID_CIDR => to_cidr(value),
         OID_MACADDR => to_macaddr(value),
+        OID_MACADDR8 => to_macaddr8(value),
+        OID_BIT | OID_VARBIT => to_bit(value, target_oid),
         OID_MONEY => to_money(value),
         OID_TSVECTOR => to_tsvector(value),
         OID_TSQUERY => to_tsquery(value),
@@ -201,6 +206,10 @@ fn to_integer(value: &Datum, target: u32, min: i128, max: i128) -> Result<Datum,
         Datum::Numeric(value) => round_numeric(value)?,
         Datum::Money(value) => round_numeric(&value.to_numeric())?,
         Datum::Bool(value) => i128::from(*value),
+        Datum::Bit(bits) | Datum::VarBit(bits) => bits
+            .to_i64()
+            .map(i128::from)
+            .ok_or_else(|| FuncError::InvalidArgument("bit string too long".into()))?,
         Datum::Text(text) => parse_integer_text(text, target)?,
         other => return Err(undefined_cast(other, target)),
     };
@@ -370,6 +379,7 @@ fn to_date(value: &Datum) -> Result<Datum, FuncError> {
 fn to_time(value: &Datum) -> Result<Datum, FuncError> {
     let time = match value {
         Datum::Time(time) => *time,
+        Datum::TimeTz(time) => time.time(),
         Datum::Timestamp(timestamp) => timestamp.time(),
         Datum::TimestampTz(timestamp) => timestamp.as_timestamp().time(),
         Datum::Text(text) => text
@@ -378,6 +388,36 @@ fn to_time(value: &Datum) -> Result<Datum, FuncError> {
         other => return Err(undefined_cast(other, OID_TIME)),
     };
     Ok(Datum::Time(time))
+}
+
+/// Converts a value to `timetz`.
+fn to_timetz(value: &Datum) -> Result<Datum, FuncError> {
+    let timetz = match value {
+        Datum::TimeTz(timetz) => *timetz,
+        Datum::Time(time) => TimeTz::from_time(*time, 0).map_err(map_timetz_error)?,
+        Datum::Timestamp(timestamp) => TimeTz::from_time(timestamp.time(), 0)
+            .map_err(map_timetz_error)?,
+        Datum::TimestampTz(timestamp) => TimeTz::from_time(timestamp.as_timestamp().time(), 0)
+            .map_err(map_timetz_error)?,
+        Datum::Text(text) => text
+            .parse::<TimeTz>()
+            .map_err(|error| map_type_error(error, "time with time zone", text))?,
+        other => return Err(undefined_cast(other, OID_TIMETZ)),
+    };
+    Ok(Datum::TimeTz(timetz))
+}
+
+/// Maps a `TimeTz` construction error.
+fn map_timetz_error(error: TypeError) -> FuncError {
+    match error {
+        TypeError::TimeZoneOutOfRange(message) => FuncError::TimeZoneOutOfRange(format!(
+            "time zone displacement out of range: \"{message}\""
+        )),
+        TypeError::OutOfRange(message) => FuncError::DateTimeFieldOutOfRange(format!(
+            "date/time field value out of range: \"{message}\""
+        )),
+        other => FuncError::InvalidArgument(other.to_string()),
+    }
 }
 
 /// Converts a value to `timestamp`.
@@ -526,6 +566,42 @@ fn to_macaddr(value: &Datum) -> Result<Datum, FuncError> {
     }
 }
 
+/// Converts a value to `macaddr8`.
+fn to_macaddr8(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::MacAddr8(mac) => Ok(Datum::MacAddr8(*mac)),
+        Datum::MacAddr(mac) => Ok(Datum::MacAddr8(MacAddr8::from_macaddr(*mac))),
+        Datum::Text(text) => text
+            .parse::<MacAddr8>()
+            .map(Datum::MacAddr8)
+            .map_err(|_| invalid_text("macaddr8", text)),
+        other => Err(undefined_cast(other, OID_MACADDR8)),
+    }
+}
+
+/// Converts a value to `bit` or `varbit`.
+fn to_bit(value: &Datum, target: u32) -> Result<Datum, FuncError> {
+    let bits = match value {
+        Datum::Bit(bits) | Datum::VarBit(bits) => bits.clone(),
+        Datum::Text(text) => BitString::parse(text).map_err(|_| invalid_text("bit", text))?,
+        Datum::Int2(value) => {
+            BitString::from_i32(i32::from(*value), 16).map_err(|_| FuncError::Overflow)?
+        }
+        Datum::Int4(value) => {
+            BitString::from_i32(*value, 32).map_err(|_| FuncError::Overflow)?
+        }
+        Datum::Int8(value) => {
+            BitString::from_i64(*value, 64).map_err(|_| FuncError::Overflow)?
+        }
+        other => return Err(undefined_cast(other, target)),
+    };
+    if target == OID_BIT {
+        Ok(Datum::Bit(bits))
+    } else {
+        Ok(Datum::VarBit(bits))
+    }
+}
+
 /// Converts a value to `pg_lsn`.
 fn to_pg_lsn(value: &Datum) -> Result<Datum, FuncError> {
     match value {
@@ -588,7 +664,7 @@ fn hex_digit(digit: u8) -> Option<u8> {
 
 /// Builds an invalid-input-syntax error for `text`.
 fn invalid_text(type_name: &str, text: &str) -> FuncError {
-    FuncError::InvalidArgument(format!(
+    FuncError::InvalidTextRepresentation(format!(
         "invalid input syntax for type {type_name}: \"{text}\""
     ))
 }
@@ -597,10 +673,37 @@ fn invalid_text(type_name: &str, text: &str) -> FuncError {
 fn map_type_error(error: TypeError, type_name: &str, input: &str) -> FuncError {
     match error {
         TypeError::NumericOverflow => FuncError::Overflow,
-        TypeError::InvalidInput(_) => invalid_text(type_name, input),
-        TypeError::OutOfRange(_) => {
-            FuncError::InvalidArgument(format!("date/time field value out of range: \"{input}\""))
+        TypeError::InvalidInput(_) => {
+            if matches!(
+                type_name,
+                "date"
+                    | "time"
+                    | "timestamp"
+                    | "timestamp with time zone"
+                    | "time with time zone"
+                    | "interval"
+            ) {
+                FuncError::InvalidDatetimeFormat(format!(
+                    "invalid input syntax for type {type_name}: \"{input}\""
+                ))
+            } else {
+                invalid_text(type_name, input)
+            }
         }
+        TypeError::OutOfRange(_) => {
+            if type_name == "interval" {
+                FuncError::InvalidDatetimeFormat(format!(
+                    "invalid input syntax for type interval: \"{input}\""
+                ))
+            } else {
+                FuncError::DateTimeFieldOutOfRange(format!(
+                    "date/time field value out of range: \"{input}\""
+                ))
+            }
+        }
+        TypeError::TimeZoneOutOfRange(_) => FuncError::TimeZoneOutOfRange(format!(
+            "time zone displacement out of range: \"{input}\""
+        )),
         TypeError::Scale(message) => FuncError::InvalidArgument(message),
         TypeError::DivisionByZero => FuncError::DivisionByZero,
     }

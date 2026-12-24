@@ -11,8 +11,8 @@
 
 use rusty_types::oid::{
     OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_TEXT,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
 };
 
 use crate::error::PlannerError;
@@ -45,6 +45,8 @@ pub const fn type_name(oid: u32) -> &'static str {
         OID_FLOAT4 => "real",
         OID_FLOAT8 => "double precision",
         OID_DATE => "date",
+        OID_TIME => "time without time zone",
+        OID_TIMETZ => "time with time zone",
         OID_TIMESTAMP => "timestamp without time zone",
         OID_TIMESTAMPTZ => "timestamp with time zone",
         OID_INTERVAL => "interval",
@@ -131,6 +133,16 @@ pub fn common_type(left: u32, right: u32) -> Option<u32> {
         (OID_TIMESTAMP, OID_TIMESTAMPTZ) | (OID_TIMESTAMPTZ, OID_TIMESTAMP) => {
             Some(OID_TIMESTAMPTZ)
         }
+        (OID_DATE, OID_TIME) | (OID_TIME, OID_DATE) => Some(OID_TIMESTAMP),
+        (OID_DATE, OID_TIMETZ) | (OID_TIMETZ, OID_DATE) => Some(OID_TIMESTAMPTZ),
+        (OID_DATE, OID_INTERVAL) | (OID_INTERVAL, OID_DATE) => Some(OID_TIMESTAMP),
+        (OID_TIME, OID_INTERVAL) | (OID_INTERVAL, OID_TIME) => Some(OID_TIME),
+        (OID_TIMETZ, OID_INTERVAL) | (OID_INTERVAL, OID_TIMETZ) => Some(OID_TIMETZ),
+        (OID_TIMESTAMP, OID_INTERVAL) | (OID_INTERVAL, OID_TIMESTAMP) => Some(OID_TIMESTAMP),
+        (OID_TIMESTAMPTZ, OID_INTERVAL) | (OID_INTERVAL, OID_TIMESTAMPTZ) => {
+            Some(OID_TIMESTAMPTZ)
+        }
+        (OID_INTERVAL, OID_INTERVAL) => Some(OID_INTERVAL),
         _ => None,
     }
 }
