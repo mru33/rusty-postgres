@@ -211,6 +211,7 @@ fn populate(
         pg_ident_conf().as_bytes(),
         sync,
     )?;
+    crate::tls::ensure_tls_certificate(pgdata, sync)?;
 
     wal::initialize(
         pgdata,

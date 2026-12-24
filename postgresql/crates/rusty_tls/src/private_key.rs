@@ -2,7 +2,7 @@
 
 use rusty_crypto::{
     DerReader, der_sequence, der_tlv, ecdsa_p256_public_key, ecdsa_p256_sign, ed25519_public_key,
-    ed25519_sign, oid_to_string,
+    ed25519_sign, oid_to_string, zeroize,
 };
 
 use crate::error::TlsError;
@@ -17,6 +17,14 @@ const OID_PRIME256V1: &str = "1.2.840.10045.3.1.7";
 pub(crate) enum PrivateKey {
     Ed25519([u8; 32]),
     EcdsaP256([u8; 32]),
+}
+
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        match self {
+            Self::Ed25519(bytes) | Self::EcdsaP256(bytes) => zeroize(bytes),
+        }
+    }
 }
 
 impl PrivateKey {

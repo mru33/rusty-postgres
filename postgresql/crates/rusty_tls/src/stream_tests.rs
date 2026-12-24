@@ -51,6 +51,7 @@ fn client_config<'a>(
         session_cache,
         crl: None,
         verify_hostname: true,
+        allow_unverified_certificate: false,
         psk_mode,
         send_initial_key_share: true,
         provider: default_provider(),
@@ -815,4 +816,153 @@ fn unsupported_cipher_suite_is_rejected() {
 
     let result = TlsAcceptor::accept(server_end, &anonymous());
     assert!(matches!(result, Err(TlsError::Alert(40))));
+}
+
+#[test]
+fn client_hello_offers_sni_and_postgresql_alpn() {
+    let (client_end, mut server_end) = memory_pair();
+    let server_thread = thread::spawn(move || {
+        let mut header = [0u8; 5];
+        server_end.read_exact(&mut header).expect("record header");
+        let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut payload = vec![0u8; length];
+        server_end.read_exact(&mut payload).expect("record payload");
+        let hello = ClientHello::parse(&payload[4..]).expect("client hello");
+        (hello.server_name, hello.alpn_protocols)
+    });
+    let _ = TlsConnector::connect_at(client_end, "db.example", None, clock());
+    let (server_name, protocols) = server_thread.join().expect("server thread");
+    assert_eq!(server_name.as_deref(), Some("db.example"));
+    assert_eq!(protocols, vec![ALPN_POSTGRESQL.to_string()]);
+}
+
+#[test]
+fn channel_binding_data_hashes_the_server_certificate() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, ca_pem) = certificate_identity(server, ca, "localhost");
+    let leaf = match &identity {
+        ServerIdentity::Certificate(material) => material.certificate_chain[0].clone(),
+        ServerIdentity::Anonymous(_) => panic!("expected certificate identity"),
+    };
+    let expected = rusty_crypto::tls_server_end_point(&leaf).expect("binding");
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.write_all(b"ok").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let mut client =
+        TlsConnector::connect_at(client_end, "localhost", Some(ca_pem.as_bytes()), clock())
+            .expect("handshake");
+    assert_eq!(client.channel_binding_data(), Some(expected.as_slice()));
+    let mut ack = [0u8; 2];
+    client.read_exact(&mut ack).expect("read");
+    assert_eq!(&ack, b"ok");
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
+}
+
+#[test]
+fn client_accepts_unverified_certificate_when_configured() {
+    let ca = TestKey::ed25519(1);
+    let server = TestKey::ed25519(2);
+    let (identity, _ca_pem) = certificate_identity(server, ca, "localhost");
+    let leaf = match &identity {
+        ServerIdentity::Certificate(material) => material.certificate_chain[0].clone(),
+        ServerIdentity::Anonymous(_) => panic!("expected certificate identity"),
+    };
+    let expected = rusty_crypto::tls_server_end_point(&leaf).expect("binding");
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let mut stream = TlsAcceptor::accept(server_end, &identity).map_err(describe)?;
+        stream.write_all(b"ok").map_err(describe)?;
+        stream.close().map_err(describe)
+    });
+
+    let config = ClientConfig {
+        allow_unverified_certificate: true,
+        ..ClientConfig::default()
+    };
+    let mut client =
+        TlsConnector::connect_with_config_at(client_end, "localhost", &config, clock())
+            .expect("encryption-only handshake");
+    assert_eq!(client.channel_binding_data(), Some(expected.as_slice()));
+    let mut ack = [0u8; 2];
+    client.read_exact(&mut ack).expect("read");
+    assert_eq!(&ack, b"ok");
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
+}
+
+#[test]
+fn server_rejects_post_handshake_client_hello() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), TlsError> {
+        let identity = anonymous();
+        let mut stream = TlsAcceptor::accept(server_end, &identity)?;
+        stream.read_application_data().map(|_| ())
+    });
+    let mut client =
+        TlsConnector::connect_at(client_end, "localhost", None, clock()).expect("handshake");
+    client
+        .write_handshake(&[crate::handshake::MESSAGE_CLIENT_HELLO, 0, 0, 0])
+        .expect("write renegotiation attempt");
+    let error = server_thread
+        .join()
+        .expect("server thread")
+        .expect_err("renegotiation must be rejected");
+    assert!(matches!(error, TlsError::Alert(10)), "got {error:?}");
+}
+
+#[test]
+fn client_rejects_post_handshake_hello_request() {
+    let (client_end, server_end) = memory_pair();
+    let server_thread = thread::spawn(move || -> Result<(), TlsError> {
+        let identity = anonymous();
+        let mut stream = TlsAcceptor::accept(server_end, &identity)?;
+        stream.write_handshake(&[0, 0, 0, 0])
+    });
+    let mut client =
+        TlsConnector::connect_at(client_end, "localhost", None, clock()).expect("handshake");
+    let error = client
+        .read_application_data()
+        .expect_err("HelloRequest must be rejected in TLS 1.3");
+    assert!(matches!(error, TlsError::Alert(10)), "got {error:?}");
+    server_thread
+        .join()
+        .expect("server thread")
+        .expect("server");
+}
+
+#[test]
+fn truncated_handshake_record_is_rejected() {
+    let (mut client_end, server_end) = memory_pair();
+    client_end
+        .write_all(&[22, 0x03, 0x03, 0x00, 10, 1, 2, 3])
+        .expect("truncated record");
+    drop(client_end);
+    let result = TlsAcceptor::accept(server_end, &anonymous());
+    assert!(result.is_err(), "truncated record must fail");
+}
+
+#[test]
+fn oversized_handshake_message_is_rejected() {
+    let (mut client_end, server_end) = memory_pair();
+    let length = MAX_HANDSHAKE_MESSAGE + 1;
+    let mut record = vec![22u8, 0x03, 0x03];
+    record.extend_from_slice(&4u16.to_be_bytes());
+    record.push(crate::handshake::MESSAGE_CLIENT_HELLO);
+    record.push(((length >> 16) & 0xff) as u8);
+    record.push(((length >> 8) & 0xff) as u8);
+    record.push((length & 0xff) as u8);
+    client_end.write_all(&record).expect("oversized hello");
+    drop(client_end);
+    let result = TlsAcceptor::accept(server_end, &anonymous());
+    assert!(matches!(result, Err(TlsError::RecordOverflow)));
 }

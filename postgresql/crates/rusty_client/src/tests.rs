@@ -1136,6 +1136,139 @@ fn tls_anonymous_fallback_without_ca() {
 }
 
 #[test]
+fn require_accepts_unverified_certificate_without_ca() {
+    let ca = TestKey::ed25519(14);
+    let leaf_key = TestKey::ed25519(15);
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let identity = server_identity(&leaf_der, leaf_key);
+
+    let (port, server) = spawn_tls_server(identity, |tls| {
+        let _ = read_startup(tls);
+        finish_startup(tls);
+        expect_terminate(tls);
+    });
+
+    let client = Client::connect(ClientOptions {
+        port,
+        host: "localhost".to_owned(),
+        sslmode: SslMode::Require,
+        ..ClientOptions::new("alice")
+    })
+    .expect("sslmode=require encrypts without a CA bundle");
+    client.close().unwrap();
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn allow_uses_plaintext_when_the_server_accepts_it() {
+    let (port, server) = spawn_server(|mut stream| {
+        let _ = read_startup(&mut stream);
+        finish_startup(&mut stream);
+        expect_terminate(&mut stream);
+    });
+    let client = Client::connect(ClientOptions {
+        port,
+        sslmode: SslMode::Allow,
+        ..ClientOptions::new("alice")
+    })
+    .expect("plaintext is acceptable when no HBA rule requires SSL");
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn allow_retries_with_tls_when_plaintext_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut plain, _) = listener.accept().unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let parameters = read_startup(&mut plain);
+        assert_eq!(parameter(&parameters, "user"), "alice");
+        let fields = pgwire::ErrorFields::new(
+            "FATAL",
+            "28000",
+            "no pg_hba.conf entry for host \"127.0.0.1\", user \"alice\", database \"alice\", no encryption",
+        );
+        write_message(&mut plain, &pgwire::error_response(&fields));
+        drop(plain);
+
+        let (mut secured, _) = listener.accept().unwrap();
+        secured
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        read_ssl_request(&mut secured);
+        write_message(&mut secured, b"S");
+        let mut tls =
+            TlsAcceptor::accept(secured, &ServerIdentity::Anonymous(AnonymousIdentity)).unwrap();
+        let parameters = read_startup(&mut tls);
+        assert_eq!(parameter(&parameters, "user"), "alice");
+        finish_startup(&mut tls);
+        expect_terminate(&mut tls);
+    });
+
+    let client = Client::connect(ClientOptions {
+        port,
+        host: "localhost".to_owned(),
+        sslmode: SslMode::Allow,
+        ..ClientOptions::new("alice")
+    })
+    .expect("sslmode=allow retries with TLS after the refusal");
+    client.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn scram_plus_is_used_when_the_server_offers_channel_binding() {
+    let ca = TestKey::ed25519(20);
+    let leaf_key = TestKey::ed25519(21);
+    let ca_der = build_ca(ca, "Test CA");
+    let leaf_der = build_leaf(leaf_key, ca, "Test CA", "localhost", TIME_2020, TIME_2030);
+    let ca_pem = TempPem::new(&pem("CERTIFICATE", &ca_der), "root");
+    let identity = server_identity(&leaf_der, leaf_key);
+
+    let (port, server) = spawn_tls_server(identity, |tls| {
+        let _ = read_startup(tls);
+        write_message(
+            tls,
+            &pgwire::authentication_sasl(&["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]),
+        );
+        match read_frontend_with_mode(tls, pgwire::PasswordMode::SaslInitial) {
+            pgwire::FrontendMessage::SaslInitialResponse { mechanism, data } => {
+                assert_eq!(mechanism, "SCRAM-SHA-256-PLUS");
+                let first = String::from_utf8(data).expect("utf-8");
+                assert!(
+                    first.starts_with("p=tls-server-end-point,,n=,r="),
+                    "unexpected client-first message {first:?}"
+                );
+            }
+            other => panic!("expected SASL initial response, got {other:?}"),
+        }
+        let fields = pgwire::ErrorFields::new("FATAL", "28P01", "stop after inspecting first");
+        write_message(tls, &pgwire::error_response(&fields));
+    });
+
+    let error = Client::connect(ClientOptions {
+        port,
+        host: "localhost".to_owned(),
+        sslmode: SslMode::VerifyFull,
+        sslrootcert: Some(ca_pem.path().to_path_buf()),
+        ..ClientOptions::new("alice").with_password("secret")
+    })
+    .expect_err("the mock server ends the exchange");
+    assert_eq!(error.sqlstate(), Some("28P01"));
+    assert!(server.join().unwrap());
+}
+
+#[test]
+fn allow_is_parsed_as_its_own_sslmode() {
+    let options = ClientOptions::from_dsn("postgres://alice@localhost/app?sslmode=allow").unwrap();
+    assert_eq!(options.sslmode, SslMode::Allow);
+}
+
+#[test]
 fn verify_full_rejects_wrong_hostname() {
     let ca = TestKey::ed25519(3);
     let leaf_key = TestKey::ed25519(4);

@@ -291,15 +291,22 @@ fn client_rejects_invalid_server_name() {
 fn alpn_is_negotiated_on_both_sides() {
     let (client_end, server_end) = pair();
     let identity = anonymous();
-    let server = thread::spawn(move || -> Option<String> {
+    let server = thread::spawn(move || -> (Option<String>, Option<String>) {
         let stream = TlsAcceptor::accept(server_end, &identity).expect("server handshake");
-        stream.alpn_protocol().map(str::to_string)
+        (
+            stream.alpn_protocol().map(str::to_string),
+            stream.server_name().map(str::to_string),
+        )
     });
     let stream = TlsConnector::connect(client_end, "localhost", None).expect("client handshake");
     assert_eq!(stream.alpn_protocol(), Some(ALPN_POSTGRESQL));
+    assert_eq!(stream.server_name(), Some("localhost"));
     assert_eq!(
         server.join().expect("server thread"),
-        Some(ALPN_POSTGRESQL.to_string())
+        (
+            Some(ALPN_POSTGRESQL.to_string()),
+            Some("localhost".to_string())
+        )
     );
 }
 

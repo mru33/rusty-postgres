@@ -1,10 +1,8 @@
 //! SCRAM-SHA-256 client (RFC 5802, RFC 7677).
 //!
-//! Channel binding is not implemented: only the `SCRAM-SHA-256`
-//! mechanism is offered, never `SCRAM-SHA-256-PLUS`, and the GS2 header is
-//! `n,,` (no channel binding). `-PLUS` support (for example
-//! `tls-server-end-point` over TLS) uses the same message flow with a different
-//! GS2 header and channel-binding input.
+//! Supports both `SCRAM-SHA-256` and `SCRAM-SHA-256-PLUS` with
+//! `tls-server-end-point` channel binding (RFC 5929) when the connection is
+//! protected by TLS.
 //!
 //! PostgreSQL takes the user name from the startup packet, so the SCRAM
 //! client-first message carries an empty `n=` attribute, matching libpq.
@@ -13,10 +11,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusty_crypto::zeroize;
+
 use super::{base64, constant_time_eq, hmac::hmac_sha256, pbkdf2::pbkdf2_hmac_sha256, sha256};
 
-/// The only SASL mechanism this client implements.
+/// The plain SASL mechanism.
 pub(crate) const MECHANISM: &str = "SCRAM-SHA-256";
+/// The SASL mechanism with `tls-server-end-point` channel binding.
+pub(crate) const MECHANISM_PLUS: &str = "SCRAM-SHA-256-PLUS";
 
 /// Upper bound on the PBKDF2 iteration count accepted from a server.
 ///
@@ -52,29 +54,66 @@ pub(crate) struct ScramClient {
     password: String,
     nonce: String,
     client_first_bare: String,
+    channel_binding: Option<Vec<u8>>,
     server_signature: Option<[u8; 32]>,
+}
+
+impl Drop for ScramClient {
+    fn drop(&mut self) {
+        let mut password = std::mem::take(&mut self.password).into_bytes();
+        zeroize(&mut password);
+        if let Some(binding) = self.channel_binding.as_mut() {
+            zeroize(binding);
+        }
+    }
 }
 
 impl ScramClient {
     /// Creates a client with a freshly generated nonce.
     pub(crate) fn new(password: &str) -> Self {
-        Self::with_nonce(password, generate_nonce())
+        Self::new_with_channel_binding(password, None)
+    }
+
+    /// Creates a client with a freshly generated nonce and optional
+    /// `tls-server-end-point` channel-binding data.
+    pub(crate) fn new_with_channel_binding(password: &str, channel_binding: Option<&[u8]>) -> Self {
+        Self::with_nonce_and_channel_binding(password, generate_nonce(), channel_binding)
     }
 
     /// Creates a client with an explicit nonce, used by tests.
+    #[cfg(test)]
     pub(crate) fn with_nonce(password: &str, nonce: impl Into<String>) -> Self {
+        Self::with_nonce_and_channel_binding(password, nonce, None)
+    }
+
+    /// Creates a client with an explicit nonce and optional channel binding.
+    pub(crate) fn with_nonce_and_channel_binding(
+        password: &str,
+        nonce: impl Into<String>,
+        channel_binding: Option<&[u8]>,
+    ) -> Self {
         let nonce = nonce.into();
         Self {
             password: password.to_owned(),
             client_first_bare: format!("n=,r={nonce}"),
             nonce,
+            channel_binding: channel_binding.map(<[u8]>::to_vec),
             server_signature: None,
         }
     }
 
-    /// The SASL initial response: GS2 header `n,,` plus the client-first message.
+    /// The GS2 header for the negotiated channel-binding mode.
+    fn gs2_header(&self) -> &'static str {
+        if self.channel_binding.is_some() {
+            "p=tls-server-end-point,,"
+        } else {
+            "n,,"
+        }
+    }
+
+    /// The SASL initial response: GS2 header plus the client-first message.
     pub(crate) fn client_first(&self) -> String {
-        format!("n,,{}", self.client_first_bare)
+        format!("{}{}", self.gs2_header(), self.client_first_bare)
     }
 
     /// Consumes the server-first message and returns the client-final message.
@@ -122,7 +161,12 @@ impl ScramClient {
         let client_key = hmac_sha256(&salted_password, b"Client Key");
         let stored_key = sha256::digest(&client_key);
 
-        let client_final_without_proof = format!("c=biws,r={server_nonce}");
+        let mut cbind_input = self.gs2_header().as_bytes().to_vec();
+        if let Some(binding) = &self.channel_binding {
+            cbind_input.extend_from_slice(binding);
+        }
+        let client_final_without_proof =
+            format!("c={},r={server_nonce}", base64::encode(&cbind_input));
         let auth_message = format!(
             "{},{},{}",
             self.client_first_bare, server_first, client_final_without_proof
@@ -312,5 +356,32 @@ mod tests {
     #[test]
     fn generated_nonces_differ() {
         assert_ne!(generate_nonce(), generate_nonce());
+    }
+
+    #[test]
+    fn channel_binding_prefix_and_c_attribute() {
+        let binding = b"certificate-hash";
+        let mut client =
+            ScramClient::with_nonce_and_channel_binding("pencil", "nonce", Some(binding));
+        let first = client.client_first();
+        assert_eq!(first, "p=tls-server-end-point,,n=,r=nonce");
+        let server_first = format!("r=nonceSERVER,s={},i={ITERATIONS}", base64::encode(SALT));
+        let client_final = client.client_final(&server_first).unwrap();
+        let mut expected = b"p=tls-server-end-point,,".to_vec();
+        expected.extend_from_slice(binding);
+        assert!(
+            client_final.starts_with(&format!("c={},r=nonceSERVER,p=", base64::encode(&expected)))
+        );
+    }
+
+    #[test]
+    fn channel_binding_changes_the_proof() {
+        let server_first = format!("r=nonceSERVER,s={},i={ITERATIONS}", base64::encode(SALT));
+        let mut plain = ScramClient::with_nonce("pencil", "nonce");
+        let mut bound =
+            ScramClient::with_nonce_and_channel_binding("pencil", "nonce", Some(b"binding"));
+        let plain_final = plain.client_final(&server_first).unwrap();
+        let bound_final = bound.client_final(&server_first).unwrap();
+        assert_ne!(plain_final, bound_final);
     }
 }

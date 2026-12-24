@@ -1,6 +1,6 @@
 //! Password- and key-derivation functions: PBKDF2 (RFC 2898) and HKDF (RFC 5869).
 
-use crate::{CryptoError, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512};
+use crate::{CryptoError, hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512, zeroize};
 
 /// PBKDF2-HMAC-SHA-256.
 ///
@@ -76,18 +76,23 @@ fn pbkdf2(
         message.extend_from_slice(salt);
         message.extend_from_slice(&block_index.to_be_bytes());
         let mut u = mac(password, &message);
+        zeroize(&mut message);
         t.copy_from_slice(&u);
         for _ in 1..iterations {
-            u = mac(password, &u);
+            let mut previous = u;
+            u = mac(password, &previous);
+            zeroize(&mut previous);
             for (t_byte, u_byte) in t.iter_mut().zip(u.iter()) {
                 *t_byte ^= u_byte;
             }
         }
+        zeroize(&mut u);
         out.extend_from_slice(&t);
         block_index = block_index
             .checked_add(1)
             .ok_or_else(|| CryptoError::InvalidInput("PBKDF2 length overflow".into()))?;
     }
+    zeroize(&mut t);
     out.truncate(dk_len);
     Ok(out)
 }
@@ -214,12 +219,15 @@ fn hkdf_expand(
         message.extend_from_slice(&previous);
         message.extend_from_slice(info);
         message.push(block_index);
+        zeroize(&mut previous);
         previous = mac(prk, &message);
+        zeroize(&mut message);
         out.extend_from_slice(&previous);
         if out.len() >= len {
             break;
         }
     }
+    zeroize(&mut previous);
     out.truncate(len);
     Ok(out)
 }

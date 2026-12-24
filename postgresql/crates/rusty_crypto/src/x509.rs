@@ -5,8 +5,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::der::{DerReader, DerValue};
-use crate::{CryptoError, RsaHash, RsaPublicKey, base64_decode, ecdsa_p256_verify, ed25519_verify};
+use crate::der::{DerReader, DerValue, der_sequence, der_tlv};
+use crate::{
+    CryptoError, RsaHash, RsaPublicKey, base64_decode, base64_encode, ecdsa_p256_verify,
+    ed25519_public_key, ed25519_sign, ed25519_verify,
+};
 
 /// Public key algorithm identified from the SubjectPublicKeyInfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +243,233 @@ pub fn pem_decode(pem: &str) -> Result<Vec<u8>, CryptoError> {
         }
     }
     Err(invalid("no complete PEM block found"))
+}
+
+/// Encode DER bytes as a PEM block with 64-character base64 lines.
+pub fn pem_encode(label: &str, der: &[u8]) -> String {
+    let encoded = base64_encode(der);
+    let mut out = String::with_capacity(encoded.len() + label.len() * 2 + 32);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        for byte in chunk {
+            out.push(*byte as char);
+        }
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+/// A self-signed X.509 certificate and the matching private key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfSignedCertificate {
+    /// DER-encoded X.509 certificate.
+    pub certificate_der: Vec<u8>,
+    /// DER-encoded PKCS#8 private key.
+    pub private_key_der: Vec<u8>,
+}
+
+impl SelfSignedCertificate {
+    /// The certificate as a PEM block.
+    pub fn certificate_pem(&self) -> String {
+        pem_encode("CERTIFICATE", &self.certificate_der)
+    }
+
+    /// The private key as an unencrypted PKCS#8 PEM block.
+    pub fn private_key_pem(&self) -> String {
+        pem_encode("PRIVATE KEY", &self.private_key_der)
+    }
+}
+
+/// Generate a self-signed Ed25519 certificate with a fresh random key.
+///
+/// The certificate has `common_name` as its subject, the given DNS names and
+/// IP addresses in subjectAltName, and a validity window from `not_before` to
+/// `not_after` (Unix seconds).
+pub fn generate_self_signed_certificate(
+    common_name: &str,
+    dns_names: &[&str],
+    ip_addresses: &[IpAddr],
+    not_before: u64,
+    not_after: u64,
+) -> Result<SelfSignedCertificate, CryptoError> {
+    let seed: [u8; 32] = crate::random_array()?;
+    self_signed_certificate(
+        &seed,
+        common_name,
+        dns_names,
+        ip_addresses,
+        not_before,
+        not_after,
+    )
+}
+
+/// Build a self-signed Ed25519 certificate from a 32-byte key seed.
+///
+/// This is the deterministic form of [`generate_self_signed_certificate`],
+/// useful for tests and for reproducing a known key pair.
+pub fn self_signed_certificate(
+    seed: &[u8; 32],
+    common_name: &str,
+    dns_names: &[&str],
+    ip_addresses: &[IpAddr],
+    not_before: u64,
+    not_after: u64,
+) -> Result<SelfSignedCertificate, CryptoError> {
+    if common_name.is_empty() {
+        return Err(invalid("certificate common name must not be empty"));
+    }
+    if not_before > not_after {
+        return Err(invalid("certificate validity window is inverted"));
+    }
+    let public_key = ed25519_public_key(seed)?;
+    let algorithm = der_sequence(&[&der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
+
+    let serial_digest = crate::Sha256::digest(&public_key);
+    let mut serial = serial_digest[..16].to_vec();
+    serial[0] &= 0x7f;
+    if serial[0] == 0 {
+        serial[0] = 1;
+    }
+
+    let attribute = der_sequence(&[
+        &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+        &der_tlv(0x0c, common_name.as_bytes()),
+    ]);
+    let name = der_sequence(&[&der_tlv(0x31, &attribute)]);
+    let validity = der_sequence(&[
+        &encode_certificate_time(not_before),
+        &encode_certificate_time(not_after),
+    ]);
+
+    let mut key_bits = vec![0u8];
+    key_bits.extend_from_slice(&public_key);
+    let subject_public_key_info = der_sequence(&[&algorithm, &der_tlv(0x03, &key_bits)]);
+
+    let mut extensions = vec![
+        encode_certificate_extension(&[0x55, 0x1d, 0x13], true, &der_sequence(&[])),
+        encode_certificate_extension(&[0x55, 0x1d, 0x0f], true, &der_tlv(0x03, &[0x00, 0x80])),
+        encode_certificate_extension(
+            &[0x55, 0x1d, 0x25],
+            false,
+            &der_sequence(&[
+                &der_tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+                &der_tlv(0x06, &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]),
+            ]),
+        ),
+    ];
+    let mut names = Vec::new();
+    for name in dns_names {
+        names.push(der_tlv(0x82, name.as_bytes()));
+    }
+    for address in ip_addresses {
+        match address {
+            IpAddr::V4(value) => names.push(der_tlv(0x87, &value.octets())),
+            IpAddr::V6(value) => names.push(der_tlv(0x87, &value.octets())),
+        }
+    }
+    if !names.is_empty() {
+        let references: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        extensions.push(encode_certificate_extension(
+            &[0x55, 0x1d, 0x11],
+            false,
+            &der_sequence(&references),
+        ));
+    }
+    let extension_refs: Vec<&[u8]> = extensions.iter().map(Vec::as_slice).collect();
+    let extensions_field = der_tlv(0xa3, &der_sequence(&extension_refs));
+
+    let tbs_certificate = der_sequence(&[
+        &der_tlv(0xa0, &der_tlv(0x02, &[2])),
+        &der_tlv(0x02, &serial),
+        &algorithm,
+        &name,
+        &validity,
+        &name,
+        &subject_public_key_info,
+        &extensions_field,
+    ]);
+    let signature = ed25519_sign(seed, &tbs_certificate)?;
+    let mut signature_bits = vec![0u8];
+    signature_bits.extend_from_slice(&signature);
+    let certificate_der = der_sequence(&[
+        &tbs_certificate,
+        &algorithm,
+        &der_tlv(0x03, &signature_bits),
+    ]);
+
+    let inner_key = der_tlv(0x04, seed);
+    let private_key_der =
+        der_sequence(&[&der_tlv(0x02, &[0]), &algorithm, &der_tlv(0x04, &inner_key)]);
+    Ok(SelfSignedCertificate {
+        certificate_der,
+        private_key_der,
+    })
+}
+
+fn encode_certificate_extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let mut body = der_tlv(0x06, oid);
+    if critical {
+        body.extend_from_slice(&der_tlv(0x01, &[0xff]));
+    }
+    body.extend_from_slice(&der_tlv(0x04, value));
+    der_tlv(0x30, &body)
+}
+
+fn encode_certificate_time(unix_time: u64) -> Vec<u8> {
+    let days = (unix_time / 86_400) as i64;
+    let seconds_of_day = unix_time % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    if (1950..=2049).contains(&year) {
+        let text = format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            month,
+            day,
+            hour,
+            minute,
+            second
+        );
+        der_tlv(0x17, text.as_bytes())
+    } else {
+        let text = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            year, month, day, hour, minute, second
+        );
+        der_tlv(0x18, text.as_bytes())
+    }
+}
+
+/// Convert days since 1970-01-01 to a proleptic Gregorian date (Howard
+/// Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 fn parse_version(value: &[u8]) -> Result<u8, CryptoError> {
@@ -652,5 +882,104 @@ mod tests {
         assert_eq!(days_in_month(2024, 12), 31);
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 1, 1), 10_957);
+    }
+
+    #[test]
+    fn civil_date_conversion_roundtrips() {
+        for (days, year, month, day) in [
+            (0i64, 1970i64, 1u32, 1u32),
+            (10_957, 2000, 1, 1),
+            (11_016, 2000, 2, 29),
+            (20_454, 2026, 1, 1),
+            (29_220, 2050, 1, 1),
+        ] {
+            assert_eq!(civil_from_days(days), (year, month, day));
+            assert_eq!(
+                days_from_civil(year, i64::from(month), i64::from(day)),
+                days
+            );
+        }
+    }
+
+    #[test]
+    fn self_signed_certificate_parses_and_verifies() {
+        let ips = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let generated = self_signed_certificate(
+            &[7u8; 32],
+            "localhost",
+            &["localhost", "alt.example"],
+            &ips,
+            1_735_689_600,
+            2_051_222_400,
+        )
+        .expect("certificate");
+        let parsed = parse_certificate(&generated.certificate_der).expect("parse certificate");
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.subject_common_name(), Some("localhost"));
+        assert_eq!(parsed.issuer, parsed.subject);
+        assert_eq!(parsed.signature_algorithm, "1.3.101.112");
+        assert_eq!(parsed.san_dns, vec!["localhost", "alt.example"]);
+        assert!(parsed.san_ip.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(parsed.san_ip.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(parsed.not_before, 1_735_689_600);
+        assert_eq!(parsed.not_after, 2_051_222_400);
+        parsed.verify_self_signature().expect("self signature");
+
+        let pem = generated.certificate_pem();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        let from_pem = parse_certificate_pem(&pem).expect("parse PEM");
+        assert_eq!(from_pem.public_key, parsed.public_key);
+        let key_pem = generated.private_key_pem();
+        assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+        assert_eq!(
+            pem_decode(&key_pem).expect("decode key"),
+            generated.private_key_der
+        );
+
+        let binding = crate::tls_server_end_point(&generated.certificate_der).expect("binding");
+        assert_eq!(binding, crate::Sha256::digest(&generated.certificate_der));
+    }
+
+    #[test]
+    fn generated_self_signed_certificate_uses_a_random_key() {
+        let first = generate_self_signed_certificate(
+            "localhost",
+            &["localhost"],
+            &[],
+            1_735_689_600,
+            2_051_222_400,
+        )
+        .expect("first");
+        let second = generate_self_signed_certificate(
+            "localhost",
+            &["localhost"],
+            &[],
+            1_735_689_600,
+            2_051_222_400,
+        )
+        .expect("second");
+        assert_ne!(first.certificate_der, second.certificate_der);
+        assert_ne!(first.private_key_der, second.private_key_der);
+    }
+
+    #[test]
+    fn self_signed_certificate_validates_arguments() {
+        assert!(self_signed_certificate(&[1u8; 32], "", &[], &[], 0, 1).is_err());
+        assert!(self_signed_certificate(&[1u8; 32], "localhost", &[], &[], 2, 1).is_err());
+    }
+
+    #[test]
+    fn pem_encode_wraps_at_64_columns() {
+        let der: Vec<u8> = (0..100u8).collect();
+        let pem = pem_encode("CERTIFICATE", &der);
+        assert!(
+            pem.lines()
+                .filter(|line| !line.starts_with("-----"))
+                .all(|line| line.len() <= 64)
+        );
+        assert_eq!(pem_decode(&pem).expect("decode"), der);
     }
 }

@@ -13,10 +13,16 @@ use crate::ClientError;
 pub enum SslMode {
     /// Never ask for SSL.
     Disable,
+    /// Try plaintext first and retry with SSL if the server requires it.
+    Allow,
     /// Ask for SSL and continue in plaintext if the server declines.
     #[default]
     Prefer,
     /// Require SSL; fail if the server declines.
+    ///
+    /// If [`ClientOptions::sslrootcert`] is set, the server certificate chain
+    /// is verified like `verify-ca`; without it, the channel is encrypted but
+    /// the server certificate is not authenticated.
     Require,
     /// Require SSL and validate the server certificate chain.
     ///

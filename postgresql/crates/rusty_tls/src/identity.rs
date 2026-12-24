@@ -1,6 +1,8 @@
 //! Identities presented by servers and expected by clients.
 
-use rusty_crypto::pem_decode;
+use std::fmt;
+
+use rusty_crypto::{pem_decode, zeroize};
 
 use crate::certificate::pem_blocks;
 use crate::error::TlsError;
@@ -21,12 +23,27 @@ pub struct AnonymousIdentity;
 /// The chain is kept as DER certificates (leaf first) and the private key as a
 /// DER-encoded PKCS#8 object. Use [`CertificateKey::from_pem`] to load PEM
 /// input.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CertificateKey {
     /// DER-encoded certificates, leaf first.
     pub certificate_chain: Vec<Vec<u8>>,
     /// DER-encoded PKCS#8 private key.
     pub private_key: Vec<u8>,
+}
+
+impl fmt::Debug for CertificateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertificateKey")
+            .field("certificate_chain", &self.certificate_chain)
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for CertificateKey {
+    fn drop(&mut self) {
+        zeroize(&mut self.private_key);
+    }
 }
 
 impl CertificateKey {
@@ -108,5 +125,13 @@ mod tests {
             vec![0x30, 0x00],
         ));
         assert!(!identity.is_anonymous());
+    }
+
+    #[test]
+    fn certificate_key_debug_redacts_the_private_key() {
+        let key = CertificateKey::new(vec![vec![0x30, 0x00]], vec![0xde, 0xad, 0xbe, 0xef]);
+        let rendered = format!("{key:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("222"));
     }
 }

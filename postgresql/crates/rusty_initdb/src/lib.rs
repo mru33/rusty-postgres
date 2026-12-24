@@ -42,6 +42,7 @@ pub mod metadata;
 pub mod resetwal;
 pub mod scram;
 pub mod snapshot;
+pub mod tls;
 pub mod wal;
 
 pub use checksums::{
@@ -83,4 +84,5 @@ pub use snapshot::{
     RoleRecord, SNAPSHOT_FILE, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC, read_snapshot,
     write_snapshot, write_snapshot_with_sync,
 };
+pub use tls::{SERVER_CERT_FILE, SERVER_KEY_FILE, ensure_tls_certificate};
 pub use wal::{CONTROL_FILE_NAME, WalBootstrap, first_segment_name, first_segment_name_for};

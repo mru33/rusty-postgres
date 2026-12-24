@@ -227,6 +227,56 @@ fn certificate_verify_accepts_p256() {
 }
 
 #[test]
+fn certificate_verify_accepts_rsa_pkcs1_and_pss() {
+    const MESSAGE: &[u8] = b"rusty rsa test message";
+    let fixture = include_str!("../../rusty_crypto/tests/fixtures/vec2048.txt");
+    let field = |name: &str| -> String {
+        fixture
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+            .unwrap_or_else(|| panic!("missing fixture field {name}"))
+            .trim()
+            .to_owned()
+    };
+    let mut modulus = rusty_crypto::hex_decode(&field("MOD")).expect("modulus");
+    if modulus[0] & 0x80 != 0 {
+        modulus.insert(0, 0);
+    }
+    let public_key = der_sequence(&[&der_tlv(0x02, &modulus), &der_tlv(0x02, &[1, 0, 1])]);
+    let certificate = Certificate {
+        version: 3,
+        serial: vec![1],
+        signature_algorithm: String::new(),
+        issuer: Vec::new(),
+        subject: Vec::new(),
+        not_before: 0,
+        not_after: 0,
+        san_dns: Vec::new(),
+        san_ip: Vec::new(),
+        key_algorithm: KeyAlgorithm::Rsa,
+        public_key,
+        signature: Vec::new(),
+        tbs_certificate: Vec::new(),
+    };
+    let pkcs1 = rusty_crypto::hex_decode(&field("PKCS1")).expect("pkcs1 signature");
+    verify_certificate_verify(&certificate, RSA_PKCS1_SHA256, MESSAGE, &pkcs1)
+        .expect("valid PKCS#1 CertificateVerify");
+    let pss = rusty_crypto::hex_decode(&field("PSS")).expect("pss signature");
+    verify_certificate_verify(&certificate, RSA_PSS_RSAE_SHA256, MESSAGE, &pss)
+        .expect("valid PSS CertificateVerify");
+
+    let mut tampered = pss;
+    tampered[0] ^= 0x01;
+    assert!(matches!(
+        verify_certificate_verify(&certificate, RSA_PSS_RSAE_SHA256, MESSAGE, &tampered),
+        Err(TlsError::Alert(51))
+    ));
+}
+
+#[test]
 fn certificate_verify_rejects_scheme_mismatch() {
     let ca = TestKey::ed25519(1);
     let server = TestKey::ed25519(2);

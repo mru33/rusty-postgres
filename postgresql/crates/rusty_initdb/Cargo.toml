@@ -8,5 +8,6 @@ description = "`initdb` for Rusty PostgreSQL: creates and bootstraps a data dire
 
 [dependencies]
 rusty_catalog = { path = "../rusty_catalog" }
+rusty_crypto = { path = "../rusty_crypto" }
 rusty_storage = { path = "../rusty_storage" }
 rusty_wal = { path = "../rusty_wal" }

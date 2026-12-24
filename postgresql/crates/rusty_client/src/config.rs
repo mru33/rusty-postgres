@@ -425,7 +425,8 @@ fn parse_timeout(value: &str) -> Result<Duration, ClientError> {
 fn parse_sslmode(value: &str) -> Result<SslMode, ClientError> {
     match value.to_ascii_lowercase().as_str() {
         "disable" => Ok(SslMode::Disable),
-        "allow" | "prefer" => Ok(SslMode::Prefer),
+        "allow" => Ok(SslMode::Allow),
+        "prefer" => Ok(SslMode::Prefer),
         "require" => Ok(SslMode::Require),
         "verify-ca" => Ok(SslMode::VerifyCa),
         "verify-full" => Ok(SslMode::VerifyFull),

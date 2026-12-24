@@ -240,6 +240,22 @@ fn startup_sends_authentication_parameters_and_key_data() {
         parameter_status(&messages, "standard_conforming_strings"),
         Some("on".to_owned())
     );
+    assert_eq!(
+        parameter_status(&messages, "in_hot_standby"),
+        Some("off".to_owned())
+    );
+    assert_eq!(
+        parameter_status(&messages, "search_path"),
+        Some("\"$user\", public".to_owned())
+    );
+    assert_eq!(
+        parameter_status(&messages, "default_transaction_read_only"),
+        Some("off".to_owned())
+    );
+    assert_eq!(
+        parameter_status(&messages, "scram_iterations"),
+        Some("4096".to_owned())
+    );
 
     handle.shutdown();
     handle.wait();

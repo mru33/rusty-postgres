@@ -7,10 +7,10 @@ rust-version.workspace = true
 description = "libpq-equivalent PostgreSQL client for Rusty PostgreSQL."
 
 [dependencies]
+rusty_crypto = { path = "../rusty_crypto" }
 rusty_pgwire = { path = "../rusty_pgwire" }
 rusty_tls = { path = "../rusty_tls" }
 
 [dev-dependencies]
-rusty_crypto = { path = "../rusty_crypto" }
 rusty_initdb = { path = "../rusty_initdb" }
 rusty_server = { path = "../rusty_server" }
