@@ -1125,6 +1125,7 @@ impl GucMap {
             "integer datetimes" => "integer_datetimes",
             "interval style" => "intervalstyle",
             "transaction isolation" => "transaction_isolation",
+            "tx_isolation" => "transaction_isolation",
             "default transaction isolation" => "default_transaction_isolation",
             "session authorization" => "session_authorization",
             "unix socket directories" => "unix_socket_directories",
@@ -1519,7 +1520,52 @@ mod tests {
             Some("standard_conforming_strings")
         );
         assert_eq!(GucMap::canonical_name("search_path"), Some("search_path"));
+        assert_eq!(
+            GucMap::canonical_name("tx_isolation"),
+            Some("transaction_isolation")
+        );
+        assert_eq!(
+            GucMap::canonical_name("transaction isolation"),
+            Some("transaction_isolation")
+        );
+        assert_eq!(
+            GucMap::canonical_name("default_transaction_isolation"),
+            Some("default_transaction_isolation")
+        );
         assert_eq!(GucMap::canonical_name("no_such_guc"), None);
+    }
+
+    #[test]
+    fn common_client_gucs_have_sensible_defaults() {
+        let gucs = GucMap::with_defaults();
+        assert_eq!(gucs.get("transaction_isolation"), Some("read committed"));
+        assert_eq!(gucs.get("tx_isolation"), Some("read committed"));
+        assert_eq!(
+            gucs.get("default_transaction_isolation"),
+            Some("read committed")
+        );
+        assert_eq!(gucs.get("session_authorization"), Some(""));
+        assert_eq!(gucs.get("standard_conforming_strings"), Some("on"));
+        assert_eq!(gucs.get("TimeZone"), Some("UTC"));
+        assert_eq!(gucs.get("DateStyle"), Some("ISO, MDY"));
+        assert_eq!(gucs.get("integer_datetimes"), Some("on"));
+        assert_eq!(gucs.get("IntervalStyle"), Some("postgres"));
+        assert_eq!(gucs.get("application_name"), Some(""));
+        assert_eq!(gucs.get("search_path"), Some("\"$user\", public"));
+        assert_eq!(gucs.get("client_min_messages"), Some("notice"));
+        assert_eq!(gucs.get("row_security"), Some("on"));
+        assert_eq!(gucs.get("extra_float_digits"), Some("1"));
+    }
+
+    #[test]
+    fn tx_isolation_alias_can_be_set_and_reset() {
+        let mut gucs = GucMap::with_defaults();
+        gucs.set("tx_isolation", "serializable", GucSource::Session)
+            .unwrap();
+        assert_eq!(gucs.get("transaction_isolation"), Some("serializable"));
+        assert_eq!(gucs.get("tx_isolation"), Some("serializable"));
+        gucs.reset("tx_isolation", GucSource::Session).unwrap();
+        assert_eq!(gucs.get("transaction_isolation"), Some("read committed"));
     }
 
     #[test]
