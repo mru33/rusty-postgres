@@ -491,6 +491,25 @@ pub fn copy_data(data: &[u8]) -> Vec<u8> {
     frame(b'd', data)
 }
 
+/// Builds a `NegotiateProtocolVersion` (`'v'`) message.
+///
+/// `protocol_version` is the newest minor version the server supports for the
+/// major version requested by the client; `unrecognized_options` lists the
+/// `_pq_.`-prefixed protocol options the server did not recognize.
+pub fn negotiate_protocol_version(
+    protocol_version: i32,
+    unrecognized_options: &[&str],
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&protocol_version.to_be_bytes());
+    let count = i32::try_from(unrecognized_options.len()).unwrap_or(i32::MAX);
+    payload.extend_from_slice(&count.to_be_bytes());
+    for option in unrecognized_options {
+        push_cstr(&mut payload, option);
+    }
+    frame(b'v', &payload)
+}
+
 /// Builds a `CopyDone` (`'c'`) message.
 pub fn copy_done() -> Vec<u8> {
     frame(b'c', &[])
