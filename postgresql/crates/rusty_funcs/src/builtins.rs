@@ -5,6 +5,7 @@ use rusty_types::oid::OID_INT8;
 use crate::aggregate;
 use crate::arithmetic;
 use crate::array;
+use crate::bitstring;
 use crate::catalog;
 use crate::compare;
 use crate::datetime;
@@ -44,6 +45,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     uuid::register(registry)?;
     network::register(registry)?;
     array::register(registry)?;
+    bitstring::register(registry)?;
     jsonb::register(registry)?;
     jsonpath::register(registry)?;
     textsearch::register(registry)?;

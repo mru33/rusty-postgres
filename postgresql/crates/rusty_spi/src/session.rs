@@ -1609,6 +1609,7 @@ fn type_name(oid: u32) -> String {
         rusty_types::oid::OID_NUMERIC => "numeric",
         rusty_types::oid::OID_DATE => "date",
         rusty_types::oid::OID_TIME => "time",
+        rusty_types::oid::OID_TIMETZ => "timetz",
         rusty_types::oid::OID_TIMESTAMP => "timestamp",
         rusty_types::oid::OID_TIMESTAMPTZ => "timestamptz",
         rusty_types::oid::OID_INTERVAL => "interval",

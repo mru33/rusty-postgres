@@ -5817,12 +5817,14 @@ fn column_type_oid(words: &[String]) -> Result<u32, DbError> {
         "int2" | "smallint" => oid::OID_INT2,
         "int4" | "int" | "integer" => oid::OID_INT4,
         "int8" | "bigint" => oid::OID_INT8,
-        "text" | "varchar" | "char" | "character" | "bpchar" | "name" => oid::OID_TEXT,
+        "text" | "varchar" | "char" | "character" | "bpchar" => oid::OID_TEXT,
+        "name" => oid::OID_NAME,
         "numeric" | "decimal" => oid::OID_NUMERIC,
         "float4" | "real" => oid::OID_FLOAT4,
         "float8" | "double" => oid::OID_FLOAT8,
         "date" => oid::OID_DATE,
         "time" => oid::OID_TIME,
+        "timetz" => oid::OID_TIMETZ,
         "timestamp" => oid::OID_TIMESTAMP,
         "timestamptz" => oid::OID_TIMESTAMPTZ,
         "interval" => oid::OID_INTERVAL,
@@ -5836,8 +5838,11 @@ fn column_type_oid(words: &[String]) -> Result<u32, DbError> {
         "inet" => oid::OID_INET,
         "cidr" => oid::OID_CIDR,
         "macaddr" => oid::OID_MACADDR,
+        "macaddr8" => oid::OID_MACADDR8,
         "money" => oid::OID_MONEY,
         "xml" => oid::OID_XML,
+        "bit" => oid::OID_BIT,
+        "varbit" | "bit varying" => oid::OID_VARBIT,
         other => {
             return Err(DbError::feature_not_supported(&format!("type {other}")));
         }

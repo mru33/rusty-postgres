@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use rusty_funcs::{FuncError, Registry};
 use rusty_sql::ast::{BinaryOp, Expr, ExprKind, FunctionArg, Literal, UnaryOp};
+use rusty_types::bitstring::BitString;
 use rusty_types::oid;
 use rusty_types::typeio::TypeIo;
 use rusty_types::{Datum, Numeric};
@@ -200,9 +201,12 @@ fn eval_literal(literal: &Literal) -> Result<Value, DbError> {
         Literal::Null => Ok(Value::null(oid::OID_TEXT)),
         Literal::Boolean(value) => Ok(Value::from_datum(Datum::Bool(*value))),
         Literal::String(value) => Ok(text(value.clone())),
-        Literal::BitString(_) | Literal::HexString(_) => Err(DbError::feature_not_supported(
-            "bit-string and hexadecimal literals",
-        )),
+        Literal::BitString(value) => BitString::parse(&format!("B'{value}'"))
+            .map(|bits| Value::from_datum(Datum::Bit(bits)))
+            .map_err(|error| DbError::new("22P02", error.to_string())),
+        Literal::HexString(value) => BitString::parse(&format!("X'{value}'"))
+            .map(|bits| Value::from_datum(Datum::Bit(bits)))
+            .map_err(|error| DbError::new("22P02", error.to_string())),
         Literal::Number(text) => {
             if let Ok(value) = text.parse::<i32>() {
                 return Ok(Value::from_datum(Datum::Int4(value)));
@@ -247,7 +251,11 @@ fn eval_unary(op: UnaryOp, value: Value) -> Result<Value, DbError> {
             Datum::Bool(flag) => Ok(Value::from_datum(Datum::Bool(!flag))),
             _ => Err(operator_error("NOT", &value)),
         },
-        UnaryOp::Other(op) => Err(operator_error(&op, &value)),
+        UnaryOp::Other(op) => match registry().call(&op, std::slice::from_ref(&value.datum)) {
+            Ok(datum) => Ok(Value::from_datum(datum)),
+            Err(FuncError::UndefinedFunction { .. }) => Err(operator_error(&op, &value)),
+            Err(error) => Err(function_error(error)),
+        },
     }
 }
 
@@ -508,6 +516,26 @@ fn compare_values(left: &Datum, right: &Datum) -> Result<Ordering, DbError> {
             if let (Some(a), Some(b)) = (as_numeric(left), as_numeric(right)) {
                 return numeric_compare(&a, &b);
             }
+            let left_value = left.clone();
+            let right_value = right.clone();
+            if matches!(
+                registry().call("lt", &[left_value.clone(), right_value.clone()]),
+                Ok(Datum::Bool(true))
+            ) {
+                return Ok(Ordering::Less);
+            }
+            if matches!(
+                registry().call("gt", &[left_value.clone(), right_value.clone()]),
+                Ok(Datum::Bool(true))
+            ) {
+                return Ok(Ordering::Greater);
+            }
+            if matches!(
+                registry().call("eq", &[left_value, right_value]),
+                Ok(Datum::Bool(true))
+            ) {
+                return Ok(Ordering::Equal);
+            }
             Err(DbError::new(
                 crate::error::sqlstate::UNDEFINED_FUNCTION,
                 format!(
@@ -754,7 +782,8 @@ fn cast_target_oid(words: &[String]) -> Option<u32> {
     let first = words.first()?.to_ascii_lowercase();
     let joined = words.join(" ").to_ascii_lowercase();
     let target = match first.as_str() {
-        "text" | "varchar" | "char" | "character" | "bpchar" | "name" => oid::OID_TEXT,
+        "text" | "varchar" | "char" | "character" | "bpchar" => oid::OID_TEXT,
+        "name" => oid::OID_NAME,
         "int" | "int4" | "integer" => oid::OID_INT4,
         "int2" | "smallint" => oid::OID_INT2,
         "int8" | "bigint" => oid::OID_INT8,
@@ -765,7 +794,9 @@ fn cast_target_oid(words: &[String]) -> Option<u32> {
         "oid" => oid::OID_OID,
         "bytea" => oid::OID_BYTEA,
         "date" => oid::OID_DATE,
+        "time" if joined.contains("time zone") => oid::OID_TIMETZ,
         "time" => oid::OID_TIME,
+        "timetz" => oid::OID_TIMETZ,
         "timestamp" if joined.contains("time zone") => oid::OID_TIMESTAMPTZ,
         "timestamp" => oid::OID_TIMESTAMP,
         "timestamptz" => oid::OID_TIMESTAMPTZ,
@@ -799,10 +830,12 @@ fn parse_i32(datum: &Datum) -> Result<i32, DbError> {
                 "integer out of range",
             )
         }),
-        Datum::Text(value) => value
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| invalid_cast(datum, "integer")),
+        Datum::Text(value) => value.trim().parse::<i32>().map_err(|_| {
+            DbError::new(
+                "22P02",
+                format!("invalid input syntax for type integer: \"{value}\""),
+            )
+        }),
         Datum::Numeric(value) => {
             let text = value.to_string();
             text.parse::<i32>()
@@ -817,10 +850,12 @@ fn parse_i64(datum: &Datum) -> Result<i64, DbError> {
         Datum::Int2(value) => Ok(i64::from(*value)),
         Datum::Int4(value) => Ok(i64::from(*value)),
         Datum::Int8(value) => Ok(*value),
-        Datum::Text(value) => value
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| invalid_cast(datum, "bigint")),
+        Datum::Text(value) => value.trim().parse::<i64>().map_err(|_| {
+            DbError::new(
+                "22P02",
+                format!("invalid input syntax for type bigint: \"{value}\""),
+            )
+        }),
         Datum::Numeric(value) => {
             let text = value.to_string();
             text.parse::<i64>()
@@ -836,7 +871,10 @@ fn parse_bool(datum: &Datum) -> Result<bool, DbError> {
         Datum::Text(value) => match value.trim().to_ascii_lowercase().as_str() {
             "t" | "true" | "on" | "1" | "yes" | "y" => Ok(true),
             "f" | "false" | "off" | "0" | "no" | "n" => Ok(false),
-            _ => Err(invalid_cast(datum, "boolean")),
+            other => Err(DbError::new(
+                "22P02",
+                format!("invalid input syntax for type boolean: \"{other}\""),
+            )),
         },
         Datum::Int4(value) => Ok(*value != 0),
         _ => Err(invalid_cast(datum, "boolean")),

@@ -18,7 +18,7 @@ use crate::catalog::{
     Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
     Xid8,
 };
-use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use crate::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use crate::datum::Datum;
 use crate::error::TypeError;
 use crate::geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};
@@ -43,8 +43,8 @@ use crate::oid::{
     OID_MACADDR8, OID_MONEY, OID_NAME, OID_NAME_ARRAY, OID_NUMERIC, OID_NUMERIC_ARRAY,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_NUMRANGE_ARRAY, OID_OID, OID_OID_ARRAY, OID_OIDVECTOR,
     OID_PATH, OID_PG_LSN, OID_POINT, OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC,
-    OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY,
-    OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE,
+    OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TEXT_ARRAY, OID_TID, OID_TIME, OID_TIME_ARRAY, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY,
+    OID_TIMESTAMPTZ, OID_TIMESTAMPTZ_ARRAY, OID_TSMULTIRANGE,
     OID_TSQUERY, OID_TSRANGE, OID_TSRANGE_ARRAY, OID_TSVECTOR, OID_UUID, OID_UUID_ARRAY,
     OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
 };
@@ -194,46 +194,47 @@ impl TypeIo {
                 .map_err(|_| invalid_for(oid, text)),
             OID_TID => Tid::from_str(text)
                 .map(Datum::Tid)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_XID => Xid::from_str(text)
                 .map(Datum::Xid)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_XID8 => Xid8::from_str(text)
                 .map(Datum::Xid8)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_CID => Cid::from_str(text)
                 .map(Datum::Cid)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_OIDVECTOR => OidVector::from_str(text)
                 .map(Datum::OidVector)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INT2VECTOR => Int2Vector::from_str(text)
                 .map(Datum::Int2Vector)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_PG_LSN => PgLsn::from_str(text)
                 .map(Datum::PgLsn)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_REGCLASS => RegClass::from_str(text)
                 .map(Datum::RegClass)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_REGTYPE => RegType::from_str(text)
                 .map(Datum::RegType)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_REGPROC => RegProc::from_str(text)
                 .map(Datum::RegProc)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_REGNAMESPACE => RegNamespace::from_str(text)
                 .map(Datum::RegNamespace)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_REGROLE => RegRole::from_str(text)
                 .map(Datum::RegRole)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_FLOAT4 => parse_float4(text),
             OID_FLOAT8 => parse_float8(text),
             OID_NUMERIC => Numeric::parse(text)
                 .map(Datum::Numeric)
-                .map_err(|error| convert_type_error(oid, error)),
-            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => Ok(Datum::Text(text.to_owned())),
+                .map_err(|error| convert_text_error(oid, text, error)),
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR => Ok(Datum::Text(text.to_owned())),
+            OID_NAME => Ok(Datum::Text(truncate_name(text))),
             OID_CHAR => {
                 let character = text.chars().next().ok_or_else(|| invalid_for(oid, text))?;
                 Ok(Datum::Text(character.to_string()))
@@ -241,61 +242,64 @@ impl TypeIo {
             OID_BYTEA => parse_bytea(text).map(Datum::Bytea),
             OID_DATE => Date::from_str(text)
                 .map(Datum::Date)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TIME => Time::from_str(text)
                 .map(Datum::Time)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
+            OID_TIMETZ => TimeTz::from_str(text)
+                .map(Datum::TimeTz)
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TIMESTAMP => Timestamp::from_str(text)
                 .map(Datum::Timestamp)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TIMESTAMPTZ => TimestampTz::from_str(text)
                 .map(Datum::TimestampTz)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INTERVAL => Interval::parse(text)
                 .map(Datum::Interval)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_UUID => Uuid::parse(text)
                 .map(Datum::Uuid)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INET => Inet::from_str(text)
                 .map(Datum::Inet)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_CIDR => Cidr::from_str(text)
                 .map(Datum::Cidr)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_MACADDR => MacAddr::from_str(text)
                 .map(Datum::MacAddr)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_MACADDR8 => MacAddr8::from_str(text)
                 .map(Datum::MacAddr8)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_BIT => BitString::parse(text)
                 .map(Datum::Bit)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_VARBIT => BitString::parse(text)
                 .map(Datum::VarBit)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_POINT => Point::from_str(text)
                 .map(Datum::Point)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_LINE => Line::from_str(text)
                 .map(Datum::Line)
                 .map_err(|error| convert_geometry_error(oid, error)),
             OID_LSEG => LineSegment::from_str(text)
                 .map(Datum::LineSegment)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_BOX => GeoBox::from_str(text)
                 .map(Datum::Box)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_PATH => Path::from_str(text)
                 .map(Datum::Path)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_POLYGON => Polygon::from_str(text)
                 .map(Datum::Polygon)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_CIRCLE => Circle::from_str(text)
                 .map(Datum::Circle)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_JSON => JsonValue::parse(text)
                 .map(|_| Datum::Json(text.to_owned()))
                 .map_err(convert_json_error),
@@ -304,13 +308,13 @@ impl TypeIo {
                 .map_err(convert_json_error),
             OID_TSVECTOR => TsVector::parse(text)
                 .map(Datum::TsVector)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TSQUERY => TsQuery::parse(text)
                 .map(Datum::TsQuery)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_MONEY => Money::parse(text)
                 .map(Datum::Money)
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_XML => Xml::parse(text)
                 .map(Datum::Xml)
                 .map_err(|error| TypeIoError::invalid_input(error.to_string())),
@@ -319,39 +323,39 @@ impl TypeIo {
                 .map_err(|error| TypeIoError::invalid_input(error.to_string())),
             OID_INT4RANGE => Int4Range::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Int4(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INT8RANGE => Int8Range::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Int8(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_NUMRANGE => NumericRange::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Numeric(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_DATERANGE => DateRange::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Date(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TSRANGE => TimestampRange::from_str(text)
                 .map(|value| Datum::Range(Box::new(RangeDatum::Timestamp(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INT4MULTIRANGE => text
                 .parse::<crate::range::Int4Multirange>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int4(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_INT8MULTIRANGE => text
                 .parse::<Multirange<i64>>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Int8(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_NUMMULTIRANGE => text
                 .parse::<Multirange<Numeric>>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Numeric(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_DATEMULTIRANGE => text
                 .parse::<Multirange<Date>>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Date(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             OID_TSMULTIRANGE => text
                 .parse::<Multirange<Timestamp>>()
                 .map(|value| Datum::Multirange(Box::new(MultirangeDatum::Timestamp(value))))
-                .map_err(|error| convert_type_error(oid, error)),
+                .map_err(|error| convert_text_error(oid, text, error)),
             _ => Err(unknown_oid(oid)),
         }
     }
@@ -407,7 +411,8 @@ impl TypeIo {
             OID_FLOAT4 => Datum::Float4(f32::from_bits(reader.read_u32()?)),
             OID_FLOAT8 => Datum::Float8(f64::from_bits(reader.read_u64()?)),
             OID_NUMERIC => Datum::Numeric(decode_numeric(&mut reader)?),
-            OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME => Datum::Text(reader.read_text()?),
+            OID_TEXT | OID_VARCHAR | OID_BPCHAR => Datum::Text(reader.read_text()?),
+            OID_NAME => Datum::Text(truncate_name(&reader.read_text()?)),
             OID_CHAR => {
                 let value = reader.read_u8()?;
                 Datum::Text(char::from(value).to_string())
@@ -418,6 +423,17 @@ impl TypeIo {
                 Time::from_micros(reader.read_i64()?)
                     .map_err(|error| convert_type_error(oid, error))?,
             ),
+            OID_TIMETZ => {
+                let micros = reader.read_i64()?;
+                let zone_west = reader.read_i32()?;
+                let offset = zone_west
+                    .checked_neg()
+                    .ok_or_else(|| TypeIoError::out_of_range("timetz out of range"))?;
+                Datum::TimeTz(
+                    TimeTz::from_micros(micros, offset)
+                        .map_err(|error| convert_type_error(oid, error))?,
+                )
+            }
             OID_TIMESTAMP => Datum::Timestamp(Timestamp::from_micros(reader.read_i64()?)),
             OID_TIMESTAMPTZ => Datum::TimestampTz(TimestampTz::from_micros(reader.read_i64()?)),
             OID_INTERVAL => {
@@ -570,8 +586,11 @@ impl TypeIo {
             (OID_FLOAT4, Datum::Float4(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
             (OID_FLOAT8, Datum::Float8(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
             (OID_NUMERIC, Datum::Numeric(value)) => encode_numeric(value),
-            (OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME, Datum::Text(value)) => {
+            (OID_TEXT | OID_VARCHAR | OID_BPCHAR, Datum::Text(value)) => {
                 Ok(value.as_bytes().to_vec())
+            }
+            (OID_NAME, Datum::Text(value)) => {
+                Ok(truncate_name(value).into_bytes())
             }
             (OID_CHAR, Datum::Text(value)) => {
                 let byte = value.bytes().next().unwrap_or(0);
@@ -580,6 +599,11 @@ impl TypeIo {
             (OID_BYTEA, Datum::Bytea(value)) => Ok(value.clone()),
             (OID_DATE, Datum::Date(value)) => Ok(value.days().to_be_bytes().to_vec()),
             (OID_TIME, Datum::Time(value)) => Ok(value.micros().to_be_bytes().to_vec()),
+            (OID_TIMETZ, Datum::TimeTz(value)) => {
+                let mut bytes = value.micros().to_be_bytes().to_vec();
+                bytes.extend_from_slice(&(-value.offset_seconds()).to_be_bytes());
+                Ok(bytes)
+            }
             (OID_TIMESTAMP, Datum::Timestamp(value)) => Ok(value.micros().to_be_bytes().to_vec()),
             (OID_TIMESTAMPTZ, Datum::TimestampTz(value)) => {
                 Ok(value.micros().to_be_bytes().to_vec())
@@ -802,7 +826,7 @@ impl TypeIo {
                 }
                 Ok(length)
             }
-            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => {
+            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME | OID_TIMETZ => {
                 if modifiers.len() != 1 {
                     return Err(invalid_typmod("time type requires one precision modifier"));
                 }
@@ -844,7 +868,7 @@ impl TypeIo {
             }
             OID_VARCHAR | OID_BPCHAR => Ok(format!("({})", typmod - VARHDRSZ)),
             OID_BIT | OID_VARBIT => Ok(format!("({typmod})")),
-            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME => Ok(format!("({typmod})")),
+            OID_TIMESTAMP | OID_TIMESTAMPTZ | OID_TIME | OID_TIMETZ => Ok(format!("({typmod})")),
             OID_INTERVAL => Ok(describe_interval_typmod(typmod)),
             _ => Err(TypeIoError::new(
                 "0A000",
@@ -993,6 +1017,39 @@ fn apply_typmod(
                 value.micros(),
                 precision,
             )?)))
+        }
+        OID_TIME => {
+            let Datum::Time(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let precision = u32::try_from(typmod).map_err(|_| invalid_typmod("time precision"))?;
+            if precision > 6 {
+                return Err(invalid_typmod(format!(
+                    "precision {precision} must be between 0 and 6"
+                )));
+            }
+            Ok(Datum::Time(
+                Time::from_micros(round_micros(value.micros(), precision)?)
+                    .map_err(|error| convert_type_error(oid, error))?,
+            ))
+        }
+        OID_TIMETZ => {
+            let Datum::TimeTz(value) = datum else {
+                return Err(datum_mismatch(oid, &datum));
+            };
+            let precision = u32::try_from(typmod).map_err(|_| invalid_typmod("time precision"))?;
+            if precision > 6 {
+                return Err(invalid_typmod(format!(
+                    "precision {precision} must be between 0 and 6"
+                )));
+            }
+            Ok(Datum::TimeTz(
+                TimeTz::from_micros(
+                    round_micros(value.micros(), precision)?,
+                    value.offset_seconds(),
+                )
+                .map_err(|error| convert_type_error(oid, error))?,
+            ))
         }
         OID_INTERVAL => {
             let Datum::Interval(value) = datum else {
@@ -1246,6 +1303,82 @@ fn convert_type_error(oid: u32, error: TypeError) -> TypeIoError {
         TypeError::NumericOverflow => TypeIoError::out_of_range("numeric field overflow"),
         TypeError::Scale(message) => TypeIoError::out_of_range(message),
         TypeError::DivisionByZero => TypeIoError::new("22012", "division by zero"),
+        TypeError::TimeZoneOutOfRange(message) => TypeIoError::new(
+            "22009",
+            format!("time zone displacement out of range: \"{message}\""),
+        ),
+    }
+}
+
+/// Maps a text-input [`TypeError`] to PostgreSQL's message and SQLSTATE for
+/// `oid`.
+fn convert_text_error(oid: u32, text: &str, error: TypeError) -> TypeIoError {
+    let label = type_label(oid);
+    match oid {
+        OID_DATE | OID_TIME | OID_TIMESTAMP | OID_TIMESTAMPTZ => match error {
+            TypeError::InvalidInput(_) => TypeIoError::new(
+                "22007",
+                format!("invalid input syntax for type {label}: {text:?}"),
+            ),
+            TypeError::OutOfRange(_) => TypeIoError::new(
+                "22008",
+                format!("date/time field value out of range: {text:?}"),
+            ),
+            other => convert_type_error(oid, other),
+        },
+        OID_TIMETZ => match error {
+            TypeError::InvalidInput(_) => TypeIoError::new(
+                "22007",
+                format!("invalid input syntax for type {label}: {text:?}"),
+            ),
+            TypeError::OutOfRange(_) => TypeIoError::new(
+                "22008",
+                format!("date/time field value out of range: {text:?}"),
+            ),
+            TypeError::TimeZoneOutOfRange(_) => TypeIoError::new(
+                "22009",
+                format!("time zone displacement out of range: {text:?}"),
+            ),
+            other => convert_type_error(oid, other),
+        },
+        OID_INTERVAL => match error {
+            TypeError::NumericOverflow => TypeIoError::out_of_range("interval out of range"),
+            _ => TypeIoError::new(
+                "22007",
+                format!("invalid input syntax for type {label}: {text:?}"),
+            ),
+        },
+        OID_INET | OID_CIDR | OID_MACADDR | OID_MACADDR8 => match error {
+            TypeError::InvalidInput(message) if oid == OID_CIDR && message.contains("host bits") => {
+                TypeIoError::invalid_input(format!("invalid cidr value: {text:?}"))
+            }
+            _ => TypeIoError::invalid_input(format!(
+                "invalid input syntax for type {label}: {text:?}"
+            )),
+        },
+        OID_MONEY => match error {
+            TypeError::NumericOverflow => TypeIoError::out_of_range(format!(
+                "value \"{text}\" is out of range for type money"
+            )),
+            _ => TypeIoError::invalid_input(format!(
+                "invalid input syntax for type {label}: {text:?}"
+            )),
+        },
+        OID_UUID | OID_BIT | OID_VARBIT => match error {
+            TypeError::OutOfRange(_) | TypeError::NumericOverflow => {
+                TypeIoError::out_of_range(format!("{text:?} is out of range for type {label}"))
+            }
+            _ => TypeIoError::invalid_input(format!(
+                "invalid input syntax for type {label}: {text:?}"
+            )),
+        },
+        OID_NUMERIC => match error {
+            TypeError::InvalidInput(_) => TypeIoError::invalid_input(format!(
+                "invalid input syntax for type {label}: {text:?}"
+            )),
+            other => convert_type_error(oid, other),
+        },
+        _ => convert_type_error(oid, error),
     }
 }
 
@@ -1270,7 +1403,20 @@ fn type_error(error: TypeError) -> TypeIoError {
         TypeError::NumericOverflow => TypeIoError::out_of_range("numeric field overflow"),
         TypeError::Scale(message) => TypeIoError::out_of_range(message),
         TypeError::DivisionByZero => TypeIoError::new("22012", "division by zero"),
+        TypeError::TimeZoneOutOfRange(message) => TypeIoError::new(
+            "22009",
+            format!("time zone displacement out of range: {message}"),
+        ),
     }
+}
+
+/// Truncates a name to PostgreSQL's 63-byte limit on a UTF-8 boundary.
+fn truncate_name(text: &str) -> String {
+    let mut end = text.len().min(63);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// Builds an invalid input error for `oid`.
@@ -1319,6 +1465,7 @@ fn type_label(oid: u32) -> &'static str {
         OID_BYTEA => "bytea",
         OID_DATE => "date",
         OID_TIME => "time",
+        OID_TIMETZ => "time with time zone",
         OID_TIMESTAMP => "timestamp",
         OID_TIMESTAMPTZ => "timestamp with time zone",
         OID_INTERVAL => "interval",
@@ -1357,6 +1504,7 @@ fn array_element_oid(oid: u32) -> Option<u32> {
         OID_JSONB_ARRAY => OID_JSONB,
         OID_DATE_ARRAY => OID_DATE,
         OID_TIME_ARRAY => OID_TIME,
+        OID_TIMETZ_ARRAY => OID_TIMETZ,
         OID_TIMESTAMP_ARRAY => OID_TIMESTAMP,
         OID_TIMESTAMPTZ_ARRAY => OID_TIMESTAMPTZ,
         OID_INTERVAL_ARRAY => OID_INTERVAL,
@@ -1395,6 +1543,7 @@ pub fn array_type_oid(element: u32) -> Option<u32> {
         OID_JSONB => OID_JSONB_ARRAY,
         OID_DATE => OID_DATE_ARRAY,
         OID_TIME => OID_TIME_ARRAY,
+        OID_TIMETZ => OID_TIMETZ_ARRAY,
         OID_TIMESTAMP => OID_TIMESTAMP_ARRAY,
         OID_TIMESTAMPTZ => OID_TIMESTAMPTZ_ARRAY,
         OID_INTERVAL => OID_INTERVAL_ARRAY,

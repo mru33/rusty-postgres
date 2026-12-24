@@ -5,9 +5,11 @@ use std::f64::consts::PI;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_NUMERIC, OID_TEXT, OID_TIMESTAMP,
+    OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ,
 };
 
 use crate::error::FuncError;
@@ -49,6 +51,62 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         true,
         to_char_timestamp,
+    )?;
+    scalar(
+        registry,
+        "to_char",
+        &[OID_DATE, OID_TEXT],
+        OID_TEXT,
+        true,
+        to_char_date,
+    )?;
+    scalar(
+        registry,
+        "to_char",
+        &[OID_TIMESTAMPTZ, OID_TEXT],
+        OID_TEXT,
+        true,
+        to_char_timestamptz,
+    )?;
+    scalar(
+        registry,
+        "to_char",
+        &[OID_INTERVAL, OID_TEXT],
+        OID_TEXT,
+        true,
+        to_char_interval,
+    )?;
+    scalar(
+        registry,
+        "to_char",
+        &[OID_FLOAT8, OID_TEXT],
+        OID_TEXT,
+        true,
+        to_char_numeric,
+    )?;
+    scalar(
+        registry,
+        "to_date",
+        &[OID_TEXT, OID_TEXT],
+        OID_DATE,
+        true,
+        to_date,
+    )?;
+    scalar(
+        registry,
+        "to_timestamp",
+        &[OID_TEXT, OID_TEXT],
+        OID_TIMESTAMPTZ,
+        true,
+        to_timestamp_text,
+    )?;
+    scalar(
+        registry,
+        "to_timestamp",
+        &[OID_FLOAT8],
+        OID_TIMESTAMPTZ,
+        true,
+        to_timestamp_epoch,
     )?;
     scalar(
         registry,
@@ -134,7 +192,8 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
     }
 }
 
-/// `format(template, ...)` with `%s`, `%I`, `%L` and `%%`.
+/// `format(template, ...)` with `%s`, `%I`, `%L`, `%%`, optional width,
+/// `-` left alignment, and positional arguments (`%2$s`).
 fn format(args: &[Datum]) -> Result<Datum, FuncError> {
     let template = match args.first() {
         Some(Datum::Text(template)) => template,
@@ -143,48 +202,117 @@ fn format(args: &[Datum]) -> Result<Datum, FuncError> {
     };
     let values = &args[1..];
     let mut out = String::new();
-    let mut next = 0;
-    let mut characters = template.chars();
+    let mut next = 0usize;
+    let mut characters = template.chars().peekable();
     while let Some(character) = characters.next() {
         if character != '%' {
             out.push(character);
             continue;
         }
-        match characters.next() {
-            Some('%') => out.push('%'),
-            Some(specifier @ ('s' | 'I' | 'L')) => {
-                let value = values.get(next).unwrap_or(&Datum::Null);
-                next += 1;
-                match specifier {
-                    's' => {
-                        if !value.is_null() {
-                            out.push_str(&value.to_string());
-                        }
-                    }
-                    'I' => match value {
-                        Datum::Null => {
-                            return Err(FuncError::InvalidArgument(
-                                "null values cannot be formatted as an SQL identifier".into(),
-                            ));
-                        }
-                        other => out.push_str(&quote_identifier(&other.to_string())),
-                    },
-                    _ => match value {
-                        Datum::Null => out.push_str("NULL"),
-                        other => out.push_str(&quote_literal_text(&other.to_string())),
-                    },
+        let mut positional: Option<usize> = None;
+        let saved = characters.clone();
+        let mut digits = String::new();
+        while let Some(digit) = characters.peek().copied() {
+            if digit.is_ascii_digit() {
+                digits.push(digit);
+                characters.next();
+            } else {
+                break;
+            }
+        }
+        if !digits.is_empty() {
+            if characters.peek() == Some(&'$') {
+                characters.next();
+                let position: usize =
+                    digits.parse().map_err(|_| {
+                        FuncError::InvalidArgument("invalid format() position".into())
+                    })?;
+                if position == 0 {
+                    return Err(FuncError::InvalidArgument(
+                        "format() position must be at least 1".into(),
+                    ));
                 }
+                positional = Some(position - 1);
+            } else {
+                characters = saved;
             }
-            Some(other) => {
-                return Err(FuncError::InvalidArgument(format!(
-                    "unrecognized format() type specifier \"{other}\""
-                )));
+        }
+        let mut left_aligned = false;
+        if characters.peek() == Some(&'-') {
+            left_aligned = true;
+            characters.next();
+        }
+        let mut width_text = String::new();
+        while let Some(digit) = characters.peek().copied() {
+            if digit.is_ascii_digit() {
+                width_text.push(digit);
+                characters.next();
+            } else {
+                break;
             }
+        }
+        let width: usize = width_text.parse().unwrap_or(0);
+        let specifier = match characters.next() {
+            Some('%') => {
+                out.push('%');
+                continue;
+            }
+            Some(specifier) => specifier,
             None => {
                 return Err(FuncError::InvalidArgument(
                     "unterminated format() type specifier".into(),
                 ));
             }
+        };
+        if !matches!(specifier, 's' | 'I' | 'L') {
+            return Err(FuncError::InvalidArgument(format!(
+                "unrecognized format() type specifier \"{specifier}\""
+            )));
+        }
+        let index = match positional {
+            Some(index) => index,
+            None => {
+                let index = next;
+                next += 1;
+                index
+            }
+        };
+        let value = values.get(index).ok_or_else(|| {
+            FuncError::InvalidArgument("too few arguments for format()".into())
+        })?;
+        let rendered = match specifier {
+            's' => {
+                if value.is_null() {
+                    String::new()
+                } else {
+                    value.to_string()
+                }
+            }
+            'I' => match value {
+                Datum::Null => {
+                    return Err(FuncError::InvalidArgument(
+                        "null values cannot be formatted as an SQL identifier".into(),
+                    ));
+                }
+                other => quote_identifier(&other.to_string()),
+            },
+            _ => match value {
+                Datum::Null => "NULL".to_owned(),
+                other => quote_literal_text(&other.to_string()),
+            },
+        };
+        let rendered_width = rendered.chars().count();
+        if width > rendered_width {
+            let padding = width - rendered_width;
+            if left_aligned {
+                out.push_str(&rendered);
+                out.extend(std::iter::repeat_n(' ', padding));
+            } else {
+                out.extend(std::iter::repeat_n(' ', padding));
+                out.push_str(&rendered);
+            }
+        } else {
+            out.push_str(&rendered);
         }
     }
     Ok(Datum::Text(out))
@@ -203,8 +331,14 @@ fn numeric_as_f64(value: &Datum) -> Result<f64, FuncError> {
     }
 }
 
-/// Formats a number with a basic `to_char` template (`9`, `0`, `.`, `,`).
+/// Formats a number with a PostgreSQL `to_char` numeric template (`9`, `0`,
+/// `.`, `,`, and the `FM` fill-mode prefix).
 fn format_numeric(value: f64, pattern: &str) -> String {
+    let (fill_mode, pattern) = if pattern.len() >= 2 && pattern[..2].eq_ignore_ascii_case("FM") {
+        (true, &pattern[2..])
+    } else {
+        (false, pattern)
+    };
     let (integer_pattern, fraction_pattern) = match pattern.split_once('.') {
         Some((integer, fraction)) => (integer, fraction),
         None => (pattern, ""),
@@ -212,24 +346,33 @@ fn format_numeric(value: f64, pattern: &str) -> String {
     let integer_places = integer_pattern
         .chars()
         .filter(|character| matches!(character, '9' | '0'))
-        .count();
+        .count()
+        .max(1);
     let fraction_places = fraction_pattern
         .chars()
         .filter(|character| matches!(character, '9' | '0'))
         .count();
     let negative = value.is_sign_negative() && value != 0.0;
-    let rendered = format!("{:.*}", fraction_places, value.abs());
+    let absolute = value.abs();
+    let factor = 10f64.powi(fraction_places as i32);
+    let rounded = (absolute * factor + 0.5).floor() / factor;
+    let rendered = format!("{:.*}", fraction_places, rounded);
     let (integer_text, fraction_text) = match rendered.split_once('.') {
         Some((integer, fraction)) => (integer, fraction),
         None => (rendered.as_str(), ""),
     };
+    let digit_count = integer_text.chars().filter(char::is_ascii_digit).count();
+    if digit_count > integer_places {
+        let mut out = "#".repeat(integer_places);
+        if fraction_places > 0 {
+            out.push('.');
+            out.push_str(&"#".repeat(fraction_places));
+        }
+        return out;
+    }
     let mut integer_text = integer_text.to_owned();
     if integer_pattern.contains(',') {
         integer_text = group_thousands(&integer_text);
-    }
-    let digit_count = integer_text.chars().filter(char::is_ascii_digit).count();
-    if digit_count > integer_places {
-        return "#".repeat(integer_places.max(digit_count));
     }
     let pad_character = if integer_pattern.starts_with('0') {
         '0'
@@ -241,13 +384,22 @@ fn format_numeric(value: f64, pattern: &str) -> String {
     if negative {
         out.push('-');
     }
-    for _ in 0..padding {
-        out.push(pad_character);
+    if !fill_mode {
+        for _ in 0..padding {
+            out.push(pad_character);
+        }
     }
     out.push_str(&integer_text);
     if fraction_places > 0 {
-        out.push('.');
-        out.push_str(fraction_text);
+        let fraction = if fill_mode {
+            fraction_text.trim_end_matches('0')
+        } else {
+            fraction_text
+        };
+        if !fraction.is_empty() {
+            out.push('.');
+            out.push_str(fraction);
+        }
     }
     out
 }
@@ -271,32 +423,164 @@ fn to_char_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text(format_numeric(value, pattern)))
 }
 
-/// `to_char(timestamp, template)` with the common date fields.
-fn to_char_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
-    let timestamp = match args.first() {
-        Some(Datum::Timestamp(value)) => *value,
-        Some(Datum::Date(value)) => rusty_types::datetime::Timestamp::from_date_time(
-            *value,
-            rusty_types::datetime::Time::MIDNIGHT,
-        )
-        .map_err(|_| FuncError::Overflow)?,
-        other => return Err(wrong_type("timestamp", other)),
-    };
-    let pattern = text_arg(args, 1)?;
-    let (year, month, day) = timestamp.date().to_ymd();
-    let (hour, minute, second, _) = timestamp.time().hms_micro();
-    let tokens: [(&str, String); 8] = [
+/// Month names used by `to_char` and `to_date`.
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Weekday names, Sunday first.
+const DAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// Formats a timestamp using a PostgreSQL `to_char` date/time template.
+fn format_timestamp_pattern(timestamp: Timestamp, pattern: &str) -> String {
+    if !timestamp.is_finite() {
+        return timestamp.to_string();
+    }
+    let date = timestamp.date();
+    let (year, month, day) = date.to_ymd();
+    let (hour, minute, second, micro) = timestamp.time().hms_micro();
+    let weekday = ((date.days_since_unix_epoch() + 4).rem_euclid(7)) as usize;
+    let iso_weekday = ((date.days_since_unix_epoch() + 3).rem_euclid(7) + 1) as usize;
+    let jan1 = Date::from_ymd(year, 1, 1).unwrap_or(Date::POSTGRES_EPOCH);
+    let day_of_year = date.days() - jan1.days() + 1;
+    let quarter = (month - 1) / 3 + 1;
+    let century = (year - 1).div_euclid(100) + 1;
+    let julian = i64::from(date.days()) + 2_451_545;
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    let month_name = MONTH_NAMES[(month - 1) as usize];
+    let day_name = DAY_NAMES[weekday];
+    let tokens: Vec<(&str, String)> = vec![
         ("YYYY", format!("{year:04}")),
-        ("YY", format!("{:02}", year.rem_euclid(100))),
-        ("MM", format!("{month:02}")),
-        ("DD", format!("{day:02}")),
         ("HH24", format!("{hour:02}")),
+        ("HH12", format!("{hour12:02}")),
+        ("Month", format!("{month_name:<9}")),
+        ("MONTH", format!("{:<9}", month_name.to_uppercase())),
+        ("Month", format!("{month_name:<9}")),
+        ("Day", format!("{day_name:<9}")),
+        ("DAY", format!("{:<9}", day_name.to_uppercase())),
+        ("Mon", month_name[..3].to_owned()),
+        ("MON", month_name[..3].to_uppercase()),
+        ("DDD", format!("{day_of_year:03}")),
+        ("DD", format!("{day:02}")),
+        ("MM", format!("{month:02}")),
         ("MI", format!("{minute:02}")),
         ("SS", format!("{second:02}")),
-        (
-            "HH12",
-            format!("{:02}", if hour % 12 == 0 { 12 } else { hour % 12 }),
-        ),
+        ("MS", format!("{:03}", micro / 1_000)),
+        ("US", format!("{micro:06}")),
+        ("AM", if hour < 12 { "AM" } else { "PM" }.to_owned()),
+        ("PM", if hour < 12 { "AM" } else { "PM" }.to_owned()),
+        ("am", if hour < 12 { "am" } else { "pm" }.to_owned()),
+        ("pm", if hour < 12 { "am" } else { "pm" }.to_owned()),
+        ("HH", format!("{hour12:02}")),
+        ("YY", format!("{:02}", year.rem_euclid(100))),
+        ("Q", quarter.to_string()),
+        ("CC", century.to_string()),
+        ("J", julian.to_string()),
+        ("ID", iso_weekday.to_string()),
+        ("D", (weekday + 1).to_string()),
+        ("TZ", "UTC".to_owned()),
+        ("OF", "+00".to_owned()),
+    ];
+    let mut out = String::new();
+    let mut position = 0;
+    while position < pattern.len() {
+        let rest = &pattern[position..];
+        let mut matched = false;
+        for (token, replacement) in &tokens {
+            if rest.starts_with(token) {
+                out.push_str(replacement);
+                position += token.len();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let character = rest.chars().next().unwrap_or(' ');
+            out.push(character);
+            position += character.len_utf8();
+        }
+    }
+    out
+}
+
+/// `to_char(timestamp, template)`.
+fn to_char_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamp_datum(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    Ok(Datum::Text(format_timestamp_pattern(timestamp, pattern)))
+}
+
+/// Extracts a timestamp from a date/timestamp/timestamptz datum.
+fn timestamp_datum(args: &[Datum], index: usize) -> Result<Timestamp, FuncError> {
+    match args.get(index) {
+        Some(Datum::Timestamp(value)) => Ok(*value),
+        Some(Datum::TimestampTz(value)) => Ok(value.as_timestamp()),
+        Some(Datum::Date(value)) => {
+            Timestamp::from_date_time(*value, Time::MIDNIGHT).map_err(|_| FuncError::Overflow)
+        }
+        other => Err(wrong_type("timestamp", other)),
+    }
+}
+
+/// `to_char(date, template)`.
+fn to_char_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamp_datum(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    Ok(Datum::Text(format_timestamp_pattern(timestamp, pattern)))
+}
+
+/// `to_char(timestamptz, template)`.
+fn to_char_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let timestamp = timestamp_datum(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    Ok(Datum::Text(format_timestamp_pattern(timestamp, pattern)))
+}
+
+/// `to_char(interval, template)`.
+fn to_char_interval(args: &[Datum]) -> Result<Datum, FuncError> {
+    let interval = match args.first() {
+        Some(Datum::Interval(value)) => *value,
+        other => return Err(wrong_type("interval", other)),
+    };
+    let pattern = text_arg(args, 1)?;
+    let years = interval.months / 12;
+    let months = interval.months % 12;
+    let days = interval.days;
+    let hours = interval.micros / 3_600_000_000;
+    let minutes = interval.micros / 60_000_000 % 60;
+    let seconds = interval.micros / 1_000_000 % 60;
+    let micro = interval.micros % 1_000_000;
+    let tokens: Vec<(&str, String)> = vec![
+        ("YYYY", format!("{years:04}")),
+        ("HH24", format!("{hours:02}")),
+        ("HH12", format!("{:02}", hours % 24)),
+        ("DD", format!("{days:02}")),
+        ("MM", format!("{months:02}")),
+        ("MI", format!("{minutes:02}")),
+        ("SS", format!("{seconds:02}")),
+        ("MS", format!("{:03}", micro / 1_000)),
+        ("US", format!("{micro:06}")),
+        ("HH", format!("{hours:02}")),
+        ("YY", format!("{:02}", years.rem_euclid(100))),
     ];
     let mut out = String::new();
     let mut position = 0;
@@ -318,6 +602,246 @@ fn to_char_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
         }
     }
     Ok(Datum::Text(out))
+}
+
+/// Fields extracted by `to_date` and `to_timestamp`.
+struct TemplateFields {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    micro: u32,
+    day_of_year: Option<u32>,
+}
+
+impl Default for TemplateFields {
+    fn default() -> Self {
+        Self {
+            year: 1,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            micro: 0,
+            day_of_year: None,
+        }
+    }
+}
+
+/// Reads between `min` and `max` digits from `input` at `position`.
+fn take_digits(
+    input: &str,
+    position: usize,
+    min: usize,
+    max: usize,
+) -> Option<(u32, usize)> {
+    let bytes = input.as_bytes();
+    let mut end = position;
+    while end < bytes.len() && end - position < max && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end - position < min {
+        return None;
+    }
+    let value: u32 = input[position..end].parse().ok()?;
+    Some((value, end))
+}
+
+/// Parses `text` according to a PostgreSQL date/time template.
+fn parse_template_fields(input: &str, pattern: &str) -> Result<TemplateFields, FuncError> {
+    let mut fields = TemplateFields::default();
+    let mut input_pos = 0usize;
+    let mut pattern_pos = 0usize;
+    while pattern_pos < pattern.len() {
+        let rest = &pattern[pattern_pos..];
+        if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("FM") {
+            pattern_pos += 2;
+            continue;
+        }
+        let token = ["YYYY", "Month", "HH24", "HH12", "DDD", "Mon", "YY", "MM", "DD", "HH", "MI", "SS", "MS", "US"]
+            .iter()
+            .copied()
+            .find(|token| rest.len() >= token.len() && rest[..token.len()].eq_ignore_ascii_case(token));
+        if let Some(token) = token {
+            let upper = token.to_ascii_uppercase();
+            match upper.as_str() {
+                "YYYY" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 4, 4).ok_or_else(|| template_error(input, token))?;
+                    fields.year = value as i32;
+                    input_pos = next;
+                }
+                "YY" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 2, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.year = if value < 70 { 2000 + value as i32 } else { 1900 + value as i32 };
+                    input_pos = next;
+                }
+                "MM" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.month = value;
+                    input_pos = next;
+                }
+                "DD" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.day = value;
+                    input_pos = next;
+                }
+                "DDD" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 3).ok_or_else(|| template_error(input, token))?;
+                    fields.day_of_year = Some(value);
+                    input_pos = next;
+                }
+                "HH24" | "HH12" | "HH" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.hour = value;
+                    input_pos = next;
+                }
+                "MI" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.minute = value;
+                    input_pos = next;
+                }
+                "SS" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 2).ok_or_else(|| template_error(input, token))?;
+                    fields.second = value;
+                    input_pos = next;
+                }
+                "MS" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 3).ok_or_else(|| template_error(input, token))?;
+                    fields.micro = value * 1_000;
+                    input_pos = next;
+                }
+                "US" => {
+                    let (value, next) =
+                        take_digits(input, input_pos, 1, 6).ok_or_else(|| template_error(input, token))?;
+                    fields.micro = value;
+                    input_pos = next;
+                }
+                "MON" => {
+                    let remaining = &input[input_pos..];
+                    let lowered = remaining.to_ascii_lowercase();
+                    let index = MONTH_NAMES
+                        .iter()
+                        .position(|name| lowered.starts_with(&name[..3].to_ascii_lowercase()))
+                        .ok_or_else(|| template_error(input, token))?;
+                    fields.month = index as u32 + 1;
+                    input_pos += if lowered.starts_with(&MONTH_NAMES[index].to_ascii_lowercase()) {
+                        MONTH_NAMES[index].len()
+                    } else {
+                        3
+                    };
+                }
+                "MONTH" => {
+                    let remaining = &input[input_pos..];
+                    let lowered = remaining.to_ascii_lowercase();
+                    let index = MONTH_NAMES
+                        .iter()
+                        .position(|name| lowered.starts_with(&name.to_ascii_lowercase()))
+                        .or_else(|| {
+                            MONTH_NAMES
+                                .iter()
+                                .position(|name| lowered.starts_with(&name[..3].to_ascii_lowercase()))
+                        })
+                        .ok_or_else(|| template_error(input, token))?;
+                    fields.month = index as u32 + 1;
+                    let name_len = if lowered.starts_with(&MONTH_NAMES[index].to_ascii_lowercase()) {
+                        MONTH_NAMES[index].len()
+                    } else {
+                        3
+                    };
+                    input_pos += name_len;
+                }
+                _ => {}
+            }
+        } else {
+            let character = rest.chars().next().unwrap_or(' ');
+            if input[input_pos..].starts_with(character) {
+                input_pos += character.len_utf8();
+            } else if character != ' ' {
+                return Err(template_error(input, &character.to_string()));
+            }
+            pattern_pos += character.len_utf8();
+        }
+    }
+    Ok(fields)
+}
+
+/// Builds a template parse error.
+fn template_error(input: &str, token: &str) -> FuncError {
+    FuncError::InvalidDatetimeFormat(format!(
+        "invalid value for \"{token}\" in \"{input}\""
+    ))
+}
+
+/// Converts parsed template fields into a calendar date.
+fn template_date(fields: &TemplateFields, input: &str) -> Result<Date, FuncError> {
+    if let Some(day_of_year) = fields.day_of_year {
+        let jan1 = Date::from_ymd(fields.year, 1, 1)
+            .map_err(|_| date_out_of_range(input))?;
+        return jan1
+            .add_days(day_of_year as i32 - 1)
+            .map_err(|_| date_out_of_range(input));
+    }
+    Date::from_ymd(fields.year, fields.month, fields.day)
+        .map_err(|_| date_out_of_range(input))
+}
+
+/// Builds PostgreSQL's date/time field out-of-range error.
+fn date_out_of_range(input: &str) -> FuncError {
+    FuncError::DateTimeFieldOutOfRange(format!(
+        "date/time field value out of range: \"{input}\""
+    ))
+}
+
+/// `to_date(text, template)`.
+fn to_date(args: &[Datum]) -> Result<Datum, FuncError> {
+    let input = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let fields = parse_template_fields(input, pattern)?;
+    template_date(&fields, input).map(Datum::Date)
+}
+
+/// `to_timestamp(text, template)`.
+fn to_timestamp_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let input = text_arg(args, 0)?;
+    let pattern = text_arg(args, 1)?;
+    let fields = parse_template_fields(input, pattern)?;
+    let date = template_date(&fields, input)?;
+    let time = Time::from_hms_micro(fields.hour, fields.minute, fields.second, fields.micro)
+        .map_err(|_| date_out_of_range(input))?;
+    let timestamp = Timestamp::from_date_time(date, time).map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(
+        timestamp.micros(),
+    )))
+}
+
+/// `to_timestamp(double precision)`: seconds since the Unix epoch.
+fn to_timestamp_epoch(args: &[Datum]) -> Result<Datum, FuncError> {
+    let seconds = match args.first() {
+        Some(Datum::Float8(value)) => *value,
+        Some(Datum::Float4(value)) => f64::from(*value),
+        Some(Datum::Numeric(value)) => value.to_string().parse().unwrap_or(f64::NAN),
+        Some(Datum::Int4(value)) => f64::from(*value),
+        Some(Datum::Int8(value)) => *value as f64,
+        other => return Err(wrong_type("double precision", other)),
+    };
+    if !seconds.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    let micros = (seconds * 1_000_000.0).round() - 946_684_800.0 * 1_000_000.0;
+    let micros = i64::try_from(micros as i128).map_err(|_| FuncError::Overflow)?;
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(micros)))
 }
 
 /// `pg_typeof(any)`: the SQL name of the argument type.

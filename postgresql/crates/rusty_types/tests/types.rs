@@ -203,11 +203,14 @@ fn time_trims_fraction_trailing_zeros() {
 }
 
 #[test]
-fn time_rejects_out_of_range() {
-    assert!("24:00:00".parse::<Time>().is_err());
+fn time_accepts_postgres_edge_cases() {
+    assert_eq!("24:00:00".parse::<Time>().unwrap(), Time::MAX);
+    assert_eq!("12:00:60".parse::<Time>().unwrap().to_string(), "12:01:00");
+    assert_eq!("123456".parse::<Time>().unwrap().to_string(), "12:34:56");
+    assert_eq!("12:34".parse::<Time>().unwrap().to_string(), "12:34:00");
+    assert!("25:00:00".parse::<Time>().is_err());
     assert!("12:60:00".parse::<Time>().is_err());
-    assert!("12:00:60".parse::<Time>().is_err());
-    assert!(Time::from_micros(86_400_000_000).is_err());
+    assert!(Time::from_micros(86_400_000_001).is_err());
     assert!(Time::from_hms_micro(1, 2, 3, 1_000_000).is_err());
 }
 

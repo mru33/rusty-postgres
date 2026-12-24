@@ -25,7 +25,7 @@ use crate::registry::{Registry, scalar};
 
 /// Registers the operators for one range type and its multirange.
 macro_rules! register_family {
-    ($registry:expr, $oid:expr, $moid:expr) => {{
+    ($registry:expr, $oid:expr, $moid:expr, $elem:expr) => {{
         scalar(
             $registry,
             "&&",
@@ -128,6 +128,55 @@ macro_rules! register_family {
             $moid,
             true,
             multi_difference,
+        )?;
+
+        scalar(
+            $registry,
+            "@>",
+            &[$oid, $elem],
+            OID_BOOL,
+            true,
+            range_contains_element,
+        )?;
+        scalar(
+            $registry,
+            "<@",
+            &[$elem, $oid],
+            OID_BOOL,
+            true,
+            element_contained_range,
+        )?;
+        scalar(
+            $registry,
+            "@>",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_contains_range,
+        )?;
+        scalar(
+            $registry,
+            "<@",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_contained_multi,
+        )?;
+        scalar(
+            $registry,
+            "@>",
+            &[$moid, $elem],
+            OID_BOOL,
+            true,
+            multi_contains_element,
+        )?;
+        scalar(
+            $registry,
+            "<@",
+            &[$elem, $moid],
+            OID_BOOL,
+            true,
+            element_contained_multi,
         )?;
     }};
 }
@@ -264,11 +313,17 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         range_merge,
     )?;
 
-    register_family!(registry, OID_INT4RANGE, OID_INT4MULTIRANGE);
-    register_family!(registry, OID_INT8RANGE, OID_INT8MULTIRANGE);
-    register_family!(registry, OID_NUMRANGE, OID_NUMMULTIRANGE);
-    register_family!(registry, OID_DATERANGE, OID_DATEMULTIRANGE);
-    register_family!(registry, OID_TSRANGE, OID_TSMULTIRANGE);
+    register_family!(registry, OID_INT4RANGE, OID_INT4MULTIRANGE, OID_INT4);
+    register_family!(registry, OID_INT8RANGE, OID_INT8MULTIRANGE, OID_INT8);
+    register_family!(registry, OID_NUMRANGE, OID_NUMMULTIRANGE, OID_NUMERIC);
+    register_family!(registry, OID_DATERANGE, OID_DATEMULTIRANGE, OID_DATE);
+    register_family!(registry, OID_TSRANGE, OID_TSMULTIRANGE, OID_TIMESTAMP);
+
+    scalar(registry, "int4multirange", &[crate::registry::OID_ANY], OID_INT4MULTIRANGE, true, int4multirange_ctor)?;
+    scalar(registry, "int8multirange", &[crate::registry::OID_ANY], OID_INT8MULTIRANGE, true, int8multirange_ctor)?;
+    scalar(registry, "nummultirange", &[crate::registry::OID_ANY], OID_NUMMULTIRANGE, true, nummultirange_ctor)?;
+    scalar(registry, "datemultirange", &[crate::registry::OID_ANY], OID_DATEMULTIRANGE, true, datemultirange_ctor)?;
+    scalar(registry, "tsmultirange", &[crate::registry::OID_ANY], OID_TSMULTIRANGE, true, tsmultirange_ctor)?;
 
     registry.register_builtin(
         "range_agg",
@@ -858,6 +913,15 @@ fn upper_included<T: Ord>(range: &Range<T>) -> bool {
 
 /// `lower(range)`: the lower endpoint, or `NULL` when unbounded or empty.
 fn range_lower(args: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(Datum::Multirange(multirange)) = args.first() {
+        return Ok(match &**multirange {
+            MultirangeDatum::Int4(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Int4(*value)),
+            MultirangeDatum::Int8(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Int8(*value)),
+            MultirangeDatum::Numeric(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
+            MultirangeDatum::Date(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Date(*value)),
+            MultirangeDatum::Timestamp(r) => r.ranges().first().and_then(lower_endpoint).map_or(Datum::Null, |value| Datum::Timestamp(*value)),
+        });
+    }
     Ok(match range_arg(args, 0)? {
         RangeDatum::Int4(range) => {
             lower_endpoint(range).map_or(Datum::Null, |value| Datum::Int4(*value))
@@ -879,6 +943,15 @@ fn range_lower(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `upper(range)`: the upper endpoint, or `NULL` when unbounded or empty.
 fn range_upper(args: &[Datum]) -> Result<Datum, FuncError> {
+    if let Some(Datum::Multirange(multirange)) = args.first() {
+        return Ok(match &**multirange {
+            MultirangeDatum::Int4(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Int4(*value)),
+            MultirangeDatum::Int8(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Int8(*value)),
+            MultirangeDatum::Numeric(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Numeric(value.clone())),
+            MultirangeDatum::Date(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Date(*value)),
+            MultirangeDatum::Timestamp(r) => r.ranges().last().and_then(upper_endpoint).map_or(Datum::Null, |value| Datum::Timestamp(*value)),
+        });
+    }
     Ok(match range_arg(args, 0)? {
         RangeDatum::Int4(range) => {
             upper_endpoint(range).map_or(Datum::Null, |value| Datum::Int4(*value))
@@ -1006,6 +1079,218 @@ fn range_merge(args: &[Datum]) -> Result<Datum, FuncError> {
         }))),
         other => Err(wrong_type("range or multirange", other)),
     }
+}
+
+/// Extracts a typed element from a datum for range containment.
+fn range_contains_element(args: &[Datum]) -> Result<Datum, FuncError> {
+    let range = range_arg(args, 0)?;
+    let element = args.get(1).unwrap_or(&Datum::Null);
+    let contains = match (range, element) {
+        (RangeDatum::Int4(r), Datum::Int4(v)) => r.contains(v),
+        (RangeDatum::Int8(r), Datum::Int8(v)) => r.contains(v),
+        (RangeDatum::Numeric(r), Datum::Numeric(v)) => r.contains(v),
+        (RangeDatum::Date(r), Datum::Date(v)) => r.contains(v),
+        (RangeDatum::Timestamp(r), Datum::Timestamp(v)) => r.contains(v),
+        _ => return Err(range_element_mismatch(range, element)),
+    };
+    Ok(Datum::Bool(contains))
+}
+
+/// Builds the error for a mismatched range element.
+fn range_element_mismatch(range: &RangeDatum, element: &Datum) -> FuncError {
+    FuncError::InvalidArgument(format!(
+        "cannot compare type {} with type {}",
+        range.type_name(),
+        element.type_name()
+    ))
+}
+
+/// `element <@ range`.
+fn element_contained_range(args: &[Datum]) -> Result<Datum, FuncError> {
+    range_contains_element(&[args.get(1).cloned().unwrap_or(Datum::Null), args.first().cloned().unwrap_or(Datum::Null)])
+}
+
+/// Checks whether a multirange contains a value datum.
+fn multi_contains_element(args: &[Datum]) -> Result<Datum, FuncError> {
+    let multirange = multirange_arg(args, 0)?;
+    let value = args.get(1).unwrap_or(&Datum::Null);
+    let contains = match (multirange, value) {
+        (MultirangeDatum::Int4(r), Datum::Int4(v)) => r.contains(v),
+        (MultirangeDatum::Int8(r), Datum::Int8(v)) => r.contains(v),
+        (MultirangeDatum::Numeric(r), Datum::Numeric(v)) => r.contains(v),
+        (MultirangeDatum::Date(r), Datum::Date(v)) => r.contains(v),
+        (MultirangeDatum::Timestamp(r), Datum::Timestamp(v)) => r.contains(v),
+        _ => {
+            return Err(FuncError::InvalidArgument(format!(
+                "cannot compare type {} with type {}",
+                multirange.type_name(),
+                value.type_name()
+            )));
+        }
+    };
+    Ok(Datum::Bool(contains))
+}
+
+/// `element <@ multirange`.
+fn element_contained_multi(args: &[Datum]) -> Result<Datum, FuncError> {
+    multi_contains_element(&[
+        args.get(1).cloned().unwrap_or(Datum::Null),
+        args.first().cloned().unwrap_or(Datum::Null),
+    ])
+}
+
+/// Checks whether a multirange contains a whole range datum.
+fn multi_contains_range(args: &[Datum]) -> Result<Datum, FuncError> {
+    let multirange = multirange_arg(args, 0)?;
+    let range = range_arg(args, 1)?;
+    let contains = match (multirange, range) {
+        (MultirangeDatum::Int4(m), RangeDatum::Int4(r)) => m.contains_range(r),
+        (MultirangeDatum::Int8(m), RangeDatum::Int8(r)) => m.contains_range(r),
+        (MultirangeDatum::Numeric(m), RangeDatum::Numeric(r)) => m.contains_range(r),
+        (MultirangeDatum::Date(m), RangeDatum::Date(r)) => m.contains_range(r),
+        (MultirangeDatum::Timestamp(m), RangeDatum::Timestamp(r)) => m.contains_range(r),
+        _ => {
+            return Err(FuncError::InvalidArgument(
+                "cannot compare range types".into(),
+            ));
+        }
+    };
+    Ok(Datum::Bool(contains))
+}
+
+/// `range <@ multirange`.
+fn range_contained_multi(args: &[Datum]) -> Result<Datum, FuncError> {
+    multi_contains_range(&[
+        args.get(1).cloned().unwrap_or(Datum::Null),
+        args.first().cloned().unwrap_or(Datum::Null),
+    ])
+}
+
+/// Builds an `int4multirange` from ranges.
+fn int4multirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = Int4Multirange::new();
+    for arg in flatten_range_args(args) {
+        match arg {
+            Datum::Range(r) => match &**r {
+                RangeDatum::Int4(value) => result.add(value.clone()),
+                _ => return Err(FuncError::InvalidArgument("expected int4range".into())),
+            },
+            Datum::Multirange(m) => match &**m {
+                MultirangeDatum::Int4(value) => {
+                    for range in value.ranges() {
+                        result.add(range.clone());
+                    }
+                }
+                _ => return Err(FuncError::InvalidArgument("expected int4multirange".into())),
+            },
+            _ => return Err(FuncError::InvalidArgument("expected int4range".into())),
+        }
+    }
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Int4(result))))
+}
+
+/// Builds an `int8multirange` from ranges.
+fn int8multirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = Int8Multirange::new();
+    for arg in flatten_range_args(args) {
+        match arg {
+            Datum::Range(r) => match &**r {
+                RangeDatum::Int8(value) => result.add(value.clone()),
+                _ => return Err(FuncError::InvalidArgument("expected int8range".into())),
+            },
+            Datum::Multirange(m) => match &**m {
+                MultirangeDatum::Int8(value) => {
+                    for range in value.ranges() {
+                        result.add(range.clone());
+                    }
+                }
+                _ => return Err(FuncError::InvalidArgument("expected int8multirange".into())),
+            },
+            _ => return Err(FuncError::InvalidArgument("expected int8range".into())),
+        }
+    }
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Int8(result))))
+}
+
+/// Builds a `nummultirange` from ranges.
+fn nummultirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = NumericMultirange::new();
+    for arg in flatten_range_args(args) {
+        match arg {
+            Datum::Range(r) => match &**r {
+                RangeDatum::Numeric(value) => result.add(value.clone()),
+                _ => return Err(FuncError::InvalidArgument("expected numrange".into())),
+            },
+            Datum::Multirange(m) => match &**m {
+                MultirangeDatum::Numeric(value) => {
+                    for range in value.ranges() {
+                        result.add(range.clone());
+                    }
+                }
+                _ => return Err(FuncError::InvalidArgument("expected nummultirange".into())),
+            },
+            _ => return Err(FuncError::InvalidArgument("expected numrange".into())),
+        }
+    }
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Numeric(result))))
+}
+
+/// Builds a `datemultirange` from ranges.
+fn datemultirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = DateMultirange::new();
+    for arg in flatten_range_args(args) {
+        match arg {
+            Datum::Range(r) => match &**r {
+                RangeDatum::Date(value) => result.add(value.clone()),
+                _ => return Err(FuncError::InvalidArgument("expected daterange".into())),
+            },
+            Datum::Multirange(m) => match &**m {
+                MultirangeDatum::Date(value) => {
+                    for range in value.ranges() {
+                        result.add(range.clone());
+                    }
+                }
+                _ => return Err(FuncError::InvalidArgument("expected datemultirange".into())),
+            },
+            _ => return Err(FuncError::InvalidArgument("expected daterange".into())),
+        }
+    }
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Date(result))))
+}
+
+/// Builds a `tsmultirange` from ranges.
+fn tsmultirange_ctor(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut result = TimestampMultirange::new();
+    for arg in flatten_range_args(args) {
+        match arg {
+            Datum::Range(r) => match &**r {
+                RangeDatum::Timestamp(value) => result.add(value.clone()),
+                _ => return Err(FuncError::InvalidArgument("expected tsrange".into())),
+            },
+            Datum::Multirange(m) => match &**m {
+                MultirangeDatum::Timestamp(value) => {
+                    for range in value.ranges() {
+                        result.add(range.clone());
+                    }
+                }
+                _ => return Err(FuncError::InvalidArgument("expected tsmultirange".into())),
+            },
+            _ => return Err(FuncError::InvalidArgument("expected tsrange".into())),
+        }
+    }
+    Ok(Datum::Multirange(Box::new(MultirangeDatum::Timestamp(result))))
+}
+
+/// Flattens array arguments into individual range datums.
+fn flatten_range_args(args: &[Datum]) -> Vec<&Datum> {
+    let mut out = Vec::new();
+    for arg in args {
+        match arg {
+            Datum::Array(items) => out.extend(items.iter()),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Adds a range or multirange to an accumulator.

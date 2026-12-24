@@ -104,6 +104,7 @@
 mod aggregate;
 mod arithmetic;
 mod array;
+mod bitstring;
 mod builtins;
 mod cast;
 mod catalog;

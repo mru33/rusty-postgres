@@ -30,6 +30,7 @@ pub(crate) fn resolve_type_name(type_name: &TypeName) -> Result<u32, SpiBridgeEr
         "timestamp" | "timestamp without time zone" => rusty_types::oid::OID_TIMESTAMP,
         "timestamptz" | "timestamp with time zone" => rusty_types::oid::OID_TIMESTAMPTZ,
         "time" | "time without time zone" => rusty_types::oid::OID_TIME,
+        "timetz" | "time with time zone" => rusty_types::oid::OID_TIMETZ,
         "interval" => rusty_types::oid::OID_INTERVAL,
         "uuid" => rusty_types::oid::OID_UUID,
         "json" => rusty_types::oid::OID_JSON,

@@ -129,19 +129,19 @@ fn json_type_names() {
 #[test]
 fn jsonb_sorts_and_deduplicates_keys() {
     let value = jsonb(r#"{"b":1,"a":2,"b":3}"#);
-    assert_eq!(value.to_string(), r#"{"a":2,"b":3}"#);
+    assert_eq!(value.to_string(), r#"{"a": 2, "b": 3}"#);
 }
 
 #[test]
 fn jsonb_sorts_keys_by_length_then_bytes() {
     let value = jsonb(r#"{"bb":1,"a":2,"ccc":3}"#);
-    assert_eq!(value.to_string(), r#"{"a":2,"bb":1,"ccc":3}"#);
+    assert_eq!(value.to_string(), r#"{"a": 2, "bb": 1, "ccc": 3}"#);
 }
 
 #[test]
 fn jsonb_normalizes_numbers_and_whitespace() {
     let value = jsonb(r#" { "a" : 1.0 , "b" : 1e2 , "c" : -0 , "d" : 0.0015 } "#);
-    assert_eq!(value.to_string(), r#"{"a":1,"b":100,"c":0,"d":0.0015}"#);
+    assert_eq!(value.to_string(), r#"{"a": 1, "b": 100, "c": 0, "d": 0.0015}"#);
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn jsonb_get_by_key_and_index() {
     let value = jsonb(r#"{"a":[10,20,{"b":"x"}]}"#);
     let array = value.get("a").unwrap();
     assert_eq!(array.get_index(0).unwrap().to_string(), "10");
-    assert_eq!(array.get_index(-1).unwrap().to_string(), r#"{"b":"x"}"#);
+    assert_eq!(array.get_index(-1).unwrap().to_string(), r#"{"b": "x"}"#);
     assert_eq!(
         array.get_index(-1).unwrap().get_text("b").as_deref(),
         Some("x")
@@ -215,7 +215,7 @@ fn jsonb_get_text_and_null_handling() {
     let value = jsonb(r#"{"a":null,"b":[1,2],"c":"text"}"#);
     assert_eq!(value.get("a").unwrap().to_string(), "null");
     assert!(value.get_text("a").is_none());
-    assert_eq!(value.get_text("b").as_deref(), Some("[1,2]"));
+    assert_eq!(value.get_text("b").as_deref(), Some("[1, 2]"));
     assert_eq!(value.get_text("c").as_deref(), Some("text"));
     assert!(value.get_text("missing").is_none());
 }
@@ -276,41 +276,41 @@ fn jsonb_containment_arrays() {
     assert!(left.contains(&jsonb("2")));
     assert!(!left.contains(&jsonb("[5]")));
     assert!(jsonb("2").contained_by(&left));
-    assert!(jsonb(r#"{"a":1}"#).contained_by(&jsonb(r#"{"a":1,"b":2}"#)));
+    assert!(jsonb(r#"{"a":1}"#).contained_by(&jsonb(r#"{"a": 1, "b": 2}"#)));
 }
 
 #[test]
 fn jsonb_concat() {
     assert_eq!(
         jsonb(r#"{"a":1}"#)
-            .concat(&jsonb(r#"{"a":2,"b":3}"#))
+            .concat(&jsonb(r#"{"a": 2, "b": 3}"#))
             .to_string(),
-        r#"{"a":2,"b":3}"#
+        r#"{"a": 2, "b": 3}"#
     );
-    assert_eq!(jsonb("[1]").concat(&jsonb("[2]")).to_string(), "[1,2]");
-    assert_eq!(jsonb("[1]").concat(&jsonb("2")).to_string(), "[1,2]");
-    assert_eq!(jsonb("1").concat(&jsonb("[2]")).to_string(), "[1,2]");
-    assert_eq!(jsonb("1").concat(&jsonb("2")).to_string(), "[1,2]");
+    assert_eq!(jsonb("[1]").concat(&jsonb("[2]")).to_string(), "[1, 2]");
+    assert_eq!(jsonb("[1]").concat(&jsonb("2")).to_string(), "[1, 2]");
+    assert_eq!(jsonb("1").concat(&jsonb("[2]")).to_string(), "[1, 2]");
+    assert_eq!(jsonb("1").concat(&jsonb("2")).to_string(), "[1, 2]");
     assert_eq!(
         jsonb(r#"{"a":1}"#).concat(&jsonb("2")).to_string(),
-        r#"[{"a":1},2]"#
+        r#"[{"a": 1}, 2]"#
     );
 }
 
 #[test]
 fn jsonb_delete_operators() {
-    let object = jsonb(r#"{"a":1,"b":2}"#);
-    assert_eq!(object.delete_key("a").to_string(), r#"{"b":2}"#);
+    let object = jsonb(r#"{"a": 1, "b": 2}"#);
+    assert_eq!(object.delete_key("a").to_string(), r#"{"b": 2}"#);
     assert_eq!(object.delete_key("missing"), object);
     let array = jsonb("[1,2,3]");
-    assert_eq!(array.delete_index(1).to_string(), "[1,3]");
-    assert_eq!(array.delete_index(-1).to_string(), "[1,2]");
+    assert_eq!(array.delete_index(1).to_string(), "[1, 3]");
+    assert_eq!(array.delete_index(-1).to_string(), "[1, 2]");
     assert_eq!(array.delete_index(9), array);
     assert_eq!(
         jsonb(r#"{"a":[1,2,3]}"#)
             .delete_path(&["a", "1"])
             .to_string(),
-        r#"{"a":[1,3]}"#
+        r#"{"a": [1, 3]}"#
     );
     assert_eq!(
         jsonb(r#"{"a":{"b":1,"c":2}}"#)
@@ -320,7 +320,7 @@ fn jsonb_delete_operators() {
     );
     assert_eq!(
         jsonb(r#"{"a":1}"#).delete_path(&["missing"]).to_string(),
-        r#"{"a":1}"#
+        r#"{"a": 1}"#
     );
 }
 
@@ -357,7 +357,7 @@ fn jsonb_strip_nulls() {
     let value = jsonb(r#"{"a":null,"b":{"c":null,"d":1},"e":[null,{"f":null}]}"#);
     assert_eq!(
         value.strip_nulls().to_string(),
-        r#"{"b":{"d":1},"e":[null,{}]}"#
+        r#"{"b": {"d": 1}, "e": [null, {}]}"#
     );
     assert_eq!(jsonb("[null]").strip_nulls().to_string(), "[null]");
 }
@@ -379,7 +379,7 @@ fn to_jsonb_core_datums() {
         ]))
         .unwrap()
         .to_string(),
-        r#"[1,"a",null]"#
+        r#"[1, "a", null]"#
     );
     assert_eq!(
         to_jsonb(&Datum::Float8(f64::NAN)).unwrap().to_string(),
@@ -395,7 +395,7 @@ fn to_jsonb_core_datums() {
         to_jsonb(&Datum::Json(r#"{"a": 1.0}"#.to_owned()))
             .unwrap()
             .to_string(),
-        r#"{"a":1}"#
+        r#"{"a": 1}"#
     );
 }
 
@@ -410,7 +410,7 @@ fn datum_json_wiring() {
 
     let binary = jsonb(r#"{"b":2,"a":1}"#);
     let jsonb_datum = Datum::jsonb(&binary);
-    assert_eq!(jsonb_datum.to_string(), r#"{"a":1,"b":2}"#);
+    assert_eq!(jsonb_datum.to_string(), r#"{"a": 1, "b": 2}"#);
     assert_eq!(jsonb_datum.type_oid(), oid::OID_JSONB);
     assert_eq!(jsonb_datum.type_name(), "jsonb");
     assert_eq!(jsonb_datum.as_jsonb().unwrap(), Some(binary));

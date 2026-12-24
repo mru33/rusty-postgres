@@ -8,7 +8,7 @@ use crate::catalog::{
     Cid, Int2Vector, OidVector, PgLsn, RegClass, RegNamespace, RegProc, RegRole, RegType, Tid, Xid,
     Xid8,
 };
-use crate::datetime::{Date, Interval, Time, Timestamp, TimestampTz};
+use crate::datetime::{Date, Interval, Time, TimeTz, Timestamp, TimestampTz};
 use crate::geometry::{Box as GeoBox, Circle, Line, LineSegment, Path, Point, Polygon};
 use crate::json::{JsonError, JsonValue};
 use crate::jsonb::Jsonb;
@@ -22,8 +22,8 @@ use crate::oid::{
     OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8, OID_MONEY,
     OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT, OID_POLYGON,
     OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TID,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
-    OID_XID, OID_XID8, OID_XML,
+    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_VARBIT, OID_XID, OID_XID8, OID_XML,
 };
 use crate::range::{MultirangeDatum, RangeDatum};
 use crate::tsquery::TsQuery;
@@ -64,6 +64,8 @@ pub enum Datum {
     Date(Date),
     /// `time`.
     Time(Time),
+    /// `timetz` (`time with time zone`).
+    TimeTz(TimeTz),
     /// `timestamp`.
     Timestamp(Timestamp),
     /// `timestamptz`.
@@ -185,6 +187,7 @@ impl Datum {
             Self::Bytea(_) => OID_BYTEA,
             Self::Date(_) => OID_DATE,
             Self::Time(_) => OID_TIME,
+            Self::TimeTz(_) => OID_TIMETZ,
             Self::Timestamp(_) => OID_TIMESTAMP,
             Self::TimestampTz(_) => OID_TIMESTAMPTZ,
             Self::Interval(_) => OID_INTERVAL,
@@ -243,6 +246,7 @@ impl Datum {
             Self::Bytea(_) => "bytea",
             Self::Date(_) => "date",
             Self::Time(_) => "time",
+            Self::TimeTz(_) => "timetz",
             Self::Timestamp(_) => "timestamp",
             Self::TimestampTz(_) => "timestamptz",
             Self::Interval(_) => "interval",
@@ -361,6 +365,7 @@ impl fmt::Display for Datum {
             }
             Self::Date(value) => write!(f, "{value}"),
             Self::Time(value) => write!(f, "{value}"),
+            Self::TimeTz(value) => write!(f, "{value}"),
             Self::Timestamp(value) => write!(f, "{value}"),
             Self::TimestampTz(value) => write!(f, "{value}"),
             Self::Interval(value) => write!(f, "{value}"),

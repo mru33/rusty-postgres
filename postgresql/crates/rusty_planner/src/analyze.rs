@@ -29,9 +29,10 @@ use rusty_sql::ast::{
     SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
 };
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
-    OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT,
-    OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
+    OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
+    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -1689,10 +1690,31 @@ fn analyze_expr(
                     let operand = analyze_boolean(analyzed, inner.span, "NOT")?;
                     Ok(Expr::Not(Box::new(operand)))
                 }
-                sql::UnaryOp::Other(op) => Err(PlannerError::Unsupported {
-                    feature: format!("prefix operator {op}"),
-                    position: position(inner.span),
-                }),
+                sql::UnaryOp::Other(op) => {
+                    let arg_type = if analyzed.expr_type() == OID_UNKNOWN {
+                        OID_TEXT
+                    } else {
+                        analyzed.expr_type()
+                    };
+                    match registry().lookup(op, &[arg_type]) {
+                        Ok(def) => {
+                            let result_type = def.ret;
+                            Ok(Expr::Func {
+                                name: op.clone(),
+                                args: vec![analyzed],
+                                result_type,
+                            })
+                        }
+                        Err(_) => Err(PlannerError::TypeMismatch {
+                            message: format!(
+                                "operator does not exist: {} {}",
+                                op,
+                                type_name(analyzed.expr_type())
+                            ),
+                            position: position(inner.span),
+                        }),
+                    }
+                }
             }
         }
         ExprKind::Binary { op, left, right } => {
@@ -2166,7 +2188,16 @@ fn analyze_binary(
             };
             let (left_expr, right_expr, result_type) =
                 coerce_pair(left_expr, right_expr, position(span))?;
-            if !crate::types::is_numeric(result_type) {
+            let datetime = matches!(
+                result_type,
+                OID_DATE
+                    | OID_TIME
+                    | OID_TIMETZ
+                    | OID_TIMESTAMP
+                    | OID_TIMESTAMPTZ
+                    | OID_INTERVAL
+            );
+            if !crate::types::is_numeric(result_type) && !datetime {
                 return Err(PlannerError::TypeMismatch {
                     message: format!(
                         "operator does not exist: {} {} {}",
@@ -2199,10 +2230,37 @@ fn analyze_binary(
                 negated,
             })
         }
-        sql::BinaryOp::Other(symbol) => Err(PlannerError::Unsupported {
-            feature: format!("operator \"{symbol}\""),
-            position: position(span),
-        }),
+        sql::BinaryOp::Other(symbol) => {
+            let left_type = if left_expr.expr_type() == OID_UNKNOWN {
+                OID_TEXT
+            } else {
+                left_expr.expr_type()
+            };
+            let right_type = if right_expr.expr_type() == OID_UNKNOWN {
+                OID_TEXT
+            } else {
+                right_expr.expr_type()
+            };
+            match registry().lookup(symbol, &[left_type, right_type]) {
+                Ok(def) => {
+                    let result_type = def.ret;
+                    Ok(Expr::Func {
+                        name: symbol.clone(),
+                        args: vec![left_expr, right_expr],
+                        result_type,
+                    })
+                }
+                Err(_) => Err(PlannerError::TypeMismatch {
+                    message: format!(
+                        "operator does not exist: {} {} {}",
+                        type_name(left_expr.expr_type()),
+                        symbol,
+                        type_name(right_expr.expr_type())
+                    ),
+                    position: position(span),
+                }),
+            }
+        }
     }
 }
 
@@ -2523,6 +2581,30 @@ fn analyze_function(
             position,
         });
     }
+    let lookup_types: Vec<u32> = args
+        .iter()
+        .map(|arg| match arg.expr_type() {
+            OID_UNKNOWN => 0,
+            other => other,
+        })
+        .collect();
+    let args = match registry().lookup(&name, &lookup_types) {
+        Ok(def) => {
+            let mut coerced = Vec::with_capacity(args.len());
+            for (index, arg) in args.into_iter().enumerate() {
+                let target = def.args.get(index).copied().unwrap_or(OID_UNKNOWN);
+                if target == rusty_funcs::OID_ANY || target == 0 || arg.expr_type() == target {
+                    coerced.push(arg);
+                } else if arg.expr_type() == OID_UNKNOWN {
+                    coerced.push(coerce_to(arg, target, position)?);
+                } else {
+                    coerced.push(arg);
+                }
+            }
+            coerced
+        }
+        Err(_) => args,
+    };
     let result_type =
         scalar_function_type(&name, &args).ok_or_else(|| PlannerError::Unsupported {
             feature: format!("function \"{name}\" (no catalog function lookup)"),
@@ -2800,7 +2882,30 @@ fn resolve_type_name(type_name: &TypeName) -> Result<u32, PlannerError> {
         "timestamp" | "timestamp without time zone" => Some(OID_TIMESTAMP),
         "timestamptz" | "timestamp with time zone" => Some(OID_TIMESTAMPTZ),
         "time" | "time without time zone" => Some(OID_TIME),
+        "timetz" | "time with time zone" => Some(OID_TIMETZ),
         "interval" => Some(OID_INTERVAL),
+        "bytea" => Some(OID_BYTEA),
+        "oid" => Some(OID_OID),
+        "inet" => Some(OID_INET),
+        "cidr" => Some(OID_CIDR),
+        "macaddr" => Some(OID_MACADDR),
+        "macaddr8" => Some(OID_MACADDR8),
+        "money" => Some(OID_MONEY),
+        "xml" => Some(OID_XML),
+        "bit" => Some(OID_BIT),
+        "varbit" | "bit varying" => Some(OID_VARBIT),
+        "int4range" => Some(3904),
+        "numrange" => Some(3906),
+        "tsrange" => Some(3908),
+        "tstzrange" => Some(3910),
+        "daterange" => Some(3912),
+        "int8range" => Some(3926),
+        "int4multirange" => Some(4451),
+        "nummultirange" => Some(4532),
+        "tsmultirange" => Some(4533),
+        "tstzmultirange" => Some(4534),
+        "datemultirange" => Some(4535),
+        "int8multirange" => Some(4536),
         "uuid" => Some(OID_UUID),
         "json" => Some(OID_JSON),
         "jsonb" => Some(OID_JSONB),

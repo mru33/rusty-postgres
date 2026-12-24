@@ -21,9 +21,9 @@ use rusty_types::oid::{
     OID_INT2_ARRAY, OID_INT4, OID_INT4_ARRAY, OID_INT8, OID_INT8_ARRAY, OID_INTERVAL,
     OID_INTERVAL_ARRAY, OID_INVALID, OID_NAME, OID_NUMERIC, OID_NUMERIC_ARRAY, OID_TEXT,
     OID_TEXT_ARRAY, OID_TIME, OID_TIME_ARRAY, OID_TIMESTAMP, OID_TIMESTAMP_ARRAY, OID_TIMESTAMPTZ,
-    OID_TIMESTAMPTZ_ARRAY, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR,
+    OID_TIMESTAMPTZ_ARRAY, OID_TIMETZ, OID_TIMETZ_ARRAY, OID_UUID, OID_UUID_ARRAY, OID_VARCHAR,
 };
-use rusty_types::{Date, Datum, Interval, Numeric, Time, Timestamp, TimestampTz, Uuid};
+use rusty_types::{Date, Datum, Interval, Numeric, Time, TimeTz, Timestamp, TimestampTz, Uuid};
 
 use crate::PgWireError;
 use crate::backend::data_row;
@@ -49,6 +49,7 @@ pub fn array_element_oid(array_oid: u32) -> Option<u32> {
         OID_NUMERIC_ARRAY => OID_NUMERIC,
         OID_DATE_ARRAY => OID_DATE,
         OID_TIME_ARRAY => OID_TIME,
+        OID_TIMETZ_ARRAY => OID_TIMETZ,
         OID_TIMESTAMP_ARRAY => OID_TIMESTAMP,
         OID_TIMESTAMPTZ_ARRAY => OID_TIMESTAMPTZ,
         OID_INTERVAL_ARRAY => OID_INTERVAL,
@@ -72,6 +73,7 @@ pub fn array_oid(element_oid: u32) -> Option<u32> {
         OID_NUMERIC => OID_NUMERIC_ARRAY,
         OID_DATE => OID_DATE_ARRAY,
         OID_TIME => OID_TIME_ARRAY,
+        OID_TIMETZ => OID_TIMETZ_ARRAY,
         OID_TIMESTAMP => OID_TIMESTAMP_ARRAY,
         OID_TIMESTAMPTZ => OID_TIMESTAMPTZ_ARRAY,
         OID_INTERVAL => OID_INTERVAL_ARRAY,
@@ -154,6 +156,10 @@ fn decode_text(type_oid: u32, text: &str, depth: usize) -> Result<Datum, PgWireE
         ),
         OID_TIME => Datum::Time(
             Time::from_str(text).map_err(|_| PgWireError::Protocol("invalid time value"))?,
+        ),
+        OID_TIMETZ => Datum::TimeTz(
+            TimeTz::from_str(text)
+                .map_err(|_| PgWireError::Protocol("invalid timetz value"))?,
         ),
         OID_TIMESTAMP => Datum::Timestamp(
             Timestamp::from_str(text)
@@ -270,6 +276,11 @@ fn encode_binary(value: &Datum, depth: usize) -> Result<Vec<u8>, PgWireError> {
         Datum::Numeric(value) => encode_numeric(value)?,
         Datum::Date(value) => value.days().to_be_bytes().to_vec(),
         Datum::Time(value) => value.micros().to_be_bytes().to_vec(),
+        Datum::TimeTz(value) => {
+            let mut out = value.micros().to_be_bytes().to_vec();
+            out.extend_from_slice(&(-value.offset_seconds()).to_be_bytes());
+            out
+        }
         Datum::Timestamp(value) => value.micros().to_be_bytes().to_vec(),
         Datum::TimestampTz(value) => value.micros().to_be_bytes().to_vec(),
         Datum::Interval(value) => {
@@ -335,6 +346,18 @@ fn decode_binary(type_oid: u32, bytes: &[u8], depth: usize) -> Result<Datum, PgW
             Time::from_micros(i64::from_be_bytes(fixed(bytes)?))
                 .map_err(|_| PgWireError::Protocol("invalid time value"))?,
         ),
+        OID_TIMETZ => {
+            require_len(bytes, 12)?;
+            let micros = i64::from_be_bytes(fixed(&bytes[..8])?);
+            let zone_west = i32::from_be_bytes(fixed(&bytes[8..12])?);
+            let offset = zone_west
+                .checked_neg()
+                .ok_or(PgWireError::Protocol("invalid timetz value"))?;
+            Datum::TimeTz(
+                TimeTz::from_micros(micros, offset)
+                    .map_err(|_| PgWireError::Protocol("invalid timetz value"))?,
+            )
+        }
         OID_TIMESTAMP => {
             Datum::Timestamp(Timestamp::from_micros(i64::from_be_bytes(fixed(bytes)?)))
         }

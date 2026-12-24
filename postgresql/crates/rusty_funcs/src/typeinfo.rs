@@ -6,8 +6,8 @@ use rusty_types::oid::{
     OID_DATERANGE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4MULTIRANGE,
     OID_INT4RANGE, OID_INT8, OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_JSON, OID_JSONB,
     OID_JSONPATH, OID_MACADDR, OID_MONEY, OID_NAME, OID_NUMERIC, OID_NUMMULTIRANGE, OID_NUMRANGE,
-    OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TSMULTIRANGE, OID_TSQUERY,
-    OID_TSRANGE, OID_TSVECTOR, OID_UUID, OID_VARCHAR, OID_XML,
+    OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE,
+    OID_TSQUERY, OID_TSRANGE, OID_TSVECTOR, OID_UUID, OID_VARCHAR, OID_XML,
 };
 use rusty_types::typeio::TypeIo;
 
@@ -123,6 +123,7 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<u32> {
         "float8" | "double precision" => OID_FLOAT8,
         "date" => OID_DATE,
         "time" | "time without time zone" => OID_TIME,
+        "timetz" | "time with time zone" => OID_TIMETZ,
         "timestamp" | "timestamp without time zone" => OID_TIMESTAMP,
         "timestamptz" | "timestamp with time zone" => OID_TIMESTAMPTZ,
         "interval" => OID_INTERVAL,
@@ -131,6 +132,9 @@ pub(crate) fn resolve_type_name(name: &str) -> Option<u32> {
         "inet" => OID_INET,
         "cidr" => OID_CIDR,
         "macaddr" => OID_MACADDR,
+        "macaddr8" => rusty_types::oid::OID_MACADDR8,
+        "bit" => rusty_types::oid::OID_BIT,
+        "varbit" | "bit varying" => rusty_types::oid::OID_VARBIT,
         "varchar" | "character varying" => OID_VARCHAR,
         "bpchar" | "character" => OID_BPCHAR,
         "int4range" => OID_INT4RANGE,

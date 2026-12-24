@@ -49,6 +49,14 @@ pub enum FuncError {
     UndefinedType(String),
     /// The requested feature is recognized but not implemented.
     Unsupported(String),
+    /// Text could not be parsed as the requested type (`22P02`).
+    InvalidTextRepresentation(String),
+    /// Malformed date/time input (`22007`).
+    InvalidDatetimeFormat(String),
+    /// A date/time field was outside its valid range (`22008`).
+    DateTimeFieldOutOfRange(String),
+    /// A time-zone displacement was outside its valid range (`22009`).
+    TimeZoneOutOfRange(String),
 }
 
 impl FuncError {
@@ -62,6 +70,10 @@ impl FuncError {
             Self::InvalidArgument(_) => "22023",
             Self::UndefinedType(_) => "42704",
             Self::Unsupported(_) => "0A000",
+            Self::InvalidTextRepresentation(_) => "22P02",
+            Self::InvalidDatetimeFormat(_) => "22007",
+            Self::DateTimeFieldOutOfRange(_) => "22008",
+            Self::TimeZoneOutOfRange(_) => "22009",
         }
     }
 }
@@ -92,6 +104,10 @@ impl fmt::Display for FuncError {
             Self::InvalidArgument(message) => f.write_str(message),
             Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
+            Self::InvalidTextRepresentation(message)
+            | Self::InvalidDatetimeFormat(message)
+            | Self::DateTimeFieldOutOfRange(message)
+            | Self::TimeZoneOutOfRange(message) => f.write_str(message),
         }
     }
 }

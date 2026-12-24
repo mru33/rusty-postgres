@@ -91,6 +91,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "array_position",
+        &[OID_ANY, OID_ANY, OID_INT4],
+        OID_INT4,
+        false,
+        array_position_start,
+    )?;
+    scalar(
+        registry,
         "array_remove",
         &[OID_ANY, OID_ANY],
         OID_ANY,
@@ -110,7 +118,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         "array_fill",
         &[OID_ANY, OID_ANY],
         OID_ANY,
-        true,
+        false,
         array_fill,
     )?;
     scalar(
@@ -118,9 +126,57 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         "array_fill",
         &[OID_ANY, OID_ANY, OID_ANY],
         OID_ANY,
-        true,
-        array_fill,
+        false,
+        array_fill_with_lower,
     )?;
+    scalar(
+        registry,
+        "trim_array",
+        &[OID_ANY, OID_INT4],
+        OID_ANY,
+        true,
+        trim_array,
+    )?;
+    scalar(
+        registry,
+        "array_reverse",
+        &[OID_ANY],
+        OID_ANY,
+        true,
+        array_reverse,
+    )?;
+    scalar(
+        registry,
+        "array_sample",
+        &[OID_ANY, OID_INT4],
+        OID_ANY,
+        true,
+        array_sample,
+    )?;
+    for (name, function) in [
+        ("@>", array_contains as fn(&[Datum]) -> Result<Datum, FuncError>),
+        ("<@", array_contained),
+        ("&&", array_overlaps),
+    ] {
+        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+    }
+    for (name, function) in [
+        ("arraycontains", array_contains as fn(&[Datum]) -> Result<Datum, FuncError>),
+        ("arraycontained", array_contained),
+        ("arrayoverlap", array_overlaps),
+    ] {
+        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+    }
+    for (name, function) in [
+        ("array_eq", array_eq as fn(&[Datum]) -> Result<Datum, FuncError>),
+        ("array_ne", array_ne),
+        ("array_lt", array_lt),
+        ("array_le", array_le),
+        ("array_gt", array_gt),
+        ("array_ge", array_ge),
+    ] {
+        scalar(registry, name, &[OID_ANY, OID_ANY], OID_BOOL, true, function)?;
+    }
     scalar(registry, "unnest", &[OID_ANY], OID_ANY, true, unnest)?;
     scalar(
         registry,
@@ -417,6 +473,31 @@ fn array_position(args: &[Datum]) -> Result<Datum, FuncError> {
     }
 }
 
+/// `array_position(array, element, start)`.
+fn array_position_start(args: &[Datum]) -> Result<Datum, FuncError> {
+    if args.first().is_none_or(Datum::is_null) {
+        return Ok(Datum::Null);
+    }
+    let items = array_arg(args, 0)?;
+    let target = args.get(1).cloned().unwrap_or(Datum::Null);
+    let start = int_arg(args, 2)?;
+    if start < 1 {
+        return Err(FuncError::InvalidArgument(
+            "array_position start must be positive".into(),
+        ));
+    }
+    let skip = usize::try_from(start - 1).unwrap_or(usize::MAX);
+    match items
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .find(|(_, item)| **item == target)
+    {
+        Some((index, _)) => count(index + 1),
+        None => Ok(Datum::Null),
+    }
+}
+
 /// `array_remove(array, element)`.
 fn array_remove(args: &[Datum]) -> Result<Datum, FuncError> {
     if args.first().is_none_or(Datum::is_null) {
@@ -455,10 +536,193 @@ fn array_replace(args: &[Datum]) -> Result<Datum, FuncError> {
     ))
 }
 
-/// `array_fill(...)`: recognized but not implemented.
-fn array_fill(_: &[Datum]) -> Result<Datum, FuncError> {
-    Err(FuncError::Unsupported("array_fill is not supported".into()))
+/// Maximum number of elements PostgreSQL allows in an array.
+const MAX_ARRAY_ELEMENTS: usize = 134_217_727;
+
+/// `array_fill(value, dimensions)`.
+fn array_fill(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().cloned().unwrap_or(Datum::Null);
+    let dimensions = int_array_arg(args, 1)?;
+    build_filled(&value, &dimensions)
 }
+
+/// `array_fill(value, dimensions, lower_bounds)`.
+///
+/// The array carries no lower-bound metadata, so the lower bounds are only
+/// validated for length.
+fn array_fill_with_lower(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().cloned().unwrap_or(Datum::Null);
+    let dimensions = int_array_arg(args, 1)?;
+    let lower = int_array_arg(args, 2)?;
+    if lower.len() != dimensions.len() {
+        return Err(FuncError::InvalidArgument(
+            "wrong number of array subscripts".into(),
+        ));
+    }
+    build_filled(&value, &dimensions)
+}
+
+/// Extracts an array of integer dimensions.
+fn int_array_arg(args: &[Datum], index: usize) -> Result<Vec<usize>, FuncError> {
+    let items = array_arg(args, index)?;
+    let mut dimensions = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Datum::Int4(value) if *value > 0 => {
+                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
+            }
+            Datum::Int2(value) if *value > 0 => {
+                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
+            }
+            Datum::Int8(value) if *value > 0 => {
+                dimensions.push(usize::try_from(*value).map_err(|_| FuncError::Overflow)?);
+            }
+            _ => {
+                return Err(FuncError::InvalidArgument(format!(
+                    "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
+                )));
+            }
+        }
+    }
+    if dimensions.is_empty() {
+        return Err(FuncError::InvalidArgument(
+            "number of dimensions must be between 1 and 6".into(),
+        ));
+    }
+    Ok(dimensions)
+}
+
+/// Builds a possibly nested array filled with `value`.
+fn build_filled(value: &Datum, dimensions: &[usize]) -> Result<Datum, FuncError> {
+    let mut total: usize = 1;
+    for dimension in dimensions {
+        total = total
+            .checked_mul(*dimension)
+            .ok_or(FuncError::Overflow)?;
+        if total > MAX_ARRAY_ELEMENTS {
+            return Err(FuncError::InvalidArgument(format!(
+                "array size exceeds the maximum allowed ({MAX_ARRAY_ELEMENTS})"
+            )));
+        }
+    }
+    fn build(value: &Datum, dimensions: &[usize]) -> Datum {
+        match dimensions {
+            [] => value.clone(),
+            [count, rest @ ..] => Datum::Array(
+                (0..*count)
+                    .map(|_| build(value, rest))
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+    Ok(build(value, dimensions))
+}
+
+/// `trim_array(array, n)`.
+fn trim_array(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = array_arg(args, 0)?;
+    let trim = int_arg(args, 1)?;
+    if trim < 0 {
+        return Err(FuncError::InvalidArgument(
+            "number of elements to trim must not be negative".into(),
+        ));
+    }
+    let trim = usize::try_from(trim).map_err(|_| FuncError::Overflow)?;
+    if trim > items.len() {
+        return Err(FuncError::InvalidArgument(format!(
+            "number of elements to trim must be between 0 and {}",
+            items.len()
+        )));
+    }
+    Ok(Datum::Array(items[..items.len() - trim].to_vec()))
+}
+
+/// `array_reverse(array)`.
+fn array_reverse(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut items = array_arg(args, 0)?.to_vec();
+    items.reverse();
+    Ok(Datum::Array(items))
+}
+
+/// `array_sample(array, n)`: deterministic sample taking the first `n`
+/// elements.
+fn array_sample(args: &[Datum]) -> Result<Datum, FuncError> {
+    let items = array_arg(args, 0)?;
+    let n = int_arg(args, 1)?;
+    if n < 0 {
+        return Err(FuncError::InvalidArgument(
+            "sample size must not be negative".into(),
+        ));
+    }
+    let n = usize::try_from(n).map_err(|_| FuncError::Overflow)?;
+    if n > items.len() {
+        return Err(FuncError::InvalidArgument(format!(
+            "sample size {n} exceeds array length {}",
+            items.len()
+        )));
+    }
+    Ok(Datum::Array(items[..n].to_vec()))
+}
+
+/// Extracts two array arguments or reports the operator as undefined so more
+/// specific operator overloads can be selected.
+fn array_pair<'a>(
+    name: &str,
+    args: &'a [Datum],
+) -> Result<(&'a [Datum], &'a [Datum]), FuncError> {
+    match (args.first(), args.get(1)) {
+        (Some(Datum::Array(left)), Some(Datum::Array(right))) => Ok((left, right)),
+        _ => Err(FuncError::UndefinedFunction {
+            name: name.to_owned(),
+            args: args.iter().map(Datum::type_oid).collect(),
+        }),
+    }
+}
+
+/// `array @> array`: contains every element of the right array.
+fn array_contains(args: &[Datum]) -> Result<Datum, FuncError> {
+    let (left, right) = array_pair("@>", args)?;
+    Ok(Datum::Bool(
+        right.iter().all(|needle| left.contains(needle)),
+    ))
+}
+
+/// `array <@ array`: is contained by the right array.
+fn array_contained(args: &[Datum]) -> Result<Datum, FuncError> {
+    let (left, right) = array_pair("<@", args)?;
+    Ok(Datum::Bool(
+        left.iter().all(|needle| right.contains(needle)),
+    ))
+}
+
+/// `array && array`: shares at least one element.
+fn array_overlaps(args: &[Datum]) -> Result<Datum, FuncError> {
+    let (left, right) = array_pair("&&", args)?;
+    Ok(Datum::Bool(
+        left.iter().any(|needle| right.contains(needle)),
+    ))
+}
+
+/// Macro for named array comparison functions.
+macro_rules! array_compare {
+    ($name:ident, $predicate:expr) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = args.first().cloned().unwrap_or(Datum::Null);
+            let right = args.get(1).cloned().unwrap_or(Datum::Null);
+            let predicate: fn(std::cmp::Ordering) -> bool = $predicate;
+            Ok(Datum::Bool(predicate(
+                compare_values(&left, &right)?,
+            )))
+        }
+    };
+}
+
+array_compare!(array_eq, std::cmp::Ordering::is_eq);
+array_compare!(array_ne, std::cmp::Ordering::is_ne);
+array_compare!(array_lt, std::cmp::Ordering::is_lt);
+array_compare!(array_le, std::cmp::Ordering::is_le);
+array_compare!(array_gt, std::cmp::Ordering::is_gt);
+array_compare!(array_ge, std::cmp::Ordering::is_ge);
 
 /// `unnest(array)`: returns the whole array as one value.
 ///

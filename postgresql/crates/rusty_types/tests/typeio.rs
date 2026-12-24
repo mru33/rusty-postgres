@@ -206,7 +206,7 @@ fn json_binary_is_text() {
 
 #[test]
 fn jsonb_binary_tree() {
-    let datum = Datum::Jsonb(r#"{"a":1}"#.to_owned());
+    let datum = Datum::Jsonb(r#"{"a": 1}"#.to_owned());
     assert_binary(&datum, "011000000120000001613000000a00010000000000000001");
     let bytes = TypeIo::to_binary(&datum).unwrap();
     assert_eq!(TypeIo::from_binary(OID_JSONB, &bytes).unwrap(), datum);
@@ -220,7 +220,7 @@ fn jsonb_binary_nested_roundtrip() {
     let decoded = TypeIo::from_binary(OID_JSONB, &bytes).unwrap();
     assert_eq!(
         decoded,
-        Datum::Jsonb(r#"{"a":{"c":-2.5},"b":[1,true,null,"x"]}"#.to_owned())
+        Datum::Jsonb(r#"{"a": {"c": -2.5}, "b": [1, true, null, "x"]}"#.to_owned())
     );
 }
 
@@ -377,7 +377,7 @@ fn binary_roundtrip_all_primitive_types() {
         ),
         (OID_UUID, Datum::Uuid(Uuid::NIL)),
         (OID_JSON, Datum::Json("[1,2]".to_owned())),
-        (OID_JSONB, Datum::Jsonb("{\"a\":[1,2]}".to_owned())),
+        (OID_JSONB, Datum::Jsonb("{\"a\": [1, 2]}".to_owned())),
         (OID_INET, Datum::Inet("10.0.0.1/8".parse().unwrap())),
         (OID_CIDR, Datum::Cidr("10.0.0.0/8".parse().unwrap())),
         (
@@ -423,7 +423,7 @@ fn text_roundtrip_all_types() {
         ),
         (OID_UUID, Datum::Uuid(Uuid::NIL)),
         (OID_JSON, Datum::Json("{\"a\":1}".to_owned())),
-        (OID_JSONB, Datum::Jsonb("{\"a\":1}".to_owned())),
+        (OID_JSONB, Datum::Jsonb("{\"a\": 1}".to_owned())),
         (OID_INET, Datum::Inet("192.168.1.5".parse().unwrap())),
         (OID_CIDR, Datum::Cidr("192.168.1.0/24".parse().unwrap())),
         (
