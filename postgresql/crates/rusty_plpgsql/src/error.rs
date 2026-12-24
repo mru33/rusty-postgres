@@ -20,6 +20,8 @@ pub mod sqlstate {
     pub const DIVISION_BY_ZERO: &str = "22012";
     /// `22004`: null value not allowed.
     pub const NULL_VALUE_NOT_ALLOWED: &str = "22004";
+    /// `22005`: error in assignment.
+    pub const ASSIGNMENT_ERROR: &str = "22005";
     /// `2D000`: invalid transaction termination.
     pub const INVALID_TRANSACTION_TERMINATION: &str = "2D000";
     /// `54001`: program limit exceeded.

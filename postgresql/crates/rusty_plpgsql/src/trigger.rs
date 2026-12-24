@@ -74,10 +74,11 @@ impl TriggerOp {
 /// The context of one trigger invocation.
 ///
 /// The interpreter installs these values as variables in the trigger body:
-/// `TG_NAME`, `TG_WHEN`, `TG_LEVEL`, `TG_OP`, `TG_RELID`, `TG_TABLE_NAME`,
-/// `TG_TABLE_SCHEMA` and `TG_ARGV`, plus the `NEW` and `OLD` record variables
-/// when `new`/`old` are set. `TG_ARGV` is a `text[]` array indexed from 1 in
-/// this engine.
+/// `TG_NAME`, `TG_WHEN`, `TG_LEVEL`, `TG_OP`, `TG_RELID`, `TG_RELNAME`,
+/// `TG_TABLE_NAME`, `TG_TABLE_SCHEMA`, `TG_NARGS` and `TG_ARGV`, plus the
+/// `NEW` and `OLD` record variables when `new`/`old` are set. `TG_ARGV` is a
+/// `text[]` array; this engine's arrays are one-based, so `TG_ARGV[1]` is the
+/// first trigger argument where PostgreSQL uses `TG_ARGV[0]`.
 ///
 /// A trigger's `WHEN` clause is evaluated by the server before the function is
 /// called; this crate does not see it.

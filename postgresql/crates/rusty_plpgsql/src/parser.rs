@@ -291,12 +291,13 @@ impl Parser<'_> {
                 name,
                 kind: DeclType::Named("text".to_owned()),
                 not_null: false,
+                constant: false,
                 default: None,
                 alias: Some(target),
                 span: Span::new(start, self.tokens[self.index - 1].span.end),
             });
         }
-        let _ = self.eat_word("constant");
+        let constant = self.eat_word("constant");
         if self.check_word("cursor")
             || self.check_word("scroll")
             || (self.check_word("no") && self.check_word_at(1, "scroll"))
@@ -341,6 +342,7 @@ impl Parser<'_> {
             name,
             kind,
             not_null,
+            constant,
             default,
             alias: None,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
@@ -362,9 +364,10 @@ impl Parser<'_> {
                     relation: prefix.to_owned(),
                 };
             }
-            let mut parts = prefix.split('.');
-            let relation = parts.next().unwrap_or(prefix).to_owned();
-            let column = parts.next().unwrap_or("").to_owned();
+            let (relation, column) = match prefix.rsplit_once('.') {
+                Some((relation, column)) => (relation.to_owned(), column.to_owned()),
+                None => (prefix.to_owned(), String::new()),
+            };
             return DeclType::TypeOf { relation, column };
         }
         match text.to_ascii_lowercase().as_str() {
@@ -375,11 +378,14 @@ impl Parser<'_> {
     }
 
     fn parse_cursor_declaration(&mut self, name: String, start: usize) -> Result<Declaration> {
-        if self.eat_word("no") {
+        let scroll = if self.eat_word("no") {
             self.expect_word("scroll")?;
+            Some(false)
+        } else if self.eat_word("scroll") {
+            Some(true)
         } else {
-            let _ = self.eat_word("scroll");
-        }
+            None
+        };
         self.expect_word("cursor")?;
         let mut params = Vec::new();
         if self.eat_punct(Punct::LeftParen) {
@@ -421,8 +427,13 @@ impl Parser<'_> {
         self.expect_semicolon()?;
         Ok(Declaration {
             name,
-            kind: DeclType::Cursor { params, query },
+            kind: DeclType::Cursor {
+                params,
+                query,
+                scroll,
+            },
             not_null: false,
+            constant: false,
             default: None,
             alias: None,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
@@ -531,6 +542,7 @@ impl Parser<'_> {
                 "get" => return self.parse_get_diagnostics(),
                 "open" => return self.parse_open(),
                 "fetch" => return self.parse_fetch(),
+                "move" => return self.parse_move(),
                 "close" => return self.parse_close(),
                 "call" => return self.parse_call(),
                 "assert" => return self.parse_assert(),
@@ -854,7 +866,15 @@ impl Parser<'_> {
             }
             _ => RaiseLevel::Exception,
         };
-        let message = if self.check_punct(Punct::Semicolon) || self.check_word("using") {
+        let mut options = Vec::new();
+        let message = if self.eat_word("sqlstate") {
+            let value = self.parse_expr_until(&["using"], true, false)?;
+            options.push(RaiseOption {
+                kind: RaiseOptionKind::Errcode,
+                value,
+            });
+            None
+        } else if self.check_punct(Punct::Semicolon) || self.check_word("using") {
             None
         } else {
             Some(self.parse_expr_until(&["using"], true, false)?)
@@ -863,7 +883,6 @@ impl Parser<'_> {
         while self.eat_punct(Punct::Comma) {
             args.push(self.parse_expr_until(&["using"], true, false)?);
         }
-        let mut options = Vec::new();
         if self.eat_word("using") {
             loop {
                 let kind = match self.take_name()?.as_str() {
@@ -924,8 +943,9 @@ impl Parser<'_> {
         let start = self.position();
         self.expect_word("execute")?;
         let sql = self.expr_until(&["into", "using"])?;
+        let mut strict = false;
         let into = if self.eat_word("into") {
-            self.eat_word("strict");
+            strict = self.eat_word("strict");
             Some(self.parse_into_targets(&["using"])?)
         } else {
             None
@@ -943,6 +963,7 @@ impl Parser<'_> {
         Ok(Stmt::Execute {
             sql,
             into,
+            strict,
             using,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
         })
@@ -1014,6 +1035,14 @@ impl Parser<'_> {
             }
             self.expect_punct(Punct::RightParen)?;
         }
+        let scroll = if self.eat_word("no") {
+            self.expect_word("scroll")?;
+            Some(false)
+        } else if self.eat_word("scroll") {
+            Some(true)
+        } else {
+            None
+        };
         let query = if self.eat_word("for") {
             Some(self.parse_query_source(&[";"])?)
         } else {
@@ -1025,6 +1054,7 @@ impl Parser<'_> {
         self.expect_semicolon()?;
         Ok(Stmt::Open {
             cursor,
+            scroll,
             query,
             args,
             span: Span::new(start, self.tokens[self.index - 1].span.end),
@@ -1062,7 +1092,43 @@ impl Parser<'_> {
     fn parse_fetch(&mut self) -> Result<Stmt> {
         let start = self.position();
         self.expect_word("fetch")?;
-        let direction = match self.peek_word().as_deref() {
+        let direction = self.parse_fetch_direction()?;
+        self.eat_word("from");
+        self.eat_word("in");
+        let cursor = self.take_name()?;
+        self.expect_word("into")?;
+        let into = Some(self.parse_into_targets(&[])?);
+        self.expect_semicolon()?;
+        Ok(Stmt::Fetch {
+            cursor,
+            direction,
+            into,
+            span: Span::new(start, self.tokens[self.index - 1].span.end),
+        })
+    }
+
+    fn parse_move(&mut self) -> Result<Stmt> {
+        let start = self.position();
+        self.expect_word("move")?;
+        let direction = self.parse_fetch_direction()?;
+        self.eat_word("from");
+        self.eat_word("in");
+        let cursor = self.take_name()?;
+        self.expect_semicolon()?;
+        Ok(Stmt::Move {
+            cursor,
+            direction,
+            span: Span::new(start, self.tokens[self.index - 1].span.end),
+        })
+    }
+
+    /// Returns `true` when the next token ends a `FORWARD`/`BACKWARD` offset.
+    fn at_cursor_name(&self) -> bool {
+        self.check_word("from") || self.check_word("in") || self.check_punct(Punct::Semicolon)
+    }
+
+    fn parse_fetch_direction(&mut self) -> Result<FetchDirection> {
+        Ok(match self.peek_word().as_deref() {
             Some("next") => {
                 self.advance();
                 FetchDirection::Next
@@ -1093,28 +1159,25 @@ impl Parser<'_> {
             }
             Some("forward") => {
                 self.advance();
-                FetchDirection::Forward(self.expr_until(&["from", "in"])?)
+                if self.eat_word("all") {
+                    FetchDirection::All
+                } else if self.at_cursor_name() {
+                    FetchDirection::Forward(parse_expression("1")?)
+                } else {
+                    FetchDirection::Forward(self.expr_until(&["from", "in"])?)
+                }
             }
             Some("backward") => {
                 self.advance();
-                FetchDirection::Backward(self.expr_until(&["from", "in"])?)
+                if self.eat_word("all") {
+                    FetchDirection::BackwardAll
+                } else if self.at_cursor_name() {
+                    FetchDirection::Backward(parse_expression("1")?)
+                } else {
+                    FetchDirection::Backward(self.expr_until(&["from", "in"])?)
+                }
             }
             _ => FetchDirection::Next,
-        };
-        self.eat_word("from");
-        self.eat_word("in");
-        let cursor = self.take_name()?;
-        let into = if self.eat_word("into") {
-            Some(self.parse_into_targets(&[])?)
-        } else {
-            None
-        };
-        self.expect_semicolon()?;
-        Ok(Stmt::Fetch {
-            cursor,
-            direction,
-            into,
-            span: Span::new(start, self.tokens[self.index - 1].span.end),
         })
     }
 
@@ -1573,7 +1636,7 @@ pub(crate) fn select_columns(statement: &Statement) -> Vec<String> {
 }
 
 /// Derives a column name from an unaliased expression.
-fn default_expr_name(expr: &Expr) -> Option<String> {
+pub(crate) fn default_expr_name(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::ColumnRef(reference) => reference.parts.last().map(|part| part.value.clone()),
         ExprKind::Function(call) => call.name.last().map(|part| part.value.clone()),

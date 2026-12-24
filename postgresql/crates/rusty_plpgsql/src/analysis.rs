@@ -390,7 +390,7 @@ impl<'a> Analyzer<'a> {
             DeclType::TypeOf { .. } => (OID_TEXT, false),
             DeclType::RowType { .. } | DeclType::Record => (rusty_types::oid::OID_INVALID, true),
             DeclType::RefCursor => (OID_TEXT, false),
-            DeclType::Cursor { params, query } => {
+            DeclType::Cursor { params, query, .. } => {
                 if let Query::Static { columns, .. } = query {
                     self.cursor_columns
                         .insert(declaration.name.clone(), columns.clone());
@@ -628,6 +628,7 @@ impl<'a> Analyzer<'a> {
                 into,
                 using,
                 span,
+                ..
             } => {
                 let _ = self.analyze_expr(sql);
                 for expr in using {
@@ -681,6 +682,12 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
+            Stmt::Move {
+                cursor, direction, ..
+            } => {
+                let _ = self.use_variable(cursor);
+                self.analyze_direction(direction);
+            }
             Stmt::Close { cursor, .. } => {
                 let _ = self.use_variable(cursor);
             }
@@ -713,7 +720,8 @@ impl<'a> Analyzer<'a> {
             | FetchDirection::Prior
             | FetchDirection::First
             | FetchDirection::Last
-            | FetchDirection::All => {}
+            | FetchDirection::All
+            | FetchDirection::BackwardAll => {}
         }
     }
 
@@ -1300,6 +1308,7 @@ fn span_of(statement: &Stmt) -> Span {
         | Stmt::GetDiagnostics { span, .. }
         | Stmt::Open { span, .. }
         | Stmt::Fetch { span, .. }
+        | Stmt::Move { span, .. }
         | Stmt::Close { span, .. }
         | Stmt::Call { span, .. }
         | Stmt::Assert { span, .. }

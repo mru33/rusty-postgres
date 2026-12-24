@@ -111,17 +111,19 @@ fn not_null_variable_rejects_null() {
 }
 
 #[test]
-fn percent_type_stub_resolves_to_text() {
+fn percent_type_resolves_to_column_type() {
+    let mut spi = items_spi();
     assert_eq!(
-        run_text(
+        run_with_spi(
             "DECLARE
                  v items.id%TYPE;
              BEGIN
                  v := 7;
                  RETURN v;
-             END"
+             END",
+            &mut spi
         ),
-        Datum::Text("7".into())
+        Datum::Int4(7)
     );
 }
 
@@ -888,11 +890,15 @@ fn alias_for_variable() {
 
 #[test]
 fn row_field_assignment() {
-    let value = run("DECLARE r items%ROWTYPE;
+    let mut spi = items_spi();
+    let value = run_with_spi(
+        "DECLARE r items%ROWTYPE;
          BEGIN
              r.id := 5;
              RETURN r.id;
-         END");
+         END",
+        &mut spi,
+    );
     assert_eq!(value, Datum::Int4(5));
 }
 

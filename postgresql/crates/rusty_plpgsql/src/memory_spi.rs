@@ -16,6 +16,7 @@ use rusty_types::datum::Datum;
 
 use crate::error::sqlstate;
 use crate::eval::{EvalContext, eval};
+use crate::parser::default_expr_name;
 use crate::spi::{Spi, SpiError, SpiPlan, SpiResult, SpiSavepoint};
 use crate::types::{compare, type_oid_for_name};
 
@@ -222,6 +223,30 @@ impl MemorySpi {
         };
         let (columns, source_rows) = self.source_rows(&simple.from)?;
         let qualifier = single_table_qualifier(&simple.from);
+        let output_columns: Vec<String> = simple
+            .targets
+            .iter()
+            .flat_map(|item| match &item.kind {
+                SelectItemKind::Expr(expr) => vec![
+                    item.alias
+                        .as_ref()
+                        .map(|alias| alias.value.clone())
+                        .or_else(|| default_expr_name(expr))
+                        .unwrap_or_else(|| "?column?".to_owned()),
+                ],
+                SelectItemKind::Wildcard { .. } => {
+                    columns.iter().map(|(name, _)| name.clone()).collect()
+                }
+            })
+            .collect();
+        let output_types: Vec<u32> = simple
+            .targets
+            .iter()
+            .flat_map(|item| match &item.kind {
+                SelectItemKind::Expr(_) => vec![rusty_types::oid::OID_INVALID],
+                SelectItemKind::Wildcard { .. } => columns.iter().map(|(_, oid)| *oid).collect(),
+            })
+            .collect();
 
         let mut projected: Vec<(Vec<Datum>, Vec<Datum>)> = Vec::new();
         for row in &source_rows {
@@ -345,7 +370,9 @@ impl MemorySpi {
             .take(limit.unwrap_or(usize::MAX))
             .collect();
         let tag = format!("SELECT {}", rows.len());
-        Ok(SpiResult::new(rows, tag))
+        Ok(SpiResult::new(rows, tag)
+            .with_columns(output_columns)
+            .with_column_types(output_types))
     }
 
     fn project(

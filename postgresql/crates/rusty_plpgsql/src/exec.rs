@@ -300,6 +300,7 @@ impl PlpgsqlFunction {
         return_type: u32,
     ) -> Result<Self> {
         let program = parse_program(source)?;
+        check_constant_assignments(&program)?;
         Ok(Self {
             program,
             params: params.to_vec(),
@@ -527,18 +528,8 @@ impl PlpgsqlFunction {
         };
         match control {
             Control::Normal | Control::Return => {}
-            Control::Exit(_) => {
-                return Err(PlpgsqlError::new(
-                    sqlstate::SYNTAX_ERROR,
-                    "EXIT cannot be used outside a loop",
-                ));
-            }
-            Control::Continue(_) => {
-                return Err(PlpgsqlError::new(
-                    sqlstate::SYNTAX_ERROR,
-                    "CONTINUE cannot be used outside a loop",
-                ));
-            }
+            Control::Exit(label) => return Err(exit_outside_loop("EXIT", &label)),
+            Control::Continue(label) => return Err(exit_outside_loop("CONTINUE", &label)),
         }
         let out_values = self.out_values(&runtime);
         let return_type = resolve_return_type(self.return_type, &runtime, &self.params);
@@ -636,12 +627,8 @@ impl PlpgsqlFunction {
         };
         match control {
             Control::Normal | Control::Return => {}
-            Control::Exit(_) | Control::Continue(_) => {
-                return Err(PlpgsqlError::new(
-                    sqlstate::SYNTAX_ERROR,
-                    "EXIT and CONTINUE cannot be used outside a loop",
-                ));
-            }
+            Control::Exit(label) => return Err(exit_outside_loop("EXIT", &label)),
+            Control::Continue(label) => return Err(exit_outside_loop("CONTINUE", &label)),
         }
         let row = match runtime.return_value.take() {
             Some(PlValue::Row(row)) => Some(row.fields),
@@ -758,6 +745,7 @@ struct VarSlot {
     initial: PlValue,
     type_oid: u32,
     not_null: bool,
+    constant: bool,
     alias: Option<AliasTarget>,
 }
 
@@ -768,6 +756,7 @@ impl VarSlot {
             value,
             type_oid,
             not_null: false,
+            constant: false,
             alias: None,
         }
     }
@@ -794,6 +783,7 @@ struct Portal {
     rows: Vec<Vec<Datum>>,
     columns: Vec<String>,
     position: usize,
+    scroll: bool,
 }
 
 /// Execution state for one call.
@@ -825,6 +815,7 @@ struct Runtime<'a> {
 struct BoundCursor {
     params: Vec<CursorParam>,
     query: Query,
+    scroll: Option<bool>,
 }
 
 impl<'a> Runtime<'a> {
@@ -977,12 +968,20 @@ impl<'a> Runtime<'a> {
     fn assign(&mut self, target: &Target, value: PlValue) -> Result<()> {
         match target {
             Target::Var(name) => {
-                let slot_name = self
-                    .alias_slot_name(name, 0)
-                    .ok_or_else(|| undefined_variable(name))?;
+                let slot_name = self.alias_slot_name(name, 0);
+                let slot_name = match slot_name {
+                    Some(slot_name) => slot_name,
+                    None => return self.assign_special(name, value),
+                };
                 let slot = self
                     .find_slot_mut(&slot_name)
                     .ok_or_else(|| undefined_variable(name))?;
+                if slot.constant {
+                    return Err(PlpgsqlError::new(
+                        sqlstate::ASSIGNMENT_ERROR,
+                        format!("variable \"{name}\" is declared CONSTANT"),
+                    ));
+                }
                 let coerced = match value {
                     PlValue::Row(row) => PlValue::Row(row),
                     PlValue::Scalar(datum) => {
@@ -1010,7 +1009,9 @@ impl<'a> Runtime<'a> {
                 if slot.not_null && coerced.is_null() {
                     return Err(PlpgsqlError::new(
                         sqlstate::NULL_VALUE_NOT_ALLOWED,
-                        format!("null value in variable \"{name}\" violates not-null constraint"),
+                        format!(
+                            "null value cannot be assigned to variable \"{name}\" declared NOT NULL"
+                        ),
                     ));
                 }
                 slot.value = coerced;
@@ -1022,15 +1023,36 @@ impl<'a> Runtime<'a> {
                     .ok_or_else(|| undefined_variable(base))?;
                 match &mut slot.value {
                     PlValue::Row(row) => {
+                        if row.get(field).is_none() {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::UNDEFINED_COLUMN,
+                                format!("record \"{base}\" has no field \"{field}\""),
+                            ));
+                        }
                         row.set(field, value.as_datum());
                         Ok(())
                     }
                     PlValue::Scalar(_) => Err(PlpgsqlError::new(
-                        sqlstate::DATATYPE_MISMATCH,
-                        format!("variable \"{base}\" is not a composite value"),
+                        sqlstate::SYNTAX_ERROR,
+                        format!("\"{base}.{field}\" is not a known variable"),
                     )),
                 }
             }
+        }
+    }
+
+    /// Assigns to the special variables `FOUND`, `SQLSTATE` and `SQLERRM`.
+    fn assign_special(&mut self, name: &str, value: PlValue) -> Result<()> {
+        match name {
+            "found" => {
+                self.found = as_bool_or_false(&value.as_datum())?;
+                Ok(())
+            }
+            "sqlstate" | "sqlerrm" if self.handler_active => Err(PlpgsqlError::new(
+                sqlstate::ASSIGNMENT_ERROR,
+                format!("variable \"{name}\" is declared CONSTANT"),
+            )),
+            _ => Err(undefined_variable(name)),
         }
     }
 
@@ -1134,17 +1156,46 @@ impl<'a> Runtime<'a> {
                         (oid, PlValue::Scalar(Datum::Null))
                     }
                 }
-                DeclType::TypeOf { .. } => (OID_TEXT, PlValue::Scalar(Datum::Null)),
-                DeclType::RowType { .. } | DeclType::Record => {
-                    (OID_INVALID, PlValue::Row(Row::default()))
+                DeclType::TypeOf { relation, column } => {
+                    let (columns, types) = self.relation_columns(relation)?;
+                    let index = columns.iter().position(|name| name == column).or_else(|| {
+                        columns
+                            .iter()
+                            .position(|name| name.eq_ignore_ascii_case(column))
+                    });
+                    let Some(index) = index else {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::UNDEFINED_COLUMN,
+                            format!(
+                                "column \"{column}\" of relation \"{relation}\" does not exist"
+                            ),
+                        ));
+                    };
+                    let oid = types.get(index).copied().unwrap_or(OID_INVALID);
+                    let oid = if oid == OID_INVALID { OID_TEXT } else { oid };
+                    (oid, PlValue::Scalar(Datum::Null))
                 }
+                DeclType::RowType { relation } => {
+                    let (columns, _) = self.relation_columns(relation)?;
+                    let mut row = Row::default();
+                    for name in columns {
+                        row.set(&name, Datum::Null);
+                    }
+                    (OID_INVALID, PlValue::Row(row))
+                }
+                DeclType::Record => (OID_INVALID, PlValue::Row(Row::default())),
                 DeclType::RefCursor => (OID_TEXT, PlValue::Scalar(Datum::Null)),
-                DeclType::Cursor { params, query } => {
+                DeclType::Cursor {
+                    params,
+                    query,
+                    scroll,
+                } => {
                     self.bound_cursors.insert(
                         declaration.name.clone(),
                         BoundCursor {
                             params: params.clone(),
                             query: query.clone(),
+                            scroll: *scroll,
                         },
                     );
                     (
@@ -1165,11 +1216,19 @@ impl<'a> Runtime<'a> {
             };
             let mut slot = VarSlot::new(value, type_oid);
             slot.not_null = declaration.not_null;
+            slot.constant = declaration.constant;
             slot.alias = declaration.alias.clone();
             slot.initial = slot.value.clone();
             self.frames[frame_index].declare(declaration.name.clone(), slot);
         }
         Ok(())
+    }
+
+    /// Returns the column names and type OIDs of a relation.
+    fn relation_columns(&mut self, relation: &str) -> Result<(Vec<String>, Vec<u32>)> {
+        let sql = format!("SELECT * FROM {relation} WHERE false");
+        let result = self.run_sql(&sql, &[])?;
+        Ok((result.columns, result.column_types))
     }
 
     fn reset_frame(&mut self, frame_index: usize) {
@@ -1417,7 +1476,11 @@ impl<'a> Runtime<'a> {
                 ..
             } => self.exec_raise(*level, message.as_ref(), args, options),
             Stmt::Execute {
-                sql, into, using, ..
+                sql,
+                into,
+                using,
+                strict,
+                ..
             } => {
                 let sql_value = eval(sql, self)?;
                 let sql_text = as_text_or_empty(&sql_value);
@@ -1432,7 +1495,7 @@ impl<'a> Runtime<'a> {
                 self.found = !result.rows.is_empty() || result.row_count() > 0;
                 self.diagnostics.row_count = result.row_count();
                 if let Some(into) = into {
-                    self.assign_result(&into.targets, &result.rows, false, &[])?;
+                    self.assign_result(&into.targets, &result.rows, *strict, &result.columns)?;
                 }
                 Ok(Control::Normal)
             }
@@ -1456,6 +1519,15 @@ impl<'a> Runtime<'a> {
                     }
                 } else {
                     for (target, item) in items {
+                        if !item.is_current() {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::SYNTAX_ERROR,
+                                format!(
+                                    "diagnostics item {} is not allowed in GET CURRENT DIAGNOSTICS",
+                                    item.name()
+                                ),
+                            ));
+                        }
                         let value = self.diagnostic_value(*item);
                         self.assign(target, PlValue::Scalar(value))?;
                     }
@@ -1464,17 +1536,22 @@ impl<'a> Runtime<'a> {
             }
             Stmt::Open {
                 cursor,
+                scroll,
                 query,
                 args,
                 ..
-            } => self.exec_open(cursor, query.as_ref(), args),
+            } => self.exec_open(cursor, *scroll, query.as_ref(), args),
             Stmt::Fetch {
                 cursor,
                 direction,
                 into,
                 ..
             } => self.exec_fetch(cursor, direction, into.as_ref()),
+            Stmt::Move {
+                cursor, direction, ..
+            } => self.exec_fetch(cursor, direction, None),
             Stmt::Close { cursor, .. } => {
+                self.check_cursor_variable(cursor)?;
                 let key = self.cursor_key(cursor);
                 if self.cursors.remove(&key).is_none() {
                     return Err(cursor_not_found(&key));
@@ -1725,7 +1802,7 @@ impl<'a> Runtime<'a> {
                 return Err(error);
             }
             return Err(PlpgsqlError::new(
-                sqlstate::SYNTAX_ERROR,
+                sqlstate::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
                 "RAISE without parameters cannot be used outside an exception handler",
             ));
         }
@@ -1756,7 +1833,10 @@ impl<'a> Runtime<'a> {
                 RaiseOptionKind::Datatype => fields.datatype_name = Some(text),
             }
         }
-        let message = message_text.or(formatted).unwrap_or_default();
+        let message = message_text
+            .or(formatted)
+            .or_else(|| code.clone())
+            .unwrap_or_default();
         match level {
             RaiseLevel::Debug
             | RaiseLevel::Log
@@ -1792,18 +1872,31 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn exec_open(&mut self, cursor: &str, query: Option<&Query>, args: &[Expr]) -> Result<Control> {
+    fn exec_open(
+        &mut self,
+        cursor: &str,
+        scroll: Option<bool>,
+        query: Option<&Query>,
+        args: &[Expr],
+    ) -> Result<Control> {
         let key = self.cursor_key(cursor);
         if let Some(query) = query {
             let (columns, result) = self.run_query(query)?;
             self.cursors.insert(
-                key,
+                key.clone(),
                 Portal {
                     rows: result.rows,
                     columns,
                     position: 0,
+                    scroll: scroll.unwrap_or(false),
                 },
             );
+            if self.resolve_var(cursor).is_some() {
+                self.assign(
+                    &Target::Var(cursor.to_owned()),
+                    PlValue::Scalar(Datum::Text(key)),
+                )?;
+            }
             return Ok(Control::Normal);
         }
         let bound = self.bound_cursors.get(&key).cloned();
@@ -1834,12 +1927,14 @@ impl<'a> Runtime<'a> {
             let outcome = self.run_query(&bound.query);
             self.frames.pop();
             let (columns, result) = outcome?;
+            let scroll = scroll.or(bound.scroll).unwrap_or(false);
             self.cursors.insert(
                 key,
                 Portal {
                     rows: result.rows,
                     columns,
                     position: 0,
+                    scroll,
                 },
             );
             return Ok(Control::Normal);
@@ -1913,18 +2008,29 @@ impl<'a> Runtime<'a> {
         direction: &FetchDirection,
         into: Option<&IntoClause>,
     ) -> Result<Control> {
+        self.check_cursor_variable(cursor)?;
         let key = self.cursor_key(cursor);
         let operation = self.resolve_fetch(direction)?;
         let (rows, columns) = {
             let Some(portal) = self.cursors.get_mut(&key) else {
                 return Err(cursor_not_found(&key));
             };
+            if !portal.scroll && moves_backward(operation, portal.position) {
+                return Err(PlpgsqlError::new("55000", "cursor can only scan forward")
+                    .with_hint("Declare it with SCROLL option to enable backward scan."));
+            }
             let fetched = apply_fetch(portal, operation);
             (fetched, portal.columns.clone())
         };
         let last = rows.last().cloned();
         self.diagnostics.row_count = rows.len() as u64;
         self.found = !rows.is_empty();
+        if into.is_some() && rows.len() > 1 {
+            return Err(PlpgsqlError::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "FETCH statement cannot return multiple rows",
+            ));
+        }
         if let Some(into) = into {
             match &last {
                 Some(row) => self.assign_row_targets(&into.targets, &columns, row)?,
@@ -1945,11 +2051,23 @@ impl<'a> Runtime<'a> {
             FetchDirection::First => FetchOp::First,
             FetchDirection::Last => FetchOp::Last,
             FetchDirection::All => FetchOp::All,
+            FetchDirection::BackwardAll => FetchOp::BackwardAll,
             FetchDirection::Absolute(expr) => FetchOp::Absolute(as_i64(&eval(expr, self)?)?),
             FetchDirection::Relative(expr) => FetchOp::Relative(as_i64(&eval(expr, self)?)?),
             FetchDirection::Forward(expr) => FetchOp::Forward(as_i64(&eval(expr, self)?)?),
             FetchDirection::Backward(expr) => FetchOp::Backward(as_i64(&eval(expr, self)?)?),
         })
+    }
+
+    /// Rejects an unopened `refcursor` variable used as a cursor.
+    fn check_cursor_variable(&self, cursor: &str) -> Result<()> {
+        if let Some(PlValue::Scalar(Datum::Null)) = self.resolve_var(cursor) {
+            return Err(PlpgsqlError::new(
+                sqlstate::NULL_VALUE_NOT_ALLOWED,
+                format!("cursor variable \"{cursor}\" is null"),
+            ));
+        }
+        Ok(())
     }
 
     fn cursor_key(&self, cursor: &str) -> String {
@@ -1992,12 +2110,12 @@ impl<'a> Runtime<'a> {
         self.found = !result.rows.is_empty() || result.row_count() > 0;
         self.diagnostics.row_count = result.row_count();
         if let Some(into) = &statement.into {
-            self.assign_result(
-                &into.targets,
-                &result.rows,
-                statement.strict,
-                &statement.columns,
-            )?;
+            let columns = if statement.columns.is_empty() {
+                &result.columns
+            } else {
+                &statement.columns
+            };
+            self.assign_result(&into.targets, &result.rows, statement.strict, columns)?;
         }
         Ok(Control::Normal)
     }
@@ -2016,7 +2134,12 @@ impl<'a> Runtime<'a> {
             Query::Static { sql, columns } => {
                 let (sql, params) = self.substitute(sql)?;
                 let result = self.run_sql(&sql, &params)?;
-                Ok((columns.clone(), result))
+                let columns = if columns.is_empty() {
+                    result.columns.clone()
+                } else {
+                    columns.clone()
+                };
+                Ok((columns, result))
             }
             Query::Dynamic { sql, using } => {
                 let sql_value = eval(sql, self)?;
@@ -2029,7 +2152,8 @@ impl<'a> Runtime<'a> {
                     .spi
                     .execute_dynamic(&sql_text, &params)
                     .map_err(PlpgsqlError::from)?;
-                Ok((Vec::new(), result))
+                let columns = result.columns.clone();
+                Ok((columns, result))
             }
         }
     }
@@ -2793,7 +2917,17 @@ fn install_trigger_variables(runtime: &mut Runtime<'_>, context: &TriggerContext
     frame.declare("tg_level".to_owned(), text(context.level.as_str()));
     frame.declare("tg_op".to_owned(), text(context.op.as_str()));
     frame.declare("tg_table_name".to_owned(), text(&context.table_name));
+    frame.declare("tg_relname".to_owned(), text(&context.table_name));
     frame.declare("tg_table_schema".to_owned(), text(&context.table_schema));
+    frame.declare(
+        "tg_nargs".to_owned(),
+        VarSlot::new(
+            PlValue::Scalar(Datum::Int4(
+                i32::try_from(context.argv.len()).unwrap_or(i32::MAX),
+            )),
+            OID_INT4,
+        ),
+    );
     frame.declare(
         "tg_relid".to_owned(),
         VarSlot::new(PlValue::Scalar(Datum::Oid(context.relid)), 26),
@@ -3046,6 +3180,7 @@ fn statement_span(statement: &Stmt) -> Span {
         | Stmt::GetDiagnostics { span, .. }
         | Stmt::Open { span, .. }
         | Stmt::Fetch { span, .. }
+        | Stmt::Move { span, .. }
         | Stmt::Close { span, .. }
         | Stmt::Call { span, .. }
         | Stmt::Assert { span, .. }
@@ -3057,76 +3192,100 @@ fn statement_span(statement: &Stmt) -> Span {
 }
 
 /// Applies one resolved fetch operation to a cursor.
+///
+/// `position` counts the rows already consumed, so it is also the number of
+/// the current row (zero before the first row). Rows are returned in fetch
+/// order, which is reverse order for backward fetches.
 fn apply_fetch(portal: &mut Portal, operation: FetchOp) -> Vec<Vec<Datum>> {
     let len = portal.rows.len();
     let mut fetched = Vec::new();
-    match operation {
-        FetchOp::Next => {
-            if let Some(row) = portal.rows.get(portal.position) {
-                fetched.push(row.clone());
-                portal.position += 1;
-            }
+    let forward = |portal: &mut Portal, count: i64, fetched: &mut Vec<Vec<Datum>>| {
+        let want = usize::try_from(count).unwrap_or(usize::MAX);
+        for _ in 0..want {
+            let Some(row) = portal.rows.get(portal.position) else {
+                break;
+            };
+            fetched.push(row.clone());
+            portal.position += 1;
         }
+    };
+    match operation {
+        FetchOp::Next => forward(portal, 1, &mut fetched),
         FetchOp::Prior => {
-            let index = portal.position.saturating_sub(2);
-            if let Some(row) = portal.rows.get(index) {
-                fetched.push(row.clone());
-                portal.position = index + 1;
+            if portal.position >= 2 {
+                portal.position -= 1;
+                fetched.push(portal.rows[portal.position - 1].clone());
+            } else {
+                portal.position = 0;
             }
         }
         FetchOp::First => {
-            if let Some(row) = portal.rows.first() {
-                fetched.push(row.clone());
+            if len > 0 {
                 portal.position = 1;
+                fetched.push(portal.rows[0].clone());
             }
         }
         FetchOp::Last => {
-            if let Some(row) = portal.rows.last() {
-                fetched.push(row.clone());
+            if len > 0 {
                 portal.position = len;
+                fetched.push(portal.rows[len - 1].clone());
             }
         }
         FetchOp::Absolute(value) => {
-            let index = if value > 0 {
-                usize::try_from(value - 1).unwrap_or(usize::MAX)
+            let target = if value > 0 {
+                usize::try_from(value).unwrap_or(usize::MAX)
+            } else if value == 0 {
+                0
             } else {
-                len.saturating_sub(usize::try_from(-value).unwrap_or(0))
+                let back = usize::try_from(-value).unwrap_or(usize::MAX);
+                (len + 1).saturating_sub(back)
             };
-            if let Some(row) = portal.rows.get(index) {
-                fetched.push(row.clone());
-                portal.position = index + 1;
+            portal.position = target.min(len);
+            if target >= 1 && target <= len {
+                fetched.push(portal.rows[target - 1].clone());
             }
         }
-        FetchOp::Relative(value) | FetchOp::Forward(value) => {
-            let index = if value >= 1 {
-                portal.position + usize::try_from(value - 1).unwrap_or(0)
+        FetchOp::Relative(value) => {
+            if value == 0 {
+                if portal.position >= 1 {
+                    fetched.push(portal.rows[portal.position - 1].clone());
+                }
+            } else if value > 0 {
+                forward(portal, value, &mut fetched);
             } else {
-                portal
-                    .position
-                    .saturating_sub(usize::try_from(-value).unwrap_or(0))
-            };
-            if let Some(row) = portal.rows.get(index) {
-                fetched.push(row.clone());
-                portal.position = index + 1;
+                backward(portal, -value, &mut fetched);
+            }
+        }
+        FetchOp::Forward(value) => {
+            if value >= 0 {
+                forward(portal, value, &mut fetched);
+            } else {
+                backward(portal, -value, &mut fetched);
             }
         }
         FetchOp::Backward(value) => {
-            let index = portal
-                .position
-                .saturating_sub(usize::try_from(value).unwrap_or(0) + 1);
-            if let Some(row) = portal.rows.get(index) {
-                fetched.push(row.clone());
-                portal.position = index + 1;
+            if value >= 0 {
+                backward(portal, value, &mut fetched);
+            } else {
+                forward(portal, -value, &mut fetched);
             }
         }
-        FetchOp::All => {
-            while let Some(row) = portal.rows.get(portal.position) {
-                fetched.push(row.clone());
-                portal.position += 1;
-            }
-        }
+        FetchOp::All => forward(portal, i64::MAX, &mut fetched),
+        FetchOp::BackwardAll => backward(portal, i64::MAX, &mut fetched),
     }
     fetched
+}
+
+/// Fetches `count` rows backward from the cursor position.
+fn backward(portal: &mut Portal, count: i64, fetched: &mut Vec<Vec<Datum>>) {
+    let want = usize::try_from(count).unwrap_or(usize::MAX);
+    for _ in 0..want {
+        if portal.position == 0 {
+            break;
+        }
+        portal.position -= 1;
+        fetched.push(portal.rows[portal.position].clone());
+    }
 }
 
 /// A `FETCH` direction with its offset expression already evaluated.
@@ -3141,4 +3300,165 @@ enum FetchOp {
     Forward(i64),
     Backward(i64),
     All,
+    BackwardAll,
+}
+
+/// Rejects assignments to variables declared `CONSTANT` before execution.
+///
+/// PostgreSQL reports this while compiling the function body, so a dead
+/// branch that assigns a constant still fails.
+fn check_constant_assignments(block: &Block) -> Result<()> {
+    let mut scopes: Vec<HashMap<String, bool>> = Vec::new();
+    check_block_constants(block, &mut scopes)
+}
+
+fn check_block_constants(block: &Block, scopes: &mut Vec<HashMap<String, bool>>) -> Result<()> {
+    let mut scope = HashMap::new();
+    for declaration in &block.declarations {
+        scope.insert(declaration.name.clone(), declaration.constant);
+    }
+    scopes.push(scope);
+    let outcome = (|| {
+        check_body_constants(&block.body, scopes)?;
+        for handler in &block.handlers {
+            let mut handler_scope = HashMap::new();
+            handler_scope.insert("sqlstate".to_owned(), true);
+            handler_scope.insert("sqlerrm".to_owned(), true);
+            scopes.push(handler_scope);
+            let outcome = check_body_constants(&handler.body, scopes);
+            scopes.pop();
+            outcome?;
+        }
+        Ok(())
+    })();
+    scopes.pop();
+    outcome
+}
+
+fn check_body_constants(body: &[Stmt], scopes: &mut Vec<HashMap<String, bool>>) -> Result<()> {
+    for statement in body {
+        check_stmt_constants(statement, scopes)?;
+    }
+    Ok(())
+}
+
+fn check_stmt_constants(statement: &Stmt, scopes: &mut Vec<HashMap<String, bool>>) -> Result<()> {
+    let check_into =
+        |into: &Option<IntoClause>, scopes: &mut Vec<HashMap<String, bool>>| -> Result<()> {
+            if let Some(into) = into {
+                for target in &into.targets {
+                    check_target_constant(target, scopes)?;
+                }
+            }
+            Ok(())
+        };
+    match statement {
+        Stmt::Assignment { target, .. } => check_target_constant(target, scopes),
+        Stmt::Sql(statement) => check_into(&statement.into, scopes),
+        Stmt::Execute { into, .. } => check_into(into, scopes),
+        Stmt::Fetch { into, .. } => check_into(into, scopes),
+        Stmt::GetDiagnostics { items, .. } => {
+            for (target, _) in items {
+                check_target_constant(target, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            for (_, body) in branches {
+                check_body_constants(body, scopes)?;
+            }
+            if let Some(body) = else_body {
+                check_body_constants(body, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Case {
+            whens, else_body, ..
+        } => {
+            for (_, body) in whens {
+                check_body_constants(body, scopes)?;
+            }
+            if let Some(body) = else_body {
+                check_body_constants(body, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Loop { body, .. }
+        | Stmt::While { body, .. }
+        | Stmt::ForRange { body, .. }
+        | Stmt::ForQuery { body, .. }
+        | Stmt::ForEach { body, .. } => check_body_constants(body, scopes),
+        Stmt::Block(block) => check_block_constants(block, scopes),
+        Stmt::Perform { .. }
+        | Stmt::Exit { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Return { .. }
+        | Stmt::ReturnNext { .. }
+        | Stmt::ReturnQuery { .. }
+        | Stmt::Raise { .. }
+        | Stmt::Open { .. }
+        | Stmt::Move { .. }
+        | Stmt::Close { .. }
+        | Stmt::Null { .. }
+        | Stmt::Call { .. }
+        | Stmt::Assert { .. }
+        | Stmt::Transaction { .. } => Ok(()),
+    }
+}
+
+/// Errors when `target` resolves to a `CONSTANT` variable.
+fn check_target_constant(target: &Target, scopes: &[HashMap<String, bool>]) -> Result<()> {
+    let name = target.variable();
+    for scope in scopes.iter().rev() {
+        if let Some(&constant) = scope.get(name) {
+            if constant {
+                return Err(PlpgsqlError::new(
+                    sqlstate::ASSIGNMENT_ERROR,
+                    format!("variable \"{name}\" is declared CONSTANT"),
+                ));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the error for an `EXIT` or `CONTINUE` that leaves the routine.
+fn exit_outside_loop(command: &str, label: &Option<String>) -> PlpgsqlError {
+    match label {
+        Some(label) => PlpgsqlError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!(
+                "there is no label \"{label}\" attached to any block or loop enclosing this statement"
+            ),
+        ),
+        None => PlpgsqlError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("{command} cannot be used outside a loop, unless it has a label"),
+        ),
+    }
+}
+
+/// Returns whether `operation` would move the cursor behind its position.
+fn moves_backward(operation: FetchOp, position: usize) -> bool {
+    match operation {
+        FetchOp::Prior => position > 0,
+        FetchOp::Backward(value) => value > 0 && position > 0,
+        FetchOp::Forward(value) => value < 0 && position > 0,
+        FetchOp::Relative(value) => value < 0 && position > 0,
+        FetchOp::BackwardAll => position > 0,
+        FetchOp::Absolute(value) => {
+            let target = if value >= 0 {
+                usize::try_from(value).unwrap_or(usize::MAX)
+            } else {
+                usize::try_from(-value).unwrap_or(usize::MAX)
+            };
+            value < 0 || target < position
+        }
+        FetchOp::Next | FetchOp::First | FetchOp::Last | FetchOp::All => false,
+    }
 }

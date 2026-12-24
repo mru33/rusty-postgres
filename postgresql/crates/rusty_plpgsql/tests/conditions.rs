@@ -233,14 +233,16 @@ fn labeled_continue_skips_iterations() {
 // -- record dynamics -------------------------------------------------------
 
 #[test]
-fn record_fields_are_created_on_assignment() {
-    let value = run("DECLARE r record;
+fn record_fields_must_exist_before_assignment() {
+    let error = run_error(
+        "DECLARE r record;
          BEGIN
              r.name := 'a';
-             r.count := 2;
-             RETURN r.count;
-         END");
-    assert_eq!(value, Datum::Int4(2));
+             RETURN 1;
+         END",
+    );
+    assert_eq!(error.sqlstate, "42703");
+    assert_eq!(error.message, "record \"r\" has no field \"name\"");
 }
 
 #[test]
@@ -343,7 +345,8 @@ fn diagnostics_pg_context_and_exception_context() {
                  BEGIN
                      RAISE EXCEPTION 'boom';
                  EXCEPTION WHEN OTHERS THEN
-                     GET DIAGNOSTICS ctx = PG_CONTEXT, ectx = PG_EXCEPTION_CONTEXT;
+                     GET DIAGNOSTICS ctx = PG_CONTEXT;
+                     GET STACKED DIAGNOSTICS ectx = PG_EXCEPTION_CONTEXT;
                      RETURN length(ctx) > 0 AND length(ectx) > 0;
                  END;
              END"
