@@ -43,13 +43,18 @@ pub use cost::{
 pub use error::{PlannerError, SqlState};
 pub use explain::{explain, explain_plan};
 pub use index::{IndexColumn, IndexDescriptor, IndexRegistry, PathKey, pathkeys_satisfy};
-pub use plan::{GroupingPlan, Plan, PlanColumn, SetOpStrategy};
+pub use plan::{
+    CreateIndexPlan, CreateSchemaPlan, CreateTablePlan, CreateViewPlan, DropObjectPlan,
+    GroupingPlan, Plan, PlanColumn, SetOpStrategy, TruncatePlan,
+};
 pub use planner::{Planner, plan_query};
 pub use query::{
-    AggregateExpr, AnyAllQuantifier, Assignment, Const, ConstValue, CreateColumn, CreateTableQuery,
-    DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType, MergeActionPlan,
-    MergeQuery, OnConflictAction, OnConflictPlan, OnConflictTarget, Query, RangeTblEntry,
-    ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UpdateQuery, Var, WindowFrame,
-    WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
+    AggregateExpr, AnyAllQuantifier, Assignment, Const, ConstValue, CreateColumn, CreateIndexColumn,
+    CreateIndexQuery, CreateSchemaQuery, CreateTableQuery, CreateViewQuery, DeleteQuery,
+    DropObjectKind, DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource, JoinNode,
+    JoinTree, JoinType, MergeActionPlan, MergeQuery, OnConflictAction, OnConflictPlan,
+    OnConflictTarget, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause,
+    TargetEntry, TruncateQuery, TruncateTarget, UpdateQuery, Var, WindowFrame, WindowFrameBound,
+    WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
 };
 pub use rewrite::{RewriteOutcome, rewrite};

@@ -2589,3 +2589,164 @@ fn benchmark_points_can_be_collected_from_metrics() {
     assert_eq!(metrics.points.len(), 1);
     assert_eq!(metrics.points[0], point);
 }
+
+#[test]
+fn analyze_create_schema_basic() {
+    let query = analyze("CREATE SCHEMA myschema").unwrap();
+    let Query::CreateSchema(schema) = query else {
+        panic!("expected CREATE SCHEMA");
+    };
+    assert_eq!(schema.name, "myschema");
+    assert!(!schema.if_not_exists);
+    assert_eq!(schema.authorization, None);
+}
+
+#[test]
+fn analyze_create_schema_if_not_exists_auth() {
+    let query = analyze("CREATE SCHEMA IF NOT EXISTS myschema AUTHORIZATION alice").unwrap();
+    let Query::CreateSchema(schema) = query else {
+        panic!("expected CREATE SCHEMA");
+    };
+    assert!(schema.if_not_exists);
+    assert_eq!(schema.authorization.as_deref(), Some("alice"));
+}
+
+#[test]
+fn analyze_create_view_basic() {
+    let query =
+        analyze("CREATE VIEW active_users AS SELECT id, name FROM users WHERE active").unwrap();
+    let Query::CreateView(ref view) = query else {
+        panic!("expected CREATE VIEW");
+    };
+    assert_eq!(view.name, "active_users");
+    assert_eq!(view.namespace_name, "public");
+    assert_eq!(view.query.target_list.len(), 2);
+
+    let catalog = test_catalog();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateView(plan) = plan else {
+        panic!("expected CreateView plan");
+    };
+    assert_eq!(plan.name, "active_users");
+}
+
+#[test]
+fn analyze_create_view_column_count_mismatch() {
+    let err = error("CREATE VIEW v(a, b, c) AS SELECT id, name FROM users");
+    assert!(matches!(err, PlannerError::InvalidColumnReference { .. }));
+}
+
+#[test]
+fn plan_create_index_basic() {
+    let catalog = test_catalog();
+    let query =
+        analyze_statement(&catalog, "CREATE INDEX users_name_idx ON users (name)").unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateIndex(index) = plan else {
+        panic!("expected CreateIndex plan");
+    };
+    assert_eq!(index.name, "users_name_idx");
+    assert_eq!(index.relation_name, "users");
+    assert_eq!(index.columns, vec!["name".to_owned()]);
+    assert!(!index.unique);
+    assert!(!index.has_predicate);
+}
+
+#[test]
+fn plan_create_index_with_predicate() {
+    let catalog = test_catalog();
+    let query = analyze_statement(
+        &catalog,
+        "CREATE UNIQUE INDEX users_active_idx ON users (id) WHERE active",
+    )
+    .unwrap();
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::CreateIndex(index) = plan else {
+        panic!("expected CreateIndex plan");
+    };
+    assert!(index.unique);
+    assert!(index.has_predicate);
+}
+
+#[test]
+fn create_index_unsupported_include() {
+    let err = error("CREATE INDEX idx ON users (id) INCLUDE (name)");
+    assert!(matches!(err, PlannerError::Unsupported { .. }));
+}
+
+#[test]
+fn analyze_drop_table_and_view() {
+    let mut catalog = test_catalog();
+    let view_rel = catalog
+        .create_relation(PUBLIC_NAMESPACE, "v1", RelKind::View, BOOTSTRAP_SUPERUSER)
+        .unwrap();
+
+    let query = analyze_statement(&catalog, "DROP TABLE users").unwrap();
+    let Query::DropObject(drop) = query else {
+        panic!("expected DROP");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::Table);
+    assert_eq!(drop.names[0].name, "users");
+
+    let query = analyze_statement(&catalog, "DROP VIEW v1").unwrap();
+    let Query::DropObject(drop) = query else {
+        panic!("expected DROP");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::View);
+    assert_eq!(drop.names[0].oid, Some(view_rel));
+
+    let err = analyze_statement(&catalog, "DROP VIEW users").unwrap_err();
+    assert_eq!(err.sqlstate(), rusty_planner::SqlState::WrongObjectType);
+}
+
+#[test]
+fn analyze_drop_if_exists_missing() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "DROP TABLE IF EXISTS no_such_table").unwrap();
+    let Query::DropObject(drop) = query else {
+        panic!("expected DROP");
+    };
+    assert!(drop.if_exists);
+    assert_eq!(drop.names[0].oid, None);
+}
+
+#[test]
+fn analyze_drop_schema() {
+    let catalog = test_catalog();
+    let query = analyze_statement(&catalog, "DROP SCHEMA public").unwrap();
+    let Query::DropObject(drop) = query else {
+        panic!("expected DROP");
+    };
+    assert_eq!(drop.kind, rusty_planner::DropObjectKind::Schema);
+
+    let err = analyze_statement(&catalog, "DROP SCHEMA no_such_schema").unwrap_err();
+    assert_eq!(err.sqlstate(), rusty_planner::SqlState::UndefinedObject);
+}
+
+#[test]
+fn analyze_truncate_basic() {
+    let catalog = test_catalog();
+    let query =
+        analyze_statement(&catalog, "TRUNCATE users, orders RESTART IDENTITY CASCADE").unwrap();
+    let Query::Truncate(ref truncate) = query else {
+        panic!("expected TRUNCATE");
+    };
+    assert_eq!(truncate.targets.len(), 2);
+    assert!(truncate.cascade);
+    assert_eq!(truncate.restart_identity, Some(true));
+
+    let plan = plan_query(&query, &catalog).unwrap();
+    let Plan::Truncate(plan) = plan else {
+        panic!("expected truncate plan");
+    };
+    assert_eq!(
+        plan.relation_names,
+        vec!["users".to_owned(), "orders".to_owned()]
+    );
+}
+
+#[test]
+fn truncate_only_unsupported() {
+    let err = error("TRUNCATE ONLY users");
+    assert!(matches!(err, PlannerError::Unsupported { .. }));
+}

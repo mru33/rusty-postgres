@@ -1965,6 +1965,138 @@ pub enum MergeActionPlan {
     },
 }
 
+/// A resolved `CREATE SCHEMA`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSchemaQuery {
+    /// Schema name.
+    pub name: String,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Optional `AUTHORIZATION` role.
+    pub authorization: Option<String>,
+}
+
+/// A resolved `CREATE VIEW`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewQuery {
+    /// View name.
+    pub name: String,
+    /// Target namespace OID.
+    pub namespace: Oid,
+    /// Target namespace name.
+    pub namespace_name: String,
+    /// Whether `OR REPLACE` was written.
+    pub or_replace: bool,
+    /// Whether the view is temporary.
+    pub temporary: bool,
+    /// Optional column aliases.
+    pub columns: Vec<String>,
+    /// The analyzed view query.
+    pub query: Box<SelectQuery>,
+}
+
+/// One column/expression in a resolved `CREATE INDEX`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexColumn {
+    /// The indexed expression.
+    pub expr: Expr,
+    /// Display name for the column/expression.
+    pub name: String,
+    /// Sort order.
+    pub descending: bool,
+    /// Null ordering.
+    pub nulls_first: bool,
+}
+
+/// A resolved `CREATE INDEX`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexQuery {
+    /// Index name.
+    pub name: String,
+    /// Target relation.
+    pub relation: RangeTblEntry,
+    /// Whether the index is unique.
+    pub unique: bool,
+    /// Whether `CONCURRENTLY` was written.
+    pub concurrent: bool,
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
+    /// Access method name (default `btree`).
+    pub access_method: String,
+    /// Indexed columns/expressions.
+    pub columns: Vec<CreateIndexColumn>,
+    /// Optional partial-index predicate.
+    pub predicate: Option<Expr>,
+}
+
+/// Kind of object targeted by a supported `DROP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropObjectKind {
+    /// `DROP TABLE`
+    Table,
+    /// `DROP VIEW`
+    View,
+    /// `DROP INDEX`
+    Index,
+    /// `DROP SCHEMA`
+    Schema,
+}
+
+impl DropObjectKind {
+    /// Returns the SQL keyword for the object kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::Index => "INDEX",
+            Self::Schema => "SCHEMA",
+        }
+    }
+}
+
+/// One resolved target of a `DROP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTarget {
+    /// Display name.
+    pub name: String,
+    /// Schema name when resolved/qualified.
+    pub namespace_name: Option<String>,
+    /// Resolved OID when the object exists.
+    pub oid: Option<Oid>,
+}
+
+/// A resolved `DROP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropObjectQuery {
+    /// Object kind.
+    pub kind: DropObjectKind,
+    /// Whether `IF EXISTS` was written.
+    pub if_exists: bool,
+    /// Targets.
+    pub names: Vec<DropTarget>,
+    /// Whether `CASCADE` was written.
+    pub cascade: bool,
+}
+
+/// A resolved `TRUNCATE` target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TruncateTarget {
+    /// The target relation.
+    pub relation: RangeTblEntry,
+}
+
+/// A resolved `TRUNCATE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TruncateQuery {
+    /// Target relations.
+    pub targets: Vec<TruncateTarget>,
+    /// Whether `CASCADE` was written.
+    pub cascade: bool,
+    /// `RESTART IDENTITY` / `CONTINUE IDENTITY` choice.
+    pub restart_identity: Option<bool>,
+}
+
 /// A fully analyzed statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -1980,11 +2112,20 @@ pub enum Query {
     Merge(MergeQuery),
     /// A `CREATE TABLE`.
     CreateTable(CreateTableQuery),
+    /// A `CREATE SCHEMA`.
+    CreateSchema(CreateSchemaQuery),
+    /// A `CREATE VIEW`.
+    CreateView(CreateViewQuery),
+    /// A `CREATE INDEX`.
+    CreateIndex(CreateIndexQuery),
+    /// A `DROP`.
+    DropObject(DropObjectQuery),
+    /// A `TRUNCATE`.
+    Truncate(TruncateQuery),
 }
 
 impl Query {
-    /// Returns the command tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-    /// `MERGE`, `CREATE TABLE`).
+    /// Returns the command tag.
     #[must_use]
     pub const fn command_name(&self) -> &'static str {
         match self {
@@ -1994,6 +2135,11 @@ impl Query {
             Self::Delete(_) => "DELETE",
             Self::Merge(_) => "MERGE",
             Self::CreateTable(_) => "CREATE TABLE",
+            Self::CreateSchema(_) => "CREATE SCHEMA",
+            Self::CreateView(_) => "CREATE VIEW",
+            Self::CreateIndex(_) => "CREATE INDEX",
+            Self::DropObject(_) => "DROP",
+            Self::Truncate(_) => "TRUNCATE",
         }
     }
 
@@ -2006,7 +2152,12 @@ impl Query {
             Self::Update(query) => &query.rtable,
             Self::Delete(query) => &query.rtable,
             Self::Merge(query) => &query.rtable,
-            Self::CreateTable(_) => &[],
+            Self::CreateTable(_)
+            | Self::CreateSchema(_)
+            | Self::CreateView(_)
+            | Self::CreateIndex(_)
+            | Self::DropObject(_)
+            | Self::Truncate(_) => &[],
         }
     }
 }

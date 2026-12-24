@@ -171,6 +171,17 @@ fn node_label(plan: &Plan) -> String {
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
         Plan::WindowAgg(_) => "WindowAgg".to_owned(),
         Plan::CreateTable(node) => format!("Create Table on {}", node.relation_name),
+        Plan::CreateSchema(node) => format!("Create Schema {}", node.name),
+        Plan::CreateView(node) => format!("Create View {}", node.name),
+        Plan::CreateIndex(node) => format!("Create Index {} on {}", node.name, node.relation_name),
+        Plan::DropObject(node) => format!("Drop {}", node.kind.as_str()),
+        Plan::Truncate(node) => {
+            if node.relation_names.len() == 1 {
+                format!("Truncate on {}", node.relation_names[0])
+            } else {
+                "Truncate".to_owned()
+            }
+        }
         Plan::Insert(node) => format!("Insert on {}", node.relation_name),
         Plan::Update(node) => format!("Update on {}", node.relation_name),
         Plan::Delete(node) => format!("Delete on {}", node.relation_name),
@@ -277,6 +288,72 @@ fn node_details(plan: &Plan) -> Vec<String> {
             details
         }
         Plan::CreateTable(node) => vec![format!("Access Method: {}", node.access_method)],
+        Plan::CreateSchema(node) => {
+            let mut details = Vec::new();
+            if node.if_not_exists {
+                details.push("If Not Exists: true".to_owned());
+            }
+            if let Some(auth) = &node.authorization {
+                details.push(format!("Authorization: {auth}"));
+            }
+            details
+        }
+        Plan::CreateView(node) => {
+            let mut details = Vec::new();
+            if node.or_replace {
+                details.push("Or Replace: true".to_owned());
+            }
+            details.push(format!("Schema: {}", node.namespace_name));
+            details
+        }
+        Plan::CreateIndex(node) => {
+            let mut details = vec![format!("Access Method: {}", node.access_method)];
+            if node.unique {
+                details.push("Unique: true".to_owned());
+            }
+            if node.concurrent {
+                details.push("Concurrent: true".to_owned());
+            }
+            if node.if_not_exists {
+                details.push("If Not Exists: true".to_owned());
+            }
+            if !node.columns.is_empty() {
+                details.push(format!("Columns: {}", node.columns.join(", ")));
+            }
+            if node.has_predicate {
+                details.push("Partial: true".to_owned());
+            }
+            details
+        }
+        Plan::DropObject(node) => {
+            let mut details = Vec::new();
+            if node.if_exists {
+                details.push("If Exists: true".to_owned());
+            }
+            if node.cascade {
+                details.push("Cascade: true".to_owned());
+            }
+            if !node.names.is_empty() {
+                details.push(format!("Objects: {}", node.names.join(", ")));
+            }
+            details
+        }
+        Plan::Truncate(node) => {
+            let mut details = Vec::new();
+            if node.cascade {
+                details.push("Cascade: true".to_owned());
+            }
+            if let Some(restart) = node.restart_identity {
+                details.push(format!(
+                    "Identity: {}", 
+                    if restart { "restart" } else { "continue" }
+                ));
+            }
+            if !node.relation_names.is_empty() {
+                details.push(format!("Tables: {}", node.relation_names.join(", ")));
+            }
+            details
+        }
         Plan::NestedLoopJoin(node) => node
             .condition
             .as_ref()
