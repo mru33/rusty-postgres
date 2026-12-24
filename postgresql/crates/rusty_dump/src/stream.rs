@@ -26,6 +26,8 @@ pub struct DataMode {
     pub column_inserts: bool,
     /// Add `ON CONFLICT DO NOTHING`.
     pub on_conflict_do_nothing: bool,
+    /// Rows per multi-row `INSERT`; `None` writes one row per statement.
+    pub rows_per_insert: Option<usize>,
 }
 
 impl From<&RenderOptions> for DataMode {
@@ -34,6 +36,7 @@ impl From<&RenderOptions> for DataMode {
             inserts: options.inserts || options.column_inserts,
             column_inserts: options.column_inserts,
             on_conflict_do_nothing: options.on_conflict_do_nothing,
+            rows_per_insert: options.rows_per_insert,
         }
     }
 }
@@ -157,12 +160,13 @@ impl TableSource for crate::discover::Snapshot {
                 .collect::<Vec<_>>();
             let mut rows = 0u64;
             let mut buffer = Vec::new();
-            for row in &result.rows {
-                copy::write_insert(
+            let per_insert = mode.rows_per_insert.unwrap_or(1).max(1);
+            for chunk in result.rows.chunks(per_insert) {
+                copy::write_insert_rows(
                     &mut buffer,
                     &spec.qualified,
                     mode.column_inserts.then_some(columns.as_slice()),
-                    row,
+                    chunk,
                     &type_oids,
                     mode.on_conflict_do_nothing,
                 );
@@ -170,7 +174,7 @@ impl TableSource for crate::discover::Snapshot {
                     writer.write_data(&buffer)?;
                     buffer.clear();
                 }
-                rows += 1;
+                rows += chunk.len() as u64;
             }
             if !buffer.is_empty() {
                 writer.write_data(&buffer)?;
@@ -538,22 +542,28 @@ mod tests {
                 .map(|column| quote_ident(column))
                 .collect::<Vec<_>>();
             let mut rows = 0;
-            for row in &self.data.rows {
-                let mut buffer = Vec::new();
-                if mode.inserts {
-                    copy::write_insert(
+            if mode.inserts {
+                let per_insert = mode.rows_per_insert.unwrap_or(1).max(1);
+                for chunk in self.data.rows.chunks(per_insert) {
+                    let mut buffer = Vec::new();
+                    copy::write_insert_rows(
                         &mut buffer,
                         &spec.qualified,
                         mode.column_inserts.then_some(columns.as_slice()),
-                        row,
+                        chunk,
                         &self.data.type_oids,
                         mode.on_conflict_do_nothing,
                     );
-                } else {
-                    copy::write_copy_row(&mut buffer, row);
+                    writer.write_data(&buffer)?;
+                    rows += chunk.len() as u64;
                 }
-                writer.write_data(&buffer)?;
-                rows += 1;
+            } else {
+                for row in &self.data.rows {
+                    let mut buffer = Vec::new();
+                    copy::write_copy_row(&mut buffer, row);
+                    writer.write_data(&buffer)?;
+                    rows += 1;
+                }
             }
             writer.end_data(rows)
         }
@@ -606,6 +616,23 @@ mod tests {
         let plan = emit::plan_dump(&catalog(), &options);
         let drops = plan.drops(options.if_exists).into_iter().cloned().collect();
         let mut writer = PlainWriter::new(Vec::new(), options.clone(), drops);
+        stream_dump(&plan, &mut source(), &mut writer, &DataMode::from(&options)).unwrap();
+        assert_eq!(writer.into_inner(), expected);
+    }
+
+    #[test]
+    fn plain_streaming_matches_buffered_multi_row_inserts() {
+        let options = RenderOptions {
+            inserts: true,
+            rows_per_insert: Some(2),
+            ..RenderOptions::default()
+        };
+        let dump = emit::plan(&catalog(), &[table_data()], &options);
+        let mut expected = Vec::new();
+        emit::write_plain(&mut expected, &dump, &options).unwrap();
+
+        let plan = emit::plan_dump(&catalog(), &options);
+        let mut writer = PlainWriter::new(Vec::new(), options.clone(), Vec::new());
         stream_dump(&plan, &mut source(), &mut writer, &DataMode::from(&options)).unwrap();
         assert_eq!(writer.into_inner(), expected);
     }

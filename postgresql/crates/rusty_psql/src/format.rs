@@ -274,10 +274,10 @@ fn render_aligned(
 
     if border == 0 {
         if !settings.tuples_only {
-            body.push_str(&aligned_line(headers, &widths, &numeric, true, "  ", None));
+            body.push_str(&aligned_line(headers, &widths, &numeric, true, " ", None));
         }
         for row in rows {
-            body.push_str(&aligned_line(row, &widths, &numeric, false, "  ", None));
+            body.push_str(&aligned_line(row, &widths, &numeric, false, " ", None));
         }
     } else {
         if border == 2 {
@@ -349,10 +349,12 @@ fn aligned_line(
     if edge == Some('|') {
         line.push('|');
     }
+    let last = cells.len().saturating_sub(1);
     for (index, cell) in cells.iter().enumerate() {
+        let right_aligned = numeric.get(index).copied().unwrap_or(false);
         let padded = if header {
             center(cell, widths[index])
-        } else if numeric.get(index).copied().unwrap_or(false) {
+        } else if right_aligned {
             pad_left(cell, widths[index])
         } else {
             pad_right(cell, widths[index])
@@ -360,10 +362,32 @@ fn aligned_line(
         if index > 0 {
             line.push_str(separator);
         }
-        if edge.is_some() {
-            let _ = write!(line, " {padded} ");
-        } else {
-            line.push_str(&padded);
+        let is_last = index == last;
+        match edge {
+            Some('|') => {
+                let _ = write!(line, " {padded} ");
+            }
+            // The final data column is not padded: psql leaves no trailing
+            // blanks, but keeps numeric values right-aligned.
+            Some(_) if is_last && !header => {
+                line.push(' ');
+                if right_aligned {
+                    line.push_str(&pad_left(cell, widths[index]));
+                } else {
+                    line.push_str(cell);
+                }
+            }
+            Some(_) => {
+                let _ = write!(line, " {padded} ");
+            }
+            None if is_last && !header => {
+                if right_aligned {
+                    line.push_str(&pad_left(cell, widths[index]));
+                } else {
+                    line.push_str(cell);
+                }
+            }
+            None => line.push_str(&padded),
         }
     }
     if edge == Some('|') {
@@ -584,7 +608,7 @@ mod tests {
         let text = render(&result, &settings(OutputFormat::Aligned));
         assert_eq!(
             text,
-            " name  | n  \n-------+----\n alice |  1 \n bob   | 22 \n(2 rows)\n"
+            " name  | n  \n-------+----\n alice |  1\n bob   | 22\n(2 rows)\n"
         );
     }
 
@@ -606,7 +630,7 @@ mod tests {
     fn aligned_null_is_empty_by_default() {
         let result = result(vec![column("x", 25)], &[&[None]]);
         let text = render(&result, &settings(OutputFormat::Aligned));
-        assert_eq!(text, " x \n---\n   \n(1 row)\n");
+        assert_eq!(text, " x \n---\n \n(1 row)\n");
     }
 
     #[test]
@@ -691,7 +715,7 @@ mod tests {
         );
         let mut options = settings(OutputFormat::Aligned);
         options.border = 0;
-        assert_eq!(render(&result, &options), "a  b \n1  22\n(1 row)\n");
+        assert_eq!(render(&result, &options), "a b \n1 22\n(1 row)\n");
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub const META_COMMANDS: &[&str] = &[
     "\\dp",
     "\\ds",
     "\\dt",
+    "\\dD",
     "\\dT",
     "\\du",
     "\\dv",

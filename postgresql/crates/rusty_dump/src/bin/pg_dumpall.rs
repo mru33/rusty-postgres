@@ -353,6 +353,7 @@ fn run(options: &Options) -> Result<(), DumpError> {
             inserts: false,
             column_inserts: false,
             on_conflict_do_nothing: false,
+            rows_per_insert: None,
             no_owner: options.no_owner,
             no_acl: options.no_acl,
             clean: options.clean && maintenance,
