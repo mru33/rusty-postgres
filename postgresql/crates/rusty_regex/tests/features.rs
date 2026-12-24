@@ -388,4 +388,7 @@ fn hex_unicode_and_octal_escapes() {
     assert!(Regex::new(r"[\xzz]").is_err());
     assert!(matched(r"(A)\1", "AA"));
     assert!(matched(r"(A)\101", "AA"));
+    assert!(matched(r"\cA", "\u{1}"));
+    assert!(matched(r"\c[", "\u{1b}"));
+    assert!(matched(r"[\cA]", "\u{1}"));
 }

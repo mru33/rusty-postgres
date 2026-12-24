@@ -669,6 +669,10 @@ impl Parser {
                 let ch = self.parse_hex_escape(c)?;
                 Ok(self.literal(ch))
             }
+            'c' => {
+                let ch = self.parse_control_escape()?;
+                Ok(self.literal(ch))
+            }
             '0' => {
                 let ch = self.parse_octal_escape(c);
                 Ok(self.literal(ch))
@@ -698,6 +702,20 @@ impl Parser {
             }
             _ => Ok(self.literal(c)),
         }
+    }
+
+    /// Parses the character after `\c`, producing its control-character
+    /// form (`\cA` is U+0001), as PostgreSQL does.
+    fn parse_control_escape(&mut self) -> Result<char, RegexError> {
+        let Some(c) = self.peek() else {
+            return Err(self.error("invalid escape \\ sequence"));
+        };
+        if !c.is_ascii() {
+            return Err(self.error("invalid escape \\ sequence"));
+        }
+        self.pos += 1;
+        let upper = c.to_ascii_uppercase() as u32;
+        char::from_u32(upper & 0x1f).ok_or_else(|| self.error("invalid escape \\ sequence"))
     }
 
     /// Parses the hex digits after `\x`, `\u` or `\U`: `\x` takes one or two
@@ -981,6 +999,7 @@ impl Parser {
             'a' => Ok(ClassUnit::Char('\u{7}')),
             'e' => Ok(ClassUnit::Char('\u{1b}')),
             'x' | 'u' | 'U' => Ok(ClassUnit::Char(self.parse_hex_escape(c)?)),
+            'c' => Ok(ClassUnit::Char(self.parse_control_escape()?)),
             '0'..='7' => Ok(ClassUnit::Char(self.parse_octal_escape(c))),
             '8' | '9' => Err(self.error("backreferences are not allowed inside character classes")),
             _ if c.is_ascii_alphanumeric() => {
