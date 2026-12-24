@@ -63,6 +63,8 @@ pub(crate) struct ServerState {
     next_backend: AtomicI32,
     /// Server-wide statistics shared by sessions and the engine.
     stats: StatsHandle,
+    /// Active backend cancel keys: pid -> (secret_key, cancel flag).
+    cancel_registry: Mutex<BTreeMap<i32, (i32, Arc<AtomicBool>)>>,
 }
 
 impl ServerState {
@@ -92,6 +94,7 @@ impl ServerState {
             base_pid: (std::process::id() as i32) & 0x3fff_ffff,
             next_backend: AtomicI32::new(0),
             stats,
+            cancel_registry: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -146,6 +149,39 @@ impl ServerState {
         let counter = self.next_backend.fetch_add(1, Ordering::Relaxed);
         let pid = (self.base_pid.wrapping_add(counter) & 0x3fff_ffff).max(1);
         (pid, generate_secret(pid))
+    }
+
+    /// Registers an active backend's cancel key and flag.
+    pub(crate) fn register_cancel(&self, pid: i32, secret_key: i32, flag: Arc<AtomicBool>) {
+        self.cancel_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid, (secret_key, flag));
+    }
+
+    /// Removes an active backend from the cancel registry.
+    pub(crate) fn unregister_cancel(&self, pid: i32) {
+        self.cancel_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pid);
+    }
+
+    /// Requests cancellation for a backend if the secret key matches.
+    ///
+    /// Returns `true` when a matching active backend was found.
+    pub(crate) fn request_cancel(&self, pid: i32, secret_key: i32) -> bool {
+        let guard = self
+            .cancel_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(&pid) {
+            Some((expected_secret, flag)) if *expected_secret == secret_key => {
+                flag.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
     }
 }
 

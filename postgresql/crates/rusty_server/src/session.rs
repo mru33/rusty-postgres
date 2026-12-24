@@ -217,6 +217,11 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     .unwrap_or_default();
     let transactions = shared.transactions();
     let cancel = transactions.register_backend(backend_pid);
+    shared.register_cancel(backend_pid, secret_key, Arc::clone(&cancel));
+    let _cancel_guard = CancelRegistryGuard {
+        shared: Arc::clone(&shared),
+        pid: backend_pid,
+    };
     let mut session = Session {
         engine: shared.engine(),
         stats,
@@ -373,10 +378,12 @@ fn startup_phase(
                 process_id,
                 secret_key,
             }) => {
-                eprintln!(
-                    "[rusty_server] cancel request for pid {process_id} ignored (cancellation is not implemented)"
-                );
-                let _ = secret_key;
+                let requested = shared.request_cancel(process_id, secret_key);
+                if !requested {
+                    eprintln!(
+                        "[rusty_server] cancel request for pid {process_id} did not match an active backend"
+                    );
+                }
                 return Ok(None);
             }
             Err(PgWireError::Io(error)) => {
@@ -563,6 +570,18 @@ impl Drop for ActivityGuard {
     }
 }
 
+/// Removes a session from the cancel-key registry when the connection ends.
+struct CancelRegistryGuard {
+    shared: Arc<ServerState>,
+    pid: i32,
+}
+
+impl Drop for CancelRegistryGuard {
+    fn drop(&mut self) {
+        self.shared.unregister_cancel(self.pid);
+    }
+}
+
 /// The state of one connection after startup.
 struct Session {
     state: SessionState,
@@ -579,6 +598,14 @@ struct Session {
 }
 
 impl Session {
+    fn take_cancel(&self) -> bool {
+        self.cancel.swap(false, Ordering::SeqCst)
+    }
+
+    fn cancel_error() -> DbError {
+        DbError::new("57014", "canceling statement due to user request")
+    }
+
     /// Handles one frontend message. Returns `true` when the connection should
     /// be closed.
     fn handle(&mut self, message: FrontendMessage, out: &mut Vec<u8>) -> bool {
@@ -660,6 +687,11 @@ impl Session {
 
     fn handle_query(&mut self, sql: &str, out: &mut Vec<u8>) {
         self.log_statement(sql);
+        if self.take_cancel() {
+            self.report_error(out, &Self::cancel_error());
+            out.extend(ready_for_query(self.state.tx_status));
+            return;
+        }
         if let Some(target) = parse_reindex(sql) {
             let outcome = match target {
                 Ok(target) => match &self.engine {
@@ -738,6 +770,10 @@ impl Session {
             return;
         }
         for statement in statements {
+            if self.take_cancel() {
+                self.report_error(out, &Self::cancel_error());
+                break;
+            }
             if let Statement::Copy(copy) = &statement {
                 match self.start_copy(copy, out) {
                     Ok(true) => return,
@@ -1141,6 +1177,9 @@ impl Session {
             .get(portal_name)
             .is_some_and(|portal| portal.rows.is_none());
         if needs_execution {
+            if self.take_cancel() {
+                return Err(Self::cancel_error());
+            }
             let statement = self
                 .portals
                 .get(portal_name)
