@@ -287,10 +287,14 @@ impl Deparser {
     }
 
     fn alias(&mut self, alias: &Alias) {
-        self.push("AS ");
-        self.ident(&alias.name);
+        self.push("AS");
+        if !alias.name.value.is_empty() {
+            self.space();
+            self.ident(&alias.name);
+        }
         if !alias.columns.is_empty() {
-            self.push(" (");
+            self.space();
+            self.push_char('(');
             self.ident_list(&alias.columns);
             self.push_char(')');
         }
@@ -366,7 +370,18 @@ impl Deparser {
             if index > 0 {
                 self.space();
             }
-            if self.needs_quotes_chars(word) {
+            if word.contains('.') {
+                for (part_index, part) in word.split('.').enumerate() {
+                    if part_index > 0 {
+                        self.push_char('.');
+                    }
+                    if self.needs_quotes_chars(part) {
+                        self.quoted_ident(part);
+                    } else {
+                        self.push(part);
+                    }
+                }
+            } else if self.needs_quotes_chars(word) {
                 self.quoted_ident(word);
             } else {
                 self.push(word);
@@ -960,11 +975,15 @@ impl Deparser {
                 if index > 0 {
                     self.push(", ");
                 }
+                if call.variadic && index + 1 == call.args.len() {
+                    self.kw("VARIADIC");
+                    self.space();
+                }
                 match arg {
                     FunctionArg::Expr(expr) => self.expr(expr),
                 }
             }
-            if !call.order_by.is_empty() {
+            if !call.order_by.is_empty() && !call.within_group {
                 if !call.args.is_empty() {
                     self.space();
                 }
@@ -976,6 +995,20 @@ impl Deparser {
             }
         }
         self.push_char(')');
+        if call.within_group && !call.order_by.is_empty() {
+            self.space();
+            self.kw("WITHIN");
+            self.space();
+            self.kw("GROUP");
+            self.space();
+            self.push_char('(');
+            self.kw("ORDER");
+            self.space();
+            self.kw("BY");
+            self.space();
+            self.order_by_list(&call.order_by);
+            self.push_char(')');
+        }
         if let Some(filter) = &call.filter {
             self.space();
             self.kw("FILTER");
@@ -1536,6 +1569,72 @@ impl Deparser {
                     self.alias(alias);
                 }
             }
+            FromRelation::TableSample {
+                relation,
+                method,
+                percent,
+                repeatable,
+                alias,
+            } => {
+                self.deparse_from_relation(relation);
+                self.space();
+                self.kw("TABLESAMPLE");
+                self.space();
+                self.ident(method);
+                self.space();
+                self.push_char('(');
+                self.expr(percent);
+                self.push_char(')');
+                if let Some(repeatable) = repeatable {
+                    self.space();
+                    self.kw("REPEATABLE");
+                    self.space();
+                    self.push_char('(');
+                    self.expr(repeatable);
+                    self.push_char(')');
+                }
+                if let Some(alias) = alias {
+                    self.space();
+                    self.alias(alias);
+                }
+            }
+            FromRelation::RowsFrom {
+                functions,
+                with_ordinality,
+                lateral,
+                alias,
+            } => {
+                if *lateral {
+                    self.kw("LATERAL");
+                    self.space();
+                }
+                self.kw("ROWS");
+                self.space();
+                self.kw("FROM");
+                self.space();
+                self.push_char('(');
+                self.expr_list(functions);
+                self.push_char(')');
+                if *with_ordinality {
+                    self.space();
+                    self.kw("WITH");
+                    self.space();
+                    self.kw("ORDINALITY");
+                }
+                if let Some(alias) = alias {
+                    self.space();
+                    self.alias(alias);
+                }
+            }
+            FromRelation::Join { item, alias } => {
+                self.push_char('(');
+                self.deparse_from_item(item, false);
+                self.push_char(')');
+                if let Some(alias) = alias {
+                    self.space();
+                    self.alias(alias);
+                }
+            }
         }
     }
 
@@ -1751,6 +1850,12 @@ impl Deparser {
         self.kw("INTO");
         self.space();
         self.object_name(&insert.table);
+        if let Some(alias) = &insert.alias {
+            self.space();
+            self.kw("AS");
+            self.space();
+            self.ident(alias);
+        }
         if !insert.columns.is_empty() {
             self.space();
             self.push_char('(');
@@ -1807,6 +1912,21 @@ impl Deparser {
                 self.ident_list(columns);
                 self.push_char(')');
             }
+            Some(ConflictTarget::Expressions(items)) => {
+                self.space();
+                self.push_char('(');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.expr(&item.expr);
+                    if let Some(opclass) = &item.opclass {
+                        self.space();
+                        self.object_name(opclass);
+                    }
+                }
+                self.push_char(')');
+            }
             Some(ConflictTarget::Constraint(name)) => {
                 self.space();
                 self.kw("ON");
@@ -1816,6 +1936,12 @@ impl Deparser {
                 self.ident(name);
             }
             None => {}
+        }
+        if let Some(target_where) = &conflict.target_where {
+            self.space();
+            self.kw("WHERE");
+            self.space();
+            self.expr(target_where);
         }
         self.space();
         self.kw("DO");
@@ -1847,6 +1973,19 @@ impl Deparser {
                 self.push(", ");
             }
             self.ident_list(&assignment.target);
+            for subscript in &assignment.subscripts {
+                self.push_char('[');
+                if let Some(lower) = &subscript.lower {
+                    self.expr(lower);
+                }
+                if subscript.is_slice {
+                    self.push_char(':');
+                    if let Some(upper) = &subscript.upper {
+                        self.expr(upper);
+                    }
+                }
+                self.push_char(']');
+            }
             self.space();
             self.push_char('=');
             self.space();
@@ -2185,6 +2324,17 @@ impl Deparser {
                 self.ident_list(columns);
                 self.push_char(')');
             }
+            TableConstraintKind::PrimaryKeyUsingIndex(index) => {
+                self.kw("PRIMARY");
+                self.space();
+                self.kw("KEY");
+                self.space();
+                self.kw("USING");
+                self.space();
+                self.kw("INDEX");
+                self.space();
+                self.object_name(index);
+            }
             TableConstraintKind::Unique(columns) => {
                 self.kw("UNIQUE");
                 self.space();
@@ -2192,12 +2342,28 @@ impl Deparser {
                 self.ident_list(columns);
                 self.push_char(')');
             }
+            TableConstraintKind::UniqueUsingIndex(index) => {
+                self.kw("UNIQUE");
+                self.space();
+                self.kw("USING");
+                self.space();
+                self.kw("INDEX");
+                self.space();
+                self.object_name(index);
+            }
             TableConstraintKind::Check(expr) => {
                 self.kw("CHECK");
                 self.space();
                 self.push_char('(');
                 self.expr(expr);
                 self.push_char(')');
+            }
+            TableConstraintKind::NotNull(column) => {
+                self.kw("NOT");
+                self.space();
+                self.kw("NULL");
+                self.space();
+                self.ident(column);
             }
             TableConstraintKind::ForeignKey {
                 columns,
@@ -2394,6 +2560,10 @@ impl Deparser {
             self.kw("AUTHORIZATION");
             self.space();
             self.ident(authorization);
+        }
+        for element in &create.elements {
+            self.space();
+            self.statement(element);
         }
     }
 
@@ -2695,27 +2865,35 @@ impl Deparser {
             self.space();
             self.ident(language);
         }
+        let begin_atomic = create
+            .options
+            .iter()
+            .any(|option| option.name == "BEGIN ATOMIC");
         if let Some(body) = &create.body {
             self.space();
-            self.kw("AS");
-            self.space();
-            self.string_literal(body);
-            if let Some(option) = create.options.iter().find(|option| option.name == "AS") {
-                if let Some(value) = &option.value {
-                    self.push(", ");
-                    self.string_literal(value);
+            if begin_atomic {
+                self.push(body);
+            } else {
+                self.kw("AS");
+                self.space();
+                self.string_literal(body);
+                if let Some(option) = create.options.iter().find(|option| option.name == "AS") {
+                    if let Some(value) = &option.value {
+                        self.push(", ");
+                        self.string_literal(value);
+                    }
                 }
             }
         }
         for option in &create.options {
-            if option.name == "AS" {
+            if option.name == "AS" || option.name == "BEGIN ATOMIC" {
                 continue;
             }
             self.space();
             self.push(&option.name);
             if let Some(value) = &option.value {
                 self.space();
-                if option.name == "SECURITY" {
+                if option.name == "SECURITY" || option.name == "SET" {
                     self.push(value);
                 } else {
                     self.raw_role_value(value);
@@ -3954,10 +4132,30 @@ impl Deparser {
             self.space();
             self.object_name(tablespace);
         }
+        if let Some(on_commit) = &create.on_commit {
+            self.space();
+            self.kw("ON");
+            self.space();
+            self.kw("COMMIT");
+            self.space();
+            self.push(on_commit);
+        }
         self.space();
         self.kw("AS");
         self.space();
-        self.select_stmt(&create.query);
+        if let Some(execute) = &create.execute {
+            self.kw("EXECUTE");
+            self.space();
+            self.ident(&execute.name);
+            if !execute.params.is_empty() {
+                self.space();
+                self.push_char('(');
+                self.expr_list(&execute.params);
+                self.push_char(')');
+            }
+        } else {
+            self.select_stmt(&create.query);
+        }
         if let Some(with_data) = create.with_data {
             self.space();
             self.kw("WITH");
@@ -4886,8 +5084,56 @@ impl Deparser {
                 self.space();
                 self.kw("TRIGGER");
             }
+            DropObjectType::MaterializedView => {
+                self.kw("MATERIALIZED");
+                self.space();
+                self.kw("VIEW");
+            }
+            DropObjectType::Tablespace => self.kw("TABLESPACE"),
+            DropObjectType::Trigger => self.kw("TRIGGER"),
+            DropObjectType::Rule => self.kw("RULE"),
+            DropObjectType::TextSearchParser => {
+                self.kw("TEXT");
+                self.space();
+                self.kw("SEARCH");
+                self.space();
+                self.kw("PARSER");
+            }
+            DropObjectType::TextSearchDictionary => {
+                self.kw("TEXT");
+                self.space();
+                self.kw("SEARCH");
+                self.space();
+                self.kw("DICTIONARY");
+            }
+            DropObjectType::TextSearchTemplate => {
+                self.kw("TEXT");
+                self.space();
+                self.kw("SEARCH");
+                self.space();
+                self.kw("TEMPLATE");
+            }
+            DropObjectType::TextSearchConfiguration => {
+                self.kw("TEXT");
+                self.space();
+                self.kw("SEARCH");
+                self.space();
+                self.kw("CONFIGURATION");
+            }
+            DropObjectType::ForeignDataWrapper => {
+                self.kw("FOREIGN");
+                self.space();
+                self.kw("DATA");
+                self.space();
+                self.kw("WRAPPER");
+            }
+            DropObjectType::Procedure => self.kw("PROCEDURE"),
         }
         self.space();
+        if drop.concurrently {
+            self.kw("CONCURRENTLY");
+            self.space();
+        }
         if drop.if_exists {
             self.kw("IF");
             self.space();
@@ -4924,6 +5170,12 @@ impl Deparser {
                     self.push(", ");
                 }
                 self.object_name(name);
+            }
+            if let Some(relation) = &drop.relation {
+                self.space();
+                self.kw("ON");
+                self.space();
+                self.object_name(relation);
             }
         }
         if drop.cascade {
@@ -5353,6 +5605,61 @@ impl Deparser {
                     self.space();
                     self.object_name(tablespace);
                 }
+                AlterTableAction::SetSchema(schema) => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw("SCHEMA");
+                    self.space();
+                    self.ident(schema);
+                }
+                AlterTableAction::SetAccessMethod(method) => {
+                    self.kw("SET");
+                    self.space();
+                    self.kw("ACCESS");
+                    self.space();
+                    self.kw("METHOD");
+                    self.space();
+                    if let Some(method) = method {
+                        self.ident(method);
+                    } else {
+                        self.kw("DEFAULT");
+                    }
+                }
+                AlterTableAction::ResetStorageParameters(parameters) => {
+                    self.kw("RESET");
+                    self.space();
+                    self.push_char('(');
+                    for (index, parameter) in parameters.iter().enumerate() {
+                        if index > 0 {
+                            self.push(", ");
+                        }
+                        self.ident(&parameter.name);
+                        if !matches!(parameter.value.kind, ExprKind::Default) {
+                            self.space();
+                            self.push_char('=');
+                            self.space();
+                            self.loose_value(&parameter.value);
+                        }
+                    }
+                    self.push_char(')');
+                }
+                AlterTableAction::DropIdentity { column, if_exists } => {
+                    self.kw("ALTER");
+                    self.space();
+                    self.kw("COLUMN");
+                    self.space();
+                    self.ident(column);
+                    self.space();
+                    self.kw("DROP");
+                    self.space();
+                    self.kw("IDENTITY");
+                    if *if_exists {
+                        self.space();
+                        self.kw("IF");
+                        self.space();
+                        self.kw("EXISTS");
+                    }
+                }
             }
         }
     }
@@ -5608,9 +5915,17 @@ impl Deparser {
     fn copy_stmt(&mut self, copy: &CopyStmt) {
         self.kw("COPY");
         self.space();
+        if copy.binary {
+            self.kw("BINARY");
+            self.space();
+        }
         if let Some(query) = &copy.query {
             self.push_char('(');
             self.push(&self.compact_select_text(query));
+            self.push_char(')');
+        } else if let Some(statement) = &copy.statement {
+            self.push_char('(');
+            self.statement(statement);
             self.push_char(')');
         } else if let Some(table) = &copy.table {
             self.object_name(table);
@@ -5663,6 +5978,12 @@ impl Deparser {
                 }
             }
             self.push_char(')');
+        }
+        if let Some(where_clause) = &copy.where_clause {
+            self.space();
+            self.kw("WHERE");
+            self.space();
+            self.expr(where_clause);
         }
         if let Some(data) = &copy.data {
             self.push_char(';');

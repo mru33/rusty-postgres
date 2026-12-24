@@ -5984,6 +5984,18 @@ fn collect_from_relation(relation: &FromRelation, out: &mut Vec<ObjectName>) {
         FromRelation::Table { name, .. } => out.push(name.clone()),
         FromRelation::Subquery { query, .. } => collect_select_relations(query, out),
         FromRelation::Function { call, .. } => collect_expr_relations(call, out),
+        FromRelation::TableSample { relation, .. } => collect_from_relation(relation, out),
+        FromRelation::RowsFrom { functions, .. } => {
+            for call in functions {
+                collect_expr_relations(call, out);
+            }
+        }
+        FromRelation::Join { item, .. } => {
+            collect_from_relation(&item.relation, out);
+            for join in &item.joins {
+                collect_from_relation(&join.relation, out);
+            }
+        }
     }
 }
 

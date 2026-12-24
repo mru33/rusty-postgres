@@ -110,6 +110,7 @@ fn create_schema_forms() {
     assert!(schema.if_not_exists);
     assert!(schema.name.is_some());
     assert!(schema.authorization.is_some());
+    assert!(schema.elements.is_empty());
     let schema = match parse_one("CREATE SCHEMA AUTHORIZATION bob") {
         Statement::CreateSchema(schema) => schema,
         other => panic!("expected CREATE SCHEMA, got {other:?}"),

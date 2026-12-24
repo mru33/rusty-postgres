@@ -610,6 +610,37 @@ pub enum FromRelation {
         /// Optional alias.
         alias: Option<Alias>,
     },
+    /// A relation sampled with `TABLESAMPLE method (percent) [REPEATABLE (seed)]`.
+    TableSample {
+        /// The sampled relation.
+        relation: Box<FromRelation>,
+        /// The sampling method.
+        method: Ident,
+        /// The sampling percentage expression.
+        percent: Box<Expr>,
+        /// The optional `REPEATABLE` seed.
+        repeatable: Option<Box<Expr>>,
+        /// Optional alias.
+        alias: Option<Alias>,
+    },
+    /// A `ROWS FROM (function, ...)` clause.
+    RowsFrom {
+        /// The functions whose rows are combined.
+        functions: Vec<Expr>,
+        /// Whether `WITH ORDINALITY` was written.
+        with_ordinality: bool,
+        /// Whether `LATERAL` was written.
+        lateral: bool,
+        /// Optional alias.
+        alias: Option<Alias>,
+    },
+    /// A parenthesized join tree, optionally aliased.
+    Join {
+        /// The join tree.
+        item: Box<FromItem>,
+        /// Optional alias.
+        alias: Option<Alias>,
+    },
 }
 
 impl FromRelation {
@@ -620,6 +651,11 @@ impl FromRelation {
             Self::Table { name, .. } => name.span,
             Self::Subquery { query, .. } => query.span,
             Self::Function { call, .. } => call.span,
+            Self::TableSample { relation, .. } => relation.span(),
+            Self::RowsFrom { functions, .. } => functions
+                .first()
+                .map_or_else(|| Span::empty(0), |expr| expr.span),
+            Self::Join { item, .. } => item.span,
         }
     }
 }
@@ -709,6 +745,8 @@ pub struct InsertStmt {
     pub with: Option<WithClause>,
     /// Target table.
     pub table: ObjectName,
+    /// Optional target table alias from `AS alias`.
+    pub alias: Option<Ident>,
     /// Optional target column list.
     pub columns: Vec<Ident>,
     /// `OVERRIDING SYSTEM/USER VALUE`, if written.
@@ -748,6 +786,8 @@ pub enum Overriding {
 pub struct OnConflict {
     /// Optional conflict target.
     pub target: Option<ConflictTarget>,
+    /// Optional index predicate following the target: `ON CONFLICT (...) WHERE ...`.
+    pub target_where: Option<Expr>,
     /// What to do on conflict.
     pub action: ConflictAction,
     /// Source span.
@@ -759,8 +799,20 @@ pub struct OnConflict {
 pub enum ConflictTarget {
     /// `ON CONFLICT (column, ...)`.
     Columns(Vec<Ident>),
+    /// `ON CONFLICT (expr [COLLATE c] [opclass], ...)` with expressions or an
+    /// operator class.
+    Expressions(Vec<ConflictTargetItem>),
     /// `ON CONFLICT ON CONSTRAINT name`.
     Constraint(Ident),
+}
+
+/// One item of an expression-based conflict target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConflictTargetItem {
+    /// The indexed expression, including any `COLLATE` clause.
+    pub expr: Expr,
+    /// Optional operator class name.
+    pub opclass: Option<ObjectName>,
 }
 
 /// The action of an `ON CONFLICT` clause.
@@ -782,10 +834,23 @@ pub enum ConflictAction {
 pub struct Assignment {
     /// The assigned column, possibly qualified.
     pub target: Vec<Ident>,
+    /// Array subscripts applied to the target column, outermost last.
+    pub subscripts: Vec<AssignmentSubscript>,
     /// The new value.
     pub value: Expr,
     /// Source span.
     pub span: Span,
+}
+
+/// One array subscript in an assignment target such as `a[1:2]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignmentSubscript {
+    /// Lower bound or index.
+    pub lower: Option<Box<Expr>>,
+    /// Upper bound of a slice.
+    pub upper: Option<Box<Expr>>,
+    /// Whether this is a slice (`:` was written).
+    pub is_slice: bool,
 }
 
 /// An `UPDATE` statement.
@@ -958,6 +1023,10 @@ pub struct CreateTableAsStmt {
     pub tablespace: Option<ObjectName>,
     /// The query that fills the table.
     pub query: Box<SelectStmt>,
+    /// `AS EXECUTE name (args)` source, when used instead of a query.
+    pub execute: Option<ExecuteStmt>,
+    /// `ON COMMIT` action, if written.
+    pub on_commit: Option<String>,
     /// `Some(true)` for `WITH DATA`, `Some(false)` for `WITH NO DATA`.
     pub with_data: Option<bool>,
     /// Source span.
@@ -1158,10 +1227,16 @@ pub struct TableConstraint {
 pub enum TableConstraintKind {
     /// `PRIMARY KEY (columns)`
     PrimaryKey(Vec<Ident>),
+    /// `PRIMARY KEY USING INDEX index`
+    PrimaryKeyUsingIndex(ObjectName),
     /// `UNIQUE (columns)`
     Unique(Vec<Ident>),
+    /// `UNIQUE USING INDEX index`
+    UniqueUsingIndex(ObjectName),
     /// `CHECK (expression)`
     Check(Expr),
+    /// `NOT NULL column`
+    NotNull(Ident),
     /// `FOREIGN KEY (columns) REFERENCES ...`
     ForeignKey {
         /// Local columns.
@@ -1169,6 +1244,8 @@ pub enum TableConstraintKind {
         /// The referenced table and columns.
         references: Reference,
     },
+    /// `EXCLUDE USING method (...)`, kept as source text.
+    Exclude(String),
 }
 
 /// A `CREATE INDEX` statement.
@@ -1242,6 +1319,13 @@ pub struct DropStmt {
     pub transform_type: Option<TypeName>,
     /// Language of a `DROP TRANSFORM`.
     pub transform_language: Option<Ident>,
+    /// Relation named after `ON` for `DROP TRIGGER`, `DROP RULE` and
+    /// `DROP POLICY`.
+    pub relation: Option<ObjectName>,
+    /// Whether `DROP INDEX CONCURRENTLY` was written.
+    pub concurrently: bool,
+    /// Access method of `DROP OPERATOR CLASS/FAMILY ... USING method`.
+    pub using: Option<Ident>,
     /// Source span.
     pub span: Span,
 }
@@ -1305,6 +1389,26 @@ pub enum DropObjectType {
     Transform,
     /// `EVENT TRIGGER`
     EventTrigger,
+    /// `MATERIALIZED VIEW`
+    MaterializedView,
+    /// `TABLESPACE`
+    Tablespace,
+    /// `TRIGGER`
+    Trigger,
+    /// `RULE`
+    Rule,
+    /// `TEXT SEARCH PARSER`
+    TextSearchParser,
+    /// `TEXT SEARCH DICTIONARY`
+    TextSearchDictionary,
+    /// `TEXT SEARCH TEMPLATE`
+    TextSearchTemplate,
+    /// `TEXT SEARCH CONFIGURATION`
+    TextSearchConfiguration,
+    /// `FOREIGN DATA WRAPPER`
+    ForeignDataWrapper,
+    /// `PROCEDURE`
+    Procedure,
 }
 
 /// An `ALTER TABLE` statement (a stub covering common actions).
@@ -1478,6 +1582,47 @@ pub enum AlterTableAction {
     SetLogged(bool),
     /// `SET TABLESPACE name`
     SetTablespace(ObjectName),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
+    /// `SET ACCESS METHOD name` or `SET ACCESS METHOD DEFAULT`
+    SetAccessMethod(Option<Ident>),
+    /// `RESET (name = value, ...)`
+    ResetStorageParameters(Vec<StorageParameter>),
+    /// `ALTER [COLUMN] name DROP IDENTITY [IF EXISTS]`
+    DropIdentity {
+        /// Column name.
+        column: Ident,
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+    },
+    /// `ALTER COLUMN name RESET (name, ...)`
+    ResetColumnStorageParameters {
+        /// Column name.
+        column: Ident,
+        /// Options to reset.
+        parameters: Vec<StorageParameter>,
+    },
+    /// `ALTER COLUMN name SET GENERATED ALWAYS|BY DEFAULT`
+    SetGenerated {
+        /// Column name.
+        column: Ident,
+        /// Whether `ALWAYS` was written instead of `BY DEFAULT`.
+        always: bool,
+    },
+    /// `ALTER COLUMN name SET EXPRESSION AS (expr)`
+    SetExpression {
+        /// Column name.
+        column: Ident,
+        /// Generation expression.
+        expr: Expr,
+    },
+    /// `ALTER COLUMN name DROP EXPRESSION [IF EXISTS]`
+    DropExpression {
+        /// Column name.
+        column: Ident,
+        /// Whether `IF EXISTS` was written.
+        if_exists: bool,
+    },
     /// `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE ROW LEVEL SECURITY`
     RowSecurity(RowSecurityAction),
 }
@@ -1595,6 +1740,8 @@ pub struct CreateSchemaStmt {
     pub name: Option<Ident>,
     /// The `AUTHORIZATION` role, if written.
     pub authorization: Option<Ident>,
+    /// Schema elements created inside the schema (CREATE ... / GRANT ...).
+    pub elements: Vec<Statement>,
     /// Source span.
     pub span: Span,
 }
@@ -1899,6 +2046,8 @@ pub struct CreateAggregateStmt {
     pub name: ObjectName,
     /// Argument types (empty in the legacy option form).
     pub args: Vec<TypeName>,
+    /// Whether `ORDER BY` appeared in the argument list (ordered-set aggregate).
+    pub ordered_set: bool,
     /// Aggregate options.
     pub options: Vec<RawOption>,
     /// Whether the legacy form `(BASETYPE = ..., SFUNC = ...)` was used.
@@ -2316,6 +2465,8 @@ pub struct CreateForeignTableStmt {
     pub columns: Vec<ColumnDef>,
     /// Table constraints.
     pub constraints: Vec<TableConstraint>,
+    /// `LIKE source [INCLUDING ...]` clauses.
+    pub like: Vec<TableLikeClause>,
     /// Foreign server name.
     pub server: Ident,
     /// `OPTIONS (...)`.
@@ -2450,6 +2601,8 @@ pub enum AlterDatabaseAction {
     Reset(ObjectName),
     /// `REFRESH COLLATION VERSION`
     RefreshCollation,
+    /// `SET TABLESPACE name`
+    SetTablespace(ObjectName),
 }
 
 /// An `ALTER SCHEMA` statement.
@@ -2904,12 +3057,18 @@ pub struct CopyStmt {
     pub columns: Vec<Ident>,
     /// A parenthesized query source for `COPY (query) TO ...`.
     pub query: Option<Box<SelectStmt>>,
+    /// A parenthesized DML statement source for `COPY (INSERT ...) TO ...`.
+    pub statement: Option<Box<Statement>>,
+    /// Whether `COPY BINARY` was written.
+    pub binary: bool,
     /// Copy direction.
     pub direction: CopyDirection,
     /// Where data comes from or goes to.
     pub target: CopyTarget,
     /// Raw copy options.
     pub options: Vec<CopyOption>,
+    /// Optional `WHERE` predicate for `COPY ... FROM`.
+    pub where_clause: Option<Expr>,
     /// Inline data for `COPY ... FROM STDIN`, terminated in the source by `\.`.
     pub data: Option<String>,
     /// Source span.
@@ -3590,8 +3749,13 @@ pub struct FunctionCall {
     pub distinct: bool,
     /// Whether the argument was `*`.
     pub star: bool,
+    /// Whether the last argument was prefixed with `VARIADIC`.
+    pub variadic: bool,
     /// `ORDER BY` inside the argument list.
     pub order_by: Vec<OrderByItem>,
+    /// Whether `ORDER BY` was written as `WITHIN GROUP (ORDER BY ...)` after
+    /// the argument list.
+    pub within_group: bool,
     /// `FILTER (WHERE ...)`.
     pub filter: Option<Box<Expr>>,
     /// `OVER` window specification or window name.
