@@ -168,6 +168,7 @@ fn agg(name: &str, args: Vec<Expr>, star: bool, result_type: u32) -> Expr {
         args,
         distinct: false,
         filter: None,
+        order_by: Vec::new(),
         star,
         within_group: Vec::new(),
         result_type,

@@ -94,7 +94,6 @@ fn queries_a_stock_postgres_server() {
     client.close().expect("close");
 }
 
-
 fn reference_client() -> Client {
     let dsn = std::env::var("RUSTY_REF_DSN").expect("RUSTY_REF_DSN must be set");
     let options = options_from_dsn(&dsn).expect("RUSTY_REF_DSN must be a valid DSN");
@@ -136,14 +135,15 @@ fn binary_parameters_and_results_work_against_stock_postgres() {
         ]]
     );
 
-    let error = client
-        .execute_typed(
-            "SELECT $1::int4",
-            &[Value::Binary(BinaryValue::Int4(1))],
-            &[FormatCode::Binary, FormatCode::Binary],
-        );
+    let error = client.execute_typed(
+        "SELECT $1::int4",
+        &[Value::Binary(BinaryValue::Int4(1))],
+        &[FormatCode::Binary, FormatCode::Binary],
+    );
     assert!(error.is_err(), "extra result format code must be rejected");
-    let after = client.simple_query("SELECT 1").expect("connection remains usable");
+    let after = client
+        .simple_query("SELECT 1")
+        .expect("connection remains usable");
     assert_eq!(after[0].rows[0][0].as_deref(), Some(b"1".as_slice()));
     client.close().expect("close");
 }
@@ -198,10 +198,7 @@ fn copy_text_csv_and_binary_roundtrip_against_stock_postgres() {
         vec![Some((-7i32).to_be_bytes().to_vec()), Some(b"raw".to_vec())],
     ];
     client
-        .copy_in_binary(
-            "COPY tools2_copy FROM STDIN WITH (FORMAT binary)",
-            &rows,
-        )
+        .copy_in_binary("COPY tools2_copy FROM STDIN WITH (FORMAT binary)", &rows)
         .expect("binary COPY in");
     let binary = client
         .copy_out_binary("COPY tools2_copy TO STDOUT WITH (FORMAT binary)")
@@ -250,7 +247,10 @@ fn notices_parameters_and_notifications_work_against_stock_postgres() {
         "parameter handler did not see DateStyle"
     );
     let snapshot = client.parameter_snapshot();
-    assert_eq!(snapshot.get("DateStyle").map(String::as_str), client.parameter("DateStyle"));
+    assert_eq!(
+        snapshot.get("DateStyle").map(String::as_str),
+        client.parameter("DateStyle")
+    );
 
     client
         .simple_query("DO $$ BEGIN RAISE NOTICE 'hello %', 42; END $$")
@@ -264,9 +264,7 @@ fn notices_parameters_and_notifications_work_against_stock_postgres() {
     assert_eq!(queued[0].severity, "NOTICE");
     assert_eq!(queued[0].message, "hello 42");
 
-    client
-        .simple_query("LISTEN rusty_tools2")
-        .expect("listen");
+    client.simple_query("LISTEN rusty_tools2").expect("listen");
     let mut sender = reference_client();
     sender
         .simple_query("NOTIFY rusty_tools2, 'payload'")

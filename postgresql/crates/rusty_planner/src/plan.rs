@@ -590,6 +590,8 @@ pub struct InsertPlan {
     pub columns: Vec<PlanColumn>,
     /// Plan producing the rows to insert.
     pub source: Box<Plan>,
+    /// Optional `ON CONFLICT` clause.
+    pub on_conflict: Option<crate::query::OnConflictPlan>,
     /// `RETURNING` expressions.
     pub returning: Vec<TargetEntry>,
     /// Cost and cardinality (rows inserted).

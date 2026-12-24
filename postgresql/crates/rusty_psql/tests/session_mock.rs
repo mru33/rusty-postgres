@@ -195,8 +195,8 @@ fn respond(stream: &mut std::net::TcpStream, sql: &str, state: &Arc<Mutex<MockSt
             .with_hint("create it first");
         out.extend(error_response(&fields));
     } else if sql.contains("positioned") {
-        let fields = ErrorFields::new("ERROR", "42703", "column \"nope\" does not exist")
-            .with_position(8);
+        let fields =
+            ErrorFields::new("ERROR", "42703", "column \"nope\" does not exist").with_position(8);
         out.extend(error_response(&fields));
     } else if sql.contains("AS answer") {
         out.extend(row_description(&[field("answer", 23), field("label", 25)]));
@@ -1072,7 +1072,10 @@ fn html_output_is_a_table() {
     server.join();
     let text = binary_stdout(&output);
     assert!(text.contains("<table border=\"1\">"), "{text}");
-    assert!(text.contains("<th align=\"center\">?column?</th>"), "{text}");
+    assert!(
+        text.contains("<th align=\"center\">?column?</th>"),
+        "{text}"
+    );
     assert!(text.contains("<td align=\"left\">1</td>"), "{text}");
     assert!(text.contains("<p>(1 row)<br />\n</p>"), "{text}");
 }
@@ -1128,7 +1131,9 @@ fn verbosity_variable_controls_error_rendering() {
     let verbose = run_script("\\set VERBOSITY verbose\nSELECT boom;\n");
     assert!(verbose.had_error);
     assert!(
-        verbose.err.contains("ERROR:  42P01: relation \"boom\" does not exist"),
+        verbose
+            .err
+            .contains("ERROR:  42P01: relation \"boom\" does not exist"),
         "{}",
         verbose.err
     );

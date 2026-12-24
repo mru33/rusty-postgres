@@ -71,6 +71,9 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_JSON | OID_JSONB => to_json(value, target_oid),
         OID_BYTEA => to_bytea(value),
         OID_TEXT_ARRAY => to_text_array(value),
+        target if rusty_types::typeio::array_element_oid(target).is_some() => {
+            to_array(value, target)
+        }
         OID_PG_LSN => to_pg_lsn(value),
         OID_XID8 => to_xid8(value),
         OID_UUID => to_uuid(value),
@@ -489,6 +492,17 @@ fn to_json(value: &Datum, target: u32) -> Result<Datum, FuncError> {
 /// Builds PostgreSQL's invalid-JSON-input error.
 fn invalid_json(value: &Datum) -> FuncError {
     FuncError::InvalidArgument(format!("invalid input syntax for type json: \"{value}\""))
+}
+
+/// Converts a value to an array type: an existing array or a PostgreSQL array
+/// literal parsed by the type I/O layer.
+fn to_array(value: &Datum, target: u32) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Array(_) => Ok(value.clone()),
+        Datum::Text(text) => rusty_types::typeio::TypeIo::from_text(target, text)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        other => Err(undefined_cast(other, target)),
+    }
 }
 
 /// Converts a value to `text[]`: an existing text array or a PostgreSQL array

@@ -9,6 +9,8 @@
 //! | [`FuncError::UndefinedCast`] | `42846` | `cannot_coerce` |
 //! | [`FuncError::DivisionByZero`] | `22012` | `division_by_zero` |
 //! | [`FuncError::Overflow`] | `22003` | `numeric_value_out_of_range` |
+//! | [`FuncError::SmallintOverflow`] | `22003` | `numeric_value_out_of_range` |
+//! | [`FuncError::BigintOverflow`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::InvalidArgument`] | `22023` | `invalid_parameter_value` |
 //! | [`FuncError::Unsupported`] | `0A000` | `feature_not_supported` |
 
@@ -38,6 +40,10 @@ pub enum FuncError {
     DivisionByZero,
     /// An arithmetic result does not fit in its type.
     Overflow,
+    /// An arithmetic result does not fit in a `smallint`.
+    SmallintOverflow,
+    /// An arithmetic result does not fit in a `bigint`.
+    BigintOverflow,
     /// An argument is malformed or outside the accepted domain.
     ///
     /// The string is the user-facing message, already in PostgreSQL's
@@ -66,7 +72,7 @@ impl FuncError {
             Self::UndefinedFunction { .. } => "42883",
             Self::UndefinedCast { .. } => "42846",
             Self::DivisionByZero => "22012",
-            Self::Overflow => "22003",
+            Self::Overflow | Self::SmallintOverflow | Self::BigintOverflow => "22003",
             Self::InvalidArgument(_) => "22023",
             Self::UndefinedType(_) => "42704",
             Self::Unsupported(_) => "0A000",
@@ -101,6 +107,8 @@ impl fmt::Display for FuncError {
             }
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer out of range"),
+            Self::SmallintOverflow => f.write_str("smallint out of range"),
+            Self::BigintOverflow => f.write_str("bigint out of range"),
             Self::InvalidArgument(message) => f.write_str(message),
             Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),

@@ -24,6 +24,22 @@ pub trait TableCursor: Send {
     /// Returns [`ExecError`] when the underlying storage fails or a stored row
     /// cannot be decoded.
     fn next_batch(&mut self) -> Result<Option<Batch>, ExecError>;
+
+    /// Returns the next batch together with one opaque tuple identifier per
+    /// row.
+    ///
+    /// Providers that can identify their tuples override this method; the
+    /// default attaches [`Tid::INVALID`] to every row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the underlying storage fails.
+    fn next_batch_with_tids(&mut self) -> Result<Option<(Batch, Vec<Tid>)>, ExecError> {
+        Ok(self.next_batch()?.map(|batch| {
+            let tids = vec![Tid::INVALID; batch.len()];
+            (batch, tids)
+        }))
+    }
 }
 
 /// A source of table rows for sequential scans.
@@ -92,6 +108,33 @@ pub trait TableSink {
     ///
     /// Returns [`ExecError`] when the row does not exist or storage fails.
     fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError>;
+
+    /// Replaces the tuple identified by `tid` with `new`.
+    ///
+    /// The default implementation falls back to locating `old` by value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the tuple does not exist or storage fails.
+    fn update_at(
+        &mut self,
+        _tid: Tid,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<Vec<Datum>, ExecError> {
+        self.update(old, new)
+    }
+
+    /// Deletes the tuple identified by `tid`.
+    ///
+    /// The default implementation falls back to locating `row` by value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] when the tuple does not exist or storage fails.
+    fn delete_at(&mut self, _tid: Tid, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        self.delete(row)
+    }
 }
 
 /// The mutable state shared by every clone of an [`InMemoryTable`].
@@ -99,6 +142,8 @@ pub trait TableSink {
 struct TableData {
     schema: Vec<PlanColumn>,
     rows: Vec<Vec<Datum>>,
+    ids: Vec<u64>,
+    next_id: u64,
     fetch_count: Cell<usize>,
     all_visible: bool,
 }
@@ -108,6 +153,8 @@ impl Default for TableData {
         Self {
             schema: Vec::new(),
             rows: Vec::new(),
+            ids: Vec::new(),
+            next_id: 0,
             fetch_count: Cell::new(0),
             all_visible: true,
         }
@@ -132,6 +179,8 @@ impl InMemoryTable {
             inner: Rc::new(RefCell::new(TableData {
                 schema,
                 rows: Vec::new(),
+                ids: Vec::new(),
+                next_id: 0,
                 fetch_count: Cell::new(0),
                 all_visible: true,
             })),
@@ -156,6 +205,9 @@ impl InMemoryTable {
                         data.schema.len()
                     )));
                 }
+                let id = data.next_id;
+                data.next_id = data.next_id.saturating_add(1);
+                data.ids.push(id);
                 data.rows.push(row);
             }
         }
@@ -183,6 +235,9 @@ impl InMemoryTable {
                 data.schema.len()
             )));
         }
+        let id = data.next_id;
+        data.next_id = data.next_id.saturating_add(1);
+        data.ids.push(id);
         data.rows.push(row);
         Ok(())
     }
@@ -207,6 +262,7 @@ impl InMemoryTable {
 /// The cursor returned by [`InMemoryTable::scan`].
 struct InMemoryCursor {
     rows: Vec<Vec<Datum>>,
+    ids: Vec<u64>,
     types: Vec<u32>,
     position: usize,
     batch_size: usize,
@@ -214,6 +270,10 @@ struct InMemoryCursor {
 
 impl TableCursor for InMemoryCursor {
     fn next_batch(&mut self) -> Result<Option<Batch>, ExecError> {
+        Ok(self.next_batch_with_tids()?.map(|(batch, _)| batch))
+    }
+
+    fn next_batch_with_tids(&mut self) -> Result<Option<(Batch, Vec<Tid>)>, ExecError> {
         if self.position >= self.rows.len() {
             return Ok(None);
         }
@@ -222,8 +282,12 @@ impl TableCursor for InMemoryCursor {
             .saturating_add(self.batch_size.max(1))
             .min(self.rows.len());
         let batch = Batch::from_rows(&self.rows[self.position..end], &self.types)?;
+        let tids = self.ids[self.position..end]
+            .iter()
+            .map(|id| Tid::new(*id))
+            .collect();
         self.position = end;
-        Ok(Some(batch))
+        Ok(Some((batch, tids)))
     }
 }
 
@@ -236,6 +300,7 @@ impl TableProvider for InMemoryTable {
         let data = self.inner.borrow();
         Ok(Box::new(InMemoryCursor {
             rows: data.rows.clone(),
+            ids: data.ids.clone(),
             types: data.schema.iter().map(|column| column.type_oid).collect(),
             position: 0,
             batch_size,
@@ -248,8 +313,9 @@ impl TableProvider for InMemoryTable {
         Ok(tids
             .iter()
             .map(|tid| {
-                usize::try_from(tid.raw())
-                    .ok()
+                data.ids
+                    .iter()
+                    .position(|id| *id == tid.raw())
                     .and_then(|index| data.rows.get(index).cloned())
             })
             .collect())
@@ -276,6 +342,9 @@ impl TableSink for InMemoryTable {
                     data.schema.len()
                 )));
             }
+            let id = data.next_id;
+            data.next_id = data.next_id.saturating_add(1);
+            data.ids.push(id);
             data.rows.push(row.clone());
             stored.push(row.clone());
         }
@@ -307,6 +376,41 @@ impl TableSink for InMemoryTable {
             .iter()
             .position(|stored| stored == row)
             .ok_or_else(|| ExecError::Plan("deleted row does not exist".into()))?;
+        data.ids.remove(position);
+        Ok(data.rows.remove(position))
+    }
+
+    fn update_at(
+        &mut self,
+        tid: Tid,
+        _old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<Vec<Datum>, ExecError> {
+        let mut data = self.inner.borrow_mut();
+        if new.len() != data.schema.len() {
+            return Err(ExecError::InvalidBatch(format!(
+                "updated row has {} values but the table has {} columns",
+                new.len(),
+                data.schema.len()
+            )));
+        }
+        let position = data
+            .ids
+            .iter()
+            .position(|id| *id == tid.raw())
+            .ok_or_else(|| ExecError::Plan("updated row does not exist".into()))?;
+        data.rows[position].clone_from(&new);
+        Ok(new)
+    }
+
+    fn delete_at(&mut self, tid: Tid, _row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        let mut data = self.inner.borrow_mut();
+        let position = data
+            .ids
+            .iter()
+            .position(|id| *id == tid.raw())
+            .ok_or_else(|| ExecError::Plan("deleted row does not exist".into()))?;
+        data.ids.remove(position);
         Ok(data.rows.remove(position))
     }
 }

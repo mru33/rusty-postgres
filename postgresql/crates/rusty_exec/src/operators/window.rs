@@ -1947,6 +1947,7 @@ pub(crate) fn from_planner_function(
             args: function.args.clone(),
             distinct: false,
             filter: None,
+            order_by: Vec::new(),
             star: function.star,
             within_group: Vec::new(),
             result_type: function.result_type,

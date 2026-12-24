@@ -1341,8 +1341,8 @@ impl<'a> Planner<'a> {
                 let condition = combine_conjuncts(node.quals.clone());
                 let left_rtes = mask_of_plan(&left);
                 let right_rtes = mask_of_plan(&right);
-                let has_correlated = plan_has_correlated_subquery(&left)
-                    || plan_has_correlated_subquery(&right);
+                let has_correlated =
+                    plan_has_correlated_subquery(&left) || plan_has_correlated_subquery(&right);
                 let hashable = !has_correlated
                     && join_type == JoinType::Inner
                     && node
@@ -1917,6 +1917,7 @@ impl<'a> Planner<'a> {
             relation_oid: query.relation.relation_oid,
             columns,
             source: Box::new(source),
+            on_conflict: query.on_conflict.clone(),
             returning: query.returning.clone(),
             stats: NodeStats::new(cost, rows, width),
         }))

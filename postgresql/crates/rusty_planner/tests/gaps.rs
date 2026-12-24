@@ -4,12 +4,8 @@
 
 use rusty_catalog::{BOOTSTRAP_SUPERUSER, Catalog, Oid, PUBLIC_NAMESPACE, RelKind};
 use rusty_planner::query::AggregateExpr;
-use rusty_planner::{
-    Plan, PlannerError, Query, analyze_statement, explain, plan_query,
-};
-use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT8, OID_INT2, OID_INT4, OID_NUMERIC, OID_TEXT,
-};
+use rusty_planner::{Plan, PlannerError, Query, analyze_statement, explain, plan_query};
+use rusty_types::oid::{OID_BOOL, OID_FLOAT8, OID_INT2, OID_INT4, OID_NUMERIC, OID_TEXT};
 
 fn add_table(catalog: &mut Catalog, name: &str, columns: &[(&str, u32)]) {
     let relation = catalog
@@ -165,10 +161,11 @@ fn insert_with_cte_select_is_analyzed_and_planned() {
     let rusty_planner::InsertSource::Select(select) = &insert.source else {
         panic!("expected SELECT source");
     };
-    assert!(select.rtable.iter().any(|rte| rte
-        .cte
-        .as_ref()
-        .is_some_and(|cte| cte.index == 0 && cte.name == "c")));
+    assert!(select.rtable.iter().any(|rte| {
+        rte.cte
+            .as_ref()
+            .is_some_and(|cte| cte.index == 0 && cte.name == "c")
+    }));
 
     let plan = plan("WITH c AS (SELECT 1 AS id) INSERT INTO users (id) SELECT id FROM c");
     assert!(matches!(plan, Plan::Insert(_)));
@@ -201,8 +198,7 @@ fn delete_with_cte_using_is_analyzed_and_planned() {
     assert_eq!(delete.ctes.len(), 1);
     assert_eq!(delete.rtable.len(), 2);
     assert!(delete.rtable[1].cte.is_some());
-    let plan =
-        plan("WITH c AS (SELECT 10 AS id) DELETE FROM users USING c WHERE users.id = c.id");
+    let plan = plan("WITH c AS (SELECT 10 AS id) DELETE FROM users USING c WHERE users.id = c.id");
     assert!(matches!(plan, Plan::Delete(_)));
 }
 
@@ -264,9 +260,8 @@ fn duplicate_cte_names_on_dml_are_42712() {
 
 #[test]
 fn ordered_set_aggregate_keeps_within_group_direction() {
-    let query = analyze(
-        "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY total DESC) FROM orders",
-    );
+    let query =
+        analyze("SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY total DESC) FROM orders");
     let Query::Select(select) = query else {
         panic!("expected SELECT");
     };
@@ -308,9 +303,7 @@ fn ordered_set_aggregate_ascending_defaults_nulls_last() {
 
 #[test]
 fn ordered_set_aggregate_is_planned_as_an_aggregate() {
-    let plan = plan(
-        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id DESC) FROM users",
-    );
+    let plan = plan("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id DESC) FROM users");
     let aggregate = aggregate_in(&plan, "percentile_cont");
     assert_eq!(aggregate.within_group.len(), 1);
     assert!(!aggregate.within_group[0].ascending);
@@ -323,7 +316,10 @@ fn ordered_set_aggregate_is_rejected_in_where() {
          WHERE percentile_cont(0.5) WITHIN GROUP (ORDER BY id) > 0",
     );
     assert_eq!(err.code(), "42803");
-    assert_eq!(message(&err), "aggregate functions are not allowed in WHERE");
+    assert_eq!(
+        message(&err),
+        "aggregate functions are not allowed in WHERE"
+    );
 }
 
 #[test]
@@ -362,14 +358,15 @@ fn ordinary_aggregate_rejects_within_group() {
     );
     let err = error("SELECT sum(id) WITHIN GROUP (ORDER BY id) FROM users");
     assert_eq!(err.code(), "42883");
-    assert_eq!(message(&err), "function sum(integer, integer) does not exist");
+    assert_eq!(
+        message(&err),
+        "function sum(integer, integer) does not exist"
+    );
 }
 
 #[test]
 fn ordered_set_aggregate_rejects_unsupported_within_group_type() {
-    let err = error(
-        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY name) FROM users",
-    );
+    let err = error("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY name) FROM users");
     assert_eq!(err.code(), "42883");
     assert_eq!(
         message(&err),
@@ -383,8 +380,8 @@ fn ordered_set_aggregate_rejects_unsupported_within_group_type() {
 
 fn recursive_union(sql: &str) -> bool {
     let plan = plan(sql);
-    let node = find_node(&plan, |node| matches!(node, Plan::RecursiveUnion(_)))
-        .expect("recursive union");
+    let node =
+        find_node(&plan, |node| matches!(node, Plan::RecursiveUnion(_))).expect("recursive union");
     let Plan::RecursiveUnion(union) = node else {
         unreachable!()
     };
@@ -550,7 +547,8 @@ fn nested_aggregates_are_rejected_with_the_postgres_message() {
         let err = error(sql);
         assert_eq!(err.code(), "42803", "{sql}");
         assert!(
-            err.to_string().starts_with("aggregate function calls cannot be nested"),
+            err.to_string()
+                .starts_with("aggregate function calls cannot be nested"),
             "{sql}: {err}"
         );
     }
@@ -688,10 +686,12 @@ fn values_is_analyzed_in_all_positions() {
         panic!("expected SELECT");
     };
     assert_eq!(target_names(&select), ["column1", "column2"]);
-    assert!(select.rtable[0]
-        .subquery
-        .as_ref()
-        .is_some_and(|sub| sub.values.is_some()));
+    assert!(
+        select.rtable[0]
+            .subquery
+            .as_ref()
+            .is_some_and(|sub| sub.values.is_some())
+    );
 
     let query = analyze("SELECT a, b FROM (VALUES (1, 2)) AS v(a, b)");
     let Query::Select(select) = query else {
@@ -799,7 +799,9 @@ fn lateral_subqueries_are_analyzed_and_planned() {
     let planned = plan("SELECT * FROM users u, LATERAL (SELECT 1 AS x) s");
     assert!(find_node(&planned, |node| matches!(node, Plan::SubqueryScan(_))).is_some());
 
-    let planned = plan("SELECT u.id, s.z FROM users u, LATERAL (SELECT o.total AS z FROM orders o WHERE o.user_id = u.id) s");
+    let planned = plan(
+        "SELECT u.id, s.z FROM users u, LATERAL (SELECT o.total AS z FROM orders o WHERE o.user_id = u.id) s",
+    );
     let scan = find_node(&planned, |node| matches!(node, Plan::SubqueryScan(_)))
         .expect("lateral subquery scan");
     let Plan::SubqueryScan(scan) = scan else {

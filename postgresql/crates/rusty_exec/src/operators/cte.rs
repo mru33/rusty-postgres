@@ -121,7 +121,7 @@ pub(crate) fn compile_work_table_scan(
     }))
 }
 
-/// Iterates the recursive term over the working table, deduplicating rows.
+/// Iterates the recursive term over the working table.
 struct RecursiveUnionNode {
     schema: Vec<PlanColumn>,
     types: Vec<u32>,

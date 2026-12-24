@@ -345,7 +345,7 @@ fn merge_conditions_fall_through_in_order() {
 }
 
 #[test]
-fn merge_duplicate_sources_act_in_sequence() {
+fn merge_duplicate_sources_cannot_affect_a_row_twice() {
     let executor = merge_executor(
         target_table(),
         source_table(vec![
@@ -361,9 +361,13 @@ fn merge_duplicate_sources_act_in_sequence() {
         }],
         returning_all(),
     );
-    let rows = merge_rows(executor.execute_merge(&plan).unwrap());
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1], vec![Datum::Int4(1), Datum::Int4(111)]);
+    let error = executor.execute_merge(&plan).unwrap_err();
+    assert_eq!(error.sqlstate(), "21000");
+    assert!(
+        error
+            .to_string()
+            .contains("MERGE command cannot affect row a second time")
+    );
 }
 
 #[test]

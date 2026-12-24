@@ -13,6 +13,7 @@ use rusty_types::oid::{
 };
 
 use crate::error::ExecError;
+use crate::index::Tid;
 
 /// `varchar` type OID (`rusty_planner::types::OID_VARCHAR`).
 const OID_VARCHAR: u32 = 1043;
@@ -270,6 +271,20 @@ impl Vector {
                     .collect(),
             ));
         }
+        if rusty_types::typeio::array_element_oid(effective).is_some() {
+            return Ok(Self::Datum(
+                values
+                    .iter()
+                    .map(|value| {
+                        if value.is_null() {
+                            None
+                        } else {
+                            Some(value.clone())
+                        }
+                    })
+                    .collect(),
+            ));
+        }
         match effective {
             OID_BOOL => Ok(Self::Bool(collect(values, |value| match value {
                 Datum::Bool(value) => Some(*value),
@@ -433,6 +448,7 @@ fn datum_text(value: &Datum) -> String {
 pub struct Batch {
     columns: Vec<Vector>,
     len: usize,
+    tids: Option<Vec<Tid>>,
 }
 
 impl Batch {
@@ -465,7 +481,34 @@ impl Batch {
                 column.len()
             )));
         }
-        Ok(Self { columns, len })
+        Ok(Self {
+            columns,
+            len,
+            tids: None,
+        })
+    }
+
+    /// Attaches one tuple identifier per row.
+    #[must_use]
+    pub fn with_tids(mut self, tids: Vec<Tid>) -> Self {
+        self.tids = Some(tids);
+        self
+    }
+
+    /// Returns the tuple identifiers attached to the rows, if any.
+    #[must_use]
+    pub fn tids(&self) -> Option<&[Tid]> {
+        self.tids.as_deref()
+    }
+
+    /// Returns the tuple identifier of one row, if one is attached.
+    #[must_use]
+    pub fn tid(&self, index: usize) -> Option<Tid> {
+        self.tids
+            .as_ref()
+            .and_then(|tids| tids.get(index))
+            .copied()
+            .filter(|tid| *tid != Tid::INVALID)
     }
 
     /// Returns the number of rows.
@@ -556,9 +599,16 @@ impl Batch {
             .iter()
             .map(|column| column.take(&indices))
             .collect();
+        let tids = self.tids.as_ref().map(|tids| {
+            indices
+                .iter()
+                .map(|index| tids.get(*index).copied().unwrap_or(Tid::INVALID))
+                .collect()
+        });
         Self {
             columns,
             len: indices.len(),
+            tids,
         }
     }
 
@@ -568,6 +618,13 @@ impl Batch {
         let kept = (0..self.len)
             .filter(|index| mask.get(*index).copied().unwrap_or(false))
             .count();
+        let tids = self.tids.as_ref().map(|tids| {
+            tids.iter()
+                .enumerate()
+                .filter(|(index, _)| mask.get(*index).copied().unwrap_or(false))
+                .map(|(_, tid)| *tid)
+                .collect()
+        });
         Self {
             columns: self
                 .columns
@@ -575,6 +632,7 @@ impl Batch {
                 .map(|column| column.filter(mask))
                 .collect(),
             len: kept,
+            tids,
         }
     }
 
@@ -607,7 +665,17 @@ impl Batch {
             }
             columns.push(Vector::try_from_datums(&datums, type_oid)?);
         }
-        Self::try_new_with_len(columns, len)
+        let tids = if batches.iter().all(|batch| batch.tids.is_some()) {
+            Some(
+                batches
+                    .iter()
+                    .flat_map(|batch| batch.tids.as_ref().expect("checked").iter().copied())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(Self { columns, len, tids })
     }
 }
 

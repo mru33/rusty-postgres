@@ -365,7 +365,6 @@ fn output_redirection_and_relative_include() {
     assert!(stdout(&included).contains("seven"), "{}", stdout(&included));
 }
 
-
 #[test]
 fn complete_meta_command_family_works_against_the_server() {
     let server = TestServer::start();
@@ -437,7 +436,11 @@ fn all_output_formats_render_against_the_server() {
 
     let markdown_pset = server.run(&["-P", "format=markdown", "-c", "SELECT 1 AS n"]);
     assert_success(&markdown_pset);
-    assert!(stdout(&markdown_pset).contains("| n |"), "{}", stdout(&markdown_pset));
+    assert!(
+        stdout(&markdown_pset).contains("| n |"),
+        "{}",
+        stdout(&markdown_pset)
+    );
 
     let markdown_tuples = server.run(&["-P", "format=markdown", "-t", "-c", "SELECT 1 AS n"]);
     assert_success(&markdown_tuples);
@@ -449,7 +452,11 @@ fn verbosity_and_error_positions_work_against_the_server() {
     let server = TestServer::start();
     let default = server.run(&["-c", "SELECT * FROM missing_table"]);
     assert!(!default.status.success());
-    assert!(stderr(&default).contains("ERROR:  "), "{}", stderr(&default));
+    assert!(
+        stderr(&default).contains("ERROR:  "),
+        "{}",
+        stderr(&default)
+    );
     assert!(
         stderr(&default).contains("LINE 1: SELECT * FROM missing_table"),
         "{}",
@@ -461,12 +468,13 @@ fn verbosity_and_error_positions_work_against_the_server() {
         &[],
         "\\set VERBOSITY sqlstate\nSELECT * FROM missing_table;\n",
     );
-    assert!(stderr(&sqlstate).contains("ERROR:  42P01"), "{}", stderr(&sqlstate));
-
-    let terse = server.run_stdin(
-        &[],
-        "\\set VERBOSITY terse\nSELECT * FROM missing_table;\n",
+    assert!(
+        stderr(&sqlstate).contains("ERROR:  42P01"),
+        "{}",
+        stderr(&sqlstate)
     );
+
+    let terse = server.run_stdin(&[], "\\set VERBOSITY terse\nSELECT * FROM missing_table;\n");
     assert!(stderr(&terse).contains("ERROR:  "), "{}", stderr(&terse));
     assert!(!stderr(&terse).contains("LINE 1:"), "{}", stderr(&terse));
 

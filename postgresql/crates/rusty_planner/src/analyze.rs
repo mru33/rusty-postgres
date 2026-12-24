@@ -39,9 +39,10 @@ use crate::error::{PlannerError, SqlState};
 use crate::query::{
     AggregateExpr, AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, CreateColumn,
     CreateTableQuery, DeleteQuery, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    MergeActionPlan, MergeQuery, MergeWhenPlan, OpKind, Param, Query, RangeTblEntry,
-    ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry, UnaryKind, UpdateQuery, Var,
-    WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
+    MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan, OnConflictTarget,
+    OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery, SortGroupClause, TargetEntry,
+    UnaryKind, UpdateQuery, Var, WindowFrame, WindowFrameBound, WindowFrameExclusion,
+    WindowFrameMode, WindowFuncExpr,
 };
 use crate::types::{
     OID_BPCHAR, OID_UNKNOWN, OID_VARCHAR, coerce_pair, coerce_to, common_type, type_name,
@@ -745,7 +746,23 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_subquery(expr) || list.iter().any(contains_subquery)
         }
-        Expr::Like { expr, pattern, .. } => contains_subquery(expr) || contains_subquery(pattern),
+        Expr::Subscript {
+            expr, lower, upper, ..
+        } => {
+            contains_subquery(expr)
+                || lower.as_deref().is_some_and(contains_subquery)
+                || upper.as_deref().is_some_and(contains_subquery)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            contains_subquery(expr)
+                || contains_subquery(pattern)
+                || escape.as_deref().is_some_and(contains_subquery)
+        }
         Expr::Bool { args, .. }
         | Expr::Row(args)
         | Expr::Greatest { args, .. }
@@ -2009,22 +2026,26 @@ fn analyze_expr(
             pattern,
             escape,
             case_insensitive,
+            similar,
             negated,
         } => {
-            if escape.is_some() {
-                return Err(PlannerError::Unsupported {
-                    feature: "LIKE ... ESCAPE".to_owned(),
-                    position: position(expr.span),
-                });
-            }
             let inner = analyze_expr(inner, ctx, allow_aggregates)?;
             let pattern = analyze_expr(pattern, ctx, allow_aggregates)?;
             let inner = coerce_to(inner, OID_TEXT, position(expr.span))?;
             let pattern = coerce_to(pattern, OID_TEXT, position(expr.span))?;
+            let escape = escape
+                .as_ref()
+                .map(|escape| {
+                    let analyzed = analyze_expr(escape, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_TEXT, position(escape.span)).map(Box::new)
+                })
+                .transpose()?;
             Ok(Expr::Like {
                 expr: Box::new(inner),
                 pattern: Box::new(pattern),
+                escape,
                 case_insensitive: *case_insensitive,
+                similar: *similar,
                 negated: *negated,
             })
         }
@@ -2226,10 +2247,41 @@ fn analyze_expr(
                 }
             }
         }
-        ExprKind::Subscript { .. } => Err(PlannerError::Unsupported {
-            feature: "array subscripts".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::Subscript {
+            expr: inner,
+            lower,
+            upper,
+            is_slice,
+        } => {
+            let base = analyze_expr(inner, ctx, allow_aggregates)?;
+            let lower = lower
+                .as_ref()
+                .map(|item| {
+                    let analyzed = analyze_expr(item, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_INT4, position(item.span)).map(Box::new)
+                })
+                .transpose()?;
+            let upper = upper
+                .as_ref()
+                .map(|item| {
+                    let analyzed = analyze_expr(item, ctx, allow_aggregates)?;
+                    coerce_to(analyzed, OID_INT4, position(item.span)).map(Box::new)
+                })
+                .transpose()?;
+            let base_type = base.expr_type();
+            let result_type = if *is_slice {
+                base_type
+            } else {
+                rusty_types::typeio::array_element_oid(base_type).unwrap_or(base_type)
+            };
+            Ok(Expr::Subscript {
+                expr: Box::new(base),
+                lower,
+                upper,
+                is_slice: *is_slice,
+                result_type,
+            })
+        }
         ExprKind::FieldAccess { .. } => Err(PlannerError::Unsupported {
             feature: "composite field access".to_owned(),
             position: position(expr.span),
@@ -2411,7 +2463,9 @@ fn analyze_binary(
             Ok(Expr::Like {
                 expr: Box::new(left_expr),
                 pattern: Box::new(right_expr),
+                escape: None,
                 case_insensitive,
+                similar: false,
                 negated,
             })
         }
@@ -2671,7 +2725,9 @@ fn analyze_function(
         let mut types = Vec::new();
         for arg in &call.args {
             let FunctionArg::Expr(arg) = arg;
-            types.push(type_name(analyze_expr(arg, ctx, allow_aggregates)?.expr_type()));
+            types.push(type_name(
+                analyze_expr(arg, ctx, allow_aggregates)?.expr_type(),
+            ));
         }
         for item in &call.within_group {
             types.push(type_name(analyze_expr(&item.expr, ctx, false)?.expr_type()));
@@ -2735,7 +2791,36 @@ fn analyze_function(
                 }
             }
         }
-        if name == "count" {
+        let order_by = if call.order_by.is_empty() {
+            Vec::new()
+        } else {
+            analyze_order_by(&call.order_by, ctx, &[], false)?
+        };
+        let ordered_set = matches!(
+            name.as_str(),
+            "percentile_cont" | "percentile_disc" | "mode"
+        );
+        if ordered_set {
+            if order_by.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: format!("{name} requires WITHIN GROUP (ORDER BY ...)"),
+                    position,
+                });
+            }
+            if name == "mode" {
+                if !args.is_empty() {
+                    return Err(PlannerError::Syntax {
+                        message: "mode() takes no direct arguments".to_owned(),
+                        position,
+                    });
+                }
+            } else if args.len() != 1 {
+                return Err(PlannerError::Syntax {
+                    message: format!("{name} requires exactly one direct argument"),
+                    position,
+                });
+            }
+        } else if name == "count" {
             if !call.star && args.len() != 1 {
                 return Err(PlannerError::Syntax {
                     message: "count must have exactly one argument or *".to_owned(),
@@ -2777,16 +2862,32 @@ fn analyze_function(
             }
             None => None,
         };
-        let result_type = aggregate_result_type(&name, &args);
+        let result_type = if name == "percentile_cont" {
+            OID_FLOAT8
+        } else if ordered_set {
+            order_by
+                .first()
+                .map_or(OID_UNKNOWN, |key| key.expr.expr_type())
+        } else {
+            aggregate_result_type(&name, &args)
+        };
         return Ok(Expr::Aggregate(AggregateExpr {
             name,
             args,
             distinct: call.distinct,
             filter,
+            order_by,
             star: call.star,
             within_group: Vec::new(),
             result_type,
         }));
+    }
+
+    if !call.order_by.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: format!("ORDER BY inside function \"{name}\""),
+            position,
+        });
     }
 
     // Scalar functions.
@@ -2939,6 +3040,7 @@ fn analyze_ordered_set_aggregate(
         distinct: false,
         filter,
         star: false,
+        order_by: Vec::new(),
         within_group,
         result_type,
     }))
@@ -2955,9 +3057,7 @@ fn ordered_set_missing_within_group(
     if call.args.len() > 1 {
         return Err(PlannerError::Message {
             sqlstate: SqlState::WrongObjectType,
-            message: format!(
-                "WITHIN GROUP is required for ordered-set aggregate {name}"
-            ),
+            message: format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
             position,
         });
     }
@@ -3188,8 +3288,9 @@ fn analyze_window_frame(
     if mode == WindowFrameMode::Range && has_offset {
         if order_by.len() != 1 {
             return Err(PlannerError::Window {
-                message: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
-                    .to_owned(),
+                message:
+                    "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+                        .to_owned(),
                 position,
             });
         }
@@ -3218,8 +3319,8 @@ fn validate_range_offset(
     position: Option<usize>,
 ) -> Result<(), PlannerError> {
     use rusty_types::oid::{
-        OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
-        OID_NUMERIC, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+        OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_NUMERIC,
+        OID_TIMESTAMP, OID_TIMESTAMPTZ,
     };
     let order_supported = matches!(
         order_type,
@@ -3257,11 +3358,11 @@ fn validate_range_offset(
     for offset_type in offset_types {
         let offset_supported = match order_type {
             OID_INT2 | OID_INT4 | OID_INT8 => crate::types::is_integer(offset_type),
-            OID_NUMERIC => {
-                crate::types::is_integer(offset_type) || offset_type == OID_NUMERIC
-            }
+            OID_NUMERIC => crate::types::is_integer(offset_type) || offset_type == OID_NUMERIC,
             OID_FLOAT4 | OID_FLOAT8 => crate::types::is_numeric(offset_type),
-            OID_DATE => offset_type == OID_INT2 || offset_type == OID_INT4 || offset_type == OID_INT8,
+            OID_DATE => {
+                offset_type == OID_INT2 || offset_type == OID_INT4 || offset_type == OID_INT8
+            }
             OID_TIMESTAMP | OID_TIMESTAMPTZ => offset_type == OID_INTERVAL,
             OID_INTERVAL => offset_type == OID_INTERVAL,
             _ => true,
@@ -3459,9 +3560,7 @@ fn analyze_select_levels(
         SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, &visible)?,
         SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer, &visible)?,
         SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer, &visible)?,
-        SelectBody::Values { rows, span } => {
-            analyze_values(catalog, rows, *span, outer, &visible)?
-        }
+        SelectBody::Values { rows, span } => analyze_values(catalog, rows, *span, outer, &visible)?,
     };
     apply_select_tail(catalog, stmt, &mut query, outer, &visible)?;
     finalize_ctes(local_ctes, &mut query);
@@ -3494,8 +3593,7 @@ fn analyze_simple_query(
     };
 
     let group_ctx = ctx.in_clause(Clause::GroupBy).without_windows();
-    let (group_by, grouping_sets) =
-        analyze_group_by(&simple.group_by, &group_ctx, &target_list)?;
+    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &group_ctx, &target_list)?;
 
     let having = match &simple.having {
         Some(having) => {
@@ -3774,9 +3872,7 @@ fn analyze_select_body(
         sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, ctes),
         sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer, ctes),
         sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer, ctes),
-        sql::SelectBody::Values { rows, span } => {
-            analyze_values(catalog, rows, *span, outer, ctes)
-        }
+        sql::SelectBody::Values { rows, span } => analyze_values(catalog, rows, *span, outer, ctes),
     }
 }
 
@@ -4928,8 +5024,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let source_tree =
-        analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &local_ctes)?;
+    let source_tree = analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &local_ctes)?;
     let mut ctx = Ctx::new(catalog, &rtable, &[]);
     ctx.ctes = local_ctes.clone();
     let on_ctx = ctx.in_clause(Clause::JoinOn).without_windows();
@@ -4947,9 +5042,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     let mut matched_unconditional = false;
     let mut not_matched_unconditional = false;
     for when in &stmt.whens {
-        if (when.matched && matched_unconditional)
-            || (!when.matched && not_matched_unconditional)
-        {
+        if (when.matched && matched_unconditional) || (!when.matched && not_matched_unconditional) {
             return Err(PlannerError::Syntax {
                 message: "unreachable WHEN clause specified after unconditional WHEN clause"
                     .to_owned(),
@@ -5200,12 +5293,127 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         }
     };
 
-    if let Some(on_conflict) = &stmt.on_conflict {
-        return Err(PlannerError::Unsupported {
-            feature: "ON CONFLICT".to_owned(),
-            position: position(on_conflict.span),
-        });
-    }
+    let on_conflict = match &stmt.on_conflict {
+        None => None,
+        Some(on_conflict) => {
+            let target = match &on_conflict.target {
+                None => catalog
+                    .indexes_on(relation.oid)
+                    .filter(|index| index.unique && index.predicate.is_none())
+                    .min_by_key(|index| if index.primary { 0 } else { 1 })
+                    .and_then(|index| {
+                        let columns: Vec<ResolvedColumn> = index
+                            .columns
+                            .iter()
+                            .map(|attnum| {
+                                rte.columns
+                                    .iter()
+                                    .find(|column| column.attnum == *attnum)
+                                    .cloned()
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        (!columns.is_empty()).then_some(OnConflictTarget::Columns(columns))
+                    }),
+                Some(sql::ConflictTarget::Columns(idents)) => Some(OnConflictTarget::Columns(
+                    idents
+                        .iter()
+                        .map(|ident| {
+                            resolve_target_column(
+                                &rte,
+                                std::slice::from_ref(&sql::Ident {
+                                    value: ident.value.clone(),
+                                    quoted: ident.quoted,
+                                    span: ident.span,
+                                }),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                )),
+                Some(sql::ConflictTarget::Expressions(_)) => None,
+                Some(sql::ConflictTarget::Constraint(name)) => {
+                    let constraint = catalog
+                        .constraints_on(relation.oid)
+                        .find(|constraint| constraint.name == name.value)
+                        .ok_or_else(|| PlannerError::UndefinedObject {
+                            name: format!(
+                                "constraint \"{}\" for table \"{}\"",
+                                name.value, relation.name
+                            ),
+                            position: position(name.span),
+                        })?;
+                    let columns: Vec<ResolvedColumn> = constraint
+                        .columns
+                        .iter()
+                        .map(|attnum| {
+                            rte.columns
+                                .iter()
+                                .find(|column| column.attnum == *attnum)
+                                .cloned()
+                                .ok_or_else(|| PlannerError::UndefinedColumn {
+                                    name: format!("constraint column {attnum}"),
+                                    position: position(name.span),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(OnConflictTarget::Columns(columns))
+                }
+            };
+            let mut excluded = rte.clone();
+            excluded.rte_index = 2;
+            excluded.alias = "excluded".to_owned();
+            excluded.relation_name = "excluded".to_owned();
+            excluded.relation_oid = rusty_catalog::Oid::INVALID;
+            let conflict_rtable = [rte.clone(), excluded];
+            let conflict_ctx = Ctx::new(catalog, &conflict_rtable, &[]);
+            let action = match &on_conflict.action {
+                sql::ConflictAction::DoNothing => OnConflictAction::DoNothing,
+                sql::ConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } => {
+                    let mut resolved = Vec::with_capacity(assignments.len());
+                    for assignment in assignments {
+                        let column = resolve_target_column(&rte, &assignment.target)?;
+                        if resolved
+                            .iter()
+                            .any(|existing: &Assignment| existing.column.attnum == column.attnum)
+                        {
+                            return Err(PlannerError::Syntax {
+                                message: format!(
+                                    "multiple assignments to same column \"{}\"",
+                                    column.name
+                                ),
+                                position: position(assignment.target[0].span),
+                            });
+                        }
+                        let value = analyze_expr(&assignment.value, &conflict_ctx, false)?;
+                        let value = if matches!(value, Expr::Default) {
+                            value
+                        } else {
+                            coerce_to(value, column.type_oid, position(assignment.value.span))?
+                        };
+                        resolved.push(Assignment { column, value });
+                    }
+                    let where_clause = match where_clause {
+                        Some(where_clause) => {
+                            let analyzed = analyze_expr(where_clause, &conflict_ctx, false)?;
+                            Some(analyze_boolean(
+                                analyzed,
+                                where_clause.span,
+                                "ON CONFLICT WHERE",
+                            )?)
+                        }
+                        None => None,
+                    };
+                    OnConflictAction::DoUpdate {
+                        assignments: resolved,
+                        where_clause,
+                    }
+                }
+            };
+            Some(OnConflictPlan { target, action })
+        }
+    };
 
     let mut returning_ctx = Ctx::new(catalog, std::slice::from_ref(&rte), &[]);
     returning_ctx.ctes = local_ctes.clone();
@@ -5217,6 +5425,7 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         relation: rte,
         columns,
         source,
+        on_conflict,
         returning,
         ctes: local_ctes,
     };
@@ -5328,8 +5537,7 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let from_tree =
-        analyze_from_items(catalog, &stmt.from, &mut rtable, &[], &local_ctes)?;
+    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable, &[], &local_ctes)?;
     let jointree = if matches!(from_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -5412,8 +5620,7 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         target.alias = alias.value.clone();
     }
     let mut rtable = vec![target];
-    let using_tree =
-        analyze_from_items(catalog, &stmt.using, &mut rtable, &[], &local_ctes)?;
+    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable, &[], &local_ctes)?;
     let jointree = if matches!(using_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {

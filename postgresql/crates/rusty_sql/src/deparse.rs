@@ -574,6 +574,7 @@ impl Deparser {
                 pattern,
                 escape,
                 case_insensitive,
+                similar,
                 negated,
             } => {
                 self.expr(expr);
@@ -582,7 +583,11 @@ impl Deparser {
                     self.kw("NOT");
                     self.space();
                 }
-                if *case_insensitive {
+                if *similar {
+                    self.kw("SIMILAR");
+                    self.space();
+                    self.kw("TO");
+                } else if *case_insensitive {
                     self.kw("ILIKE");
                 } else {
                     self.kw("LIKE");

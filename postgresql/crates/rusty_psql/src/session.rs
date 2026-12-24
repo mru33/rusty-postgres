@@ -1126,14 +1126,7 @@ impl Session {
                 self.query_meta(Some(command), &sql, pattern, out, err)
             }
             Some(CatalogQuery::Fallback { primary, fallback }) => {
-                self.query_meta_with_fallback(
-                    Some(command),
-                    &primary,
-                    &fallback,
-                    pattern,
-                    out,
-                    err,
-                )
+                self.query_meta_with_fallback(Some(command), &primary, &fallback, pattern, out, err)
             }
             Some(CatalogQuery::Describe {
                 check,
@@ -1183,15 +1176,11 @@ impl Session {
             writeln!(out, "{primary}")?;
         }
         match self.client.simple_query(primary) {
-            Ok(results) => {
-                self.finish_query_meta(command, primary, Ok(results), pattern, out, err)
-            }
+            Ok(results) => self.finish_query_meta(command, primary, Ok(results), pattern, out, err),
             Err(error) if error.sqlstate().is_some() => {
                 self.query_meta(command, fallback, pattern, out, err)
             }
-            Err(error) => {
-                self.finish_query_meta(command, primary, Err(error), pattern, out, err)
-            }
+            Err(error) => self.finish_query_meta(command, primary, Err(error), pattern, out, err),
         }
     }
 

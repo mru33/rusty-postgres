@@ -108,7 +108,11 @@ impl Stage {
                     .iter()
                     .map(|expression| expression.eval(&batch))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Some(Batch::try_new_with_len(columns, batch.len())?))
+                let projected = Batch::try_new_with_len(columns, batch.len())?;
+                Ok(Some(match batch.tids() {
+                    Some(tids) => projected.with_tids(tids.to_vec()),
+                    None => projected,
+                }))
             }
         }
     }

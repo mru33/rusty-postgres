@@ -267,6 +267,8 @@ pub struct AggregateExpr {
     pub distinct: bool,
     /// Optional `FILTER (WHERE ...)`.
     pub filter: Option<Box<Expr>>,
+    /// `ORDER BY` inside the aggregate argument list or `WITHIN GROUP`.
+    pub order_by: Vec<SortGroupClause>,
     /// Whether this is `count(*)`.
     pub star: bool,
     /// `WITHIN GROUP (ORDER BY ...)` items of an ordered-set aggregate.
@@ -360,14 +362,31 @@ pub enum Expr {
         /// Whether `NOT` was written.
         negated: bool,
     },
-    /// `expr [NOT] LIKE/ILIKE pattern`.
+    /// `expr[index]` or `expr[lower:upper]`.
+    Subscript {
+        /// The indexed expression.
+        expr: Box<Expr>,
+        /// Lower bound or index.
+        lower: Option<Box<Expr>>,
+        /// Upper bound of a slice.
+        upper: Option<Box<Expr>>,
+        /// Whether this is a slice (`:` present).
+        is_slice: bool,
+        /// Result type OID.
+        result_type: u32,
+    },
+    /// `expr [NOT] LIKE/ILIKE/SIMILAR TO pattern [ESCAPE escape]`.
     Like {
         /// Tested expression.
         expr: Box<Expr>,
         /// Pattern.
         pattern: Box<Expr>,
+        /// Optional escape expression.
+        escape: Option<Box<Expr>>,
         /// Whether the match ignores case (`ILIKE`).
         case_insensitive: bool,
+        /// Whether the match is `SIMILAR TO`.
+        similar: bool,
         /// Whether `NOT` was written.
         negated: bool,
     },
@@ -510,6 +529,7 @@ impl Expr {
             Self::WindowFunc(window) => window.result_type,
             Self::Grouping { result_type, .. } => *result_type,
             Self::Cast { target_type, .. } => *target_type,
+            Self::Subscript { result_type, .. } => *result_type,
             Self::Array { element_type, .. } => *element_type,
             Self::Row(_) => OID_RECORD,
             Self::Bool { .. }
@@ -552,8 +572,22 @@ impl Expr {
             Self::InList { expr, list, .. } => {
                 expr.contains_aggregate() || list.iter().any(Self::contains_aggregate)
             }
-            Self::Like { expr, pattern, .. } => {
-                expr.contains_aggregate() || pattern.contains_aggregate()
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.contains_aggregate()
+                    || lower.as_deref().is_some_and(Self::contains_aggregate)
+                    || upper.as_deref().is_some_and(Self::contains_aggregate)
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                expr.contains_aggregate()
+                    || pattern.contains_aggregate()
+                    || escape.as_deref().is_some_and(Self::contains_aggregate)
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -625,9 +659,28 @@ impl Expr {
                     item.collect_vars(out);
                 }
             }
-            Self::Like { expr, pattern, .. } => {
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_vars(out);
+                if let Some(lower) = lower {
+                    lower.collect_vars(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_vars(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
                 expr.collect_vars(out);
                 pattern.collect_vars(out);
+                if let Some(escape) = escape {
+                    escape.collect_vars(out);
+                }
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -645,6 +698,9 @@ impl Expr {
                 }
                 if let Some(filter) = &aggregate.filter {
                     filter.collect_vars(out);
+                }
+                for key in &aggregate.order_by {
+                    key.expr.collect_vars(out);
                 }
             }
             Self::Case {
@@ -724,9 +780,28 @@ impl Expr {
                     item.collect_non_aggregate_vars(out);
                 }
             }
-            Self::Like { expr, pattern, .. } => {
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_non_aggregate_vars(out);
+                if let Some(lower) = lower {
+                    lower.collect_non_aggregate_vars(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
                 expr.collect_non_aggregate_vars(out);
                 pattern.collect_non_aggregate_vars(out);
+                if let Some(escape) = escape {
+                    escape.collect_non_aggregate_vars(out);
+                }
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -842,9 +917,28 @@ impl Expr {
                     item.collect_subqueries(out);
                 }
             }
-            Self::Like { expr, pattern, .. } => {
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_subqueries(out);
+                if let Some(lower) = lower {
+                    lower.collect_subqueries(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_subqueries(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
                 expr.collect_subqueries(out);
                 pattern.collect_subqueries(out);
+                if let Some(escape) = escape {
+                    escape.collect_subqueries(out);
+                }
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -862,6 +956,9 @@ impl Expr {
                 }
                 if let Some(filter) = &aggregate.filter {
                     filter.collect_subqueries(out);
+                }
+                for key in &aggregate.order_by {
+                    key.expr.collect_subqueries(out);
                 }
             }
             Self::Case {
@@ -934,6 +1031,9 @@ impl Expr {
             if let Some(filter) = &aggregate.filter {
                 filter.collect_aggregates(out);
             }
+            for key in &aggregate.order_by {
+                key.expr.collect_aggregates(out);
+            }
             return;
         }
         match self {
@@ -964,9 +1064,28 @@ impl Expr {
                     item.collect_aggregates(out);
                 }
             }
-            Self::Like { expr, pattern, .. } => {
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_aggregates(out);
+                if let Some(lower) = lower {
+                    lower.collect_aggregates(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_aggregates(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
                 expr.collect_aggregates(out);
                 pattern.collect_aggregates(out);
+                if let Some(escape) = escape {
+                    escape.collect_aggregates(out);
+                }
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -1059,9 +1178,28 @@ impl Expr {
                     item.collect_windows(out);
                 }
             }
-            Self::Like { expr, pattern, .. } => {
+            Self::Subscript {
+                expr, lower, upper, ..
+            } => {
+                expr.collect_windows(out);
+                if let Some(lower) = lower {
+                    lower.collect_windows(out);
+                }
+                if let Some(upper) = upper {
+                    upper.collect_windows(out);
+                }
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
                 expr.collect_windows(out);
                 pattern.collect_windows(out);
+                if let Some(escape) = escape {
+                    escape.collect_windows(out);
+                }
             }
             Self::Bool { args, .. }
             | Self::Row(args)
@@ -1111,6 +1249,9 @@ impl Expr {
                 }
                 if let Some(filter) = &aggregate.filter {
                     filter.collect_windows(out);
+                }
+                for key in &aggregate.order_by {
+                    key.expr.collect_windows(out);
                 }
             }
             Self::Grouping { args, .. } => {
@@ -1628,6 +1769,38 @@ pub enum InsertSource {
     Select(Box<SelectQuery>),
 }
 
+/// The conflict target of an `ON CONFLICT` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictTarget {
+    /// `ON CONFLICT (column, ...)`.
+    Columns(Vec<ResolvedColumn>),
+    /// `ON CONFLICT ON CONSTRAINT name`.
+    Constraint(String),
+}
+
+/// What an `ON CONFLICT` clause does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictAction {
+    /// `DO NOTHING`.
+    DoNothing,
+    /// `DO UPDATE SET ... [WHERE ...]`.
+    DoUpdate {
+        /// Assignments to the conflicting row.
+        assignments: Vec<Assignment>,
+        /// Optional `WHERE` predicate.
+        where_clause: Option<Expr>,
+    },
+}
+
+/// A resolved `ON CONFLICT` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflictPlan {
+    /// Conflict target columns or constraint, if one was written (or inferred).
+    pub target: Option<OnConflictTarget>,
+    /// Action taken when a conflict is found.
+    pub action: OnConflictAction,
+}
+
 /// A resolved `INSERT`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertQuery {
@@ -1637,6 +1810,8 @@ pub struct InsertQuery {
     pub columns: Vec<ResolvedColumn>,
     /// Row source.
     pub source: InsertSource,
+    /// Optional `ON CONFLICT` clause.
+    pub on_conflict: Option<OnConflictPlan>,
     /// `RETURNING` target list.
     pub returning: Vec<TargetEntry>,
     /// Common table expressions defined by the statement's `WITH` clause.
@@ -1861,6 +2036,7 @@ mod tests {
             args: vec![var()],
             distinct: false,
             filter: None,
+            order_by: Vec::new(),
             star: false,
             within_group: Vec::new(),
             result_type: OID_INT4,

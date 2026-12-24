@@ -561,13 +561,37 @@ pub fn render_expr(expr: &Expr) -> String {
             if *negated { "NOT " } else { "" },
             list.iter().map(render_expr).collect::<Vec<_>>().join(", ")
         ),
+        Expr::Subscript {
+            expr,
+            lower,
+            upper,
+            is_slice,
+            ..
+        } => {
+            let lower = lower.as_deref().map(render_expr).unwrap_or_default();
+            let upper = upper.as_deref().map(render_expr).unwrap_or_default();
+            if *is_slice {
+                format!("({}[{}:{}])", render_expr(expr), lower, upper)
+            } else {
+                format!("({}[{}])", render_expr(expr), lower)
+            }
+        }
         Expr::Like {
             expr,
             pattern,
             case_insensitive,
+            similar,
             negated,
+            ..
         } => {
             let operator = match (case_insensitive, negated) {
+                _ if *similar => {
+                    if *negated {
+                        "!~"
+                    } else {
+                        "~"
+                    }
+                }
                 (false, false) => "~~",
                 (false, true) => "!~~",
                 (true, false) => "~~*",

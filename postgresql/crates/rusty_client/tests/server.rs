@@ -550,7 +550,6 @@ fn notice_handler_is_installed_and_released() {
     client.close().expect("clean termination");
 }
 
-
 #[test]
 fn scram_sha256_authentication_is_negotiated() {
     let server = TestServer::start_with(

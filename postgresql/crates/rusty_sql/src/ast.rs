@@ -3439,7 +3439,7 @@ pub enum ExprKind {
         /// Whether `NOT` was written.
         negated: bool,
     },
-    /// `expr [NOT] LIKE/ILIKE pattern [ESCAPE escape]`
+    /// `expr [NOT] LIKE/ILIKE/SIMILAR TO pattern [ESCAPE escape]`
     Like {
         /// The tested expression.
         expr: Box<Expr>,
@@ -3449,6 +3449,8 @@ pub enum ExprKind {
         escape: Option<Box<Expr>>,
         /// Whether the match is case-insensitive (`ILIKE`).
         case_insensitive: bool,
+        /// Whether the match is `SIMILAR TO`.
+        similar: bool,
         /// Whether `NOT` was written.
         negated: bool,
     },

@@ -134,6 +134,7 @@ fn aggregate_function(
         args: argument.into_iter().collect(),
         distinct: false,
         filter: None,
+        order_by: Vec::new(),
         star,
         within_group: Vec::new(),
         result_type,

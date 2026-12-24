@@ -835,6 +835,7 @@ fn pk(
         args,
         distinct,
         filter: filter.map(Box::new),
+        order_by: Vec::new(),
         star,
         within_group: Vec::new(),
         result_type,

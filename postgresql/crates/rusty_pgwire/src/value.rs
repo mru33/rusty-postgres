@@ -158,8 +158,7 @@ fn decode_text(type_oid: u32, text: &str, depth: usize) -> Result<Datum, PgWireE
             Time::from_str(text).map_err(|_| PgWireError::Protocol("invalid time value"))?,
         ),
         OID_TIMETZ => Datum::TimeTz(
-            TimeTz::from_str(text)
-                .map_err(|_| PgWireError::Protocol("invalid timetz value"))?,
+            TimeTz::from_str(text).map_err(|_| PgWireError::Protocol("invalid timetz value"))?,
         ),
         OID_TIMESTAMP => Datum::Timestamp(
             Timestamp::from_str(text)

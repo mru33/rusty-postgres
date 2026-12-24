@@ -235,22 +235,22 @@ fn integer_overflow_is_reported() {
     assert_eq!(error, FuncError::Overflow);
     assert_eq!(error.to_string(), "integer out of range");
     assert_eq!(error.sqlstate(), "22003");
-    assert_eq!(
-        call_err(
-            &registry,
-            "int2mul",
-            &[Datum::Int2(i16::MAX), Datum::Int2(2)]
-        ),
-        FuncError::Overflow
+    let smallint = call_err(
+        &registry,
+        "int2mul",
+        &[Datum::Int2(i16::MAX), Datum::Int2(2)],
     );
-    assert_eq!(
-        call_err(
-            &registry,
-            "int8pl",
-            &[Datum::Int8(i64::MAX), Datum::Int8(1)]
-        ),
-        FuncError::Overflow
+    assert_eq!(smallint, FuncError::SmallintOverflow);
+    assert_eq!(smallint.to_string(), "smallint out of range");
+    assert_eq!(smallint.sqlstate(), "22003");
+    let bigint = call_err(
+        &registry,
+        "int8pl",
+        &[Datum::Int8(i64::MAX), Datum::Int8(1)],
     );
+    assert_eq!(bigint, FuncError::BigintOverflow);
+    assert_eq!(bigint.to_string(), "bigint out of range");
+    assert_eq!(bigint.sqlstate(), "22003");
 }
 
 #[test]
@@ -295,16 +295,32 @@ fn integer_min_division_edge_cases() {
         FuncError::Overflow
     );
     assert_eq!(
-        call(
+        call_err(
             &registry,
             "int4mod",
             &[Datum::Int4(i32::MIN), Datum::Int4(-1)]
         ),
-        Datum::Int4(0)
+        FuncError::Overflow
+    );
+    assert_eq!(
+        call_err(
+            &registry,
+            "int2mod",
+            &[Datum::Int2(i16::MIN), Datum::Int2(-1)]
+        ),
+        FuncError::SmallintOverflow
+    );
+    assert_eq!(
+        call_err(
+            &registry,
+            "int8mod",
+            &[Datum::Int8(i64::MIN), Datum::Int8(-1)]
+        ),
+        FuncError::BigintOverflow
     );
     assert_eq!(
         call_err(&registry, "int8um", &[Datum::Int8(i64::MIN)]),
-        FuncError::Overflow
+        FuncError::BigintOverflow
     );
 }
 
@@ -368,31 +384,40 @@ fn numeric_division_and_modulo() {
 }
 
 #[test]
-fn float_division_follows_ieee() {
+fn float_division_by_zero_is_rejected() {
     let registry = Registry::bootstrap();
-    let positive = call(
-        &registry,
-        "float8div",
-        &[Datum::Float8(1.0), Datum::Float8(0.0)],
+    for (left, right) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 0.0)] {
+        assert_eq!(
+            call_err(
+                &registry,
+                "float8div",
+                &[Datum::Float8(left), Datum::Float8(right)]
+            ),
+            FuncError::DivisionByZero
+        );
+    }
+    assert_eq!(
+        call_err(
+            &registry,
+            "float4div",
+            &[Datum::Float4(1.5), Datum::Float4(0.0)]
+        ),
+        FuncError::DivisionByZero
     );
-    assert_eq!(positive.to_string(), "Infinity");
-    let negative = call(
-        &registry,
-        "float8div",
-        &[Datum::Float8(-1.0), Datum::Float8(0.0)],
-    );
-    assert_eq!(negative.to_string(), "-Infinity");
-    let nan = call(
-        &registry,
-        "float8div",
-        &[Datum::Float8(0.0), Datum::Float8(0.0)],
-    );
-    assert_eq!(nan.to_string(), "NaN");
     assert_eq!(
         call(
             &registry,
             "float8pl",
             &[Datum::Float8(f64::NAN), Datum::Float8(1.0)]
+        )
+        .to_string(),
+        "NaN"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "float8div",
+            &[Datum::Float8(1.0), Datum::Float8(f64::NAN)]
         )
         .to_string(),
         "NaN"

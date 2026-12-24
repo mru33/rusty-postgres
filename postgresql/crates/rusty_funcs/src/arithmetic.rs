@@ -260,7 +260,7 @@ fn numeric_error(error: TypeError) -> FuncError {
 fn int2pl(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int2_arg(args, 0)?
         .checked_add(int2_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(result))
 }
 
@@ -268,7 +268,7 @@ fn int2pl(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int2mi(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int2_arg(args, 0)?
         .checked_sub(int2_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(result))
 }
 
@@ -276,7 +276,7 @@ fn int2mi(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int2mul(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int2_arg(args, 0)?
         .checked_mul(int2_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(result))
 }
 
@@ -287,7 +287,7 @@ fn int2div(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = left.checked_div(right).ok_or(FuncError::Overflow)?;
+    let result = left.checked_div(right).ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(result))
 }
 
@@ -298,8 +298,7 @@ fn int2mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    // `MIN % -1` overflows in release-checked arithmetic but is exactly 0.
-    let result = if right == -1 { 0 } else { left % right };
+    let result = left.checked_rem(right).ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(result))
 }
 
@@ -307,7 +306,7 @@ fn int2mod(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int2um(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = int2_arg(args, 0)?
         .checked_neg()
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::SmallintOverflow)?;
     Ok(Datum::Int2(value))
 }
 
@@ -353,7 +352,7 @@ fn int4mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = if right == -1 { 0 } else { left % right };
+    let result = left.checked_rem(right).ok_or(FuncError::Overflow)?;
     Ok(Datum::Int4(result))
 }
 
@@ -369,7 +368,7 @@ fn int4um(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int8pl(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int8_arg(args, 0)?
         .checked_add(int8_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(result))
 }
 
@@ -377,7 +376,7 @@ fn int8pl(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int8mi(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int8_arg(args, 0)?
         .checked_sub(int8_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(result))
 }
 
@@ -385,7 +384,7 @@ fn int8mi(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int8mul(args: &[Datum]) -> Result<Datum, FuncError> {
     let result = int8_arg(args, 0)?
         .checked_mul(int8_arg(args, 1)?)
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(result))
 }
 
@@ -396,7 +395,7 @@ fn int8div(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = left.checked_div(right).ok_or(FuncError::Overflow)?;
+    let result = left.checked_div(right).ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(result))
 }
 
@@ -407,7 +406,7 @@ fn int8mod(args: &[Datum]) -> Result<Datum, FuncError> {
     if right == 0 {
         return Err(FuncError::DivisionByZero);
     }
-    let result = if right == -1 { 0 } else { left % right };
+    let result = left.checked_rem(right).ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(result))
 }
 
@@ -415,7 +414,7 @@ fn int8mod(args: &[Datum]) -> Result<Datum, FuncError> {
 fn int8um(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = int8_arg(args, 0)?
         .checked_neg()
-        .ok_or(FuncError::Overflow)?;
+        .ok_or(FuncError::BigintOverflow)?;
     Ok(Datum::Int8(value))
 }
 
@@ -510,9 +509,14 @@ fn float4mul(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Float4(float4_arg(args, 0)? * float4_arg(args, 1)?))
 }
 
-/// `float4` division, with IEEE `Infinity`/`NaN` results.
+/// `float4` division, rejecting a zero divisor.
 fn float4div(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float4(float4_arg(args, 0)? / float4_arg(args, 1)?))
+    let left = float4_arg(args, 0)?;
+    let right = float4_arg(args, 1)?;
+    if right == 0.0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    Ok(Datum::Float4(left / right))
 }
 
 /// `float4` unary minus.
@@ -535,9 +539,14 @@ fn float8mul(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Float8(float8_arg(args, 0)? * float8_arg(args, 1)?))
 }
 
-/// `float8` division, with IEEE `Infinity`/`NaN` results.
+/// `float8` division, rejecting a zero divisor.
 fn float8div(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Float8(float8_arg(args, 0)? / float8_arg(args, 1)?))
+    let left = float8_arg(args, 0)?;
+    let right = float8_arg(args, 1)?;
+    if right == 0.0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    Ok(Datum::Float8(left / right))
 }
 
 /// `float8` unary minus.

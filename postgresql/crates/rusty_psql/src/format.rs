@@ -867,10 +867,7 @@ mod tests {
         assert_eq!(render(&result, &options), "### T\n| x |\n");
         let mut options = settings(OutputFormat::Markdown);
         options.footer = false;
-        assert_eq!(
-            render(&result, &options),
-            "| a |\n| --- |\n| x |\n"
-        );
+        assert_eq!(render(&result, &options), "| a |\n| --- |\n| x |\n");
     }
 
     #[test]

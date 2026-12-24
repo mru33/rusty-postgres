@@ -26,6 +26,7 @@ use rusty_types::datum::Datum;
 use crate::error::ExecError;
 use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, compare_values};
+use crate::index::Tid;
 use crate::memory::{MemoryAccount, row_width};
 use crate::spill::{SpillDir, read_record, write_record};
 use crate::vector::Batch;
@@ -46,6 +47,7 @@ struct BufferedRow {
     sequence: u64,
     key: Vec<Datum>,
     row: Vec<Datum>,
+    tid: Tid,
 }
 
 /// One open run file with its next row buffered.
@@ -137,6 +139,7 @@ fn read_head(
             sequence,
             key,
             row,
+            tid: Tid::INVALID,
         }),
     )
 }
@@ -255,6 +258,7 @@ impl SortNode {
                     sequence: self.next_sequence,
                     key,
                     row,
+                    tid: batch.tid(index).unwrap_or(Tid::INVALID),
                 });
                 self.next_sequence = self.next_sequence.saturating_add(1);
             }
@@ -298,17 +302,25 @@ impl ExecNode for SortNode {
                 .iter()
                 .map(|row| row.row.clone())
                 .collect();
+            let tids: Vec<Tid> = rows[self.in_memory_position..end]
+                .iter()
+                .map(|row| row.tid)
+                .collect();
             self.in_memory_position = end;
-            return Some(Batch::from_rows(&chunk, &self.types));
+            return Some(Batch::from_rows(&chunk, &self.types).map(|batch| batch.with_tids(tids)));
         }
         let merge = self.merge.as_mut()?;
         if let Err(error) = crate::exec::check_cancelled(&self.cancel) {
             return Some(Err(error));
         }
         let mut chunk = Vec::with_capacity(self.batch_size);
+        let mut tids = Vec::with_capacity(self.batch_size);
         for _ in 0..self.batch_size {
             match merge.next_row() {
-                Ok(Some(row)) => chunk.push(row.row),
+                Ok(Some(row)) => {
+                    chunk.push(row.row);
+                    tids.push(row.tid);
+                }
                 Ok(None) => break,
                 Err(error) => return Some(Err(error)),
             }
@@ -316,7 +328,7 @@ impl ExecNode for SortNode {
         if chunk.is_empty() {
             return None;
         }
-        Some(Batch::from_rows(&chunk, &self.types))
+        Some(Batch::from_rows(&chunk, &self.types).map(|batch| batch.with_tids(tids)))
     }
 }
 

@@ -17,6 +17,7 @@ use rusty_planner::query::{
     AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, OpKind, SubPlanKind,
     UnaryKind, Var,
 };
+use rusty_planner::types::OID_RECORD;
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
@@ -284,7 +285,25 @@ enum ExprKind {
     Like {
         expr: Box<CompiledExpr>,
         pattern: Box<CompiledExpr>,
+        escape: Option<Box<CompiledExpr>>,
         case_insensitive: bool,
+        similar: bool,
+        negated: bool,
+    },
+    Subscript {
+        expr: Box<CompiledExpr>,
+        lower: Option<Box<CompiledExpr>>,
+        upper: Option<Box<CompiledExpr>>,
+        is_slice: bool,
+    },
+    Row(Vec<CompiledExpr>),
+    RowCompare {
+        op: OpKind,
+        left: Box<CompiledExpr>,
+        right: Box<CompiledExpr>,
+    },
+    RowIsNull {
+        arg: Box<CompiledExpr>,
         negated: bool,
     },
     Case {
@@ -521,11 +540,25 @@ impl CompiledExpr {
             ExprKind::Like {
                 expr,
                 pattern,
+                escape,
                 case_insensitive,
+                similar,
                 negated,
             } => {
                 let expr = expr.eval(batch)?;
                 let pattern = pattern.eval(batch)?;
+                let escape = escape
+                    .as_ref()
+                    .map(|escape| escape.eval(batch))
+                    .transpose()?;
+                let name = match (*similar, *case_insensitive, escape.is_some()) {
+                    (true, _, true) => "similar_to_escape",
+                    (true, _, false) => "similar_to",
+                    (false, true, true) => "ilike_escape",
+                    (false, true, false) => "ilike",
+                    (false, false, true) => "like_escape",
+                    (false, false, false) => "like",
+                };
                 let mut values = Vec::with_capacity(batch.len());
                 for row in 0..batch.len() {
                     let text = expr.get(row).unwrap_or(Datum::Null);
@@ -534,11 +567,149 @@ impl CompiledExpr {
                         values.push(None);
                         continue;
                     }
-                    let matched =
-                        like_match(&text.to_string(), &pattern.to_string(), *case_insensitive);
+                    let mut args = vec![text, pattern];
+                    if let Some(escape) = &escape {
+                        args.push(escape.get(row).unwrap_or(Datum::Null));
+                    }
+                    let matched = self
+                        .registry
+                        .call(name, &args)
+                        .map_err(ExecError::Function)?;
+                    let matched = match matched {
+                        Datum::Bool(value) => value,
+                        Datum::Null => {
+                            values.push(None);
+                            continue;
+                        }
+                        other => {
+                            return Err(ExecError::Type(format!(
+                                "pattern match returned {} instead of boolean",
+                                other.type_name()
+                            )));
+                        }
+                    };
                     values.push(Some(if *negated { !matched } else { matched }));
                 }
                 Ok(Vector::Bool(values))
+            }
+            ExprKind::Subscript {
+                expr,
+                lower,
+                upper,
+                is_slice,
+            } => {
+                let array = expr.eval(batch)?;
+                let lower = lower.as_ref().map(|item| item.eval(batch)).transpose()?;
+                let upper = upper.as_ref().map(|item| item.eval(batch)).transpose()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let base = array.get(row).unwrap_or(Datum::Null);
+                    if base.is_null() {
+                        out.push(Datum::Null);
+                        continue;
+                    }
+                    let Datum::Array(values) = base else {
+                        return Err(ExecError::Type(format!(
+                            "cannot subscript type {}",
+                            base.type_name()
+                        )));
+                    };
+                    if *is_slice {
+                        let start = match &lower {
+                            Some(vector) => {
+                                match subscript_index(vector.get(row).unwrap_or(Datum::Null))? {
+                                    Some(index) => index,
+                                    None => {
+                                        out.push(Datum::Null);
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => 1,
+                        };
+                        let end = match &upper {
+                            Some(vector) => {
+                                match subscript_index(vector.get(row).unwrap_or(Datum::Null))? {
+                                    Some(index) => index,
+                                    None => {
+                                        out.push(Datum::Null);
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => values.len() as i64,
+                        };
+                        let start = start.max(1);
+                        let end = end.min(values.len() as i64);
+                        if start > end {
+                            out.push(Datum::Array(Vec::new()));
+                        } else {
+                            out.push(Datum::Array(
+                                values[(start - 1) as usize..end as usize].to_vec(),
+                            ));
+                        }
+                    } else {
+                        let index = match &lower {
+                            Some(vector) => {
+                                subscript_index(vector.get(row).unwrap_or(Datum::Null))?
+                            }
+                            None => Some(1),
+                        };
+                        let value = match index {
+                            Some(index) if index >= 1 && index <= values.len() as i64 => {
+                                values[(index - 1) as usize].clone()
+                            }
+                            _ => Datum::Null,
+                        };
+                        out.push(value);
+                    }
+                }
+                Ok(Vector::Datum(out.into_iter().map(Some).collect()))
+            }
+            ExprKind::Row(items) => {
+                let vectors = items
+                    .iter()
+                    .map(|item| item.eval(batch))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let values: Vec<Datum> = vectors
+                        .iter()
+                        .map(|vector| vector.get(row).unwrap_or(Datum::Null))
+                        .collect();
+                    out.push(Some(Datum::Array(values)));
+                }
+                Ok(Vector::Datum(out))
+            }
+            ExprKind::RowCompare { op, left, right } => {
+                let left = left.eval(batch)?;
+                let right = right.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let left_value = left.get(row).unwrap_or(Datum::Null);
+                    let right_value = right.get(row).unwrap_or(Datum::Null);
+                    out.push(compare_rows(
+                        &self.registry,
+                        *op,
+                        &left_value,
+                        &right_value,
+                    )?);
+                }
+                Ok(Vector::Bool(out))
+            }
+            ExprKind::RowIsNull { arg, negated } => {
+                let arg = arg.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let value = arg.get(row).unwrap_or(Datum::Null);
+                    let is_null = match value {
+                        Datum::Null => true,
+                        Datum::Array(values) => values.iter().all(Datum::is_null),
+                        _ => false,
+                    };
+                    out.push(Some(is_null != *negated));
+                }
+                Ok(Vector::Bool(out))
             }
             ExprKind::Case {
                 operand,
@@ -839,6 +1010,86 @@ impl CompiledExpr {
     }
 }
 
+/// Extracts an integer subscript from a datum.
+fn subscript_index(value: Datum) -> Result<Option<i64>, ExecError> {
+    match value {
+        Datum::Null => Ok(None),
+        Datum::Int2(value) => Ok(Some(i64::from(value))),
+        Datum::Int4(value) => Ok(Some(i64::from(value))),
+        Datum::Int8(value) => Ok(Some(value)),
+        Datum::Oid(value) => Ok(Some(i64::from(value))),
+        other => Err(ExecError::Type(format!(
+            "array subscript must be an integer, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Compares two row values with PostgreSQL's lexicographic NULL semantics.
+fn compare_rows(
+    registry: &Registry,
+    op: OpKind,
+    left: &Datum,
+    right: &Datum,
+) -> Result<Option<bool>, ExecError> {
+    let left = match left {
+        Datum::Null => return Ok(None),
+        Datum::Array(values) => values,
+        other => {
+            return Err(ExecError::Type(format!(
+                "row comparison expects a row, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let right = match right {
+        Datum::Null => return Ok(None),
+        Datum::Array(values) => values,
+        other => {
+            return Err(ExecError::Type(format!(
+                "row comparison expects a row, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    if left.len() != right.len() {
+        return Err(ExecError::Type(
+            "cannot compare rows of different lengths".into(),
+        ));
+    }
+    for (left_value, right_value) in left.iter().zip(right) {
+        if left_value.is_null() || right_value.is_null() {
+            return Ok(None);
+        }
+        let ordering = compare_values(registry, left_value, right_value)?;
+        if ordering == Ordering::Equal {
+            continue;
+        }
+        return Ok(match op {
+            OpKind::Eq => Some(false),
+            OpKind::NotEq => Some(true),
+            OpKind::Lt | OpKind::LtEq => Some(ordering == Ordering::Less),
+            OpKind::Gt | OpKind::GtEq => Some(ordering == Ordering::Greater),
+            other => {
+                return Err(ExecError::Unsupported(format!(
+                    "operator {} cannot compare rows",
+                    other.symbol()
+                )));
+            }
+        });
+    }
+    Ok(match op {
+        OpKind::Eq | OpKind::LtEq | OpKind::GtEq => Some(true),
+        OpKind::NotEq | OpKind::Lt | OpKind::Gt => Some(false),
+        other => {
+            return Err(ExecError::Unsupported(format!(
+                "operator {} cannot compare rows",
+                other.symbol()
+            )));
+        }
+    })
+}
+
 /// Extracts an optional boolean from a vector row, rejecting other types.
 fn bool_at(vector: &Vector, row: usize) -> Result<Option<bool>, ExecError> {
     match vector.get(row).unwrap_or(Datum::Null) {
@@ -1014,6 +1265,7 @@ fn scalar_value(rows: &[Vec<Datum>]) -> Result<Datum, ExecError> {
 ///
 /// `%` matches any run of characters, `_` matches exactly one, and a
 /// backslash escapes the next character.
+#[cfg(test)]
 fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     #[derive(Clone, Copy)]
     enum Token {
@@ -1072,15 +1324,29 @@ fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     dp[text.len()]
 }
 
+/// One compiled ordering key for an aggregate.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledOrderKey {
+    /// Key expression.
+    pub expr: CompiledExpr,
+    /// Sort direction.
+    pub ascending: bool,
+    /// NULL placement.
+    pub nulls_first: bool,
+}
+
 /// A compiled aggregate call.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledAggregate {
     /// The aggregate implementation selected by the registry.
     pub kind: AggregateKind,
-    /// Compiled argument expressions.
+    /// Compiled argument expressions, in the order the aggregate state
+    /// consumes them.
     pub args: Vec<CompiledExpr>,
     /// Compiled `FILTER (WHERE ...)`.
     pub filter: Option<CompiledExpr>,
+    /// Compiled `ORDER BY` / `WITHIN GROUP` keys.
+    pub order_by: Vec<CompiledOrderKey>,
     /// Whether `DISTINCT` was written.
     pub distinct: bool,
     /// Whether an ordered-set aggregate's `WITHIN GROUP` ordering is
@@ -1215,8 +1481,18 @@ impl<'a> ExprCompiler<'a> {
         &self,
         aggregate: &AggregateExpr,
     ) -> Result<CompiledAggregate, ExecError> {
-        let args = aggregate
-            .args
+        let ordered_set = matches!(
+            aggregate.name.as_str(),
+            "percentile_cont" | "percentile_disc" | "mode"
+        );
+        let state_args: Vec<Expr> = if ordered_set && !aggregate.order_by.is_empty() {
+            let mut arguments = vec![aggregate.order_by[0].expr.clone()];
+            arguments.extend(aggregate.args.iter().cloned());
+            arguments
+        } else {
+            aggregate.args.clone()
+        };
+        let args = state_args
             .iter()
             .map(|arg| self.compile(arg))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1230,10 +1506,22 @@ impl<'a> ExprCompiler<'a> {
             .as_ref()
             .map(|filter| self.compile(filter))
             .transpose()?;
+        let order_by = aggregate
+            .order_by
+            .iter()
+            .map(|clause| {
+                Ok(CompiledOrderKey {
+                    expr: self.compile(&clause.expr)?,
+                    ascending: clause.ascending,
+                    nulls_first: clause.nulls_first,
+                })
+            })
+            .collect::<Result<Vec<_>, ExecError>>()?;
         Ok(CompiledAggregate {
             kind,
             args,
             filter,
+            order_by,
             distinct: aggregate.distinct,
             order_descending: aggregate
                 .within_group
@@ -1331,6 +1619,17 @@ impl<'a> ExprCompiler<'a> {
                 right,
                 result_type,
             } => {
+                if matches!(left.as_ref(), Expr::Row(_)) || matches!(right.as_ref(), Expr::Row(_)) {
+                    return Ok(CompiledExpr::new(
+                        ExprKind::RowCompare {
+                            op: *op,
+                            left: Box::new(self.compile(left)?),
+                            right: Box::new(self.compile(right)?),
+                        },
+                        OID_BOOL,
+                        self.registry(),
+                    ));
+                }
                 let left = self.compile(left)?;
                 let right = self.compile(right)?;
                 let name =
@@ -1369,6 +1668,16 @@ impl<'a> ExprCompiler<'a> {
             }
             Expr::IsNull { expr, negated } => {
                 let arg = self.compile(expr)?;
+                if matches!(&arg.kind, ExprKind::Row(_)) {
+                    return Ok(CompiledExpr::new(
+                        ExprKind::RowIsNull {
+                            arg: Box::new(arg),
+                            negated: *negated,
+                        },
+                        OID_BOOL,
+                        self.registry(),
+                    ));
+                }
                 Ok(CompiledExpr::new(
                     ExprKind::IsNull {
                         arg: Box::new(arg),
@@ -1443,13 +1752,20 @@ impl<'a> ExprCompiler<'a> {
             Expr::Like {
                 expr,
                 pattern,
+                escape,
                 case_insensitive,
+                similar,
                 negated,
             } => Ok(CompiledExpr::new(
                 ExprKind::Like {
                     expr: Box::new(self.compile(expr)?),
                     pattern: Box::new(self.compile(pattern)?),
+                    escape: escape
+                        .as_ref()
+                        .map(|escape| self.compile(escape).map(Box::new))
+                        .transpose()?,
                     case_insensitive: *case_insensitive,
+                    similar: *similar,
                     negated: *negated,
                 },
                 OID_BOOL,
@@ -1540,8 +1856,37 @@ impl<'a> ExprCompiler<'a> {
                 *result_type,
                 self.registry(),
             )),
-            Expr::Row(_) => Err(ExecError::Unsupported(
-                "row constructors are not supported".into(),
+            Expr::Subscript {
+                expr,
+                lower,
+                upper,
+                is_slice,
+                ..
+            } => Ok(CompiledExpr::new(
+                ExprKind::Subscript {
+                    expr: Box::new(self.compile(expr)?),
+                    lower: lower
+                        .as_ref()
+                        .map(|lower| self.compile(lower).map(Box::new))
+                        .transpose()?,
+                    upper: upper
+                        .as_ref()
+                        .map(|upper| self.compile(upper).map(Box::new))
+                        .transpose()?,
+                    is_slice: *is_slice,
+                },
+                expr.expr_type(),
+                self.registry(),
+            )),
+            Expr::Row(items) => Ok(CompiledExpr::new(
+                ExprKind::Row(
+                    items
+                        .iter()
+                        .map(|item| self.compile(item))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                OID_RECORD,
+                self.registry(),
             )),
             Expr::Array {
                 elements,

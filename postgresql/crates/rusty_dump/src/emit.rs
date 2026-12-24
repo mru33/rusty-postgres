@@ -1636,12 +1636,7 @@ fn plan_large_objects(builder: &mut Builder<'_>, catalog: &Catalog) {
             None,
             &display,
         );
-        builder.comment(
-            &display,
-            object.comment.as_deref(),
-            None,
-            &display,
-        );
+        builder.comment(&display, object.comment.as_deref(), None, &display);
         builder.acl(
             "LARGE OBJECT",
             &oid.to_string(),
@@ -1658,9 +1653,7 @@ fn plan_large_object_data(builder: &mut Builder<'_>, catalog: &Catalog) {
             continue;
         }
         let oid = object.oid;
-        let mut sql = format!(
-            "BEGIN;\nSELECT pg_catalog.lo_open('{oid}', 131072);\n"
-        );
+        let mut sql = format!("BEGIN;\nSELECT pg_catalog.lo_open('{oid}', 131072);\n");
         const CHUNK: usize = 64 * 1024;
         for chunk in object.data.chunks(CHUNK) {
             let hex: String = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
