@@ -360,7 +360,7 @@ fn describe_startup(packet: &[u8]) -> TracedMessage {
     let payload = &packet[4..];
     let mut cursor = packet;
     match read_startup_with_max(&mut cursor, MAX_STARTUP_LEN) {
-        Ok(StartupRequest::Startup { parameters }) => {
+        Ok(StartupRequest::Startup { parameters, .. }) => {
             let mut summary = String::new();
             for (index, (key, value)) in parameters.iter().take(4).enumerate() {
                 if index > 0 {
@@ -411,7 +411,7 @@ fn describe_startup(packet: &[u8]) -> TracedMessage {
                 .get(..4)
                 .map(|bytes| i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             let name = match code {
-                Some(PROTOCOL_VERSION_3_0) => "StartupMessage",
+                Some(PROTOCOL_VERSION_3_0) | Some(crate::PROTOCOL_VERSION_3_2) => "StartupMessage",
                 Some(SSL_REQUEST_CODE) => "SSLRequest",
                 Some(GSSENC_REQUEST_CODE) => "GSSENCRequest",
                 Some(CANCEL_REQUEST_CODE) => "CancelRequest",

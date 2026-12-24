@@ -11,6 +11,9 @@ use crate::util::{push_cstr, read_payload};
 /// The PostgreSQL v3.0 protocol version number (`196608`).
 pub const PROTOCOL_VERSION_3_0: i32 = 196_608;
 
+/// The PostgreSQL v3.2 protocol version number (`196610`).
+pub const PROTOCOL_VERSION_3_2: i32 = 196_610;
+
 /// Request code for `SSLRequest` (`80877103`).
 pub const SSL_REQUEST_CODE: i32 = 80_877_103;
 
@@ -35,6 +38,9 @@ pub const MAX_STARTUP_LEN: usize = 10_000;
 pub enum StartupRequest {
     /// A normal startup packet.
     Startup {
+        /// Protocol version requested by the client (for example
+        /// [`PROTOCOL_VERSION_3_0`] or [`PROTOCOL_VERSION_3_2`]).
+        protocol_version: i32,
         /// Key/value parameters in the order they appeared, such as
         /// `user`, `database` and `application_name`.
         parameters: Vec<(String, String)>,
@@ -91,7 +97,7 @@ impl StartupRequest {
     /// The last duplicate wins, matching PostgreSQL's parameter handling.
     pub fn parameter(&self, name: &str) -> Option<&str> {
         match self {
-            Self::Startup { parameters } => parameters
+            Self::Startup { parameters, .. } => parameters
                 .iter()
                 .rev()
                 .find(|(key, _)| key == name)
@@ -171,9 +177,12 @@ pub fn read_startup_with_max<R: Read>(
     );
 
     match code {
-        PROTOCOL_VERSION_3_0 => {
+        code if (code >> 16) == 3 => {
             let parameters = parse_parameters(rest)?;
-            Ok(StartupRequest::Startup { parameters })
+            Ok(StartupRequest::Startup {
+                protocol_version: code,
+                parameters,
+            })
         }
         SSL_REQUEST_CODE => {
             expect_no_trailing(rest, "SSLRequest")?;
@@ -315,6 +324,7 @@ mod tests {
         assert_eq!(
             request,
             StartupRequest::Startup {
+                protocol_version: PROTOCOL_VERSION_3_0,
                 parameters: vec![
                     ("user".to_owned(), "alice".to_owned()),
                     ("database".to_owned(), "testdb".to_owned()),
@@ -329,6 +339,7 @@ mod tests {
         assert_eq!(
             read_startup(&mut bytes.as_slice()).unwrap(),
             StartupRequest::Startup {
+                protocol_version: PROTOCOL_VERSION_3_0,
                 parameters: Vec::new()
             }
         );
@@ -342,6 +353,7 @@ mod tests {
         assert_eq!(
             read_startup(&mut bytes.as_slice()).unwrap(),
             StartupRequest::Startup {
+                protocol_version: PROTOCOL_VERSION_3_0,
                 parameters: vec![("user".to_owned(), "alice".to_owned())]
             }
         );
@@ -447,6 +459,7 @@ mod tests {
         assert_eq!(
             read_startup(&mut bytes.as_slice()).unwrap(),
             StartupRequest::Startup {
+                protocol_version: PROTOCOL_VERSION_3_0,
                 parameters: vec![("user".to_owned(), "alice".to_owned())]
             }
         );

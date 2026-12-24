@@ -148,7 +148,7 @@ fn write_message(stream: &mut impl Write, bytes: &[u8]) {
 
 fn read_startup(stream: &mut impl Read) -> Vec<(String, String)> {
     match pgwire::read_startup(stream).unwrap() {
-        pgwire::StartupRequest::Startup { parameters } => parameters,
+        pgwire::StartupRequest::Startup { parameters, .. } => parameters,
         other => panic!("expected a startup packet, got {other:?}"),
     }
 }

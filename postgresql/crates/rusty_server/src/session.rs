@@ -317,7 +317,10 @@ fn startup_phase(
     let mut tls = false;
     loop {
         match read_startup(&mut transport) {
-            Ok(StartupRequest::Startup { parameters }) => {
+            Ok(StartupRequest::Startup {
+                parameters,
+                ..
+            }) => {
                 return Ok(Some((transport, parameters, tls)));
             }
             Ok(StartupRequest::Ssl) => {

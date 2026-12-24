@@ -155,6 +155,8 @@ impl StartupOptions {
 /// Validated startup parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupParams {
+    /// Protocol version requested by the client.
+    pub protocol_version: i32,
     /// Required user name.
     pub user: String,
     /// Database name; defaults to [`StartupParams::user`].
@@ -169,6 +171,9 @@ pub struct StartupParams {
     pub replication: Option<ReplicationMode>,
     /// Parameters not interpreted by this codec, kept in arrival order.
     pub extra: Vec<(String, String)>,
+    /// Protocol-level options (`_pq_.`-prefixed) the server did not
+    /// recognize, in arrival order.
+    pub unrecognized_protocol_options: Vec<String>,
 }
 
 impl StartupParams {
@@ -252,6 +257,7 @@ impl StartupParams {
         }
 
         Ok(Self {
+            protocol_version: crate::PROTOCOL_VERSION_3_0,
             user,
             database,
             application_name,
@@ -259,6 +265,7 @@ impl StartupParams {
             options,
             replication,
             extra,
+            unrecognized_protocol_options: Vec::new(),
         })
     }
 }
@@ -328,6 +335,7 @@ pub struct StartupMachine {
     tls_available: bool,
     params: Option<StartupParams>,
     cancel_key: Option<CancelKey>,
+    protocol_version: Option<i32>,
 }
 
 impl StartupMachine {
@@ -343,6 +351,7 @@ impl StartupMachine {
             tls_available,
             params: None,
             cancel_key: None,
+            protocol_version: None,
         }
     }
 
@@ -359,6 +368,12 @@ impl StartupMachine {
     /// Returns the cancellation key after a `CancelRequest`.
     pub fn cancel_key(&self) -> Option<CancelKey> {
         self.cancel_key
+    }
+
+    /// Returns the protocol version requested by the client, if a startup
+    /// packet has been received.
+    pub fn protocol_version(&self) -> Option<i32> {
+        self.protocol_version
     }
 
     /// Consumes one decoded startup packet and returns the next action.
@@ -398,14 +413,31 @@ impl StartupMachine {
                 self.cancel_key = Some(key);
                 Ok(StartupAction::Cancel { key })
             }
-            StartupRequest::Startup { parameters } => {
-                let params = match StartupParams::from_parameters(&parameters) {
+            StartupRequest::Startup {
+                protocol_version,
+                parameters,
+            } => {
+                if (protocol_version >> 16) != 3 {
+                    self.state = StartupState::Failed;
+                    return Err(StartupError::ProtocolViolation(
+                        "unsupported frontend protocol major version",
+                    ));
+                }
+                let mut params = match StartupParams::from_parameters(&parameters) {
                     Ok(params) => params,
                     Err(error) => {
                         self.state = StartupState::Failed;
                         return Err(error);
                     }
                 };
+                params.protocol_version = protocol_version;
+                let unrecognized: Vec<String> = parameters
+                    .iter()
+                    .filter(|(key, _)| key.starts_with("_pq_."))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                params.unrecognized_protocol_options = unrecognized;
+                self.protocol_version = Some(protocol_version);
                 self.params = Some(params);
                 self.state = StartupState::StartupReceived;
                 Ok(StartupAction::Authenticate)
@@ -519,6 +551,7 @@ mod tests {
 
     fn startup(parameters: &[(&str, &str)]) -> StartupRequest {
         StartupRequest::Startup {
+            protocol_version: crate::PROTOCOL_VERSION_3_0,
             parameters: parameters
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -805,5 +838,39 @@ mod tests {
         assert_eq!(pg_error.code, "53300");
         assert_eq!(pg_error.severity, crate::ErrorSeverity::Fatal);
         assert_eq!(error.to_string(), "53300: sorry, too many clients already");
+    }
+
+    #[test]
+    fn protocol_v3_2_startup_is_accepted() {
+        let mut machine = StartupMachine::new();
+        let request = StartupRequest::Startup {
+            protocol_version: crate::PROTOCOL_VERSION_3_2,
+            parameters: vec![("user".to_owned(), "alice".to_owned())],
+        };
+        assert_eq!(
+            machine.handle(request).unwrap(),
+            StartupAction::Authenticate
+        );
+        let params = machine.params().unwrap();
+        assert_eq!(params.protocol_version, crate::PROTOCOL_VERSION_3_2);
+        assert_eq!(machine.protocol_version(), Some(crate::PROTOCOL_VERSION_3_2));
+    }
+
+    #[test]
+    fn unrecognized_protocol_options_are_recorded() {
+        let mut machine = StartupMachine::new();
+        machine
+            .handle(StartupRequest::Startup {
+                protocol_version: crate::PROTOCOL_VERSION_3_0,
+                parameters: vec![
+                    ("user".to_owned(), "alice".to_owned()),
+                    ("_pq_.foo".to_owned(), "bar".to_owned()),
+                ],
+            })
+            .unwrap();
+        assert_eq!(
+            machine.params().unwrap().unrecognized_protocol_options,
+            vec!["_pq_.foo".to_owned()]
+        );
     }
 }
