@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusty_pgwire::{
-    encode_query, encode_ssl_request, encode_startup, encode_sync, encode_terminate,
+    PROTOCOL_VERSION_3_0, PROTOCOL_VERSION_3_2, encode_query, encode_ssl_request, encode_startup,
+    encode_sync, encode_terminate,
 };
 use rusty_server::{Config, Server, ServerHandle};
 
@@ -713,4 +714,96 @@ fn stock_psql_via_docker_can_select_one() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains('1'));
+}
+
+fn encode_startup_with_version(protocol_version: i32, parameters: &[(&str, &str)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&protocol_version.to_be_bytes());
+    for (key, value) in parameters {
+        payload.extend_from_slice(key.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+    }
+    payload.push(0);
+    let len = i32::try_from(payload.len() + 4).unwrap();
+    let mut out = Vec::with_capacity(len as usize);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn decode_negotiate_protocol_version(payload: &[u8]) -> (i32, Vec<String>) {
+    assert!(payload.len() >= 8, "NegotiateProtocolVersion payload too short");
+    let version = i32::from_be_bytes(payload[0..4].try_into().unwrap());
+    let count = i32::from_be_bytes(payload[4..8].try_into().unwrap());
+    let mut options = Vec::new();
+    let mut rest = &payload[8..];
+    for _ in 0..count {
+        let end = rest
+            .iter()
+            .position(|b| *b == 0)
+            .expect("unterminated option");
+        options.push(String::from_utf8(rest[..end].to_vec()).unwrap());
+        rest = &rest[end + 1..];
+    }
+    assert!(rest.is_empty(), "trailing bytes in NegotiateProtocolVersion");
+    (version, options)
+}
+
+#[test]
+fn v32_startup_negotiates_unrecognized_protocol_options() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+
+    stream
+        .write_all(&encode_startup_with_version(
+            PROTOCOL_VERSION_3_2,
+            &[
+                ("user", "tester"),
+                ("database", "testdb"),
+                ("_pq_.foo", "bar"),
+                ("_pq_.baz", "qux"),
+            ],
+        ))
+        .unwrap();
+
+    let (tag, payload) = read_message(&mut stream);
+    assert_eq!(tag, b'v', "expected NegotiateProtocolVersion");
+    let (version, options) = decode_negotiate_protocol_version(&payload);
+    assert_eq!(version, PROTOCOL_VERSION_3_0);
+    assert_eq!(options, vec!["_pq_.foo".to_owned(), "_pq_.baz".to_owned()]);
+
+    let mut messages = vec![(tag, payload)];
+    messages.extend(read_until_ready(&mut stream));
+    assert_eq!(messages[1].0, b'R', "AuthenticationOk follows negotiation");
+    assert!(messages.iter().any(|(t, _)| *t == b'Z'));
+
+    stream.write_all(&encode_terminate()).unwrap();
+    drop(stream);
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn v30_startup_does_not_negotiate_protocol_version() {
+    let handle = start_server();
+    let mut stream = connect(&handle);
+
+    stream
+        .write_all(&encode_startup(&[
+            ("user", "tester"),
+            ("database", "testdb"),
+            ("_pq_.foo", "bar"),
+        ]))
+        .unwrap();
+
+    let messages = read_until_ready(&mut stream);
+    assert_eq!(messages[0].0, b'R', "v3.0 startup should not negotiate");
+    assert!(messages.iter().all(|(t, _)| *t != b'v'));
+
+    stream.write_all(&encode_terminate()).unwrap();
+    drop(stream);
+    handle.shutdown();
+    handle.wait();
 }
