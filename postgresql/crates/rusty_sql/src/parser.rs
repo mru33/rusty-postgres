@@ -1865,7 +1865,7 @@ impl<'a> Parser<'a> {
                 star: false,
                 variadic: false,
                 order_by: Vec::new(),
-                within_group: false,
+                within_group: Vec::new(),
                 filter: None,
                 over: None,
                 span,
@@ -2757,7 +2757,7 @@ impl<'a> Parser<'a> {
                     star: false,
                     variadic: false,
                     order_by: Vec::new(),
-                    within_group: false,
+                    within_group: Vec::new(),
                     filter: None,
                     over: None,
                     span,
@@ -2768,7 +2768,6 @@ impl<'a> Parser<'a> {
         let mut distinct = false;
         let mut star = false;
         let mut variadic = false;
-        let mut within_group = false;
         let mut args = Vec::new();
         let mut order_by = Vec::new();
         if self.eat_keyword(Keyword::Distinct) {
@@ -2795,15 +2794,17 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RightParen)?;
-        if self.eat_word("within") {
+        let within_group = if self.eat_keyword(Keyword::Within) {
             self.expect_keyword(Keyword::Group)?;
             self.expect_punct(Punct::LeftParen)?;
             self.expect_keyword(Keyword::Order)?;
             self.expect_keyword(Keyword::By)?;
-            order_by = self.parse_order_by_list()?;
+            let items = self.parse_order_by_list()?;
             self.expect_punct(Punct::RightParen)?;
-            within_group = true;
-        }
+            items
+        } else {
+            Vec::new()
+        };
         let filter = if self.eat_keyword(Keyword::Filter) {
             self.expect_punct(Punct::LeftParen)?;
             self.expect_keyword(Keyword::Where)?;
@@ -3112,7 +3113,7 @@ impl<'a> Parser<'a> {
                 star: false,
                 variadic: false,
                 order_by: Vec::new(),
-                within_group: false,
+                within_group: Vec::new(),
                 filter: None,
                 over: None,
                 span,

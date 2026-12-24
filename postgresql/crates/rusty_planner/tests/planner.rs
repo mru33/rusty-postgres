@@ -1373,16 +1373,18 @@ Project  (cost=4.00..8.16 rows=5 width=32)
 }
 
 #[test]
-fn lateral_uncorrelated_is_planned_and_correlated_is_rejected() {
-    let plan = plan("SELECT * FROM users u, LATERAL (SELECT 1 AS x) s");
-    assert!(plan_contains(&plan, |node| matches!(
+fn lateral_uncorrelated_and_correlated_are_planned() {
+    let planned = plan("SELECT * FROM users u, LATERAL (SELECT 1 AS x) s");
+    assert!(plan_contains(&planned, |node| matches!(
         node,
-        Plan::SubqueryScan(_)
+        Plan::SubqueryScan(scan) if !scan.correlated
     )));
 
-    let err = error("SELECT * FROM users u, LATERAL (SELECT u.id) s");
-    assert_eq!(err.code(), "0A000");
-    assert!(err.to_string().contains("LATERAL"));
+    let planned = plan("SELECT * FROM users u, LATERAL (SELECT u.id) s");
+    assert!(plan_contains(&planned, |node| matches!(
+        node,
+        Plan::SubqueryScan(scan) if scan.correlated && !scan.params.is_empty()
+    )));
 }
 
 #[test]

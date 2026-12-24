@@ -88,6 +88,7 @@ pub fn analyze_index_expression(
         )));
     };
     let ctx = Ctx::new(catalog, std::slice::from_ref(rte), &[]);
+    let ctx = ctx.in_clause(Clause::IndexExpression).without_windows();
     analyze_expr(expr, &ctx, false)
 }
 
@@ -129,6 +130,23 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
     };
     let outcome = crate::rewrite::rewrite(query)?;
     Ok(outcome.query)
+}
+
+/// Resolves the output name of an expression, as PostgreSQL's
+/// `FigureColname` does: a scalar subquery takes the name of its first output
+/// column.
+fn expression_output_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Var(var) => var.name.clone(),
+        Expr::Func { name, .. } => name.clone(),
+        Expr::Aggregate(aggregate) => aggregate.name.clone(),
+        Expr::Cast { expr, .. } => expression_output_name(expr),
+        Expr::ScalarSubquery(query) => query
+            .target_list
+            .first()
+            .map_or_else(|| "?column?".to_owned(), |entry| entry.name.clone()),
+        _ => "?column?".to_owned(),
+    }
 }
 
 /// Parses and analyzes a single SQL string.
@@ -467,6 +485,7 @@ fn empty_query(relation: &Relation) -> SelectQuery {
         distinct: false,
         distinct_on: Vec::new(),
         set_op: None,
+        values: None,
         ctes: Vec::new(),
     }
 }
@@ -539,6 +558,7 @@ fn branch_query(
         distinct: false,
         distinct_on: Vec::new(),
         set_op: None,
+        values: None,
         ctes: Vec::new(),
     })
 }
@@ -561,6 +581,7 @@ fn combine_branches(branches: Vec<SelectQuery>, target_list: &[TargetEntry]) -> 
             distinct: false,
             distinct_on: Vec::new(),
             set_op: None,
+            values: None,
             ctes: Vec::new(),
         };
     };
@@ -587,6 +608,7 @@ fn combine_branches(branches: Vec<SelectQuery>, target_list: &[TargetEntry]) -> 
                 right: Box::new(branch),
                 target_list: target,
             })),
+            values: None,
             ctes: Vec::new(),
         };
     }
@@ -1179,8 +1201,8 @@ fn analyze_from_item(
             JoinConstraint::None => {}
             JoinConstraint::On(expr) => {
                 let ctx = Ctx::new(catalog, rtable, outer);
-                let no_window = ctx.without_windows();
-                let analyzed = analyze_expr(expr, &no_window, false)?;
+                let on_ctx = ctx.in_clause(Clause::JoinOn).without_windows();
+                let analyzed = analyze_expr(expr, &on_ctx, false)?;
                 quals.push(analyze_boolean(analyzed, expr.span, "JOIN/ON")?);
             }
             JoinConstraint::Using(idents) => {
@@ -1268,6 +1290,7 @@ fn analyze_from_relation(
                     if let Some(alias) = alias {
                         apply_alias(&mut rte, alias)?;
                     }
+                    sync_subquery_column_names(&mut rte);
                     let position = position(name.span);
                     push_rte(rtable, rte, position)?;
                     return Ok(JoinTree::RangeTblRef(index));
@@ -1310,14 +1333,7 @@ fn analyze_from_relation(
                 let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
                 levels.push(rtable.as_slice());
                 levels.extend_from_slice(outer);
-                let subquery = analyze_select_levels(catalog, query, &levels, ctes)?;
-                if query_has_outer_refs(&subquery) {
-                    return Err(PlannerError::Unsupported {
-                        feature: "correlated LATERAL subqueries".to_owned(),
-                        position: position(query.span),
-                    });
-                }
-                subquery
+                analyze_select_levels(catalog, query, &levels, ctes)?
             } else {
                 analyze_select_levels(catalog, query, outer, ctes)?
             };
@@ -1346,6 +1362,7 @@ fn analyze_from_relation(
                 cte: None,
             };
             apply_alias(&mut rte, alias)?;
+            sync_subquery_column_names(&mut rte);
             let position = position(alias.span);
             push_rte(rtable, rte, position)?;
             Ok(JoinTree::RangeTblRef(index))
@@ -1387,6 +1404,26 @@ fn analyze_from_relation(
                 }
             }
             Ok(tree)
+        }
+    }
+}
+
+/// Keeps the output names of a subquery's plan in sync with the range-table
+/// entry after a column alias list renamed its columns.
+fn sync_subquery_column_names(rte: &mut RangeTblEntry) {
+    let names: Vec<String> = rte
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect();
+    if let Some(subquery) = rte.subquery.as_mut() {
+        for (entry, name) in subquery.target_list.iter_mut().zip(&names) {
+            entry.name = name.clone();
+        }
+        if let Some(set_op) = subquery.set_op.as_mut() {
+            for (entry, name) in set_op.target_list.iter_mut().zip(&names) {
+                entry.name = name.clone();
+            }
         }
     }
 }
@@ -1444,6 +1481,71 @@ fn hide_column(rtable: &mut [RangeTblEntry], indexes: &[usize], name: &str) {
 // Column references
 // ---------------------------------------------------------------------------
 
+/// The syntactic clause an expression is analyzed in.
+///
+/// It controls whether aggregates and window functions are allowed and the
+/// PostgreSQL wording of the error when one is placed in the wrong clause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clause {
+    Target,
+    Where,
+    JoinOn,
+    GroupBy,
+    Having,
+    OrderBy,
+    DistinctOn,
+    Values,
+    Update,
+    Returning,
+    MergeWhen,
+    AggregateArg,
+    WindowArg,
+    WindowDefinition,
+    Filter,
+    IndexExpression,
+}
+
+impl Clause {
+    /// The clause name used by PostgreSQL's aggregate placement messages.
+    const fn aggregate_location(self) -> &'static str {
+        match self {
+            Self::Where => "WHERE",
+            Self::JoinOn => "JOIN conditions",
+            Self::GroupBy => "GROUP BY",
+            Self::Having => "HAVING",
+            Self::OrderBy => "ORDER BY",
+            Self::DistinctOn => "DISTINCT ON",
+            Self::Values => "VALUES",
+            Self::Update => "UPDATE",
+            Self::Returning => "RETURNING",
+            Self::MergeWhen => "MERGE WHEN conditions",
+            Self::Filter => "FILTER",
+            Self::IndexExpression => "index expression",
+            Self::WindowArg | Self::WindowDefinition => "window definitions",
+            Self::AggregateArg | Self::Target => "",
+        }
+    }
+
+    /// The clause name used by PostgreSQL's window placement messages.
+    const fn window_location(self) -> &'static str {
+        match self {
+            Self::Where => "WHERE",
+            Self::JoinOn => "JOIN conditions",
+            Self::GroupBy => "GROUP BY",
+            Self::Having => "HAVING",
+            Self::OrderBy => "ORDER BY",
+            Self::DistinctOn => "DISTINCT ON",
+            Self::Values => "VALUES",
+            Self::Update => "UPDATE",
+            Self::Returning => "RETURNING",
+            Self::MergeWhen => "MERGE WHEN conditions",
+            Self::Filter => "FILTER",
+            Self::IndexExpression => "index expression",
+            Self::WindowArg | Self::WindowDefinition | Self::AggregateArg | Self::Target => "",
+        }
+    }
+}
+
 /// Analysis context: the catalog plus the stack of range tables, innermost
 /// first. The stack is what makes correlated subquery references
 /// (`varlevelsup > 0`) resolvable.
@@ -1453,6 +1555,7 @@ struct Ctx<'a> {
     windows: Vec<sql::NamedWindow>,
     ctes: Vec<crate::query::CteQuery>,
     allow_windows: bool,
+    clause: Clause,
 }
 
 impl<'a> Ctx<'a> {
@@ -1471,6 +1574,7 @@ impl<'a> Ctx<'a> {
             windows: Vec::new(),
             ctes: Vec::new(),
             allow_windows: true,
+            clause: Clause::Target,
         }
     }
 
@@ -1482,23 +1586,75 @@ impl<'a> Ctx<'a> {
             windows: Vec::new(),
             ctes: Vec::new(),
             allow_windows: true,
+            clause: Clause::Target,
         }
     }
 
     /// A copy of this context that rejects window functions.
-    fn without_windows(&self) -> Ctx<'_> {
+    fn without_windows(&self) -> Ctx<'a> {
         Ctx {
             catalog: self.catalog,
             levels: self.levels.clone(),
             windows: self.windows.clone(),
             ctes: self.ctes.clone(),
             allow_windows: false,
+            clause: self.clause,
+        }
+    }
+
+    /// A copy of this context bound to another clause.
+    fn in_clause(&self, clause: Clause) -> Ctx<'a> {
+        Ctx {
+            catalog: self.catalog,
+            levels: self.levels.clone(),
+            windows: self.windows.clone(),
+            ctes: self.ctes.clone(),
+            allow_windows: self.allow_windows,
+            clause,
         }
     }
 
     /// The innermost range table.
     fn rtable(&self) -> &[RangeTblEntry] {
         self.levels.first().copied().unwrap_or(&[])
+    }
+
+    /// The error for an aggregate used where `allow_aggregates` is false.
+    fn aggregate_not_allowed(&self, position: Option<usize>) -> PlannerError {
+        let message = if self.clause == Clause::AggregateArg {
+            "aggregate function calls cannot be nested".to_owned()
+        } else {
+            format!(
+                "aggregate functions are not allowed in {}",
+                self.clause.aggregate_location()
+            )
+        };
+        PlannerError::Grouping { message, position }
+    }
+
+    /// The error for a window function used where windows are not allowed.
+    fn window_not_allowed(&self, position: Option<usize>) -> PlannerError {
+        match self.clause {
+            Clause::AggregateArg => PlannerError::Grouping {
+                message: "aggregate function calls cannot contain window function calls".to_owned(),
+                position,
+            },
+            Clause::WindowArg => PlannerError::Window {
+                message: "window function calls cannot be nested".to_owned(),
+                position,
+            },
+            Clause::WindowDefinition => PlannerError::Window {
+                message: "window functions are not allowed in window definitions".to_owned(),
+                position,
+            },
+            other => PlannerError::Window {
+                message: format!(
+                    "window functions are not allowed in {}",
+                    other.window_location()
+                ),
+                position,
+            },
+        }
     }
 }
 
@@ -2393,19 +2549,24 @@ fn function_basename(name: &ObjectName) -> String {
         .unwrap_or_default()
 }
 
+fn is_ordered_set_aggregate(name: &str) -> bool {
+    matches!(name, "percentile_cont" | "percentile_disc" | "mode")
+}
+
 fn is_aggregate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "count"
-            | "sum"
-            | "avg"
-            | "min"
-            | "max"
-            | "json_agg"
-            | "jsonb_agg"
-            | "json_object_agg"
-            | "jsonb_object_agg"
-    )
+    is_ordered_set_aggregate(name)
+        || matches!(
+            name,
+            "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "json_agg"
+                | "jsonb_agg"
+                | "json_object_agg"
+                | "jsonb_object_agg"
+        )
 }
 
 fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
@@ -2486,7 +2647,46 @@ fn analyze_function(
         });
     }
 
+    if !call.within_group.is_empty() && is_ordered_set_aggregate(&name) {
+        if call.over.is_some() {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::FeatureNotSupported,
+                message: format!("OVER is not supported for ordered-set aggregate {name}"),
+                position,
+            });
+        }
+        return analyze_ordered_set_aggregate(call, &name, ctx, allow_aggregates);
+    }
+
+    if !call.within_group.is_empty() {
+        if call.star && name == "count" {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::WrongObjectType,
+                message: format!(
+                    "{name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"
+                ),
+                position,
+            });
+        }
+        let mut types = Vec::new();
+        for arg in &call.args {
+            let FunctionArg::Expr(arg) = arg;
+            types.push(type_name(analyze_expr(arg, ctx, allow_aggregates)?.expr_type()));
+        }
+        for item in &call.within_group {
+            types.push(type_name(analyze_expr(&item.expr, ctx, false)?.expr_type()));
+        }
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::UndefinedFunction,
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+            position,
+        });
+    }
+
     if let Some(over) = &call.over {
+        if is_ordered_set_aggregate(&name) && call.within_group.is_empty() {
+            return ordered_set_missing_within_group(call, &name, ctx);
+        }
         return analyze_window_function(call, over, ctx);
     }
 
@@ -2509,13 +2709,14 @@ fn analyze_function(
         });
     }
 
+    if is_ordered_set_aggregate(&name) {
+        return ordered_set_missing_within_group(call, &name, ctx);
+    }
+
     // Aggregates: count/sum/avg/min/max.
     if is_aggregate_name(&name) {
         if !allow_aggregates {
-            return Err(PlannerError::Grouping {
-                message: format!("aggregate functions are not allowed here (function {name})"),
-                position,
-            });
+            return Err(ctx.aggregate_not_allowed(position));
         }
         if call.star && name != "count" {
             return Err(PlannerError::Syntax {
@@ -2523,12 +2724,13 @@ fn analyze_function(
                 position,
             });
         }
+        let arg_ctx = ctx.in_clause(Clause::AggregateArg).without_windows();
         let mut args = Vec::new();
         if !call.star {
             for arg in &call.args {
                 match arg {
                     FunctionArg::Expr(arg) => {
-                        args.push(analyze_expr(arg, ctx, false)?);
+                        args.push(analyze_expr(arg, &arg_ctx, false)?);
                     }
                 }
             }
@@ -2569,7 +2771,8 @@ fn analyze_function(
         }
         let filter = match &call.filter {
             Some(filter) => {
-                let analyzed = analyze_expr(filter, ctx, false)?;
+                let filter_ctx = ctx.in_clause(Clause::Filter).without_windows();
+                let analyzed = analyze_expr(filter, &filter_ctx, false)?;
                 Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
             }
             None => None,
@@ -2581,6 +2784,7 @@ fn analyze_function(
             distinct: call.distinct,
             filter,
             star: call.star,
+            within_group: Vec::new(),
             result_type,
         }));
     }
@@ -2646,6 +2850,130 @@ fn analyze_function(
     })
 }
 
+/// Analyzes an ordered-set aggregate call (`percentile_cont(...) WITHIN
+/// GROUP (ORDER BY ...)`).
+///
+/// The `WITHIN GROUP` expressions become the leading entries of
+/// [`AggregateExpr::args`] (the order the executor's aggregate states read),
+/// followed by the direct arguments; the resolved ordering with its
+/// direction is preserved in [`AggregateExpr::within_group`].
+fn analyze_ordered_set_aggregate(
+    call: &sql::FunctionCall,
+    name: &str,
+    ctx: &Ctx<'_>,
+    allow_aggregates: bool,
+) -> Result<Expr, PlannerError> {
+    let position = position(call.span);
+    if !allow_aggregates {
+        return Err(ctx.aggregate_not_allowed(position));
+    }
+    if call.star || call.distinct {
+        return Err(PlannerError::Syntax {
+            message: format!("{name} does not accept DISTINCT or *"),
+            position,
+        });
+    }
+    let arg_ctx = ctx.in_clause(Clause::AggregateArg).without_windows();
+    let within_group = analyze_order_by(&call.within_group, &arg_ctx, &[], false)?;
+    for clause in &within_group {
+        if clause.expr.contains_aggregate() {
+            return Err(PlannerError::Grouping {
+                message: "aggregate function calls cannot be nested".to_owned(),
+                position,
+            });
+        }
+    }
+    let mut direct_args = Vec::new();
+    for arg in &call.args {
+        let FunctionArg::Expr(expr) = arg;
+        direct_args.push(analyze_expr(expr, &arg_ctx, false)?);
+    }
+    let within_type = within_group
+        .first()
+        .map_or(OID_UNKNOWN, |clause| clause.expr.expr_type());
+    let shape_ok = within_group.len() == 1
+        && match name {
+            "mode" => direct_args.is_empty(),
+            "percentile_cont" | "percentile_disc" => direct_args.len() == 1,
+            _ => false,
+        };
+    let type_ok = name != "percentile_cont"
+        || crate::types::is_numeric(within_type)
+        || within_type == OID_UNKNOWN;
+    if !shape_ok || !type_ok {
+        let mut types: Vec<String> = direct_args
+            .iter()
+            .map(|arg| type_name(arg.expr_type()).to_owned())
+            .collect();
+        types.extend(
+            within_group
+                .iter()
+                .map(|clause| type_name(clause.expr.expr_type()).to_owned()),
+        );
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::UndefinedFunction,
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+            position,
+        });
+    }
+    let filter = match &call.filter {
+        Some(filter) => {
+            let filter_ctx = ctx.in_clause(Clause::Filter).without_windows();
+            let analyzed = analyze_expr(filter, &filter_ctx, false)?;
+            Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
+        }
+        None => None,
+    };
+    let mut args: Vec<Expr> = within_group
+        .iter()
+        .map(|clause| clause.expr.clone())
+        .collect();
+    args.extend(direct_args);
+    let result_type = match name {
+        "percentile_cont" => OID_FLOAT8,
+        _ => within_type,
+    };
+    Ok(Expr::Aggregate(AggregateExpr {
+        name: name.to_owned(),
+        args,
+        distinct: false,
+        filter,
+        star: false,
+        within_group,
+        result_type,
+    }))
+}
+
+/// Builds the error for an ordered-set aggregate written without `WITHIN
+/// GROUP`.
+fn ordered_set_missing_within_group(
+    call: &sql::FunctionCall,
+    name: &str,
+    ctx: &Ctx<'_>,
+) -> Result<Expr, PlannerError> {
+    let position = position(call.span);
+    if call.args.len() > 1 {
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::WrongObjectType,
+            message: format!(
+                "WITHIN GROUP is required for ordered-set aggregate {name}"
+            ),
+            position,
+        });
+    }
+    let mut types = Vec::new();
+    for arg in &call.args {
+        let FunctionArg::Expr(expr) = arg;
+        let analyzed = analyze_expr(expr, ctx, false)?;
+        types.push(type_name(analyzed.expr_type()));
+    }
+    Err(PlannerError::Message {
+        sqlstate: SqlState::UndefinedFunction,
+        message: format!("function {name}({}) does not exist", types.join(", ")),
+        position,
+    })
+}
+
 /// Resolves and analyzes a window function call (`name(...) OVER ...`).
 fn analyze_window_function(
     call: &sql::FunctionCall,
@@ -2654,20 +2982,28 @@ fn analyze_window_function(
 ) -> Result<Expr, PlannerError> {
     let position = position(call.span);
     if !ctx.allow_windows {
-        return Err(PlannerError::Window {
-            message: "window functions are not allowed here".to_owned(),
+        return Err(ctx.window_not_allowed(position));
+    }
+    if !call.within_group.is_empty() {
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::FeatureNotSupported,
+            message: format!(
+                "OVER is not supported for ordered-set aggregate {}",
+                function_basename(&call.name)
+            ),
             position,
         });
     }
     let name = function_basename(&call.name);
     let no_window = ctx.without_windows();
+    let definitions = no_window.in_clause(Clause::WindowDefinition);
     let (partition_by, order_by_items, frame_clause) = resolve_window_spec(ctx, window_ref)?;
     let partition_by = partition_by
         .iter()
-        .map(|expr| analyze_expr(expr, &no_window, false))
+        .map(|expr| analyze_expr(expr, &definitions, true))
         .collect::<Result<Vec<_>, _>>()?;
-    let order_by = analyze_order_by(&order_by_items, &no_window, &[], false)?;
-    let frame = analyze_window_frame(frame_clause.as_ref(), !order_by.is_empty(), &no_window)?;
+    let order_by = analyze_order_by(&order_by_items, &definitions, &[], false)?;
+    let frame = analyze_window_frame(frame_clause.as_ref(), &order_by, &definitions)?;
 
     if call.filter.is_some() {
         return Err(PlannerError::Unsupported {
@@ -2681,10 +3017,11 @@ fn analyze_window_function(
             position,
         });
     }
+    let arguments = no_window.in_clause(Clause::WindowArg);
     let mut args = Vec::new();
     for arg in &call.args {
         match arg {
-            FunctionArg::Expr(expr) => args.push(analyze_expr(expr, &no_window, true)?),
+            FunctionArg::Expr(expr) => args.push(analyze_expr(expr, &arguments, true)?),
         }
     }
     let result_type =
@@ -2774,11 +3111,11 @@ fn merge_window_spec(
 
 fn analyze_window_frame(
     frame: Option<&sql::WindowFrame>,
-    has_order_by: bool,
+    order_by: &[SortGroupClause],
     ctx: &Ctx<'_>,
 ) -> Result<WindowFrame, PlannerError> {
     let Some(frame) = frame else {
-        return Ok(WindowFrame::default_for(has_order_by));
+        return Ok(WindowFrame::default_for(!order_by.is_empty()));
     };
     let mode = match frame.mode {
         sql::FrameMode::Rows => WindowFrameMode::Rows,
@@ -2790,14 +3127,73 @@ fn analyze_window_frame(
         Some(bound) => analyze_frame_bound(bound, ctx)?,
         None => WindowFrameBound::CurrentRow,
     };
-    if matches!(start, WindowFrameBound::UnboundedFollowing)
-        || matches!(end, WindowFrameBound::UnboundedPreceding)
+    let position = position(frame.span);
+    if matches!(start, WindowFrameBound::UnboundedFollowing) {
+        return Err(PlannerError::Window {
+            message: "frame start cannot be UNBOUNDED FOLLOWING".to_owned(),
+            position,
+        });
+    }
+    if matches!(end, WindowFrameBound::UnboundedPreceding) {
+        return Err(PlannerError::Window {
+            message: "frame end cannot be UNBOUNDED PRECEDING".to_owned(),
+            position,
+        });
+    }
+    if matches!(start, WindowFrameBound::Following(_))
+        && matches!(
+            end,
+            WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(_)
+        )
     {
         return Err(PlannerError::Window {
-            message: "frame start cannot be UNBOUNDED FOLLOWING and frame end cannot be UNBOUNDED PRECEDING"
-                .to_owned(),
-            position: position(frame.span),
+            message: "frame starting from following row cannot have preceding rows".to_owned(),
+            position,
         });
+    }
+    if matches!(start, WindowFrameBound::CurrentRow)
+        && matches!(end, WindowFrameBound::Preceding(_))
+    {
+        return Err(PlannerError::Window {
+            message: "frame starting from current row cannot have preceding rows".to_owned(),
+            position,
+        });
+    }
+    for bound in [&start, &end] {
+        if let Some(expr) = bound.expression() {
+            let mut vars = Vec::new();
+            expr.collect_vars(&mut vars);
+            if !vars.is_empty() {
+                return Err(PlannerError::Message {
+                    sqlstate: SqlState::InvalidColumnReference,
+                    message: format!("argument of {} must not contain variables", mode.as_str()),
+                    position,
+                });
+            }
+        }
+    }
+    if mode == WindowFrameMode::Groups && order_by.is_empty() {
+        return Err(PlannerError::Window {
+            message: "GROUPS mode requires an ORDER BY clause".to_owned(),
+            position,
+        });
+    }
+    let has_offset = matches!(
+        start,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    ) || matches!(
+        end,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    );
+    if mode == WindowFrameMode::Range && has_offset {
+        if order_by.len() != 1 {
+            return Err(PlannerError::Window {
+                message: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+                    .to_owned(),
+                position,
+            });
+        }
+        validate_range_offset(order_by[0].expr.expr_type(), &start, &end, position)?;
     }
     let exclusion = match frame.exclusion.unwrap_or(sql::FrameExclusion::NoOthers) {
         sql::FrameExclusion::NoOthers => WindowFrameExclusion::NoOthers,
@@ -2813,6 +3209,78 @@ fn analyze_window_frame(
     })
 }
 
+/// Checks that a `RANGE` frame's ordering column and offset types have a
+/// PostgreSQL `in_range` support function.
+fn validate_range_offset(
+    order_type: u32,
+    start: &WindowFrameBound,
+    end: &WindowFrameBound,
+    position: Option<usize>,
+) -> Result<(), PlannerError> {
+    use rusty_types::oid::{
+        OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL,
+        OID_NUMERIC, OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    };
+    let order_supported = matches!(
+        order_type,
+        OID_INT2
+            | OID_INT4
+            | OID_INT8
+            | OID_NUMERIC
+            | OID_FLOAT4
+            | OID_FLOAT8
+            | OID_DATE
+            | OID_TIMESTAMP
+            | OID_TIMESTAMPTZ
+            | OID_INTERVAL
+            | OID_UNKNOWN
+    );
+    if !order_supported {
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::FeatureNotSupported,
+            message: format!(
+                "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
+                type_name(order_type)
+            ),
+            position,
+        });
+    }
+    let offset_types: Vec<u32> = [start, end]
+        .into_iter()
+        .filter_map(|bound| match bound {
+            WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
+                Some(expr.expr_type())
+            }
+            _ => None,
+        })
+        .collect();
+    for offset_type in offset_types {
+        let offset_supported = match order_type {
+            OID_INT2 | OID_INT4 | OID_INT8 => crate::types::is_integer(offset_type),
+            OID_NUMERIC => {
+                crate::types::is_integer(offset_type) || offset_type == OID_NUMERIC
+            }
+            OID_FLOAT4 | OID_FLOAT8 => crate::types::is_numeric(offset_type),
+            OID_DATE => offset_type == OID_INT2 || offset_type == OID_INT4 || offset_type == OID_INT8,
+            OID_TIMESTAMP | OID_TIMESTAMPTZ => offset_type == OID_INTERVAL,
+            OID_INTERVAL => offset_type == OID_INTERVAL,
+            _ => true,
+        };
+        if !offset_supported && offset_type != OID_UNKNOWN {
+            return Err(PlannerError::Message {
+                sqlstate: SqlState::FeatureNotSupported,
+                message: format!(
+                    "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {}",
+                    type_name(order_type),
+                    type_name(offset_type)
+                ),
+                position,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn analyze_frame_bound(
     bound: &sql::FrameBound,
     ctx: &Ctx<'_>,
@@ -2820,11 +3288,11 @@ fn analyze_frame_bound(
     match bound {
         sql::FrameBound::UnboundedPreceding => Ok(WindowFrameBound::UnboundedPreceding),
         sql::FrameBound::Preceding(expr) => Ok(WindowFrameBound::Preceding(Box::new(
-            analyze_expr(expr, ctx, false)?,
+            analyze_expr(expr, ctx, true)?,
         ))),
         sql::FrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
         sql::FrameBound::Following(expr) => Ok(WindowFrameBound::Following(Box::new(
-            analyze_expr(expr, ctx, false)?,
+            analyze_expr(expr, ctx, true)?,
         ))),
         sql::FrameBound::UnboundedFollowing => Ok(WindowFrameBound::UnboundedFollowing),
     }
@@ -2991,11 +3459,8 @@ fn analyze_select_levels(
         SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, &visible)?,
         SelectBody::Nested(inner) => analyze_select_levels(catalog, inner, outer, &visible)?,
         SelectBody::SetOp(op) => analyze_set_operation(catalog, op, outer, &visible)?,
-        SelectBody::Values { span, .. } => {
-            return Err(PlannerError::Unsupported {
-                feature: "VALUES queries".to_owned(),
-                position: position(*span),
-            });
+        SelectBody::Values { rows, span } => {
+            analyze_values(catalog, rows, *span, outer, &visible)?
         }
     };
     apply_select_tail(catalog, stmt, &mut query, outer, &visible)?;
@@ -3016,23 +3481,26 @@ fn analyze_simple_query(
     let mut ctx = Ctx::new(catalog, &rtable, outer);
     ctx.windows = simple.window.clone();
     ctx.ctes = ctes.to_vec();
-    let no_window = ctx.without_windows();
 
-    let target_list = analyze_target_list(&simple.targets, &ctx, true)?;
+    let target_list = analyze_target_list(&simple.targets, &ctx, Some(&jointree), true)?;
 
     let where_clause = match &simple.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &no_window, false)?;
+            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let (group_by, grouping_sets) = analyze_group_by(&simple.group_by, &no_window, &target_list)?;
+    let group_ctx = ctx.in_clause(Clause::GroupBy).without_windows();
+    let (group_by, grouping_sets) =
+        analyze_group_by(&simple.group_by, &group_ctx, &target_list)?;
 
     let having = match &simple.having {
         Some(having) => {
-            let analyzed = analyze_expr(having, &no_window, true)?;
+            let having_ctx = ctx.in_clause(Clause::Having).without_windows();
+            let analyzed = analyze_expr(having, &having_ctx, true)?;
             Some(analyze_boolean(analyzed, having.span, "HAVING")?)
         }
         None => None,
@@ -3045,10 +3513,11 @@ fn analyze_simple_query(
         None => false,
         Some(distinct) => {
             if let Some(exprs) = &distinct.on {
+                let distinct_ctx = ctx.in_clause(Clause::DistinctOn);
                 for expr in exprs {
                     distinct_on.push(analyze_distinct_on_expression(
                         expr,
-                        &no_window,
+                        &distinct_ctx,
                         &target_list,
                     )?);
                 }
@@ -3073,6 +3542,7 @@ fn analyze_simple_query(
         distinct,
         distinct_on,
         set_op: None,
+        values: None,
         ctes: Vec::new(),
     })
 }
@@ -3091,7 +3561,8 @@ fn apply_select_tail(
     let sort_clause = if query.set_op.is_some() {
         analyze_setop_order_by(catalog, outer, &stmt.order_by, &query.target_list)?
     } else {
-        analyze_order_by(&stmt.order_by, &ctx, &query.target_list, true)?
+        let order_ctx = ctx.in_clause(Clause::OrderBy);
+        analyze_order_by(&stmt.order_by, &order_ctx, &query.target_list, true)?
     };
     let sort_has_aggregate = sort_clause
         .iter()
@@ -3195,6 +3666,7 @@ fn analyze_setop_order_by(
         cte: None,
     }];
     let ctx = Ctx::new(catalog, &rtable, outer);
+    let ctx = ctx.in_clause(Clause::OrderBy);
     let sort_clause = analyze_order_by(items, &ctx, target_list, true)?;
     for (clause, item) in sort_clause.iter().zip(items) {
         if !target_list.iter().any(|entry| entry.expr == clause.expr) {
@@ -3215,7 +3687,7 @@ fn analyze_set_operation(
     outer: &[&[RangeTblEntry]],
     ctes: &[crate::query::CteQuery],
 ) -> Result<SelectQuery, PlannerError> {
-    let left = analyze_select_body(catalog, &operation.left, outer, ctes)?;
+    let mut left = analyze_select_body(catalog, &operation.left, outer, ctes)?;
     let mut right = analyze_select_body(catalog, &operation.right, outer, ctes)?;
     if left.target_list.len() != right.target_list.len() {
         return Err(PlannerError::Syntax {
@@ -3227,6 +3699,7 @@ fn analyze_set_operation(
         });
     }
     let mut target_list = left.target_list.clone();
+    let mut common_types = Vec::with_capacity(target_list.len());
     for (left_entry, right_entry) in target_list.iter_mut().zip(right.target_list.iter_mut()) {
         let common =
             common_type(left_entry.type_oid(), right_entry.type_oid()).ok_or_else(|| {
@@ -3249,13 +3722,22 @@ fn analyze_set_operation(
         };
         left_entry.expr = coerce_to(left_entry.expr.clone(), common, None)?;
         right_entry.expr = coerce_to(right_entry.expr.clone(), common, None)?;
+        common_types.push(common);
+    }
+    for (query, types) in [(&mut left, &common_types), (&mut right, &common_types)] {
+        if let Some(rows) = &mut query.values {
+            for row in rows {
+                for (expr, common) in row.iter_mut().zip(types.iter()) {
+                    *expr = coerce_to(expr.clone(), *common, None)?;
+                }
+            }
+        }
     }
     let op = match operation.op {
         sql::SetOperator::Union => crate::query::SetOperationKind::Union,
         sql::SetOperator::Intersect => crate::query::SetOperationKind::Intersect,
         sql::SetOperator::Except => crate::query::SetOperationKind::Except,
     };
-    let mut left = left;
     left.target_list = target_list.clone();
     Ok(SelectQuery {
         rtable: Vec::new(),
@@ -3277,6 +3759,7 @@ fn analyze_set_operation(
             right: Box::new(right),
             target_list,
         })),
+        values: None,
         ctes: Vec::new(),
     })
 }
@@ -3291,11 +3774,114 @@ fn analyze_select_body(
         sql::SelectBody::Simple(simple) => analyze_simple_query(catalog, simple, outer, ctes),
         sql::SelectBody::Nested(stmt) => analyze_select_levels(catalog, stmt, outer, ctes),
         sql::SelectBody::SetOp(operation) => analyze_set_operation(catalog, operation, outer, ctes),
-        sql::SelectBody::Values { span, .. } => Err(PlannerError::Unsupported {
-            feature: "VALUES queries".to_owned(),
-            position: position(*span),
-        }),
+        sql::SelectBody::Values { rows, span } => {
+            analyze_values(catalog, rows, *span, outer, ctes)
+        }
     }
+}
+
+/// Analyzes a `VALUES (...), (...)` query body.
+fn analyze_values(
+    catalog: &Catalog,
+    rows: &[Vec<SqlExpr>],
+    span: Span,
+    outer: &[&[RangeTblEntry]],
+    ctes: &[crate::query::CteQuery],
+) -> Result<SelectQuery, PlannerError> {
+    if rows.is_empty() {
+        return Err(PlannerError::Syntax {
+            message: "VALUES lists must not be empty".to_owned(),
+            position: position(span),
+        });
+    }
+    let width = rows[0].len();
+    for row in &rows[1..] {
+        if row.len() != width {
+            return Err(PlannerError::Syntax {
+                message: "VALUES lists must all be the same length".to_owned(),
+                position: row
+                    .first()
+                    .map_or_else(|| position(span), |expr| position(expr.span)),
+            });
+        }
+    }
+    let mut ctx = Ctx::new(catalog, &[], outer);
+    ctx.ctes = ctes.to_vec();
+    ctx.clause = Clause::Values;
+    ctx.allow_windows = false;
+    let mut analyzed_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut analyzed = Vec::with_capacity(row.len());
+        for expr in row {
+            analyzed.push(analyze_expr(expr, &ctx, false)?);
+        }
+        analyzed_rows.push(analyzed);
+    }
+    let mut common_types = vec![OID_UNKNOWN; width];
+    for row in &analyzed_rows {
+        for (index, expr) in row.iter().enumerate() {
+            let common = common_type(common_types[index], expr.expr_type()).ok_or_else(|| {
+                PlannerError::TypeMismatch {
+                    message: format!(
+                        "VALUES types {} and {} cannot be matched",
+                        type_name(common_types[index]),
+                        type_name(expr.expr_type())
+                    ),
+                    position: position(span),
+                }
+            })?;
+            common_types[index] = common;
+        }
+    }
+    for common in &mut common_types {
+        if *common == OID_UNKNOWN {
+            *common = OID_TEXT;
+        }
+    }
+    let mut coerced_rows = Vec::with_capacity(analyzed_rows.len());
+    for row in analyzed_rows {
+        let mut coerced = Vec::with_capacity(width);
+        for (expr, common) in row.into_iter().zip(&common_types) {
+            coerced.push(coerce_to(expr, *common, position(span))?);
+        }
+        coerced_rows.push(coerced);
+    }
+    let target_list = common_types
+        .iter()
+        .enumerate()
+        .map(|(index, type_oid)| {
+            let name = format!("column{}", index + 1);
+            TargetEntry {
+                resno: index + 1,
+                name: name.clone(),
+                expr: Expr::Var(Var {
+                    varno: 1,
+                    varattno: i16::try_from(index + 1).unwrap_or(i16::MAX),
+                    relation: String::new(),
+                    name,
+                    var_type: *type_oid,
+                    varlevelsup: 0,
+                }),
+            }
+        })
+        .collect();
+    Ok(SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        values: Some(coerced_rows),
+        ctes: Vec::new(),
+    })
 }
 
 /// Analyzes a `WITH` clause into CTE entries.
@@ -3429,8 +4015,18 @@ fn cte_columns(
 /// referenced more than once is materialized).
 fn finalize_ctes(mut ctes: Vec<crate::query::CteQuery>, query: &mut SelectQuery) {
     let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    count_cte_references(&query.rtable, &mut counts);
-    for cte in &mut ctes {
+    count_cte_references_in_query(query, &mut counts);
+    finalize_ctes_list(&mut ctes, &counts);
+    apply_cte_materialization_in_query(query, &ctes);
+    query.ctes = ctes;
+}
+
+/// Applies the reference counts to a CTE list.
+fn finalize_ctes_list(
+    ctes: &mut [crate::query::CteQuery],
+    counts: &std::collections::BTreeMap<usize, usize>,
+) {
+    for cte in ctes {
         let references = counts.get(&cte.index).copied().unwrap_or(0);
         cte.references = references;
         cte.materialized = if cte.recursive {
@@ -3439,11 +4035,9 @@ fn finalize_ctes(mut ctes: Vec<crate::query::CteQuery>, query: &mut SelectQuery)
             cte.explicit.unwrap_or(references > 1)
         };
     }
-    apply_cte_materialization(&mut query.rtable, &ctes);
-    query.ctes = ctes;
 }
 
-fn count_cte_references(
+fn count_cte_references_in_rtable(
     rtable: &[RangeTblEntry],
     counts: &mut std::collections::BTreeMap<usize, usize>,
 ) {
@@ -3452,8 +4046,83 @@ fn count_cte_references(
             *counts.entry(cte.index).or_default() += 1;
         }
         if let Some(subquery) = &rte.subquery {
-            count_cte_references(&subquery.rtable, counts);
+            count_cte_references_in_query(subquery, counts);
         }
+    }
+}
+
+fn count_cte_references_in_expr(
+    expr: &Expr,
+    counts: &mut std::collections::BTreeMap<usize, usize>,
+) {
+    let mut subqueries = Vec::new();
+    expr.collect_subqueries(&mut subqueries);
+    for (subquery, _) in subqueries {
+        count_cte_references_in_query(subquery, counts);
+    }
+}
+
+fn count_cte_references_in_query(
+    query: &SelectQuery,
+    counts: &mut std::collections::BTreeMap<usize, usize>,
+) {
+    count_cte_references_in_rtable(&query.rtable, counts);
+    for entry in &query.target_list {
+        count_cte_references_in_expr(&entry.expr, counts);
+    }
+    if let Some(where_clause) = &query.where_clause {
+        count_cte_references_in_expr(where_clause, counts);
+    }
+    for expr in &query.group_by {
+        count_cte_references_in_expr(expr, counts);
+    }
+    if let Some(having) = &query.having {
+        count_cte_references_in_expr(having, counts);
+    }
+    for clause in &query.sort_clause {
+        count_cte_references_in_expr(&clause.expr, counts);
+    }
+    for expr in &query.distinct_on {
+        count_cte_references_in_expr(expr, counts);
+    }
+    if let Some(rows) = &query.values {
+        for row in rows {
+            for expr in row {
+                count_cte_references_in_expr(expr, counts);
+            }
+        }
+    }
+    if let Some(set_op) = &query.set_op {
+        count_cte_references_in_query(&set_op.left, counts);
+        count_cte_references_in_query(&set_op.right, counts);
+    }
+}
+
+fn count_cte_references_in_merge(
+    query: &MergeQuery,
+    counts: &mut std::collections::BTreeMap<usize, usize>,
+) {
+    count_cte_references_in_expr(&query.on, counts);
+    for when in &query.whens {
+        if let Some(condition) = &when.condition {
+            count_cte_references_in_expr(condition, counts);
+        }
+        match &when.action {
+            MergeActionPlan::Update(assignments) => {
+                for assignment in assignments {
+                    count_cte_references_in_expr(&assignment.value, counts);
+                }
+            }
+            MergeActionPlan::Insert { values, .. } => {
+                for value in values {
+                    count_cte_references_in_expr(value, counts);
+                }
+            }
+            MergeActionPlan::Delete | MergeActionPlan::DoNothing => {}
+        }
+    }
+    for entry in &query.returning {
+        count_cte_references_in_expr(&entry.expr, counts);
     }
 }
 
@@ -3466,8 +4135,16 @@ fn apply_cte_materialization(rtable: &mut [RangeTblEntry], ctes: &[crate::query:
             }
         }
         if let Some(subquery) = &mut rte.subquery {
-            apply_cte_materialization(&mut subquery.rtable, ctes);
+            apply_cte_materialization_in_query(subquery, ctes);
         }
+    }
+}
+
+fn apply_cte_materialization_in_query(query: &mut SelectQuery, ctes: &[crate::query::CteQuery]) {
+    apply_cte_materialization(&mut query.rtable, ctes);
+    if let Some(set_op) = &mut query.set_op {
+        apply_cte_materialization_in_query(&mut set_op.left, ctes);
+        apply_cte_materialization_in_query(&mut set_op.right, ctes);
     }
 }
 
@@ -3482,13 +4159,14 @@ fn set_operation_name(op: sql::SetOperator) -> &'static str {
 fn analyze_target_list(
     items: &[SelectItem],
     ctx: &Ctx<'_>,
+    jointree: Option<&JoinTree>,
     allow_aggregates: bool,
 ) -> Result<Vec<TargetEntry>, PlannerError> {
     let mut entries = Vec::new();
     for item in items {
         match &item.kind {
             SelectItemKind::Wildcard { qualifier } => {
-                expand_star(qualifier, ctx.rtable(), &mut entries)?;
+                expand_star(qualifier, ctx.rtable(), jointree, &mut entries)?;
             }
             SelectItemKind::Expr(expr) => {
                 let analyzed = analyze_expr(expr, ctx, allow_aggregates)?;
@@ -3510,9 +4188,62 @@ fn analyze_target_list(
     Ok(entries)
 }
 
+/// One column selected by a star expansion, in output order.
+struct StarColumn<'a> {
+    rte_index: usize,
+    column: &'a ResolvedColumn,
+}
+
+/// Computes the unqualified `*` column order of a join tree.
+///
+/// PostgreSQL puts the columns merged by each `JOIN ... USING` first, in the
+/// order they are listed in the `USING` clause, then the remaining columns of
+/// the left input and then of the right input. Recursing over the join tree
+/// produces that order for nested joins as well; columns hidden by a `USING`
+/// clause are already omitted from their leaf.
+fn star_columns<'a>(tree: &JoinTree, rtable: &'a [RangeTblEntry]) -> Vec<StarColumn<'a>> {
+    match tree {
+        JoinTree::Empty => Vec::new(),
+        JoinTree::RangeTblRef(index) => rtable
+            .iter()
+            .find(|rte| rte.rte_index == *index)
+            .map(|rte| {
+                rte.columns
+                    .iter()
+                    .filter(|column| !column.hidden_from_star)
+                    .map(|column| StarColumn {
+                        rte_index: *index,
+                        column,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        JoinTree::Join(node) => {
+            let mut left = star_columns(&node.left, rtable);
+            let mut right = star_columns(&node.right, rtable);
+            let mut merged = Vec::new();
+            for name in &node.using_columns {
+                if let Some(index) = left.iter().position(|star| star.column.name == *name) {
+                    merged.push(left.remove(index));
+                    if let Some(index) = right.iter().position(|star| star.column.name == *name) {
+                        right.remove(index);
+                    }
+                } else if let Some(index) = right.iter().position(|star| star.column.name == *name)
+                {
+                    merged.push(right.remove(index));
+                }
+            }
+            merged.extend(left);
+            merged.extend(right);
+            merged
+        }
+    }
+}
+
 fn expand_star(
     qualifier: &Option<ObjectName>,
     rtable: &[RangeTblEntry],
+    jointree: Option<&JoinTree>,
     entries: &mut Vec<TargetEntry>,
 ) -> Result<(), PlannerError> {
     if rtable.is_empty() {
@@ -3520,6 +4251,41 @@ fn expand_star(
             message: "SELECT * with no tables specified is not valid".to_owned(),
             position: None,
         });
+    }
+    if qualifier.is_none() {
+        let ordered: Vec<StarColumn<'_>> = match jointree {
+            Some(tree) if !matches!(tree, JoinTree::Empty) => star_columns(tree, rtable),
+            _ => rtable
+                .iter()
+                .flat_map(|rte| {
+                    rte.columns
+                        .iter()
+                        .filter(|column| !column.hidden_from_star)
+                        .map(|column| StarColumn {
+                            rte_index: rte.rte_index,
+                            column,
+                        })
+                })
+                .collect(),
+        };
+        for star in ordered {
+            let Some(rte) = rtable.iter().find(|rte| rte.rte_index == star.rte_index) else {
+                continue;
+            };
+            entries.push(TargetEntry {
+                resno: 0,
+                name: star.column.name.clone(),
+                expr: Expr::Var(Var {
+                    varno: rte.rte_index,
+                    relation: rte.alias.clone(),
+                    varattno: star.column.attnum,
+                    name: star.column.name.clone(),
+                    var_type: star.column.type_oid,
+                    varlevelsup: 0,
+                }),
+            });
+        }
+        return Ok(());
     }
     let selected: Vec<&RangeTblEntry> = match qualifier {
         None => rtable.iter().collect(),
@@ -3564,7 +4330,9 @@ fn expand_star(
     };
     for rte in selected {
         for column in &rte.columns {
-            if column.hidden_from_star {
+            // A qualified star includes columns hidden by an earlier USING
+            // clause, but never the synthetic inheritance `tableoid` column.
+            if column.hidden_from_star && column.name == "tableoid" {
                 continue;
             }
             entries.push(TargetEntry {
@@ -3585,13 +4353,7 @@ fn expand_star(
 }
 
 fn output_name(expr: &Expr) -> String {
-    match expr {
-        Expr::Var(var) => var.name.clone(),
-        Expr::Func { name, .. } => name.clone(),
-        Expr::Aggregate(aggregate) => aggregate.name.clone(),
-        Expr::Cast { expr, .. } => output_name(expr),
-        _ => "?column?".to_owned(),
-    }
+    expression_output_name(expr)
 }
 
 fn analyze_group_by(
@@ -3763,7 +4525,7 @@ fn analyze_distinct_on_expression(
             message: "non-integer constant in DISTINCT ON".to_owned(),
             position: position(item.span),
         }),
-        Ordinal::Other => match analyze_expr(item, ctx, false) {
+        Ordinal::Other => match analyze_expr(item, ctx, true) {
             Ok(expr) => Ok(expr),
             Err(error @ PlannerError::UndefinedColumn { .. }) => {
                 match output_alias(item, target_list) {
@@ -3822,33 +4584,6 @@ fn analyze_group_expression(
         });
     }
     Ok(analyzed)
-}
-
-/// Returns `true` when a query's own expressions reference an enclosing
-/// query. Used to reject correlated `LATERAL` subqueries; non-`LATERAL` `FROM`
-/// subqueries may still reference an enclosing query and carry the references
-/// as subplan parameters.
-fn query_has_outer_refs(query: &SelectQuery) -> bool {
-    let mut vars = Vec::new();
-    for entry in &query.target_list {
-        entry.expr.collect_vars(&mut vars);
-    }
-    if let Some(where_clause) = &query.where_clause {
-        where_clause.collect_vars(&mut vars);
-    }
-    for expr in &query.group_by {
-        expr.collect_vars(&mut vars);
-    }
-    if let Some(having) = &query.having {
-        having.collect_vars(&mut vars);
-    }
-    for clause in &query.sort_clause {
-        clause.expr.collect_vars(&mut vars);
-    }
-    for expr in &query.distinct_on {
-        expr.collect_vars(&mut vars);
-    }
-    vars.iter().any(|var| var.varlevelsup > 0)
 }
 
 /// How a bare name in `ORDER BY` / `GROUP BY` resolves against the output
@@ -4185,6 +4920,7 @@ fn creation_namespace(catalog: &Catalog, name: &ObjectName) -> Result<(Oid, Stri
 }
 
 fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery, PlannerError> {
+    let local_ctes = analyze_with_clause(catalog, stmt.with.as_ref(), &[], &[])?;
     let relation = resolve_relation(catalog, &stmt.target)?;
     let mut target = base_rte(catalog, relation, 1)?;
     if let Some(alias) = &stmt.target_alias {
@@ -4192,9 +4928,12 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let source_tree = analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &[])?;
-    let ctx = Ctx::new(catalog, &rtable, &[]);
-    let on = analyze_expr(&stmt.on, &ctx, false)?;
+    let source_tree =
+        analyze_from_relation(catalog, &stmt.source, &mut rtable, &[], &local_ctes)?;
+    let mut ctx = Ctx::new(catalog, &rtable, &[]);
+    ctx.ctes = local_ctes.clone();
+    let on_ctx = ctx.in_clause(Clause::JoinOn).without_windows();
+    let on = analyze_expr(&stmt.on, &on_ctx, false)?;
     let on = analyze_boolean(on, stmt.on.span, "MERGE/ON")?;
     let jointree = JoinTree::Join(Box::new(JoinNode {
         join_type: JoinType::Left,
@@ -4205,16 +4944,57 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     }));
 
     let mut whens = Vec::with_capacity(stmt.whens.len());
+    let mut matched_unconditional = false;
+    let mut not_matched_unconditional = false;
     for when in &stmt.whens {
+        if (when.matched && matched_unconditional)
+            || (!when.matched && not_matched_unconditional)
+        {
+            return Err(PlannerError::Syntax {
+                message: "unreachable WHEN clause specified after unconditional WHEN clause"
+                    .to_owned(),
+                position: position(when.span),
+            });
+        }
+        match (&when.action, when.matched) {
+            (sql::MergeAction::Insert { .. }, true) => {
+                return Err(PlannerError::Syntax {
+                    message: "syntax error at or near \"INSERT\"".to_owned(),
+                    position: position(when.span),
+                });
+            }
+            (sql::MergeAction::Update { .. }, false) => {
+                return Err(PlannerError::Syntax {
+                    message: "syntax error at or near \"UPDATE\"".to_owned(),
+                    position: position(when.span),
+                });
+            }
+            (sql::MergeAction::Delete, false) => {
+                return Err(PlannerError::Syntax {
+                    message: "syntax error at or near \"DELETE\"".to_owned(),
+                    position: position(when.span),
+                });
+            }
+            _ => {}
+        }
         let condition = match &when.condition {
             Some(condition) => {
-                let analyzed = analyze_expr(condition, &ctx, false)?;
+                let when_ctx = ctx.in_clause(Clause::MergeWhen).without_windows();
+                let analyzed = analyze_expr(condition, &when_ctx, false)?;
                 Some(analyze_boolean(analyzed, condition.span, "MERGE/WHEN")?)
             }
             None => None,
         };
+        if when.condition.is_none() {
+            if when.matched {
+                matched_unconditional = true;
+            } else {
+                not_matched_unconditional = true;
+            }
+        }
         let action = match &when.action {
             sql::MergeAction::Update { assignments } => {
+                let update_ctx = ctx.in_clause(Clause::Update).without_windows();
                 let mut resolved = Vec::with_capacity(assignments.len());
                 for assignment in assignments {
                     let column = resolve_target_column(&target_column, &assignment.target)?;
@@ -4230,7 +5010,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
                             position: position(assignment.target[0].span),
                         });
                     }
-                    let value = analyze_expr(&assignment.value, &ctx, false)?;
+                    let value = analyze_expr(&assignment.value, &update_ctx, false)?;
                     let value = if matches!(value, Expr::Default) {
                         value
                     } else {
@@ -4245,6 +5025,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
             sql::MergeAction::Insert {
                 columns, values, ..
             } => {
+                let values_ctx = ctx.in_clause(Clause::Values).without_windows();
                 let target_columns: Vec<ResolvedColumn> = if columns.is_empty() {
                     target_column.columns.clone()
                 } else {
@@ -4269,7 +5050,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
                 }
                 let mut analyzed_values = Vec::with_capacity(values.len());
                 for (value, column) in values.iter().zip(&target_columns) {
-                    let analyzed = analyze_expr(value, &ctx, false)?;
+                    let analyzed = analyze_expr(value, &values_ctx, false)?;
                     let analyzed = if matches!(analyzed, Expr::Default) {
                         analyzed
                     } else {
@@ -4290,19 +5071,29 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
         });
     }
 
-    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
+    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
-    Ok(MergeQuery {
+    let mut query = MergeQuery {
         target: rtable[0].clone(),
         rtable,
         jointree,
         on,
         whens,
         returning,
-    })
+        ctes: local_ctes,
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    count_cte_references_in_rtable(&query.rtable, &mut counts);
+    count_cte_references_in_merge(&query, &mut counts);
+    finalize_ctes_list(&mut query.ctes, &counts);
+    let ctes = query.ctes.clone();
+    apply_cte_materialization(&mut query.rtable, &ctes);
+    Ok(query)
 }
 
 fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQuery, PlannerError> {
+    let local_ctes = analyze_with_clause(catalog, stmt.with.as_ref(), &[], &[])?;
     let relation = resolve_relation(catalog, &stmt.table)?;
     let rte = base_rte(catalog, relation, 1)?;
 
@@ -4359,7 +5150,10 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
                         position: position(stmt.columns[row.len()].span),
                     });
                 }
-                let ctx = Ctx::empty(catalog);
+                let mut ctx = Ctx::empty(catalog);
+                ctx.ctes = local_ctes.clone();
+                ctx.clause = Clause::Values;
+                ctx.allow_windows = false;
                 let mut analyzed_row = Vec::with_capacity(columns.len());
                 for (expr, column) in row.iter().zip(&columns) {
                     let analyzed = analyze_expr(expr, &ctx, false)?;
@@ -4379,7 +5173,7 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
             InsertSource::Values(analyzed_rows)
         }
         SqlInsertSource::Select(select) => {
-            let mut analyzed = analyze_select(catalog, select)?;
+            let mut analyzed = analyze_select_levels(catalog, select, &[], &local_ctes)?;
             let count = analyzed.target_list.len();
             if count > columns.len() {
                 return Err(PlannerError::Syntax {
@@ -4413,15 +5207,39 @@ fn analyze_insert(catalog: &Catalog, stmt: &sql::InsertStmt) -> Result<InsertQue
         });
     }
 
-    let returning_ctx = Ctx::new(catalog, std::slice::from_ref(&rte), &[]);
-    let returning = analyze_target_list(&stmt.returning, &returning_ctx, false)?;
+    let mut returning_ctx = Ctx::new(catalog, std::slice::from_ref(&rte), &[]);
+    returning_ctx.ctes = local_ctes.clone();
+    returning_ctx.clause = Clause::Returning;
+    returning_ctx.allow_windows = false;
+    let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
-    Ok(InsertQuery {
+    let mut query = InsertQuery {
         relation: rte,
         columns,
         source,
         returning,
-    })
+        ctes: local_ctes,
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    match &query.source {
+        InsertSource::Values(rows) => {
+            for row in rows {
+                for expr in row {
+                    count_cte_references_in_expr(expr, &mut counts);
+                }
+            }
+        }
+        InsertSource::Select(select) => count_cte_references_in_query(select, &mut counts),
+    }
+    for entry in &query.returning {
+        count_cte_references_in_expr(&entry.expr, &mut counts);
+    }
+    finalize_ctes_list(&mut query.ctes, &counts);
+    let ctes = query.ctes.clone();
+    if let InsertSource::Select(select) = &mut query.source {
+        apply_cte_materialization_in_query(select, &ctes);
+    }
+    Ok(query)
 }
 
 /// Replaces `DEFAULT` expressions in an `INSERT` row with the target
@@ -4502,6 +5320,7 @@ fn select_target_position(select: &SelectStmt, index: usize) -> Option<usize> {
 }
 
 fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQuery, PlannerError> {
+    let local_ctes = analyze_with_clause(catalog, stmt.with.as_ref(), &[], &[])?;
     let relation = resolve_relation(catalog, &stmt.table)?;
     let mut target = base_rte(catalog, relation, 1)?;
     if let Some(alias) = &stmt.alias {
@@ -4509,7 +5328,8 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
     }
     let target_column = target.clone();
     let mut rtable = vec![target];
-    let from_tree = analyze_from_items(catalog, &stmt.from, &mut rtable, &[], &[])?;
+    let from_tree =
+        analyze_from_items(catalog, &stmt.from, &mut rtable, &[], &local_ctes)?;
     let jointree = if matches!(from_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -4522,7 +5342,9 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
         }))
     };
 
-    let ctx = Ctx::new(catalog, &rtable, &[]);
+    let mut ctx = Ctx::new(catalog, &rtable, &[]);
+    ctx.ctes = local_ctes.clone();
+    let update_ctx = ctx.in_clause(Clause::Update).without_windows();
     let mut assignments = Vec::with_capacity(stmt.assignments.len());
     for assignment in &stmt.assignments {
         let column = resolve_target_column(&target_column, &assignment.target)?;
@@ -4535,7 +5357,7 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
                 position: position(assignment.target[0].span),
             });
         }
-        let value = analyze_expr(&assignment.value, &ctx, false)?;
+        let value = analyze_expr(&assignment.value, &update_ctx, false)?;
         let value = if matches!(value, Expr::Default) {
             value
         } else {
@@ -4546,32 +5368,52 @@ fn analyze_update(catalog: &Catalog, stmt: &sql::UpdateStmt) -> Result<UpdateQue
 
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &ctx, false)?;
+            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
+    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
-    Ok(UpdateQuery {
+    let mut query = UpdateQuery {
         relation: rtable[0].clone(),
         rtable,
         jointree,
         assignments,
         where_clause,
         returning,
-    })
+        ctes: local_ctes,
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    count_cte_references_in_rtable(&query.rtable, &mut counts);
+    for assignment in &query.assignments {
+        count_cte_references_in_expr(&assignment.value, &mut counts);
+    }
+    if let Some(where_clause) = &query.where_clause {
+        count_cte_references_in_expr(where_clause, &mut counts);
+    }
+    for entry in &query.returning {
+        count_cte_references_in_expr(&entry.expr, &mut counts);
+    }
+    finalize_ctes_list(&mut query.ctes, &counts);
+    let ctes = query.ctes.clone();
+    apply_cte_materialization(&mut query.rtable, &ctes);
+    Ok(query)
 }
 
 fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQuery, PlannerError> {
+    let local_ctes = analyze_with_clause(catalog, stmt.with.as_ref(), &[], &[])?;
     let relation = resolve_relation(catalog, &stmt.table)?;
     let mut target = base_rte(catalog, relation, 1)?;
     if let Some(alias) = &stmt.alias {
         target.alias = alias.value.clone();
     }
     let mut rtable = vec![target];
-    let using_tree = analyze_from_items(catalog, &stmt.using, &mut rtable, &[], &[])?;
+    let using_tree =
+        analyze_from_items(catalog, &stmt.using, &mut rtable, &[], &local_ctes)?;
     let jointree = if matches!(using_tree, JoinTree::Empty) {
         JoinTree::RangeTblRef(1)
     } else {
@@ -4584,24 +5426,40 @@ fn analyze_delete(catalog: &Catalog, stmt: &sql::DeleteStmt) -> Result<DeleteQue
         }))
     };
 
-    let ctx = Ctx::new(catalog, &rtable, &[]);
+    let mut ctx = Ctx::new(catalog, &rtable, &[]);
+    ctx.ctes = local_ctes.clone();
     let where_clause = match &stmt.selection {
         Some(selection) => {
-            let analyzed = analyze_expr(selection, &ctx, false)?;
+            let where_ctx = ctx.in_clause(Clause::Where).without_windows();
+            let analyzed = analyze_expr(selection, &where_ctx, false)?;
             Some(analyze_boolean(analyzed, selection.span, "WHERE")?)
         }
         None => None,
     };
 
-    let returning = analyze_target_list(&stmt.returning, &ctx, false)?;
+    let returning_ctx = ctx.in_clause(Clause::Returning).without_windows();
+    let returning = analyze_target_list(&stmt.returning, &returning_ctx, None, false)?;
 
-    Ok(DeleteQuery {
+    let mut query = DeleteQuery {
         relation: rtable[0].clone(),
         rtable,
         jointree,
         where_clause,
         returning,
-    })
+        ctes: local_ctes,
+    };
+    let mut counts = std::collections::BTreeMap::new();
+    count_cte_references_in_rtable(&query.rtable, &mut counts);
+    if let Some(where_clause) = &query.where_clause {
+        count_cte_references_in_expr(where_clause, &mut counts);
+    }
+    for entry in &query.returning {
+        count_cte_references_in_expr(&entry.expr, &mut counts);
+    }
+    finalize_ctes_list(&mut query.ctes, &counts);
+    let ctes = query.ctes.clone();
+    apply_cte_materialization(&mut query.rtable, &ctes);
+    Ok(query)
 }
 
 #[cfg(test)]

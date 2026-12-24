@@ -1083,6 +1083,9 @@ pub(crate) struct CompiledAggregate {
     pub filter: Option<CompiledExpr>,
     /// Whether `DISTINCT` was written.
     pub distinct: bool,
+    /// Whether an ordered-set aggregate's `WITHIN GROUP` ordering is
+    /// descending.
+    pub order_descending: bool,
     /// The aggregate's result type OID.
     pub result_type: u32,
 }
@@ -1232,6 +1235,10 @@ impl<'a> ExprCompiler<'a> {
             args,
             filter,
             distinct: aggregate.distinct,
+            order_descending: aggregate
+                .within_group
+                .first()
+                .is_some_and(|clause| !clause.ascending),
             result_type: aggregate.result_type,
         })
     }

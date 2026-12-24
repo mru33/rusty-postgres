@@ -3753,9 +3753,8 @@ pub struct FunctionCall {
     pub variadic: bool,
     /// `ORDER BY` inside the argument list.
     pub order_by: Vec<OrderByItem>,
-    /// Whether `ORDER BY` was written as `WITHIN GROUP (ORDER BY ...)` after
-    /// the argument list.
-    pub within_group: bool,
+    /// `WITHIN GROUP (ORDER BY ...)` items of an ordered-set aggregate.
+    pub within_group: Vec<OrderByItem>,
     /// `FILTER (WHERE ...)`.
     pub filter: Option<Box<Expr>>,
     /// `OVER` window specification or window name.

@@ -1519,7 +1519,8 @@ fn evaluate_aggregate_frame(
     inputs: &FrameInputs<'_>,
 ) -> Result<Datum, ExecError> {
     let (start, end) = frame_bounds(&window.spec, meta, position, order_values, registry)?;
-    let mut state = AggregateState::init(aggregate.kind);
+    let mut state =
+        AggregateState::init(aggregate.kind).with_order_descending(aggregate.order_descending);
     let mut seen = aggregate.distinct.then(std::collections::HashSet::new);
     for row in frame_rows(meta, position, start, end, inputs.exclusion) {
         if !row_included(row, inputs.filter) {
@@ -1947,6 +1948,7 @@ pub(crate) fn from_planner_function(
             distinct: false,
             filter: None,
             star: function.star,
+            within_group: Vec::new(),
             result_type: function.result_type,
         }),
     };

@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
-use rusty_planner::plan::{HashJoin, NestedLoopJoin, PlanColumn};
-use rusty_planner::query::JoinType;
+use rusty_planner::plan::{HashJoin, NestedLoopJoin, Plan, PlanColumn};
+use rusty_planner::query::{JoinType, Var};
 use rusty_types::datum::Datum;
 
 use crate::error::ExecError;
@@ -25,6 +25,7 @@ use crate::exec::{Compiler, ExecNode};
 use crate::expr::{CompiledExpr, HashKey};
 use crate::memory::{MemoryAccount, row_width};
 use crate::operators::scan::WorkStealingQueue;
+use crate::subquery::Runtime;
 use crate::vector::Batch;
 
 /// Which syntactic side a join preserves for outer joins.
@@ -803,11 +804,180 @@ impl ExecNode for NestedLoopNode {
     }
 }
 
+/// Collects the outer parameters a correlated subquery scan needs.
+fn collect_lateral_params(plan: &Plan, out: &mut Vec<Var>) {
+    if let Plan::SubqueryScan(node) = plan {
+        if node.correlated {
+            for param in &node.params {
+                if !out.contains(param) {
+                    out.push(param.clone());
+                }
+            }
+            return;
+        }
+    }
+    for child in plan.children() {
+        collect_lateral_params(child, out);
+    }
+}
+
+/// Nested loop whose right input is a correlated (LATERAL) subquery
+/// re-executed for every left row with the outer columns bound.
+struct LateralNestedLoopNode {
+    schema: Vec<PlanColumn>,
+    types: Vec<u32>,
+    left: Box<dyn ExecNode>,
+    right_plan: Plan,
+    runtime: Runtime,
+    params: Vec<Var>,
+    param_indices: Vec<Option<usize>>,
+    join_type: JoinType,
+    condition: Option<CompiledExpr>,
+    left_batch: Option<Batch>,
+    left_row: usize,
+    output: Vec<Vec<Datum>>,
+    finished_left: bool,
+    right_width: usize,
+    batch_size: usize,
+}
+
+impl LateralNestedLoopNode {
+    /// Joins one left row against the right input evaluated with its bindings.
+    fn process_left_row(&mut self, left_row: Vec<Datum>) -> Result<(), ExecError> {
+        let bindings: Vec<(Var, Datum)> = self
+            .params
+            .iter()
+            .zip(&self.param_indices)
+            .map(|(param, index)| {
+                let value = index
+                    .and_then(|index| left_row.get(index).cloned())
+                    .unwrap_or(Datum::Null);
+                (param.clone(), value)
+            })
+            .collect();
+        let right_rows = self.runtime.execute(&self.right_plan, &bindings)?;
+        let mut combined = Vec::with_capacity(right_rows.len());
+        for right_row in &right_rows {
+            let mut row = left_row.clone();
+            row.extend(right_row.iter().cloned());
+            combined.push(row);
+        }
+        let mask = if let Some(condition) = &self.condition {
+            let batch = Batch::from_rows(&combined, &self.types)?;
+            let predicate = condition.eval(&batch)?;
+            crate::operators::predicate_mask(&predicate)?
+        } else {
+            vec![true; combined.len()]
+        };
+        let mut matched = false;
+        for (index, row) in combined.into_iter().enumerate() {
+            if mask[index] {
+                matched = true;
+                self.output.push(row);
+            }
+        }
+        if !matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
+            let mut row = left_row;
+            row.extend(null_row(self.right_width));
+            self.output.push(row);
+        }
+        Ok(())
+    }
+}
+
+impl ExecNode for LateralNestedLoopNode {
+    fn schema(&self) -> &[PlanColumn] {
+        &self.schema
+    }
+
+    fn next_batch(&mut self) -> Option<Result<Batch, ExecError>> {
+        loop {
+            if !self.output.is_empty() {
+                let take = self.batch_size.min(self.output.len());
+                let rows: Vec<Vec<Datum>> = self.output.drain(..take).collect();
+                return Some(Batch::from_rows(&rows, &self.types));
+            }
+            if self.finished_left {
+                return None;
+            }
+            if self.left_batch.is_none() {
+                match self.left.next_batch() {
+                    None => {
+                        self.finished_left = true;
+                    }
+                    Some(Err(error)) => {
+                        self.finished_left = true;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        self.left_batch = Some(batch);
+                        self.left_row = 0;
+                    }
+                }
+                continue;
+            }
+            let batch = self.left_batch.as_ref()?;
+            if self.left_row >= batch.len() {
+                self.left_batch = None;
+                continue;
+            }
+            let row = batch.row(self.left_row).unwrap_or_default();
+            self.left_row += 1;
+            if let Err(error) = self.process_left_row(row) {
+                self.finished_left = true;
+                return Some(Err(error));
+            }
+        }
+    }
+}
+
 /// Compiles a [`NestedLoopJoin`].
 pub(crate) fn compile_nested_loop(
     compiler: &Compiler,
     node: &NestedLoopJoin,
 ) -> Result<Box<dyn ExecNode>, ExecError> {
+    let mut lateral_params = Vec::new();
+    collect_lateral_params(&node.right, &mut lateral_params);
+    if !lateral_params.is_empty() {
+        if !matches!(
+            node.join_type,
+            JoinType::Inner | JoinType::Cross | JoinType::Left
+        ) {
+            return Err(ExecError::Unsupported(
+                "correlated LATERAL with RIGHT/FULL join".into(),
+            ));
+        }
+        let left = compiler.compile_plan(&node.left)?;
+        let left_layout = compiler.layout_of(&node.left)?;
+        let right_layout = compiler.layout_of(&node.right)?;
+        let output_layout = crate::expr::Layout::concat(&left_layout, &right_layout);
+        let condition = node
+            .condition
+            .as_ref()
+            .map(|condition| compiler.expr(&output_layout, condition))
+            .transpose()?;
+        let param_indices = lateral_params
+            .iter()
+            .map(|param| left_layout.index_for(param.varno, param.varattno, &param.name))
+            .collect();
+        return Ok(Box::new(LateralNestedLoopNode {
+            schema: node.schema.clone(),
+            types: node.schema.iter().map(|column| column.type_oid).collect(),
+            left,
+            right_plan: (*node.right).clone(),
+            runtime: compiler.runtime(),
+            params: lateral_params,
+            param_indices,
+            join_type: node.join_type,
+            condition,
+            left_batch: None,
+            left_row: 0,
+            output: Vec::new(),
+            finished_left: false,
+            right_width: node.right.schema().len(),
+            batch_size: compiler.batch_size(),
+        }));
+    }
     let left = compiler.compile_plan(&node.left)?;
     let right = compiler.compile_plan(&node.right)?;
     let left_layout = compiler.layout_of(&node.left)?;

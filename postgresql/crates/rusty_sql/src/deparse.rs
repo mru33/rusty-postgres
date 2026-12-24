@@ -983,7 +983,7 @@ impl Deparser {
                     FunctionArg::Expr(expr) => self.expr(expr),
                 }
             }
-            if !call.order_by.is_empty() && !call.within_group {
+            if !call.order_by.is_empty() && call.within_group.is_empty() {
                 if !call.args.is_empty() {
                     self.space();
                 }
@@ -995,7 +995,7 @@ impl Deparser {
             }
         }
         self.push_char(')');
-        if call.within_group && !call.order_by.is_empty() {
+        if !call.within_group.is_empty() {
             self.space();
             self.kw("WITHIN");
             self.space();
@@ -1006,7 +1006,7 @@ impl Deparser {
             self.space();
             self.kw("BY");
             self.space();
-            self.order_by_list(&call.order_by);
+            self.order_by_list(&call.within_group);
             self.push_char(')');
         }
         if let Some(filter) = &call.filter {
