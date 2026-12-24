@@ -364,3 +364,119 @@ fn output_redirection_and_relative_include() {
     assert_success(&included);
     assert!(stdout(&included).contains("seven"), "{}", stdout(&included));
 }
+
+
+#[test]
+fn complete_meta_command_family_works_against_the_server() {
+    let server = TestServer::start();
+    assert_success(&server.run(&["-c", "CREATE TABLE people (id int, name text)"]));
+
+    let checks: &[(&str, &[&str])] = &[
+        ("\\dt", &["people"]),
+        ("\\dv", &[]),
+        ("\\ds", &[]),
+        ("\\di", &[]),
+        ("\\dn", &["public"]),
+        ("\\du", &["postgres"]),
+        ("\\dx", &[]),
+        ("\\df", &[]),
+        ("\\l", &["postgres", "UTF8"]),
+        ("\\d", &["people"]),
+        ("\\d people", &["id", "name"]),
+    ];
+    for (command, expected) in checks {
+        let output = server.run(&["-c", command]);
+        assert_success(&output);
+        let text = stdout(&output);
+        for needle in *expected {
+            assert!(text.contains(needle), "{command} missing {needle}: {text}");
+        }
+    }
+
+    let variables = server.run_stdin(
+        &[],
+        "\\set table people\nSELECT count(*) AS c FROM :table;\n",
+    );
+    assert_success(&variables);
+    assert!(stdout(&variables).contains("0"), "{}", stdout(&variables));
+
+    let gexec = server.run_stdin(&[], "SELECT 'SELECT 7 AS seven;' AS cmd\n\\gexec\n");
+    assert_success(&gexec);
+    assert!(stdout(&gexec).contains("seven"), "{}", stdout(&gexec));
+
+    let included_file = server.path().join("included.sql");
+    std::fs::write(&included_file, "SELECT 9 AS nine;\n").expect("write included file");
+    let included = server.run_stdin(&[], &format!("\\i '{}'\n", included_file.display()));
+    assert_success(&included);
+    assert!(stdout(&included).contains("nine"), "{}", stdout(&included));
+}
+
+#[test]
+fn all_output_formats_render_against_the_server() {
+    let server = TestServer::start();
+
+    let html = server.run(&["--html", "-c", "SELECT 1 AS n, 'x' AS s"]);
+    assert_success(&html);
+    let text = stdout(&html);
+    assert!(text.contains("<th align=\"center\">n</th>"), "{text}");
+    assert!(text.contains("<td align=\"right\">1</td>"), "{text}");
+    assert!(text.contains("<td align=\"left\">x</td>"), "{text}");
+    assert!(text.contains("<p>(1 row)<br />"), "{text}");
+
+    let short_html = server.run(&["-H", "-c", "SELECT 1 AS n"]);
+    assert_success(&short_html);
+    assert!(stdout(&short_html).contains("<table border=\"1\">"));
+
+    let markdown = server.run(&["--markdown", "-c", "SELECT 1 AS n, 'x' AS s"]);
+    assert_success(&markdown);
+    let text = stdout(&markdown);
+    assert!(text.contains("| n | s |"), "{text}");
+    assert!(text.contains("| --- | --- |"), "{text}");
+    assert!(text.contains("| 1 | x |"), "{text}");
+    assert!(text.ends_with("(1 row)\n"), "{text}");
+
+    let markdown_pset = server.run(&["-P", "format=markdown", "-c", "SELECT 1 AS n"]);
+    assert_success(&markdown_pset);
+    assert!(stdout(&markdown_pset).contains("| n |"), "{}", stdout(&markdown_pset));
+
+    let markdown_tuples = server.run(&["-P", "format=markdown", "-t", "-c", "SELECT 1 AS n"]);
+    assert_success(&markdown_tuples);
+    assert_eq!(stdout(&markdown_tuples), "| 1 |\n");
+}
+
+#[test]
+fn verbosity_and_error_positions_work_against_the_server() {
+    let server = TestServer::start();
+    let default = server.run(&["-c", "SELECT * FROM missing_table"]);
+    assert!(!default.status.success());
+    assert!(stderr(&default).contains("ERROR:  "), "{}", stderr(&default));
+    assert!(
+        stderr(&default).contains("LINE 1: SELECT * FROM missing_table"),
+        "{}",
+        stderr(&default)
+    );
+    assert!(stderr(&default).contains('^'), "{}", stderr(&default));
+
+    let sqlstate = server.run_stdin(
+        &[],
+        "\\set VERBOSITY sqlstate\nSELECT * FROM missing_table;\n",
+    );
+    assert!(stderr(&sqlstate).contains("ERROR:  42P01"), "{}", stderr(&sqlstate));
+
+    let terse = server.run_stdin(
+        &[],
+        "\\set VERBOSITY terse\nSELECT * FROM missing_table;\n",
+    );
+    assert!(stderr(&terse).contains("ERROR:  "), "{}", stderr(&terse));
+    assert!(!stderr(&terse).contains("LINE 1:"), "{}", stderr(&terse));
+
+    let verbose = server.run_stdin(
+        &[],
+        "\\set VERBOSITY verbose\nSELECT * FROM missing_table;\n",
+    );
+    assert!(
+        stderr(&verbose).contains("ERROR:  42P01: "),
+        "{}",
+        stderr(&verbose)
+    );
+}

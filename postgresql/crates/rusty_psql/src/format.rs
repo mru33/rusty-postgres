@@ -1,18 +1,18 @@
 //! Rendering of query results.
 //!
-//! Four output formats are supported: aligned (the default, with padded
-//! columns), unaligned (`|`-separated), CSV (RFC 4180 quoting) and expanded
-//! (`\x`, one field per line). The default `NULL` representation is the empty
-//! string, exactly like psql's default `\pset null`; set `null=NULL` to show
-//! something else.
+//! Output formats are aligned (the default, with padded columns), unaligned
+//! (`|`-separated), CSV (RFC 4180 quoting), HTML, Markdown (GitHub-flavoured
+//! pipe tables) and expanded (`\x`, one field per line). The default `NULL`
+//! representation is the empty string, exactly like psql's default
+//! `\pset null`; set `null=NULL` to show something else.
 //!
 //! In aligned mode the border style controls the framing: `0` has no rules,
 //! `1` has the header rule and column separators, and `2` draws a complete
 //! box. A title, when set, is centred above the table.
 //!
-//! The row-count footer is printed for aligned, unaligned and expanded output
-//! when it is enabled and tuples-only mode is off. CSV output never includes
-//! the footer so that it stays machine-readable.
+//! The row-count footer follows `footer` for aligned, unaligned, expanded and
+//! Markdown output when tuples-only mode is off. CSV never includes the
+//! footer. HTML uses psql's `<p>(N rows)<br />` footer form.
 
 use std::fmt::Write as _;
 
@@ -32,6 +32,8 @@ pub enum OutputFormat {
     Csv,
     /// An HTML table.
     Html,
+    /// A GitHub-flavoured Markdown pipe table.
+    Markdown,
     /// One field per line, grouped by record (`\x`).
     Expanded,
 }
@@ -45,6 +47,7 @@ impl OutputFormat {
             "unaligned" => Some(Self::Unaligned),
             "csv" => Some(Self::Csv),
             "html" => Some(Self::Html),
+            "markdown" | "md" => Some(Self::Markdown),
             "expanded" => Some(Self::Expanded),
             _ => None,
         }
@@ -58,6 +61,7 @@ impl OutputFormat {
             Self::Unaligned => "unaligned",
             Self::Csv => "csv",
             Self::Html => "html",
+            Self::Markdown => "markdown",
             Self::Expanded => "expanded",
         }
     }
@@ -235,7 +239,8 @@ pub fn render(result: &QueryResult, settings: &PrintSettings) -> String {
         OutputFormat::Aligned => render_aligned(result, &headers, &rows, settings),
         OutputFormat::Unaligned => render_unaligned(&headers, &rows, settings),
         OutputFormat::Csv => render_csv(&headers, &rows, settings),
-        OutputFormat::Html => render_html(&headers, &rows, settings),
+        OutputFormat::Html => render_html(result, &headers, &rows, settings),
+        OutputFormat::Markdown => render_markdown(&headers, &rows, settings),
         OutputFormat::Expanded => render_expanded(&headers, &rows, settings),
     }
 }
@@ -438,27 +443,89 @@ fn render_csv(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings
     out
 }
 
-fn render_html(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings) -> String {
-    let mut out = String::from("<table border=\"1\">\n");
+fn render_html(
+    result: &QueryResult,
+    headers: &[String],
+    rows: &[Vec<String>],
+    settings: &PrintSettings,
+) -> String {
+    let numeric: Vec<bool> = result
+        .columns
+        .iter()
+        .map(|column| is_numeric_oid(column.type_oid))
+        .collect();
+    let border = settings.border.clamp(0, 2);
+    let mut out = format!("<table border=\"{border}\">\n");
     if let Some(title) = &settings.title {
         let _ = writeln!(out, "  <caption>{}</caption>", html_escape(title));
     }
     if !settings.tuples_only {
         out.push_str("  <tr>\n");
         for header in headers {
-            let _ = writeln!(out, "    <th>{}</th>", html_escape(header));
+            let _ = writeln!(out, "    <th align=\"center\">{}</th>", html_escape(header));
         }
         out.push_str("  </tr>\n");
     }
     for row in rows {
-        out.push_str("  <tr>\n");
-        for value in row {
-            let _ = writeln!(out, "    <td>{}</td>", html_escape(value));
+        out.push_str("  <tr valign=\"top\">\n");
+        for (index, value) in row.iter().enumerate() {
+            let align = if numeric.get(index).copied().unwrap_or(false) {
+                "right"
+            } else {
+                "left"
+            };
+            let escaped = html_escape(value);
+            let cell = if escaped.is_empty() {
+                "&nbsp; ".to_owned()
+            } else {
+                escaped
+            };
+            let _ = writeln!(out, "    <td align=\"{align}\">{cell}</td>");
         }
         out.push_str("  </tr>\n");
     }
     out.push_str("</table>\n");
+    if settings.footer && !settings.tuples_only {
+        let plural = if rows.len() == 1 { "" } else { "s" };
+        let _ = writeln!(out, "<p>({} row{plural})<br />", rows.len());
+        out.push_str("</p>\n");
+    }
     out
+}
+
+fn render_markdown(headers: &[String], rows: &[Vec<String>], settings: &PrintSettings) -> String {
+    let mut out = String::new();
+    if let Some(title) = &settings.title {
+        let _ = writeln!(out, "### {title}");
+    }
+    if !settings.tuples_only {
+        out.push('|');
+        for header in headers {
+            let _ = write!(out, " {} |", markdown_cell(header));
+        }
+        out.push('\n');
+        out.push('|');
+        for _ in headers {
+            out.push_str(" --- |");
+        }
+        out.push('\n');
+    }
+    for row in rows {
+        out.push('|');
+        for value in row {
+            let _ = write!(out, " {} |", markdown_cell(value));
+        }
+        out.push('\n');
+    }
+    push_footer(&mut out, rows.len(), settings);
+    out
+}
+
+fn markdown_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace('\n', "<br>")
+        .replace('\r', "<br>")
 }
 
 fn html_escape(text: &str) -> String {
@@ -749,8 +816,10 @@ mod tests {
         );
         assert_eq!(
             render(&result, &settings(OutputFormat::Html)),
-            "<table border=\"1\">\n  <tr>\n    <th>a</th>\n    <th>b</th>\n  </tr>\n  \
-             <tr>\n    <td>&lt;x&gt;</td>\n    <td>1</td>\n  </tr>\n</table>\n"
+            "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n    \
+             <th align=\"center\">b</th>\n  </tr>\n  <tr valign=\"top\">\n    \
+             <td align=\"left\">&lt;x&gt;</td>\n    <td align=\"right\">1</td>\n  \
+             </tr>\n</table>\n<p>(1 row)<br />\n</p>\n"
         );
     }
 
@@ -762,7 +831,45 @@ mod tests {
         options.tuples_only = true;
         assert_eq!(
             render(&result, &options),
-            "<table border=\"1\">\n  <caption>T</caption>\n  <tr>\n    <td>&amp;</td>\n  </tr>\n</table>\n"
+            "<table border=\"1\">\n  <caption>T</caption>\n  <tr valign=\"top\">\n    <td align=\"left\">&amp;</td>\n  </tr>\n</table>\n"
+        );
+    }
+
+    #[test]
+    fn html_empty_cells_use_psql_placeholder() {
+        let result = result(vec![column("a", 25)], &[&[None]]);
+        assert_eq!(
+            render(&result, &settings(OutputFormat::Html)),
+            "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n  </tr>\n  \
+             <tr valign=\"top\">\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n</table>\n\
+             <p>(1 row)<br />\n</p>\n"
+        );
+    }
+
+    #[test]
+    fn markdown_output_is_a_pipe_table() {
+        let result = result(
+            vec![column("a", 25), column("n", 23)],
+            &[&[Some("x|y"), Some("1")], &[Some("line\nbreak"), Some("2")]],
+        );
+        assert_eq!(
+            render(&result, &settings(OutputFormat::Markdown)),
+            "| a | n |\n| --- | --- |\n| x\\|y | 1 |\n| line<br>break | 2 |\n(2 rows)\n"
+        );
+    }
+
+    #[test]
+    fn markdown_respects_title_tuples_only_and_footer() {
+        let result = result(vec![column("a", 25)], &[&[Some("x")]]);
+        let mut options = settings(OutputFormat::Markdown);
+        options.title = Some("T".to_owned());
+        options.tuples_only = true;
+        assert_eq!(render(&result, &options), "### T\n| x |\n");
+        let mut options = settings(OutputFormat::Markdown);
+        options.footer = false;
+        assert_eq!(
+            render(&result, &options),
+            "| a |\n| --- |\n| x |\n"
         );
     }
 

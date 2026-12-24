@@ -608,11 +608,13 @@ pub fn plan_dump(catalog: &Catalog, options: &RenderOptions) -> DumpPlan {
         plan_sequences(&mut builder, catalog);
         plan_relations(&mut builder, catalog);
         plan_sequence_ownership(&mut builder, catalog);
+        plan_large_objects(&mut builder, catalog);
     }
 
     if !options.schema_only {
         builder.section = Section::Data;
         plan_data(&mut builder, catalog);
+        plan_large_object_data(&mut builder, catalog);
     }
 
     if !options.data_only {
@@ -621,6 +623,7 @@ pub fn plan_dump(catalog: &Catalog, options: &RenderOptions) -> DumpPlan {
         plan_constraints(&mut builder, catalog);
         plan_triggers(&mut builder, catalog);
         builder.extras(&catalog.extras, Section::PostData);
+        plan_row_security(&mut builder, catalog);
     }
 
     let mut plan = DumpPlan {
@@ -1132,6 +1135,7 @@ const DATABASE_PRIVILEGES: &[(char, &str)] =
     &[('C', "CREATE"), ('c', "CONNECT"), ('T', "TEMPORARY")];
 const FUNCTION_PRIVILEGES: &[(char, &str)] = &[('X', "EXECUTE")];
 const TYPE_PRIVILEGES: &[(char, &str)] = &[('U', "USAGE")];
+const LARGE_OBJECT_PRIVILEGES: &[(char, &str)] = &[('r', "SELECT"), ('w', "UPDATE")];
 
 fn plan_schemas(builder: &mut Builder<'_>, catalog: &Catalog) {
     for schema in &catalog.schemas {
@@ -1301,6 +1305,9 @@ fn plan_functions(builder: &mut Builder<'_>, catalog: &Catalog) {
 
 fn plan_sequences(builder: &mut Builder<'_>, catalog: &Catalog) {
     for sequence in &catalog.sequences {
+        if sequence.identity {
+            continue;
+        }
         let quoted = sequence.qualified_name();
         let owner_table = sequence
             .owned_by
@@ -1587,6 +1594,9 @@ fn plan_view(builder: &mut Builder<'_>, relation: &Relation) {
 
 fn plan_sequence_ownership(builder: &mut Builder<'_>, catalog: &Catalog) {
     for sequence in &catalog.sequences {
+        if sequence.identity {
+            continue;
+        }
         let Some(owned) = &sequence.owned_by else {
             continue;
         };
@@ -1599,6 +1609,92 @@ fn plan_sequence_ownership(builder: &mut Builder<'_>, catalog: &Catalog) {
         builder.entry(
             EntryKind::SequenceOwner,
             sequence.qualified_name(),
+            Some(table),
+            sql,
+        );
+    }
+}
+
+fn plan_large_objects(builder: &mut Builder<'_>, catalog: &Catalog) {
+    for object in &catalog.large_objects {
+        let oid = object.oid;
+        let display = format!("LARGE OBJECT {oid}");
+        builder.entry_with_drop(
+            EntryKind::LargeObject,
+            display.clone(),
+            None,
+            format!("SELECT pg_catalog.lo_create('{oid}');\n"),
+            (
+                format!("SELECT pg_catalog.lo_unlink({oid});\n"),
+                format!("SELECT pg_catalog.lo_unlink({oid});\n"),
+            ),
+        );
+        builder.owner(
+            "LARGE OBJECT",
+            &oid.to_string(),
+            &object.owner,
+            None,
+            &display,
+        );
+        builder.comment(
+            &display,
+            object.comment.as_deref(),
+            None,
+            &display,
+        );
+        builder.acl(
+            "LARGE OBJECT",
+            &oid.to_string(),
+            &object.acl,
+            None,
+            LARGE_OBJECT_PRIVILEGES,
+        );
+    }
+}
+
+fn plan_large_object_data(builder: &mut Builder<'_>, catalog: &Catalog) {
+    for object in &catalog.large_objects {
+        if object.data.is_empty() {
+            continue;
+        }
+        let oid = object.oid;
+        let mut sql = format!(
+            "BEGIN;\nSELECT pg_catalog.lo_open('{oid}', 131072);\n"
+        );
+        const CHUNK: usize = 64 * 1024;
+        for chunk in object.data.chunks(CHUNK) {
+            let hex: String = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
+            sql.push_str(&format!(
+                "SELECT pg_catalog.lowrite(0, {});\n",
+                quote_literal(&format!("\\x{hex}"))
+            ));
+        }
+        sql.push_str("SELECT pg_catalog.lo_close(0);\nCOMMIT;\n");
+        builder.entry(
+            EntryKind::LargeObjectData,
+            format!("LARGE OBJECT DATA {oid}"),
+            None,
+            sql,
+        );
+    }
+}
+
+fn plan_row_security(builder: &mut Builder<'_>, catalog: &Catalog) {
+    for relation in &catalog.relations {
+        if !relation.row_security && !relation.force_row_security {
+            continue;
+        }
+        let table = relation.qualified_name();
+        let mut sql = String::new();
+        if relation.row_security {
+            sql.push_str(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;\n"));
+        }
+        if relation.force_row_security {
+            sql.push_str(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;\n"));
+        }
+        builder.entry(
+            EntryKind::Other,
+            format!("ROW SECURITY {table}"),
             Some(table),
             sql,
         );

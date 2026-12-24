@@ -23,6 +23,14 @@ pub enum CatalogQuery {
         /// Relation name.
         name: String,
     },
+    /// A query with a fallback for servers that lack a catalog function used by
+    /// the primary query.
+    Fallback {
+        /// Stock PostgreSQL query.
+        primary: String,
+        /// Query that uses only columns available on Rusty PostgreSQL.
+        fallback: String,
+    },
 }
 
 /// Returns the SQL for a catalog meta-command, or `None` for commands handled
@@ -57,7 +65,12 @@ pub fn catalog_query(command: &MetaCommand) -> Option<CatalogQuery> {
         }
         MetaCommand::ListSchemas { verbose, .. } => list_schemas(*verbose),
         MetaCommand::ListRoles { verbose, .. } => list_roles(*verbose),
-        MetaCommand::ListFunctions { verbose, .. } => list_functions(*verbose),
+        MetaCommand::ListFunctions { verbose, .. } => {
+            return Some(CatalogQuery::Fallback {
+                primary: list_functions_postgres(*verbose),
+                fallback: list_functions(*verbose),
+            });
+        }
         MetaCommand::ListExtensions { verbose, .. } => list_extensions(*verbose),
         MetaCommand::ListPrivileges { .. } => list_privileges(),
         MetaCommand::ListComments { .. } => list_comments(),
@@ -127,7 +140,21 @@ pub fn quote_identifier(value: &str) -> String {
 pub fn list_databases(verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT d.datname AS \"Name\", r.rolname AS \"Owner\", \
-         d.encoding AS \"Encoding\", \
+         CASE d.encoding WHEN 0 THEN 'SQL_ASCII' WHEN 1 THEN 'EUC_JP' \
+         WHEN 2 THEN 'EUC_CN' WHEN 3 THEN 'EUC_KR' WHEN 4 THEN 'EUC_TW' \
+         WHEN 5 THEN 'EUC_JIS_2004' WHEN 6 THEN 'UTF8' WHEN 7 THEN 'MULE_INTERNAL' \
+         WHEN 8 THEN 'LATIN1' WHEN 9 THEN 'LATIN2' WHEN 10 THEN 'LATIN3' \
+         WHEN 11 THEN 'LATIN4' WHEN 12 THEN 'LATIN5' WHEN 13 THEN 'LATIN6' \
+         WHEN 14 THEN 'LATIN7' WHEN 15 THEN 'LATIN8' WHEN 16 THEN 'LATIN9' \
+         WHEN 17 THEN 'LATIN10' WHEN 18 THEN 'WIN1256' WHEN 19 THEN 'WIN1258' \
+         WHEN 20 THEN 'WIN866' WHEN 21 THEN 'WIN874' WHEN 22 THEN 'KOI8R' \
+         WHEN 23 THEN 'WIN1251' WHEN 24 THEN 'WIN1252' WHEN 25 THEN 'ISO_8859_5' \
+         WHEN 26 THEN 'ISO_8859_6' WHEN 27 THEN 'ISO_8859_7' WHEN 28 THEN 'ISO_8859_8' \
+         WHEN 29 THEN 'WIN1250' WHEN 30 THEN 'WIN1253' WHEN 31 THEN 'WIN1254' \
+         WHEN 32 THEN 'WIN1255' WHEN 33 THEN 'WIN1257' WHEN 34 THEN 'KOI8U' \
+         WHEN 35 THEN 'SJIS' WHEN 36 THEN 'BIG5' WHEN 37 THEN 'GBK' \
+         WHEN 38 THEN 'UHC' WHEN 39 THEN 'GB18030' WHEN 40 THEN 'JOHAB' \
+         ELSE 'UTF8' END AS \"Encoding\", \
          d.datcollate AS \"Collate\", d.datctype AS \"Ctype\"",
     );
     if verbose {
@@ -148,12 +175,11 @@ pub fn list_databases(verbose: bool) -> String {
 #[must_use]
 pub fn all_relations(verbose: bool, system: bool) -> String {
     relations_query(
-        "'r', 'p', 'v', 'm', 'S', 'f', 'i', 'I'",
+        "'r', 'p', 'v', 'm', 'S', 'f'",
         "CASE c.relkind::text \
          WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' \
          WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' \
          WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' \
-         WHEN 'i' THEN 'index' WHEN 'I' THEN 'partitioned index' \
          ELSE 'other' END",
         verbose,
         system,
@@ -163,14 +189,43 @@ pub fn all_relations(verbose: bool, system: bool) -> String {
 /// `\dt`, `\di`, `\ds`, `\dv` and `\dm`.
 #[must_use]
 pub fn list_relations(kind: RelationKind, verbose: bool, system: bool) -> String {
+    if kind == RelationKind::Index {
+        let mut sql = String::from(
+            "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
+             CASE c.relkind::text WHEN 'i' THEN 'index' \
+             WHEN 'I' THEN 'partitioned index' END AS \"Type\", \
+             r.rolname AS \"Owner\", t.relname AS \"Table\"",
+        );
+        if verbose {
+            sql.push_str(", c.relpersistence AS \"Persistence\", c.reltuples AS \"Rows\"");
+        }
+        sql.push_str(
+            " FROM pg_catalog.pg_class c \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_catalog.pg_authid r ON r.oid = c.relowner \
+             LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+             LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid",
+        );
+        if !system {
+            sql.push_str(
+                " WHERE c.relkind::text IN ('i', 'I') \
+                 AND n.nspname::text NOT IN ('pg_catalog', 'information_schema') \
+                 AND n.nspname::text NOT LIKE 'pg_toast%' ORDER BY 1, 2;",
+            );
+        } else {
+            sql.push_str(
+                " WHERE c.relkind::text IN ('i', 'I') \
+                 AND n.nspname::text NOT LIKE 'pg_toast%' ORDER BY 1, 2;",
+            );
+        }
+        return sql;
+    }
     let type_expression = match kind {
         RelationKind::Table => {
             "CASE c.relkind::text WHEN 'r' THEN 'table' \
              WHEN 'p' THEN 'partitioned table' WHEN 'f' THEN 'foreign table' END"
         }
-        RelationKind::Index => {
-            "CASE c.relkind::text WHEN 'i' THEN 'index' WHEN 'I' THEN 'partitioned index' END"
-        }
+        RelationKind::Index => unreachable!("indexes use the dedicated query"),
         RelationKind::Sequence => "'sequence'",
         RelationKind::View => "'view'",
         RelationKind::MaterializedView => "'materialized view'",
@@ -220,7 +275,15 @@ pub fn describe_check(schema: Option<&str>, relation: &str) -> String {
 pub fn describe_columns(schema: Option<&str>, relation: &str, verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT a.attname AS \"Column\", \
-         t.typname AS \"Type\", \
+         CASE t.typname::text WHEN 'int4' THEN 'integer' WHEN 'int8' THEN 'bigint' \
+         WHEN 'int2' THEN 'smallint' WHEN 'bool' THEN 'boolean' \
+         WHEN 'float4' THEN 'real' WHEN 'float8' THEN 'double precision' \
+         WHEN 'varchar' THEN 'character varying' WHEN 'bpchar' THEN 'character' \
+         WHEN 'timestamptz' THEN 'timestamp with time zone' \
+         WHEN 'timestamp' THEN 'timestamp without time zone' \
+         WHEN 'timetz' THEN 'time with time zone' \
+         WHEN 'time' THEN 'time without time zone' \
+         ELSE t.typname::text END AS \"Type\", \
          CASE WHEN a.attnotnull THEN 'not null' ELSE '' END AS \"Nullable\", \
          a.atthasdef AS \"Has default\"",
     );
@@ -276,16 +339,21 @@ pub fn list_roles(verbose: bool) -> String {
     if verbose {
         sql.push_str(", r.rolreplication AS \"Replication\", r.rolbypassrls AS \"Bypass RLS\"");
     }
-    sql.push_str(" FROM pg_catalog.pg_authid r ORDER BY 1;");
+    sql.push_str(
+        " FROM pg_catalog.pg_authid r \
+         WHERE r.rolname::text NOT LIKE 'pg_%' ORDER BY 1;",
+    );
     sql
 }
 
-/// `\df` and `\df+`.
+/// `\df` and `\df+`: function list with argument types when the server
+/// provides `pg_get_function_arguments` (fallback for Rusty PostgreSQL).
 #[must_use]
 pub fn list_functions(verbose: bool) -> String {
     let mut sql = String::from(
         "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
-         t.typname AS \"Result type\", p.pronargs AS \"Arguments\", \
+         pg_catalog.format_type(p.prorettype, NULL) AS \"Result data type\", \
+         p.proargtypes::text AS \"Argument data types\", \
          CASE p.prokind::text WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' \
          WHEN 'p' THEN 'proc' ELSE 'func' END AS \"Type\"",
     );
@@ -298,7 +366,30 @@ pub fn list_functions(verbose: bool) -> String {
     sql.push_str(
         " FROM pg_catalog.pg_proc p \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-         LEFT JOIN pg_catalog.pg_type t ON t.oid = p.prorettype \
+         WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
+    );
+    sql
+}
+
+/// Stock PostgreSQL `\df` query, with human-readable argument types.
+#[must_use]
+pub fn list_functions_postgres(verbose: bool) -> String {
+    let mut sql = String::from(
+        "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", \
+         pg_catalog.format_type(p.prorettype, NULL) AS \"Result data type\", \
+         pg_catalog.pg_get_function_arguments(p.oid) AS \"Argument data types\", \
+         CASE p.prokind::text WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' \
+         WHEN 'p' THEN 'proc' ELSE 'func' END AS \"Type\"",
+    );
+    if verbose {
+        sql.push_str(
+            ", p.prosrc AS \"Source\", p.provolatile AS \"Volatility\", \
+             p.prosecdef AS \"Security definer\", p.proacl AS \"Access privileges\"",
+        );
+    }
+    sql.push_str(
+        " FROM pg_catalog.pg_proc p \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
          WHERE n.nspname::text NOT IN ('pg_catalog', 'information_schema') ORDER BY 1, 2;",
     );
     sql
@@ -406,6 +497,9 @@ pub struct DetailQuery {
     /// Whether a server error should be ignored (the catalog object may not
     /// exist on every server).
     pub optional: bool,
+    /// SQL to try when the primary query fails on a server that lacks a
+    /// catalog function.
+    pub fallback: Option<String>,
 }
 
 fn detail(title: &str, sql: String, optional: bool) -> DetailQuery {
@@ -413,6 +507,16 @@ fn detail(title: &str, sql: String, optional: bool) -> DetailQuery {
         title: title.to_owned(),
         sql,
         optional,
+        fallback: None,
+    }
+}
+
+fn detail_with_fallback(title: &str, sql: String, fallback: String) -> DetailQuery {
+    DetailQuery {
+        title: title.to_owned(),
+        sql,
+        optional: true,
+        fallback: Some(fallback),
     }
 }
 
@@ -479,11 +583,14 @@ pub fn describe_triggers(schema: Option<&str>, relation: &str) -> String {
 #[must_use]
 pub fn describe_comments(schema: Option<&str>, relation: &str) -> String {
     format!(
-        "SELECT d.objsubid AS \"Column\", d.description AS \"Description\" \
+        "SELECT CASE WHEN d.objsubid = 0 THEN '' ELSE a.attname END AS \"Column\", \
+         d.description AS \"Description\" \
          FROM pg_catalog.pg_description d \
          JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
          JOIN pg_catalog.pg_class cls ON cls.oid = d.classoid \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = d.objoid \
+         AND a.attnum = d.objsubid \
          WHERE c.relname::text = {}{} AND cls.relname::text = 'pg_class' ORDER BY 1;",
         quote_literal(relation),
         schema_filter(schema)
@@ -494,10 +601,30 @@ pub fn describe_comments(schema: Option<&str>, relation: &str) -> String {
 #[must_use]
 pub fn describe_column_defaults(schema: Option<&str>, relation: &str) -> String {
     format!(
-        "SELECT d.adnum AS \"Column\", d.adbin AS \"Default\" \
+        "SELECT a.attname AS \"Column\", \
+         pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS \"Default\" \
          FROM pg_catalog.pg_attrdef d \
          JOIN pg_catalog.pg_class c ON c.oid = d.adrelid \
          LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid \
+         AND a.attnum = d.adnum \
+         WHERE c.relname::text = {}{} ORDER BY 1;",
+        quote_literal(relation),
+        schema_filter(schema)
+    )
+}
+
+/// Column defaults using the stored `pg_attrdef.adbin` text, for servers
+/// without `pg_get_expr`.
+#[must_use]
+pub fn describe_column_defaults_fallback(schema: Option<&str>, relation: &str) -> String {
+    format!(
+        "SELECT a.attname AS \"Column\", d.adbin::text AS \"Default\" \
+         FROM pg_catalog.pg_attrdef d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.adrelid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid \
+         AND a.attnum = d.adnum \
          WHERE c.relname::text = {}{} ORDER BY 1;",
         quote_literal(relation),
         schema_filter(schema)
@@ -597,10 +724,10 @@ pub fn describe_details(kind: &str, schema: Option<&str>, relation: &str) -> Vec
             detail("Constraints", describe_constraints(schema, relation), false),
             detail("Triggers", describe_triggers(schema, relation), false),
             detail("Comments", describe_comments(schema, relation), false),
-            detail(
+            detail_with_fallback(
                 "Column defaults",
                 describe_column_defaults(schema, relation),
-                true,
+                describe_column_defaults_fallback(schema, relation),
             ),
         ],
         "v" => vec![
@@ -657,7 +784,21 @@ mod tests {
         assert_eq!(
             list_databases(false),
             "SELECT d.datname AS \"Name\", r.rolname AS \"Owner\", \
-             d.encoding AS \"Encoding\", \
+             CASE d.encoding WHEN 0 THEN 'SQL_ASCII' WHEN 1 THEN 'EUC_JP' \
+             WHEN 2 THEN 'EUC_CN' WHEN 3 THEN 'EUC_KR' WHEN 4 THEN 'EUC_TW' \
+             WHEN 5 THEN 'EUC_JIS_2004' WHEN 6 THEN 'UTF8' WHEN 7 THEN 'MULE_INTERNAL' \
+             WHEN 8 THEN 'LATIN1' WHEN 9 THEN 'LATIN2' WHEN 10 THEN 'LATIN3' \
+             WHEN 11 THEN 'LATIN4' WHEN 12 THEN 'LATIN5' WHEN 13 THEN 'LATIN6' \
+             WHEN 14 THEN 'LATIN7' WHEN 15 THEN 'LATIN8' WHEN 16 THEN 'LATIN9' \
+             WHEN 17 THEN 'LATIN10' WHEN 18 THEN 'WIN1256' WHEN 19 THEN 'WIN1258' \
+             WHEN 20 THEN 'WIN866' WHEN 21 THEN 'WIN874' WHEN 22 THEN 'KOI8R' \
+             WHEN 23 THEN 'WIN1251' WHEN 24 THEN 'WIN1252' WHEN 25 THEN 'ISO_8859_5' \
+             WHEN 26 THEN 'ISO_8859_6' WHEN 27 THEN 'ISO_8859_7' WHEN 28 THEN 'ISO_8859_8' \
+             WHEN 29 THEN 'WIN1250' WHEN 30 THEN 'WIN1253' WHEN 31 THEN 'WIN1254' \
+             WHEN 32 THEN 'WIN1255' WHEN 33 THEN 'WIN1257' WHEN 34 THEN 'KOI8U' \
+             WHEN 35 THEN 'SJIS' WHEN 36 THEN 'BIG5' WHEN 37 THEN 'GBK' \
+             WHEN 38 THEN 'UHC' WHEN 39 THEN 'GB18030' WHEN 40 THEN 'JOHAB' \
+             ELSE 'UTF8' END AS \"Encoding\", \
              d.datcollate AS \"Collate\", d.datctype AS \"Ctype\", \
              d.datacl AS \"Access privileges\" \
              FROM pg_catalog.pg_database d \
@@ -709,14 +850,17 @@ mod tests {
         let sql = list_roles(false);
         assert!(sql.starts_with("SELECT r.rolname AS \"Role name\""));
         assert!(sql.contains("r.rolsuper AS \"Superuser\""));
-        assert!(sql.ends_with("FROM pg_catalog.pg_authid r ORDER BY 1;"));
+        assert!(sql.ends_with("WHERE r.rolname::text NOT LIKE 'pg_%' ORDER BY 1;"));
         assert!(list_roles(true).contains("r.rolbypassrls"));
     }
 
     #[test]
     fn functions_sql() {
-        let sql = list_functions(false);
-        assert!(sql.contains("t.typname AS \"Result type\""));
+        let sql = list_functions_postgres(false);
+        assert!(sql.contains("AS \"Result data type\""));
+        assert!(sql.contains("pg_get_function_arguments"));
+        let fallback = list_functions(false);
+        assert!(fallback.contains("p.proargtypes::text AS \"Argument data types\""));
         assert!(sql.contains("CASE p.prokind::text WHEN 'a' THEN 'agg'"));
         assert!(sql.ends_with("ORDER BY 1, 2;"));
         assert!(list_functions(true).contains("p.prosrc AS \"Source\""));
@@ -764,7 +908,7 @@ mod tests {
     fn describe_columns_sql() {
         let sql = describe_columns(Some("public"), "t", false);
         assert!(sql.starts_with("SELECT a.attname AS \"Column\""));
-        assert!(sql.contains("t.typname AS \"Type\""));
+        assert!(sql.contains("WHEN 'int4' THEN 'integer'"));
         assert!(sql.contains("LEFT JOIN pg_catalog.pg_type t"));
         assert!(sql.ends_with(
             "WHERE c.relname::text = 't' AND n.nspname::text = 'public' \
@@ -779,6 +923,13 @@ mod tests {
             catalog_query(&MetaCommand::ListDatabases { verbose: false }),
             Some(CatalogQuery::Single(list_databases(false)))
         );
+        assert!(matches!(
+            catalog_query(&MetaCommand::ListFunctions {
+                verbose: false,
+                pattern: None
+            }),
+            Some(CatalogQuery::Fallback { .. })
+        ));
         assert!(matches!(
             catalog_query(&MetaCommand::Describe {
                 verbose: false,
@@ -841,7 +992,7 @@ mod tests {
         assert!(comments.contains("d.description AS \"Description\""));
         assert!(comments.contains("cls.relname::text = 'pg_class'"));
         let defaults = describe_column_defaults(None, "t");
-        assert!(defaults.contains("d.adbin AS \"Default\""));
+        assert!(defaults.contains("pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS \"Default\""));
         assert!(defaults.contains("FROM pg_catalog.pg_attrdef d"));
     }
 

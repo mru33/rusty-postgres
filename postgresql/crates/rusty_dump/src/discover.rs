@@ -12,8 +12,9 @@ use crate::DumpError;
 use crate::archive::{EntryKind, Section};
 use crate::catalog::{
     Catalog, Column, CompositeField, Constraint, ConstraintKind, Database, Domain, Extension,
-    ExtraObject, Function, FunctionKind, Identity, Index, OwnedBy, Relation, RelationKind, Schema,
-    Sequence, SequenceParameters, SerialKind, ServerFlavor, Trigger, Type, TypeKind,
+    ExtraObject, Function, FunctionKind, Identity, Index, LargeObject, OwnedBy, Relation,
+    RelationKind, Schema, Sequence, SequenceParameters, SerialKind, ServerFlavor, Trigger, Type,
+    TypeKind,
 };
 use crate::quote::{comment_statement, qualified_name, quote_ident, quote_literal};
 
@@ -234,6 +235,7 @@ impl Snapshot {
             functions: self.functions()?,
             triggers: self.triggers()?,
             extras: self.extras()?,
+            large_objects: self.large_objects()?,
         };
         self.attach_columns(&mut catalog)?;
         self.attach_constraints(&mut catalog)?;
@@ -558,6 +560,7 @@ impl Snapshot {
                 last_value,
                 is_called: last_value.is_some(),
                 owned_by,
+                identity: rows.boolean(row, "identity")?,
             });
         }
         Ok(sequences)
@@ -613,6 +616,8 @@ impl Snapshot {
                 partition_key: none_if_empty(rows.text(row, "partition_key")?),
                 foreign_server: none_if_empty(rows.text(row, "foreign_server")?),
                 extension_config: rows.boolean(row, "extension_config")?,
+                row_security: rows.boolean(row, "row_security")?,
+                force_row_security: rows.boolean(row, "force_row_security")?,
             });
         }
         Ok(relations)
@@ -754,11 +759,88 @@ impl Snapshot {
         Ok(triggers)
     }
 
+    fn large_objects(&mut self) -> Result<Vec<LargeObject>, DumpError> {
+        if self.flavor == Flavor::Rusty {
+            return Ok(Vec::new());
+        }
+        let rows = Rows::fetch(&mut self.client, LARGE_OBJECTS_SQL)?;
+        let mut objects = Vec::new();
+        for row in &rows.rows {
+            let oid = rows.oid(row, "oid")?;
+            let data = self.read_large_object_data(oid)?;
+            objects.push(LargeObject {
+                oid,
+                owner: rows.text(row, "owner")?.to_owned(),
+                acl: split_acl(rows.text(row, "acl")?),
+                comment: none_if_empty(rows.text(row, "comment")?),
+                data,
+            });
+        }
+        Ok(objects)
+    }
+
+    fn read_large_object_data(&mut self, oid: u32) -> Result<Vec<u8>, DumpError> {
+        let rows = Rows::fetch(
+            &mut self.client,
+            &format!("SELECT encode(lo_get({oid}), 'hex') AS \"data\""),
+        )?;
+        let row = rows.first()?;
+        let hex = rows.text(row, "data")?;
+        decode_hex(hex)
+    }
+
     fn extras(&mut self) -> Result<Vec<ExtraObject>, DumpError> {
         if self.flavor == Flavor::Rusty {
             return Ok(Vec::new());
         }
         let mut extras = Vec::new();
+
+        let rows = Rows::fetch(&mut self.client, RULES_SQL)?;
+        for row in &rows.rows {
+            let schema = rows.text(row, "schema")?;
+            let table = rows.text(row, "table_name")?;
+            let qualified = qualified_name(schema, table);
+            let name = quote_ident(rows.text(row, "name")?);
+            let definition = rows.text(row, "definition")?.trim().trim_end_matches(';');
+            let sql = format!("{definition};\n");
+            let display = format!("{name} ON {qualified}");
+            extras.push(ExtraObject {
+                kind: EntryKind::Rule,
+                section: Section::PostData,
+                name: display.clone(),
+                table: Some(qualified.clone()),
+                sql,
+                drop: Some(format!("DROP RULE {name} ON {qualified};\n")),
+                drop_if_exists: Some(format!("DROP RULE IF EXISTS {name} ON {qualified};\n")),
+            });
+            let enabled = rows.text(row, "enabled")?;
+            let state = match enabled {
+                "D" => "DISABLE RULE",
+                "R" => "ENABLE REPLICA RULE",
+                "A" => "ENABLE ALWAYS RULE",
+                _ => "",
+            };
+            if !state.is_empty() {
+                extras.push(ExtraObject {
+                    kind: EntryKind::Other,
+                    section: Section::PostData,
+                    name: format!("RULE STATE {display}"),
+                    table: Some(qualified.clone()),
+                    sql: format!("ALTER TABLE {qualified} {state} {name};\n"),
+                    drop: None,
+                    drop_if_exists: None,
+                });
+            }
+            push_comment(
+                &mut extras,
+                EntryKind::Comment,
+                Section::PostData,
+                &format!("RULE {display}"),
+                &format!("RULE {name} ON {qualified}"),
+                rows.text(row, "comment")?,
+                Some(qualified),
+            );
+        }
 
         let rows = Rows::fetch(&mut self.client, POLICIES_SQL)?;
         for row in &rows.rows {
@@ -1762,6 +1844,26 @@ fn query_result(client: &mut Client, sql: &str) -> Result<QueryResult, DumpError
         .ok_or_else(|| DumpError::Catalog("query returned no result".to_owned()))
 }
 
+fn decode_hex(text: &str) -> Result<Vec<u8>, DumpError> {
+    if text.len() % 2 != 0 {
+        return Err(DumpError::Catalog(
+            "large object hex payload has an odd length".to_owned(),
+        ));
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16).ok_or_else(|| {
+            DumpError::Catalog("large object payload is not hexadecimal".to_owned())
+        })?;
+        let low = (pair[1] as char).to_digit(16).ok_or_else(|| {
+            DumpError::Catalog("large object payload is not hexadecimal".to_owned())
+        })?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Ok(out)
+}
+
 struct Rows {
     index: BTreeMap<String, usize>,
     rows: Vec<Vec<Option<String>>>,
@@ -2233,6 +2335,9 @@ SELECT c.oid::bigint AS "oid",
                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
                    AND d.refclassid = 'pg_class'::regclass AND d.deptype::text IN ('a', 'i')
                  LIMIT 1), '') AS "owned_by_column",
+       EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                 AND d.deptype::text = 'i') AS "identity",
        coalesce((SELECT ps.last_value::text FROM pg_catalog.pg_sequences ps
                  WHERE ps.schemaname = n.nspname AND ps.sequencename = c.relname), '') AS "last_value"
 FROM pg_catalog.pg_class c
@@ -2243,7 +2348,7 @@ WHERE c.relkind::text = 'S'
   AND n.nspname NOT LIKE 'pg_toast%'
   AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text IN ('i', 'e'))
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype::text = 'e')
 ORDER BY n.nspname, c.relname
 "#;
 
@@ -2274,6 +2379,7 @@ SELECT c.oid::text AS "oid",
        coalesce((SELECT pa.attname::text FROM pg_catalog.pg_depend d
                  JOIN pg_catalog.pg_attribute pa ON pa.attrelid = d.refobjid AND pa.attnum = d.refobjsubid
                  WHERE d.objid = c.oid AND d.refobjsubid > 0 LIMIT 1), '') AS "owned_by_column",
+       false AS "identity",
        '' AS "last_value"
 FROM pg_catalog.pg_class c
 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -2306,7 +2412,9 @@ SELECT c.oid::bigint AS "oid",
                  JOIN pg_catalog.pg_foreign_server s ON s.oid = ft.ftserver
                  WHERE ft.ftrelid = c.oid), '') AS "foreign_server",
        EXISTS (SELECT 1 FROM pg_catalog.pg_extension e
-               WHERE c.oid = ANY(e.extconfig)) AS "extension_config"
+               WHERE c.oid = ANY(e.extconfig)) AS "extension_config",
+       c.relrowsecurity AS "row_security",
+       c.relforcerowsecurity AS "force_row_security"
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind::text IN ('r', 'p', 'f', 'v', 'm')
@@ -2336,7 +2444,9 @@ SELECT c.oid::text AS "oid",
        '' AS "parent_schema",
        '' AS "parent_table",
        '' AS "foreign_server",
-       false AS "extension_config"
+       false AS "extension_config",
+       c.relrowsecurity AS "row_security",
+       c.relforcerowsecurity AS "force_row_security"
 FROM pg_catalog.pg_class c
 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_authid u ON u.oid = c.relowner
@@ -2617,6 +2727,34 @@ WHERE NOT t.tgisinternal
   AND n.nspname::text NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname::text NOT LIKE 'pg_toast%'
 ORDER BY n.nspname::text, c.relname::text, t.tgname::text
+"#;
+
+const RULES_SQL: &str = r#"
+SELECT n.nspname AS "schema",
+       c.relname AS "table_name",
+       r.rulename AS "name",
+       pg_get_ruledef(r.oid, true) AS "definition",
+       r.ev_enabled::text AS "enabled",
+       coalesce(obj_description(r.oid, 'pg_rewrite'), '') AS "comment"
+FROM pg_catalog.pg_rewrite r
+JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE r.rulename <> '_RETURN'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_depend d
+      WHERE d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.deptype::text = 'e')
+ORDER BY n.nspname, c.relname, r.rulename
+"#;
+
+const LARGE_OBJECTS_SQL: &str = r#"
+SELECT m.oid::bigint AS "oid",
+       pg_get_userbyid(m.lomowner) AS "owner",
+       m.lomacl AS "acl",
+       coalesce(obj_description(m.oid, 'pg_largeobject'), '') AS "comment"
+FROM pg_catalog.pg_largeobject_metadata m
+ORDER BY m.oid
 "#;
 
 const POLICIES_SQL: &str = r#"

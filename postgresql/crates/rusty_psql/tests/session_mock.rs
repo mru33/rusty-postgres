@@ -194,6 +194,10 @@ fn respond(stream: &mut std::net::TcpStream, sql: &str, state: &Arc<Mutex<MockSt
             .with_detail("there is no such relation")
             .with_hint("create it first");
         out.extend(error_response(&fields));
+    } else if sql.contains("positioned") {
+        let fields = ErrorFields::new("ERROR", "42703", "column \"nope\" does not exist")
+            .with_position(8);
+        out.extend(error_response(&fields));
     } else if sql.contains("AS answer") {
         out.extend(row_description(&[field("answer", 23), field("label", 25)]));
         out.extend(data_row(&[Some(b"42"), Some(b"x")]));
@@ -1068,7 +1072,66 @@ fn html_output_is_a_table() {
     server.join();
     let text = binary_stdout(&output);
     assert!(text.contains("<table border=\"1\">"), "{text}");
-    assert!(text.contains("<td>1</td>"), "{text}");
+    assert!(text.contains("<th align=\"center\">?column?</th>"), "{text}");
+    assert!(text.contains("<td align=\"left\">1</td>"), "{text}");
+    assert!(text.contains("<p>(1 row)<br />\n</p>"), "{text}");
+}
+
+#[test]
+fn markdown_output_is_a_table() {
+    let server = MockServer::start();
+    let output = run_binary(&server, &["--markdown"], "SELECT 1;\n");
+    server.join();
+    let text = binary_stdout(&output);
+    assert!(text.contains("| ?column? |"), "{text}");
+    assert!(text.contains("| --- |"), "{text}");
+    assert!(text.contains("| 1 |"), "{text}");
+    assert!(text.ends_with("(1 row)\n"), "{text}");
+}
+
+#[test]
+fn pset_format_markdown_renders_a_table() {
+    let run = run_script("\\pset format markdown\nSELECT 42 AS answer;\n");
+    assert!(!run.had_error, "{}", run.err);
+    assert!(run.out.contains("| answer | label |"), "{}", run.out);
+    assert!(run.out.contains("| --- | --- |"), "{}", run.out);
+    assert!(run.out.contains("| 42 | x |"), "{}", run.out);
+}
+
+#[test]
+fn error_position_prints_line_and_caret() {
+    let run = run_script("SELECT positioned;\n");
+    assert!(run.had_error);
+    assert!(
+        run.err.contains("ERROR:  column \"nope\" does not exist"),
+        "{}",
+        run.err
+    );
+    assert!(
+        run.err.contains("LINE 1: SELECT positioned;"),
+        "{}",
+        run.err
+    );
+    assert!(run.err.contains("^"), "{}", run.err);
+}
+
+#[test]
+fn verbosity_variable_controls_error_rendering() {
+    let terse = run_script("\\set VERBOSITY terse\nSELECT boom;\n");
+    assert!(terse.had_error);
+    assert_eq!(terse.err.trim(), "ERROR:  relation \"boom\" does not exist");
+
+    let sqlstate = run_script("\\set VERBOSITY sqlstate\nSELECT boom;\n");
+    assert!(sqlstate.had_error);
+    assert_eq!(sqlstate.err.trim(), "ERROR:  42P01");
+
+    let verbose = run_script("\\set VERBOSITY verbose\nSELECT boom;\n");
+    assert!(verbose.had_error);
+    assert!(
+        verbose.err.contains("ERROR:  42P01: relation \"boom\" does not exist"),
+        "{}",
+        verbose.err
+    );
 }
 
 #[test]

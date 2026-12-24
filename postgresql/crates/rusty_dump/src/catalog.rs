@@ -35,6 +35,8 @@ pub struct Catalog {
     pub triggers: Vec<Trigger>,
     /// Additional objects that are emitted as prepared entries.
     pub extras: Vec<ExtraObject>,
+    /// Large objects with their metadata and contents.
+    pub large_objects: Vec<LargeObject>,
 }
 
 /// A catalog object that is emitted as a prepared archive entry.
@@ -228,6 +230,10 @@ pub struct Relation {
     ///
     /// Such tables are created by their extension, but their data is dumped.
     pub extension_config: bool,
+    /// Whether row-level security is enabled on this relation.
+    pub row_security: bool,
+    /// Whether row-level security is forced for the table owner.
+    pub force_row_security: bool,
 }
 
 impl Relation {
@@ -346,6 +352,21 @@ pub struct Index {
     pub owner: String,
 }
 
+/// A large object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LargeObject {
+    /// Large object OID.
+    pub oid: u32,
+    /// Owner role.
+    pub owner: String,
+    /// ACL items.
+    pub acl: Vec<String>,
+    /// Comment, if any.
+    pub comment: Option<String>,
+    /// Raw contents.
+    pub data: Vec<u8>,
+}
+
 /// A sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sequence {
@@ -371,6 +392,11 @@ pub struct Sequence {
     pub is_called: bool,
     /// Column the sequence is owned by.
     pub owned_by: Option<OwnedBy>,
+    /// Whether this sequence backs an identity column.
+    ///
+    /// Identity sequences are created by their table definition, so only
+    /// their current value is dumped.
+    pub identity: bool,
 }
 
 impl Sequence {

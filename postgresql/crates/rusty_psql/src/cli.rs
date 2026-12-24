@@ -261,6 +261,10 @@ impl Cli {
                 reject_inline(inline, &option)?;
                 self.format = Some(OutputFormat::Html);
             }
+            "markdown" => {
+                reject_inline(inline, &option)?;
+                self.format = Some(OutputFormat::Markdown);
+            }
             "expanded" => {
                 reject_inline(inline, &option)?;
                 self.format = Some(OutputFormat::Expanded);
@@ -320,6 +324,7 @@ impl Cli {
                 'w' => self.no_password = true,
                 'X' => self.no_psqlrc = true,
                 'A' => self.format = Some(OutputFormat::Unaligned),
+                'H' => self.format = Some(OutputFormat::Html),
                 't' => self.tuples_only = true,
                 'q' => self.quiet = true,
                 'n' => self.no_readline = true,

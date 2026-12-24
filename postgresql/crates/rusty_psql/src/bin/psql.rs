@@ -43,7 +43,8 @@ Options:
   -q, --quiet             quiet mode (no messages)
   -x, --expanded          expanded table output mode
       --csv               CSV (Comma Separated Values) output mode
-      --html              HTML table output mode
+  -H, --html              HTML table output mode
+      --markdown          Markdown table output mode
   -z, --field-separator-zero   set unaligned field separator to a zero byte
   -0, --record-separator-zero  set unaligned record separator to a zero byte
   -P, --pset=VAR[=ARG]     set a printing option (for example pager=off)

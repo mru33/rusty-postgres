@@ -462,6 +462,7 @@ fn server_error_preserves_sqlstate_and_connection_stays_usable() {
             message,
             detail,
             hint,
+            ..
         } => {
             assert_eq!(severity, "ERROR");
             assert_eq!(code, "42P01");

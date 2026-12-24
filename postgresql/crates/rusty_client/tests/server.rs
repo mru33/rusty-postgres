@@ -26,16 +26,24 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
+        Self::new_with(AuthMethod::Trust, AuthMethod::Trust, None)
+    }
+
+    fn new_with(auth_local: AuthMethod, auth_host: AuthMethod, password: Option<&str>) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("rusty_client_e2e_{}_{}", std::process::id(), id));
         let _ = std::fs::remove_dir_all(&directory);
         let mut options = Options::with_pgdata(&directory);
         options.username = Some("postgres".to_owned());
-        options.auth_local = AuthMethod::Trust;
-        options.auth_host = AuthMethod::Trust;
+        options.auth_local = auth_local;
+        options.auth_host = auth_host;
+        options.pwprompt = password.is_some();
         options.no_locale = true;
-        let mut input = Cursor::new(Vec::new());
+        let input_bytes = password
+            .map(|password| format!("{password}\n").into_bytes())
+            .unwrap_or_default();
+        let mut input = Cursor::new(input_bytes);
         let mut out = Vec::new();
         let mut err = Vec::new();
         initialize(&options, &mut input, &mut out, &mut err).unwrap_or_else(|error| {
@@ -63,10 +71,19 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
+        Self::start_with(AuthMethod::Trust, AuthMethod::Trust, None, false)
+    }
+
+    fn start_with(
+        auth_local: AuthMethod,
+        auth_host: AuthMethod,
+        password: Option<&str>,
+        ssl: bool,
+    ) -> Self {
         let guard = SERVER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cluster = Cluster::new();
+        let cluster = Cluster::new_with(auth_local, auth_host, password);
         let sockets = cluster.path().join("sockets");
         std::fs::create_dir_all(&sockets).expect("socket directory");
         let mut config = Config::new();
@@ -87,6 +104,9 @@ impl TestServer {
             )
             .expect("data directory");
         config.set("log_statement", "none").expect("quiet logs");
+        if ssl {
+            config.set("ssl", "on").expect("enable ssl");
+        }
         let handle = Server::start(config).expect("server starts");
         Self {
             handle,
@@ -528,4 +548,113 @@ fn notice_handler_is_installed_and_released() {
     assert!(seen.lock().expect("notice lock").is_empty());
 
     client.close().expect("clean termination");
+}
+
+
+#[test]
+fn scram_sha256_authentication_is_negotiated() {
+    let server = TestServer::start_with(
+        AuthMethod::Trust,
+        AuthMethod::ScramSha256,
+        Some("s3cret"),
+        false,
+    );
+
+    let connect = |password: Option<&str>| {
+        let mut options = ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Disable);
+        if let Some(password) = password {
+            options = options.with_password(password);
+        }
+        Client::connect(options)
+    };
+
+    let mut client = connect(Some("s3cret")).expect("correct password connects");
+    let results = run(&mut client, "SELECT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    client.close().expect("clean termination");
+
+    let error = connect(Some("wrong"))
+        .err()
+        .expect("wrong password is rejected");
+    assert_eq!(error.sqlstate(), Some("28P01"), "{error:?}");
+
+    let error = connect(None).err().expect("missing password is rejected");
+    assert!(matches!(error, ClientError::Auth(_)), "{error:?}");
+
+    // The local socket still uses trust.
+    let mut local = server.connect_unix();
+    let results = run(&mut local, "SELECT 2");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+    local.close().expect("clean termination");
+}
+
+#[test]
+fn tls_negotiation_against_the_real_server() {
+    let server = TestServer::start_with(AuthMethod::Trust, AuthMethod::Trust, None, true);
+
+    let mut require = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Require),
+    )
+    .expect("require negotiates TLS");
+    let results = run(&mut require, "SELECT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    require.close().expect("clean termination");
+
+    let mut prefer = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Prefer),
+    )
+    .expect("prefer negotiates TLS");
+    let results = run(&mut prefer, "SELECT 2");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+    prefer.close().expect("clean termination");
+
+    let error = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull),
+    )
+    .err()
+    .expect("verify-full without a CA is rejected");
+    assert!(matches!(error, ClientError::Tls(_)), "{error:?}");
+}
+
+#[test]
+fn ssl_prefer_falls_back_and_require_fails_when_server_has_no_tls() {
+    let server = TestServer::start();
+    let mut client = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Prefer),
+    )
+    .expect("prefer falls back to plaintext");
+    let results = run(&mut client, "SELECT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    client.close().expect("clean termination");
+
+    let error = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Require),
+    )
+    .err()
+    .expect("require fails without TLS");
+    assert!(matches!(error, ClientError::Unsupported(_)), "{error:?}");
 }
