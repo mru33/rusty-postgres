@@ -63,6 +63,7 @@ use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, Tran
 use rusty_planner::plan::{Plan, PlanColumn, Project};
 use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
+use rusty_plpgsql::{PlpgsqlFunction, Spi, SpiError, SpiPlan, SpiResult};
 use rusty_sql::ast::{
     AlterDatabaseAction, AlterDatabaseStmt, AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
@@ -72,7 +73,7 @@ use rusty_sql::ast::{
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableStmt, CreateTablespaceStmt, CreateTriggerStmt,
-    CreateTypeStmt, CreateViewStmt, DropObjectType, DropStmt, Expr, ExprKind, FromItem,
+    CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr, ExprKind, FromItem,
     FromRelation, FunctionParamMode, IndexColumn, InsertSource, ObjectName, PolicyCommand,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
     Statement, TruncateStmt, TypeName, VacuumStmt,
@@ -1794,6 +1795,7 @@ impl EngineInner {
             context.backend_pid,
             &context.user,
             &context.database,
+            &mut context.command_id,
         );
         if result
             .as_ref()
@@ -2098,6 +2100,7 @@ impl EngineInner {
         session_id: i32,
         user: &str,
         database: &str,
+        command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         match statement {
             Statement::CreateTable(create) => {
@@ -2171,6 +2174,16 @@ impl EngineInner {
             Statement::CreateTrigger(create) => self.create_trigger(create, xid, command_id, &user),
             Statement::CreatePolicy(create) => self.create_policy(create, xid, command_id),
             Statement::AlterPolicy(alter) => self.alter_policy(alter, snapshot, xid, command_id),
+            Statement::Do(do_stmt) => self.execute_do(
+                do_stmt,
+                xid,
+                batch_size,
+                access_method,
+                session_id,
+                user,
+                database,
+                command_counter,
+            ),
             Statement::Utility(utility) if utility.kind == "REFRESH" => self
                 .refresh_materialized_view(
                     &utility.text,
@@ -2182,6 +2195,53 @@ impl EngineInner {
                 ),
             other => Err(DbError::feature_not_supported(statement_name(other))),
         }
+    }
+
+    /// Executes a `DO` anonymous PL/pgSQL block.
+    ///
+    /// The block is compiled as a parameterless procedure and run through
+    /// [`EngineSpi`], so its SQL statements execute on this engine's storage
+    /// in the caller's transaction. Each inner statement gets its own command
+    /// id (advanced on `command_counter`, which aliases the session's
+    /// transaction command counter) and a fresh snapshot, matching
+    /// `READ COMMITTED` statement semantics. Savepoints opened by the
+    /// interpreter for `BEGIN ... EXCEPTION` blocks are no-ops here (the
+    /// engine has no data savepoint rollback), and `RAISE NOTICE` output is
+    /// dropped because [`QueryResult`] carries no notices.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_do(
+        &mut self,
+        do_stmt: &DoStmt,
+        xid: TransactionId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<QueryResult, DbError> {
+        if let Some(language) = &do_stmt.language
+            && !language.value.eq_ignore_ascii_case("plpgsql")
+        {
+            return Err(DbError::feature_not_supported(&format!(
+                "DO language \"{}\"",
+                language.value
+            )));
+        }
+        let mut function =
+            PlpgsqlFunction::compile_procedure(&do_stmt.code, &[]).map_err(plpgsql_to_db)?;
+        let mut spi = EngineSpi {
+            inner: self,
+            xid,
+            command_counter,
+            batch_size,
+            access_method: access_method.to_owned(),
+            session_id,
+            user: user.to_owned(),
+            database: database.to_owned(),
+        };
+        function.call(&[], &mut spi).map_err(plpgsql_to_db)?;
+        Ok(QueryResult::command("DO"))
     }
 
     /// Routes each row of an `INSERT` into a partitioned table to the matching
@@ -11186,6 +11246,193 @@ fn returning_fields(
         .collect()
 }
 
+/// A [`Spi`] adapter that runs PL/pgSQL statements on the server engine
+/// itself, in the `DO` block's transaction, so effects are visible to later
+/// statements of the same session.
+struct EngineSpi<'a> {
+    inner: &'a mut EngineInner,
+    xid: TransactionId,
+    command_counter: &'a mut u32,
+    batch_size: usize,
+    access_method: String,
+    session_id: i32,
+    user: String,
+    database: String,
+}
+
+impl Spi for EngineSpi<'_> {
+    fn prepare(&mut self, sql: &str, param_types: &[u32]) -> Result<SpiPlan, SpiError> {
+        rusty_sql::parse_sql(sql).map_err(|error| {
+            SpiError::new(
+                sqlstate::SYNTAX_ERROR,
+                format!("{} at or near \"{}\"", error.message, error.near),
+            )
+        })?;
+        Ok(SpiPlan::new(sql.to_owned(), param_types.to_vec()))
+    }
+
+    fn execute(&mut self, plan: &SpiPlan, params: &[Datum]) -> Result<SpiResult, SpiError> {
+        let statements = rusty_sql::parse_sql(&plan.sql).map_err(|error| {
+            SpiError::new(
+                sqlstate::SYNTAX_ERROR,
+                format!("{} at or near \"{}\"", error.message, error.near),
+            )
+        })?;
+        let mut result = SpiResult::default();
+        for statement in &statements {
+            if matches!(statement, Statement::Empty(_)) {
+                continue;
+            }
+            *self.command_counter = self.command_counter.saturating_add(1);
+            let command_id = CommandId::from_u32(*self.command_counter);
+            let snapshot = self.inner.snapshot(command_id);
+            let outcome = self.inner.run(
+                statement,
+                params,
+                &snapshot,
+                self.xid,
+                command_id,
+                self.batch_size.max(1),
+                &self.access_method,
+                self.session_id,
+                &self.user,
+                &self.database,
+                &mut *self.command_counter,
+            );
+            let outcome = outcome.map_err(db_to_spi)?;
+            result = SpiResult::new(outcome.rows.clone(), outcome.tag.clone())
+                .with_columns(
+                    outcome
+                        .fields
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .collect(),
+                )
+                .with_column_types(
+                    outcome
+                        .fields
+                        .iter()
+                        .map(|field| field.type_oid.max(0) as u32)
+                        .collect(),
+                );
+        }
+        Ok(result)
+    }
+}
+
+/// Converts a server error into the SPI error PL/pgSQL consumes.
+fn db_to_spi(error: DbError) -> SpiError {
+    let mut converted = SpiError::new(error.code, error.message);
+    converted.detail = error.detail;
+    converted.hint = error.hint;
+    converted
+}
+
+/// Converts a PL/pgSQL error into a server error.
+fn plpgsql_to_db(error: rusty_plpgsql::PlpgsqlError) -> DbError {
+    let mut converted = DbError::new(static_sqlstate(&error.sqlstate), error.message);
+    if let Some(detail) = error.detail {
+        converted = converted.with_detail(detail.into_string());
+    }
+    if let Some(hint) = error.hint {
+        converted = converted.with_hint(hint.into_string());
+    }
+    if let Some(position) = error.position {
+        converted = converted.with_position(i32::try_from(position + 1).unwrap_or(i32::MAX));
+    }
+    converted
+}
+
+/// Maps a (dynamic) SQLSTATE onto a `'static` code for [`DbError`]; codes
+/// outside the recognised set fall back to `XX000`.
+fn static_sqlstate(code: &str) -> &'static str {
+    match code {
+        "00000" => "00000",
+        "01000" => "01000",
+        "02000" => "02000",
+        "08000" => "08000",
+        "08003" => "08003",
+        "08006" => "08006",
+        "0A000" => "0A000",
+        "0Z002" => "0Z002",
+        "20000" => "20000",
+        "21000" => "21000",
+        "22001" => "22001",
+        "22002" => "22002",
+        "22003" => "22003",
+        "22004" => "22004",
+        "22005" => "22005",
+        "22007" => "22007",
+        "22008" => "22008",
+        "22012" => "22012",
+        "22023" => "22023",
+        "22P01" => "22P01",
+        "22P02" => "22P02",
+        "23001" => "23001",
+        "23502" => "23502",
+        "23503" => "23503",
+        "23505" => "23505",
+        "23514" => "23514",
+        "23P01" => "23P01",
+        "24000" => "24000",
+        "25001" => "25001",
+        "25002" => "25002",
+        "25P01" => "25P01",
+        "25P02" => "25P02",
+        "26000" => "26000",
+        "2D000" => "2D000",
+        "2F000" => "2F000",
+        "34000" => "34000",
+        "3B001" => "3B001",
+        "3D000" => "3D000",
+        "3F000" => "3F000",
+        "40001" => "40001",
+        "40P01" => "40P01",
+        "42000" => "42000",
+        "42501" => "42501",
+        "42601" => "42601",
+        "42602" => "42602",
+        "42701" => "42701",
+        "42702" => "42702",
+        "42703" => "42703",
+        "42704" => "42704",
+        "42706" => "42706",
+        "42710" => "42710",
+        "42723" => "42723",
+        "42725" => "42725",
+        "42804" => "42804",
+        "42846" => "42846",
+        "42883" => "42883",
+        "42P01" => "42P01",
+        "42P02" => "42P02",
+        "42P05" => "42P05",
+        "42P06" => "42P06",
+        "42P07" => "42P07",
+        "42830" => "42830",
+        "44000" => "44000",
+        "53100" => "53100",
+        "53200" => "53200",
+        "53300" => "53300",
+        "53400" => "53400",
+        "54000" => "54000",
+        "54001" => "54001",
+        "55000" => "55000",
+        "55P02" => "55P02",
+        "55P03" => "55P03",
+        "57014" => "57014",
+        "57P01" => "57P01",
+        "57P02" => "57P02",
+        "57P03" => "57P03",
+        "58030" => "58030",
+        "P0001" => "P0001",
+        "P0002" => "P0002",
+        "P0003" => "P0003",
+        "P0004" => "P0004",
+        "XX000" => "XX000",
+        _ => sqlstate::INTERNAL_ERROR,
+    }
+}
+
 fn is_write(statement: &Statement) -> bool {
     match statement {
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
@@ -11220,6 +11467,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateSubscription(_)
         | Statement::AlterSubscription(_) => true,
         Statement::Drop(_) => true,
+        Statement::Do(_) => true,
         Statement::Utility(utility) if utility.kind == "REFRESH" => true,
         _ => false,
     }
@@ -11266,6 +11514,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
+        Statement::Do(_) => "DO",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
         _ => "statement",

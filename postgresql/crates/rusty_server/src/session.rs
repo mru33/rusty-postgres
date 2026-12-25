@@ -1842,6 +1842,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::AlterPublication(_)
         | Statement::CreateSubscription(_)
         | Statement::AlterSubscription(_) => true,
+        Statement::Do(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,
         Statement::Utility(utility) if utility.kind == "REFRESH" => true,

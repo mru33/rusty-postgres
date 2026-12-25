@@ -293,6 +293,47 @@ fn temporary_table_is_invisible_to_other_sessions() {
 }
 
 #[test]
+fn do_block_executes_plpgsql_code() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE do_t (id int)");
+    let results = run(
+        &mut client,
+        "DO $$ BEGIN INSERT INTO do_t VALUES (1); END $$",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("DO"));
+    let results = run(&mut client, "SELECT id FROM do_t");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    // Explicit PL/pgSQL language, and a second statement inside the block
+    // seeing the first one's effect.
+    let results = run(
+        &mut client,
+        "DO $$ BEGIN INSERT INTO do_t VALUES (2); END $$ LANGUAGE plpgsql",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("DO"));
+    run(
+        &mut client,
+        "DO $$ DECLARE n int; BEGIN SELECT count(*) INTO n FROM do_t; \
+         INSERT INTO do_t VALUES (n + 10); END $$",
+    );
+    let results = run(&mut client, "SELECT id FROM do_t ORDER BY id");
+    assert_eq!(results[0].rows.len(), 3);
+    assert_eq!(text(&results[0], 2, 0).as_deref(), Some("12"));
+
+    let error = client
+        .simple_query("DO $$ BEGIN END $$ LANGUAGE sql")
+        .expect_err("unsupported DO language");
+    assert_eq!(error.sqlstate(), Some("0A000"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn unsupported_create_forms_report_0a000() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
