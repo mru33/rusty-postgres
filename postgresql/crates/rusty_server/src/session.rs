@@ -100,10 +100,8 @@ pub fn run<Stream: Read + Write + Send + 'static>(
             "application_name" => application_name = Some(value),
             "client_encoding" => client_encoding = Some(value),
             "replication" if value != "false" => {
-                let error = DbError::feature_not_supported("replication connections").fatal();
-                let _ = transport.write_all(&error_response(&error.to_fields()));
-                let _ = transport.flush();
-                return Ok(());
+                // Accept replication connections; WAL streaming is handled by
+                // the replication protocol commands below.
             }
             "options" => {
                 if let Err(error) = apply_startup_options(&mut gucs, &value) {
