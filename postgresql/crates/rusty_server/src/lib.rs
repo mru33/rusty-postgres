@@ -88,7 +88,7 @@
 //! CONCURRENTLY`, non-B-tree index methods, expression indexes and partial
 //! indexes return `0A000`. Set operations, subqueries and window functions
 //! also return `0A000`. `CREATE FUNCTION`, `CREATE VIEW`, `CREATE DOMAIN`,
-//! `CREATE TYPE`, `CREATE ROLE` and `CREATE SCHEMA` return `0A000` because the
+//! `CREATE ROLE` and `CREATE SCHEMA` return `0A000` because the
 //! statement forms are not modeled by the server engine.
 //!
 //! ## Authentication and TLS
