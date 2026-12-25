@@ -194,9 +194,8 @@ fn dump_and_restore_roundtrip_on_our_server() {
     apply(
         "ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id)",
     );
-    if apply("CREATE TYPE mood AS ENUM ('happy', 'sad')") {
-        apply("ALTER TABLE users ADD COLUMN mood mood");
-    }
+    apply("CREATE TYPE mood AS ENUM ('happy', 'sad')");
+    apply("ALTER TABLE users ADD COLUMN mood mood");
     apply("CREATE SEQUENCE order_seq START WITH 10");
     apply(
         "CREATE FUNCTION dbl(n integer) RETURNS integer
