@@ -2113,7 +2113,7 @@ impl EngineInner {
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
             }
             Statement::Explain(explain) => self.explain(&explain.statement, session_id),
@@ -10092,6 +10092,7 @@ impl EngineInner {
             Plan::Insert(node) => (node.relation_oid, &node.returning),
             Plan::Update(node) => (node.relation_oid, &node.returning),
             Plan::Delete(node) => (node.relation_oid, &node.returning),
+            Plan::Merge(node) => (node.relation_oid, &node.returning),
             _ => {
                 return Err(DbError::new(
                     sqlstate::INTERNAL_ERROR,
@@ -10121,6 +10122,7 @@ impl EngineInner {
             Plan::Insert(_) => format!("INSERT 0 {}", counts.inserted),
             Plan::Update(_) => format!("UPDATE {}", counts.updated),
             Plan::Delete(_) => format!("DELETE {}", counts.deleted),
+            Plan::Merge(_) => format!("MERGE {}", counts.inserted + counts.updated + counts.deleted),
             _ => String::new(),
         };
         Ok(QueryResult::new(
