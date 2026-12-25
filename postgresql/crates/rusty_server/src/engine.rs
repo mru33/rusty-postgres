@@ -243,6 +243,7 @@ enum Request {
     Execute {
         context: TxnContext,
         statement: Statement,
+        params: Vec<rusty_types::Datum>,
         batch_size: usize,
         access_method: String,
         reply: SyncSender<(TxnContext, Result<QueryResult, DbError>)>,
@@ -688,6 +689,7 @@ impl Engine {
         self.send(Request::Execute {
             context: context.clone(),
             statement: statement.clone(),
+            params: params.to_vec(),
             batch_size,
             access_method: access_method.to_owned(),
             reply: reply_tx,
@@ -789,13 +791,14 @@ fn engine_loop(requests: Receiver<Request>) {
             Request::Execute {
                 context,
                 statement,
+                params,
                 batch_size,
                 access_method,
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
-                        inner.run_context(context, statement, batch_size, &access_method)
+                        inner.run_context(context, statement, params, batch_size, &access_method)
                     }
                     None => (context, Err(engine_gone())),
                 };
@@ -1756,6 +1759,7 @@ impl EngineInner {
         &mut self,
         mut context: TxnContext,
         statement: Statement,
+        params: Vec<rusty_types::Datum>,
         batch_size: usize,
         access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
@@ -1781,6 +1785,7 @@ impl EngineInner {
 
         let result = self.run(
             &statement,
+            &params,
             &snapshot,
             current_xid,
             command_id,
@@ -2084,6 +2089,7 @@ impl EngineInner {
     fn run(
         &mut self,
         statement: &Statement,
+        params: &[rusty_types::Datum],
         snapshot: &Snapshot,
         xid: TransactionId,
         command_id: CommandId,
@@ -2106,9 +2112,9 @@ impl EngineInner {
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
-            Statement::Select(_) => self.select(statement, snapshot, xid, batch_size, session_id),
+            Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                self.modify(statement, snapshot, xid, command_id, batch_size, session_id)
+                self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
             }
             Statement::Explain(explain) => self.explain(&explain.statement, session_id),
             Statement::CreatePublication(create) => {
@@ -2258,6 +2264,7 @@ impl EngineInner {
             routed.source = InsertSource::Values(vec![row.clone()]);
             let result = self.modify(
                 &Statement::Insert(routed),
+                &[],
                 snapshot,
                 xid,
                 command_id,
@@ -9182,6 +9189,7 @@ impl EngineInner {
         let plan = self.plan(&Statement::Select(query.clone()), session_id)?;
         let (batches, _) = self.execute_plan(
             &plan,
+            &[],
             snapshot,
             xid,
             command_id,
@@ -10017,6 +10025,7 @@ impl EngineInner {
     fn select(
         &mut self,
         statement: &Statement,
+        params: &[rusty_types::Datum],
         snapshot: &Snapshot,
         xid: TransactionId,
         batch_size: usize,
@@ -10025,6 +10034,7 @@ impl EngineInner {
         let plan = self.plan(statement, session_id)?;
         let (batches, _) = self.execute_plan(
             &plan,
+            params,
             snapshot,
             xid,
             CommandId::FIRST,
@@ -10059,6 +10069,7 @@ impl EngineInner {
     fn modify(
         &mut self,
         statement: &Statement,
+        params: &[rusty_types::Datum],
         snapshot: &Snapshot,
         xid: TransactionId,
         command_id: CommandId,
@@ -10098,6 +10109,7 @@ impl EngineInner {
         }
         let (batches, counts) = self.execute_plan(
             &plan,
+            params,
             snapshot,
             xid,
             command_id,
@@ -10123,6 +10135,7 @@ impl EngineInner {
     fn execute_plan(
         &mut self,
         plan: &Plan,
+        params: &[rusty_types::Datum],
         snapshot: &Snapshot,
         xid: TransactionId,
         command_id: CommandId,
@@ -10174,6 +10187,7 @@ impl EngineInner {
             Rc::clone(&store),
             batch_size,
             sink_oid,
+            params,
         );
         let heap = match Rc::try_unwrap(store) {
             Ok(heap) => heap.into_inner(),
@@ -10723,11 +10737,13 @@ fn run_executor(
     store: Rc<RefCell<HeapStore>>,
     batch_size: usize,
     sink_oid: Option<Oid>,
+    params: &[rusty_types::Datum],
 ) -> Result<Vec<Batch>, DbError> {
     let snapshot = store.borrow().snapshot.clone();
     let mut executor = Executor::with_config(
         ExecConfig::with_batch_size(batch_size.max(1)).with_snapshot(snapshot),
     );
+    executor.set_params(params.to_vec());
     let mut oids = BTreeSet::new();
     collect_relation_oids(plan, &mut oids);
     for oid in oids {
