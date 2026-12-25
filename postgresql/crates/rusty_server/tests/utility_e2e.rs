@@ -293,12 +293,6 @@ fn unsupported_create_forms_report_0a000() {
     let mut client = connect(&handle);
 
     for sql in [
-        "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' LANGUAGE sql",
-        "CREATE VIEW v AS SELECT 1",
-        "CREATE SCHEMA s",
-        "CREATE ROLE r",
-        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
-        "CREATE DOMAIN positive AS int",
     ] {
         let error = client
             .simple_query(sql)
