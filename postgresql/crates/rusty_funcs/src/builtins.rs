@@ -56,6 +56,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     geometry::register(registry)?;
     hooks::register(registry)?;
     misc::register(registry)?;
+    crate::pg_catalog_intro::register(registry)?;
     session::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;

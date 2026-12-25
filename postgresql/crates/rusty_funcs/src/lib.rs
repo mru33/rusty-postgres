@@ -120,6 +120,7 @@ mod jsonb;
 mod jsonpath;
 mod math;
 mod misc;
+mod pg_catalog_intro;
 mod money;
 mod network;
 mod numeric_ops;
