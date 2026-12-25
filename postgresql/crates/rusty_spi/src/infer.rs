@@ -62,6 +62,7 @@ pub(crate) fn infer_param_types(query: &mut Query, declared: &[u32]) {
             }
         }
         Query::CreateTable(_) => {}
+        _ => {}
     }
 }
 

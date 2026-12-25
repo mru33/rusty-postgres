@@ -1018,6 +1018,34 @@ impl SpiSession {
                         row
                     })?;
                 }
+                AlterTableAction::SetDefault { column, value } => {
+                    let attribute = self.catalog.attribute(relation, &column.value).map_err(|_| {
+                        SpiBridgeError::Sql {
+                            sqlstate: "42703".to_owned(),
+                            message: format!(
+                                "column \"{}\" of relation \"{table_name}\" does not exist",
+                                column.value
+                            ),
+                        }
+                    })?;
+                    let attnum = attribute.attnum;
+                    let expression = rusty_sql::deparse_expr(value);
+                    self.catalog
+                        .set_attribute_default(relation, attnum, Some(expression))?;
+                }
+                AlterTableAction::DropDefault { column } => {
+                    let attribute = self.catalog.attribute(relation, &column.value).map_err(|_| {
+                        SpiBridgeError::Sql {
+                            sqlstate: "42703".to_owned(),
+                            message: format!(
+                                "column \"{}\" of relation \"{table_name}\" does not exist",
+                                column.value
+                            ),
+                        }
+                    })?;
+                    self.catalog
+                        .set_attribute_default(relation, attribute.attnum, None)?;
+                }
                 AlterTableAction::RenameTable(_) | AlterTableAction::RenameColumn { .. } => {
                     return Err(SpiBridgeError::Unsupported(
                         "ALTER TABLE RENAME is not supported".to_owned(),
