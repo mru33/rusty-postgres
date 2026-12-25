@@ -165,6 +165,12 @@ fn alter_table_supports_the_parsed_actions() {
         .expect_err("missing column");
     assert_eq!(error.sqlstate(), Some("42703"));
 
+    run(&mut client, "ALTER TABLE renamed ALTER COLUMN id SET DEFAULT 42");
+    run(&mut client, "INSERT INTO renamed DEFAULT VALUES");
+    let results = run(&mut client, "SELECT id FROM renamed WHERE id = 42");
+    assert_eq!(results[0].rows.len(), 1);
+    run(&mut client, "ALTER TABLE renamed ALTER COLUMN id DROP DEFAULT");
+
     let results = run(
         &mut client,
         "SELECT count(*) FROM pg_class WHERE relname::text = 'renamed'",
