@@ -235,14 +235,14 @@ fn named_portal_roundtrip() {
 }
 
 #[test]
-fn text_query_parameters_are_rejected_cleanly() {
+fn text_query_parameters_are_accepted() {
     let server = TestServer::start();
     let mut client = server.connect_tcp();
 
-    let error = client
+    let results = client
         .execute("SELECT $1::int4", &[Some("7")])
-        .expect_err("the server does not accept query parameters");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+        .expect("the server accepts text query parameters");
+    assert_eq!(text(&results, 0, 0).as_deref(), Some("7"));
 
     let results = run(&mut client, "SELECT 1");
     assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
@@ -353,18 +353,18 @@ fn copy_binary_is_rejected_cleanly() {
 }
 
 #[test]
-fn binary_parameter_and_result_formats_are_rejected_cleanly() {
+fn binary_parameter_format_is_accepted_binary_result_rejected() {
     let server = TestServer::start();
     let mut client = server.connect_tcp();
 
-    let error = client
+    let results = client
         .execute_typed(
             "SELECT $1::int4",
             &[Value::Binary(BinaryValue::Int4(7))],
             &[],
         )
-        .expect_err("the server does not accept binary parameters");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+        .expect("the server accepts binary parameters");
+    assert_eq!(text(&results, 0, 0).as_deref(), Some("7"));
 
     let error = client
         .execute_typed("SELECT 1", &[], &[FormatCode::Binary])
@@ -498,9 +498,9 @@ fn pgpass_lookup_supplies_a_password() {
 }
 
 #[test]
-fn replication_startup_is_rejected() {
+fn replication_startup_is_accepted() {
     let server = TestServer::start();
-    let error = Client::connect(
+    let client = Client::connect(
         ClientOptions::new("postgres")
             .with_host("127.0.0.1")
             .with_port(server.port())
@@ -508,8 +508,8 @@ fn replication_startup_is_rejected() {
             .with_sslmode(SslMode::Disable)
             .with_replication("database"),
     )
-    .expect_err("replication connections are rejected");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    .expect("replication connections are accepted");
+    client.close().expect("clean termination");
 }
 
 #[test]

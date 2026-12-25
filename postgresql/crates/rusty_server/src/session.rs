@@ -1110,7 +1110,21 @@ impl Session {
                                 .copied()
                                 .unwrap_or(0);
                             let oid = if oid == 0 {
-                                rusty_types::oid::OID_TEXT
+                                // Infer from the described result shape when the
+                                // client left the parameter type unspecified
+                                // (e.g. `SELECT $1::int4` describes int4).
+                                match &prepared.fields {
+                                    Some(fields) if fields.len() == bind.parameters.len() => {
+                                        fields
+                                            .get(index)
+                                            .map(|field| field.type_oid as u32)
+                                            .unwrap_or(rusty_types::oid::OID_TEXT)
+                                    }
+                                    Some(fields) if fields.len() == 1 && bind.parameters.len() == 1 => {
+                                        fields[0].type_oid as u32
+                                    }
+                                    _ => rusty_types::oid::OID_TEXT,
+                                }
                             } else {
                                 oid as u32
                             };
