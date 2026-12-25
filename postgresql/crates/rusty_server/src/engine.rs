@@ -71,11 +71,11 @@ use rusty_sql::ast::{
     CommentStmt, CopyStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
-    CreateSubscriptionStmt, CreateTableStmt, CreateTablespaceStmt, CreateTriggerStmt,
-    CreateTypeStmt, CreateViewStmt, DropObjectType, DropStmt, Expr, ExprKind, FromItem,
-    FromRelation, FunctionParamMode, IndexColumn, InsertSource, ObjectName, PolicyCommand,
-    PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
-    Statement, TruncateStmt, TypeName, VacuumStmt,
+    CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt,
+    CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DropObjectType, DropStmt, Expr, ExprKind,
+    FromItem, FromRelation, FunctionParamMode, IndexColumn, InsertSource, ObjectName,
+    PolicyCommand, PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt,
+    SequenceOptionKind, Statement, TruncateStmt, TypeName, VacuumStmt,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -2134,6 +2134,16 @@ impl EngineInner {
             Statement::CreateView(create) => {
                 self.create_view(create, snapshot, xid, command_id, session_id, &user)
             }
+            Statement::CreateTableAs(create) => self.create_table_as(
+                create,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+                access_method,
+                &user,
+            ),
             Statement::CreateMaterializedView(create) => self.create_materialized_view(
                 create,
                 snapshot,
@@ -9065,6 +9075,139 @@ impl EngineInner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn create_table_as(
+        &mut self,
+        create: &CreateTableAsStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        session_id: i32,
+        access_method: &str,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        if create.execute.is_some() {
+            return Err(DbError::feature_not_supported("CREATE TABLE AS EXECUTE"));
+        }
+        let requested = create
+            .using
+            .as_ref()
+            .map_or(access_method, |method| method.value.as_str());
+        let method = match requested {
+            "heap" => AccessMethod::Heap,
+            "rustycolumnar" | "columnar" => AccessMethod::Columnar,
+            other => {
+                return Err(DbError::new(
+                    "42704",
+                    format!("access method \"{other}\" does not exist"),
+                ));
+            }
+        };
+        let owner = self.owner_oid(user);
+        let namespace = if create.temporary {
+            let namespace_name = format!("pg_temp_{session_id}");
+            let oid = match self.catalog.namespace(&namespace_name) {
+                Ok(namespace) => namespace.oid,
+                Err(_) => {
+                    let oid = self
+                        .catalog
+                        .create_namespace(&namespace_name, BOOTSTRAP_SUPERUSER)
+                        .map_err(catalog_error)?;
+                    self.insert_system_row(
+                        PG_NAMESPACE_RELATION,
+                        &[
+                            ("oid", Datum::Oid(oid.value())),
+                            ("nspname", Datum::Text(namespace_name.clone())),
+                            ("nspowner", Datum::Oid(BOOTSTRAP_SUPERUSER.value())),
+                        ],
+                        xid,
+                        command_id,
+                    )?;
+                    oid
+                }
+            };
+            self.temp_namespaces.insert(session_id, namespace_name);
+            oid
+        } else {
+            self.resolve_namespace(&create.name)?
+        };
+        let name = create
+            .name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        if self.catalog.relation_in(namespace, &name).is_ok() {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE AS"));
+            }
+            return Err(DbError::new(
+                "42P07",
+                format!("relation \"{name}\" already exists"),
+            ));
+        }
+        let columns = self.view_columns(&create.query, &create.columns, session_id)?;
+        let populated = create.with_data.unwrap_or(true);
+        let rows = if populated {
+            self.query_rows(
+                &create.query,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+            )?
+        } else {
+            Vec::new()
+        };
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let mut relation =
+            Relation::new(oid, &name, namespace, RelKind::Table, owner).map_err(catalog_error)?;
+        relation.options = method.catalog_options();
+        for (index, (column_name, type_oid)) in columns.iter().enumerate() {
+            relation.columns.push(
+                Attribute::new(
+                    column_name,
+                    Oid::new(*type_oid),
+                    i16::try_from(index + 1).unwrap_or(i16::MAX),
+                )
+                .map_err(catalog_error)?,
+            );
+        }
+        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        let storage = match method {
+            AccessMethod::Heap => {
+                let path = relation_path(&self.data_dir, oid.value());
+                TableStorage::Heap(Box::new(HeapTable::create(&path).map_err(heap_error)?))
+            }
+            AccessMethod::Columnar => {
+                let path = columnar_path(&self.data_dir, oid.value());
+                TableStorage::Columnar(Box::new(
+                    ColumnarTable::create(&path, columns.len(), ColumnarOptions::default())
+                        .map_err(columnar_error)?,
+                ))
+            }
+        };
+        self.relations.insert(oid.value(), storage);
+        self.write_relation_rows(oid, xid, command_id)?;
+        self.persist_relations()?;
+        self.persist_ddl()?;
+        if create.temporary {
+            self.temporary
+                .entry(session_id)
+                .or_default()
+                .insert(oid.value());
+        }
+        let inserted = rows.len();
+        self.insert_rows_into_storage(oid, &rows, xid, command_id)?;
+        Ok(if populated {
+            QueryResult::command(format!("SELECT {inserted}"))
+        } else {
+            QueryResult::command("CREATE TABLE AS")
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_materialized_view(
         &mut self,
         create: &CreateMaterializedViewStmt,
@@ -11232,6 +11375,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateTableAs(_) => "CREATE TABLE AS",
         Statement::CreateMaterializedView(_) => "CREATE MATERIALIZED VIEW",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateView(_) => "CREATE VIEW",
@@ -11674,6 +11818,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateTrigger(_)
         | Statement::CreatePolicy(_)
         | Statement::CreateView(_)
+        | Statement::CreateTableAs(_)
         | Statement::CreateMaterializedView(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Vacuum(_) | Statement::Analyze(_) => Some(TxnLockMode::ShareUpdateExclusive),
         Statement::Copy(copy) => Some(match copy.direction {

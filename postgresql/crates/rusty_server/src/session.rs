@@ -1809,6 +1809,7 @@ fn engine_describes(statement: &Statement) -> bool {
 fn needs_engine(statement: &Statement) -> bool {
     match statement {
         Statement::CreateTable(_)
+        | Statement::CreateTableAs(_)
         | Statement::CreateMaterializedView(_)
         | Statement::CreateIndex(_)
         | Statement::CreateView(_)
