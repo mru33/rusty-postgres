@@ -43,6 +43,7 @@ use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
 use rusty_txn::{IsolationLevel, LockOwner, SharedTransactions};
 use rusty_types::Datum;
+use rusty_types::TypeIo;
 
 use crate::auth;
 use crate::dispatch::{self, QueryResult};
@@ -1077,20 +1078,51 @@ impl Session {
                 format!("prepared statement \"{}\" does not exist", bind.statement),
             )
         })?;
-        if bind.parameter_formats.iter().any(|format| *format != 0) {
-            return Err(DbError::feature_not_supported("binary parameter format"));
-        }
         if bind.result_formats.iter().any(|format| *format != 0) {
             return Err(DbError::feature_not_supported("binary result format"));
+        }
+        // Resolve the effective format code for each parameter. PostgreSQL
+        // allows a single format code to apply to all parameters.
+        let format_for = |index: usize| -> i16 {
+            if bind.parameter_formats.len() == 1 {
+                bind.parameter_formats[0]
+            } else {
+                bind.parameter_formats.get(index).copied().unwrap_or(0)
+            }
+        };
+        for format in &bind.parameter_formats {
+            if *format != 0 && *format != 1 {
+                return Err(DbError::feature_not_supported("unknown parameter format"));
+            }
         }
         let params: Vec<Datum> = bind
             .parameters
             .iter()
-            .map(|value| match value {
-                Some(bytes) => Datum::Text(String::from_utf8_lossy(bytes).to_string()),
-                None => Datum::Null,
+            .enumerate()
+            .map(|(index, value)| -> Result<Datum, DbError> {
+                match value {
+                    None => Ok(Datum::Null),
+                    Some(bytes) => {
+                        if format_for(index) == 1 {
+                            let oid = prepared
+                                .parameter_types
+                                .get(index)
+                                .copied()
+                                .unwrap_or(0);
+                            let oid = if oid == 0 {
+                                rusty_types::oid::OID_TEXT
+                            } else {
+                                oid as u32
+                            };
+                            TypeIo::from_binary(oid, bytes)
+                                .map_err(|error| DbError::new("22P02", error.to_string()))
+                        } else {
+                            Ok(Datum::Text(String::from_utf8_lossy(bytes).to_string()))
+                        }
+                    }
+                }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let portal = Portal {
             statement: prepared.statement.clone(),
             params,
