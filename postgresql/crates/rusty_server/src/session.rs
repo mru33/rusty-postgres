@@ -515,6 +515,8 @@ struct PreparedStatement {
 struct Portal {
     /// The statement this portal runs.
     statement: Option<Statement>,
+    /// Bound parameters.
+    params: Vec<Datum>,
     /// Result shape.
     fields: Option<Vec<FieldDescription>>,
     /// Materialized rows, present until the portal is exhausted.
@@ -810,7 +812,7 @@ impl Session {
         self.stats.statement_started(pid, &query, xid);
         let failed_before = self.state.failed();
         let start = Instant::now();
-        let result = self.execute_statement(statement);
+        let result = self.execute_statement(statement, &[]);
         let elapsed = start.elapsed();
         let success = result.is_ok();
         let rows = result.as_ref().map_or(0, |result| result.rows.len() as u64);
@@ -1075,17 +1077,23 @@ impl Session {
                 format!("prepared statement \"{}\" does not exist", bind.statement),
             )
         })?;
-        if !bind.parameters.is_empty() {
-            return Err(DbError::feature_not_supported("query parameters"));
-        }
         if bind.parameter_formats.iter().any(|format| *format != 0) {
             return Err(DbError::feature_not_supported("binary parameter format"));
         }
         if bind.result_formats.iter().any(|format| *format != 0) {
             return Err(DbError::feature_not_supported("binary result format"));
         }
+        let params: Vec<Datum> = bind
+            .parameters
+            .iter()
+            .map(|value| match value {
+                Some(bytes) => Datum::Text(String::from_utf8_lossy(bytes).to_string()),
+                None => Datum::Null,
+            })
+            .collect();
         let portal = Portal {
             statement: prepared.statement.clone(),
+            params,
             fields: prepared.fields.clone(),
             rows: None,
             position: 0,
@@ -1184,7 +1192,8 @@ impl Session {
                 .and_then(|portal| portal.statement.clone());
             match statement {
                 Some(statement) => {
-                    let result = self.execute_statement(&statement)?;
+                    let params = self.portals.get(portal_name).map(|p| p.params.clone()).unwrap_or_default();
+                    let result = self.execute_statement(&statement, &params)?;
                     if let Some(portal) = self.portals.get_mut(portal_name) {
                         portal.rows = Some(result.rows);
                         portal.tag = result.tag;
@@ -1234,7 +1243,8 @@ impl Session {
 
     // -- shared ------------------------------------------------------------
 
-    fn execute_statement(&mut self, statement: &Statement) -> Result<QueryResult, DbError> {
+    fn execute_statement(&mut self, statement: &Statement, params: &[Datum]) -> Result<QueryResult, DbError> {
+        self.state.params = params.to_vec();
         if self.state.failed() && !dispatch::is_transaction_end(statement) {
             return Err(DbError::new(
                 sqlstate::IN_FAILED_SQL_TRANSACTION,
@@ -1260,10 +1270,10 @@ impl Session {
                     .unwrap_or("rustycolumnar")
                     .to_owned();
                 self.statement_started = Instant::now();
-                return self.execute_with_locks(&engine, statement, batch_size, &access_method);
+                return self.execute_with_locks(&engine, statement, params, batch_size, &access_method);
             }
         }
-        let result = dispatch::execute(&mut self.state, statement);
+        let result = dispatch::execute(&mut self.state, statement, params);
         if let Statement::Set(set) = statement
             && set.local
             && matches!(self.state.tx_status, rusty_pgwire::TransactionStatus::Idle)
@@ -1280,6 +1290,7 @@ impl Session {
         &mut self,
         engine: &Engine,
         statement: &Statement,
+        params: &[Datum],
         batch_size: usize,
         access_method: &str,
     ) -> Result<QueryResult, DbError> {
@@ -1289,7 +1300,7 @@ impl Session {
                 self.abort_after_lock_failure(engine);
                 return Err(error);
             }
-            match engine.execute(&mut self.txn, statement, batch_size, access_method) {
+            match engine.execute(&mut self.txn, statement, params, batch_size, access_method) {
                 Ok(result) => return Ok(result),
                 Err(error) => {
                     let Some(wait) = error.wait.clone() else {

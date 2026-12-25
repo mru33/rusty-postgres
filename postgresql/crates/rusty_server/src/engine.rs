@@ -680,6 +680,7 @@ impl Engine {
         &self,
         context: &mut TxnContext,
         statement: &Statement,
+        params: &[rusty_types::Datum],
         batch_size: usize,
         access_method: &str,
     ) -> Result<QueryResult, DbError> {

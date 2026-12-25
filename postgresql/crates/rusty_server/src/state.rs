@@ -12,6 +12,8 @@ pub struct SessionState {
     pub gucs: GucMap,
     /// Current transaction block status, reported in `ReadyForQuery`.
     pub tx_status: TransactionStatus,
+    /// Bound parameters for the current statement.
+    pub params: Vec<rusty_types::Datum>,
     /// Authenticated user name.
     pub user: String,
     /// Current database name.
@@ -41,6 +43,7 @@ impl SessionState {
             database,
             backend_pid,
             secret_key,
+            params: Vec::new(),
             stats: None,
         }
     }

@@ -82,7 +82,8 @@ pub fn type_size(type_oid: u32) -> i16 {
 ///
 /// Returns a [`DbError`] for unsupported statements, unknown GUCs, invalid
 /// values and evaluation failures.
-pub fn execute(state: &mut SessionState, statement: &Statement) -> Result<QueryResult, DbError> {
+pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_types::Datum]) -> Result<QueryResult, DbError> {
+    state.params = params.to_vec();
     match statement {
         Statement::Select(select) => execute_select(state, select),
         Statement::Show(show) => execute_show(state, show),

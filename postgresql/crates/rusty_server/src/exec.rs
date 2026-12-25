@@ -83,9 +83,11 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
                 other => Err(DbError::undefined_column(other)),
             }
         }
-        ExprKind::Parameter(index) => Err(DbError::feature_not_supported(&format!(
-            "query parameter ${index}"
-        ))),
+        ExprKind::Parameter(index) => {
+            let i = usize::try_from(*index).ok().and_then(|n| n.checked_sub(1)).unwrap_or(usize::MAX);
+            let datum = state.params.get(i).cloned().unwrap_or(Datum::Null);
+            Ok(Value::from_datum(datum))
+        }
         ExprKind::Unary { op, expr } => eval_unary(op.clone(), eval_expr(state, expr)?),
         ExprKind::Binary { op, left, right } => {
             let left = eval_expr(state, left)?;
