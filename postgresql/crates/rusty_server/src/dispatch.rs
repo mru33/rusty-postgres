@@ -435,7 +435,7 @@ mod tests {
 
     fn run(state: &mut SessionState, sql: &str) -> Result<QueryResult, DbError> {
         let statements = parse_sql(sql).expect("query parses");
-        execute(state, &statements[0])
+        execute(state, &statements[0], &[])
     }
 
     #[test]
