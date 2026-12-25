@@ -293,6 +293,59 @@ fn temporary_table_is_invisible_to_other_sessions() {
 }
 
 #[test]
+fn create_table_as_populates_and_handles_options() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CREATE TABLE ctas_t AS SELECT 1 AS id, 'x' AS name");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SELECT 1"));
+    let results = run(&mut client, "SELECT id, name FROM ctas_t");
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("x"));
+    let results = run(
+        &mut client,
+        "SELECT relkind::text FROM pg_class WHERE relname::text = 'ctas_t'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("r"));
+
+    let error = client
+        .simple_query("CREATE TABLE ctas_t AS SELECT 2 AS id, 'y' AS name")
+        .expect_err("duplicate relation");
+    assert_eq!(error.sqlstate(), Some("42P07"));
+
+    let results = run(
+        &mut client,
+        "CREATE TABLE IF NOT EXISTS ctas_t AS SELECT 2 AS id, 'y' AS name",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TABLE AS"));
+    let results = run(&mut client, "SELECT count(*) FROM ctas_t");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    let results = run(
+        &mut client,
+        "CREATE TABLE ctas_empty AS SELECT 1 AS id WITH NO DATA",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TABLE AS"));
+    let results = run(&mut client, "SELECT count(*) FROM ctas_empty");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "CREATE TEMPORARY TABLE ctas_temp AS SELECT 3 AS id");
+    let results = run(&mut client, "SELECT id FROM ctas_temp");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("3"));
+
+    run(&mut client, "CREATE TABLE ctas_alias (a, b) AS SELECT 1, 'z'");
+    let results = run(&mut client, "SELECT a, b FROM ctas_alias");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("z"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn unsupported_create_forms_report_0a000() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
