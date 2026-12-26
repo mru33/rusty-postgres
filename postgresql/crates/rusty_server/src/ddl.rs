@@ -344,6 +344,8 @@ pub(crate) struct DdlState {
     pub acls: BTreeMap<u32, String>,
     /// Rendered column ACL per `(relation OID, attnum)`.
     pub column_acls: BTreeMap<(u32, i16), String>,
+    /// Object comments keyed by `(classoid, objoid, objsubid)`.
+    pub comments: BTreeMap<(u32, u32, i32), String>,
 }
 
 fn corrupt(reason: &str) -> DbError {
@@ -839,6 +841,13 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let acl = reader.string()?;
                 state.column_acls.insert((relation, attnum), acl);
             }
+            b'C' => {
+                let classoid = reader.u32()?;
+                let objoid = reader.u32()?;
+                let objsubid = reader.i32()?;
+                let comment = reader.string()?;
+                state.comments.insert((classoid, objoid, objsubid), comment);
+            }
             other => {
                 return Err(corrupt(&format!("unknown record tag {other}")));
             }
@@ -1055,6 +1064,13 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u32(&mut body, *relation);
         put_i16(&mut body, *attnum);
         put_str(&mut body, acl);
+    }
+    for ((classoid, objoid, objsubid), comment) in &state.comments {
+        put_u8(&mut body, b'C');
+        put_u32(&mut body, *classoid);
+        put_u32(&mut body, *objoid);
+        put_i32(&mut body, *objsubid);
+        put_str(&mut body, comment);
     }
     let checksum = rusty_storage::crc32c(&body);
     put_u32(&mut body, checksum);

@@ -191,6 +191,7 @@ impl TxnContext {
 /// mutex would without moving non-`Send` state between threads.
 pub(crate) struct Engine {
     requests: Mutex<Sender<Request>>,
+    data_dir: PathBuf,
 }
 
 impl std::fmt::Debug for Engine {
@@ -510,6 +511,7 @@ impl Engine {
         thread::spawn(move || engine_loop(request_rx));
         let engine = Self {
             requests: Mutex::new(request_tx),
+            data_dir: data_dir.clone(),
         };
         let (reply_tx, reply_rx) = sync_channel(0);
         engine.send(Request::Open {
@@ -520,6 +522,10 @@ impl Engine {
         })?;
         reply_rx.recv().map_err(|_| engine_gone())??;
         Ok(engine)
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     fn send(&self, request: Request) -> Result<(), DbError> {
@@ -4961,8 +4967,35 @@ impl EngineInner {
         command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
         let kind = comment.object_type.to_ascii_uppercase();
-        let (object_oid, object_sub_id) = match kind.as_str() {
-            "TABLE" => (self.resolve_relation(&comment.object)?.oid, 0),
+        let (class_oid, object_oid, object_sub_id) = match kind.as_str() {
+            "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" => {
+                let relation = self.resolve_relation(&comment.object)?;
+                let expected = match kind.as_str() {
+                    "VIEW" => Some(RelKind::View),
+                    "MATERIALIZED VIEW" => Some(RelKind::MaterializedView),
+                    "SEQUENCE" => Some(RelKind::Sequence),
+                    "TABLE" => None,
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    if relation.relkind != expected {
+                        let label = kind.to_ascii_lowercase();
+                        return Err(DbError::new(
+                            "42809",
+                            format!("\"{}\" is not a {label}", relation.name),
+                        ));
+                    }
+                } else if !matches!(
+                    relation.relkind,
+                    RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable
+                ) {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+                (PG_CLASS_RELATION, relation.oid, 0_i32)
+            }
             "INDEX" => {
                 let name = comment
                     .object
@@ -4978,7 +5011,7 @@ impl EngineInner {
                     .ok_or_else(|| {
                         DbError::new("42704", format!("index \"{name}\" does not exist"))
                     })?;
-                (oid, 0)
+                (PG_CLASS_RELATION, oid, 0_i32)
             }
             "COLUMN" => {
                 let parts = &comment.object.parts;
@@ -4997,7 +5030,87 @@ impl EngineInner {
                 let attribute = relation
                     .attribute(&column)
                     .map_err(|_| DbError::undefined_column(&column))?;
-                (relation.oid, i32::from(attribute.attnum))
+                (PG_CLASS_RELATION, relation.oid, i32::from(attribute.attnum))
+            }
+            "SCHEMA" => {
+                let schema_name = comment
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let namespace = self.catalog.namespace(&schema_name).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{schema_name}\" does not exist"),
+                    )
+                })?;
+                (PG_NAMESPACE_RELATION, namespace.oid, 0_i32)
+            }
+            "TYPE" => {
+                let entry = self.resolve_type_entry(&comment.object)?;
+                (PG_TYPE_RELATION, entry.oid, 0_i32)
+            }
+            "FUNCTION" | "PROCEDURE" => {
+                let function_name = comment
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let namespace_oid = if comment.object.parts.len() == 2 {
+                    Some(
+                        self.catalog
+                            .namespace(&comment.object.parts[0].value)
+                            .map_err(|_| {
+                                DbError::new(
+                                    sqlstate::INVALID_SCHEMA_NAME,
+                                    format!(
+                                        "schema \"{}\" does not exist",
+                                        comment.object.parts[0].value
+                                    ),
+                                )
+                            })?
+                            .oid,
+                    )
+                } else {
+                    None
+                };
+                let mut arg_types = Vec::new();
+                if let Some(signature) = &comment.arguments {
+                    for type_name in signature {
+                        let (_, exec_oid) = self.resolve_declared_type(&type_name.words)?;
+                        arg_types.push(Oid::new(exec_oid));
+                    }
+                }
+                let has_signature = comment
+                    .arguments
+                    .as_ref()
+                    .is_some_and(|signature| !signature.is_empty());
+                let candidates: Vec<_> = self
+                    .catalog
+                    .functions()
+                    .filter(|entry| {
+                        entry.name == function_name
+                            && namespace_oid.is_none_or(|namespace| entry.namespace == namespace)
+                            && (!has_signature || entry.arg_types == arg_types)
+                    })
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        format!("could not find a function named \"{function_name}\""),
+                    ));
+                }
+                if candidates.len() > 1 && !has_signature {
+                    return Err(DbError::new(
+                        "42725",
+                        format!("function name \"{function_name}\" is not unique"),
+                    )
+                    .with_hint("Specify the argument list to select the function unambiguously."));
+                }
+                (PG_PROC_RELATION, candidates[0].oid, 0_i32)
             }
             other => {
                 return Err(DbError::feature_not_supported(&format!(
@@ -5012,26 +5125,31 @@ impl EngineInner {
             PG_DESCRIPTION_RELATION,
             |row| {
                 row.get(objoid) == Some(&Datum::Oid(object_oid.value()))
-                    && row.get(classoid) == Some(&Datum::Oid(PG_CLASS_RELATION.value()))
+                    && row.get(classoid) == Some(&Datum::Oid(class_oid.value()))
                     && row.get(subid) == Some(&Datum::Int4(object_sub_id))
             },
             snapshot,
             xid,
             command_id,
         )?;
+        let key = (class_oid.value(), object_oid.value(), object_sub_id);
         if let Some(text) = &comment.comment {
             self.insert_system_row(
                 PG_DESCRIPTION_RELATION,
                 &[
                     ("objoid", Datum::Oid(object_oid.value())),
-                    ("classoid", Datum::Oid(PG_CLASS_RELATION.value())),
+                    ("classoid", Datum::Oid(class_oid.value())),
                     ("objsubid", Datum::Int4(object_sub_id)),
                     ("description", Datum::Text(text.clone())),
                 ],
                 xid,
                 command_id,
             )?;
+            self.ddl.comments.insert(key, text.clone());
+        } else {
+            self.ddl.comments.remove(&key);
         }
+        self.persist_ddl()?;
         Ok(QueryResult::command("COMMENT"))
     }
 

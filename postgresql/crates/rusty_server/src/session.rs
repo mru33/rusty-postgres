@@ -180,8 +180,11 @@ pub fn run<Stream: Read + Write + Send + 'static>(
 
     let (backend_pid, secret_key) = shared.next_backend_key();
     let stats = shared.stats().clone();
-    let state =
+    let mut state =
         SessionState::new(gucs, user, database, backend_pid, secret_key).with_stats(stats.clone());
+    if let Some(engine) = shared.engine() {
+        state.data_dir = Some(engine.data_dir().to_path_buf());
+    }
     let client_port = info
         .peer
         .rsplit_once(':')
