@@ -805,6 +805,13 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         description: "Whether the current transaction is deferrable.",
     },
     GucDef {
+        name: "allow_copy_program",
+        default_value: "off",
+        kind: GucKind::Bool,
+        context: GucContext::Superuser,
+        description: "Allows COPY ... PROGRAM.",
+    },
+    GucDef {
         name: "lc_messages",
         default_value: "C",
         kind: GucKind::String,

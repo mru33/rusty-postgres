@@ -1368,3 +1368,53 @@ fn create_and_drop_trigger_round_trip() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn copy_program_requires_setting_and_executes_when_enabled() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE copied (id int, name text)");
+
+    for sql in [
+        "COPY copied TO PROGRAM 'cat'",
+        "COPY copied FROM PROGRAM 'cat'",
+    ] {
+        let err = client.simple_query(sql).expect_err("program copy disabled");
+        assert_eq!(err.sqlstate(), Some("42501"), "{sql}");
+    }
+
+    run(&mut client, "SET allow_copy_program = on");
+    run(&mut client, "INSERT INTO copied VALUES (1, 'a'), (2, 'b')");
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rusty_copy_program_{}.txt",
+        std::process::id()
+    ));
+    let path = tmp.display().to_string();
+    let results = run(
+        &mut client,
+        &format!("COPY copied TO PROGRAM 'cat > {path}'"),
+    );
+    assert_eq!(results.last().unwrap().command_tag.as_deref(), Some("COPY 2"));
+
+    run(&mut client, "CREATE TABLE copied_in (id int, name text)");
+    let results = run(
+        &mut client,
+        &format!("COPY copied_in FROM PROGRAM 'cat {path}'"),
+    );
+    assert_eq!(results.last().unwrap().command_tag.as_deref(), Some("COPY 2"));
+
+    let results = run(&mut client, "SELECT id, name FROM copied_in ORDER BY id");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("a"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 1).as_deref(), Some("b"));
+
+    let _ = std::fs::remove_file(&tmp);
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

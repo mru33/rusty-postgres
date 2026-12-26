@@ -1277,8 +1277,87 @@ impl Session {
                 out.extend(command_complete(&format!("COPY {count}")));
                 Ok(false)
             }
-            (_, CopyTarget::Program(_)) => {
-                Err(DbError::feature_not_supported("COPY to or from a program"))
+            (CopyDirection::From, CopyTarget::Program(command)) => {
+                self.require_copy_program_enabled()?;
+                let output = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(command)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .output()
+                    .map_err(|error| {
+                        DbError::new(
+                            "58P01",
+                            format!("could not execute command \"{command}\": {error}"),
+                        )
+                    })?;
+                if !output.status.success() {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let message = if detail.is_empty() {
+                        format!("program \"{command}\" failed with exit code {}", output.status)
+                    } else {
+                        format!("program \"{command}\" failed: {detail}")
+                    };
+                    return Err(DbError::new("58P01", message));
+                }
+                let count = engine.copy_from(&mut self.txn, copy, &output.stdout)?;
+                out.extend(command_complete(&format!("COPY {count}")));
+                Ok(false)
+            }
+            (CopyDirection::To, CopyTarget::Program(command)) => {
+                self.require_copy_program_enabled()?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                let mut child = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(command)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|error| {
+                        DbError::new(
+                            "58P01",
+                            format!("could not execute command \"{command}\": {error}"),
+                        )
+                    })?;
+                let mut stderr_pipe = child.stderr.take();
+                let stderr_handle = std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut err) = stderr_pipe.take() {
+                        let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                    }
+                    buf
+                });
+                if let Some(mut stdin) = child.stdin.take() {
+                    if let Err(error) = stdin.write_all(&data) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stderr_handle.join();
+                        return Err(DbError::new(
+                            "58P01",
+                            format!("could not write to program \"{command}\": {error}"),
+                        ));
+                    }
+                }
+                let status = child.wait().map_err(|error| {
+                    DbError::new(
+                        "58P01",
+                        format!("could not execute command \"{command}\": {error}"),
+                    )
+                })?;
+                let stderr = stderr_handle.join().unwrap_or_default();
+                if !status.success() {
+                    let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+                    let message = if detail.is_empty() {
+                        format!("program \"{command}\" failed with exit code {status}")
+                    } else {
+                        format!("program \"{command}\" failed: {detail}")
+                    };
+                    return Err(DbError::new("58P01", message));
+                }
+                out.extend(command_complete(&format!("COPY {count}")));
+                Ok(false)
             }
             _ => Err(DbError::feature_not_supported("COPY")),
         }
@@ -1293,6 +1372,17 @@ impl Session {
             Err(DbError::new(
                 "42501",
                 "must be superuser or have privileges of pg_read_server_files or pg_write_server_files to COPY from or to a file",
+            ))
+        }
+    }
+
+    fn require_copy_program_enabled(&self) -> Result<(), DbError> {
+        if self.state.gucs.get("allow_copy_program") == Some("on") {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "42501",
+                "COPY PROGRAM is disabled; set allow_copy_program to on to enable",
             ))
         }
     }
