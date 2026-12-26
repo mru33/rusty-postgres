@@ -2618,8 +2618,18 @@ impl EngineInner {
                 let attnum = next_attnum(&attributes);
                 let (mut attribute, declared) =
                     self.build_column_attribute(column, attnum, &name)?;
-                if let Some(declared) = declared {
-                    declared_types.push((attnum, declared));
+                if let Some(declared_oid) = declared {
+                    if let Some(meta) = self.ddl.types.get(&declared_oid) {
+                        if meta.kind == UserTypeKind::Domain {
+                            if meta.not_null {
+                                attribute.not_null = true;
+                            }
+                            if attribute.default_expr.is_none() {
+                                attribute.default_expr = meta.default_expr.clone();
+                            }
+                        }
+                    }
+                    declared_types.push((attnum, declared_oid));
                 }
                 for constraint in &column.constraints {
                     match &constraint.kind {
@@ -3952,8 +3962,8 @@ impl EngineInner {
         }
     }
 
-    /// Fills an omitted INSERT column list with `DEFAULT` expressions when a
-    /// VALUES row names fewer columns than the relation has.
+    /// Fills omitted INSERT columns and expands `DEFAULT` markers using the
+    /// relation's column defaults (including domain defaults).
     fn normalize_insert(&self, statement: &Statement) -> Result<Statement, DbError> {
         let Statement::Insert(insert) = statement else {
             return Ok(statement.clone());
@@ -3961,20 +3971,80 @@ impl EngineInner {
         let Ok(relation) = self.resolve_relation(&insert.table) else {
             return Ok(statement.clone());
         };
-        let count = relation.visible_attributes().count();
+        let attrs: Vec<_> = relation.visible_attributes().cloned().collect();
         let mut insert = insert.clone();
-        if insert.columns.is_empty()
-            && let InsertSource::Values(rows) = &mut insert.source
-        {
-            for row in rows {
-                while row.len() < count {
-                    let span = row.last().map_or(insert.span, |expression| expression.span);
-                    row.push(rusty_sql::ast::Expr {
-                        kind: ExprKind::Default,
-                        span,
-                    });
+        let default_expr_for = |attr: &Attribute, span| -> Expr {
+            if let Some(default) = &attr.default_expr {
+                if let Ok(stmts) = rusty_sql::parse_sql(&format!("SELECT {default}")) {
+                    if let Some(Statement::Select(select)) = stmts.into_iter().next() {
+                        if let SelectBody::Simple(simple) = select.body {
+                            if let Some(item) = simple.targets.into_iter().next() {
+                                if let rusty_sql::ast::SelectItemKind::Expr(expr) = item.kind {
+                                    return expr;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            Expr { kind: ExprKind::Default, span }
+        };
+
+        if insert.columns.is_empty() {
+            if let InsertSource::Values(rows) = &mut insert.source {
+                for row in rows {
+                    while row.len() < attrs.len() {
+                        let attr = &attrs[row.len()];
+                        let span = row.last().map_or(insert.span, |expression| expression.span);
+                        row.push(default_expr_for(attr, span));
+                    }
+                }
+            }
+        } else if let InsertSource::Values(rows) = &mut insert.source {
+            let missing: Vec<Attribute> = attrs
+                .iter()
+                .filter(|attr| !insert.columns.iter().any(|column| column.value == attr.name))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                for attr in &missing {
+                    insert.columns.push(rusty_sql::ast::Ident {
+                        value: attr.name.clone(),
+                        quoted: false,
+                        span: insert.span,
+                    });
+                }
+                for row in rows.iter_mut() {
+                    for attr in &missing {
+                        let span = row.last().map_or(insert.span, |expression| expression.span);
+                        row.push(default_expr_for(attr, span));
+                    }
+                }
+            }
+            // Expand explicit DEFAULT markers in provided columns.
+            for row in rows.iter_mut() {
+                for (index, expr) in row.iter_mut().enumerate() {
+                    if matches!(expr.kind, ExprKind::Default) {
+                        if let Some(column) = insert.columns.get(index) {
+                            if let Some(attr) = attrs.iter().find(|attr| attr.name == column.value) {
+                                let span = expr.span;
+                                *expr = default_expr_for(attr, span);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(insert.source, InsertSource::DefaultValues) {
+            // Expand DEFAULT VALUES to an explicit row using column defaults.
+            insert.columns = attrs
+                .iter()
+                .map(|attr| rusty_sql::ast::Ident { value: attr.name.clone(), quoted: false, span: insert.span })
+                .collect();
+            let row: Vec<Expr> = attrs
+                .iter()
+                .map(|attr| default_expr_for(attr, insert.span))
+                .collect();
+            insert.source = InsertSource::Values(vec![row]);
         }
         Ok(Statement::Insert(insert))
     }
@@ -4897,8 +4967,20 @@ impl EngineInner {
                         .max()
                         .unwrap_or(0)
                         .saturating_add(1);
-                    let (attribute, declared) =
+                    let (mut attribute, declared) =
                         self.build_column_attribute(column, attnum, &relation.name)?;
+                    if let Some(declared_oid) = declared {
+                        if let Some(meta) = self.ddl.types.get(&declared_oid) {
+                            if meta.kind == UserTypeKind::Domain {
+                                if meta.not_null {
+                                    attribute.not_null = true;
+                                }
+                                if attribute.default_expr.is_none() {
+                                    attribute.default_expr = meta.default_expr.clone();
+                                }
+                            }
+                        }
+                    }
                     if attribute.not_null
                         && self.relation_has_rows(oid, snapshot, xid)?
                         && attribute.default_expr.is_none()
@@ -6563,14 +6645,20 @@ impl EngineInner {
                 ),
             ));
         }
-        if expecting_domain
-            && let Some(meta) = self.ddl.types.get(&entry.oid.value())
-            && meta.kind != UserTypeKind::Domain
-        {
-            return Err(DbError::new(
-                "42809",
-                format!("\"{}\" is not a domain", entry.name),
-            ));
+        if let Some(meta) = self.ddl.types.get(&entry.oid.value()) {
+            if expecting_domain && meta.kind != UserTypeKind::Domain {
+                return Err(DbError::new(
+                    "42809",
+                    format!("\"{}\" is not a domain", entry.name),
+                ));
+            }
+            if !expecting_domain && meta.kind == UserTypeKind::Domain {
+                return Err(DbError::new(
+                    "42809",
+                    format!("\"{}\" is not a type", entry.name),
+                )
+                .with_hint("Use DROP DOMAIN to remove a domain.".to_owned()));
+            }
         }
         self.drop_type_oid(entry.oid.value(), cascade, snapshot, xid, command_id)
     }
@@ -7379,6 +7467,9 @@ impl EngineInner {
             .map(|part| part.value.clone())
             .unwrap_or_default();
         if self.catalog.type_in(namespace, &name).is_ok() {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE TYPE"));
+            }
             return Err(DbError::new(
                 "42710",
                 format!("type \"{name}\" already exists"),
@@ -7503,6 +7594,9 @@ impl EngineInner {
             .map(|part| part.value.clone())
             .unwrap_or_default();
         if self.catalog.type_in(namespace, &name).is_ok() {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE DOMAIN"));
+            }
             return Err(DbError::new(
                 "42710",
                 format!("type \"{name}\" already exists"),
@@ -7517,6 +7611,9 @@ impl EngineInner {
             match &constraint.kind {
                 ColumnConstraintKind::NotNull => not_null = true,
                 ColumnConstraintKind::Null => {}
+                ColumnConstraintKind::Default(expr) => {
+                    default_expr = Some(rusty_sql::deparse_expr(expr));
+                }
                 ColumnConstraintKind::Check(expression) => {
                     let base_name = format!("{name}_check");
                     let check_name = match &constraint.name {
