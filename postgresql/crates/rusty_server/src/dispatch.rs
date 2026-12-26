@@ -93,6 +93,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::Empty(_) => Ok(QueryResult::command("")),
         Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
         Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
+        Statement::CreateCast(_) => Ok(QueryResult::command("CREATE CAST")),
         Statement::Drop(drop)
             if matches!(drop.object_type, rusty_sql::ast::DropObjectType::Tablespace) =>
         {
@@ -122,7 +123,8 @@ pub fn describe(
         | Statement::Transaction(_)
         | Statement::Empty(_)
         | Statement::CreateTablespace(_)
-        | Statement::AlterTablespace(_) => Ok(None),
+        | Statement::AlterTablespace(_)
+        | Statement::CreateCast(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
 }
@@ -409,6 +411,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Delete(_) => "DELETE",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateTableAs(_) => "CREATE TABLE AS",
+        Statement::CreateCast(_) => "CREATE CAST",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",

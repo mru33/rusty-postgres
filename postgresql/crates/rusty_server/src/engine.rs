@@ -70,7 +70,7 @@ use rusty_sql::ast::{
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind, ColumnDef,
-    CommentStmt, CopyStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
+    CommentStmt, CopyStmt, CreateCastStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
     SecurityLabelStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
@@ -2355,6 +2355,7 @@ impl EngineInner {
             Statement::AlterTablespace(alter) => {
                 self.alter_tablespace(alter, snapshot, xid, command_id)
             }
+            Statement::CreateCast(create) => self.create_cast(create),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7077,6 +7078,17 @@ impl EngineInner {
             ));
         }
         self.drop_relation_with_dependents(relation.oid, label, cascade, snapshot, xid, command_id)
+    }
+
+    /// Handles `CREATE CAST (source AS target) ...`.
+    ///
+    /// Both type names must resolve the way column types do; the cast itself
+    /// is not recorded in the catalog yet, so success only returns the
+    /// PostgreSQL `CREATE CAST` command tag.
+    fn create_cast(&self, create: &CreateCastStmt) -> Result<QueryResult, DbError> {
+        self.resolve_declared_type(&create.source.words)?;
+        self.resolve_declared_type(&create.target.words)?;
+        Ok(QueryResult::command("CREATE CAST"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13516,6 +13528,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateLanguage(_)
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
+        | Statement::CreateCast(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13721,6 +13734,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateLanguage(_) => "CREATE LANGUAGE",
         Statement::CreateTablespace(_) => "CREATE TABLESPACE",
         Statement::AlterTablespace(_) => "ALTER TABLESPACE",
+        Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14179,6 +14193,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateLanguage(_)
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
+        | Statement::CreateCast(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)
