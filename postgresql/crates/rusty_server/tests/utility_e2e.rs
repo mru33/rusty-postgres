@@ -1495,3 +1495,184 @@ fn pg_get_def_functions_return_real_values() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn explain_returns_plan_text_for_dml_and_select() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE expl (id int, val text)");
+    run(&mut client, "INSERT INTO expl VALUES (1, 'a'), (2, 'b')");
+
+    let select = run(&mut client, "EXPLAIN SELECT * FROM expl WHERE id = 1");
+    assert_eq!(select[0].columns[0].name, "QUERY PLAN");
+    let plan_lines: Vec<String> = select[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&select[0], i, 0).unwrap())
+        .collect();
+    let plan = plan_lines.join("\n");
+    assert!(plan.contains("Seq Scan on expl"), "plan was: {plan}");
+    assert!(plan.contains("Filter:"), "plan was: {plan}");
+
+    let ins = run(&mut client, "EXPLAIN INSERT INTO expl VALUES (3, 'c')");
+    let ins_plan = ins[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&ins[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ins_plan.contains("Insert on expl"), "plan was: {ins_plan}");
+
+    let upd = run(&mut client, "EXPLAIN UPDATE expl SET val = 'x' WHERE id = 1");
+    let upd_plan = upd[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&upd[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(upd_plan.contains("Update on expl"), "plan was: {upd_plan}");
+
+    let del = run(&mut client, "EXPLAIN DELETE FROM expl WHERE id = 1");
+    let del_plan = del[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&del[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(del_plan.contains("Delete on expl"), "plan was: {del_plan}");
+}
+
+#[test]
+#[test]
+fn explain_analyze_executes_and_reports_actuals() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE exa (id int)");
+    run(&mut client, "INSERT INTO exa VALUES (1), (2), (3)");
+
+    let select = run(&mut client, "EXPLAIN ANALYZE SELECT * FROM exa");
+    let plan = select[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&select[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("Seq Scan on exa"), "plan was: {plan}");
+    assert!(plan.contains("actual time="), "plan was: {plan}");
+    assert!(plan.contains("rows=3"), "plan was: {plan}");
+    assert!(plan.contains("loops=1"), "plan was: {plan}");
+    assert!(plan.contains("Planning Time:"), "plan was: {plan}");
+    assert!(plan.contains("Execution Time:"), "plan was: {plan}");
+
+    // EXPLAIN ANALYZE INSERT actually inserts.
+    let ins = run(&mut client, "EXPLAIN ANALYZE INSERT INTO exa VALUES (4)");
+    let ins_plan = ins[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&ins[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ins_plan.contains("Insert on exa"), "plan was: {ins_plan}");
+    assert!(ins_plan.contains("actual time="), "plan was: {ins_plan}");
+    assert!(ins_plan.contains("rows=1"), "plan was: {ins_plan}");
+    let count = run(&mut client, "SELECT count(*)::text FROM exa");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("4"));
+
+    // EXPLAIN ANALYZE UPDATE actually updates.
+    let upd = run(
+        &mut client,
+        "EXPLAIN ANALYZE UPDATE exa SET id = id + 10 WHERE id = 4",
+    );
+    let upd_plan = upd[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&upd[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(upd_plan.contains("Update on exa"), "plan was: {upd_plan}");
+    assert!(upd_plan.contains("actual time="), "plan was: {upd_plan}");
+    let rows = run(&mut client, "SELECT id::text FROM exa WHERE id = 14");
+    assert_eq!(text(&rows[0], 0, 0).as_deref(), Some("14"));
+
+    // EXPLAIN ANALYZE DELETE actually deletes.
+    let del = run(&mut client, "EXPLAIN ANALYZE DELETE FROM exa WHERE id = 14");
+    let del_plan = del[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&del[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(del_plan.contains("Delete on exa"), "plan was: {del_plan}");
+    assert!(del_plan.contains("actual time="), "plan was: {del_plan}");
+    let count = run(&mut client, "SELECT count(*)::text FROM exa");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("3"));
+}
+
+#[test]
+#[test]
+fn explain_options_format_and_flags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE exo (id int)");
+    run(&mut client, "INSERT INTO exo VALUES (1)");
+
+    // FORMAT TEXT is accepted (default behavior).
+    let res = run(&mut client, "EXPLAIN (FORMAT TEXT) SELECT * FROM exo");
+    let plan = res[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&res[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("Seq Scan on exo"), "plan was: {plan}");
+
+    // VERBOSE/COSTS/BUFFERS/TIMING are accepted (minimally handled).
+    let res = run(
+        &mut client,
+        "EXPLAIN (VERBOSE, COSTS, BUFFERS, TIMING) SELECT * FROM exo",
+    );
+    let plan = res[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&res[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("Seq Scan on exo"), "plan was: {plan}");
+
+    // boolean values accepted
+    let res = run(
+        &mut client,
+        "EXPLAIN (ANALYZE false, COSTS true, TIMING false, BUFFERS false) SELECT * FROM exo",
+    );
+    let plan = res[0]
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, _)| text(&res[0], i, 0).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("Seq Scan on exo"), "plan was: {plan}");
+    assert!(!plan.contains("actual time="), "plan was: {plan}");
+
+    // Unsupported format is rejected cleanly.
+    let err = client
+        .simple_query("EXPLAIN (FORMAT JSON) SELECT * FROM exo")
+        .expect_err("json format unsupported");
+    assert_eq!(err.sqlstate(), Some("0A000"));
+}

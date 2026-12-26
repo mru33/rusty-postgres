@@ -1759,6 +1759,127 @@ impl TableSink for HeapSink {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExplainRuntimeOptions {
+    analyze: bool,
+    verbose: bool,
+    costs: bool,
+    buffers: bool,
+    timing: bool,
+    format: String,
+}
+
+fn explain_options(stmt: &rusty_sql::ast::ExplainStmt) -> Result<ExplainRuntimeOptions, DbError> {
+    let mut options = ExplainRuntimeOptions {
+        analyze: stmt.analyze,
+        verbose: stmt.verbose,
+        costs: true,
+        buffers: false,
+        timing: true,
+        format: "TEXT".to_owned(),
+    };
+    for option in &stmt.options {
+        let name = option.name.to_ascii_uppercase();
+        let value = option
+            .value
+            .as_deref()
+            .map(|v| v.trim_matches('"').trim_matches('\'').to_ascii_uppercase());
+        match name.as_str() {
+            "ANALYZE" => {
+                options.analyze = parse_bool_option(&name, value.as_deref(), true)?;
+            }
+            "VERBOSE" => {
+                options.verbose = parse_bool_option(&name, value.as_deref(), true)?;
+            }
+            "COSTS" => {
+                options.costs = parse_bool_option(&name, value.as_deref(), true)?;
+            }
+            "BUFFERS" => {
+                options.buffers = parse_bool_option(&name, value.as_deref(), true)?;
+            }
+            "TIMING" => {
+                options.timing = parse_bool_option(&name, value.as_deref(), true)?;
+            }
+            "FORMAT" => {
+                let format = value.unwrap_or_else(|| "TEXT".to_owned());
+                if format != "TEXT" {
+                    return Err(DbError::feature_not_supported(&format!(
+                        "EXPLAIN FORMAT {format}"
+                    )));
+                }
+                options.format = format;
+            }
+            _ => {
+                return Err(DbError::feature_not_supported(&format!(
+                    "EXPLAIN option {name}"
+                )));
+            }
+        }
+    }
+    // FORMAT TEXT is the default / only supported.
+    if options.format != "TEXT" {
+        return Err(DbError::feature_not_supported(&format!(
+            "EXPLAIN FORMAT {}",
+            options.format
+        )));
+    }
+    Ok(options)
+}
+
+fn parse_bool_option(name: &str, value: Option<&str>, default: bool) -> Result<bool, DbError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    match value {
+        "TRUE" | "ON" | "1" => Ok(true),
+        "FALSE" | "OFF" | "0" => Ok(false),
+        _ => Err(DbError::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            format!("invalid value for EXPLAIN option \"{name}\": \"{value}\""),
+        )),
+    }
+}
+
+fn annotate_explain_actuals(text: &str, total_ms: f64, rows: usize) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for line in text.lines() {
+        if first && line.contains("(cost=") {
+            // Insert actuals before the final closing paren of the cost block.
+            if let Some(pos) = line.rfind(')') {
+                let (before, _after) = line.split_at(pos);
+                out.push_str(before);
+                out.push_str(&format!(
+                    " actual time={total_ms:.3}..{total_ms:.3} rows={rows} loops=1)"
+                ));
+                out.push('\n');
+                first = false;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    // If we didn't find a cost line (e.g. utility plan), append a summary line.
+    if first {
+        out.push_str(&format!(
+            "Actual time: {total_ms:.3}..{total_ms:.3} rows={rows} loops=1\n"
+        ));
+    }
+    out
+}
+
+fn parse_command_rows(tag: &str) -> usize {
+    // INSERT oid rows, UPDATE rows, DELETE rows, MERGE rows, SELECT rows
+    let parts: Vec<&str> = tag.split_whitespace().collect();
+    match parts.as_slice() {
+        ["INSERT", _oid, n] => n.parse().unwrap_or(0),
+        ["UPDATE", n] | ["DELETE", n] | ["MERGE", n] | ["SELECT", n] => n.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+
 impl EngineInner {
     /// Runs one statement for a session, opening and closing an implicit
     /// transaction when needed.
@@ -2125,7 +2246,15 @@ impl EngineInner {
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
             }
-            Statement::Explain(explain) => self.explain(&explain.statement, session_id),
+            Statement::Explain(explain) => self.explain(
+                explain,
+                params,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+            ),
             Statement::CreatePublication(create) => {
                 self.create_publication(create, snapshot, xid, command_id, &user)
             }
@@ -10931,9 +11060,85 @@ impl EngineInner {
         Ok(QueryResult::new(fields, values, tag))
     }
 
-    fn explain(&mut self, statement: &Statement, session_id: i32) -> Result<QueryResult, DbError> {
-        let plan = self.plan(statement, session_id)?;
-        let text = explain(&plan);
+    fn explain(
+        &mut self,
+        explain_stmt: &rusty_sql::ast::ExplainStmt,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        session_id: i32,
+    ) -> Result<QueryResult, DbError> {
+        let options = explain_options(explain_stmt)?;
+        let plan_start = std::time::Instant::now();
+        let plan = self.plan(&explain_stmt.statement, session_id)?;
+        let planning_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
+        let mut actual_rows: Option<usize> = None;
+        let mut execution_ms: Option<f64> = None;
+        if options.analyze {
+            let exec_start = std::time::Instant::now();
+            match explain_stmt.statement.as_ref() {
+                Statement::Select(_) => {
+                    let (batches, _) = self.execute_plan(
+                        &plan,
+                        params,
+                        snapshot,
+                        xid,
+                        CommandId::FIRST,
+                        batch_size,
+                        None,
+                        session_id,
+                    )?;
+                    actual_rows = Some(batch_rows(&batches).len());
+                }
+                Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_) => {
+                    let result = self.modify(
+                        &explain_stmt.statement,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        session_id,
+                    )?;
+                    actual_rows = Some(parse_command_rows(&result.tag));
+                }
+                _ => {
+                    // Best-effort: execute via normal path if possible.
+                    let (batches, counts) = self.execute_plan(
+                        &plan,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        None,
+                        session_id,
+                    )?;
+                    let rows = batch_rows(&batches).len();
+                    let affected = counts.inserted + counts.updated + counts.deleted;
+                    actual_rows = Some(if rows > 0 { rows } else { affected as usize });
+                }
+            }
+            execution_ms = Some(exec_start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut text = explain(&plan);
+        if options.analyze {
+            let rows = actual_rows.unwrap_or(0);
+            let ms = execution_ms.unwrap_or(0.0);
+            text = annotate_explain_actuals(&text, ms, rows);
+            text.push_str(&format!("Planning Time: {planning_ms:.3} ms\n"));
+            text.push_str(&format!("Execution Time: {ms:.3} ms\n"));
+        }
+        // VERBOSE/COSTS/BUFFERS/TIMING/FORMAT TEXT are accepted (minimal handling).
+        // VERBOSE currently has no extra output; COSTS are always shown by renderer.
+        let _ = (options.verbose, options.costs, options.buffers, options.timing, options.format);
+
         Ok(QueryResult::new(
             vec![field_description("QUERY PLAN", oid::OID_TEXT)],
             text.lines()
@@ -12342,7 +12547,8 @@ fn static_sqlstate(code: &str) -> &'static str {
 
 fn is_write(statement: &Statement) -> bool {
     match statement {
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => true,
+        Statement::Explain(explain) => explain.analyze && is_write(explain.statement.as_ref()),
         Statement::CreateTable(_)
         | Statement::CreateTableAs(_)
         | Statement::CreateMaterializedView(_)
