@@ -2466,3 +2466,53 @@ fn reassign_owned_missing_role_is_error() {
 
     handle.shutdown();
 }
+
+#[test]
+fn refresh_materialized_view_recomputes_and_supports_with_data_options() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE src (id int)");
+    run(&mut client, "INSERT INTO src VALUES (1), (2)");
+    run(
+        &mut client,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src",
+    );
+
+    let results = run(&mut client, "SELECT id FROM mv ORDER BY id");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("2"));
+
+    run(&mut client, "INSERT INTO src VALUES (3)");
+    let results = run(&mut client, "REFRESH MATERIALIZED VIEW mv");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REFRESH MATERIALIZED VIEW"));
+    let results = run(&mut client, "SELECT count(*) FROM mv");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("3"));
+
+    let results = run(&mut client, "REFRESH MATERIALIZED VIEW mv WITH NO DATA");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REFRESH MATERIALIZED VIEW"));
+
+    run(&mut client, "INSERT INTO src VALUES (4)");
+    let results = run(&mut client, "REFRESH MATERIALIZED VIEW mv WITH DATA");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REFRESH MATERIALIZED VIEW"));
+    let results = run(&mut client, "SELECT id FROM mv ORDER BY id");
+    assert_eq!(results[0].rows.len(), 4);
+    assert_eq!(text(&results[0], 3, 0).as_deref(), Some("4"));
+
+    let results = run(&mut client, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REFRESH MATERIALIZED VIEW"));
+    let results = run(&mut client, "SELECT count(*) FROM mv");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("4"));
+
+    let error = client
+        .simple_query("REFRESH MATERIALIZED VIEW missing_mv")
+        .expect_err("missing matview");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    run(&mut client, "CREATE VIEW plain_v AS SELECT id FROM src");
+    let error = client
+        .simple_query("REFRESH MATERIALIZED VIEW plain_v")
+        .expect_err("not a materialized view");
+    assert_eq!(error.sqlstate(), Some("42809"));
+}

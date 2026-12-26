@@ -761,6 +761,14 @@ impl<'a> Parser<'a> {
         if self.check_word("call") {
             return Ok(Statement::Call(self.parse_call()?));
         }
+        if self.check_word("refresh")
+            && self.word_at(1).as_deref() == Some("materialized")
+            && self.word_at(2).as_deref() == Some("view")
+        {
+            return Ok(Statement::RefreshMaterializedView(
+                self.parse_refresh_materialized_view(start)?,
+            ));
+        }
         for kind in [
             "checkpoint",
             "reindex",
@@ -6686,6 +6694,24 @@ impl<'a> Parser<'a> {
         let value = !self.eat_keyword(Keyword::No);
         self.expect_word("data")?;
         Ok(Some(value))
+    }
+
+    fn parse_refresh_materialized_view(
+        &mut self,
+        start: usize,
+    ) -> Result<RefreshMaterializedViewStmt, ParseError> {
+        self.expect_word("refresh")?;
+        self.expect_keyword(Keyword::Materialized)?;
+        self.expect_keyword(Keyword::View)?;
+        let concurrently = self.eat_word("concurrently");
+        let name = self.parse_object_name()?;
+        let with_data = self.parse_with_data()?;
+        Ok(RefreshMaterializedViewStmt {
+            name,
+            concurrently,
+            with_data,
+            span: self.span_from(start),
+        })
     }
 
     fn parse_create_materialized_view(

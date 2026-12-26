@@ -1773,6 +1773,9 @@ impl Deparser {
             Statement::CreateMaterializedView(create) => {
                 self.create_materialized_view_stmt(create);
             }
+            Statement::RefreshMaterializedView(stmt) => {
+                self.refresh_materialized_view_stmt(stmt);
+            }
             Statement::CreateExtension(create) => self.create_extension_stmt(create),
             Statement::AlterExtension(alter) => self.alter_extension_stmt(alter),
             Statement::CreateIndex(create) => self.create_index_stmt(create),
@@ -4203,6 +4206,37 @@ impl Deparser {
                 self.space();
             }
             self.kw("DATA");
+        }
+    }
+
+    fn refresh_materialized_view_stmt(&mut self, stmt: &RefreshMaterializedViewStmt) {
+        self.kw("REFRESH");
+        self.space();
+        self.kw("MATERIALIZED");
+        self.space();
+        self.kw("VIEW");
+        if stmt.concurrently {
+            self.space();
+            self.kw("CONCURRENTLY");
+        }
+        self.space();
+        self.object_name(&stmt.name);
+        match stmt.with_data {
+            Some(true) => {
+                self.space();
+                self.kw("WITH");
+                self.space();
+                self.kw("DATA");
+            }
+            Some(false) => {
+                self.space();
+                self.kw("WITH");
+                self.space();
+                self.kw("NO");
+                self.space();
+                self.kw("DATA");
+            }
+            None => {}
         }
     }
 

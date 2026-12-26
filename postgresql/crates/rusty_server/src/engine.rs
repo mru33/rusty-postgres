@@ -2100,6 +2100,10 @@ impl EngineInner {
             Statement::AlterTable(alter) => read_names.push(alter.table.clone()),
             Statement::Truncate(truncate) => read_names.extend(truncate.tables.iter().cloned()),
             Statement::Lock(lock) => read_names.extend(lock.tables.iter().cloned()),
+            Statement::RefreshMaterializedView(stmt) => {
+                write_names.push(stmt.name.clone());
+                read_names.push(stmt.name.clone());
+            }
             Statement::Vacuum(vacuum) => {
                 for relation in &vacuum.tables {
                     read_names.push(relation.table.clone());
@@ -2368,15 +2372,18 @@ impl EngineInner {
                 database,
                 command_counter,
             ),
-            Statement::Utility(utility) if utility.kind == "REFRESH" => self
-                .refresh_materialized_view(
-                    &utility.text,
-                    snapshot,
-                    xid,
-                    command_id,
-                    batch_size,
-                    session_id,
-                ),
+            Statement::RefreshMaterializedView(stmt) => self.refresh_materialized_view(
+                stmt,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+            ),
+            Statement::Utility(utility) if utility.kind == "REFRESH" => {
+                // Fallback for non-materialized refresh forms parsed as utility.
+                Err(DbError::feature_not_supported("REFRESH"))
+            }
             Statement::Utility(utility) if utility.kind == "CHECKPOINT" => {
                 Ok(QueryResult::command("CHECKPOINT"))
             }
@@ -10668,80 +10675,57 @@ impl EngineInner {
 
     fn refresh_materialized_view(
         &mut self,
-        text: &str,
+        stmt: &rusty_sql::ast::RefreshMaterializedViewStmt,
         snapshot: &Snapshot,
         xid: TransactionId,
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
     ) -> Result<QueryResult, DbError> {
-        let words: Vec<&str> = text
-            .trim()
-            .trim_end_matches(';')
-            .split_whitespace()
-            .collect();
-        if words.len() < 3 || !words[0].eq_ignore_ascii_case("refresh") {
+        if stmt.concurrently && matches!(stmt.with_data, Some(false)) {
             return Err(DbError::new(
                 sqlstate::SYNTAX_ERROR,
-                "invalid REFRESH MATERIALIZED VIEW statement",
+                "CONCURRENTLY and WITH NO DATA options cannot be used together",
             ));
         }
-        let mut position = 3;
-        if words
-            .get(position)
-            .is_some_and(|word| word.eq_ignore_ascii_case("concurrently"))
-        {
-            position += 1;
-        }
-        let raw_name = words.get(position).copied().ok_or_else(|| {
-            DbError::new(
-                sqlstate::SYNTAX_ERROR,
-                "REFRESH MATERIALIZED VIEW requires a view name",
-            )
-        })?;
-        let parts: Vec<&str> = raw_name.split('.').collect();
-        let object_name = ObjectName {
-            parts: parts
-                .iter()
-                .map(|part| rusty_sql::ast::Ident {
-                    value: part.trim_matches('"').to_ascii_lowercase(),
-                    quoted: part.starts_with('"'),
-                    span: rusty_sql::Span::default(),
-                })
-                .collect(),
-            span: rusty_sql::Span::default(),
-        };
-        let relation = self.resolve_relation(&object_name)?.clone();
+        let relation = self.resolve_relation(&stmt.name)?.clone();
         if relation.relkind != RelKind::MaterializedView {
-            return Err(DbError::feature_not_supported(&format!(
-                "\"{}\" is not a materialized view",
-                relation.name
-            )));
+            return Err(DbError::new(
+                "42809",
+                format!("\"{}\" is not a materialized view", relation.name),
+            ));
         }
         let Some(meta) = self.ddl.views.get(&relation.oid.value()).cloned() else {
-            return Err(DbError::feature_not_supported(&format!(
-                "\"{}\" is not a materialized view",
-                relation.name
-            )));
-        };
-        let statements = rusty_sql::parse_sql(&meta.query).map_err(|error| {
-            DbError::new(
-                sqlstate::INTERNAL_ERROR,
-                format!("stored view definition is invalid: {}", error.message),
-            )
-        })?;
-        let Some(Statement::Select(query)) = statements.into_iter().next() else {
             return Err(DbError::new(
-                sqlstate::INTERNAL_ERROR,
-                "stored view definition is not a SELECT",
+                "42809",
+                format!("\"{}\" is not a materialized view", relation.name),
             ));
         };
-        let rows = self.query_rows(&query, snapshot, xid, command_id, batch_size, session_id)?;
+
         self.recreate_relation_storage(relation.oid, xid, command_id)?;
-        self.insert_rows_into_storage(relation.oid, &rows, xid, command_id)?;
+
+        let with_data = stmt.with_data.unwrap_or(true);
+        if with_data {
+            let statements = rusty_sql::parse_sql(&meta.query).map_err(|error| {
+                DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    format!("stored view definition is invalid: {}", error.message),
+                )
+            })?;
+            let Some(Statement::Select(query)) = statements.into_iter().next() else {
+                return Err(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    "stored view definition is not a SELECT",
+                ));
+            };
+            let rows =
+                self.query_rows(&query, snapshot, xid, command_id, batch_size, session_id)?;
+            self.insert_rows_into_storage(relation.oid, &rows, xid, command_id)?;
+        }
         self.rebuild_indexes_for_relation(relation.oid, snapshot, xid)?;
+
         if let Some(stored) = self.ddl.views.get_mut(&relation.oid.value()) {
-            stored.populated = true;
+            stored.populated = with_data;
         }
         self.persist_ddl()?;
         Ok(QueryResult::command("REFRESH MATERIALIZED VIEW"))
@@ -13275,6 +13259,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::Analyze(_)
         | Statement::Cluster(_)
         | Statement::Reindex(_)
+        | Statement::RefreshMaterializedView(_)
         | Statement::Comment(_)
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
@@ -13449,6 +13434,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateTableAs(_) => "CREATE TABLE AS",
         Statement::CreateMaterializedView(_) => "CREATE MATERIALIZED VIEW",
+        Statement::RefreshMaterializedView(_) => "REFRESH MATERIALIZED VIEW",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::CreateSchema(_) => "CREATE SCHEMA",
@@ -13918,7 +13904,8 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreatePolicy(_)
         | Statement::CreateView(_)
         | Statement::CreateTableAs(_)
-        | Statement::CreateMaterializedView(_) => Some(TxnLockMode::AccessExclusive),
+        | Statement::CreateMaterializedView(_)
+        | Statement::RefreshMaterializedView(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Reindex(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Vacuum(_) | Statement::Analyze(_) => Some(TxnLockMode::ShareUpdateExclusive),
         Statement::Cluster(_) => Some(TxnLockMode::AccessExclusive),
