@@ -124,3 +124,59 @@ fn client_uses_extended_protocol() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn gssenc_request_is_declined_and_connection_continues() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let handle = start_server();
+    let port = handle.local_addr().expect("TCP listener").port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+
+    // GSSENCRequest: len=8, code=80877104
+    stream.write_all(&8i32.to_be_bytes()).unwrap();
+    stream.write_all(&80_877_104i32.to_be_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut reply = [0u8; 1];
+    stream.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[0], b'N', "GSSENCRequest should be declined with 'N'");
+
+    // Then a normal startup should still work.
+    let mut startup = Vec::new();
+    let params = b"user\0postgres\0database\0postgres\0\0";
+    let len = 4 + 4 + params.len() as i32;
+    startup.extend_from_slice(&len.to_be_bytes());
+    startup.extend_from_slice(&196_608i32.to_be_bytes()); // protocol 3.0
+    startup.extend_from_slice(params);
+    stream.write_all(&startup).unwrap();
+    stream.flush().unwrap();
+
+    // Read until ReadyForQuery ('Z').
+    let mut saw_ready = false;
+    loop {
+        let mut header = [0u8; 5];
+        if stream.read_exact(&mut header).is_err() {
+            break;
+        }
+        let tag = header[0];
+        let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut payload = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut payload).unwrap();
+        if tag == b'Z' {
+            saw_ready = true;
+            break;
+        }
+        if tag == b'E' {
+            panic!("server returned error during startup after GSSENCRequest decline");
+        }
+    }
+    assert!(saw_ready, "should reach ReadyForQuery after GSSENCRequest decline");
+
+    // Terminate
+    stream.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    stream.flush().unwrap();
+
+    handle.shutdown();
+    handle.wait();
+}

@@ -693,3 +693,72 @@ fn unix_socket_trust_is_honored() {
     handle.wait();
     let _ = std::fs::remove_dir_all(sockets);
 }
+
+#[test]
+fn cert_hba_authenticates_matching_client_certificate_cn() {
+    let cluster = Cluster::new(AuthMethod::Trust, AuthMethod::Trust, None);
+    // Require cert auth over TLS for loopback.
+    std::fs::write(
+        cluster.path().join("pg_hba.conf"),
+        "hostssl all all 127.0.0.1/32 cert\n",
+    )
+    .expect("write hba");
+
+    // Create a client certificate whose CN matches the user name.
+    let client_cert = rusty_crypto::self_signed_certificate(
+        &[0x55; 32],
+        "postgres",
+        &["localhost"],
+        &[],
+        unix_now(),
+        unix_now() + 86_400,
+    )
+    .expect("client certificate");
+    let client_cert_path = cluster.path().join("client.crt");
+    let client_key_path = cluster.path().join("client.key");
+    std::fs::write(&client_cert_path, client_cert.certificate_pem()).expect("write client cert");
+    std::fs::write(&client_key_path, client_cert.private_key_pem()).expect("write client key");
+
+    let mut config = Config::new();
+    config.set("port", "0").expect("ephemeral port");
+    config
+        .set("listen_addresses", "127.0.0.1")
+        .expect("loopback");
+    config
+        .set("unix_socket_directories", "")
+        .expect("no unix socket");
+    config
+        .set(
+            "data_directory",
+            cluster.path().to_str().expect("utf-8 path"),
+        )
+        .expect("data directory");
+    config.set("ssl", "on").expect("ssl on");
+    // Trust the client cert as a CA for client verification.
+    config
+        .set(
+            "ssl_ca_file",
+            client_cert_path.to_str().expect("utf-8 path"),
+        )
+        .expect("ssl_ca_file");
+    let handle = Server::start(config).expect("server starts");
+    let port = handle.local_addr().expect("TCP listener").port();
+    let server_cert = cluster.path().join("server.crt");
+
+    let mut client = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(port)
+            .with_database("postgres")
+            .with_sslmode(SslMode::VerifyFull)
+            .with_sslrootcert(&server_cert)
+            .with_sslcert(&client_cert_path)
+            .with_sslkey(&client_key_path),
+    )
+    .expect("cert auth should succeed when CN matches user");
+    let results = client.simple_query("SELECT 1").expect("query runs");
+    assert_eq!(results[0].rows[0][0].as_deref(), Some(&b"1"[..]));
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

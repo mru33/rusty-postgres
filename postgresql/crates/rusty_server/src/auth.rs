@@ -40,6 +40,8 @@ pub(crate) enum AuthMethod {
     Password,
     /// Legacy MD5 challenge-response.
     Md5,
+    /// TLS client-certificate authentication.
+    Cert,
 }
 
 impl AuthMethod {
@@ -49,6 +51,7 @@ impl AuthMethod {
             "scram-sha-256" => Some(Self::ScramSha256),
             "password" => Some(Self::Password),
             "md5" => Some(Self::Md5),
+            "cert" => Some(Self::Cert),
             _ => None,
         }
     }
@@ -291,6 +294,8 @@ pub(crate) struct ConnectionContext {
     pub(crate) local: bool,
     pub(crate) address: Option<IpAddr>,
     pub(crate) tls: bool,
+    pub(crate) peer_authenticated: bool,
+    pub(crate) peer_common_name: Option<String>,
 }
 
 pub(crate) fn authenticate<S: Read + Write>(
@@ -330,6 +335,7 @@ pub(crate) fn authenticate<S: Read + Write>(
         AuthMethod::ScramSha256 => scram(stream, config, user, channel_binding),
         AuthMethod::Password => cleartext(stream, config, user),
         AuthMethod::Md5 => md5(stream, config, user),
+        AuthMethod::Cert => cert_authenticate(connection, user),
     }
 }
 
@@ -468,6 +474,36 @@ fn read_password<S: Read + Write>(stream: &mut S) -> Result<String, DbError> {
 fn send<S: Write>(stream: &mut S, bytes: &[u8]) -> Result<(), DbError> {
     stream.write_all(bytes).map_err(io_error)?;
     stream.flush().map_err(io_error)
+}
+
+fn cert_authenticate(connection: &ConnectionContext, user: &str) -> Result<(), DbError> {
+    if !connection.tls {
+        return Err(DbError::new(
+            sqlstate::INVALID_AUTHORIZATION_SPECIFICATION,
+            "certificate authentication is only allowed over TLS connections",
+        ));
+    }
+    if !connection.peer_authenticated {
+        return Err(DbError::new(
+            "28000",
+            format!("client certificate is required for cert authentication for user \"{user}\""),
+        ));
+    }
+    let Some(common_name) = connection.peer_common_name.as_deref() else {
+        return Err(DbError::new(
+            "28000",
+            format!("client certificate has no common name for user \"{user}\""),
+        ));
+    };
+    if common_name != user {
+        return Err(DbError::new(
+            "28000",
+            format!(
+                "certificate authentication failed for user \"{user}\": common name \"{common_name}\" does not match"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn authentication_failed(user: &str) -> DbError {
@@ -617,5 +653,50 @@ mod tests {
         assert!(parse_hba("host all all 127.0.0.1/32").is_err());
         assert!(parse_hba("host all all 127.0.0.1/32 no-such-method").is_err());
         assert!(parse_hba("nonsense all all trust").is_err());
+    }
+
+    #[test]
+    fn cert_method_is_parsed_and_requires_tls_cert() {
+        let rules = parse_hba("hostssl all all 127.0.0.1/32 cert\n").unwrap();
+        let config = AuthConfig {
+            rules,
+            credentials: Default::default(),
+        };
+        assert_eq!(
+            config.method(false, Some(address("127.0.0.1")), true, "postgres", "postgres"),
+            Some(AuthMethod::Cert)
+        );
+        // cert over plaintext hostssl rule does not match (hostssl requires tls)
+        assert_eq!(
+            config.method(false, Some(address("127.0.0.1")), false, "postgres", "postgres"),
+            None
+        );
+
+        let ctx = super::ConnectionContext {
+            local: false,
+            address: Some(address("127.0.0.1")),
+            tls: true,
+            peer_authenticated: true,
+            peer_common_name: Some("postgres".to_owned()),
+        };
+        assert!(super::cert_authenticate(&ctx, "postgres").is_ok());
+
+        let bad_cn = super::ConnectionContext {
+            local: false,
+            address: Some(address("127.0.0.1")),
+            tls: true,
+            peer_authenticated: true,
+            peer_common_name: Some("other".to_owned()),
+        };
+        assert!(super::cert_authenticate(&bad_cn, "postgres").is_err());
+
+        let no_cert = super::ConnectionContext {
+            local: false,
+            address: Some(address("127.0.0.1")),
+            tls: true,
+            peer_authenticated: false,
+            peer_common_name: None,
+        };
+        assert!(super::cert_authenticate(&no_cert, "postgres").is_err());
     }
 }
