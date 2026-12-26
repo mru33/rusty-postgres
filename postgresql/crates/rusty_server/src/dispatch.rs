@@ -88,6 +88,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::Select(select) => execute_select(state, select),
         Statement::Show(show) => execute_show(state, show),
         Statement::Set(set) => execute_set(state, set),
+        Statement::AlterSystem(_) => Ok(QueryResult::command("ALTER SYSTEM")),
         Statement::Transaction(transaction) => execute_transaction(state, transaction),
         Statement::Empty(_) => Ok(QueryResult::command("")),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -109,7 +110,10 @@ pub fn describe(
     match statement {
         Statement::Select(select) => Ok(Some(describe_select(state, select)?)),
         Statement::Show(show) => Ok(Some(show_fields(state, show)?)),
-        Statement::Set(_) | Statement::Transaction(_) | Statement::Empty(_) => Ok(None),
+        Statement::Set(_)
+        | Statement::AlterSystem(_)
+        | Statement::Transaction(_)
+        | Statement::Empty(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
 }
@@ -403,6 +407,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Truncate(_) => "TRUNCATE",
         Statement::Transaction(_) => "transaction control",
         Statement::Set(_) => "SET",
+        Statement::AlterSystem(_) => "ALTER SYSTEM",
         Statement::Show(_) => "SHOW",
         Statement::Explain(_) => "EXPLAIN",
         Statement::Copy(_) => "COPY",

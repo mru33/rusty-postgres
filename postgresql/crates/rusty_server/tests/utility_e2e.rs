@@ -2516,3 +2516,30 @@ fn refresh_materialized_view_recomputes_and_supports_with_data_options() {
         .expect_err("not a materialized view");
     assert_eq!(error.sqlstate(), Some("42809"));
 }
+
+
+#[test]
+fn alter_system_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "ALTER SYSTEM SET wal_level = replica");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SYSTEM"));
+
+    let results = run(&mut client, "ALTER SYSTEM SET work_mem TO '64MB'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SYSTEM"));
+
+    let results = run(&mut client, "ALTER SYSTEM SET log_min_duration_statement TO DEFAULT");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SYSTEM"));
+
+    let results = run(&mut client, "ALTER SYSTEM RESET work_mem");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SYSTEM"));
+
+    let results = run(&mut client, "ALTER SYSTEM RESET ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER SYSTEM"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

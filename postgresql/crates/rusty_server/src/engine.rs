@@ -13457,6 +13457,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterDatabase(_) => "ALTER DATABASE",
         Statement::AlterRole(_) => "ALTER ROLE",
         Statement::AlterPolicy(_) => "ALTER POLICY",
+        Statement::AlterSystem(_) => "ALTER SYSTEM",
         Statement::Truncate(_) => "TRUNCATE",
         Statement::Lock(_) => "LOCK TABLE",
         Statement::Transaction(_) => "transaction control",
