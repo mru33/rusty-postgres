@@ -34,10 +34,10 @@ use rusty_tls::{ServerConfig, TlsAcceptor};
 use rusty_pgwire::{
     CopyFormat, FieldDescription, FrontendMessage, PROTOCOL_VERSION_3_0, PgWireError,
     StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
-    bind_complete, close_complete, command_complete, copy_in_response, copy_out_response, data_row,
-    empty_query_response, error_response, negotiate_protocol_version, no_data,
-    parameter_description, parameter_status, parse_complete, portal_suspended,
-    read_frontend_message, read_startup, ready_for_query, row_description,
+    bind_complete, close_complete, command_complete, copy_both_response,
+    copy_in_response, copy_out_response, data_row, empty_query_response, error_response,
+    negotiate_protocol_version, no_data, parameter_description, parameter_status, parse_complete,
+    portal_suspended, read_frontend_message, read_startup, ready_for_query, row_description,
 };
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
@@ -93,6 +93,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     let mut database = None;
     let mut application_name = None;
     let mut client_encoding = None;
+    let mut replication_mode = false;
 
     for (name, value) in parameters {
         match name.as_str() {
@@ -101,8 +102,9 @@ pub fn run<Stream: Read + Write + Send + 'static>(
             "application_name" => application_name = Some(value),
             "client_encoding" => client_encoding = Some(value),
             "replication" if value != "false" => {
-                // Accept replication connections; WAL streaming is handled by
-                // the replication protocol commands below.
+                // Accept replication connections. Replication commands are
+                // handled in the session query loop.
+                replication_mode = true;
             }
             "options" => {
                 if let Err(error) = apply_startup_options(&mut gucs, &value) {
@@ -241,6 +243,8 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         portals: BTreeMap::new(),
         extended_error: false,
         cursors: BTreeMap::new(),
+        replication: replication_mode,
+        replication_streaming: false,
     };
 
     loop {
@@ -532,6 +536,27 @@ struct Portal {
     done: bool,
 }
 
+fn wal_keepalive_message(wal_end: u64, reply_requested: bool) -> Vec<u8> {
+    // Primary keepalive message: 'k' | walEnd(8) | serverTime(8) | replyRequested(1)
+    let mut msg = Vec::with_capacity(1 + 8 + 8 + 1);
+    msg.push(b'k');
+    msg.extend_from_slice(&wal_end.to_be_bytes());
+    msg.extend_from_slice(&pg_timestamp_now().to_be_bytes());
+    msg.push(u8::from(reply_requested));
+    msg
+}
+
+fn pg_timestamp_now() -> i64 {
+    // PostgreSQL epoch is 2000-01-01 00:00:00 UTC.
+    // Microseconds between Unix epoch (1970) and Postgres epoch (2000) = 946684800 seconds.
+    const USEC_FROM_UNIX_TO_PG: i64 = 946_684_800 * 1_000_000;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let usec = now.as_secs() as i64 * 1_000_000 + i64::from(now.subsec_micros());
+    usec - USEC_FROM_UNIX_TO_PG
+}
+
 /// Decoded `Bind` payload.
 /// Discards frontend messages up to and including the next `Sync`.
 ///
@@ -607,6 +632,8 @@ struct Session {
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
     cursors: BTreeMap<String, CursorState>,
+    replication: bool,
+    replication_streaming: bool,
 }
 
 impl Session {
@@ -634,6 +661,9 @@ impl Session {
         }
         if self.copy_in.is_some() {
             return self.handle_copy_message(message, out);
+        }
+        if self.replication_streaming {
+            return self.handle_replication_stream_message(message, out);
         }
 
         match message {
@@ -695,6 +725,189 @@ impl Session {
         false
     }
 
+    // -- replication -------------------------------------------------------
+
+    fn try_replication_command(&mut self, sql: &str, out: &mut Vec<u8>) -> Option<bool> {
+        // Returns Some(true) if handled and ReadyForQuery should be sent by caller,
+        // Some(false) if handled and caller must NOT send ReadyForQuery (streaming started),
+        // None if not a replication command.
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let second = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let cmd = if first == "START_REPLICATION" {
+            "START_REPLICATION"
+        } else if first == "IDENTIFY_SYSTEM" {
+            "IDENTIFY_SYSTEM"
+        } else if first == "TIMELINE_HISTORY" {
+            "TIMELINE_HISTORY"
+        } else if first == "CREATE_REPLICATION_SLOT" {
+            "CREATE_REPLICATION_SLOT"
+        } else if first == "DROP_REPLICATION_SLOT" {
+            "DROP_REPLICATION_SLOT"
+        } else if first == "READ_REPLICATION_SLOT" {
+            "READ_REPLICATION_SLOT"
+        } else if first == "BASE_BACKUP" {
+            "BASE_BACKUP"
+        } else {
+            // Not a replication command; let normal SQL handling try (or fail).
+            if !self.replication {
+                return None;
+            }
+            // In replication mode, unknown commands fall through to SQL only if they look like SQL.
+            return None;
+        };
+
+        match cmd {
+            "IDENTIFY_SYSTEM" => {
+                let systemid = "1".to_string();
+                let timeline: i32 = 1;
+                let xlogpos = "0/0".to_string();
+                let dbname = self.state.database.clone();
+                let fields = vec![
+                    FieldDescription {
+                        name: "systemid".to_string(),
+                        table_oid: 0,
+                        column_attribute: 0,
+                        type_oid: 25,
+                        type_size: -1,
+                        type_modifier: -1,
+                        format_code: 0,
+                    },
+                    FieldDescription {
+                        name: "timeline".to_string(),
+                        table_oid: 0,
+                        column_attribute: 0,
+                        type_oid: 23,
+                        type_size: 4,
+                        type_modifier: -1,
+                        format_code: 0,
+                    },
+                    FieldDescription {
+                        name: "xlogpos".to_string(),
+                        table_oid: 0,
+                        column_attribute: 0,
+                        type_oid: 25,
+                        type_size: -1,
+                        type_modifier: -1,
+                        format_code: 0,
+                    },
+                    FieldDescription {
+                        name: "dbname".to_string(),
+                        table_oid: 0,
+                        column_attribute: 0,
+                        type_oid: 25,
+                        type_size: -1,
+                        type_modifier: -1,
+                        format_code: 0,
+                    },
+                ];
+                out.extend(row_description(&fields));
+                let timeline_s = timeline.to_string();
+                let row = [
+                    Some(systemid.as_bytes()),
+                    Some(timeline_s.as_bytes()),
+                    Some(xlogpos.as_bytes()),
+                    Some(dbname.as_bytes()),
+                ];
+                out.extend(data_row(&row));
+                out.extend(command_complete("IDENTIFY_SYSTEM"));
+                Some(true)
+            }
+            "START_REPLICATION" => {
+                // Minimal walsender: accept and enter CopyBoth streaming mode.
+                // We do not stream real WAL records yet; we send periodic keepalives
+                // and accept client feedback/copydone.
+                let _ = (second, parts);
+                out.extend(copy_both_response(CopyFormat::Text, &[]));
+                // Send an immediate keepalive so clients see the stream is alive.
+                out.extend(copy_data(&wal_keepalive_message(0, true)));
+                self.replication_streaming = true;
+                Some(false)
+            }
+            "CREATE_REPLICATION_SLOT" => {
+                // Minimal support: CREATE_REPLICATION_SLOT name TEMPORARY {PHYSICAL|LOGICAL output_plugin}
+                // Return a plausible row for TEMPORARY slots.
+                let slot_name = second;
+                if slot_name.is_empty() || slot_name == "TEMPORARY" {
+                    let error = DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        "CREATE_REPLICATION_SLOT requires a slot name",
+                    );
+                    self.report_error(out, &error);
+                    return Some(true);
+                }
+                // detect kind
+                let upper = trimmed.to_ascii_uppercase();
+                let is_logical = upper.contains(" LOGICAL ");
+                let is_physical = upper.contains(" PHYSICAL ");
+                if !is_logical && !is_physical {
+                    let error = DbError::feature_not_supported(
+                        "CREATE_REPLICATION_SLOT requires LOGICAL or PHYSICAL",
+                    );
+                    self.report_error(out, &error);
+                    return Some(true);
+                }
+                let (consistent_point, snapshot_name, output_plugin) = if is_logical {
+                    ("0/0".to_string(), Some("00000000-00000000-0".to_string()), {
+                        // output plugin is token after LOGICAL
+                        let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                        let mut plugin = "pgoutput".to_string();
+                        for (i, t) in toks.iter().enumerate() {
+                            if t.eq_ignore_ascii_case("LOGICAL") {
+                                if let Some(p) = toks.get(i + 1) {
+                                    plugin = (*p).trim_end_matches(';').to_string();
+                                }
+                                break;
+                            }
+                        }
+                        Some(plugin)
+                    })
+                } else {
+                    ("0/0".to_string(), None, None)
+                };
+                let fields = vec![
+                    FieldDescription { name: "slot_name".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "consistent_point".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "snapshot_name".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "output_plugin".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                ];
+                out.extend(row_description(&fields));
+                let slot_name_owned = slot_name.trim_end_matches(';').to_string();
+                let snapshot = snapshot_name.unwrap_or_default();
+                let plugin = output_plugin.unwrap_or_default();
+                let row: [Option<&[u8]>; 4] = [
+                    Some(slot_name_owned.as_bytes()),
+                    Some(consistent_point.as_bytes()),
+                    if is_logical { Some(snapshot.as_bytes()) } else { None },
+                    if is_logical { Some(plugin.as_bytes()) } else { None },
+                ];
+                out.extend(data_row(&row));
+                out.extend(command_complete("CREATE_REPLICATION_SLOT"));
+                Some(true)
+            }
+            "DROP_REPLICATION_SLOT" => {
+                // Minimal: accept and report OK (especially for TEMPORARY slots which would be gone anyway).
+                out.extend(command_complete("DROP_REPLICATION_SLOT"));
+                Some(true)
+            }
+            "TIMELINE_HISTORY" => {
+                let error = DbError::feature_not_supported("TIMELINE_HISTORY");
+                self.report_error(out, &error);
+                Some(true)
+            }
+            "BASE_BACKUP" | "READ_REPLICATION_SLOT" => {
+                let error = DbError::feature_not_supported(cmd);
+                self.report_error(out, &error);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     // -- simple query ------------------------------------------------------
 
     fn handle_query(&mut self, sql: &str, out: &mut Vec<u8>) {
@@ -703,6 +916,14 @@ impl Session {
             self.report_error(out, &Self::cancel_error());
             out.extend(ready_for_query(self.state.tx_status));
             return;
+        }
+        if self.replication {
+            if let Some(send_ready) = self.try_replication_command(sql, out) {
+                if send_ready {
+                    out.extend(ready_for_query(self.state.tx_status));
+                }
+                return;
+            }
         }
         if let Some(target) = parse_reindex(sql) {
             let outcome = match target {
@@ -1036,6 +1257,50 @@ impl Session {
                 "42501",
                 "must be superuser or have privileges of pg_read_server_files or pg_write_server_files to COPY from or to a file",
             ))
+        }
+    }
+
+    fn handle_replication_stream_message(&mut self, message: FrontendMessage, out: &mut Vec<u8>) -> bool {
+        match message {
+            FrontendMessage::CopyData(data) => {
+                // Standby status update: 'r' + 5x8-byte LSN/timestamp + reply(1)
+                if data.first() == Some(&b'r') {
+                    let reply_requested = data.last().copied() == Some(1);
+                    if reply_requested {
+                        out.extend(copy_data(&wal_keepalive_message(0, false)));
+                    }
+                } else if data.first() == Some(&b'h') {
+                    // Hot standby feedback - ignore.
+                } else {
+                    // Unknown feedback message; ignore to be tolerant.
+                }
+                false
+            }
+            FrontendMessage::CopyDone => {
+                self.replication_streaming = false;
+                out.extend(ready_for_query(self.state.tx_status));
+                false
+            }
+            FrontendMessage::CopyFail(_) => {
+                self.replication_streaming = false;
+                out.extend(ready_for_query(self.state.tx_status));
+                false
+            }
+            FrontendMessage::Terminate => true,
+            FrontendMessage::Sync => {
+                // Unexpected during CopyBoth, but be tolerant.
+                out.extend(ready_for_query(self.state.tx_status));
+                false
+            }
+            _ => {
+                let error = DbError::protocol_violation(
+                    "unexpected message during replication streaming",
+                );
+                out.extend(error_response(&error.to_fields()));
+                self.replication_streaming = false;
+                out.extend(ready_for_query(self.state.tx_status));
+                false
+            }
         }
     }
 
