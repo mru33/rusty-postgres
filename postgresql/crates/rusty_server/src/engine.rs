@@ -4098,9 +4098,6 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
-        if create.concurrently {
-            return Err(DbError::feature_not_supported("CREATE INDEX CONCURRENTLY"));
-        }
         let method = create
             .method
             .as_ref()
@@ -4175,9 +4172,16 @@ impl EngineInner {
                     .join("_");
                 format!("{table_name}_{suffix}_idx")
             });
-        if self.indexes.values().any(|index| index.entry.name == name)
-            || self.catalog.relation_in(namespace, &name).is_ok()
-        {
+        if self.indexes.values().any(|index| index.entry.name == name) {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE INDEX"));
+            }
+            return Err(DbError::new(
+                "42710",
+                format!("index \"{name}\" already exists"),
+            ));
+        }
+        if self.catalog.relation_in(namespace, &name).is_ok() {
             if create.if_not_exists {
                 return Ok(QueryResult::command("CREATE INDEX"));
             }
