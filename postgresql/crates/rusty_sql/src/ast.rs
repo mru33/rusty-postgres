@@ -238,6 +238,8 @@ pub enum Statement {
     CreateDatabase(CreateDatabaseStmt),
     /// A `CREATE TABLESPACE`.
     CreateTablespace(CreateTablespaceStmt),
+    /// An `ALTER TABLESPACE`.
+    AlterTablespace(AlterTablespaceStmt),
     /// A `CREATE FOREIGN DATA WRAPPER`.
     CreateForeignDataWrapper(CreateForeignDataWrapperStmt),
     /// A `CALL` of a procedure.
@@ -337,6 +339,7 @@ impl Statement {
             Self::Do(stmt) => stmt.span,
             Self::CreateDatabase(stmt) => stmt.span,
             Self::CreateTablespace(stmt) => stmt.span,
+            Self::AlterTablespace(stmt) => stmt.span,
             Self::CreateForeignDataWrapper(stmt) => stmt.span,
             Self::Call(stmt) => stmt.span,
             Self::Utility(stmt) => stmt.span,
@@ -3494,6 +3497,30 @@ pub struct CreateTablespaceStmt {
     pub options: Vec<StorageParameter>,
     /// Source span.
     pub span: Span,
+}
+
+/// An `ALTER TABLESPACE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTablespaceStmt {
+    /// Tablespace name.
+    pub name: Ident,
+    /// The requested change.
+    pub action: AlterTablespaceAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterTablespaceStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTablespaceAction {
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET (options...)`
+    SetOptions(Vec<StorageParameter>),
+    /// `RESET (options...)`
+    ResetOptions(Vec<Ident>),
 }
 
 /// A `CREATE FOREIGN DATA WRAPPER` statement.

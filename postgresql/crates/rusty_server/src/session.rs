@@ -2515,6 +2515,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateFunction(_)
         | Statement::CreateLanguage(_)
         | Statement::CreateTablespace(_)
+        | Statement::AlterTablespace(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)

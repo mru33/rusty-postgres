@@ -2594,3 +2594,48 @@ fn security_label_returns_command_tag() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn tablespace_create_alter_drop() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let ts_dir = std::env::temp_dir().join(format!(
+        "rusty_ts_{}_{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&ts_dir).expect("temp dir");
+
+    let sql = format!(
+        "CREATE TABLESPACE myts LOCATION '{}'",
+        ts_dir.display()
+    );
+    let results = run(&mut client, &sql);
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TABLESPACE"));
+
+    let err = client
+        .simple_query(&sql)
+        .expect_err("duplicate tablespace");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let results = run(&mut client, "ALTER TABLESPACE myts RENAME TO myts2");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER TABLESPACE"));
+
+    let results = run(&mut client, "ALTER TABLESPACE myts2 OWNER TO postgres");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER TABLESPACE"));
+
+    let results = run(&mut client, "DROP TABLESPACE myts2");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TABLESPACE"));
+
+    let results = run(&mut client, "DROP TABLESPACE IF EXISTS myts2");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TABLESPACE"));
+
+    let err = client
+        .simple_query("DROP TABLESPACE no_such_ts")
+        .expect_err("missing tablespace");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let _ = std::fs::remove_dir_all(&ts_dir);
+}

@@ -1842,6 +1842,7 @@ impl Deparser {
             Statement::AlterType(alter) => self.alter_type_stmt(alter),
             Statement::AlterRole(alter) => self.alter_role_stmt(alter),
             Statement::AlterDatabase(alter) => self.alter_database_stmt(alter),
+            Statement::AlterTablespace(alter) => self.alter_tablespace_stmt(alter),
             Statement::AlterSchema(alter) => self.alter_schema_stmt(alter),
             Statement::CreateServer(create) => self.create_server_stmt(create),
             Statement::AlterServer(alter) => self.alter_server_stmt(alter),
@@ -4092,6 +4093,59 @@ impl Deparser {
                 self.kw("TABLESPACE");
                 self.space();
                 self.object_name(tablespace);
+            }
+        }
+    }
+
+    fn alter_tablespace_stmt(&mut self, alter: &AlterTablespaceStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("TABLESPACE");
+        self.space();
+        self.ident(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterTablespaceAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterTablespaceAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterTablespaceAction::SetOptions(options) => {
+                self.kw("SET");
+                self.space();
+                self.push_char('(');
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.ident(&option.name);
+                    self.space();
+                    self.push_char('=');
+                    self.space();
+                    self.loose_value(&option.value);
+                }
+                self.push_char(')');
+            }
+            AlterTablespaceAction::ResetOptions(options) => {
+                self.kw("RESET");
+                self.space();
+                self.push_char('(');
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        self.push(", ");
+                    }
+                    self.ident(option);
+                }
+                self.push_char(')');
             }
         }
     }

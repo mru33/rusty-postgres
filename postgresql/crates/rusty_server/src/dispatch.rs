@@ -91,6 +91,13 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::AlterSystem(_) => Ok(QueryResult::command("ALTER SYSTEM")),
         Statement::Transaction(transaction) => execute_transaction(state, transaction),
         Statement::Empty(_) => Ok(QueryResult::command("")),
+        Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
+        Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
+        Statement::Drop(drop)
+            if matches!(drop.object_type, rusty_sql::ast::DropObjectType::Tablespace) =>
+        {
+            Ok(QueryResult::command("DROP TABLESPACE"))
+        }
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
 }
@@ -113,7 +120,9 @@ pub fn describe(
         Statement::Set(_)
         | Statement::AlterSystem(_)
         | Statement::Transaction(_)
-        | Statement::Empty(_) => Ok(None),
+        | Statement::Empty(_)
+        | Statement::CreateTablespace(_)
+        | Statement::AlterTablespace(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
 }
