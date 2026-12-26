@@ -86,6 +86,7 @@ use rusty_txn::{
     SharedTransactions, WaitPolicy,
 };
 use rusty_types::Datum;
+use rusty_types::typeio::TypeIo;
 use rusty_types::oid;
 use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
 use rusty_wal::{WalConfig, WalWriter};
@@ -10954,16 +10955,33 @@ impl EngineInner {
     ) -> Result<u64, DbError> {
         let options = copy_options(statement)?;
         let (relation_oid, columns, visible_count) = self.copy_shape(statement)?;
-        let text = std::str::from_utf8(data)
-            .map_err(|_| DbError::new("22021", "COPY data is not valid UTF-8"))?;
-        let records = parse_copy_records(text, options, columns.len())?;
         let method = self.relation_method(relation_oid)?;
         let mut inserted = 0u64;
         let mut copy_row_ids = BTreeSet::new();
+        let records: Vec<Vec<Option<Vec<u8>>>> = if options.format == CopyFormatKind::Binary {
+            parse_binary_records(data, columns.len())?
+        } else {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| DbError::new("22021", "COPY data is not valid UTF-8"))?;
+            let text_records = parse_copy_records(text, options, columns.len())?;
+            let mut converted = Vec::new();
+            for r in text_records {
+                let mut row = Vec::new();
+                for v in r {
+                    row.push(v.map(|s| s.into_bytes()));
+                }
+                converted.push(row);
+            }
+            converted
+        };
         for record in records {
             let mut full = vec![Datum::Null; visible_count];
             for (value, (position, type_oid, _)) in record.into_iter().zip(&columns) {
-                full[*position] = text_to_datum(value, *type_oid)?;
+                full[*position] = if let Some(bytes) = value {
+                    TypeIo::from_binary(*type_oid, &bytes).map_err(|e| DbError::new(e.sqlstate(), e.message()))?
+                } else {
+                    Datum::Null
+                };
             }
             self.check_unique_direct(relation_oid, &full, None)?;
             let mut raw_tid = {
@@ -11042,6 +11060,10 @@ impl EngineInner {
             })
             .collect();
         let count = rows.len() as u64;
+        let type_oids: Vec<u32> = columns.iter().map(|(_, oid, _)| *oid).collect();
+        if options.format == CopyFormatKind::Binary {
+            return Ok((format_binary_records(&rows, &type_oids), count));
+        }
         let names: Vec<String> = columns.into_iter().map(|(_, _, name)| name).collect();
         Ok((format_copy_records(&rows, options, &names), count))
     }
@@ -11453,6 +11475,7 @@ fn exec_error(error: ExecError) -> DbError {
 enum CopyFormatKind {
     Text,
     Csv,
+    Binary,
 }
 
 /// Parsed COPY options.
@@ -11476,7 +11499,7 @@ fn copy_option_text(value: Option<&rusty_sql::ast::CopyOptionValue>) -> Option<S
 
 fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
     let mut options = CopyOptions {
-        format: CopyFormatKind::Text,
+        format: if statement.binary { CopyFormatKind::Binary } else { CopyFormatKind::Text },
         delimiter: b'\t',
         header: false,
     };
@@ -11490,6 +11513,7 @@ fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
                 options.format = match value.unwrap_or("").to_ascii_uppercase().as_str() {
                     "CSV" => CopyFormatKind::Csv,
                     "TEXT" => CopyFormatKind::Text,
+                    "BINARY" => CopyFormatKind::Binary,
                     other => {
                         return Err(DbError::feature_not_supported(&format!(
                             "COPY format {other}"
@@ -11498,6 +11522,7 @@ fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
                 };
             }
             "CSV" => options.format = CopyFormatKind::Csv,
+            "BINARY" => options.format = CopyFormatKind::Binary,
             "HEADER" => {
                 options.header = value.is_none_or(|value| {
                     !matches!(value.to_ascii_lowercase().as_str(), "false" | "off" | "0")
@@ -11533,6 +11558,7 @@ fn parse_copy_records(
     let mut records = match options.format {
         CopyFormatKind::Text => parse_text_records(text, options.delimiter),
         CopyFormatKind::Csv => parse_csv_records(text, options.delimiter)?,
+        CopyFormatKind::Binary => Vec::new(),
     };
     if options.header && !records.is_empty() {
         records.remove(0);
@@ -11670,6 +11696,61 @@ fn text_to_datum(value: Option<String>, type_oid: u32) -> Result<Datum, DbError>
         .map_err(|error| DbError::new(error.sqlstate(), error.to_string()))
 }
 
+fn parse_binary_records(data: &[u8], ncols: usize) -> Result<Vec<Vec<Option<Vec<u8>>>>, DbError> {
+    // header
+    let header = b"PGCOPY\n\xff\r\n\0";
+    if data.len() < header.len() + 8 { return Err(DbError::new("22P04","bad COPY file header")); }
+    if &data[..header.len()] != header { return Err(DbError::new("22P04","bad COPY file signature")); }
+    let mut pos = header.len();
+    let flags = i32::from_be_bytes(data[pos..pos+4].try_into().unwrap()); pos+=4;
+    let _ = flags;
+    let ext = i32::from_be_bytes(data[pos..pos+4].try_into().unwrap()); pos+=4;
+    pos += ext as usize;
+    let mut records = Vec::new();
+    while pos < data.len() {
+        if pos + 2 > data.len() { return Err(DbError::new("22P04","truncated COPY file")); }
+        let nf = i16::from_be_bytes(data[pos..pos+2].try_into().unwrap()); pos+=2;
+        if nf == -1 { break; }
+        if nf as usize != ncols { return Err(DbError::new("22P04","column count mismatch")); }
+        let mut row = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            if pos + 4 > data.len() { return Err(DbError::new("22P04","truncated COPY file")); }
+            let len = i32::from_be_bytes(data[pos..pos+4].try_into().unwrap()); pos+=4;
+            if len == -1 {
+                row.push(None);
+            } else {
+                let n = len as usize;
+                if pos + n > data.len() { return Err(DbError::new("22P04","truncated COPY file")); }
+                row.push(Some(data[pos..pos+n].to_vec()));
+                pos += n;
+            }
+        }
+        records.push(row);
+    }
+    Ok(records)
+}
+
+fn format_binary_records(rows: &[Vec<Datum>], type_oids: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    out.extend_from_slice(&0i32.to_be_bytes());
+    out.extend_from_slice(&0i32.to_be_bytes());
+    for row in rows {
+        out.extend_from_slice(&(row.len() as i16).to_be_bytes());
+        for (i, value) in row.iter().enumerate() {
+            if matches!(value, Datum::Null) {
+                out.extend_from_slice(&(-1i32).to_be_bytes());
+            } else {
+                let bytes = TypeIo::to_binary_oid(type_oids[i], value).unwrap_or_default();
+                out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
 fn format_copy_records(rows: &[Vec<Datum>], options: CopyOptions, names: &[String]) -> Vec<u8> {
     let mut out = String::new();
     if options.header {
@@ -11701,6 +11782,7 @@ fn format_copy_value(value: &Datum, options: CopyOptions) -> String {
             Datum::Null => String::new(),
             other => escape_copy_csv(&other.to_string(), options.delimiter),
         },
+        CopyFormatKind::Binary => String::new(),
     }
 }
 
