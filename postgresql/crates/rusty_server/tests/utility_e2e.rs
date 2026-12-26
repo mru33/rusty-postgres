@@ -189,6 +189,101 @@ fn alter_table_supports_the_parsed_actions() {
 }
 
 #[test]
+fn alter_table_expands_column_actions() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "SET default_table_access_method = 'heap'");
+    run(&mut client, "CREATE TABLE at1 (id int)");
+    run(&mut client, "INSERT INTO at1 VALUES (1), (2)");
+
+    // ADD COLUMN with default materializes for existing rows.
+    run(&mut client, "ALTER TABLE at1 ADD COLUMN note text DEFAULT 'hi'");
+    let results = run(&mut client, "SELECT id, note FROM at1 ORDER BY id");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("hi"));
+    assert_eq!(text(&results[0], 1, 1).as_deref(), Some("hi"));
+
+    // ADD COLUMN IF NOT EXISTS on existing column is a no-op.
+    run(&mut client, "ALTER TABLE at1 ADD COLUMN IF NOT EXISTS note text");
+    // Duplicate column errors.
+    let err = client
+        .simple_query("ALTER TABLE at1 ADD COLUMN note text")
+        .expect_err("duplicate column");
+    assert_eq!(err.sqlstate(), Some("42701"));
+
+    // SET DEFAULT affects future inserts; DROP DEFAULT clears it.
+    run(&mut client, "ALTER TABLE at1 ALTER COLUMN id SET DEFAULT 42");
+    run(&mut client, "INSERT INTO at1 (note) VALUES ('x')");
+    let results = run(&mut client, "SELECT id FROM at1 WHERE note = 'x'");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("42"));
+    run(&mut client, "ALTER TABLE at1 ALTER COLUMN id DROP DEFAULT");
+    run(&mut client, "INSERT INTO at1 (id, note) VALUES (99, 'y')");
+    let results = run(&mut client, "SELECT id FROM at1 WHERE note = 'y'");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("99"));
+
+    // SET NOT NULL fails when nulls exist, succeeds after update.
+    run(&mut client, "INSERT INTO at1 (id, note) VALUES (4, NULL)");
+    let err = client
+        .simple_query("ALTER TABLE at1 ALTER COLUMN note SET NOT NULL")
+        .expect_err("nulls present");
+    assert_eq!(err.sqlstate(), Some("23502"));
+    run(&mut client, "UPDATE at1 SET note = 'filled' WHERE note IS NULL");
+    run(&mut client, "ALTER TABLE at1 ALTER COLUMN note SET NOT NULL");
+    // DROP NOT NULL allows nulls again.
+    run(&mut client, "ALTER TABLE at1 ALTER COLUMN note DROP NOT NULL");
+    run(&mut client, "INSERT INTO at1 (id, note) VALUES (5, NULL)");
+    let results = run(&mut client, "SELECT note IS NULL FROM at1 WHERE id = 5");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    // ALTER COLUMN TYPE.
+    run(&mut client, "CREATE TABLE at2 (v int)");
+    run(&mut client, "INSERT INTO at2 VALUES (7), (8)");
+    run(&mut client, "ALTER TABLE at2 ALTER COLUMN v TYPE text");
+    let results = run(&mut client, "SELECT v FROM at2 ORDER BY v");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("7"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("8"));
+    run(&mut client, "INSERT INTO at2 VALUES ('9')");
+    let results = run(&mut client, "SELECT count(*) FROM at2 WHERE v = '9'");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    // RENAME COLUMN / RENAME TO and SELECT visibility.
+    run(&mut client, "ALTER TABLE at2 RENAME COLUMN v TO sval");
+    let err = client
+        .simple_query("SELECT v FROM at2")
+        .expect_err("old column name");
+    assert_eq!(err.sqlstate(), Some("42703"));
+    let results = run(&mut client, "SELECT sval FROM at2 ORDER BY sval LIMIT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("7"));
+    run(&mut client, "ALTER TABLE at2 RENAME TO at2b");
+    let err = client
+        .simple_query("SELECT * FROM at2")
+        .expect_err("old table name");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+    let results = run(&mut client, "SELECT count(*) FROM at2b");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("3"));
+
+    // RENAME TO conflict.
+    run(&mut client, "CREATE TABLE at_conflict (id int)");
+    let err = client
+        .simple_query("ALTER TABLE at2b RENAME TO at_conflict")
+        .expect_err("name conflict");
+    assert_eq!(err.sqlstate(), Some("42P07"));
+
+    // DROP COLUMN missing errors, IF EXISTS ok.
+    let err = client
+        .simple_query("ALTER TABLE at2b DROP COLUMN missing")
+        .expect_err("missing column");
+    assert_eq!(err.sqlstate(), Some("42703"));
+    run(&mut client, "ALTER TABLE at2b DROP COLUMN IF EXISTS missing");
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn truncate_analyze_vacuum_and_comment() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);

@@ -4947,10 +4947,7 @@ impl EngineInner {
                         self.insert_attrdef_row(oid, attnum, default, xid, command_id)?;
                     }
                     self.update_class_row(oid, snapshot, xid, command_id)?;
-                    if matches!(
-                        self.relations.get(&oid.value()),
-                        Some(TableStorage::Columnar(_))
-                    ) {
+                    if self.relations.contains_key(&oid.value()) {
                         let new_relation = self
                             .catalog
                             .relation_by_oid(oid)
@@ -5589,10 +5586,7 @@ impl EngineInner {
         self.ddl.declared_types.remove(&(oid.value(), attnum));
         self.ddl.defaults.remove(&(oid.value(), attnum));
         self.update_class_row(oid, snapshot, xid, command_id)?;
-        if matches!(
-            self.relations.get(&oid.value()),
-            Some(TableStorage::Columnar(_))
-        ) {
+        if self.relations.contains_key(&oid.value()) {
             let new_relation = self
                 .catalog
                 .relation_by_oid(oid)
@@ -12735,18 +12729,16 @@ fn project_row(
 }
 
 /// Maps each visible column to its position in the stored tuple.
+///
+/// Stored rows are kept in visible-attribute order. Missing trailing values
+/// (for example after `ADD COLUMN` without a storage rewrite) are filled from
+/// defaults during projection.
 fn column_mapping(catalog: &Catalog, relation_oid: Oid) -> Result<Vec<Option<usize>>, DbError> {
     let relation = catalog
         .relation_by_oid(relation_oid)
         .map_err(catalog_error)?;
-    Ok(relation
-        .visible_attributes()
-        .map(|attribute| {
-            relation
-                .columns
-                .iter()
-                .position(|stored| stored.attnum == attribute.attnum)
-        })
+    Ok((0..relation.visible_attributes().count())
+        .map(Some)
         .collect())
 }
 
