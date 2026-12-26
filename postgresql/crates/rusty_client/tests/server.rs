@@ -513,6 +513,170 @@ fn replication_startup_is_accepted() {
 }
 
 #[test]
+fn replication_identify_system_returns_row() {
+    let server = TestServer::start();
+    let mut client = Client::connect(
+        ClientOptions::new("postgres")
+            .with_host("127.0.0.1")
+            .with_port(server.port())
+            .with_database("postgres")
+            .with_sslmode(SslMode::Disable)
+            .with_replication("database"),
+    )
+    .expect("replication connection accepted");
+
+    let results = run(&mut client, "IDENTIFY_SYSTEM");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("IDENTIFY_SYSTEM"));
+    let names: Vec<&str> = results[0].columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["systemid", "timeline", "xlogpos", "dbname"]);
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("0/0"));
+    assert_eq!(text(&results[0], 0, 3).as_deref(), Some("postgres"));
+    client.close().expect("clean termination");
+}
+
+#[test]
+fn replication_start_replication_enters_copy_both() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn put_cstr(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&((4 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+    fn read_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        stream.read_exact(&mut head).expect("read header");
+        let tag = head[0];
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut payload = vec![0u8; len - 4];
+        stream.read_exact(&mut payload).expect("read payload");
+        (tag, payload)
+    }
+    fn send_query(stream: &mut TcpStream, sql: &str) {
+        let mut payload = Vec::new();
+        put_cstr(&mut payload, sql);
+        let msg = frame(b'Q', &payload);
+        stream.write_all(&msg).expect("write query");
+        stream.flush().expect("flush");
+    }
+
+    let server = TestServer::start();
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).expect("tcp connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+
+    // Startup message with replication=database
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&196608u32.to_be_bytes()); // protocol 3.0
+    put_cstr(&mut startup, "user");
+    put_cstr(&mut startup, "postgres");
+    put_cstr(&mut startup, "database");
+    put_cstr(&mut startup, "postgres");
+    put_cstr(&mut startup, "replication");
+    put_cstr(&mut startup, "database");
+    startup.push(0);
+    let mut packet = Vec::new();
+    packet.extend_from_slice(&((4 + startup.len()) as u32).to_be_bytes());
+    packet.extend_from_slice(&startup);
+    stream.write_all(&packet).expect("write startup");
+    stream.flush().expect("flush startup");
+
+    // Read until ReadyForQuery
+    loop {
+        let (tag, _payload) = read_msg(&mut stream);
+        if tag == b'Z' {
+            break;
+        }
+        if tag == b'E' {
+            panic!("error during startup");
+        }
+    }
+
+    // IDENTIFY_SYSTEM first (sanity)
+    send_query(&mut stream, "IDENTIFY_SYSTEM");
+    let mut saw_row_desc = false;
+    let mut saw_data_row = false;
+    let mut saw_identify_complete = false;
+    loop {
+        let (tag, payload) = read_msg(&mut stream);
+        match tag {
+            b'T' => saw_row_desc = true,
+            b'D' => saw_data_row = true,
+            b'C' => {
+                let cmd = String::from_utf8_lossy(&payload);
+                if cmd.contains("IDENTIFY_SYSTEM") {
+                    saw_identify_complete = true;
+                }
+            }
+            b'Z' => break,
+            b'E' => panic!("error: {}", String::from_utf8_lossy(&payload)),
+            _ => {}
+        }
+    }
+    assert!(saw_row_desc, "missing RowDescription");
+    assert!(saw_data_row, "missing DataRow");
+    assert!(saw_identify_complete, "missing IDENTIFY_SYSTEM command complete");
+
+    // START_REPLICATION should enter CopyBoth
+    send_query(&mut stream, "START_REPLICATION SLOT s1 LOGICAL 0/0");
+    let mut saw_copy_both = false;
+    let mut saw_keepalive = false;
+    // Read a few messages; expect CopyBothResponse then CopyData keepalive.
+    for _ in 0..8 {
+        let (tag, payload) = read_msg(&mut stream);
+        match tag {
+            b'W' => {
+                saw_copy_both = true;
+            }
+            b'd' => {
+                // CopyData payload: first byte is 'k' for keepalive
+                if payload.first() == Some(&b'k') {
+                    saw_keepalive = true;
+                    break;
+                }
+            }
+            b'E' => panic!("error: {}", String::from_utf8_lossy(&payload)),
+            _ => {}
+        }
+        if saw_copy_both && saw_keepalive {
+            break;
+        }
+    }
+    assert!(saw_copy_both, "missing CopyBothResponse");
+    assert!(saw_keepalive, "missing keepalive CopyData");
+
+    // Send CopyDone to end streaming cleanly
+    let copy_done = frame(b'c', &[]);
+    stream.write_all(&copy_done).expect("copydone");
+    stream.flush().expect("flush copydone");
+    // server should respond with ReadyForQuery
+    let mut saw_ready = false;
+    for _ in 0..8 {
+        let (tag, _) = read_msg(&mut stream);
+        if tag == b'Z' {
+            saw_ready = true;
+            break;
+        }
+        if tag == b'E' {
+            // acceptable if followed by ready
+        }
+    }
+    assert!(saw_ready, "missing ReadyForQuery after CopyDone");
+}
+
+#[test]
 fn function_call_reports_server_unsupported() {
     use rusty_client::FunctionCall;
 
