@@ -2359,3 +2359,19 @@ fn reindex_statement_forms() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn checkpoint_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CHECKPOINT");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("CHECKPOINT"));
+    assert!(results[0].rows.is_empty());
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

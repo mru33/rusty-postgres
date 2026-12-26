@@ -2377,6 +2377,9 @@ impl EngineInner {
                     batch_size,
                     session_id,
                 ),
+            Statement::Utility(utility) if utility.kind == "CHECKPOINT" => {
+                Ok(QueryResult::command("CHECKPOINT"))
+            }
             other => Err(DbError::feature_not_supported(statement_name(other))),
         }
     }

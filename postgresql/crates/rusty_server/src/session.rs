@@ -2483,7 +2483,7 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::CreateSubscription(_)
             | Statement::AlterSubscription(_)
             | Statement::Drop(_)
-    ) || matches!(statement, Statement::Utility(utility) if utility.kind == "REFRESH")
+    ) || matches!(statement, Statement::Utility(utility) if matches!(utility.kind.as_str(), "REFRESH" | "CHECKPOINT"))
 }
 
 /// Whether a statement needs the storage engine instead of the constant
@@ -2532,7 +2532,7 @@ fn needs_engine(statement: &Statement) -> bool {
         Statement::Do(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,
-        Statement::Utility(utility) if utility.kind == "REFRESH" => true,
+        Statement::Utility(utility) if matches!(utility.kind.as_str(), "REFRESH" | "CHECKPOINT") => true,
         Statement::Select(select) => select_needs_engine(select),
         _ => false,
     }
