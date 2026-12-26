@@ -1418,3 +1418,80 @@ fn copy_program_requires_setting_and_executes_when_enabled() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn pg_get_def_functions_return_real_values() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(
+        &mut client,
+        "CREATE TABLE defsrc(id int4 primary key, name text DEFAULT 'hello')",
+    );
+    run(&mut client, "CREATE VIEW defview AS SELECT id, name FROM defsrc");
+    run(&mut client, "CREATE INDEX defsrc_name_idx ON defsrc(name)");
+
+    let view_oid = text(
+        &run(&mut client, "SELECT oid FROM pg_class WHERE relname = 'defview'")[0],
+        0,
+        0,
+    )
+    .expect("view oid")
+    .to_string();
+    let results = run(
+        &mut client,
+        &format!("SELECT pg_get_viewdef({view_oid}::oid)"),
+    );
+    let viewdef = text(&results[0], 0, 0).expect("viewdef");
+    assert!(viewdef.to_lowercase().contains("select"));
+    assert!(viewdef.to_lowercase().contains("defsrc"));
+
+    let index_oid = text(
+        &run(&mut client, "SELECT oid FROM pg_class WHERE relname = 'defsrc_name_idx'")[0],
+        0,
+        0,
+    )
+    .expect("index oid")
+    .to_string();
+    let results = run(
+        &mut client,
+        &format!("SELECT pg_get_indexdef({index_oid}::oid)"),
+    );
+    let indexdef = text(&results[0], 0, 0).expect("indexdef");
+    assert!(indexdef.to_uppercase().contains("CREATE"));
+    assert!(indexdef.to_uppercase().contains("INDEX"));
+    assert!(indexdef.contains("defsrc_name_idx"));
+
+    let con_rows = run(
+        &mut client,
+        "SELECT oid FROM pg_constraint WHERE conrelid = (SELECT oid FROM pg_class WHERE relname = 'defsrc') LIMIT 1",
+    );
+    if !con_rows[0].rows.is_empty() {
+        let con_oid = text(&con_rows[0], 0, 0).expect("constraint oid").to_string();
+        let results = run(
+            &mut client,
+            &format!("SELECT pg_get_constraintdef({con_oid}::oid) IS NOT NULL"),
+        );
+        assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+    }
+
+    // Resolve default expression by relation oid + attnum (name is attnum 2).
+    let table_oid = text(
+        &run(&mut client, "SELECT oid FROM pg_class WHERE relname = 'defsrc'")[0],
+        0,
+        0,
+    )
+    .expect("table oid")
+    .to_string();
+    let results = run(
+        &mut client,
+        &format!("SELECT pg_get_expr(2::smallint, {table_oid}::oid)"),
+    );
+    let expr = text(&results[0], 0, 0).expect("expr");
+    assert!(expr.contains("hello"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

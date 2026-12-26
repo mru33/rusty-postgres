@@ -116,6 +116,7 @@ mod error;
 mod function;
 mod geometry;
 mod hooks;
+mod introspect;
 mod jsonb;
 mod jsonpath;
 mod math;
@@ -140,6 +141,7 @@ pub use aggregate::{AggregateKind, AggregateState};
 pub use cast::cast;
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
+pub use introspect::{CatalogIntrospectData, catalog_introspect, set_catalog_introspect, set_catalog_introspect_provider};
 pub use hooks::{
     DomainTypeResolver, EnumTypeResolver, cast_to_domain, set_domain_type_resolver,
     set_enum_type_resolver,

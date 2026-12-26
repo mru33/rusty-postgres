@@ -56,7 +56,7 @@ use rusty_exec::{
     Batch, ExecConfig, ExecError, Executor, IndexProvider, KeyRange, TableCursor, TableProvider,
     TableSink, Tid as ExecTid, TidBitmap,
 };
-use rusty_funcs::{Registry, cast};
+use rusty_funcs::{CatalogIntrospectData, Registry, cast, set_catalog_introspect_provider};
 use rusty_heap::{HeapTable, Tid};
 use rusty_index::{BTreeIndex, OrdComparator};
 use rusty_initdb::{CatalogSnapshot, read_snapshot, write_snapshot};
@@ -485,6 +485,7 @@ impl Engine {
         inner.recover_prepared()?;
         inner.reconcile_indexes()?;
         inner.sync_acl_system_rows()?;
+        inner.refresh_catalog_introspect();
         Ok(inner)
     }
 
@@ -2981,7 +2982,44 @@ impl EngineInner {
 
     /// Persists engine DDL metadata to `global/ddl.catalog`.
     fn persist_ddl(&self) -> Result<(), DbError> {
-        write_ddl_state(&self.ddl_path, &self.ddl)
+        write_ddl_state(&self.ddl_path, &self.ddl)?;
+        self.refresh_catalog_introspect();
+        Ok(())
+    }
+
+    /// Installs a snapshot of catalog/DDL definitions for `pg_get_*` builtins.
+    fn refresh_catalog_introspect(&self) {
+        let mut data = CatalogIntrospectData::default();
+        for (oid, view) in &self.ddl.views {
+            data.viewdefs.insert(*oid, view.query.clone());
+        }
+        for index in self.catalog.indexes() {
+            if let Some(def) = self.catalog.indexdef(index.oid) {
+                data.indexdefs.insert(index.oid.value(), def);
+            }
+        }
+        for constraint in self.catalog.constraints() {
+            if let Some(def) = self.catalog.constraintdef(constraint.oid) {
+                data.constraintdefs.insert(constraint.oid.value(), def);
+            }
+        }
+        for ((relation, attnum), expr) in &self.ddl.defaults {
+            data.column_defaults.insert((*relation, *attnum), expr.clone());
+        }
+        // Also include defaults visible in the catalog but not mirrored in DDL.
+        for relation in self.catalog.relations() {
+            for attr in relation.visible_attributes() {
+                if attr.default_expr.is_some() || self.catalog.column_default(relation.oid, attr.attnum).is_some() {
+                    if let Some(expr) = self.catalog.column_default(relation.oid, attr.attnum) {
+                        data
+                            .column_defaults
+                            .entry((relation.oid.value(), attr.attnum))
+                            .or_insert(expr);
+                    }
+                }
+            }
+        }
+        install_catalog_introspect(data);
     }
 
     /// Inserts one row into a system catalog.
@@ -3905,6 +3943,7 @@ impl EngineInner {
     /// Plans a statement with the session's indexes visible to the planner.
     fn plan(&self, statement: &Statement, session_id: i32) -> Result<Plan, DbError> {
         let statement = &self.expand_statement_views(statement)?;
+        let statement = &self.rewrite_introspection_statement(statement);
         let registry = self.index_registry();
         match self.temp_namespaces.get(&session_id) {
             Some(namespace) => {
@@ -3924,6 +3963,201 @@ impl EngineInner {
                     .plan(&query)
                     .map_err(planner_error)
             }
+        }
+    }
+
+    fn rewrite_introspection_statement(&self, statement: &Statement) -> Statement {
+        let mut statement = statement.clone();
+        self.rewrite_introspection_in_statement(&mut statement);
+        statement
+    }
+
+    fn rewrite_introspection_in_statement(&self, statement: &mut Statement) {
+        if let Statement::Select(select) = statement {
+            self.rewrite_introspection_in_select(select);
+        }
+    }
+
+    fn rewrite_introspection_in_select(&self, select: &mut rusty_sql::ast::SelectStmt) {
+        if let rusty_sql::ast::SelectBody::Simple(simple) = &mut select.body {
+            for target in &mut simple.targets {
+                if let rusty_sql::ast::SelectItemKind::Expr(expr) = &mut target.kind {
+                    self.rewrite_introspection_expr(expr);
+                }
+            }
+            if let Some(expr) = &mut simple.selection {
+                self.rewrite_introspection_expr(expr);
+            }
+            if let Some(expr) = &mut simple.having {
+                self.rewrite_introspection_expr(expr);
+            }
+        }
+    }
+
+    fn rewrite_introspection_expr(&self, expr: &mut Expr) {
+        // Recurse into common wrappers.
+        match &mut expr.kind {
+            ExprKind::Function(call) => {
+                for arg in &mut call.args {
+                    let rusty_sql::ast::FunctionArg::Expr(arg_expr) = arg;
+                    self.rewrite_introspection_expr(arg_expr);
+                }
+                let name = call
+                    .name
+                    .parts
+                    .last()
+                    .map(|ident| ident.value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if let Some(replacement) = self.eval_introspection_call(&name, &call.args) {
+                    expr.kind = replacement;
+                }
+                return;
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.rewrite_introspection_expr(left);
+                self.rewrite_introspection_expr(right);
+            }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.rewrite_introspection_expr(inner);
+            }
+            ExprKind::Cast { expr: inner, .. } => {
+                self.rewrite_introspection_expr(inner);
+            }
+            ExprKind::IsNull { expr: inner, .. } => {
+                self.rewrite_introspection_expr(inner);
+            }
+            ExprKind::Nested(inner) => {
+                self.rewrite_introspection_expr(inner);
+            }
+            ExprKind::Coalesce(items) => {
+                for item in items {
+                    self.rewrite_introspection_expr(item);
+                }
+            }
+            ExprKind::Case(case) => {
+                if let Some(operand) = &mut case.operand {
+                    self.rewrite_introspection_expr(operand);
+                }
+                for when in &mut case.whens {
+                    self.rewrite_introspection_expr(&mut when.condition);
+                    self.rewrite_introspection_expr(&mut when.result);
+                }
+                if let Some(otherwise) = &mut case.else_result {
+                    self.rewrite_introspection_expr(otherwise);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_introspection_call(&self, name: &str, args: &[rusty_sql::ast::FunctionArg]) -> Option<ExprKind> {
+        match name {
+            "pg_get_viewdef" => {
+                let oid = self.eval_oid_arg(args.first())?;
+                let def = self.ddl.views.get(&oid).map(|v| v.query.clone());
+                Some(def.map_or(ExprKind::Literal(rusty_sql::ast::Literal::Null), |s| {
+                    ExprKind::Literal(rusty_sql::ast::Literal::String(s))
+                }))
+            }
+            "pg_get_indexdef" => {
+                let oid = self.eval_oid_arg(args.first())?;
+                let def = self.catalog.indexdef(Oid::new(oid));
+                if args.len() >= 3 {
+                    let col = self.eval_i16_arg(args.get(1)).unwrap_or(0);
+                    if col != 0 {
+                        return Some(ExprKind::Literal(rusty_sql::ast::Literal::Null));
+                    }
+                }
+                Some(def.map_or(ExprKind::Literal(rusty_sql::ast::Literal::Null), |s| {
+                    ExprKind::Literal(rusty_sql::ast::Literal::String(s))
+                }))
+            }
+            "pg_get_constraintdef" => {
+                let oid = self.eval_oid_arg(args.first())?;
+                let def = self.catalog.constraintdef(Oid::new(oid));
+                Some(def.map_or(ExprKind::Literal(rusty_sql::ast::Literal::Null), |s| {
+                    ExprKind::Literal(rusty_sql::ast::Literal::String(s))
+                }))
+            }
+            "pg_get_expr" => {
+                // (node, relation_oid [, pretty])
+                if args.is_empty() {
+                    return Some(ExprKind::Literal(rusty_sql::ast::Literal::Null));
+                }
+                let node = self.eval_expr_arg(args.first())?;
+                let rel_oid = self.eval_oid_arg(args.get(1));
+                match node {
+                    None => Some(ExprKind::Literal(rusty_sql::ast::Literal::Null)),
+                    Some(node) => {
+                        if let (Ok(attnum), Some(rel_oid)) = (node.parse::<i16>(), rel_oid) {
+                            if let Some(expr) = self.ddl.defaults.get(&(rel_oid, attnum)) {
+                                return Some(ExprKind::Literal(rusty_sql::ast::Literal::String(expr.clone())));
+                            }
+                        }
+                        // If we know relation and the text matches a default, return canonical.
+                        if let Some(rel_oid) = rel_oid {
+                            for ((r, _), expr) in &self.ddl.defaults {
+                                if *r == rel_oid && expr == &node {
+                                    return Some(ExprKind::Literal(rusty_sql::ast::Literal::String(expr.clone())));
+                                }
+                            }
+                        }
+                        // Best effort: return the text itself.
+                        if node.is_empty() {
+                            Some(ExprKind::Literal(rusty_sql::ast::Literal::Null))
+                        } else {
+                            Some(ExprKind::Literal(rusty_sql::ast::Literal::String(node)))
+                        }
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_expr_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<Option<String>> {
+        let arg = arg?;
+        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+        match &expr.kind {
+            ExprKind::Literal(rusty_sql::ast::Literal::Null) => Some(None),
+            ExprKind::Literal(rusty_sql::ast::Literal::String(s)) => Some(Some(s.clone())),
+            ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => Some(Some(s.clone())),
+            ExprKind::Cast { expr: inner, .. } => match &inner.kind {
+                ExprKind::Literal(rusty_sql::ast::Literal::Null) => Some(None),
+                ExprKind::Literal(rusty_sql::ast::Literal::String(s)) => Some(Some(s.clone())),
+                ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => Some(Some(s.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_oid_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<u32> {
+        let arg = arg?;
+        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+        self.eval_oid_expr(expr)
+    }
+
+    fn eval_oid_expr(&self, expr: &Expr) -> Option<u32> {
+        match &expr.kind {
+            ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => s.parse::<u32>().ok(),
+            ExprKind::Cast { expr: inner, .. } => self.eval_oid_expr(inner),
+            ExprKind::Nested(inner) => self.eval_oid_expr(inner),
+            ExprKind::Unary { op: rusty_sql::ast::UnaryOp::Minus, expr: _ } => None,
+            _ => None,
+        }
+    }
+
+    fn eval_i16_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<i16> {
+        let arg = arg?;
+        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+        match &expr.kind {
+            ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => s.parse::<i16>().ok(),
+            ExprKind::Cast { expr: inner, .. } => match &inner.kind {
+                ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => s.parse::<i16>().ok(),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -11207,6 +11441,7 @@ impl EngineInner {
     // -- catalog metadata persistence --------------------------------------
 
     fn persist_relations(&self) -> Result<(), DbError> {
+        self.refresh_catalog_introspect();
         let mut payload = Vec::new();
         for relation in self.catalog.relations() {
             if relation.is_system() {
@@ -12251,6 +12486,24 @@ fn builtin_type_oid(words: &[String]) -> Option<u32> {
         "oid" => Some(oid::OID_OID),
         _ => None,
     }
+}
+
+static CATALOG_INTROSPECT_DATA: Mutex<Option<Arc<CatalogIntrospectData>>> = Mutex::new(None);
+
+fn catalog_introspect_provider() -> Option<Arc<CatalogIntrospectData>> {
+    CATALOG_INTROSPECT_DATA
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn install_catalog_introspect(data: CatalogIntrospectData) {
+    let mut slot = CATALOG_INTROSPECT_DATA
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(Arc::new(data));
+    drop(slot);
+    set_catalog_introspect_provider(Some(catalog_introspect_provider));
 }
 
 fn relation_path(data_dir: &Path, oid: u32) -> PathBuf {
