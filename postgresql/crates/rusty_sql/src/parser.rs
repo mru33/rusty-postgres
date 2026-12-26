@@ -768,7 +768,6 @@ impl<'a> Parser<'a> {
             "refresh",
             "load",
             "notify",
-            "lock",
             "cluster",
         ] {
             if self.check_word(kind) {
@@ -834,6 +833,7 @@ impl<'a> Parser<'a> {
                 _ => Ok(Statement::AlterTable(self.parse_alter_table(start)?)),
             },
             Some(Keyword::Truncate) => Ok(Statement::Truncate(self.parse_truncate(start)?)),
+            Some(Keyword::Lock) => Ok(Statement::Lock(self.parse_lock(start)?)),
             Some(
                 Keyword::Begin
                 | Keyword::Commit
@@ -8178,6 +8178,80 @@ impl<'a> Parser<'a> {
             cascade,
             span: self.span_from(start),
         })
+    }
+
+    fn parse_lock(&mut self, start: usize) -> Result<LockStmt, ParseError> {
+        self.expect_keyword(Keyword::Lock)?;
+        let _ = self.eat_keyword(Keyword::Table);
+        let _ = self.eat_keyword(Keyword::Only);
+        let mut tables = vec![self.parse_object_name()?];
+        while self.eat_punct(Punct::Comma) {
+            let _ = self.eat_keyword(Keyword::Only);
+            tables.push(self.parse_object_name()?);
+        }
+
+        let mode = if self.eat_keyword(Keyword::In) {
+            let mode = self.parse_lock_table_mode()?;
+            self.expect_keyword(Keyword::Mode)?;
+            Some(mode)
+        } else if self.peek_lock_table_mode().is_some() {
+            // Accept the mode without IN ... MODE for leniency.
+            let mode = self.parse_lock_table_mode()?;
+            let _ = self.eat_keyword(Keyword::Mode);
+            Some(mode)
+        } else {
+            None
+        };
+
+        let nowait = self.eat_keyword(Keyword::Nowait);
+        Ok(LockStmt {
+            tables,
+            mode,
+            nowait,
+            span: self.span_from(start),
+        })
+    }
+
+    fn peek_lock_table_mode(&self) -> Option<LockTableMode> {
+        let w0 = self.word_at(0)?.to_ascii_uppercase();
+        let w1 = self.word_at(1).map(|w| w.to_ascii_uppercase());
+        let w2 = self.word_at(2).map(|w| w.to_ascii_uppercase());
+        match w0.as_str() {
+            "ACCESS" if matches!(w1.as_deref(), Some("SHARE")) => Some(LockTableMode::AccessShare),
+            "ACCESS" if matches!(w1.as_deref(), Some("EXCLUSIVE")) => {
+                Some(LockTableMode::AccessExclusive)
+            }
+            "ROW" if matches!(w1.as_deref(), Some("SHARE")) => Some(LockTableMode::RowShare),
+            "ROW" if matches!(w1.as_deref(), Some("EXCLUSIVE")) => Some(LockTableMode::RowExclusive),
+            "SHARE" if matches!(w1.as_deref(), Some("UPDATE")) && matches!(w2.as_deref(), Some("EXCLUSIVE")) => {
+                Some(LockTableMode::ShareUpdateExclusive)
+            }
+            "SHARE" if matches!(w1.as_deref(), Some("ROW")) && matches!(w2.as_deref(), Some("EXCLUSIVE")) => {
+                Some(LockTableMode::ShareRowExclusive)
+            }
+            "SHARE" => Some(LockTableMode::Share),
+            "EXCLUSIVE" => Some(LockTableMode::Exclusive),
+            _ => None,
+        }
+    }
+
+    fn parse_lock_table_mode(&mut self) -> Result<LockTableMode, ParseError> {
+        let mode = self.peek_lock_table_mode().ok_or_else(|| self.syntax_error())?;
+        match mode {
+            LockTableMode::AccessShare | LockTableMode::AccessExclusive | LockTableMode::RowShare | LockTableMode::RowExclusive => {
+                self.advance();
+                self.advance();
+            }
+            LockTableMode::ShareUpdateExclusive | LockTableMode::ShareRowExclusive => {
+                self.advance();
+                self.advance();
+                self.advance();
+            }
+            LockTableMode::Share | LockTableMode::Exclusive => {
+                self.advance();
+            }
+        }
+        Ok(mode)
     }
 
     // -- transactions and settings ----------------------------------------

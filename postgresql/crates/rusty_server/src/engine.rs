@@ -78,7 +78,7 @@ use rusty_sql::ast::{
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
     InsertSource, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
-    Statement, TruncateStmt, TypeName, VacuumStmt,
+    Statement, TruncateStmt, LockStmt, TypeName, VacuumStmt,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -2099,6 +2099,7 @@ impl EngineInner {
             }
             Statement::AlterTable(alter) => read_names.push(alter.table.clone()),
             Statement::Truncate(truncate) => read_names.extend(truncate.tables.iter().cloned()),
+            Statement::Lock(lock) => read_names.extend(lock.tables.iter().cloned()),
             Statement::Vacuum(vacuum) => {
                 for relation in &vacuum.tables {
                     read_names.push(relation.table.clone());
@@ -2256,6 +2257,7 @@ impl EngineInner {
             }
             Statement::AlterTable(alter) => self.alter_table(alter, snapshot, xid, command_id),
             Statement::Truncate(truncate) => self.truncate(truncate, snapshot, xid, command_id),
+            Statement::Lock(lock) => self.lock_table(lock),
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
@@ -4811,6 +4813,14 @@ impl EngineInner {
                     .map(|relation| relation.oid)
             })
             .collect()
+    }
+
+    fn lock_table(&self, lock: &LockStmt) -> Result<QueryResult, DbError> {
+        for name in &lock.tables {
+            // Validate relation exists (42P01 if missing) per LOCK TABLE semantics.
+            self.resolve_relation(name)?;
+        }
+        Ok(QueryResult::command("LOCK TABLE"))
     }
 
     fn truncate(
@@ -13052,6 +13062,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterRole(_)
         | Statement::AlterPolicy(_)
         | Statement::Truncate(_)
+        | Statement::Lock(_)
         | Statement::Vacuum(_)
         | Statement::Comment(_)
         | Statement::CreatePublication(_)
@@ -13097,6 +13108,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterRole(_) => "ALTER ROLE",
         Statement::AlterPolicy(_) => "ALTER POLICY",
         Statement::Truncate(_) => "TRUNCATE",
+        Statement::Lock(_) => "LOCK TABLE",
         Statement::Transaction(_) => "transaction control",
         Statement::Set(_) => "SET",
         Statement::Show(_) => "SHOW",
@@ -13543,6 +13555,20 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
             rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
         }),
         Statement::Comment(_) => Some(TxnLockMode::AccessShare),
+        Statement::Lock(lock) => Some(match lock.mode {
+            Some(rusty_sql::ast::LockTableMode::AccessShare) => TxnLockMode::AccessShare,
+            Some(rusty_sql::ast::LockTableMode::RowShare) => TxnLockMode::RowShare,
+            Some(rusty_sql::ast::LockTableMode::RowExclusive) => TxnLockMode::RowExclusive,
+            Some(rusty_sql::ast::LockTableMode::ShareUpdateExclusive) => {
+                TxnLockMode::ShareUpdateExclusive
+            }
+            Some(rusty_sql::ast::LockTableMode::Share) => TxnLockMode::Share,
+            Some(rusty_sql::ast::LockTableMode::ShareRowExclusive) => TxnLockMode::ShareRowExclusive,
+            Some(rusty_sql::ast::LockTableMode::Exclusive) => TxnLockMode::Exclusive,
+            Some(rusty_sql::ast::LockTableMode::AccessExclusive) | None => {
+                TxnLockMode::AccessExclusive
+            }
+        }),
         _ => None,
     }
 }

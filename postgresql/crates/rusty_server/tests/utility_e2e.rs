@@ -2123,3 +2123,43 @@ fn drop_schema_restrict_and_cascade() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn lock_table_statement() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE lock_t (id int)");
+    run(&mut client, "CREATE TABLE lock_t2 (id int)");
+
+    let results = run(&mut client, "LOCK TABLE lock_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOCK TABLE"));
+
+    let results = run(&mut client, "LOCK lock_t, lock_t2");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOCK TABLE"));
+
+    let results = run(&mut client, "LOCK TABLE lock_t IN ACCESS EXCLUSIVE MODE");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOCK TABLE"));
+
+    let results = run(&mut client, "LOCK TABLE lock_t IN SHARE MODE NOWAIT");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOCK TABLE"));
+
+    let results = run(&mut client, "LOCK TABLE lock_t IN ROW EXCLUSIVE MODE");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOCK TABLE"));
+
+    // Missing relation must error with undefined_table.
+    let err = client
+        .simple_query("LOCK TABLE missing_lock_t")
+        .expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    let err = client
+        .simple_query("LOCK TABLE lock_t, missing_lock_t")
+        .expect_err("missing table in list");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

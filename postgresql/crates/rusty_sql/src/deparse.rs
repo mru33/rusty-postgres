@@ -1779,6 +1779,7 @@ impl Deparser {
             Statement::Drop(drop) => self.drop_stmt(drop),
             Statement::AlterTable(alter) => self.alter_table_stmt(alter),
             Statement::Truncate(truncate) => self.truncate_stmt(truncate),
+            Statement::Lock(lock) => self.lock_stmt(lock),
             Statement::Transaction(transaction) => self.transaction_stmt(transaction),
             Statement::Set(set) => self.set_stmt(set),
             Statement::Show(show) => self.show_stmt(show),
@@ -5826,6 +5827,37 @@ impl Deparser {
         if truncate.cascade {
             self.space();
             self.kw("CASCADE");
+        }
+    }
+
+    fn lock_stmt(&mut self, lock: &LockStmt) {
+        self.kw("LOCK");
+        self.space();
+        self.kw("TABLE");
+        self.space();
+        for (index, table) in lock.tables.iter().enumerate() {
+            if index > 0 {
+                self.push(", ");
+            }
+            self.object_name(table);
+        }
+        if let Some(mode) = lock.mode {
+            self.space();
+            self.kw("IN");
+            self.space();
+            // Mode names are multi-word; emit as keywords.
+            for (i, word) in mode.as_str().split_whitespace().enumerate() {
+                if i > 0 {
+                    self.space();
+                }
+                self.kw(word);
+            }
+            self.space();
+            self.kw("MODE");
+        }
+        if lock.nowait {
+            self.space();
+            self.kw("NOWAIT");
         }
     }
 

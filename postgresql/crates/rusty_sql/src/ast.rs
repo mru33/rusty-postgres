@@ -101,6 +101,8 @@ pub enum Statement {
     AlterTable(AlterTableStmt),
     /// A `TRUNCATE`.
     Truncate(TruncateStmt),
+    /// A `LOCK TABLE`.
+    Lock(LockStmt),
     /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or `RELEASE`.
     Transaction(TransactionStmt),
     /// A `SET` of a run-time parameter.
@@ -250,6 +252,7 @@ impl Statement {
             Self::Drop(stmt) => stmt.span,
             Self::AlterTable(stmt) => stmt.span,
             Self::Truncate(stmt) => stmt.span,
+            Self::Lock(stmt) => stmt.span,
             Self::Transaction(stmt) => stmt.span,
             Self::Set(stmt) => stmt.span,
             Self::Show(stmt) => stmt.span,
@@ -1647,6 +1650,57 @@ pub struct TruncateStmt {
     pub cascade: bool,
     /// Source span.
     pub span: Span,
+}
+
+/// A `LOCK TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockStmt {
+    /// The tables to lock.
+    pub tables: Vec<ObjectName>,
+    /// Requested lock mode, if specified.
+    pub mode: Option<LockTableMode>,
+    /// Whether `NOWAIT` was written.
+    pub nowait: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Lock modes accepted by `LOCK TABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockTableMode {
+    /// `ACCESS SHARE`.
+    AccessShare,
+    /// `ROW SHARE`.
+    RowShare,
+    /// `ROW EXCLUSIVE`.
+    RowExclusive,
+    /// `SHARE UPDATE EXCLUSIVE`.
+    ShareUpdateExclusive,
+    /// `SHARE`.
+    Share,
+    /// `SHARE ROW EXCLUSIVE`.
+    ShareRowExclusive,
+    /// `EXCLUSIVE`.
+    Exclusive,
+    /// `ACCESS EXCLUSIVE`.
+    AccessExclusive,
+}
+
+impl LockTableMode {
+    /// Returns the canonical SQL spelling of the lock mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessShare => "ACCESS SHARE",
+            Self::RowShare => "ROW SHARE",
+            Self::RowExclusive => "ROW EXCLUSIVE",
+            Self::ShareUpdateExclusive => "SHARE UPDATE EXCLUSIVE",
+            Self::Share => "SHARE",
+            Self::ShareRowExclusive => "SHARE ROW EXCLUSIVE",
+            Self::Exclusive => "EXCLUSIVE",
+            Self::AccessExclusive => "ACCESS EXCLUSIVE",
+        }
+    }
 }
 
 /// A `CREATE SEQUENCE` statement.
