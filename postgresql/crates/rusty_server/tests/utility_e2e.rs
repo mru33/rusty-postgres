@@ -497,3 +497,139 @@ fn sequence_catalog_persists_across_restart() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn declare_fetch_move_close_cursor() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE cursor_t (id int4, name text)");
+    run(&mut client, "INSERT INTO cursor_t VALUES (1, 'a')");
+    run(&mut client, "INSERT INTO cursor_t VALUES (2, 'b')");
+    run(&mut client, "INSERT INTO cursor_t VALUES (3, 'c')");
+
+    let results = run(
+        &mut client,
+        "DECLARE c CURSOR FOR SELECT id, name FROM cursor_t ORDER BY id",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("DECLARE CURSOR"));
+
+    let results = run(&mut client, "FETCH NEXT c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("a"));
+
+    let results = run(&mut client, "FETCH FORWARD 2 FROM c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 2"));
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("3"));
+
+    let results = run(&mut client, "FETCH NEXT c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 0"));
+    assert_eq!(results[0].rows.len(), 0);
+
+    let results = run(&mut client, "MOVE FIRST c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("MOVE 1"));
+    assert_eq!(results[0].rows.len(), 0);
+
+    let results = run(&mut client, "FETCH 1 c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+
+    let results = run(&mut client, "CLOSE c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLOSE CURSOR"));
+
+    let error = client
+        .simple_query("FETCH NEXT c")
+        .expect_err("closed cursor should not exist");
+    assert_eq!(error.sqlstate(), Some("34000"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn cursor_positioning_and_all() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE cursor_p (id int4)");
+    run(&mut client, "INSERT INTO cursor_p VALUES (10)");
+    run(&mut client, "INSERT INTO cursor_p VALUES (20)");
+    run(&mut client, "INSERT INTO cursor_p VALUES (30)");
+
+    run(&mut client, "DECLARE p CURSOR FOR SELECT id FROM cursor_p ORDER BY id");
+
+    let results = run(&mut client, "FETCH ALL p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 3"));
+    assert_eq!(results[0].rows.len(), 3);
+
+    let results = run(&mut client, "FETCH ABSOLUTE 2 p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("20"));
+
+    let results = run(&mut client, "FETCH RELATIVE 1 p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("30"));
+
+    let results = run(&mut client, "FETCH FIRST p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("10"));
+
+    let results = run(&mut client, "FETCH LAST p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("30"));
+
+    let results = run(&mut client, "MOVE ABSOLUTE 0 p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("MOVE 0"));
+    let results = run(&mut client, "FETCH FORWARD 2 p");
+    assert_eq!(results[0].command_tag.as_deref(), Some("FETCH 2"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("10"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("20"));
+
+    let results = run(&mut client, "CLOSE ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLOSE CURSOR"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn cursor_errors() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE cursor_e (id int4)");
+    run(&mut client, "INSERT INTO cursor_e VALUES (1)");
+
+    let error = client
+        .simple_query("FETCH NEXT missing_cursor")
+        .expect_err("missing cursor");
+    assert_eq!(error.sqlstate(), Some("34000"));
+
+    run(&mut client, "DECLARE dup CURSOR FOR SELECT id FROM cursor_e");
+    let error = client
+        .simple_query("DECLARE dup CURSOR FOR SELECT id FROM cursor_e")
+        .expect_err("duplicate cursor");
+    assert_eq!(error.sqlstate(), Some("42P03"));
+
+    let error = client
+        .simple_query("CLOSE missing_cursor")
+        .expect_err("close missing cursor");
+    assert_eq!(error.sqlstate(), Some("34000"));
+
+    // CLOSE ALL is idempotent.
+    let results = run(&mut client, "CLOSE ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLOSE CURSOR"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
