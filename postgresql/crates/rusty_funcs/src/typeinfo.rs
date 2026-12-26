@@ -47,6 +47,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "format_type",
+        &[OID_INT4, OID_INT4],
+        OID_TEXT,
+        true,
+        format_type,
+    )?;
+    scalar(
+        registry,
+        "format_type",
+        &[OID_INT8, OID_INT4],
+        OID_TEXT,
+        true,
+        format_type,
+    )?;
+    scalar(
+        registry,
         "to_regtype",
         &[OID_TEXT],
         OID_REGTYPE,

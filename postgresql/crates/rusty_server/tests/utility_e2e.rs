@@ -894,3 +894,52 @@ fn sql_prepare_execute_and_deallocate() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn pg_catalog_introspection_functions_return_plausible_values() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "SELECT current_schema()");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("public"));
+
+    let results = run(&mut client, "SELECT current_schemas(true)::text");
+    let schemas = text(&results[0], 0, 0).unwrap();
+    assert!(schemas.contains("pg_catalog"));
+    assert!(schemas.contains("public"));
+
+    let results = run(&mut client, "SELECT format_type(23, -1)");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("integer"));
+
+    let results = run(&mut client, "SELECT format_type(1043, 24)");
+    assert_eq!(
+        text(&results[0], 0, 0).as_deref(),
+        Some("character varying(20)")
+    );
+
+    let results = run(&mut client, "SELECT pg_get_userbyid(10::oid)");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("postgres"));
+
+    let results = run(&mut client, "SELECT pg_table_is_visible(1259::oid)");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    let results = run(&mut client, "SELECT pg_type_is_visible(23::oid)");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    let results = run(&mut client, "SELECT pg_get_expr(NULL, 0::oid) IS NULL");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    let results = run(&mut client, "SELECT pg_get_indexdef(0::oid) IS NULL");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    let results = run(&mut client, "SELECT pg_get_constraintdef(0::oid) IS NULL");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    let results = run(&mut client, "SELECT pg_get_viewdef(0::oid) IS NULL");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
