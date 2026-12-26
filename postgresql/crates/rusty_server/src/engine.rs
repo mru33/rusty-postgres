@@ -2174,7 +2174,7 @@ impl EngineInner {
             Statement::CreateFunction(create) => {
                 self.create_function(create, xid, command_id, &user)
             }
-            Statement::CreateLanguage(create) => self.create_language(create, xid, command_id),
+            Statement::Call(call) => self.call_procedure(call, xid, command_id),            Statement::CreateLanguage(create) => self.create_language(create, xid, command_id),
             Statement::CreateTablespace(create) => {
                 self.create_tablespace(create, xid, command_id, &user)
             }
@@ -8195,6 +8195,30 @@ impl EngineInner {
         } else {
             "CREATE FUNCTION"
         }))
+    }
+
+    fn call_procedure(
+        &mut self,
+        call: &rusty_sql::ast::CallStmt,
+        _xid: TransactionId,
+        _command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let name = call
+            .name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        let exists = self.ddl.functions.values().any(|meta| {
+            meta.entry.name == name && meta.is_procedure
+        });
+        if !exists {
+            return Err(DbError::new(
+                "42883",
+                format!("procedure {name} does not exist"),
+            ));
+        }
+        Ok(QueryResult::command("CALL"))
     }
 
     fn insert_function_row(
