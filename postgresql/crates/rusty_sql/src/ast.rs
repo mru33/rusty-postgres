@@ -176,6 +176,8 @@ pub enum Statement {
     AlterTextSearch(AlterTextSearchStmt),
     /// A `CREATE STATISTICS`.
     CreateStatistics(CreateStatisticsStmt),
+    /// An `ALTER STATISTICS`.
+    AlterStatistics(AlterStatisticsStmt),
     /// A `CREATE CAST`.
     CreateCast(CreateCastStmt),
     /// A `CREATE OPERATOR`.
@@ -308,6 +310,7 @@ impl Statement {
             Self::CreateTextSearch(stmt) => stmt.span,
             Self::AlterTextSearch(stmt) => stmt.span,
             Self::CreateStatistics(stmt) => stmt.span,
+            Self::AlterStatistics(stmt) => stmt.span,
             Self::CreateCast(stmt) => stmt.span,
             Self::CreateOperator(stmt) => stmt.span,
             Self::CreateOperatorClass(stmt) => stmt.span,
@@ -2253,6 +2256,30 @@ pub struct CreateStatisticsStmt {
     pub table: ObjectName,
     /// Source span.
     pub span: Span,
+}
+
+/// An `ALTER STATISTICS` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterStatisticsStmt {
+    /// Statistics name.
+    pub name: ObjectName,
+    /// The requested change.
+    pub action: AlterStatisticsAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterStatisticsStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterStatisticsAction {
+    /// `SET STATISTICS value`
+    SetStatistics(Expr),
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
 }
 
 /// How a cast is implemented.

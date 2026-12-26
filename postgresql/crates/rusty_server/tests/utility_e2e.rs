@@ -2639,3 +2639,30 @@ fn tablespace_create_alter_drop() {
 
     let _ = std::fs::remove_dir_all(&ts_dir);
 }
+
+#[test]
+fn statistics_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE stats_t (a int, b int)");
+    let results = run(&mut client, "CREATE STATISTICS stats_ab ON a, b FROM stats_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE STATISTICS"));
+
+    let results = run(
+        &mut client,
+        "ALTER STATISTICS stats_ab SET STATISTICS 100",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER STATISTICS"));
+
+    let results = run(&mut client, "DROP STATISTICS stats_ab");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP STATISTICS"));
+
+    let results = run(&mut client, "DROP STATISTICS IF EXISTS no_such_stats");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP STATISTICS"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
