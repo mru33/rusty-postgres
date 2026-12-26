@@ -719,22 +719,6 @@ impl Session {
             out.extend(ready_for_query(self.state.tx_status));
             return;
         }
-        if let Some(tag) = parse_grant_revoke(sql) {
-            if self.state.failed() {
-                let error = DbError::new(
-                    sqlstate::IN_FAILED_SQL_TRANSACTION,
-                    "current transaction is aborted, commands ignored until end of transaction block",
-                );
-                self.report_error(out, &error);
-            } else {
-                match tag {
-                    Ok(tag) => out.extend(command_complete(tag)),
-                    Err(error) => self.report_error(out, &error),
-                }
-            }
-            out.extend(ready_for_query(self.state.tx_status));
-            return;
-        }
         if let Some(target) = parse_reset(sql) {
             let outcome = target.and_then(|target| match target {
                 Some(name) => self
@@ -1887,33 +1871,6 @@ fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
     Some(Ok(target))
 }
 
-/// Recognizes a single `GRANT` or `REVOKE` statement.
-///
-/// Privileges are not enforced by the engine yet, so the statement succeeds as
-/// a no-op with PostgreSQL's command tag. Malformed statements still fail.
-fn parse_grant_revoke(sql: &str) -> Option<Result<&'static str, DbError>> {
-    let text = sql.trim().trim_end_matches(';').trim();
-    if text.contains(';') {
-        return None;
-    }
-    let mut words = text.split_whitespace();
-    let first = words.next()?;
-    let tag = if first.eq_ignore_ascii_case("grant") {
-        "GRANT"
-    } else if first.eq_ignore_ascii_case("revoke") {
-        "REVOKE"
-    } else {
-        return None;
-    };
-    if words.next().is_none() {
-        return Some(Err(DbError::new(
-            sqlstate::SYNTAX_ERROR,
-            "syntax error at end of input",
-        )));
-    }
-    Some(Ok(tag))
-}
-
 /// Parses `RESET name` and `RESET ALL`, which the SQL parser does not model.
 fn parse_reset(sql: &str) -> Option<Result<Option<String>, DbError>> {
     let text = sql.trim().trim_end_matches(';').trim();
@@ -1957,6 +1914,7 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::CreateTablespace(_)
             | Statement::CreateDatabase(_)
             | Statement::CreateRole(_)
+            | Statement::Grant(_)
             | Statement::CreateTrigger(_)
             | Statement::CreatePolicy(_)
             | Statement::AlterTable(_)
@@ -1996,6 +1954,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateTablespace(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
+        | Statement::Grant(_)
         | Statement::CreateTrigger(_)
         | Statement::CreatePolicy(_)
         | Statement::AlterTable(_)

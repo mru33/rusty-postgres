@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rusty_catalog::{
-    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry,
+    Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry,
     ENCODING_UTF8, FunctionEntry, FunctionKind, IndexEntry, Namespace, Oid, PG_ATTRDEF_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_DATABASE_RELATION,
     PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION,
@@ -45,8 +45,9 @@ use rusty_catalog::{
     PG_PROC_RELATION, PG_PUBLICATION_NAMESPACE_RELATION, PG_PUBLICATION_REL_RELATION,
     PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_STATISTIC_RELATION,
     PG_SUBSCRIPTION_REL_RELATION, PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION,
-    PG_TRIGGER_RELATION, PG_TYPE_RELATION, RelKind, Relation, RelationOptions, RoleEntry,
-    TypeCategory, TypeEntry, Volatility,
+    PG_TRIGGER_RELATION, PG_TYPE_RELATION, Privilege as CatalogPrivilege, Privileges as CatalogPrivileges,
+    RelKind, Relation, RelationOptions, RoleEntry, TypeCategory, TypeEntry, Volatility,
+    PUBLIC as ACL_PUBLIC,
 };
 use rusty_columnar::{
     ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
@@ -74,9 +75,10 @@ use rusty_sql::ast::{
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt,
     CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
-    ExprKind, FromItem, FromRelation, FunctionParamMode, IndexColumn, InsertSource, ObjectName,
-    PolicyCommand, PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt,
-    SequenceOptionKind, Statement, TruncateStmt, TypeName, VacuumStmt,
+    ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
+    InsertSource, ObjectName, PolicyCommand, RoleSpec,
+    PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
+    Statement, TruncateStmt, TypeName, VacuumStmt,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -411,6 +413,7 @@ impl Engine {
                 );
             }
         }
+        apply_rel_acls_to_catalog(&mut catalog, &ddl);
         let system_relations: Vec<Relation> = catalog
             .relations()
             .filter(|relation| relation.is_system())
@@ -480,6 +483,7 @@ impl Engine {
         };
         inner.recover_prepared()?;
         inner.reconcile_indexes()?;
+        inner.sync_acl_system_rows()?;
         Ok(inner)
     }
 
@@ -2180,6 +2184,7 @@ impl EngineInner {
                 self.alter_database(alter, snapshot, xid, command_id, &database)
             }
             Statement::CreateRole(create) => self.create_role(create, xid, command_id),
+            Statement::Grant(grant) => self.grant_revoke(grant, snapshot, xid, command_id, &user),
             Statement::AlterRole(alter) => self.alter_role(alter, snapshot, xid, command_id),
             Statement::CreateTrigger(create) => self.create_trigger(create, xid, command_id, &user),
             Statement::CreatePolicy(create) => self.create_policy(create, xid, command_id),
@@ -4590,6 +4595,7 @@ impl EngineInner {
                     Datum::Text(relation.persistence.code().to_string()),
                 ),
                 ("relnatts", Datum::Int2(relnatts)),
+                ("relacl", acl_datum(&relation.acl)),
                 ("relispartition", Datum::Bool(relation.is_partition())),
                 (
                     "relpartbound",
@@ -4646,6 +4652,7 @@ impl EngineInner {
                 ("attnotnull", Datum::Bool(attribute.not_null)),
                 ("attisdropped", Datum::Bool(attribute.dropped)),
                 ("atthasdef", Datum::Bool(attribute.default_expr.is_some())),
+                ("attacl", acl_datum(&attribute.acl)),
             ],
             xid,
             command_id,
@@ -8587,6 +8594,221 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE ROLE"))
     }
 
+    /// Executes `GRANT`/`REVOKE` for table and sequence privileges.
+    ///
+    /// Role-membership grants and other object kinds are not supported.
+    /// `CASCADE`/`RESTRICT` on revoke do not affect dependent grants made by
+    /// grantees through a grant option; only the named grantee's own items
+    /// are changed. Revoking a privilege the grantee does not hold succeeds
+    /// silently, as in PostgreSQL.
+    fn grant_revoke(
+        &mut self,
+        grant: &GrantStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        if grant.admin_option || grant.inherit_option.is_some() || grant.set_option.is_some() {
+            return Err(DbError::feature_not_supported("GRANT/REVOKE options"));
+        }
+        let (privilege_specs, object_names, is_sequence) = match &grant.target {
+            GrantTarget::Privileges {
+                privileges,
+                objects,
+            } => match objects {
+                GrantObjects::Tables(names) => (privileges, names, false),
+                GrantObjects::Sequences(names) => (privileges, names, true),
+                _ => {
+                    return Err(DbError::feature_not_supported(
+                        "GRANT/REVOKE object kind",
+                    ));
+                }
+            },
+            GrantTarget::Roles(_) => {
+                return Err(DbError::feature_not_supported("GRANT/REVOKE role membership"));
+            }
+        };
+
+        // Resolve grantees and the grantor before mutating anything.
+        let grantor = self
+            .catalog
+            .role(user)
+            .map(|role| role.oid)
+            .unwrap_or(BOOTSTRAP_SUPERUSER);
+        let mut grantees: Vec<Oid> = Vec::with_capacity(grant.grantees.len());
+        for spec in &grant.grantees {
+            let oid = match spec {
+                RoleSpec::Public => ACL_PUBLIC,
+                RoleSpec::CurrentUser | RoleSpec::SessionUser => {
+                    self.catalog.role(user).map(|role| role.oid).unwrap_or(grantor)
+                }
+                RoleSpec::Name(name) => {
+                    if name.value.is_empty() {
+                        return Err(DbError::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "role \"\" does not exist",
+                        ));
+                    }
+                    self.catalog.role(&name.value).map(|role| role.oid).map_err(|_| {
+                        DbError::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            format!("role \"{}\" does not exist", name.value),
+                        )
+                    })?
+                }
+            };
+            if !grantees.contains(&oid) {
+                grantees.push(oid);
+            }
+        }
+        if grantees.is_empty() {
+            return Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "GRANT/REVOKE requires a grantee",
+            ));
+        }
+
+        // Resolve relations and column targets before mutating anything.
+        #[allow(clippy::type_complexity)]
+        let mut plans: Vec<(
+            Relation,
+            Vec<(CatalogPrivileges, Vec<i16>)>,
+        )> = Vec::with_capacity(object_names.len());
+        for name in object_names {
+            let relation = self.resolve_relation(name)?.clone();
+            let mut entries: Vec<(CatalogPrivileges, Vec<i16>)> = Vec::new();
+            if privilege_specs.is_empty() {
+                entries.push((all_catalog_privileges(is_sequence), Vec::new()));
+            }
+            for spec in privilege_specs {
+                let privileges = catalog_privileges(&spec.name, is_sequence)?;
+                if !spec.columns.is_empty()
+                    && !matches!(
+                        spec.name.as_str(),
+                        "SELECT" | "INSERT" | "UPDATE" | "REFERENCES"
+                    )
+                {
+                    return Err(DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        format!("invalid privilege type {} for column privileges", spec.name),
+                    ));
+                }
+                let mut attnums = Vec::with_capacity(spec.columns.len());
+                for column in &spec.columns {
+                    let attribute = relation.attribute(&column.value).map_err(|_| {
+                        DbError::new(
+                            "42703",
+                            format!(
+                                "column \"{}\" of relation \"{}\" does not exist",
+                                column.value, relation.name
+                            ),
+                        )
+                    })?;
+                    attnums.push(attribute.attnum);
+                }
+                entries.push((privileges, attnums));
+            }
+            plans.push((relation, entries));
+        }
+
+        let mut touched_columns: Vec<(Oid, Attribute)> = Vec::new();
+        for (relation, entries) in &mut plans {
+            let mut updated = relation.clone();
+            for grantee in &grantees {
+                for (privileges, attnums) in &mut *entries {
+                    if attnums.is_empty() {
+                        self.apply_acl(
+                            &mut updated.acl,
+                            *grantee,
+                            grantor,
+                            *privileges,
+                            grant,
+                        );
+                    } else {
+                        for attnum in attnums {
+                            let attribute = updated
+                                .columns
+                                .iter_mut()
+                                .find(|candidate| candidate.attnum == *attnum)
+                                .ok_or_else(|| {
+                                    DbError::new("42703", "column does not exist")
+                                })?;
+                            self.apply_acl(
+                                &mut attribute.acl,
+                                *grantee,
+                                grantor,
+                                *privileges,
+                                grant,
+                            );
+                        }
+                    }
+                }
+            }
+            for attribute in &updated.columns {
+                if relation
+                    .columns
+                    .iter()
+                    .find(|candidate| candidate.attnum == attribute.attnum)
+                    .is_none_or(|candidate| candidate.acl != attribute.acl)
+                {
+                    touched_columns.push((updated.oid, attribute.clone()));
+                }
+            }
+            let oid = updated.oid;
+            self.catalog
+                .replace_relation(updated.clone())
+                .map_err(catalog_error)?;
+            if updated.acl.is_empty() {
+                self.ddl.acls.remove(&oid.value());
+            } else {
+                self.ddl.acls.insert(oid.value(), updated.acl.to_text());
+            }
+            for attribute in &updated.columns {
+                let key = (oid.value(), attribute.attnum);
+                if attribute.acl.is_empty() {
+                    self.ddl.column_acls.remove(&key);
+                } else {
+                    self.ddl
+                        .column_acls
+                        .insert(key, attribute.acl.to_text());
+                }
+            }
+            *relation = updated;
+            self.update_class_row(oid, snapshot, xid, command_id)?;
+        }
+        for (oid, attribute) in &touched_columns {
+            self.update_attribute_row(*oid, attribute, snapshot, xid, command_id)?;
+        }
+        self.persist_ddl()?;
+        Ok(QueryResult::command(if grant.revoke {
+            "REVOKE"
+        } else {
+            "GRANT"
+        }))
+    }
+
+    fn apply_acl(
+        &self,
+        acl: &mut Acl,
+        grantee: Oid,
+        grantor: Oid,
+        privileges: CatalogPrivileges,
+        grant: &GrantStmt,
+    ) {
+        if grant.revoke {
+            if grant.grant_option {
+                acl.revoke_grant_option(grantee, privileges);
+            } else {
+                acl.revoke(grantee, privileges);
+            }
+        } else if grant.grant_option {
+            acl.grant_with_option(grantor, grantee, privileges, privileges);
+        } else {
+            acl.grant(grantor, grantee, privileges);
+        }
+    }
+
     fn alter_role(
         &mut self,
         alter: &AlterRoleStmt,
@@ -10046,6 +10268,47 @@ impl EngineInner {
     /// This runs once at startup, when no transaction is active: rows left by
     /// aborted transactions or superseded versions disappear, and every
     /// surviving entry belongs to a committed row.
+    /// Rewrites `pg_class`/`pg_attribute` ACL rows so persisted DDL ACLs are
+    /// visible through the system catalogs after restart.
+    fn sync_acl_system_rows(&mut self) -> Result<(), DbError> {
+        if self.ddl.acls.is_empty() && self.ddl.column_acls.is_empty() {
+            return Ok(());
+        }
+        let xid = self.next_xid;
+        self.clog
+            .set_status(xid, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.next_xid = xid.next();
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        let snapshot = Snapshot::new(
+            TransactionId::FIRST_NORMAL,
+            self.next_xid,
+            Vec::new(),
+            CommandId::FIRST,
+        );
+        let command_id = CommandId::FIRST;
+        let rel_oids: Vec<u32> = self.ddl.acls.keys().copied().collect();
+        for oid_value in rel_oids {
+            let oid = Oid::new(oid_value);
+            if self.catalog.relation_by_oid(oid).is_ok() {
+                self.update_class_row(oid, &snapshot, xid, command_id)?;
+            }
+        }
+        let col_keys: Vec<(u32, i16)> = self.ddl.column_acls.keys().copied().collect();
+        for (relation_oid, attnum) in col_keys {
+            let oid = Oid::new(relation_oid);
+            let attribute = self
+                .catalog
+                .relation_by_oid(oid)
+                .ok()
+                .and_then(|relation| relation.columns.iter().find(|a| a.attnum == attnum).cloned());
+            if let Some(attribute) = attribute {
+                self.update_attribute_row(oid, &attribute, &snapshot, xid, command_id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reconcile_indexes(&mut self) -> Result<(), DbError> {
         if self.indexes.is_empty() {
             return Ok(());
@@ -11593,6 +11856,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateTablespace(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
+        | Statement::Grant(_)
         | Statement::CreateTrigger(_)
         | Statement::CreatePolicy(_)
         | Statement::AlterTable(_)
@@ -11636,6 +11900,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateTablespace(_) => "CREATE TABLESPACE",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
+        Statement::Grant(_) => "GRANT",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::CreatePolicy(_) => "CREATE POLICY",
         Statement::Drop(_) => "DROP",
@@ -12207,6 +12472,68 @@ fn undefined_relation(name: &str) -> DbError {
     DbError::new("42P01", format!("relation \"{name}\" does not exist"))
 }
 
+/// All privileges `ALL PRIVILEGES` (or an empty list) expands to.
+fn all_catalog_privileges(is_sequence: bool) -> CatalogPrivileges {
+    let privileges: &[CatalogPrivilege] = if is_sequence {
+        &[
+            CatalogPrivilege::Select,
+            CatalogPrivilege::Update,
+            CatalogPrivilege::Usage,
+        ]
+    } else {
+        &[
+            CatalogPrivilege::Select,
+            CatalogPrivilege::Insert,
+            CatalogPrivilege::Update,
+            CatalogPrivilege::Delete,
+            CatalogPrivilege::Truncate,
+            CatalogPrivilege::References,
+            CatalogPrivilege::Trigger,
+            CatalogPrivilege::Maintain,
+        ]
+    };
+    let mut result = CatalogPrivileges::NONE;
+    for privilege in privileges {
+        result.insert(*privilege);
+    }
+    result
+}
+
+/// Maps one parsed privilege name to its catalog privilege set.
+fn catalog_privileges(name: &str, is_sequence: bool) -> Result<CatalogPrivileges, DbError> {
+    let single = |privilege: CatalogPrivilege| {
+        Ok(CatalogPrivileges::from_bits(privilege.bit()))
+    };
+    match name {
+        "ALL" => Ok(all_catalog_privileges(is_sequence)),
+        "SELECT" => single(CatalogPrivilege::Select),
+        "INSERT" => single(CatalogPrivilege::Insert),
+        "UPDATE" => single(CatalogPrivilege::Update),
+        "DELETE" => single(CatalogPrivilege::Delete),
+        "TRUNCATE" if !is_sequence => single(CatalogPrivilege::Truncate),
+        "REFERENCES" if !is_sequence => single(CatalogPrivilege::References),
+        "TRIGGER" if !is_sequence => single(CatalogPrivilege::Trigger),
+        "MAINTAIN" if !is_sequence => single(CatalogPrivilege::Maintain),
+        "USAGE" if is_sequence => single(CatalogPrivilege::Usage),
+        "EXECUTE" | "CREATE" | "CONNECT" | "TEMP" | "TEMPORARY" => Err(DbError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("invalid privilege type {name} for relation"),
+        )),
+        _ => Err(DbError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("invalid privilege type {name}"),
+        )),
+    }
+}
+
+fn acl_datum(acl: &Acl) -> Datum {
+    if acl.is_empty() {
+        Datum::Null
+    } else {
+        Datum::Text(acl.to_text())
+    }
+}
+
 fn unique_violation(index: &str) -> DbError {
     DbError::new(
         "23505",
@@ -12487,7 +12814,35 @@ fn apply_ddl_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) -> Resul
             .replace_role(meta.entry.clone())
             .map_err(catalog_error)?;
     }
+    apply_rel_acls_to_catalog(catalog, ddl);
     Ok(())
+}
+
+/// Applies persisted relation and column ACLs to catalog entries that
+/// already exist; callers re-run this after stored relations are merged.
+fn apply_rel_acls_to_catalog(catalog: &mut Catalog, ddl: &DdlState) {
+    for (oid, text) in &ddl.acls {
+        let Ok(mut relation) = catalog.relation_by_oid(Oid::new(*oid)).map(Clone::clone) else {
+            continue;
+        };
+        if let Ok(acl) = Acl::parse(text) {
+            relation.acl = acl;
+            let _ = catalog.replace_relation(relation);
+        }
+    }
+    for ((oid, attnum), text) in &ddl.column_acls {
+        let Ok(mut relation) = catalog.relation_by_oid(Oid::new(*oid)).map(Clone::clone) else {
+            continue;
+        };
+        if let Ok(acl) = Acl::parse(text) {
+            for attribute in &mut relation.columns {
+                if attribute.attnum == *attnum {
+                    attribute.acl = acl.clone();
+                }
+            }
+            let _ = catalog.replace_relation(relation);
+        }
+    }
 }
 
 /// Merges relation metadata read from `relations.catalog` into an existing
