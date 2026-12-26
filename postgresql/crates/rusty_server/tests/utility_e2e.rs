@@ -820,3 +820,77 @@ fn grant_and_revoke_sequence_privileges() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn sql_prepare_execute_and_deallocate() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "PREPARE q AS SELECT $1::int4 + 1");
+    assert_eq!(results[0].command_tag.as_deref(), Some("PREPARE"));
+
+    let results = run(&mut client, "EXECUTE q(41)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SELECT 1"));
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("42"));
+
+    // Arbitrary constant expressions work as arguments, not just literals.
+    let results = run(&mut client, "EXECUTE q(20 + 21)");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("42"));
+
+    let error = client
+        .simple_query("PREPARE q AS SELECT 1")
+        .expect_err("duplicate prepared statement name");
+    assert_eq!(error.sqlstate(), Some("42P05"));
+
+    let error = client
+        .simple_query("EXECUTE missing(1)")
+        .expect_err("missing prepared statement");
+    assert_eq!(error.sqlstate(), Some("26000"));
+
+    // INSERT through a prepared statement, executed twice.
+    run(&mut client, "CREATE TABLE prep_t (id int)");
+    let results = run(&mut client, "PREPARE ins AS INSERT INTO prep_t VALUES ($1)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("PREPARE"));
+    let results = run(&mut client, "EXECUTE ins(3)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("INSERT 0 1"));
+    let results = run(&mut client, "EXECUTE ins(3)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("INSERT 0 1"));
+    let results = run(&mut client, "SELECT count(*) FROM prep_t WHERE id = 3");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("2"));
+
+    run(&mut client, "PREPARE q2 AS SELECT 7");
+
+    let results = run(&mut client, "DEALLOCATE q");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DEALLOCATE"));
+    let error = client
+        .simple_query("EXECUTE q(1)")
+        .expect_err("deallocated prepared statement");
+    assert_eq!(error.sqlstate(), Some("26000"));
+
+    // Deallocating a name that no longer exists is an error.
+    let error = client
+        .simple_query("DEALLOCATE q")
+        .expect_err("missing prepared statement");
+    assert_eq!(error.sqlstate(), Some("26000"));
+
+    let results = run(&mut client, "DEALLOCATE ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DEALLOCATE"));
+    let error = client
+        .simple_query("EXECUTE q2")
+        .expect_err("DEALLOCATE ALL removed q2");
+    assert_eq!(error.sqlstate(), Some("26000"));
+
+    // DEALLOCATE ALL always succeeds, even with an empty map.
+    let results = run(&mut client, "DEALLOCATE ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DEALLOCATE"));
+
+    // Names are free for reuse after deallocation.
+    run(&mut client, "PREPARE q AS SELECT 1");
+    let results = run(&mut client, "EXECUTE q");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
