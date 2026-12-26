@@ -9089,7 +9089,21 @@ impl EngineInner {
         command_id: CommandId,
         _user: &str,
     ) -> Result<QueryResult, DbError> {
-        let relation = self.resolve_relation(&create.table)?.clone();
+        let relation = match self.resolve_relation(&create.table) {
+            Ok(relation) => relation.clone(),
+            Err(_) => {
+                let table_name = create
+                    .table
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                return Err(DbError::new(
+                    "42704",
+                    format!("table \"{table_name}\" does not exist"),
+                ));
+            }
+        };
         if !matches!(
             relation.relkind,
             RelKind::Table | RelKind::PartitionedTable | RelKind::View
@@ -9107,7 +9121,7 @@ impl EngineInner {
                 .map(|part| part.value.clone())
                 .unwrap_or_default();
             return Err(DbError::new(
-                sqlstate::UNDEFINED_FUNCTION,
+                "42704",
                 format!("function {function_name}() does not exist"),
             ));
         };
