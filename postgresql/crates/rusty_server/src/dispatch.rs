@@ -395,6 +395,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
         Statement::AlterTable(_) => "ALTER TABLE",

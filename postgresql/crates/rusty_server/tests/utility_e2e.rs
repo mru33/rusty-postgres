@@ -403,3 +403,191 @@ fn sequence_catalog_persists_across_restart() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn grant_and_revoke_table_privileges() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE grant_t (id int, name text)");
+    run(&mut client, "CREATE ROLE grant_reader");
+    let results = run(
+        &mut client,
+        "SELECT oid::text FROM pg_authid WHERE rolname::text = 'grant_reader'",
+    );
+    let reader_oid = text(&results[0], 0, 0).expect("reader oid");
+
+    let results = run(&mut client, "GRANT SELECT ON grant_t TO grant_reader");
+    assert_eq!(results[0].command_tag.as_deref(), Some("GRANT"));
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    eprintln!("DEBUG rows={:?}", results[0].rows);
+    let relacl = text(&results[0], 0, 0).expect("relacl after grant");
+    assert!(
+        relacl.contains(&format!("{reader_oid}=r/10")),
+        "relacl was {relacl}"
+    );
+
+    // Column privilege lands in pg_attribute.attacl.
+    let results = run(&mut client, "GRANT SELECT (id) ON grant_t TO PUBLIC");
+    assert_eq!(results[0].command_tag.as_deref(), Some("GRANT"));
+    let results = run(
+        &mut client,
+        "SELECT a.attacl FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+         WHERE c.relname::text = 'grant_t' AND a.attname::text = 'id'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("{=r/10}"));
+
+    // WITH GRANT OPTION renders as a trailing `*`.
+    run(
+        &mut client,
+        "GRANT UPDATE ON grant_t TO PUBLIC WITH GRANT OPTION",
+    );
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl with grant option");
+    assert!(relacl.contains("=w*/"), "relacl was {relacl}");
+
+    let results = run(
+        &mut client,
+        "REVOKE GRANT OPTION FOR UPDATE ON grant_t FROM PUBLIC",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("REVOKE"));
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after revoke grant option");
+    assert!(relacl.contains("=w/"), "relacl was {relacl}");
+    assert!(!relacl.contains("w*"), "relacl was {relacl}");
+
+    let results = run(&mut client, "REVOKE SELECT ON grant_t FROM grant_reader");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REVOKE"));
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after revoke");
+    assert!(
+        !relacl.contains(&format!("{reader_oid}=")),
+        "relacl was {relacl}"
+    );
+
+    // Revoking a privilege not held succeeds silently.
+    let results = run(&mut client, "REVOKE SELECT ON grant_t FROM grant_reader");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REVOKE"));
+
+    let error = client
+        .simple_query("GRANT SELECT ON missing_t TO grant_reader")
+        .expect_err("grant on missing table");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+    let error = client
+        .simple_query("GRANT SELECT ON grant_t TO missing_role")
+        .expect_err("grant to missing role");
+    assert_eq!(error.sqlstate(), Some("42704"));
+    let error = client
+        .simple_query("GRANT SELECT (nope) ON grant_t TO PUBLIC")
+        .expect_err("grant on missing column");
+    assert_eq!(error.sqlstate(), Some("42703"));
+    let error = client
+        .simple_query("GRANT grant_reader TO PUBLIC")
+        .expect_err("role membership grant is unsupported");
+    assert_eq!(error.sqlstate(), Some("0A000"));
+
+    run(&mut client, "GRANT INSERT ON grant_t TO grant_reader");
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+
+    // The ACL survives a restart through the persisted DDL state.
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after restart");
+    assert!(
+        relacl.contains(&format!("{reader_oid}=a/10")),
+        "relacl was {relacl}"
+    );
+    run(&mut client, "REVOKE ALL PRIVILEGES ON grant_t FROM grant_reader");
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_t'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after revoke all");
+    assert!(
+        !relacl.contains(&format!("{reader_oid}=")),
+        "relacl was {relacl}"
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn grant_and_revoke_sequence_privileges() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE SEQUENCE grant_s");
+    run(&mut client, "CREATE ROLE seq_user");
+    let results = run(
+        &mut client,
+        "SELECT oid::text FROM pg_authid WHERE rolname::text = 'seq_user'",
+    );
+    let user_oid = text(&results[0], 0, 0).expect("user oid");
+
+    let results = run(&mut client, "GRANT ALL PRIVILEGES ON SEQUENCE grant_s TO PUBLIC");
+    assert_eq!(results[0].command_tag.as_deref(), Some("GRANT"));
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_s'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl");
+    assert!(relacl.contains("=rwU/10"), "relacl was {relacl}");
+
+    let results = run(
+        &mut client,
+        "REVOKE UPDATE ON SEQUENCE grant_s FROM PUBLIC CASCADE",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("REVOKE"));
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_s'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after revoke");
+    assert!(!relacl.contains("w"), "relacl was {relacl}");
+    assert!(relacl.contains("r") && relacl.contains("U"), "relacl was {relacl}");
+
+    run(&mut client, "GRANT USAGE ON SEQUENCE grant_s TO seq_user");
+    let results = run(
+        &mut client,
+        "SELECT relacl FROM pg_class WHERE relname::text = 'grant_s'",
+    );
+    let relacl = text(&results[0], 0, 0).expect("relacl after usage grant");
+    assert!(
+        relacl.contains(&format!("{user_oid}=U/10")),
+        "relacl was {relacl}"
+    );
+
+    run(&mut client, "REVOKE ALL PRIVILEGES ON SEQUENCE grant_s FROM PUBLIC RESTRICT");
+    run(&mut client, "REVOKE ALL PRIVILEGES ON SEQUENCE grant_s FROM seq_user RESTRICT");
+
+    let error = client
+        .simple_query("GRANT USAGE ON SEQUENCE missing_s TO seq_user")
+        .expect_err("missing sequence");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
