@@ -839,6 +839,9 @@ impl<'a> Parser<'a> {
                     self.parse_alter_event_trigger(start)?,
                 )),
                 Some("system") => Ok(Statement::AlterSystem(self.parse_alter_system(start)?)),
+                Some("statistics") => Ok(Statement::AlterStatistics(
+                    self.parse_alter_statistics(start)?,
+                )),
                 Some("operator") => Ok(Statement::Utility(self.parse_utility("ALTER")?)),
                 _ => Ok(Statement::AlterTable(self.parse_alter_table(start)?)),
             },
@@ -8167,6 +8170,49 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         };
         Ok(AlterSchemaStmt {
+            name,
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_statistics(&mut self, start: usize) -> Result<AlterStatisticsStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("statistics")?;
+        let name = self.parse_object_name()?;
+        let action = if self.eat_keyword(Keyword::Rename) {
+            self.expect_keyword(Keyword::To)?;
+            AlterStatisticsAction::RenameTo(self.parse_ident()?)
+        } else if self.eat_word("owner") {
+            self.expect_keyword(Keyword::To)?;
+            AlterStatisticsAction::OwnerTo(self.parse_word_ident()?)
+        } else if self.eat_keyword(Keyword::Set) {
+            if self.eat_keyword(Keyword::Schema) {
+                AlterStatisticsAction::SetSchema(self.parse_ident()?)
+            } else if self.eat_word("statistics") {
+                let value = if self.eat_keyword(Keyword::Default) {
+                    let span = self.span_from(start);
+                    Expr {
+                        kind: ExprKind::ColumnRef(ColumnRef {
+                            parts: vec![Ident {
+                                value: "default".to_string(),
+                                quoted: false,
+                                span,
+                            }],
+                        }),
+                        span,
+                    }
+                } else {
+                    self.parse_expr()?
+                };
+                AlterStatisticsAction::SetStatistics(value)
+            } else {
+                return Err(self.syntax_error());
+            }
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterStatisticsStmt {
             name,
             action,
             span: self.span_from(start),

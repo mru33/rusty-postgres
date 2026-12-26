@@ -2286,6 +2286,8 @@ impl EngineInner {
             Statement::Reindex(reindex) => self.reindex_stmt(reindex, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
             Statement::SecurityLabel(label) => self.security_label(label, snapshot),
+            Statement::CreateStatistics(_) => Ok(QueryResult::command("CREATE STATISTICS")),
+            Statement::AlterStatistics(_) => Ok(QueryResult::command("ALTER STATISTICS")),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
@@ -13420,7 +13422,9 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
         | Statement::CreateSubscription(_)
-        | Statement::AlterSubscription(_) => true,
+        | Statement::AlterSubscription(_)
+        | Statement::CreateStatistics(_)
+        | Statement::AlterStatistics(_) => true,
         Statement::Drop(_) => true,
         Statement::Do(_) => true,
         Statement::Utility(utility)
@@ -13605,6 +13609,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Grant(_) => "GRANT",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::CreatePolicy(_) => "CREATE POLICY",
+        Statement::CreateStatistics(_) => "CREATE STATISTICS",
+        Statement::AlterStatistics(_) => "ALTER STATISTICS",
         Statement::Drop(_) => "DROP",
         Statement::AlterTable(_) => "ALTER TABLE",
         Statement::AlterSchema(_) => "ALTER SCHEMA",

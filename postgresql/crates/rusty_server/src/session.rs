@@ -2542,7 +2542,9 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
         | Statement::CreateSubscription(_)
-        | Statement::AlterSubscription(_) => true,
+        | Statement::AlterSubscription(_)
+        | Statement::CreateStatistics(_)
+        | Statement::AlterStatistics(_) => true,
         Statement::Do(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,

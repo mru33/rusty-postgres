@@ -1830,6 +1830,7 @@ impl Deparser {
             Statement::CreateTextSearch(create) => self.create_text_search_stmt(create),
             Statement::AlterTextSearch(alter) => self.alter_text_search_stmt(alter),
             Statement::CreateStatistics(create) => self.create_statistics_stmt(create),
+            Statement::AlterStatistics(alter) => self.alter_statistics_stmt(alter),
             Statement::CreateCast(create) => self.create_cast_stmt(create),
             Statement::CreateOperator(create) => self.create_operator_stmt(create),
             Statement::CreateOperatorClass(create) => self.create_operator_class_stmt(create),
@@ -3465,6 +3466,45 @@ impl Deparser {
         self.kw("FROM");
         self.space();
         self.object_name(&create.table);
+    }
+
+    fn alter_statistics_stmt(&mut self, alter: &AlterStatisticsStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("STATISTICS");
+        self.space();
+        self.object_name(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterStatisticsAction::SetStatistics(value) => {
+                self.kw("SET");
+                self.space();
+                self.kw("STATISTICS");
+                self.space();
+                self.expr(value);
+            }
+            AlterStatisticsAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterStatisticsAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterStatisticsAction::SetSchema(name) => {
+                self.kw("SET");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.ident(name);
+            }
+        }
     }
 
     fn create_cast_stmt(&mut self, create: &CreateCastStmt) {
