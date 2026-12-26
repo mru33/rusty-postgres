@@ -2387,6 +2387,10 @@ impl EngineInner {
             Statement::Utility(utility) if utility.kind == "CHECKPOINT" => {
                 Ok(QueryResult::command("CHECKPOINT"))
             }
+            Statement::Utility(utility) if utility.kind == "LOAD" => {
+                Ok(QueryResult::command("LOAD"))
+            }
+            Statement::Load(_) => Ok(QueryResult::command("LOAD")),
             Statement::Utility(utility) if utility.kind == "DROP OWNED" => {
                 self.drop_owned(&utility.text)
             }
@@ -13468,6 +13472,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Execute(_) => "EXECUTE",
         Statement::Deallocate(_) => "DEALLOCATE",
         Statement::Discard(_) => "DISCARD",
+        Statement::Load(_) => "LOAD",
         Statement::Listen(_) => "LISTEN",
         Statement::Unlisten(_) => "UNLISTEN",
         Statement::Notify(_) => "NOTIFY",

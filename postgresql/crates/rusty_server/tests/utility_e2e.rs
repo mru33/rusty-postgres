@@ -2516,3 +2516,20 @@ fn refresh_materialized_view_recomputes_and_supports_with_data_options() {
         .expect_err("not a materialized view");
     assert_eq!(error.sqlstate(), Some("42809"));
 }
+
+#[test]
+fn load_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "LOAD 'does_not_matter'");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOAD"));
+
+    let results = run(&mut client, "LOAD '$libdir/plpgsql'");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("LOAD"));
+
+    handle.shutdown();
+}

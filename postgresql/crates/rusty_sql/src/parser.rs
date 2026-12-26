@@ -773,11 +773,13 @@ impl<'a> Parser<'a> {
             "checkpoint",
             "reindex",
             "refresh",
-            "load",
         ] {
             if self.check_word(kind) {
                 return Ok(Statement::Utility(self.parse_utility(kind)?));
             }
+        }
+        if self.check_word("load") {
+            return Ok(Statement::Load(self.parse_load()?));
         }
         if self.check_word("cluster") {
             return Ok(Statement::Cluster(self.parse_cluster()?));
@@ -9087,6 +9089,16 @@ impl<'a> Parser<'a> {
         };
         Ok(DeallocateStmt {
             target,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_load(&mut self) -> Result<LoadStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_word("load")?;
+        let filename = self.parse_string()?;
+        Ok(LoadStmt {
+            filename,
             span: self.span_from(start),
         })
     }

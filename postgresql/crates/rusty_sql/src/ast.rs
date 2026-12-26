@@ -124,6 +124,8 @@ pub enum Statement {
     Deallocate(DeallocateStmt),
     /// A `DISCARD`.
     Discard(DiscardStmt),
+    /// A `LOAD`.
+    Load(LoadStmt),
     /// A `LISTEN`.
     Listen(ListenStmt),
     /// An `UNLISTEN`.
@@ -278,6 +280,7 @@ impl Statement {
             Self::Execute(stmt) => stmt.span,
             Self::Deallocate(stmt) => stmt.span,
             Self::Discard(stmt) => stmt.span,
+            Self::Load(stmt) => stmt.span,
             Self::Listen(stmt) => stmt.span,
             Self::Unlisten(stmt) => stmt.span,
             Self::Notify(stmt) => stmt.span,
@@ -3322,6 +3325,15 @@ pub struct NotifyStmt {
     pub channel: Ident,
     /// Optional payload string.
     pub payload: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `LOAD` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadStmt {
+    /// Shared library file name.
+    pub filename: String,
     /// Source span.
     pub span: Span,
 }

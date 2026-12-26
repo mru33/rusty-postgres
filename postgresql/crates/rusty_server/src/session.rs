@@ -1776,6 +1776,9 @@ impl Session {
         if let Statement::Notify(notify) = statement {
             return self.execute_notify(notify);
         }
+        if let Statement::Load(_) = statement {
+            return Ok(QueryResult::command("LOAD"));
+        }
         if let Some(engine) = self.engine.clone() {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
