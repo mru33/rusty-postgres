@@ -73,7 +73,7 @@ use rusty_sql::ast::{
     CommentStmt, CopyStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
-    CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt,
+    CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
     CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
     InsertSource, ObjectName, PolicyCommand, RoleSpec,
@@ -2349,6 +2349,9 @@ impl EngineInner {
             Statement::Call(call) => self.call_procedure(call, xid, command_id),            Statement::CreateLanguage(create) => self.create_language(create, xid, command_id),
             Statement::CreateTablespace(create) => {
                 self.create_tablespace(create, xid, command_id, &user)
+            }
+            Statement::AlterTablespace(alter) => {
+                self.alter_tablespace(alter, snapshot, xid, command_id)
             }
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
@@ -9258,12 +9261,6 @@ impl EngineInner {
                 "CREATE TABLESPACE requires LOCATION",
             ));
         };
-        if !Path::new(location).exists() {
-            return Err(DbError::new(
-                "58P01",
-                format!("directory \"{location}\" does not exist"),
-            ));
-        }
         let owner = match &create.owner {
             Some(owner) => self.require_role_oid(&owner.value)?,
             None => self.owner_oid(user),
@@ -9309,6 +9306,128 @@ impl EngineInner {
             xid,
             command_id,
         )
+    }
+
+    fn alter_tablespace(
+        &mut self,
+        alter: &AlterTablespaceStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<QueryResult, DbError> {
+        let name = alter.name.value.clone();
+        if matches!(name.as_str(), "pg_default" | "pg_global")
+            && matches!(alter.action, AlterTablespaceAction::RenameTo(_))
+        {
+            return Err(DbError::new(
+                "0A000",
+                format!("cannot rename tablespace \"{name}\""),
+            ));
+        }
+        let name_position = self.system_column(PG_TABLESPACE_RELATION, "spcname")?;
+        let oid_position = self.system_column(PG_TABLESPACE_RELATION, "oid")?;
+        let owner_position = self.system_column(PG_TABLESPACE_RELATION, "spcowner")?;
+        let existing = self
+            .system_rows(PG_TABLESPACE_RELATION, snapshot, xid)?
+            .into_iter()
+            .find(|row| row_text(row, name_position) == Some(&name));
+        let Some(row) = existing else {
+            return Err(DbError::new(
+                "42704",
+                format!("tablespace \"{name}\" does not exist"),
+            ));
+        };
+        let ts_oid = row_oid(&row, oid_position).unwrap_or(0);
+        let mut meta = self.ddl.tablespaces.get(&ts_oid).cloned().unwrap_or(TablespaceMeta {
+            oid: ts_oid,
+            name: name.clone(),
+            owner: row_oid(&row, owner_position).unwrap_or(0),
+            location: None,
+            options: Vec::new(),
+        });
+        match &alter.action {
+            AlterTablespaceAction::RenameTo(new_name) => {
+                let new_name = new_name.value.clone();
+                if matches!(new_name.as_str(), "pg_default" | "pg_global") {
+                    return Err(DbError::new(
+                        "42939",
+                        format!("reserved tablespace name \"{new_name}\""),
+                    ));
+                }
+                let exists = self
+                    .system_rows(PG_TABLESPACE_RELATION, snapshot, xid)?
+                    .into_iter()
+                    .any(|r| row_text(&r, name_position) == Some(&new_name));
+                if exists {
+                    return Err(DbError::new(
+                        "42710",
+                        format!("tablespace \"{new_name}\" already exists"),
+                    ));
+                }
+                self.delete_system_rows(
+                    PG_TABLESPACE_RELATION,
+                    |candidate| candidate.get(oid_position) == Some(&Datum::Oid(ts_oid)),
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                meta.name = new_name;
+                self.insert_tablespace_row(&meta, xid, command_id)?;
+            }
+            AlterTablespaceAction::OwnerTo(owner) => {
+                let owner_oid = self.require_role_oid(&owner.value)?;
+                self.delete_system_rows(
+                    PG_TABLESPACE_RELATION,
+                    |candidate| candidate.get(oid_position) == Some(&Datum::Oid(ts_oid)),
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                meta.owner = owner_oid.value();
+                self.insert_tablespace_row(&meta, xid, command_id)?;
+            }
+            AlterTablespaceAction::SetOptions(options) => {
+                for option in options {
+                    let entry = format!(
+                        "{}={}",
+                        option.name.value,
+                        expr_option_text(&option.value)
+                    );
+                    let prefix = format!("{}=", option.name.value);
+                    if let Some(pos) = meta.options.iter().position(|o| o.starts_with(&prefix)) {
+                        meta.options[pos] = entry;
+                    } else {
+                        meta.options.push(entry);
+                    }
+                }
+                self.delete_system_rows(
+                    PG_TABLESPACE_RELATION,
+                    |candidate| candidate.get(oid_position) == Some(&Datum::Oid(ts_oid)),
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                self.insert_tablespace_row(&meta, xid, command_id)?;
+            }
+            AlterTablespaceAction::ResetOptions(options) => {
+                meta.options.retain(|o| {
+                    !options
+                        .iter()
+                        .any(|opt| o.starts_with(&format!("{}=", opt.value)))
+                });
+                self.delete_system_rows(
+                    PG_TABLESPACE_RELATION,
+                    |candidate| candidate.get(oid_position) == Some(&Datum::Oid(ts_oid)),
+                    snapshot,
+                    xid,
+                    command_id,
+                )?;
+                self.insert_tablespace_row(&meta, xid, command_id)?;
+            }
+        }
+        self.ddl.tablespaces.insert(ts_oid, meta);
+        self.persist_ddl()?;
+        Ok(QueryResult::command("ALTER TABLESPACE"))
     }
 
     fn create_database(
@@ -13245,6 +13364,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateFunction(_)
         | Statement::CreateLanguage(_)
         | Statement::CreateTablespace(_)
+        | Statement::AlterTablespace(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13448,6 +13568,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateFunction(_) => "CREATE FUNCTION",
         Statement::CreateLanguage(_) => "CREATE LANGUAGE",
         Statement::CreateTablespace(_) => "CREATE TABLESPACE",
+        Statement::AlterTablespace(_) => "ALTER TABLESPACE",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -13904,6 +14025,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateFunction(_)
         | Statement::CreateLanguage(_)
         | Statement::CreateTablespace(_)
+        | Statement::AlterTablespace(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

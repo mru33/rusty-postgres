@@ -807,7 +807,7 @@ impl<'a> Parser<'a> {
                 )),
                 Some(
                     "function" | "procedure" | "aggregate" | "routine" | "conversion" | "collation"
-                    | "trigger" | "tablespace" | "large",
+                    | "trigger" | "large",
                 ) => Ok(Statement::Utility(self.parse_utility("ALTER")?)),
                 Some("foreign") if self.word_at(2).as_deref() == Some("data") => {
                     Ok(Statement::Utility(self.parse_utility("ALTER")?))
@@ -820,6 +820,7 @@ impl<'a> Parser<'a> {
                     self.parse_utility("ALTER MATERIALIZED VIEW")?,
                 )),
                 Some("database") => Ok(Statement::AlterDatabase(self.parse_alter_database(start)?)),
+                Some("tablespace") => Ok(Statement::AlterTablespace(self.parse_alter_tablespace(start)?)),
                 Some("schema") => Ok(Statement::AlterSchema(self.parse_alter_schema(start)?)),
                 Some("publication") => Ok(Statement::AlterPublication(
                     self.parse_alter_publication(start)?,
@@ -8147,6 +8148,62 @@ impl<'a> Parser<'a> {
             AlterDatabaseAction::Options(options)
         };
         Ok(AlterDatabaseStmt {
+            name,
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_tablespace(&mut self, start: usize) -> Result<AlterTablespaceStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_keyword(Keyword::Tablespace)?;
+        let name = self.parse_ident()?;
+        let action = if self.eat_keyword(Keyword::Rename) {
+            self.expect_keyword(Keyword::To)?;
+            AlterTablespaceAction::RenameTo(self.parse_ident()?)
+        } else if self.eat_word("owner") {
+            self.expect_keyword(Keyword::To)?;
+            AlterTablespaceAction::OwnerTo(self.parse_ident()?)
+        } else if self.eat_keyword(Keyword::Set) {
+            self.expect_punct(Punct::LeftParen)?;
+            let mut options = Vec::new();
+            loop {
+                let option_start = self.peek().span.start;
+                let option_name = self.parse_ident()?;
+                let value = if self.eat_operator("=") {
+                    self.parse_expr()?
+                } else {
+                    Expr {
+                        kind: ExprKind::Literal(Literal::String("on".to_string())),
+                        span: self.span_from(option_start),
+                    }
+                };
+                options.push(StorageParameter {
+                    name: option_name,
+                    value,
+                    span: self.span_from(option_start),
+                });
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+            AlterTablespaceAction::SetOptions(options)
+        } else if self.eat_keyword(Keyword::Reset) {
+            self.expect_punct(Punct::LeftParen)?;
+            let mut options = Vec::new();
+            loop {
+                options.push(self.parse_ident()?);
+                if !self.eat_punct(Punct::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+            AlterTablespaceAction::ResetOptions(options)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterTablespaceStmt {
             name,
             action,
             span: self.span_from(start),
