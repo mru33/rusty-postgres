@@ -415,6 +415,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Execute(_) => "EXECUTE",
         Statement::Deallocate(_) => "DEALLOCATE",
         Statement::Discard(_) => "DISCARD",
+        Statement::Load(_) => "LOAD",
         Statement::Listen(_) => "LISTEN",
         Statement::Unlisten(_) => "UNLISTEN",
         Statement::Notify(_) => "NOTIFY",

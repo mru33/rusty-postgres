@@ -1792,6 +1792,7 @@ impl Deparser {
             Statement::Execute(execute) => self.execute_stmt(execute),
             Statement::Deallocate(deallocate) => self.deallocate_stmt(deallocate),
             Statement::Discard(discard) => self.discard_stmt(discard),
+            Statement::Load(load) => self.load_stmt(load),
             Statement::Listen(listen) => self.listen_stmt(listen),
             Statement::Unlisten(unlisten) => self.unlisten_stmt(unlisten),
             Statement::Notify(notify) => self.notify_stmt(notify),
@@ -6243,6 +6244,12 @@ impl Deparser {
             DeallocateTarget::All => self.kw("ALL"),
             DeallocateTarget::Name(name) => self.ident(name),
         }
+    }
+
+    fn load_stmt(&mut self, load: &LoadStmt) {
+        self.kw("LOAD");
+        self.space();
+        self.string_literal(&load.filename);
     }
 
     fn discard_stmt(&mut self, discard: &DiscardStmt) {
