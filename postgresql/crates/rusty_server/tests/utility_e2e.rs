@@ -1676,3 +1676,80 @@ fn explain_options_format_and_flags() {
         .expect_err("json format unsupported");
     assert_eq!(err.sqlstate(), Some("0A000"));
 }
+
+#[test]
+fn information_schema_views_reflect_catalog_state() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE info_t (id integer, name text DEFAULT 'x', note text)");
+    run(&mut client, "CREATE VIEW info_v AS SELECT id, name FROM info_t");
+
+    // schemata
+    let results = run(
+        &mut client,
+        "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name",
+    );
+    let schemas: Vec<String> = (0..results[0].rows.len())
+        .map(|i| text(&results[0], i, 0).unwrap())
+        .collect();
+    assert!(schemas.iter().any(|s| s == "pg_catalog"));
+    assert!(schemas.iter().any(|s| s == "public"));
+    assert!(schemas.iter().any(|s| s == "information_schema"));
+
+    // tables
+    let results = run(
+        &mut client,
+        "SELECT table_schema, table_name, table_type \
+         FROM information_schema.tables \
+         WHERE table_schema = 'public' AND table_name IN ('info_t', 'info_v') \
+         ORDER BY table_name",
+    );
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("public"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("info_t"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("BASE TABLE"));
+    assert_eq!(text(&results[0], 1, 1).as_deref(), Some("info_v"));
+    assert_eq!(text(&results[0], 1, 2).as_deref(), Some("VIEW"));
+
+    // columns
+    let results = run(
+        &mut client,
+        "SELECT column_name, ordinal_position::text, data_type, is_nullable, column_default \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'info_t' \
+         ORDER BY ordinal_position",
+    );
+    assert_eq!(results[0].rows.len(), 3);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("id"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 3).as_deref(), Some("YES"));
+    assert!(text(&results[0], 0, 4).is_none(), "id should have no default");
+    let id_type = text(&results[0], 0, 2).unwrap_or_default();
+    assert!(!id_type.is_empty(), "data_type should be present");
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("name"));
+    assert_eq!(text(&results[0], 1, 1).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 3).as_deref(), Some("YES"));
+    assert!(text(&results[0], 1, 4).is_some(), "name should have a default");
+    assert_eq!(text(&results[0], 2, 0).as_deref(), Some("note"));
+    assert_eq!(text(&results[0], 2, 1).as_deref(), Some("3"));
+
+    // views
+    let results = run(
+        &mut client,
+        "SELECT table_schema, table_name, view_definition \
+         FROM information_schema.views \
+         WHERE table_schema = 'public' AND table_name = 'info_v'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("public"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("info_v"));
+    let def = text(&results[0], 0, 2).unwrap_or_default().to_lowercase();
+    assert!(def.contains("select"), "view definition should contain select: {def}");
+    assert!(def.contains("info_t"), "view definition should reference info_t: {def}");
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
