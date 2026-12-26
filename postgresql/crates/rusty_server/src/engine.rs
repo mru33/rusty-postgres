@@ -4814,15 +4814,141 @@ impl EngineInner {
         _xid: TransactionId,
         _command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
+        let mut targets: Vec<Oid> = Vec::new();
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+
         for name in &truncate.tables {
-            let relation = self.resolve_relation(name)?.clone();
+            let relation = match self.resolve_relation(name) {
+                Ok(relation) => relation.clone(),
+                Err(err) if truncate.if_exists && err.code == "42P01" => continue,
+                Err(err) => return Err(err),
+            };
+            match relation.relkind {
+                rusty_catalog::RelKind::Table => {}
+                rusty_catalog::RelKind::View => {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+                rusty_catalog::RelKind::MaterializedView => {
+                    return Err(DbError::new(
+                        "42809",
+                        format!(
+                            "cannot truncate a materialized view \"{}\"",
+                            relation.name
+                        ),
+                    ));
+                }
+                rusty_catalog::RelKind::Sequence => {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+                rusty_catalog::RelKind::Index
+                | rusty_catalog::RelKind::PartitionedIndex => {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+                _ => {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+            }
             if relation.is_system() {
                 return Err(DbError::new(
                     "42501",
                     format!("permission denied for table {}", relation.name),
                 ));
             }
-            let oid = relation.oid;
+            if seen.insert(relation.oid.value()) {
+                targets.push(relation.oid);
+            }
+        }
+
+        // Expand CASCADE dependencies and enforce RESTRICT.
+        let mut target_set: BTreeSet<u32> = targets.iter().map(|oid| oid.value()).collect();
+        if truncate.cascade {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                let referencing: Vec<u32> = self
+                    .catalog
+                    .constraints()
+                    .filter(|constraint| {
+                        constraint.kind == rusty_catalog::ConstraintKind::ForeignKey
+                            && constraint.referenced_relation != Oid::INVALID
+                            && target_set.contains(&constraint.referenced_relation.value())
+                            && !target_set.contains(&constraint.relation.value())
+                    })
+                    .map(|constraint| constraint.relation.value())
+                    .collect();
+                for oid in referencing {
+                    if target_set.insert(oid) {
+                        let relation = self
+                            .catalog
+                            .relation_by_oid(Oid::new(oid))
+                            .map_err(catalog_error)?
+                            .clone();
+                        if relation.relkind != rusty_catalog::RelKind::Table {
+                            return Err(DbError::new(
+                                "42809",
+                                format!("\"{}\" is not a table", relation.name),
+                            ));
+                        }
+                        if relation.is_system() {
+                            return Err(DbError::new(
+                                "42501",
+                                format!("permission denied for table {}", relation.name),
+                            ));
+                        }
+                        targets.push(Oid::new(oid));
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            for constraint in self.catalog.constraints() {
+                if constraint.kind != rusty_catalog::ConstraintKind::ForeignKey {
+                    continue;
+                }
+                let referenced = constraint.referenced_relation.value();
+                let referencing = constraint.relation.value();
+                if target_set.contains(&referenced) && !target_set.contains(&referencing) {
+                    let referencing_name = self
+                        .catalog
+                        .relation_by_oid(Oid::new(referencing))
+                        .map(|relation| relation.name.clone())
+                        .unwrap_or_else(|_| format!("<oid {referencing}>"));
+                    let referenced_name = self
+                        .catalog
+                        .relation_by_oid(Oid::new(referenced))
+                        .map(|relation| relation.name.clone())
+                        .unwrap_or_else(|_| format!("<oid {referenced}>"));
+                    return Err(DbError::new(
+                        "23503",
+                        format!(
+                            "cannot truncate a table referenced in a foreign key constraint (table \"{referencing_name}\" references \"{referenced_name}\")"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let restart_identity = truncate.restart_identity.unwrap_or(false);
+        let mut ddl_changed = false;
+
+        for oid in &targets {
+            let relation = self
+                .catalog
+                .relation_by_oid(*oid)
+                .map_err(catalog_error)?
+                .clone();
             let method = AccessMethod::from_name(&relation.options.access_method);
             let column_count = relation.visible_attributes().count();
             self.relations.remove(&oid.value());
@@ -4850,7 +4976,7 @@ impl EngineInner {
             let index_oids: Vec<u32> = self
                 .indexes
                 .values()
-                .filter(|index| index.entry.relation == oid)
+                .filter(|index| index.entry.relation == *oid)
                 .map(|index| index.entry.oid.value())
                 .collect();
             for index_oid in index_oids {
@@ -4862,7 +4988,33 @@ impl EngineInner {
                     index.btree = btree;
                 }
             }
+
+            if restart_identity {
+                let owned_sequence_oids: Vec<u32> = self
+                    .ddl
+                    .sequences
+                    .values()
+                    .filter(|sequence| {
+                        sequence
+                            .owned_by
+                            .is_some_and(|(rel_oid, _)| rel_oid == oid.value())
+                    })
+                    .map(|sequence| sequence.oid)
+                    .collect();
+                for seq_oid in owned_sequence_oids {
+                    if let Some(sequence) = self.ddl.sequences.get_mut(&seq_oid) {
+                        sequence.last_value = sequence.start;
+                        sequence.is_called = false;
+                        ddl_changed = true;
+                    }
+                }
+            }
         }
+
+        if ddl_changed {
+            self.persist_ddl()?;
+        }
+
         Ok(QueryResult::command("TRUNCATE TABLE"))
     }
 

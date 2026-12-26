@@ -1636,6 +1636,8 @@ pub enum AlterTableAction {
 pub struct TruncateStmt {
     /// The tables to truncate.
     pub tables: Vec<ObjectName>,
+    /// Whether `IF EXISTS` was written.
+    pub if_exists: bool,
     /// Whether `ONLY` was written, suppressing inheritance children.
     pub only: bool,
     /// `Some(true)` for `RESTART IDENTITY`, `Some(false)` for

@@ -318,6 +318,94 @@ fn truncate_analyze_vacuum_and_comment() {
 }
 
 #[test]
+fn truncate_multi_if_exists_and_errors() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE t1 (id int)");
+    run(&mut client, "CREATE TABLE t2 (id int)");
+    run(&mut client, "INSERT INTO t1 VALUES (1), (2)");
+    run(&mut client, "INSERT INTO t2 VALUES (3)");
+    run(&mut client, "TRUNCATE TABLE t1, t2");
+    let t1 = run(&mut client, "SELECT count(*) FROM t1");
+    let t2 = run(&mut client, "SELECT count(*) FROM t2");
+    assert_eq!(text(&t1[0], 0, 0).as_deref(), Some("0"));
+    assert_eq!(text(&t2[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "TRUNCATE TABLE IF EXISTS missing_trunc_table");
+    run(&mut client, "TRUNCATE TABLE IF EXISTS t1, missing_trunc_table, t2");
+    let t1 = run(&mut client, "SELECT count(*) FROM t1");
+    assert_eq!(text(&t1[0], 0, 0).as_deref(), Some("0"));
+
+    let err = client
+        .simple_query("TRUNCATE TABLE missing_trunc_table")
+        .expect_err("missing relation");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    run(&mut client, "CREATE VIEW trunc_v AS SELECT 1 AS x");
+    let err = client
+        .simple_query("TRUNCATE TABLE trunc_v")
+        .expect_err("non-table");
+    assert_eq!(err.sqlstate(), Some("42809"));
+
+    run(&mut client, "CREATE SEQUENCE trunc_seq");
+    let err = client
+        .simple_query("TRUNCATE TABLE trunc_seq")
+        .expect_err("non-table");
+    assert_eq!(err.sqlstate(), Some("42809"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn truncate_cascade_restrict_and_restart_identity() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE tr_parent (id int)");
+    run(&mut client, "INSERT INTO tr_parent VALUES (1)");
+    run(&mut client, "TRUNCATE TABLE tr_parent CASCADE");
+    let count = run(&mut client, "SELECT count(*) FROM tr_parent");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("0"));
+    run(&mut client, "INSERT INTO tr_parent VALUES (2)");
+    run(&mut client, "TRUNCATE TABLE tr_parent RESTRICT");
+    let count = run(&mut client, "SELECT count(*) FROM tr_parent");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("0"));
+
+    // RESTART/CONTINUE IDENTITY with an owned sequence.
+    run(&mut client, "CREATE TABLE tr_owned (id bigint)");
+    run(
+        &mut client,
+        "CREATE SEQUENCE tr_owned_id_seq START WITH 1 INCREMENT BY 1",
+    );
+    run(
+        &mut client,
+        "ALTER SEQUENCE tr_owned_id_seq OWNED BY tr_owned.id",
+    );
+    run(
+        &mut client,
+        "ALTER SEQUENCE tr_owned_id_seq RESTART WITH 99",
+    );
+    run(&mut client, "INSERT INTO tr_owned VALUES (10), (11)");
+    run(&mut client, "TRUNCATE TABLE tr_owned CONTINUE IDENTITY");
+    let count = run(&mut client, "SELECT count(*) FROM tr_owned");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "INSERT INTO tr_owned VALUES (12)");
+    run(&mut client, "TRUNCATE TABLE tr_owned RESTART IDENTITY");
+    let count = run(&mut client, "SELECT count(*) FROM tr_owned");
+    assert_eq!(text(&count[0], 0, 0).as_deref(), Some("0"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn set_and_reset_forms() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
