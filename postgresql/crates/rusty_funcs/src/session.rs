@@ -123,6 +123,10 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(set_config),
     )?;
+    registry.register_builtin("pg_is_in_recovery", &[], OID_BOOL, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_is_in_recovery))?;
+    registry.register_builtin("pg_is_in_backup", &[], OID_BOOL, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_is_in_backup))?;
+    registry.register_builtin("pg_postmaster_start_time", &[], OID_TEXT, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_postmaster_start_time))?;
+    registry.register_builtin("pg_conf_load_time", &[], OID_TEXT, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_conf_load_time))?;
     Ok(())
 }
 
@@ -259,4 +263,21 @@ fn wrong_type(expected: &str, actual: Option<&Datum>) -> FuncError {
         )),
         None => FuncError::InvalidArgument(format!("missing {expected} argument")),
     }
+}
+
+
+fn pg_is_in_recovery(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+fn pg_is_in_backup(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+fn pg_postmaster_start_time(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("2026-01-01 00:00:00+00".to_owned()))
+}
+
+fn pg_conf_load_time(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("2026-01-01 00:00:00+00".to_owned()))
 }
