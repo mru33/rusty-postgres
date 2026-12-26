@@ -5235,6 +5235,8 @@ impl EngineInner {
             (PG_INHERITS_RELATION, "inhrelid"),
             (PG_INHERITS_RELATION, "inhparent"),
             (PG_PARTITIONED_TABLE_RELATION, "partrelid"),
+            (rusty_catalog::PG_CONSTRAINT_RELATION, "conrelid"),
+            (rusty_catalog::PG_CONSTRAINT_RELATION, "confrelid"),
         ] {
             let Ok(position) = self.system_column(catalog_oid, column) else {
                 continue;
@@ -6244,6 +6246,14 @@ impl EngineInner {
         if self.catalog.relation_by_oid(oid).is_err() {
             return Ok(());
         }
+        let constraint_oids: Vec<Oid> = self
+            .catalog
+            .constraints_on(oid)
+            .map(|constraint| constraint.oid)
+            .collect();
+        for constraint_oid in constraint_oids {
+            let _ = self.catalog.drop_constraint(constraint_oid);
+        }
         let index_oids: Vec<u32> = self
             .indexes
             .values()
@@ -6390,6 +6400,43 @@ impl EngineInner {
                 }
             }
         }
+        let mut owned_by_dependent: Option<(u32, i16, String, String)> = None;
+        if matches!(relation.relkind, RelKind::Sequence) {
+            if let Some(meta) = self.ddl.sequences.get(&oid.value()) {
+                if let Some((owner_rel, owner_attnum)) = meta.owned_by {
+                    if let Ok(owner_relation) = self.catalog.relation_by_oid(Oid::new(owner_rel)) {
+                        let attr_name = owner_relation
+                            .columns
+                            .iter()
+                            .find(|attribute| attribute.attnum == owner_attnum && !attribute.dropped)
+                            .map(|attribute| attribute.name.clone())
+                            .unwrap_or_else(|| format!("column#{owner_attnum}"));
+                        owned_by_dependent = Some((
+                            owner_rel,
+                            owner_attnum,
+                            owner_relation.name.clone(),
+                            attr_name,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, owner_table, owner_column)) = &owned_by_dependent {
+            if !cascade {
+                return Err(DbError::new(
+                    "2BP01",
+                    format!(
+                        "cannot drop {label} {} because other objects depend on it",
+                        relation.name
+                    ),
+                )
+                .with_detail(format!(
+                    "default value for column {owner_column} of table {owner_table} depends on {label} {}",
+                    relation.name
+                ))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+            }
+        }
         let owned_sequences: Vec<u32> = self
             .ddl
             .sequences
@@ -6397,6 +6444,29 @@ impl EngineInner {
             .filter(|sequence| sequence.owned_by.map(|(rel, _)| rel) == Some(oid.value()))
             .map(|sequence| sequence.oid)
             .collect();
+        if cascade {
+            if let Some((owner_rel, owner_attnum, _, _)) = owned_by_dependent {
+                let _ = self.ddl.defaults.remove(&(owner_rel, owner_attnum));
+                let _ = self.delete_attrdef_row(
+                    Oid::new(owner_rel),
+                    owner_attnum,
+                    snapshot,
+                    xid,
+                    command_id,
+                );
+                if let Ok(owner_relation) = self.catalog.relation_by_oid(Oid::new(owner_rel)) {
+                    let mut owner_relation = owner_relation.clone();
+                    if let Some(attr) = owner_relation
+                        .columns
+                        .iter_mut()
+                        .find(|attribute| attribute.attnum == owner_attnum)
+                    {
+                        attr.default_expr = None;
+                    }
+                    let _ = self.catalog.replace_relation(owner_relation);
+                }
+            }
+        }
         self.drop_relation_oid(oid, snapshot, xid, command_id)?;
         for sequence_oid in owned_sequences {
             if self.catalog.relation_by_oid(Oid::new(sequence_oid)).is_ok() {
