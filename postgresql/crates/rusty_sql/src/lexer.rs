@@ -146,6 +146,7 @@ define_keywords! {
     Current => "CURRENT",
     Database => "DATABASE",
     Deallocate => "DEALLOCATE",
+    Discard => "DISCARD",
     Default => "DEFAULT",
     Deferrable => "DEFERRABLE",
     Delete => "DELETE",

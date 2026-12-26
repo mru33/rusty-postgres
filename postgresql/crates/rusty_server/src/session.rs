@@ -1780,6 +1780,9 @@ impl Session {
         if let Statement::Cursor(cursor) = statement {
             return self.execute_cursor(cursor);
         }
+        if let Statement::Discard(discard) = statement {
+            return self.execute_discard(discard);
+        }
         if let Some(engine) = self.engine.clone() {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
@@ -1818,6 +1821,41 @@ impl Session {
         } else {
             name.value.to_ascii_lowercase()
         }
+    }
+
+    fn execute_discard(
+        &mut self,
+        discard: &rusty_sql::ast::DiscardStmt,
+    ) -> Result<QueryResult, DbError> {
+        use rusty_sql::ast::DiscardKind;
+        match discard.kind {
+            DiscardKind::All => {
+                if !matches!(self.state.tx_status, rusty_pgwire::TransactionStatus::Idle) {
+                    return Err(DbError::new(
+                        "25001",
+                        "DISCARD ALL cannot run inside a transaction block",
+                    ));
+                }
+                self.sql_prepared.clear();
+                self.prepared.clear();
+                self.portals.clear();
+                self.cursors.clear();
+                self.extended_error = false;
+                self.state.gucs.reset_all(crate::guc::GucSource::Session);
+                if let Some(engine) = self.engine.clone() {
+                    engine.drop_temporary(self.state.backend_pid)?;
+                }
+            }
+            DiscardKind::Plans | DiscardKind::Sequences => {
+                // No planner/sequence session cache to discard yet.
+            }
+            DiscardKind::Temp => {
+                if let Some(engine) = self.engine.clone() {
+                    engine.drop_temporary(self.state.backend_pid)?;
+                }
+            }
+        }
+        Ok(QueryResult::command("DISCARD"))
     }
 
     fn execute_declare(

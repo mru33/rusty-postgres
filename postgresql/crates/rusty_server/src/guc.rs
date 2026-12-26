@@ -1315,6 +1315,20 @@ impl GucMap {
         Ok(())
     }
 
+    /// Restores all known parameters to their defaults and clears custom ones.
+    ///
+    /// Parameters that cannot be reset from `source` are left unchanged.
+    pub fn reset_all(&mut self, source: GucSource) {
+        for def in GUC_DEFINITIONS {
+            let _ = self.reset(def.name, source);
+        }
+        self.custom.clear();
+        self.custom_local.clear();
+        if source == GucSource::Session {
+            self.local.clear();
+        }
+    }
+
     /// Iterates over all parameters (known and custom) in name order.
     pub fn settings(&self) -> impl Iterator<Item = (&str, &str)> {
         let mut all: Vec<(&str, &str)> = self

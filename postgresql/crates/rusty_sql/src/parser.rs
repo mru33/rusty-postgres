@@ -763,7 +763,6 @@ impl<'a> Parser<'a> {
         }
         for kind in [
             "checkpoint",
-            "discard",
             "reindex",
             "refresh",
             "load",
@@ -853,6 +852,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Prepare) => Ok(Statement::Prepare(self.parse_prepare()?)),
             Some(Keyword::Execute) => Ok(Statement::Execute(self.parse_execute()?)),
             Some(Keyword::Deallocate) => Ok(Statement::Deallocate(self.parse_deallocate()?)),
+            Some(Keyword::Discard) => Ok(Statement::Discard(self.parse_discard()?)),
             Some(Keyword::Vacuum) => Ok(Statement::Vacuum(self.parse_vacuum()?)),
             Some(Keyword::Analyze) => Ok(Statement::Analyze(self.parse_analyze()?)),
             Some(Keyword::Comment) => Ok(Statement::Comment(self.parse_comment()?)),
@@ -8982,6 +8982,37 @@ impl<'a> Parser<'a> {
         };
         Ok(DeallocateStmt {
             target,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_discard(&mut self) -> Result<DiscardStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Discard)?;
+        let kind = if self.eat_keyword(Keyword::All) {
+            DiscardKind::All
+        } else if self.eat_keyword(Keyword::Temp) || self.eat_keyword(Keyword::Temporary) {
+            DiscardKind::Temp
+        } else {
+            let word = self.peek_word().map(|w| w.to_ascii_uppercase());
+            match word.as_deref() {
+                Some("PLANS") => {
+                    let _ = self.advance();
+                    DiscardKind::Plans
+                }
+                Some("SEQUENCES") => {
+                    let _ = self.advance();
+                    DiscardKind::Sequences
+                }
+                Some("TEMP") | Some("TEMPORARY") => {
+                    let _ = self.advance();
+                    DiscardKind::Temp
+                }
+                _ => return Err(self.syntax_error()),
+            }
+        };
+        Ok(DiscardStmt {
+            kind,
             span: self.span_from(start),
         })
     }
