@@ -1292,3 +1292,41 @@ fn role_ddl_create_alter_drop_round_trip() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn create_and_drop_view_round_trip() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE t (id int, name text)");
+    run(&mut client, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+
+    let results = run(&mut client, "CREATE VIEW v AS SELECT id, name FROM t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE VIEW"));
+
+    let results = run(&mut client, "SELECT id, name FROM v ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+
+    let results = run(&mut client, "CREATE OR REPLACE VIEW v AS SELECT id FROM t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE VIEW"));
+
+    let results = run(&mut client, "SELECT id FROM v ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+
+    let err = client.simple_query("CREATE VIEW v AS SELECT id FROM t").expect_err("dup");
+    assert_eq!(err.sqlstate(), Some("42P07"));
+
+    let results = run(&mut client, "DROP VIEW IF EXISTS nope");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP VIEW"));
+
+    let err = client.simple_query("DROP VIEW missing_view").expect_err("missing");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    let results = run(&mut client, "DROP VIEW v");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP VIEW"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
