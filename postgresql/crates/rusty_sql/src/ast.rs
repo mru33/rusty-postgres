@@ -117,6 +117,8 @@ pub enum Statement {
     Execute(ExecuteStmt),
     /// A `DEALLOCATE`.
     Deallocate(DeallocateStmt),
+    /// A `DISCARD`.
+    Discard(DiscardStmt),
     /// A `VACUUM`.
     Vacuum(VacuumStmt),
     /// An `ANALYZE`.
@@ -258,6 +260,7 @@ impl Statement {
             Self::Prepare(stmt) => stmt.span,
             Self::Execute(stmt) => stmt.span,
             Self::Deallocate(stmt) => stmt.span,
+            Self::Discard(stmt) => stmt.span,
             Self::Vacuum(stmt) => stmt.span,
             Self::Analyze(stmt) => stmt.span,
             Self::CreateSequence(stmt) => stmt.span,
@@ -3175,6 +3178,28 @@ pub enum DeallocateTarget {
     All,
     /// A named prepared statement.
     Name(Ident),
+}
+
+/// A `DISCARD` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardStmt {
+    /// Which session state to discard.
+    pub kind: DiscardKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The target of a [`DiscardStmt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardKind {
+    /// `DISCARD ALL`
+    All,
+    /// `DISCARD PLANS`
+    Plans,
+    /// `DISCARD SEQUENCES`
+    Sequences,
+    /// `DISCARD TEMP` / `DISCARD TEMPORARY`
+    Temp,
 }
 
 /// A `VACUUM` statement.

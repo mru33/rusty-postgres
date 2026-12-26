@@ -1787,6 +1787,7 @@ impl Deparser {
             Statement::Prepare(prepare) => self.prepare_stmt(prepare),
             Statement::Execute(execute) => self.execute_stmt(execute),
             Statement::Deallocate(deallocate) => self.deallocate_stmt(deallocate),
+            Statement::Discard(discard) => self.discard_stmt(discard),
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
@@ -6170,6 +6171,17 @@ impl Deparser {
         match &deallocate.target {
             DeallocateTarget::All => self.kw("ALL"),
             DeallocateTarget::Name(name) => self.ident(name),
+        }
+    }
+
+    fn discard_stmt(&mut self, discard: &DiscardStmt) {
+        self.kw("DISCARD");
+        self.space();
+        match discard.kind {
+            DiscardKind::All => self.kw("ALL"),
+            DiscardKind::Plans => self.kw("PLANS"),
+            DiscardKind::Sequences => self.kw("SEQUENCES"),
+            DiscardKind::Temp => self.kw("TEMP"),
         }
     }
 

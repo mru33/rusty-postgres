@@ -2123,3 +2123,75 @@ fn drop_schema_restrict_and_cascade() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn discard_command_variants() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    for sql in [
+        "DISCARD PLANS",
+        "DISCARD SEQUENCES",
+        "DISCARD TEMP",
+        "DISCARD ALL",
+    ] {
+        let results = run(&mut client, sql);
+        assert_eq!(results[0].command_tag.as_deref(), Some("DISCARD"), "{sql}");
+    }
+}
+
+#[test]
+fn discard_all_resets_session_state() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "SET enable_seqscan = off");
+    let results = run(&mut client, "SHOW enable_seqscan");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("off"));
+
+    run(&mut client, "PREPARE p1 AS SELECT 1");
+    let results = run(&mut client, "EXECUTE p1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    run(&mut client, "DECLARE c1 CURSOR FOR SELECT 42");
+    let results = run(&mut client, "FETCH 1 FROM c1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("42"));
+
+    let results = run(&mut client, "DISCARD ALL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DISCARD"));
+
+    let results = run(&mut client, "SHOW enable_seqscan");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("on"));
+
+    let err = client
+        .simple_query("EXECUTE p1")
+        .expect_err("prepared statement should be discarded");
+    assert_eq!(err.sqlstate(), Some("26000"));
+
+    let err = client
+        .simple_query("FETCH 1 FROM c1")
+        .expect_err("cursor should be discarded");
+    assert_eq!(err.sqlstate(), Some("34000"));
+}
+
+#[test]
+fn discard_temp_drops_temporary_tables() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TEMP TABLE tmp_discard(id int)");
+    run(&mut client, "INSERT INTO tmp_discard VALUES (1)");
+    let results = run(&mut client, "SELECT id FROM tmp_discard");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+
+    let results = run(&mut client, "DISCARD TEMP");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DISCARD"));
+
+    let err = client
+        .simple_query("SELECT * FROM tmp_discard")
+        .expect_err("temp table should be gone");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+}

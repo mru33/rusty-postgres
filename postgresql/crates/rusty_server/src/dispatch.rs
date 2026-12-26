@@ -409,6 +409,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Prepare(_) => "PREPARE",
         Statement::Execute(_) => "EXECUTE",
         Statement::Deallocate(_) => "DEALLOCATE",
+        Statement::Discard(_) => "DISCARD",
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
         Statement::Comment(_) => "COMMENT",
