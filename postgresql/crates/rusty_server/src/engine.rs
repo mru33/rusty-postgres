@@ -338,6 +338,7 @@ impl Engine {
             }
         };
         add_system_aliases(&mut catalog)?;
+        add_information_schema_relations(&mut catalog)?;
         let ddl_path = data_dir.join("global").join(DDL_FILE);
         let ddl = read_ddl_state(&ddl_path)?;
         apply_ddl_metadata_to_catalog(&mut catalog, &ddl)?;
@@ -378,6 +379,9 @@ impl Engine {
             }
             // Only tables and materialized views have storage of their own.
             if !matches!(relation.relkind, RelKind::Table | RelKind::MaterializedView) {
+                continue;
+            }
+            if is_information_schema_relation(relation.oid) {
                 continue;
             }
             let method = AccessMethod::from_name(&relation.options.access_method);
@@ -423,6 +427,9 @@ impl Engine {
         for relation in system_relations {
             let oid = relation.oid.value();
             if relations.contains_key(&oid) {
+                continue;
+            }
+            if is_information_schema_relation(relation.oid) {
                 continue;
             }
             let path = data_dir.join("base").join("1").join(oid.to_string());
@@ -1027,6 +1034,7 @@ struct HeapStore {
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
+    virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     clog: Clog,
     snapshot: Snapshot,
     xid: TransactionId,
@@ -1077,6 +1085,9 @@ impl HeapStore {
             return Ok(rows.into_iter().map(|row| (row, 0)).collect());
         }
         if let Some(rows) = self.sequence_rows.get(&oid.value()) {
+            return Ok(rows.iter().cloned().map(|row| (row, 0)).collect());
+        }
+        if let Some(rows) = self.virtual_rows.get(&oid.value()) {
             return Ok(rows.iter().cloned().map(|row| (row, 0)).collect());
         }
         match method {
@@ -11216,6 +11227,131 @@ impl EngineInner {
         ))
     }
 
+    fn information_schema_rows(&self) -> BTreeMap<u32, Vec<Vec<Datum>>> {
+        let mut out = BTreeMap::new();
+        let db_name = self
+            .catalog
+            .databases()
+            .next()
+            .map(|db| db.name.clone())
+            .unwrap_or_else(|| "postgres".to_owned());
+
+        // schemata
+        let mut schemata_rows = Vec::new();
+        let mut namespaces: Vec<_> = self.catalog.namespaces().cloned().collect();
+        namespaces.sort_by(|a, b| a.name.cmp(&b.name));
+        for ns in &namespaces {
+            let owner = self
+                .catalog
+                .role_by_oid(ns.owner)
+                .map(|role| role.name.clone())
+                .unwrap_or_else(|_| ns.owner.value().to_string());
+            schemata_rows.push(vec![
+                Datum::Text(db_name.clone()),
+                Datum::Text(ns.name.clone()),
+                Datum::Text(owner),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ]);
+        }
+        out.insert(INFO_SCHEMA_SCHEMATA_OID.value(), schemata_rows);
+
+        // tables / views / columns
+        let mut table_rows = Vec::new();
+        let mut view_rows = Vec::new();
+        let mut column_rows = Vec::new();
+
+        let mut relations: Vec<_> = self.catalog.relations().cloned().collect();
+        relations.sort_by(|a, b| {
+            let na = self
+                .catalog
+                .namespace_by_oid(a.namespace)
+                .map(|n| n.name.as_str())
+                .unwrap_or("");
+            let nb = self
+                .catalog
+                .namespace_by_oid(b.namespace)
+                .map(|n| n.name.as_str())
+                .unwrap_or("");
+            (na, &a.name).cmp(&(nb, &b.name))
+        });
+
+        for relation in &relations {
+            let Some(ns) = self.catalog.namespace_by_oid(relation.namespace).ok() else {
+                continue;
+            };
+            let schema_name = ns.name.clone();
+            // Skip internal toast schemas/tables from information_schema output.
+            if schema_name == "pg_toast" || schema_name.starts_with("pg_toast_") {
+                continue;
+            }
+            let table_type = match relation.relkind {
+                RelKind::Table | RelKind::PartitionedTable => Some("BASE TABLE"),
+                RelKind::View => Some("VIEW"),
+                RelKind::ForeignTable => Some("FOREIGN TABLE"),
+                // materialized views and others: expose minimally when meaningful
+                RelKind::MaterializedView => Some("VIEW"),
+                _ => None,
+            };
+            let Some(table_type) = table_type else {
+                continue;
+            };
+
+            table_rows.push(vec![
+                Datum::Text(db_name.clone()),
+                Datum::Text(schema_name.clone()),
+                Datum::Text(relation.name.clone()),
+                Datum::Text(table_type.to_owned()),
+            ]);
+
+            if relation.relkind == RelKind::View {
+                let def = self
+                    .ddl
+                    .views
+                    .get(&relation.oid.value())
+                    .map(|view| view.query.clone())
+                    .unwrap_or_default();
+                view_rows.push(vec![
+                    Datum::Text(db_name.clone()),
+                    Datum::Text(schema_name.clone()),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Text(def),
+                ]);
+            }
+
+            for (idx, attr) in relation.visible_attributes().enumerate() {
+                let type_name = self
+                    .catalog
+                    .type_by_oid(attr.type_oid)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|_| format!("oid_{}", attr.type_oid.value()));
+                let is_nullable = if attr.not_null { "NO" } else { "YES" };
+                let default = attr
+                    .default_expr
+                    .clone()
+                    .map(Datum::Text)
+                    .unwrap_or(Datum::Null);
+                column_rows.push(vec![
+                    Datum::Text(db_name.clone()),
+                    Datum::Text(schema_name.clone()),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Text(attr.name.clone()),
+                    Datum::Int4((idx as i32) + 1),
+                    default,
+                    Datum::Text(is_nullable.to_owned()),
+                    Datum::Text(type_name),
+                ]);
+            }
+        }
+
+        out.insert(INFO_SCHEMA_TABLES_OID.value(), table_rows);
+        out.insert(INFO_SCHEMA_VIEWS_OID.value(), view_rows);
+        out.insert(INFO_SCHEMA_COLUMNS_OID.value(), column_rows);
+        out
+    }
+
     // -- plan execution -----------------------------------------------------
 
     fn execute_plan(
@@ -11244,6 +11380,7 @@ impl EngineInner {
                 )
             })
             .collect();
+        let virtual_rows = self.information_schema_rows();
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
@@ -11254,6 +11391,7 @@ impl EngineInner {
             relations,
             indexes,
             sequence_rows,
+            virtual_rows,
             clog,
             snapshot: snapshot.clone(),
             xid,
@@ -13327,6 +13465,91 @@ fn ensure_storage<'a>(
 }
 
 // -- catalog snapshot ------------------------------------------------------
+
+const INFO_SCHEMA_TABLES_OID: Oid = Oid::new(13_300);
+const INFO_SCHEMA_COLUMNS_OID: Oid = Oid::new(13_301);
+const INFO_SCHEMA_VIEWS_OID: Oid = Oid::new(13_302);
+const INFO_SCHEMA_SCHEMATA_OID: Oid = Oid::new(13_303);
+
+/// Returns `true` when `oid` is a virtual information_schema relation handled
+/// by the server rather than heap storage.
+fn is_information_schema_relation(oid: Oid) -> bool {
+    matches!(
+        oid.value(),
+        13_300 | 13_301 | 13_302 | 13_303
+    )
+}
+
+/// Adds minimal information_schema relations so they can be planned and
+/// queried. Their rows are generated from catalog state at scan time.
+fn add_information_schema_relations(catalog: &mut Catalog) -> Result<(), DbError> {
+    let namespace = rusty_catalog::INFORMATION_SCHEMA_NAMESPACE;
+    let owner = BOOTSTRAP_SUPERUSER;
+    let defs: &[(Oid, &str, &[(&str, u32)])] = &[
+        (
+            INFO_SCHEMA_TABLES_OID,
+            "tables",
+            &[
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("table_type", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_COLUMNS_OID,
+            "columns",
+            &[
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("column_name", oid::OID_TEXT),
+                ("ordinal_position", oid::OID_INT4),
+                ("column_default", oid::OID_TEXT),
+                ("is_nullable", oid::OID_TEXT),
+                ("data_type", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_VIEWS_OID,
+            "views",
+            &[
+                ("table_catalog", oid::OID_TEXT),
+                ("table_schema", oid::OID_TEXT),
+                ("table_name", oid::OID_TEXT),
+                ("view_definition", oid::OID_TEXT),
+            ],
+        ),
+        (
+            INFO_SCHEMA_SCHEMATA_OID,
+            "schemata",
+            &[
+                ("catalog_name", oid::OID_TEXT),
+                ("schema_name", oid::OID_TEXT),
+                ("schema_owner", oid::OID_TEXT),
+                ("default_character_set_catalog", oid::OID_TEXT),
+                ("default_character_set_schema", oid::OID_TEXT),
+                ("default_character_set_name", oid::OID_TEXT),
+                ("sql_path", oid::OID_TEXT),
+            ],
+        ),
+    ];
+
+    for (rel_oid, name, columns) in defs {
+        if catalog.relation_by_oid(*rel_oid).is_ok() {
+            continue;
+        }
+        let mut relation = Relation::new(*rel_oid, *name, namespace, RelKind::Table, owner)
+            .map_err(catalog_error)?;
+        for (index, (col_name, type_oid)) in columns.iter().enumerate() {
+            let attr = Attribute::new(*col_name, Oid::new(*type_oid), (index + 1) as i16)
+                .map_err(catalog_error)?;
+            relation.columns.push(attr);
+        }
+        catalog.add_relation(relation).map_err(catalog_error)?;
+    }
+    Ok(())
+}
 
 /// Adds the columns `psql` reads that the stored system relation definitions
 /// do not carry yet. The values are supplied by the scan adapter.
