@@ -1775,6 +1775,8 @@ pub struct RoleOption {
 /// A `CREATE DOMAIN` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateDomainStmt {
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
     /// Domain name.
     pub name: ObjectName,
     /// Underlying type.
@@ -1792,6 +1794,8 @@ pub struct CreateDomainStmt {
 /// A `CREATE TYPE ... AS ENUM` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTypeStmt {
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
     /// Type name.
     pub name: ObjectName,
     /// The enum labels.

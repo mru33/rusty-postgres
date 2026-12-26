@@ -4996,6 +4996,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_domain(&mut self, start: usize) -> Result<CreateDomainStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_object_name()?;
         let _ = self.eat_keyword(Keyword::As);
         let type_name = self.parse_type_name()?;
@@ -5006,7 +5007,7 @@ impl<'a> Parser<'a> {
             if self.eat_keyword(Keyword::Collate) {
                 collate = Some(self.parse_object_name()?);
             } else if self.eat_keyword(Keyword::Default) {
-                default = Some(self.parse_other_operator()?);
+                default = Some(self.parse_expr()?);
             } else if self.starts_column_constraint() {
                 constraints.push(self.parse_column_constraint()?);
             } else {
@@ -5014,6 +5015,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(CreateDomainStmt {
+            if_not_exists,
             name,
             type_name,
             collate,
@@ -5024,6 +5026,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_type(&mut self, start: usize) -> Result<CreateTypeStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_object_name()?;
         let mut labels = Vec::new();
         let mut attributes = Vec::new();
@@ -5061,6 +5064,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(CreateTypeStmt {
+            if_not_exists,
             name,
             labels,
             attributes,

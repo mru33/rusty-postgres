@@ -894,3 +894,97 @@ fn sql_prepare_execute_and_deallocate() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn create_and_drop_type_and_domain() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    // CREATE TYPE AS ENUM and catalog visibility
+    run(&mut client, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    let results = run(
+        &mut client,
+        "SELECT typname::text, typtype::text FROM pg_type WHERE typname::text = 'mood'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("mood"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("e"));
+
+    // Enum labels stored in pg_enum
+    let results = run(
+        &mut client,
+        "SELECT enumlabel::text FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname::text = 'mood' ORDER BY enumsortorder",
+    );
+    let labels: Vec<String> = (0..results[0].rows.len())
+        .map(|i| text(&results[0], i, 0).unwrap())
+        .collect();
+    assert_eq!(labels, vec!["sad", "ok", "happy"]);
+
+    // IF NOT EXISTS is a no-op when type exists
+    run(&mut client, "CREATE TYPE IF NOT EXISTS mood AS ENUM ('x')");
+    let error = client
+        .simple_query("CREATE TYPE mood AS ENUM ('x')")
+        .expect_err("duplicate type");
+    assert_eq!(error.sqlstate(), Some("42710"));
+
+    // Enum can be used as a column type (type resolution works)
+    run(&mut client, "CREATE TABLE person (name text, current_mood mood)");
+    run(&mut client, "INSERT INTO person VALUES ('a', 'ok')");
+    let results = run(&mut client, "SELECT current_mood::text FROM person");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("ok"));
+
+    // DROP TYPE blocked by dependency, then CASCADE works
+    let error = client
+        .simple_query("DROP TYPE mood")
+        .expect_err("type in use");
+    assert_eq!(error.sqlstate(), Some("2BP01"));
+    run(&mut client, "DROP TYPE mood CASCADE");
+    let results = run(
+        &mut client,
+        "SELECT count(*) FROM pg_type WHERE typname::text = 'mood'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+
+    run(&mut client, "DROP TYPE IF EXISTS mood");
+    let error = client
+        .simple_query("DROP TYPE mood")
+        .expect_err("missing type");
+    assert_eq!(error.sqlstate(), Some("42704"));
+
+    // CREATE DOMAIN with DEFAULT / NOT NULL / CHECK (catalog presence + column behavior)
+    run(
+        &mut client,
+        "CREATE DOMAIN positive_int AS int DEFAULT 7 NOT NULL CHECK (VALUE > 0)",
+    );
+    let results = run(
+        &mut client,
+        "SELECT typname::text, typtype::text, typnotnull, typdefault::text, typbasetype::text FROM pg_type WHERE typname::text = 'positive_int'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("positive_int"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("d"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 3).as_deref(), Some("7"));
+    assert_eq!(text(&results[0], 0, 4).as_deref(), Some("23"));
+
+    run(&mut client, "CREATE DOMAIN IF NOT EXISTS positive_int AS int");
+
+    // Domain default applied on column insert where feasible
+    run(&mut client, "CREATE TABLE domtab (id int, val positive_int)");
+    run(&mut client, "INSERT INTO domtab(id) VALUES (1)");
+    let results = run(&mut client, "SELECT val FROM domtab WHERE id = 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("7"));
+
+    // DROP DOMAIN
+    let error = client
+        .simple_query("DROP DOMAIN positive_int")
+        .expect_err("domain in use");
+    assert_eq!(error.sqlstate(), Some("2BP01"));
+    run(&mut client, "DROP DOMAIN positive_int CASCADE");
+    run(&mut client, "DROP DOMAIN IF EXISTS positive_int");
+    let error = client
+        .simple_query("DROP DOMAIN positive_int")
+        .expect_err("missing domain");
+    assert_eq!(error.sqlstate(), Some("42704"));
+}
