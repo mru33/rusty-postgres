@@ -276,6 +276,7 @@ fn apply_typmod(name: &str, oid: u32, typmod: i32) -> String {
         OID_TIMESTAMP => format!("timestamp({typmod}) without time zone"),
         OID_TIMESTAMPTZ => format!("timestamp({typmod}) with time zone"),
         OID_TIME => format!("time({typmod}) without time zone"),
+        OID_TIMETZ => format!("time({typmod}) with time zone"),
         OID_INTERVAL => format!("interval({typmod})"),
         _ => name.to_owned(),
     }
