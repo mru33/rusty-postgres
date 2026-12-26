@@ -1794,6 +1794,7 @@ impl Deparser {
             Statement::Notify(notify) => self.notify_stmt(notify),
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
+            Statement::Cluster(cluster) => self.cluster_stmt(cluster),
             Statement::Comment(comment) => self.comment_stmt(comment),
             Statement::Declare(declare) => self.declare_stmt(declare),
             Statement::Cursor(cursor) => self.cursor_stmt(cursor),
@@ -6242,6 +6243,24 @@ impl Deparser {
         if let Some(payload) = &notify.payload {
             self.push(", ");
             self.string_literal(payload);
+        }
+    }
+
+    fn cluster_stmt(&mut self, cluster: &ClusterStmt) {
+        self.kw("CLUSTER");
+        if cluster.verbose {
+            self.space();
+            self.kw("VERBOSE");
+        }
+        if let Some(table) = &cluster.table {
+            self.space();
+            self.object_name(table);
+        }
+        if let Some(index) = &cluster.index {
+            self.space();
+            self.kw("USING");
+            self.space();
+            self.object_name(index);
         }
     }
 

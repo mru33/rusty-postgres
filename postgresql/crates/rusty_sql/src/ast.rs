@@ -131,6 +131,8 @@ pub enum Statement {
     Vacuum(VacuumStmt),
     /// An `ANALYZE`.
     Analyze(AnalyzeStmt),
+    /// A `CLUSTER`.
+    Cluster(ClusterStmt),
     /// A `CREATE SEQUENCE`.
     CreateSequence(CreateSequenceStmt),
     /// A `CREATE VIEW`.
@@ -275,6 +277,7 @@ impl Statement {
             Self::Notify(stmt) => stmt.span,
             Self::Vacuum(stmt) => stmt.span,
             Self::Analyze(stmt) => stmt.span,
+            Self::Cluster(stmt) => stmt.span,
             Self::CreateSequence(stmt) => stmt.span,
             Self::CreateView(stmt) => stmt.span,
             Self::CreateSchema(stmt) => stmt.span,
@@ -3338,6 +3341,19 @@ pub struct AnalyzeStmt {
     pub verbose: bool,
     /// Tables to analyze (empty means the whole database).
     pub tables: Vec<VacuumRelation>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `CLUSTER` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterStmt {
+    /// Whether `VERBOSE` was requested.
+    pub verbose: bool,
+    /// Target table name, if any.
+    pub table: Option<ObjectName>,
+    /// Target index name, if any (`USING index_name`).
+    pub index: Option<ObjectName>,
     /// Source span.
     pub span: Span,
 }
