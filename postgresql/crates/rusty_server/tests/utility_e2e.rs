@@ -943,3 +943,123 @@ fn pg_catalog_introspection_functions_return_plausible_values() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn role_ddl_create_alter_drop_round_trip() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    // CREATE ROLE basic
+    let results = run(&mut client, "CREATE ROLE role_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE ROLE"));
+
+    // duplicate role => 42710
+    let err = client
+        .simple_query("CREATE ROLE role_a")
+        .expect_err("duplicate role");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    // IF NOT EXISTS on existing role is a no-op
+    let results = run(&mut client, "CREATE ROLE IF NOT EXISTS role_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE ROLE"));
+
+    // CREATE USER defaults to LOGIN; with options
+    let results = run(
+        &mut client,
+        "CREATE USER user_b WITH LOGIN SUPERUSER PASSWORD 'secret'",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE ROLE"));
+
+    // Visible in pg_authid
+    let results = run(
+        &mut client,
+        "SELECT rolname, rolsuper, rolcanlogin, rolpassword \
+         FROM pg_catalog.pg_authid WHERE rolname = 'user_b'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("user_b"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 3).as_deref(), Some("secret"));
+
+    // role_a defaults (NOLOGIN, NOSUPERUSER)
+    let results = run(
+        &mut client,
+        "SELECT rolsuper, rolcanlogin FROM pg_catalog.pg_authid WHERE rolname = 'role_a'",
+    );
+    assert_eq!(results[0].rows.len(), 1);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("f"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("f"));
+
+    // ALTER ROLE options
+    let results = run(
+        &mut client,
+        "ALTER ROLE role_a LOGIN SUPERUSER PASSWORD 'pw2'",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER ROLE"));
+    let results = run(
+        &mut client,
+        "SELECT rolsuper, rolcanlogin, rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'role_a'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("t"));
+    assert_eq!(text(&results[0], 0, 2).as_deref(), Some("pw2"));
+
+    // ALTER ROLE flip back
+    run(
+        &mut client,
+        "ALTER ROLE role_a NOLOGIN NOSUPERUSER PASSWORD NULL",
+    );
+    let results = run(
+        &mut client,
+        "SELECT rolsuper, rolcanlogin, rolpassword FROM pg_catalog.pg_authid WHERE rolname = 'role_a'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("f"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("f"));
+    assert_eq!(text(&results[0], 0, 2), None);
+
+    // ALTER missing role => 42704
+    let err = client
+        .simple_query("ALTER ROLE no_such_role LOGIN")
+        .expect_err("missing role");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    // DROP ROLE
+    let results = run(&mut client, "DROP ROLE role_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP ROLE"));
+    let results = run(
+        &mut client,
+        "SELECT rolname FROM pg_catalog.pg_authid WHERE rolname = 'role_a'",
+    );
+    assert_eq!(results[0].rows.len(), 0);
+
+    // DROP missing role => 42704
+    let err = client
+        .simple_query("DROP ROLE role_a")
+        .expect_err("missing role");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    // DROP IF EXISTS missing is silent
+    let results = run(&mut client, "DROP ROLE IF EXISTS role_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP ROLE"));
+
+    // DROP USER works too
+    let results = run(&mut client, "DROP USER user_b");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP ROLE"));
+    let results = run(
+        &mut client,
+        "SELECT rolname FROM pg_catalog.pg_authid WHERE rolname = 'user_b'",
+    );
+    assert_eq!(results[0].rows.len(), 0);
+
+    // CREATE USER IF NOT EXISTS
+    let results = run(&mut client, "CREATE USER IF NOT EXISTS user_c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE ROLE"));
+    let results = run(&mut client, "CREATE USER IF NOT EXISTS user_c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE ROLE"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

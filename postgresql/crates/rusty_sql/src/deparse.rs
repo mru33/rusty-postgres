@@ -2587,6 +2587,14 @@ impl Deparser {
         self.kw("CREATE");
         self.space();
         self.kw("ROLE");
+        if create.if_not_exists {
+            self.space();
+            self.kw("IF");
+            self.space();
+            self.kw("NOT");
+            self.space();
+            self.kw("EXISTS");
+        }
         self.space();
         self.ident(&create.name);
         for option in &create.options {

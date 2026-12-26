@@ -1753,6 +1753,8 @@ pub struct CreateSchemaStmt {
 /// A `CREATE ROLE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateRoleStmt {
+    /// Whether `IF NOT EXISTS` was written.
+    pub if_not_exists: bool,
     /// Role name.
     pub name: Ident,
     /// Role options in source order.

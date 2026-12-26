@@ -8572,6 +8572,9 @@ impl EngineInner {
     ) -> Result<QueryResult, DbError> {
         let name = create.name.value.clone();
         if self.catalog.role(&name).is_ok() {
+            if create.if_not_exists {
+                return Ok(QueryResult::command("CREATE ROLE"));
+            }
             return Err(DbError::new(
                 "42710",
                 format!("role \"{name}\" already exists"),
