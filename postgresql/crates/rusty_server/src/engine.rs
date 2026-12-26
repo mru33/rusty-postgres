@@ -8200,8 +8200,8 @@ impl EngineInner {
     fn call_procedure(
         &mut self,
         call: &rusty_sql::ast::CallStmt,
-        _xid: TransactionId,
-        _command_id: CommandId,
+        xid: TransactionId,
+        command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
         let name = call
             .name
@@ -8209,14 +8209,42 @@ impl EngineInner {
             .last()
             .map(|part| part.value.clone())
             .unwrap_or_default();
-        let exists = self.ddl.functions.values().any(|meta| {
-            meta.entry.name == name && meta.is_procedure
-        });
-        if !exists {
+        let meta = self
+            .ddl
+            .functions
+            .values()
+            .find(|meta| meta.entry.name == name && meta.is_procedure)
+            .cloned();
+        let Some(meta) = meta else {
             return Err(DbError::new(
                 "42883",
                 format!("procedure {name} does not exist"),
             ));
+        };
+        if meta.language.eq_ignore_ascii_case("plpgsql") {
+            let params: Vec<rusty_plpgsql::ParamDef> = meta
+                .arg_names
+                .iter()
+                .zip(meta.entry.arg_types.iter())
+                .map(|(n, oid)| rusty_plpgsql::ParamDef::new(n.clone(), oid.value()))
+                .collect();
+            let mut function = rusty_plpgsql::PlpgsqlFunction::compile_procedure(
+                meta.body.as_deref().unwrap_or(&meta.entry.source),
+                &params,
+            )
+            .map_err(plpgsql_to_db)?;
+            let mut command_counter = 0u32;
+            let mut spi = EngineSpi {
+                inner: self,
+                xid,
+                command_counter: &mut command_counter,
+                batch_size: 1000,
+                access_method: "heap".to_owned(),
+                session_id: 0,
+                user: "postgres".to_owned(),
+                database: "postgres".to_owned(),
+            };
+            function.call(&[], &mut spi).map_err(plpgsql_to_db)?;
         }
         Ok(QueryResult::command("CALL"))
     }
