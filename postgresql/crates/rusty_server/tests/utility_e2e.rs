@@ -1753,3 +1753,95 @@ fn information_schema_views_reflect_catalog_state() {
     handle.shutdown();
     handle.wait();
 }
+
+fn drop_table_cascade_drops_dependent_views_and_indexes() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE base (id int, name text)");
+    run(&mut client, "CREATE INDEX base_id_idx ON base(id)");
+    run(&mut client, "CREATE VIEW v1 AS SELECT id, name FROM base");
+    run(&mut client, "CREATE VIEW v2 AS SELECT id FROM v1");
+
+    let err = client
+        .simple_query("DROP TABLE base")
+        .expect_err("dependent objects should block restrict");
+    assert_eq!(err.sqlstate(), Some("2BP01"));
+
+    run(&mut client, "DROP TABLE base CASCADE");
+
+    let leftovers = run(
+        &mut client,
+        "SELECT relname::text FROM pg_class \
+         WHERE relname IN ('base', 'base_id_idx', 'v1', 'v2') \
+         ORDER BY relname",
+    );
+    assert_eq!(leftovers[0].rows.len(), 0, "dependents should be dropped");
+}
+
+#[test]
+fn drop_view_cascade_and_restrict() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE base (id int)");
+    run(&mut client, "CREATE VIEW v1 AS SELECT id FROM base");
+    run(&mut client, "CREATE VIEW v2 AS SELECT id FROM v1");
+
+    let err = client
+        .simple_query("DROP VIEW v1 RESTRICT")
+        .expect_err("dependent view should block restrict");
+    assert_eq!(err.sqlstate(), Some("2BP01"));
+
+    run(&mut client, "DROP VIEW v1 CASCADE");
+
+    let views = run(
+        &mut client,
+        "SELECT relname::text FROM pg_class WHERE relname IN ('v1', 'v2') ORDER BY relname",
+    );
+    assert_eq!(views[0].rows.len(), 0);
+}
+
+#[test]
+fn drop_sequence_restrict_and_cascade_when_owned() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE t (id int)");
+    run(&mut client, "CREATE SEQUENCE s");
+    run(&mut client, "ALTER SEQUENCE s OWNED BY t.id");
+
+    let err = client
+        .simple_query("DROP SEQUENCE s")
+        .expect_err("owned sequence should block restrict");
+    assert_eq!(err.sqlstate(), Some("2BP01"));
+
+    run(&mut client, "DROP SEQUENCE s CASCADE");
+
+    let seq = run(
+        &mut client,
+        "SELECT relname::text FROM pg_class WHERE relname = 's'",
+    );
+    assert_eq!(seq[0].rows.len(), 0);
+
+    let table = run(
+        &mut client,
+        "SELECT relname::text FROM pg_class WHERE relname = 't'",
+    );
+    assert_eq!(text(&table[0], 0, 0).as_deref(), Some("t"));
+}
+
+#[test]
+fn drop_if_exists_remains_quiet() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "DROP TABLE IF EXISTS no_such_table");
+    run(&mut client, "DROP VIEW IF EXISTS no_such_view");
+    run(&mut client, "DROP SEQUENCE IF EXISTS no_such_sequence");
+    run(&mut client, "DROP TABLE IF EXISTS no_such_schema.no_such_table");
+}
