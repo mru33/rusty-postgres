@@ -2264,3 +2264,51 @@ fn listen_notify_unlisten_commands() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn cluster_command_forms() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE cluster_t (id int, v text)");
+    run(&mut client, "CREATE INDEX cluster_t_idx ON cluster_t (id)");
+
+    // Bare CLUSTER is accepted as a no-op.
+    let results = run(&mut client, "CLUSTER");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLUSTER"));
+
+    // CLUSTER table_name
+    let results = run(&mut client, "CLUSTER cluster_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLUSTER"));
+
+    // CLUSTER table_name USING index_name
+    let results = run(&mut client, "CLUSTER cluster_t USING cluster_t_idx");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLUSTER"));
+
+    // CLUSTER index_name (index-only form) clusters the owning table.
+    let results = run(&mut client, "CLUSTER cluster_t_idx");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CLUSTER"));
+
+    // Missing table.
+    let err = client
+        .simple_query("CLUSTER missing_cluster_t")
+        .expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    // Missing index in USING form.
+    let err = client
+        .simple_query("CLUSTER cluster_t USING missing_cluster_idx")
+        .expect_err("missing index");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    // Missing table in USING form.
+    let err = client
+        .simple_query("CLUSTER missing_cluster_t USING cluster_t_idx")
+        .expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

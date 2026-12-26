@@ -763,11 +763,13 @@ impl<'a> Parser<'a> {
             "reindex",
             "refresh",
             "load",
-            "cluster",
         ] {
             if self.check_word(kind) {
                 return Ok(Statement::Utility(self.parse_utility(kind)?));
             }
+        }
+        if self.check_word("cluster") {
+            return Ok(Statement::Cluster(self.parse_cluster()?));
         }
         if self.check_word("fetch") || self.check_word("move") || self.check_word("close") {
             return Ok(Statement::Cursor(self.parse_cursor_command()?));
@@ -9129,6 +9131,38 @@ impl<'a> Parser<'a> {
         Ok(NotifyStmt {
             channel,
             payload,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_cluster(&mut self) -> Result<ClusterStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_word("cluster")?;
+        let mut verbose = false;
+        if self.eat_keyword(Keyword::Verbose) {
+            verbose = true;
+        }
+        if self.at_end()
+            || self.check_punct(Punct::Semicolon)
+            || self.check_punct(Punct::RightParen)
+        {
+            return Ok(ClusterStmt {
+                verbose,
+                table: None,
+                index: None,
+                span: self.span_from(start),
+            });
+        }
+        let table = Some(self.parse_object_name()?);
+        let index = if self.eat_keyword(Keyword::Using) {
+            Some(self.parse_object_name()?)
+        } else {
+            None
+        };
+        Ok(ClusterStmt {
+            verbose,
+            table,
+            index,
             span: self.span_from(start),
         })
     }

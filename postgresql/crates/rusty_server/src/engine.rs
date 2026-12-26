@@ -2110,6 +2110,11 @@ impl EngineInner {
                     read_names.push(relation.table.clone());
                 }
             }
+            Statement::Cluster(cluster) => {
+                if let Some(table) = &cluster.table {
+                    read_names.push(table.clone());
+                }
+            }
             Statement::Copy(copy) => {
                 if let Some(table) = &copy.table {
                     read_names.push(table.clone());
@@ -2260,6 +2265,7 @@ impl EngineInner {
             Statement::Lock(lock) => self.lock_table(lock),
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
+            Statement::Cluster(cluster) => self.cluster(cluster),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
@@ -5056,6 +5062,55 @@ impl EngineInner {
             }
         }
         Ok(QueryResult::command("ANALYZE"))
+    }
+
+    fn cluster(&mut self, cluster: &rusty_sql::ast::ClusterStmt) -> Result<QueryResult, DbError> {
+        if cluster.table.is_none() && cluster.index.is_none() {
+            return Ok(QueryResult::command("CLUSTER"));
+        }
+        if let Some(index_name) = &cluster.index {
+            let table_name = cluster.table.as_ref().ok_or_else(|| {
+                DbError::new(sqlstate::SYNTAX_ERROR, "CLUSTER ... USING requires a table name")
+            })?;
+            let (relation_oid, relation_name) = {
+                let relation = self.resolve_relation(table_name)?;
+                (relation.oid, relation.name.clone())
+            };
+            let index_simple = index_name
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let found = self.indexes.values().any(|index| {
+                index.entry.relation == relation_oid && index.entry.name == index_simple
+            });
+            if !found {
+                return Err(DbError::new(
+                    "42704",
+                    format!(
+                        "index \"{}\" for table \"{}\" does not exist",
+                        index_simple, relation_name
+                    ),
+                ));
+            }
+            return Ok(QueryResult::command("CLUSTER"));
+        }
+        if let Some(name) = &cluster.table {
+            if self.resolve_relation(name).is_ok() {
+                return Ok(QueryResult::command("CLUSTER"));
+            }
+            let simple = name
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let is_index = self.indexes.values().any(|index| index.entry.name == simple);
+            if is_index {
+                return Ok(QueryResult::command("CLUSTER"));
+            }
+            return Err(undefined_relation(&simple));
+        }
+        Ok(QueryResult::command("CLUSTER"))
     }
 
     fn vacuum(
@@ -13064,6 +13119,8 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::Truncate(_)
         | Statement::Lock(_)
         | Statement::Vacuum(_)
+        | Statement::Analyze(_)
+        | Statement::Cluster(_)
         | Statement::Comment(_)
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
@@ -13123,6 +13180,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Notify(_) => "NOTIFY",
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
+        Statement::Cluster(_) => "CLUSTER",
         Statement::Comment(_) => "COMMENT",
         Statement::Do(_) => "DO",
         Statement::Merge(_) => "MERGE",
@@ -13554,6 +13612,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateTableAs(_)
         | Statement::CreateMaterializedView(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Vacuum(_) | Statement::Analyze(_) => Some(TxnLockMode::ShareUpdateExclusive),
+        Statement::Cluster(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Copy(copy) => Some(match copy.direction {
             rusty_sql::ast::CopyDirection::From => TxnLockMode::RowExclusive,
             rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
