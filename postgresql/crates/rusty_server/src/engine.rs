@@ -2380,7 +2380,17 @@ impl EngineInner {
             Statement::Utility(utility) if utility.kind == "CHECKPOINT" => {
                 Ok(QueryResult::command("CHECKPOINT"))
             }
-            other => Err(DbError::feature_not_supported(statement_name(other))),
+            Statement::Utility(utility) if utility.kind == "DROP OWNED" => {
+                self.drop_owned(&utility.text)
+            }
+            Statement::Utility(utility) if utility.kind == "REASSIGN OWNED" => {
+                self.reassign_owned(&utility.text)
+            }
+            Statement::Utility(utility) => Err(DbError::feature_not_supported(&format!(
+                "UTILITY {}",
+                utility.kind
+            ))),
+            other => Err(DbError::feature_not_supported(statement_name(&other))),
         }
     }
 
@@ -9826,6 +9836,31 @@ impl EngineInner {
         Ok(QueryResult::command("ALTER ROLE"))
     }
 
+    fn drop_owned(&self, text: &str) -> Result<QueryResult, DbError> {
+        let roles = parse_owned_role_list(text)?;
+        for role in &roles {
+            self.resolve_role_name(role)?;
+        }
+        // Ownership tracking is not implemented; validated no-op.
+        Ok(QueryResult::command("DROP OWNED"))
+    }
+
+    fn reassign_owned(&self, text: &str) -> Result<QueryResult, DbError> {
+        let (old_roles, new_role) = parse_reassign_owned_roles(text)?;
+        for role in &old_roles {
+            self.resolve_role_name(role)?;
+        }
+        self.resolve_role_name(&new_role)?;
+        // Ownership tracking is not implemented; validated no-op.
+        Ok(QueryResult::command("REASSIGN OWNED"))
+    }
+
+    fn resolve_role_name(&self, name: &str) -> Result<(), DbError> {
+        self.catalog.role(name).map(|_| ()).map_err(|_| {
+            DbError::new("42704", format!("role \"{name}\" does not exist"))
+        })
+    }
+
     fn apply_role_options(
         &self,
         entry: &mut RoleEntry,
@@ -13247,9 +13282,162 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterSubscription(_) => true,
         Statement::Drop(_) => true,
         Statement::Do(_) => true,
-        Statement::Utility(utility) if utility.kind == "REFRESH" => true,
+        Statement::Utility(utility)
+            if matches!(utility.kind.as_str(), "REFRESH" | "DROP OWNED" | "REASSIGN OWNED") =>
+        {
+            true
+        }
         _ => false,
     }
+}
+
+fn parse_owned_role_list(text: &str) -> Result<Vec<String>, DbError> {
+    let tokens = sql_tokens(text);
+    let by_idx = tokens
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("by"))
+        .ok_or_else(|| DbError::new("42601", "DROP OWNED requires BY clause"))?;
+    let mut names = Vec::new();
+    let mut i = by_idx + 1;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.eq_ignore_ascii_case("cascade") || tok.eq_ignore_ascii_case("restrict") {
+            break;
+        }
+        if tok == "," {
+            i += 1;
+            continue;
+        }
+        names.push(normalize_role_token(tok));
+        i += 1;
+        if i < tokens.len() && tokens[i] == "," {
+            i += 1;
+        }
+    }
+    if names.is_empty() {
+        return Err(DbError::new("42601", "DROP OWNED requires at least one role"));
+    }
+    Ok(names)
+}
+
+fn parse_reassign_owned_roles(text: &str) -> Result<(Vec<String>, String), DbError> {
+    let tokens = sql_tokens(text);
+    let by_idx = tokens
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("by"))
+        .ok_or_else(|| DbError::new("42601", "REASSIGN OWNED requires BY clause"))?;
+    let to_idx = tokens
+        .iter()
+        .rposition(|t| t.eq_ignore_ascii_case("to"))
+        .ok_or_else(|| DbError::new("42601", "REASSIGN OWNED requires TO clause"))?;
+    if to_idx <= by_idx + 1 {
+        return Err(DbError::new(
+            "42601",
+            "REASSIGN OWNED requires at least one old role",
+        ));
+    }
+    let mut old_roles = Vec::new();
+    let mut i = by_idx + 1;
+    while i < to_idx {
+        let tok = &tokens[i];
+        if tok == "," {
+            i += 1;
+            continue;
+        }
+        old_roles.push(normalize_role_token(tok));
+        i += 1;
+        if i < to_idx && tokens[i] == "," {
+            i += 1;
+        }
+    }
+    if old_roles.is_empty() {
+        return Err(DbError::new(
+            "42601",
+            "REASSIGN OWNED requires at least one old role",
+        ));
+    }
+    let new_tokens: Vec<&String> = tokens
+        .iter()
+        .skip(to_idx + 1)
+        .filter(|t| t.as_str() != ",")
+        .collect();
+    if new_tokens.is_empty() {
+        return Err(DbError::new("42601", "REASSIGN OWNED requires a new role"));
+    }
+    let new_role = normalize_role_token(new_tokens[0]);
+    Ok((old_roles, new_role))
+}
+
+fn normalize_role_token(token: &str) -> String {
+    if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+        token[1..token.len() - 1].replace("\"\"", "\"")
+    } else {
+        token.to_ascii_lowercase()
+    }
+}
+
+fn sql_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == ',' {
+            chars.next();
+            tokens.push(",".to_string());
+            continue;
+        }
+        if ch == ';' {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut ident = String::from("\"");
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        ident.push('"');
+                        ident.push('"');
+                        chars.next();
+                        continue;
+                    }
+                    ident.push('"');
+                    break;
+                }
+                ident.push(c);
+            }
+            tokens.push(ident);
+            continue;
+        }
+        if ch == '\'' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == ',' || c == ';' || c == '(' || c == ')' {
+                break;
+            }
+            word.push(c);
+            chars.next();
+        }
+        if !word.is_empty() {
+            tokens.push(word);
+        }
+    }
+    tokens
 }
 
 fn statement_name(statement: &Statement) -> &'static str {

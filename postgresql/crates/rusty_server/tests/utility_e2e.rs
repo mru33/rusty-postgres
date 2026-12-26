@@ -2375,3 +2375,94 @@ fn checkpoint_returns_command_tag() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn drop_owned_validates_roles_and_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE ROLE owned_role_a");
+    run(&mut client, "CREATE ROLE owned_role_b");
+
+    let results = run(&mut client, "DROP OWNED BY owned_role_a, owned_role_b CASCADE");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP OWNED"));
+
+    let results = run(&mut client, "DROP OWNED BY owned_role_a RESTRICT");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP OWNED"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn drop_owned_missing_role_is_error() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let err = client
+        .simple_query("DROP OWNED BY no_such_role")
+        .expect_err("missing role should fail");
+    let message = format!("{err:?}").to_lowercase();
+    assert!(
+        message.contains("does not exist") || message.contains("42704"),
+        "unexpected error: {message}"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn reassign_owned_validates_roles_and_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE ROLE old_owner");
+    run(&mut client, "CREATE ROLE new_owner");
+
+    let results = run(&mut client, "REASSIGN OWNED BY old_owner TO new_owner");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("REASSIGN OWNED"));
+
+    run(&mut client, "CREATE ROLE old_owner2");
+    let results = run(
+        &mut client,
+        "REASSIGN OWNED BY old_owner, old_owner2 TO new_owner",
+    );
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].command_tag.as_deref(), Some("REASSIGN OWNED"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn reassign_owned_missing_role_is_error() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE ROLE existing_owner");
+
+    let err = client
+        .simple_query("REASSIGN OWNED BY no_such_role TO existing_owner")
+        .expect_err("missing old role should fail");
+    let message = format!("{err:?}").to_lowercase();
+    assert!(
+        message.contains("does not exist") || message.contains("42704"),
+        "unexpected error: {message}"
+    );
+
+    let err = client
+        .simple_query("REASSIGN OWNED BY existing_owner TO no_such_role")
+        .expect_err("missing new role should fail");
+    let message = format!("{err:?}").to_lowercase();
+    assert!(
+        message.contains("does not exist") || message.contains("42704"),
+        "unexpected error: {message}"
+    );
+
+    handle.shutdown();
+}
