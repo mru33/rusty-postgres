@@ -239,6 +239,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         prepared: BTreeMap::new(),
         portals: BTreeMap::new(),
         extended_error: false,
+        cursors: BTreeMap::new(),
     };
 
     loop {
@@ -583,6 +584,13 @@ impl Drop for CancelRegistryGuard {
     }
 }
 
+/// A materialized SQL cursor.
+struct CursorState {
+    fields: Vec<FieldDescription>,
+    rows: Vec<Vec<Datum>>,
+    position: usize,
+}
+
 /// The state of one connection after startup.
 struct Session {
     state: SessionState,
@@ -596,6 +604,7 @@ struct Session {
     prepared: BTreeMap<String, PreparedStatement>,
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
+    cursors: BTreeMap<String, CursorState>,
 }
 
 impl Session {
@@ -1297,6 +1306,12 @@ impl Session {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
+        if let Statement::Declare(declare) = statement {
+            return self.execute_declare(declare);
+        }
+        if let Statement::Cursor(cursor) = statement {
+            return self.execute_cursor(cursor);
+        }
         if let Some(engine) = self.engine.clone() {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
@@ -1327,6 +1342,165 @@ impl Session {
             self.state.gucs.end_local_scope();
         }
         result
+    }
+
+    fn cursor_key(name: &rusty_sql::ast::Ident) -> String {
+        if name.quoted {
+            name.value.clone()
+        } else {
+            name.value.to_ascii_lowercase()
+        }
+    }
+
+    fn execute_declare(
+        &mut self,
+        declare: &rusty_sql::ast::DeclareStmt,
+    ) -> Result<QueryResult, DbError> {
+        let key = Self::cursor_key(&declare.name);
+        if self.cursors.contains_key(&key) {
+            return Err(DbError::new(
+                "42P03",
+                format!("cursor \"{}\" already exists", declare.name.value),
+            ));
+        }
+        let result = self.execute_statement(&Statement::Select(*declare.query.clone()), &[])?;
+        self.cursors.insert(
+            key,
+            CursorState {
+                fields: result.fields,
+                rows: result.rows,
+                position: 0,
+            },
+        );
+        Ok(QueryResult::command("DECLARE CURSOR"))
+    }
+
+    fn execute_cursor(
+        &mut self,
+        cursor: &rusty_sql::ast::CursorStmt,
+    ) -> Result<QueryResult, DbError> {
+        let command = cursor.command.to_ascii_uppercase();
+        if command == "CLOSE" {
+            if let Some(name) = &cursor.name {
+                let key = Self::cursor_key(name);
+                if self.cursors.remove(&key).is_none() {
+                    return Err(DbError::new(
+                        sqlstate::INVALID_CURSOR_NAME,
+                        format!("cursor \"{}\" does not exist", name.value),
+                    ));
+                }
+            } else {
+                self.cursors.clear();
+            }
+            return Ok(QueryResult::command("CLOSE CURSOR"));
+        }
+
+        let name = cursor.name.as_ref().ok_or_else(|| {
+            DbError::new(sqlstate::INVALID_CURSOR_NAME, "cursor name is required")
+        })?;
+        let key = Self::cursor_key(name);
+        let state = self.cursors.get_mut(&key).ok_or_else(|| {
+            DbError::new(
+                sqlstate::INVALID_CURSOR_NAME,
+                format!("cursor \"{}\" does not exist", name.value),
+            )
+        })?;
+
+        let (count, forward, absolute, relative) = Self::parse_cursor_direction(cursor.direction.as_deref());
+        let total = state.rows.len() as isize;
+        let old_pos = state.position as isize;
+
+        let (start, end, new_pos, forward_fetch) = if absolute {
+            // ABSOLUTE 0 => before first, no row; ABSOLUTE n>0 => n-1 (1-based)
+            let target = if count == 0 {
+                -1
+            } else if count > 0 {
+                (count as isize) - 1
+            } else {
+                // negative: from end, -1 is last
+                total + (count as isize)
+            };
+            let target = target.clamp(-1, total);
+            let start = target.clamp(0, total) as usize;
+            let take = if target >= 0 && target < total { 1usize } else { 0usize };
+            let end = (start + take).min(state.rows.len());
+            let new_pos = (target + take as isize).clamp(0, total) as usize;
+            (start, end, new_pos, true)
+        } else if relative {
+            let target = old_pos + (count as isize);
+            if count == 0 {
+                // RELATIVE 0: re-fetch current row if any (the one before position)
+                let cur = old_pos - 1;
+                if cur >= 0 && cur < total {
+                    (cur as usize, (cur + 1) as usize, old_pos as usize, true)
+                } else {
+                    (0, 0, old_pos.clamp(0, total) as usize, true)
+                }
+            } else if target < old_pos {
+                // moving backward
+                let start = target.clamp(0, total) as usize;
+                let end = old_pos.clamp(0, total) as usize;
+                (start, end, start, false)
+            } else {
+                // moving forward
+                let start = old_pos.clamp(0, total) as usize;
+                let end = target.clamp(0, total) as usize;
+                (start, end, end, true)
+            }
+        } else if forward {
+            let start = old_pos.clamp(0, total) as usize;
+            let end = (old_pos + (count as isize)).clamp(0, total) as usize;
+            (start, end, end, true)
+        } else {
+            // backward
+            let end = old_pos.clamp(0, total) as usize;
+            let start = (old_pos - (count as isize)).clamp(0, total) as usize;
+            (start, end, start, false)
+        };
+
+        let mut rows: Vec<Vec<Datum>> = state.rows[start..end].to_vec();
+        if !forward_fetch {
+            rows.reverse();
+        }
+        state.position = new_pos;
+        let n = rows.len();
+        let tag = if command == "MOVE" {
+            format!("MOVE {n}")
+        } else {
+            format!("FETCH {n}")
+        };
+        if command == "MOVE" {
+            Ok(QueryResult::command(tag))
+        } else {
+            Ok(QueryResult::new(state.fields.clone(), rows, tag))
+        }
+    }
+
+    fn parse_cursor_direction(direction: Option<&str>) -> (i64, bool, bool, bool) {
+        // returns (count, forward, absolute, relative)
+        let Some(direction) = direction.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (1, true, false, false); // NEXT
+        };
+        let upper = direction.to_ascii_uppercase();
+        let parts: Vec<&str> = upper.split_whitespace().collect();
+        match parts.as_slice() {
+            ["NEXT"] => (1, true, false, false),
+            ["PRIOR"] => (1, false, false, false),
+            ["FIRST"] => (1, true, true, false), // ABSOLUTE 1
+            ["LAST"] => (-1, true, true, false),  // ABSOLUTE -1
+            ["ALL"] => (i64::MAX / 4, true, false, false),
+            ["FORWARD", "ALL"] => (i64::MAX / 4, true, false, false),
+            ["FORWARD"] => (1, true, false, false),
+            ["FORWARD", n] => (n.parse::<i64>().unwrap_or(1), true, false, false),
+            ["BACKWARD", "ALL"] => (i64::MAX / 4, false, false, false),
+            ["BACKWARD"] => (1, false, false, false),
+            ["BACKWARD", n] => (n.parse::<i64>().unwrap_or(1), false, false, false),
+            ["ABSOLUTE", n] => (n.parse::<i64>().unwrap_or(0), true, true, false),
+            ["RELATIVE", n] => (n.parse::<i64>().unwrap_or(0), true, false, true),
+            // bare number => FORWARD n
+            [n] => (n.parse::<i64>().unwrap_or(1), true, false, false),
+            _ => (1, true, false, false),
+        }
     }
 
     /// Executes a statement, waiting and retrying when the engine reports a
