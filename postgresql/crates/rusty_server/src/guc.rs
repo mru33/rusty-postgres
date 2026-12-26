@@ -588,6 +588,13 @@ pub static GUC_DEFINITIONS: &[GucDef] = &[
         description: "Tablespace used when CREATE TABLE does not name one.",
     },
     GucDef {
+        name: "temp_tablespaces",
+        default_value: "",
+        kind: GucKind::String,
+        context: GucContext::User,
+        description: "Tablespaces used for temporary tables and sort files.",
+    },
+    GucDef {
         name: "debug_parallel_query",
         default_value: "off",
         kind: GucKind::Enum(&["off", "on", "regress"]),
