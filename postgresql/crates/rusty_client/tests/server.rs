@@ -377,6 +377,46 @@ fn binary_parameter_format_is_accepted_binary_result_rejected() {
 }
 
 #[test]
+fn binary_parameter_formats_cover_common_types() {
+    let server = TestServer::start();
+    let mut client = server.connect_tcp();
+
+    let result = client
+        .execute_typed(
+            "SELECT $1::bool, $2::int8, $3::text, $4::float8",
+            &[
+                Value::Binary(BinaryValue::Bool(true)),
+                Value::Binary(BinaryValue::Int8(9_876_543_210_i64)),
+                Value::Binary(BinaryValue::Text("hello".to_owned())),
+                Value::Binary(BinaryValue::Float8(3.5_f64)),
+            ],
+            &[],
+        )
+        .expect("binary params decode");
+    assert_eq!(text(&result, 0, 0).as_deref(), Some("t"));
+    assert_eq!(text(&result, 0, 1).as_deref(), Some("9876543210"));
+    assert_eq!(text(&result, 0, 2).as_deref(), Some("hello"));
+    assert_eq!(text(&result, 0, 3).as_deref(), Some("3.5"));
+
+    let error = client
+        .execute_typed(
+            "SELECT $1::bool",
+            &[Value::Binary(BinaryValue::Unknown {
+                type_oid: 16,
+                bytes: vec![2, 3],
+            })],
+            &[],
+        )
+        .expect_err("bad binary bool should fail");
+    assert_eq!(error.sqlstate(), Some("22P02"));
+
+    // Connection/session remains usable after the protocol error.
+    let results = run(&mut client, "SELECT 1");
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    client.close().expect("clean termination");
+}
+
+#[test]
 fn transaction_status_transitions() {
     let server = TestServer::start();
     let mut client = server.connect_tcp();

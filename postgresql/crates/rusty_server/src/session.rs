@@ -1463,32 +1463,10 @@ impl Session {
                     None => Ok(Datum::Null),
                     Some(bytes) => {
                         if format_for(index) == 1 {
-                            let oid = prepared
-                                .parameter_types
-                                .get(index)
-                                .copied()
-                                .unwrap_or(0);
-                            let oid = if oid == 0 {
-                                // Infer from the described result shape when the
-                                // client left the parameter type unspecified
-                                // (e.g. `SELECT $1::int4` describes int4).
-                                match &prepared.fields {
-                                    Some(fields) if fields.len() == bind.parameters.len() => {
-                                        fields
-                                            .get(index)
-                                            .map(|field| field.type_oid as u32)
-                                            .unwrap_or(rusty_types::oid::OID_TEXT)
-                                    }
-                                    Some(fields) if fields.len() == 1 && bind.parameters.len() == 1 => {
-                                        fields[0].type_oid as u32
-                                    }
-                                    _ => rusty_types::oid::OID_TEXT,
-                                }
-                            } else {
-                                oid as u32
-                            };
-                            TypeIo::from_binary(oid, bytes)
-                                .map_err(|error| DbError::new("22P02", error.to_string()))
+                            let oid = resolve_bind_param_oid(prepared, &bind.parameters, index);
+                            TypeIo::from_binary(oid, bytes).map_err(|error| {
+                                DbError::new(error.sqlstate(), error.to_string())
+                            })
                         } else {
                             Ok(Datum::Text(String::from_utf8_lossy(bytes).to_string()))
                         }
@@ -2212,6 +2190,39 @@ impl Session {
             self.state.backend_pid, display
         );
     }
+}
+
+fn resolve_bind_param_oid(
+    prepared: &PreparedStatement,
+    parameters: &[Option<Vec<u8>>],
+    index: usize,
+) -> u32 {
+    let declared = prepared.parameter_types.get(index).copied().unwrap_or(0);
+    if declared > 0 {
+        return u32::try_from(declared).unwrap_or(rusty_types::oid::OID_TEXT);
+    }
+
+    // Infer from described row/portal field types when the client left the
+    // parameter type unspecified (e.g. `SELECT $1::int4` describes int4).
+    let infer_from_fields = |fields: &[FieldDescription]| -> Option<u32> {
+        let field = if fields.len() == parameters.len() {
+            fields.get(index)
+        } else if fields.len() == 1 && parameters.len() == 1 {
+            fields.first()
+        } else {
+            None
+        }?;
+        let oid = u32::try_from(field.type_oid).unwrap_or(0);
+        (oid != 0).then_some(oid)
+    };
+
+    if let Some(fields) = prepared.fields.as_deref() {
+        if let Some(oid) = infer_from_fields(fields) {
+            return oid;
+        }
+    }
+
+    rusty_types::oid::OID_TEXT
 }
 
 /// Parses a `REINDEX` command, which the SQL parser does not model.
