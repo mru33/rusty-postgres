@@ -3993,11 +3993,25 @@ impl EngineInner {
 
         if insert.columns.is_empty() {
             if let InsertSource::Values(rows) = &mut insert.source {
-                for row in rows {
+                for row in rows.iter_mut() {
                     while row.len() < attrs.len() {
-                        let attr = &attrs[row.len()];
+                        let idx = row.len();
+                        let attr = &attrs[idx];
                         let span = row.last().map_or(insert.span, |expression| expression.span);
                         row.push(default_expr_for(attr, span));
+                    }
+
+                }
+                // Expand explicit DEFAULT markers in positional rows.
+                for row in rows.iter_mut() {
+                    for index in 0..row.len() {
+                        let is_default = matches!(row[index].kind, ExprKind::Default);
+                        if is_default {
+                            if let Some(attr) = attrs.get(index) {
+                                let span = row[index].span;
+                                row[index] = default_expr_for(attr, span);
+                            }
+                        }
                     }
                 }
             }
