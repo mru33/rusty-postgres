@@ -125,6 +125,8 @@ pub enum Statement {
     Vacuum(VacuumStmt),
     /// An `ANALYZE`.
     Analyze(AnalyzeStmt),
+    /// A `REINDEX`.
+    Reindex(ReindexStmt),
     /// A `CREATE SEQUENCE`.
     CreateSequence(CreateSequenceStmt),
     /// A `CREATE VIEW`.
@@ -266,6 +268,7 @@ impl Statement {
             Self::Discard(stmt) => stmt.span,
             Self::Vacuum(stmt) => stmt.span,
             Self::Analyze(stmt) => stmt.span,
+            Self::Reindex(stmt) => stmt.span,
             Self::CreateSequence(stmt) => stmt.span,
             Self::CreateView(stmt) => stmt.span,
             Self::CreateSchema(stmt) => stmt.span,
@@ -3293,6 +3296,32 @@ pub struct AnalyzeStmt {
     pub tables: Vec<VacuumRelation>,
     /// Source span.
     pub span: Span,
+}
+
+/// A `REINDEX` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReindexStmt {
+    /// What kind of object to reindex. `None` means bare `REINDEX`.
+    pub target: Option<ReindexTarget>,
+    /// Target name.
+    pub name: Option<ObjectName>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The target kind of a [`ReindexStmt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReindexTarget {
+    /// `REINDEX INDEX`
+    Index,
+    /// `REINDEX TABLE`
+    Table,
+    /// `REINDEX SCHEMA`
+    Schema,
+    /// `REINDEX DATABASE`
+    Database,
+    /// `REINDEX SYSTEM`
+    System,
 }
 
 /// A `COMMENT ON` statement.

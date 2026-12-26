@@ -1791,6 +1791,7 @@ impl Deparser {
             Statement::Discard(discard) => self.discard_stmt(discard),
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
+            Statement::Reindex(reindex) => self.reindex_stmt(reindex),
             Statement::Comment(comment) => self.comment_stmt(comment),
             Statement::Declare(declare) => self.declare_stmt(declare),
             Statement::Cursor(cursor) => self.cursor_stmt(cursor),
@@ -6245,6 +6246,24 @@ impl Deparser {
         if !analyze.tables.is_empty() {
             self.space();
             self.vacuum_relations(&analyze.tables);
+        }
+    }
+
+    fn reindex_stmt(&mut self, reindex: &ReindexStmt) {
+        self.kw("REINDEX");
+        if let Some(target) = reindex.target {
+            self.space();
+            self.kw(match target {
+                ReindexTarget::Index => "INDEX",
+                ReindexTarget::Table => "TABLE",
+                ReindexTarget::Schema => "SCHEMA",
+                ReindexTarget::Database => "DATABASE",
+                ReindexTarget::System => "SYSTEM",
+            });
+        }
+        if let Some(name) = &reindex.name {
+            self.space();
+            self.object_name(name);
         }
     }
 

@@ -965,23 +965,7 @@ impl Session {
                 return;
             }
         }
-        if let Some(target) = parse_reindex(sql) {
-            let outcome = match target {
-                Ok(target) => match &self.engine {
-                    Some(engine) => engine.reindex(&mut self.txn, target.as_deref()),
-                    None => Err(DbError::feature_not_supported(
-                        "REINDEX without a data directory",
-                    )),
-                },
-                Err(error) => Err(error),
-            };
-            match outcome {
-                Ok(result) => encode_result(out, &result, true),
-                Err(error) => self.report_error(out, &error),
-            }
-            out.extend(ready_for_query(self.state.tx_status));
-            return;
-        }
+
         if let Some(target) = parse_reset(sql) {
             let outcome = target.and_then(|target| match target {
                 Some(name) => self
@@ -2403,28 +2387,6 @@ fn resolve_bind_param_oid(
     rusty_types::oid::OID_TEXT
 }
 
-/// Parses a `REINDEX` command, which the SQL parser does not model.
-///
-/// Returns `None` when the text is not a `REINDEX` statement, `Ok(None)` for
-/// `REINDEX` of everything, and `Ok(Some(name))` for one index.
-fn parse_reindex(sql: &str) -> Option<Result<Option<String>, DbError>> {
-    let text = sql.trim().trim_end_matches(';').trim();
-    let mut words = text.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("reindex") {
-        return None;
-    }
-    let mut target = None;
-    for word in words {
-        if word.eq_ignore_ascii_case("concurrently") {
-            return Some(Err(DbError::feature_not_supported("REINDEX CONCURRENTLY")));
-        }
-        if word.eq_ignore_ascii_case("index") || word.eq_ignore_ascii_case("table") {
-            continue;
-        }
-        target = Some(word.trim_matches('"').to_owned());
-    }
-    Some(Ok(target))
-}
 
 /// Parses `RESET name` and `RESET ALL`, which the SQL parser does not model.
 fn parse_reset(sql: &str) -> Option<Result<Option<String>, DbError>> {
@@ -2483,6 +2445,7 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Lock(_)
             | Statement::Vacuum(_)
             | Statement::Analyze(_)
+            | Statement::Reindex(_)
             | Statement::Comment(_)
             | Statement::CreatePublication(_)
             | Statement::AlterPublication(_)
@@ -2528,6 +2491,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::Lock(_)
         | Statement::Vacuum(_)
         | Statement::Analyze(_)
+        | Statement::Reindex(_)
         | Statement::Comment(_)
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)

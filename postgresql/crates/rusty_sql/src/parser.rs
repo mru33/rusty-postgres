@@ -713,6 +713,9 @@ impl<'a> Parser<'a> {
 
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
         let start = self.peek().span.start;
+        if self.check_word("reindex") || self.check_keyword(Keyword::Reindex) {
+            return Ok(Statement::Reindex(self.parse_reindex()?));
+        }
         if self.check_word("abort") {
             return Ok(Statement::Transaction(self.parse_transaction()?));
         }
@@ -855,6 +858,7 @@ impl<'a> Parser<'a> {
             Some(Keyword::Discard) => Ok(Statement::Discard(self.parse_discard()?)),
             Some(Keyword::Vacuum) => Ok(Statement::Vacuum(self.parse_vacuum()?)),
             Some(Keyword::Analyze) => Ok(Statement::Analyze(self.parse_analyze()?)),
+            Some(Keyword::Reindex) => Ok(Statement::Reindex(self.parse_reindex()?)),
             Some(Keyword::Comment) => Ok(Statement::Comment(self.parse_comment()?)),
             Some(Keyword::Do) => Ok(Statement::Do(self.parse_do()?)),
             Some(Keyword::With) => self.parse_with_statement(),
@@ -9172,6 +9176,63 @@ impl<'a> Parser<'a> {
         Ok(AnalyzeStmt {
             verbose,
             tables,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_reindex(&mut self) -> Result<ReindexStmt, ParseError> {
+        let start = self.peek().span.start;
+        if self.check_keyword(Keyword::Reindex) {
+            let _ = self.advance();
+        } else {
+            self.expect_word("reindex")?;
+        }
+        if self
+            .word_at(0)
+            .is_some_and(|w| w.eq_ignore_ascii_case("concurrently"))
+        {
+            let tok = self.peek().clone();
+            return Err(ParseError::new(
+                "REINDEX CONCURRENTLY is not supported",
+                tok.span.start,
+                "CONCURRENTLY".to_owned(),
+            ));
+        }
+        let target = if self.eat_keyword(Keyword::Index) {
+            Some(ReindexTarget::Index)
+        } else if self.eat_keyword(Keyword::Table) {
+            Some(ReindexTarget::Table)
+        } else if self.eat_keyword(Keyword::Schema) {
+            Some(ReindexTarget::Schema)
+        } else if self.eat_keyword(Keyword::Database) {
+            Some(ReindexTarget::Database)
+        } else if self.eat_word("system") {
+            Some(ReindexTarget::System)
+        } else {
+            None
+        };
+        if self
+            .word_at(0)
+            .is_some_and(|w| w.eq_ignore_ascii_case("concurrently"))
+        {
+            let tok = self.peek().clone();
+            return Err(ParseError::new(
+                "REINDEX CONCURRENTLY is not supported",
+                tok.span.start,
+                "CONCURRENTLY".to_owned(),
+            ));
+        }
+        let name = if self.at_end() || self.check_punct(Punct::Semicolon) {
+            if target.is_some() {
+                return Err(self.syntax_error());
+            }
+            None
+        } else {
+            Some(self.parse_object_name()?)
+        };
+        Ok(ReindexStmt {
+            target,
+            name,
             span: self.span_from(start),
         })
     }

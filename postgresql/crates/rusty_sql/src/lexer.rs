@@ -220,6 +220,7 @@ define_keywords! {
     Program => "PROGRAM",
     Read => "READ",
     References => "REFERENCES",
+    Reindex => "REINDEX",
     Release => "RELEASE",
     Rename => "RENAME",
     Repeatable => "REPEATABLE",

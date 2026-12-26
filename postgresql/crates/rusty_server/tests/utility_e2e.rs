@@ -2235,3 +2235,50 @@ fn lock_table_statement() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn reindex_statement_forms() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE reindex_t (id int)");
+    run(&mut client, "CREATE INDEX reindex_t_idx ON reindex_t (id)");
+    run(&mut client, "INSERT INTO reindex_t VALUES (1), (2)");
+
+    let results = run(&mut client, "REINDEX INDEX reindex_t_idx");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REINDEX"));
+
+    let results = run(&mut client, "REINDEX TABLE reindex_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REINDEX"));
+
+    let results = run(&mut client, "REINDEX SCHEMA public");
+    assert_eq!(results[0].command_tag.as_deref(), Some("REINDEX"));
+
+    let db = run(&mut client, "SELECT current_database()");
+    let dbname = text(&db[0], 0, 0).expect("dbname");
+    let results = run(&mut client, &format!("REINDEX DATABASE {dbname}"));
+    assert_eq!(results[0].command_tag.as_deref(), Some("REINDEX"));
+
+    let results = run(&mut client, &format!("REINDEX SYSTEM {dbname}"));
+    assert_eq!(results[0].command_tag.as_deref(), Some("REINDEX"));
+
+    let err = client
+        .simple_query("REINDEX INDEX no_such_index")
+        .expect_err("missing index");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    let err = client
+        .simple_query("REINDEX TABLE no_such_table")
+        .expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    let err = client
+        .simple_query("REINDEX SCHEMA no_such_schema")
+        .expect_err("missing schema");
+    assert_eq!(err.sqlstate(), Some("3F000"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
