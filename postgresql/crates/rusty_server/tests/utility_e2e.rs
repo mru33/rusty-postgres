@@ -1330,3 +1330,41 @@ fn create_and_drop_view_round_trip() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn create_and_drop_trigger_round_trip() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE t (id int)");
+    run(&mut client, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS '1'");
+
+    let results = run(&mut client, "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TRIGGER"));
+
+    let results = run(&mut client, "SELECT tgname FROM pg_trigger WHERE tgname = 'trg'");
+    assert_eq!(results[0].rows.len(), 1);
+
+    let err = client.simple_query("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()").expect_err("dup");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let err = client.simple_query("CREATE TRIGGER x BEFORE INSERT ON nope FOR EACH ROW EXECUTE FUNCTION f()").expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let err = client.simple_query("CREATE TRIGGER y BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION nope()").expect_err("missing func");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP TRIGGER IF EXISTS nope ON t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TRIGGER"));
+
+    let err = client.simple_query("DROP TRIGGER missing ON t").expect_err("missing");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP TRIGGER trg ON t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TRIGGER"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
