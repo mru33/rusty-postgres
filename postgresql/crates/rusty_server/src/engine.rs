@@ -11042,31 +11042,37 @@ impl EngineInner {
         let method = self.relation_method(relation_oid)?;
         let mut inserted = 0u64;
         let mut copy_row_ids = BTreeSet::new();
-        let records: Vec<Vec<Option<Vec<u8>>>> = if options.format == CopyFormatKind::Binary {
+        let rows: Vec<Vec<Datum>> = if options.format == CopyFormatKind::Binary {
             parse_binary_records(data, columns.len())?
+                .into_iter()
+                .map(|record| {
+                    let mut full = vec![Datum::Null; visible_count];
+                    for (value, (position, type_oid, _)) in record.into_iter().zip(&columns) {
+                        full[*position] = if let Some(bytes) = value {
+                            TypeIo::from_binary(*type_oid, &bytes)
+                                .map_err(|e| DbError::new(e.sqlstate(), e.message()))?
+                        } else {
+                            Datum::Null
+                        };
+                    }
+                    Ok(full)
+                })
+                .collect::<Result<_, DbError>>()?
         } else {
             let text = std::str::from_utf8(data)
                 .map_err(|_| DbError::new("22021", "COPY data is not valid UTF-8"))?;
-            let text_records = parse_copy_records(text, options, columns.len())?;
-            let mut converted = Vec::new();
-            for r in text_records {
-                let mut row = Vec::new();
-                for v in r {
-                    row.push(v.map(|s| s.into_bytes()));
-                }
-                converted.push(row);
-            }
-            converted
+            parse_copy_records(text, options, columns.len())?
+                .into_iter()
+                .map(|record| {
+                    let mut full = vec![Datum::Null; visible_count];
+                    for (value, (position, type_oid, _)) in record.into_iter().zip(&columns) {
+                        full[*position] = text_to_datum(value, *type_oid)?;
+                    }
+                    Ok(full)
+                })
+                .collect::<Result<_, DbError>>()?
         };
-        for record in records {
-            let mut full = vec![Datum::Null; visible_count];
-            for (value, (position, type_oid, _)) in record.into_iter().zip(&columns) {
-                full[*position] = if let Some(bytes) = value {
-                    TypeIo::from_binary(*type_oid, &bytes).map_err(|e| DbError::new(e.sqlstate(), e.message()))?
-                } else {
-                    Datum::Null
-                };
-            }
+        for full in rows {
             self.check_unique_direct(relation_oid, &full, None)?;
             let mut raw_tid = {
                 let table =
