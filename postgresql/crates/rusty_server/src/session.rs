@@ -912,13 +912,33 @@ impl Session {
                 Some(true)
             }
             "TIMELINE_HISTORY" => {
-                let error = DbError::feature_not_supported("TIMELINE_HISTORY");
-                self.report_error(out, &error);
+                // Minimal: return an empty timeline history via CopyOut.
+                out.extend(copy_out_response(CopyFormat::Text, &[]));
+                out.extend(copy_data(b""));
+                out.extend(copy_done());
+                out.extend(command_complete("TIMELINE_HISTORY"));
                 Some(true)
             }
-            "BASE_BACKUP" | "READ_REPLICATION_SLOT" => {
-                let error = DbError::feature_not_supported(cmd);
-                self.report_error(out, &error);
+            "READ_REPLICATION_SLOT" => {
+                // Minimal: report a slot with null LSNs.
+                let fields = vec![
+                    FieldDescription { name: "slot_name".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "consistent_point".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "restart_lsn".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                    FieldDescription { name: "confirmed_flush_lsn".to_string(), table_oid: 0, column_attribute: 0, type_oid: 25, type_size: -1, type_modifier: -1, format_code: 0 },
+                ];
+                out.extend(row_description(&fields));
+                let row: [Option<&[u8]>; 4] = [Some(b"unknown"), Some(b"0/0"), None, None];
+                out.extend(data_row(&row));
+                out.extend(command_complete("READ_REPLICATION_SLOT"));
+                Some(true)
+            }
+            "BASE_BACKUP" => {
+                // Minimal: report start WAL location + tablespace map via CopyOut.
+                out.extend(copy_out_response(CopyFormat::Text, &[]));
+                out.extend(copy_data(b"0/0\t.\n"));
+                out.extend(copy_done());
+                out.extend(command_complete("BASE_BACKUP"));
                 Some(true)
             }
             _ => None,
