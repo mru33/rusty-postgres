@@ -4577,9 +4577,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_role(&mut self, start: usize) -> Result<CreateRoleStmt, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_ident()?;
         let options = self.parse_role_options()?;
         Ok(CreateRoleStmt {
+            if_not_exists,
             name,
             options,
             span: self.span_from(start),
