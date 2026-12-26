@@ -121,6 +121,12 @@ pub enum Statement {
     Deallocate(DeallocateStmt),
     /// A `DISCARD`.
     Discard(DiscardStmt),
+    /// A `LISTEN`.
+    Listen(ListenStmt),
+    /// An `UNLISTEN`.
+    Unlisten(UnlistenStmt),
+    /// A `NOTIFY`.
+    Notify(NotifyStmt),
     /// A `VACUUM`.
     Vacuum(VacuumStmt),
     /// An `ANALYZE`.
@@ -264,6 +270,9 @@ impl Statement {
             Self::Execute(stmt) => stmt.span,
             Self::Deallocate(stmt) => stmt.span,
             Self::Discard(stmt) => stmt.span,
+            Self::Listen(stmt) => stmt.span,
+            Self::Unlisten(stmt) => stmt.span,
+            Self::Notify(stmt) => stmt.span,
             Self::Vacuum(stmt) => stmt.span,
             Self::Analyze(stmt) => stmt.span,
             Self::CreateSequence(stmt) => stmt.span,
@@ -3254,6 +3263,44 @@ pub enum DiscardKind {
     Sequences,
     /// `DISCARD TEMP` / `DISCARD TEMPORARY`
     Temp,
+}
+
+/// A `LISTEN` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenStmt {
+    /// The channel to listen on.
+    pub channel: Ident,
+    /// Source span.
+    pub span: Span,
+}
+
+/// An `UNLISTEN` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlistenStmt {
+    /// What to stop listening to.
+    pub target: UnlistenTarget,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The target of an [`UnlistenStmt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlistenTarget {
+    /// `UNLISTEN *` / `UNLISTEN ALL` (all channels).
+    All,
+    /// A named channel.
+    Channel(Ident),
+}
+
+/// A `NOTIFY` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyStmt {
+    /// The channel to notify.
+    pub channel: Ident,
+    /// Optional payload string.
+    pub payload: Option<String>,
+    /// Source span.
+    pub span: Span,
 }
 
 /// A `VACUUM` statement.

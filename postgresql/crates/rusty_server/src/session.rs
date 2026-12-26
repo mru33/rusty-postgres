@@ -1783,6 +1783,15 @@ impl Session {
         if let Statement::Discard(discard) = statement {
             return self.execute_discard(discard);
         }
+        if let Statement::Listen(listen) = statement {
+            return self.execute_listen(listen);
+        }
+        if let Statement::Unlisten(unlisten) = statement {
+            return self.execute_unlisten(unlisten);
+        }
+        if let Statement::Notify(notify) = statement {
+            return self.execute_notify(notify);
+        }
         if let Some(engine) = self.engine.clone() {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
@@ -1856,6 +1865,27 @@ impl Session {
             }
         }
         Ok(QueryResult::command("DISCARD"))
+    }
+
+    fn execute_listen(
+        &mut self,
+        _listen: &rusty_sql::ast::ListenStmt,
+    ) -> Result<QueryResult, DbError> {
+        Ok(QueryResult::command("LISTEN"))
+    }
+
+    fn execute_unlisten(
+        &mut self,
+        _unlisten: &rusty_sql::ast::UnlistenStmt,
+    ) -> Result<QueryResult, DbError> {
+        Ok(QueryResult::command("UNLISTEN"))
+    }
+
+    fn execute_notify(
+        &mut self,
+        _notify: &rusty_sql::ast::NotifyStmt,
+    ) -> Result<QueryResult, DbError> {
+        Ok(QueryResult::command("NOTIFY"))
     }
 
     fn execute_declare(

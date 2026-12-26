@@ -2235,3 +2235,32 @@ fn lock_table_statement() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn listen_notify_unlisten_commands() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "LISTEN chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LISTEN"));
+
+    let results = run(&mut client, "NOTIFY chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("NOTIFY"));
+
+    let results = run(&mut client, "NOTIFY chan_a, 'hello'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("NOTIFY"));
+
+    let results = run(&mut client, "LISTEN \"MixedCase\"");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LISTEN"));
+
+    let results = run(&mut client, "UNLISTEN chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("UNLISTEN"));
+
+    let results = run(&mut client, "UNLISTEN *");
+    assert_eq!(results[0].command_tag.as_deref(), Some("UNLISTEN"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

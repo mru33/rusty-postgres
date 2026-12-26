@@ -734,10 +734,7 @@ impl<'a> Parser<'a> {
         if self.check_word("drop") && self.word_at(1).as_deref() == Some("owned") {
             return Ok(Statement::Utility(self.parse_utility("DROP OWNED")?));
         }
-        if self.check_word("listen") || self.check_word("unlisten") {
-            let kind = self.peek_word().unwrap_or_default().to_ascii_uppercase();
-            return Ok(Statement::Utility(self.parse_utility(&kind)?));
-        }
+
         if self.check_word("reassign") {
             return Ok(Statement::Utility(self.parse_utility("REASSIGN OWNED")?));
         }
@@ -766,7 +763,6 @@ impl<'a> Parser<'a> {
             "reindex",
             "refresh",
             "load",
-            "notify",
             "cluster",
         ] {
             if self.check_word(kind) {
@@ -853,6 +849,9 @@ impl<'a> Parser<'a> {
             Some(Keyword::Execute) => Ok(Statement::Execute(self.parse_execute()?)),
             Some(Keyword::Deallocate) => Ok(Statement::Deallocate(self.parse_deallocate()?)),
             Some(Keyword::Discard) => Ok(Statement::Discard(self.parse_discard()?)),
+            Some(Keyword::Listen) => Ok(Statement::Listen(self.parse_listen()?)),
+            Some(Keyword::Unlisten) => Ok(Statement::Unlisten(self.parse_unlisten()?)),
+            Some(Keyword::Notify) => Ok(Statement::Notify(self.parse_notify()?)),
             Some(Keyword::Vacuum) => Ok(Statement::Vacuum(self.parse_vacuum()?)),
             Some(Keyword::Analyze) => Ok(Statement::Analyze(self.parse_analyze()?)),
             Some(Keyword::Comment) => Ok(Statement::Comment(self.parse_comment()?)),
@@ -9087,6 +9086,49 @@ impl<'a> Parser<'a> {
         };
         Ok(DiscardStmt {
             kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_listen(&mut self) -> Result<ListenStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Listen)?;
+        let channel = self.parse_ident()?;
+        Ok(ListenStmt {
+            channel,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_unlisten(&mut self) -> Result<UnlistenStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Unlisten)?;
+        let target = if self.check_operator("*") {
+            self.advance();
+            UnlistenTarget::All
+        } else if self.eat_keyword(Keyword::All) {
+            UnlistenTarget::All
+        } else {
+            UnlistenTarget::Channel(self.parse_ident()?)
+        };
+        Ok(UnlistenStmt {
+            target,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_notify(&mut self) -> Result<NotifyStmt, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_keyword(Keyword::Notify)?;
+        let channel = self.parse_ident()?;
+        let payload = if self.eat_punct(Punct::Comma) {
+            Some(self.parse_string()?)
+        } else {
+            None
+        };
+        Ok(NotifyStmt {
+            channel,
+            payload,
             span: self.span_from(start),
         })
     }
