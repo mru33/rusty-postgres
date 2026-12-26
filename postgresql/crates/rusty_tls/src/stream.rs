@@ -333,6 +333,7 @@ pub struct TlsStream<S> {
     resumption_master_secret: Option<Vec<u8>>,
     resumed: bool,
     peer_authenticated: bool,
+    peer_common_name: Option<String>,
     peer_policies: Vec<String>,
     read_closed: bool,
     write_closed: bool,
@@ -357,6 +358,7 @@ impl<S> TlsStream<S> {
             resumption_master_secret: None,
             resumed: false,
             peer_authenticated: false,
+            peer_common_name: None,
             peer_policies: Vec::new(),
             read_closed: false,
             write_closed: false,
@@ -407,6 +409,12 @@ impl<S> TlsStream<S> {
     /// Whether the peer authenticated with a certificate.
     pub fn peer_authenticated(&self) -> bool {
         self.peer_authenticated
+    }
+
+    /// The peer certificate common name, if a client certificate was
+    /// authenticated.
+    pub fn peer_common_name(&self) -> Option<&str> {
+        self.peer_common_name.as_deref()
     }
 
     /// Certificate policy OIDs accepted during peer certificate validation.
@@ -919,6 +927,7 @@ impl<S: Read + Write> TlsStream<S> {
                 let content = certificate_verify_content(&transcript.hash(), false);
                 transcript.update(&raw);
                 verify_certificate_verify(&leaf, verify.algorithm, &content, &verify.signature)?;
+                self.peer_common_name = leaf.subject_common_name().map(str::to_owned);
                 self.peer_authenticated = true;
             }
         }

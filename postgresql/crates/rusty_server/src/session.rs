@@ -69,8 +69,15 @@ pub struct ConnectionInfo {
 pub(crate) trait Connection: Read + Write + Send {}
 impl<T: Read + Write + Send> Connection for T {}
 
-/// The transport, startup parameters and whether TLS was negotiated.
-type StartupOutcome = Option<(Box<dyn Connection>, Vec<(String, String)>, bool)>;
+/// TLS peer information captured during the handshake.
+#[derive(Clone, Debug, Default)]
+struct TlsPeerInfo {
+    authenticated: bool,
+    common_name: Option<String>,
+}
+
+/// The transport, startup parameters, whether TLS was negotiated, and peer cert info.
+type StartupOutcome = Option<(Box<dyn Connection>, Vec<(String, String)>, bool, TlsPeerInfo)>;
 
 /// Runs one connection to completion.
 ///
@@ -84,7 +91,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     shared: Arc<ServerState>,
 ) -> std::io::Result<()> {
     let transport: Box<dyn Connection> = Box::new(stream);
-    let Some((mut transport, parameters, tls)) = startup_phase(transport, &shared)? else {
+    let Some((mut transport, parameters, tls, peer)) = startup_phase(transport, &shared)? else {
         return Ok(());
     };
 
@@ -139,6 +146,8 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         local: info.local,
         address: info.address,
         tls,
+        peer_authenticated: peer.authenticated,
+        peer_common_name: peer.common_name,
     };
     if let Err(error) = auth::authenticate(
         &mut transport,
@@ -321,6 +330,7 @@ fn startup_phase(
     shared: &ServerState,
 ) -> std::io::Result<StartupOutcome> {
     let mut tls = false;
+    let mut peer = TlsPeerInfo::default();
     loop {
         match read_startup(&mut transport) {
             Ok(StartupRequest::Startup {
@@ -339,7 +349,7 @@ fn startup_phase(
                     ))?;
                     transport.flush()?;
                 }
-                return Ok(Some((transport, parameters, tls)));
+                return Ok(Some((transport, parameters, tls, peer)));
             }
             Ok(StartupRequest::Ssl) => {
                 if tls {
@@ -357,6 +367,10 @@ fn startup_phase(
                     tls_config.client_ca = shared.tls_client_ca();
                     match TlsAcceptor::accept_with_config(transport, &tls_config) {
                         Ok(stream) => {
+                            peer = TlsPeerInfo {
+                                authenticated: stream.peer_authenticated(),
+                                common_name: stream.peer_common_name().map(str::to_owned),
+                            };
                             transport = Box::new(stream);
                             tls = true;
                         }
