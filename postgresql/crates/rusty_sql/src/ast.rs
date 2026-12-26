@@ -89,6 +89,9 @@ pub enum Statement {
     CreateTableAs(CreateTableAsStmt),
     /// A `CREATE MATERIALIZED VIEW`.
     CreateMaterializedView(CreateMaterializedViewStmt),
+
+    /// A `REFRESH MATERIALIZED VIEW`.
+    RefreshMaterializedView(RefreshMaterializedViewStmt),
     /// A `CREATE EXTENSION`.
     CreateExtension(CreateExtensionStmt),
     /// An `ALTER EXTENSION`.
@@ -258,6 +261,7 @@ impl Statement {
             Self::CreateTable(stmt) => stmt.span,
             Self::CreateTableAs(stmt) => stmt.span,
             Self::CreateMaterializedView(stmt) => stmt.span,
+            Self::RefreshMaterializedView(stmt) => stmt.span,
             Self::CreateExtension(stmt) => stmt.span,
             Self::AlterExtension(stmt) => stmt.span,
             Self::CreateIndex(stmt) => stmt.span,
@@ -1071,6 +1075,19 @@ pub struct CreateMaterializedViewStmt {
     pub tablespace: Option<ObjectName>,
     /// The view query.
     pub query: Box<SelectStmt>,
+    /// `Some(true)` for `WITH DATA`, `Some(false)` for `WITH NO DATA`.
+    pub with_data: Option<bool>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// A `REFRESH MATERIALIZED VIEW` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshMaterializedViewStmt {
+    /// View name.
+    pub name: ObjectName,
+    /// Whether `CONCURRENTLY` was written.
+    pub concurrently: bool,
     /// `Some(true)` for `WITH DATA`, `Some(false)` for `WITH NO DATA`.
     pub with_data: Option<bool>,
     /// Source span.
