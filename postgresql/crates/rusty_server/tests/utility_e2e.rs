@@ -567,6 +567,47 @@ fn create_and_drop_sequence_round_trip() {
 }
 
 #[test]
+fn create_and_drop_index_round_trip() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE t (id int, name text)");
+    run(&mut client, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+
+    let results = run(&mut client, "CREATE INDEX t_id_idx ON t (id)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE INDEX"));
+
+    let results = run(&mut client, "CREATE UNIQUE INDEX t_name_uidx ON t (name)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE INDEX"));
+
+    let results = run(&mut client, "CREATE INDEX CONCURRENTLY t_id_c ON t (id)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE INDEX"));
+
+    let err = client.simple_query("CREATE INDEX t_id_idx ON t (id)").expect_err("dup");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let err = client.simple_query("CREATE INDEX x ON missing (id)").expect_err("missing table");
+    assert_eq!(err.sqlstate(), Some("42P01"));
+
+    let results = run(&mut client, "DROP INDEX t_id_idx");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP INDEX"));
+
+    let results = run(&mut client, "DROP INDEX IF EXISTS nope");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP INDEX"));
+
+    let results = run(&mut client, "DROP INDEX CONCURRENTLY t_id_c");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP INDEX"));
+
+    let err = client.simple_query("DROP INDEX missing_idx").expect_err("missing index");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn sequence_catalog_persists_across_restart() {
     let cluster = Cluster::new();
     {
