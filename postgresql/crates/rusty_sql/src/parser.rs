@@ -8143,6 +8143,12 @@ impl<'a> Parser<'a> {
     fn parse_truncate(&mut self, start: usize) -> Result<TruncateStmt, ParseError> {
         self.expect_keyword(Keyword::Truncate)?;
         let _ = self.eat_keyword(Keyword::Table);
+        let if_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
         let mut only = self.eat_keyword(Keyword::Only);
         let mut tables = vec![self.parse_object_name()?];
         while self.eat_punct(Punct::Comma) {
@@ -8166,6 +8172,7 @@ impl<'a> Parser<'a> {
         };
         Ok(TruncateStmt {
             tables,
+            if_exists,
             only,
             restart_identity,
             cascade,

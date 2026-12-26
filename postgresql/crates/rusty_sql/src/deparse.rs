@@ -5797,6 +5797,12 @@ impl Deparser {
         self.space();
         self.kw("TABLE");
         self.space();
+        if truncate.if_exists {
+            self.kw("IF");
+            self.space();
+            self.kw("EXISTS");
+            self.space();
+        }
         for (index, table) in truncate.tables.iter().enumerate() {
             if index > 0 {
                 self.push(", ");
