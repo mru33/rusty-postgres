@@ -540,6 +540,9 @@ struct Portal {
     params: Vec<Datum>,
     /// Result shape.
     fields: Option<Vec<FieldDescription>>,
+    /// Per-column result format codes from `Bind` (`0` = text, `1` = binary).
+    /// Empty means all text; a single entry applies to every column.
+    result_formats: Vec<i16>,
     /// Materialized rows, present until the portal is exhausted.
     rows: Option<Vec<Vec<Datum>>>,
     /// How many rows were already sent.
@@ -1437,8 +1440,24 @@ impl Session {
                 format!("prepared statement \"{}\" does not exist", bind.statement),
             )
         })?;
-        if bind.result_formats.iter().any(|format| *format != 0) {
-            return Err(DbError::feature_not_supported("binary result format"));
+        for format in &bind.parameter_formats {
+            if *format != 0 && *format != 1 {
+                return Err(DbError::feature_not_supported("unknown parameter format"));
+            }
+        }
+        for format in &bind.result_formats {
+            if *format != 0 && *format != 1 {
+                return Err(DbError::feature_not_supported("unknown result format"));
+            }
+        }
+        if let Some(fields) = &prepared.fields {
+            let count = bind.result_formats.len();
+            if count != 0 && count != 1 && count != fields.len() {
+                return Err(DbError::protocol_violation(format!(
+                    "bind message has {count} result formats but query has {} columns",
+                    fields.len()
+                )));
+            }
         }
         // Resolve the effective format code for each parameter. PostgreSQL
         // allows a single format code to apply to all parameters.
@@ -1449,11 +1468,6 @@ impl Session {
                 bind.parameter_formats.get(index).copied().unwrap_or(0)
             }
         };
-        for format in &bind.parameter_formats {
-            if *format != 0 && *format != 1 {
-                return Err(DbError::feature_not_supported("unknown parameter format"));
-            }
-        }
         let params: Vec<Datum> = bind
             .parameters
             .iter()
@@ -1478,6 +1492,7 @@ impl Session {
             statement: prepared.statement.clone(),
             params,
             fields: prepared.fields.clone(),
+            result_formats: bind.result_formats,
             rows: None,
             position: 0,
             tag: String::new(),
@@ -1522,7 +1537,10 @@ impl Session {
                     )
                 })?;
                 match &portal.fields {
-                    Some(fields) if !fields.is_empty() => out.extend(row_description(fields)),
+                    Some(fields) if !fields.is_empty() => {
+                        let fields = apply_result_formats(fields, &portal.result_formats);
+                        out.extend(row_description(&fields));
+                    }
                     _ => out.extend(no_data()),
                 }
             }
@@ -1575,9 +1593,16 @@ impl Session {
                 .and_then(|portal| portal.statement.clone());
             match statement {
                 Some(statement) => {
-                    let params = self.portals.get(portal_name).map(|p| p.params.clone()).unwrap_or_default();
+                    let params = self
+                        .portals
+                        .get(portal_name)
+                        .map(|p| p.params.clone())
+                        .unwrap_or_default();
                     let result = self.execute_statement(&statement, &params)?;
                     if let Some(portal) = self.portals.get_mut(portal_name) {
+                        if !result.fields.is_empty() || portal.fields.is_none() {
+                            portal.fields = Some(result.fields);
+                        }
                         portal.rows = Some(result.rows);
                         portal.tag = result.tag;
                     }
@@ -1607,8 +1632,10 @@ impl Session {
         } else {
             rows.len()
         };
+        let fields = portal.fields.clone();
+        let result_formats = portal.result_formats.clone();
         for row in &rows[start..end] {
-            encode_data_row(out, row);
+            encode_data_row(out, row, fields.as_deref(), &result_formats)?;
         }
         if end < rows.len() {
             portal.position = end;
@@ -2412,27 +2439,78 @@ fn encode_result(out: &mut Vec<u8>, result: &QueryResult, include_row_descriptio
         out.extend(row_description(&result.fields));
     }
     for row in &result.rows {
-        encode_data_row(out, row);
+        // Simple-query and non-portal paths use text format.
+        if let Err(error) = encode_data_row(out, row, Some(&result.fields), &[]) {
+            // This should not happen for text encoding; fall back to an empty row.
+            let _ = error;
+            out.extend(data_row(&[]));
+        }
     }
     if !result.tag.is_empty() {
         out.extend(command_complete(&result.tag));
     }
 }
 
-/// Encodes one `DataRow`, rendering every value in text format.
-fn encode_data_row(out: &mut Vec<u8>, row: &[Datum]) {
-    let texts: Vec<Option<Vec<u8>>> = row
+fn result_format_for(result_formats: &[i16], index: usize) -> i16 {
+    match result_formats.len() {
+        0 => 0,
+        1 => result_formats[0],
+        _ => result_formats.get(index).copied().unwrap_or(0),
+    }
+}
+
+fn apply_result_formats(
+    fields: &[FieldDescription],
+    result_formats: &[i16],
+) -> Vec<FieldDescription> {
+    fields
         .iter()
-        .map(|datum| {
-            if datum.is_null() {
-                None
-            } else {
-                Some(datum.to_string().into_bytes())
-            }
+        .enumerate()
+        .map(|(index, field)| {
+            let mut field = field.clone();
+            field.format_code = result_format_for(result_formats, index);
+            field
         })
-        .collect();
-    let columns: Vec<Option<&[u8]>> = texts.iter().map(|text| text.as_deref()).collect();
-    out.extend(data_row(&columns));
+        .collect()
+}
+
+/// Encodes one `DataRow`, rendering each value using the portal's result
+/// format codes (text by default).
+fn encode_data_row(
+    out: &mut Vec<u8>,
+    row: &[Datum],
+    fields: Option<&[FieldDescription]>,
+    result_formats: &[i16],
+) -> Result<(), DbError> {
+    let mut columns: Vec<Option<Vec<u8>>> = Vec::with_capacity(row.len());
+    for (index, datum) in row.iter().enumerate() {
+        if datum.is_null() {
+            columns.push(None);
+            continue;
+        }
+        let format = result_format_for(result_formats, index);
+        if format == 1 {
+            let oid = fields
+                .and_then(|f| f.get(index))
+                .map(|field| field.type_oid as u32)
+                .unwrap_or(0);
+            let bytes = if oid == 0 {
+                TypeIo::to_binary(datum)
+            } else {
+                TypeIo::to_binary_oid(oid, datum)
+            }
+            .map_err(|error| {
+                DbError::new(sqlstate::INTERNAL_ERROR, error.to_string())
+                    .with_detail(format!("column {index} oid {oid}"))
+            })?;
+            columns.push(Some(bytes));
+        } else {
+            columns.push(Some(datum.to_string().into_bytes()));
+        }
+    }
+    let refs: Vec<Option<&[u8]>> = columns.iter().map(|value| value.as_deref()).collect();
+    out.extend(data_row(&refs));
+    Ok(())
 }
 
 /// Converts a SQL parse error into a protocol error with a 1-based position.

@@ -353,7 +353,7 @@ fn copy_binary_is_rejected_cleanly() {
 }
 
 #[test]
-fn binary_parameter_format_is_accepted_binary_result_rejected() {
+fn binary_parameter_format_and_binary_result_are_accepted() {
     let server = TestServer::start();
     let mut client = server.connect_tcp();
 
@@ -366,11 +366,13 @@ fn binary_parameter_format_is_accepted_binary_result_rejected() {
         .expect("the server accepts binary parameters");
     assert_eq!(text(&results, 0, 0).as_deref(), Some("7"));
 
-    let error = client
-        .execute_typed("SELECT 1", &[], &[FormatCode::Binary])
-        .expect_err("the server does not produce binary results");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+    let results = client
+        .execute_typed("SELECT 1::int4", &[], &[FormatCode::Binary])
+        .expect("the server produces binary results");
+    assert_eq!(results.rows.len(), 1);
+    assert_eq!(results.rows[0][0].as_deref(), Some(&1i32.to_be_bytes()[..]));
 
+    // Text format still works after a binary-result query.
     let results = run(&mut client, "SELECT 1");
     assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
     client.close().expect("clean termination");
