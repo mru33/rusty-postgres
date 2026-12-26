@@ -580,8 +580,124 @@ fn eval_function(state: &SessionState, name: &str, args: &[Value]) -> Result<Val
     result
 }
 
+fn comment_class_oid(name: &str) -> Option<u32> {
+    match name {
+        "pg_class" => Some(rusty_catalog::PG_CLASS_RELATION.value()),
+        "pg_namespace" => Some(rusty_catalog::PG_NAMESPACE_RELATION.value()),
+        "pg_type" => Some(rusty_catalog::PG_TYPE_RELATION.value()),
+        "pg_proc" => Some(rusty_catalog::PG_PROC_RELATION.value()),
+        "pg_database" => Some(rusty_catalog::PG_DATABASE_RELATION.value()),
+        "pg_authid" => Some(rusty_catalog::PG_AUTHID_RELATION.value()),
+        "pg_language" => Some(rusty_catalog::PG_LANGUAGE_RELATION.value()),
+        "pg_constraint" => Some(rusty_catalog::PG_CONSTRAINT_RELATION.value()),
+        "pg_trigger" => Some(rusty_catalog::PG_TRIGGER_RELATION.value()),
+        "pg_rewrite" => Some(rusty_catalog::PG_REWRITE_RELATION.value()),
+        _ => None,
+    }
+}
+
+fn lookup_comment(state: &SessionState, classoid: u32, objoid: u32, objsubid: i32) -> Option<String> {
+    let dir = state.data_dir.as_ref()?;
+    let ddl = crate::ddl::read_ddl_state(&dir.join("global").join(crate::ddl::DDL_FILE)).ok()?;
+    ddl.comments.get(&(classoid, objoid, objsubid)).cloned()
+}
+
+fn arg_oid(value: &Value) -> Option<u32> {
+    match &value.datum {
+        Datum::Oid(v) => Some(*v),
+        Datum::Int4(v) if *v >= 0 => Some(*v as u32),
+        Datum::Int8(v) if *v >= 0 => Some(*v as u32),
+        _ => None,
+    }
+}
+
 fn eval_function_inner(state: &SessionState, name: &str, args: &[Value]) -> Result<Value, DbError> {
     match name {
+        "obj_description" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(DbError::new(
+                    crate::error::sqlstate::UNDEFINED_FUNCTION,
+                    format!("function {name}() does not exist"),
+                ));
+            }
+            if matches!(args[0].datum, Datum::Null) {
+                return Ok(Value::null(oid::OID_TEXT));
+            }
+            let Some(oid) = arg_oid(&args[0]) else {
+                return Err(DbError::new(
+                    "42804",
+                    "obj_description expects oid argument",
+                ));
+            };
+            let classoid = if args.len() == 2 {
+                match &args[1].datum {
+                    Datum::Text(catalog) => comment_class_oid(catalog),
+                    Datum::Null => return Ok(Value::null(oid::OID_TEXT)),
+                    _ => None,
+                }
+            } else {
+                Some(rusty_catalog::PG_CLASS_RELATION.value())
+            };
+            let Some(classoid) = classoid else {
+                return Ok(Value::null(oid::OID_TEXT));
+            };
+            Ok(match lookup_comment(state, classoid, oid, 0) {
+                Some(v) => text(v),
+                None => Value::null(oid::OID_TEXT),
+            })
+        }
+        "col_description" => {
+            expect_arg_count(name, args, 2)?;
+            if matches!(args[0].datum, Datum::Null) || matches!(args[1].datum, Datum::Null) {
+                return Ok(Value::null(oid::OID_TEXT));
+            }
+            let Some(oid) = arg_oid(&args[0]) else {
+                return Err(DbError::new(
+                    "42804",
+                    "col_description expects oid argument",
+                ));
+            };
+            let subobj = match &args[1].datum {
+                Datum::Int4(v) => *v,
+                Datum::Int2(v) => i32::from(*v),
+                Datum::Int8(v) => i32::try_from(*v).unwrap_or(i32::MAX),
+                _ => {
+                    return Err(DbError::new(
+                        "42804",
+                        "col_description expects integer argument",
+                    ));
+                }
+            };
+            Ok(
+                match lookup_comment(state, rusty_catalog::PG_CLASS_RELATION.value(), oid, subobj) {
+                    Some(v) => text(v),
+                    None => Value::null(oid::OID_TEXT),
+                },
+            )
+        }
+        "shobj_description" => {
+            expect_arg_count(name, args, 2)?;
+            if matches!(args[0].datum, Datum::Null) || matches!(args[1].datum, Datum::Null) {
+                return Ok(Value::null(oid::OID_TEXT));
+            }
+            let Some(oid) = arg_oid(&args[0]) else {
+                return Err(DbError::new(
+                    "42804",
+                    "shobj_description expects oid argument",
+                ));
+            };
+            let classoid = match &args[1].datum {
+                Datum::Text(catalog) => comment_class_oid(catalog),
+                _ => None,
+            };
+            let Some(classoid) = classoid else {
+                return Ok(Value::null(oid::OID_TEXT));
+            };
+            Ok(match lookup_comment(state, classoid, oid, 0) {
+                Some(v) => text(v),
+                None => Value::null(oid::OID_TEXT),
+            })
+        }
         "version" => {
             expect_arg_count(name, args, 0)?;
             Ok(text(crate::version::version_string()))

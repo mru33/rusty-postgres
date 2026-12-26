@@ -24,6 +24,8 @@ pub struct SessionState {
     pub secret_key: i32,
     /// Server statistics, present when the session belongs to a server.
     stats: Option<StatsHandle>,
+    /// Data directory, used by helpers that need catalog state.
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl SessionState {
@@ -45,6 +47,7 @@ impl SessionState {
             secret_key,
             params: Vec::new(),
             stats: None,
+            data_dir: None,
         }
     }
 

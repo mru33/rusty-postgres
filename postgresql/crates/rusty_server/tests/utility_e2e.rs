@@ -1933,3 +1933,104 @@ fn drop_if_exists_remains_quiet() {
     run(&mut client, "DROP SEQUENCE IF EXISTS no_such_sequence");
     run(&mut client, "DROP TABLE IF EXISTS no_such_schema.no_such_table");
 }
+
+#[test]
+fn comment_on_objects_persists() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE SCHEMA comment_s");
+    run(&mut client, "CREATE TABLE comment_s.items (id int, name text)");
+    run(&mut client, "CREATE VIEW comment_s.items_v AS SELECT id FROM comment_s.items");
+    run(&mut client, "CREATE SEQUENCE comment_s.items_seq");
+    run(&mut client, "CREATE INDEX items_name_idx ON comment_s.items (name)");
+    run(&mut client, "CREATE TYPE comment_s.mood AS ENUM ('sad', 'ok')");
+    run(&mut client, "CREATE FUNCTION comment_s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'");
+
+    run(&mut client, "COMMENT ON SCHEMA comment_s IS 'schema comment'");
+    run(&mut client, "COMMENT ON TABLE comment_s.items IS 'table comment'");
+    run(&mut client, "COMMENT ON COLUMN comment_s.items.id IS 'column comment'");
+    run(&mut client, "COMMENT ON VIEW comment_s.items_v IS 'view comment'");
+    run(&mut client, "COMMENT ON SEQUENCE comment_s.items_seq IS 'sequence comment'");
+    run(&mut client, "COMMENT ON INDEX comment_s.items_name_idx IS 'index comment'");
+    run(&mut client, "COMMENT ON TYPE comment_s.mood IS 'type comment'");
+    run(&mut client, "COMMENT ON FUNCTION comment_s.f() IS 'function comment'");
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_namespace n ON n.oid = d.objoid \
+         WHERE n.nspname = 'comment_s' AND d.objsubid = 0",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("schema comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items' AND d.objsubid = 0",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("table comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items' AND d.objsubid = 1",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("column comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items_v' AND d.objsubid = 0",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("view comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items_seq' AND d.objsubid = 0",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("sequence comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items_name_idx' AND d.objsubid = 0",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("index comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_type t ON t.oid = d.objoid \
+         WHERE t.typname = 'mood'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("type comment"));
+
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_proc p ON p.oid = d.objoid \
+         WHERE p.proname = 'f'",
+    );
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("function comment"));
+
+    run(&mut client, "COMMENT ON TABLE comment_s.items IS NULL");
+    let results = run(
+        &mut client,
+        "SELECT d.description FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         WHERE c.relname = 'items' AND d.objsubid = 0",
+    );
+    assert_eq!(results[0].rows.len(), 0);
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
