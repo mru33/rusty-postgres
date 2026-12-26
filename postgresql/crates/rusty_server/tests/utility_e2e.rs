@@ -2195,3 +2195,28 @@ fn discard_temp_drops_temporary_tables() {
         .expect_err("temp table should be gone");
     assert_eq!(err.sqlstate(), Some("42P01"));
 }
+
+#[test]
+fn listen_notify_unlisten_commands() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "LISTEN chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LISTEN"));
+
+    let results = run(&mut client, "NOTIFY chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("NOTIFY"));
+
+    let results = run(&mut client, "NOTIFY chan_a, 'hello'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("NOTIFY"));
+
+    let results = run(&mut client, "LISTEN \"MixedCase\"");
+    assert_eq!(results[0].command_tag.as_deref(), Some("LISTEN"));
+
+    let results = run(&mut client, "UNLISTEN chan_a");
+    assert_eq!(results[0].command_tag.as_deref(), Some("UNLISTEN"));
+
+    let results = run(&mut client, "UNLISTEN *");
+    assert_eq!(results[0].command_tag.as_deref(), Some("UNLISTEN"));
+}

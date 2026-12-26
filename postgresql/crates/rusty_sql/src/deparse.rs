@@ -1788,6 +1788,9 @@ impl Deparser {
             Statement::Execute(execute) => self.execute_stmt(execute),
             Statement::Deallocate(deallocate) => self.deallocate_stmt(deallocate),
             Statement::Discard(discard) => self.discard_stmt(discard),
+            Statement::Listen(listen) => self.listen_stmt(listen),
+            Statement::Unlisten(unlisten) => self.unlisten_stmt(unlisten),
+            Statement::Notify(notify) => self.notify_stmt(notify),
             Statement::Vacuum(vacuum) => self.vacuum_stmt(vacuum),
             Statement::Analyze(analyze) => self.analyze_stmt(analyze),
             Statement::Comment(comment) => self.comment_stmt(comment),
@@ -6182,6 +6185,31 @@ impl Deparser {
             DiscardKind::Plans => self.kw("PLANS"),
             DiscardKind::Sequences => self.kw("SEQUENCES"),
             DiscardKind::Temp => self.kw("TEMP"),
+        }
+    }
+
+    fn listen_stmt(&mut self, listen: &ListenStmt) {
+        self.kw("LISTEN");
+        self.space();
+        self.ident(&listen.channel);
+    }
+
+    fn unlisten_stmt(&mut self, unlisten: &UnlistenStmt) {
+        self.kw("UNLISTEN");
+        self.space();
+        match &unlisten.target {
+            UnlistenTarget::All => self.push("*"),
+            UnlistenTarget::Channel(name) => self.ident(name),
+        }
+    }
+
+    fn notify_stmt(&mut self, notify: &NotifyStmt) {
+        self.kw("NOTIFY");
+        self.space();
+        self.ident(&notify.channel);
+        if let Some(payload) = &notify.payload {
+            self.push(", ");
+            self.string_literal(payload);
         }
     }
 
