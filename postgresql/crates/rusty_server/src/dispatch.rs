@@ -415,6 +415,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Notify(_) => "NOTIFY",
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
+        Statement::Reindex(_) => "REINDEX",
         Statement::Comment(_) => "COMMENT",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",

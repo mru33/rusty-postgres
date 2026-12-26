@@ -2115,6 +2115,18 @@ impl EngineInner {
                     read_names.push(table.clone());
                 }
             }
+            Statement::Reindex(reindex) => {
+                if let Some(name) = &reindex.name {
+                    match reindex.target {
+                        Some(rusty_sql::ast::ReindexTarget::Table)
+                        | Some(rusty_sql::ast::ReindexTarget::Index)
+                        | None => read_names.push(name.clone()),
+                        Some(rusty_sql::ast::ReindexTarget::Schema)
+                        | Some(rusty_sql::ast::ReindexTarget::Database)
+                        | Some(rusty_sql::ast::ReindexTarget::System) => {}
+                    }
+                }
+            }
             Statement::Copy(copy) => {
                 if let Some(table) = &copy.table {
                     read_names.push(table.clone());
@@ -2266,6 +2278,7 @@ impl EngineInner {
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, snapshot, xid),
             Statement::Analyze(analyze) => self.analyze(analyze, snapshot, xid),
             Statement::Cluster(cluster) => self.cluster(cluster),
+            Statement::Reindex(reindex) => self.reindex_stmt(reindex, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
@@ -11309,6 +11322,99 @@ impl EngineInner {
         Ok(())
     }
 
+    fn reindex_stmt(
+        &mut self,
+        reindex: &rusty_sql::ast::ReindexStmt,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<QueryResult, DbError> {
+        match reindex.target {
+            None => {
+                let target = reindex
+                    .name
+                    .as_ref()
+                    .and_then(|n| n.parts.last())
+                    .map(|p| p.value.clone());
+                self.reindex(target.as_deref(), snapshot, xid)
+            }
+            Some(rusty_sql::ast::ReindexTarget::Index) => {
+                let name = reindex.name.as_ref().ok_or_else(|| {
+                    DbError::new(sqlstate::SYNTAX_ERROR, "REINDEX INDEX requires a name")
+                })?;
+                let index_name = name.parts.last().map(|p| p.value.as_str()).unwrap_or("");
+                let exists = self
+                    .indexes
+                    .values()
+                    .any(|index| index.entry.name == index_name);
+                if !exists {
+                    return Err(DbError::new(
+                        "42P01",
+                        format!("relation \"{index_name}\" does not exist"),
+                    ));
+                }
+                self.reindex(Some(index_name), snapshot, xid)
+            }
+            Some(rusty_sql::ast::ReindexTarget::Table) => {
+                let name = reindex.name.as_ref().ok_or_else(|| {
+                    DbError::new(sqlstate::SYNTAX_ERROR, "REINDEX TABLE requires a name")
+                })?;
+                let relation = self.resolve_relation(name)?;
+                let oids: Vec<u32> = self
+                    .indexes
+                    .iter()
+                    .filter(|(_, index)| index.entry.relation == relation.oid)
+                    .map(|(oid, _)| *oid)
+                    .collect();
+                self.reindex_index_oids(oids, snapshot, xid)
+            }
+            Some(rusty_sql::ast::ReindexTarget::Schema) => {
+                let name = reindex.name.as_ref().ok_or_else(|| {
+                    DbError::new(sqlstate::SYNTAX_ERROR, "REINDEX SCHEMA requires a name")
+                })?;
+                let schema_oid = self.resolve_schema(name)?;
+                let relation_oids: std::collections::HashSet<Oid> = self
+                    .catalog
+                    .relations()
+                    .filter(|r| r.namespace == schema_oid)
+                    .map(|r| r.oid)
+                    .collect();
+                let oids: Vec<u32> = self
+                    .indexes
+                    .iter()
+                    .filter(|(_, index)| relation_oids.contains(&index.entry.relation))
+                    .map(|(oid, _)| *oid)
+                    .collect();
+                self.reindex_index_oids(oids, snapshot, xid)
+            }
+            Some(rusty_sql::ast::ReindexTarget::Database) => {
+                let name = reindex.name.as_ref().ok_or_else(|| {
+                    DbError::new(sqlstate::SYNTAX_ERROR, "REINDEX DATABASE requires a name")
+                })?;
+                let db_name = name.parts.last().map(|p| p.value.as_str()).unwrap_or("");
+                self.catalog.database(db_name).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_CATALOG_NAME,
+                        format!("database \"{db_name}\" does not exist"),
+                    )
+                })?;
+                self.reindex(None, snapshot, xid)
+            }
+            Some(rusty_sql::ast::ReindexTarget::System) => {
+                let name = reindex.name.as_ref().ok_or_else(|| {
+                    DbError::new(sqlstate::SYNTAX_ERROR, "REINDEX SYSTEM requires a name")
+                })?;
+                let db_name = name.parts.last().map(|p| p.value.as_str()).unwrap_or("");
+                self.catalog.database(db_name).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_CATALOG_NAME,
+                        format!("database \"{db_name}\" does not exist"),
+                    )
+                })?;
+                Ok(QueryResult::command("REINDEX"))
+            }
+        }
+    }
+
     /// Rebuilds the B-tree of one index, or every index, from visible rows.
     fn reindex(
         &mut self,
@@ -11333,12 +11439,21 @@ impl EngineInner {
         if oids.is_empty() {
             if let Some(name) = target {
                 return Err(DbError::new(
-                    "42704",
-                    format!("index \"{name}\" does not exist"),
+                    "42P01",
+                    format!("relation \"{name}\" does not exist"),
                 ));
             }
             return Ok(QueryResult::command("REINDEX"));
         }
+        self.reindex_index_oids(oids, snapshot, xid)
+    }
+
+    fn reindex_index_oids(
+        &mut self,
+        oids: Vec<u32>,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<QueryResult, DbError> {
         for oid in oids {
             let Some(mut index) = self.indexes.remove(&oid) else {
                 continue;
@@ -13121,6 +13236,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::Vacuum(_)
         | Statement::Analyze(_)
         | Statement::Cluster(_)
+        | Statement::Reindex(_)
         | Statement::Comment(_)
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
@@ -13181,6 +13297,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Vacuum(_) => "VACUUM",
         Statement::Analyze(_) => "ANALYZE",
         Statement::Cluster(_) => "CLUSTER",
+        Statement::Reindex(_) => "REINDEX",
         Statement::Comment(_) => "COMMENT",
         Statement::Do(_) => "DO",
         Statement::Merge(_) => "MERGE",
@@ -13611,6 +13728,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateView(_)
         | Statement::CreateTableAs(_)
         | Statement::CreateMaterializedView(_) => Some(TxnLockMode::AccessExclusive),
+        Statement::Reindex(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Vacuum(_) | Statement::Analyze(_) => Some(TxnLockMode::ShareUpdateExclusive),
         Statement::Cluster(_) => Some(TxnLockMode::AccessExclusive),
         Statement::Copy(copy) => Some(match copy.direction {
