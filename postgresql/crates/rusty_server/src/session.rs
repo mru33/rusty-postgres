@@ -237,6 +237,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         state,
         copy_in: None,
         prepared: BTreeMap::new(),
+        sql_prepared: BTreeMap::new(),
         portals: BTreeMap::new(),
         extended_error: false,
     };
@@ -594,6 +595,7 @@ struct Session {
     statement_started: Instant,
     copy_in: Option<CopyInState>,
     prepared: BTreeMap<String, PreparedStatement>,
+    sql_prepared: BTreeMap<String, Statement>,
     portals: BTreeMap<String, Portal>,
     extended_error: bool,
 }
@@ -785,6 +787,19 @@ impl Session {
                     }
                 }
             }
+            if matches!(
+                &statement,
+                Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_)
+            ) {
+                match self.execute_sql_prepared(&statement) {
+                    Ok(result) => encode_result(out, &result, true),
+                    Err(error) => {
+                        self.report_error(out, &error);
+                        break;
+                    }
+                }
+                continue;
+            }
             match self.execute_instrumented(&statement, sql) {
                 Ok(result) => encode_result(out, &result, true),
                 Err(error) => {
@@ -872,6 +887,78 @@ impl Session {
             self.state.backend_pid,
             if success { "" } else { " (failed)" }
         );
+    }
+
+    // -- SQL PREPARE / EXECUTE / DEALLOCATE --------------------------------
+
+    /// Handles SQL-level `PREPARE`, `EXECUTE` and `DEALLOCATE` in the simple
+    /// query path. These live in a separate map from extended-protocol
+    /// prepared statements (`prepared`), so the two namespaces do not
+    /// interact (a limitation versus PostgreSQL, which shares one).
+    fn execute_sql_prepared(&mut self, statement: &Statement) -> Result<QueryResult, DbError> {
+        use rusty_sql::ast::DeallocateTarget;
+
+        fn failed_transaction() -> DbError {
+            DbError::new(
+                sqlstate::IN_FAILED_SQL_TRANSACTION,
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )
+        }
+        fn missing(name: &str) -> DbError {
+            DbError::new(
+                sqlstate::INVALID_SQL_STATEMENT_NAME,
+                format!("prepared statement \"{name}\" does not exist"),
+            )
+        }
+
+        match statement {
+            Statement::Prepare(prepare) => {
+                if self.state.failed() {
+                    return Err(failed_transaction());
+                }
+                let name = prepare.name.value.clone();
+                if self.sql_prepared.contains_key(&name) {
+                    return Err(DbError::new(
+                        sqlstate::DUPLICATE_PREPARED_STATEMENT,
+                        format!("prepared statement \"{name}\" already exists"),
+                    ));
+                }
+                self.sql_prepared.insert(name, (*prepare.statement).clone());
+                Ok(QueryResult::command("PREPARE"))
+            }
+            Statement::Execute(execute) => {
+                let inner = self
+                    .sql_prepared
+                    .get(&execute.name.value)
+                    .cloned()
+                    .ok_or_else(|| missing(&execute.name.value))?;
+                // Arguments are arbitrary constant expressions; a simple
+                // query has no outer parameters for `$n` placeholders.
+                self.state.params = Vec::new();
+                let mut args = Vec::with_capacity(execute.params.len());
+                for expr in &execute.params {
+                    args.push(crate::exec::eval_expr(&self.state, expr)?.datum);
+                }
+                self.execute_statement(&inner, &args)
+            }
+            Statement::Deallocate(deallocate) => {
+                if self.state.failed() {
+                    return Err(failed_transaction());
+                }
+                match &deallocate.target {
+                    DeallocateTarget::All => {
+                        self.sql_prepared.clear();
+                    }
+                    DeallocateTarget::Name(name) => {
+                        if self.sql_prepared.remove(&name.value).is_none() {
+                            return Err(missing(&name.value));
+                        }
+                    }
+                }
+                Ok(QueryResult::command("DEALLOCATE"))
+            }
+            _ => unreachable!("caller only dispatches PREPARE/EXECUTE/DEALLOCATE"),
+        }
     }
 
     // -- COPY ---------------------------------------------------------------
