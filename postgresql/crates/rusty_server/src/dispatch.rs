@@ -423,6 +423,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::Analyze(_) => "ANALYZE",
         Statement::Reindex(_) => "REINDEX",
         Statement::Comment(_) => "COMMENT",
+        Statement::SecurityLabel(_) => "SECURITY LABEL",
         Statement::Merge(_) => "MERGE",
         Statement::RefreshMaterializedView(_) => "REFRESH MATERIALIZED VIEW",
         Statement::Empty(_) => "empty statement",

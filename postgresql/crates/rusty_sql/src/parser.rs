@@ -9628,6 +9628,21 @@ impl<'a> Parser<'a> {
             parts,
             span: self.span_from(object_start),
         };
+        if self.eat_punct(Punct::LeftParen) {
+            if !self.check_punct(Punct::RightParen) {
+                loop {
+                    if self.check_operator("*") {
+                        self.advance();
+                    } else {
+                        let _ = self.parse_type_name()?;
+                    }
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(Punct::RightParen)?;
+        }
         self.expect_keyword(Keyword::Is)?;
         let label = if self.eat_keyword(Keyword::Null) {
             None
