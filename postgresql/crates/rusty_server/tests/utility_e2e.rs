@@ -1933,3 +1933,91 @@ fn drop_if_exists_remains_quiet() {
     run(&mut client, "DROP SEQUENCE IF EXISTS no_such_sequence");
     run(&mut client, "DROP TABLE IF EXISTS no_such_schema.no_such_table");
 }
+
+#[test]
+fn create_and_drop_schema_manage_pg_namespace() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE SCHEMA myschema");
+    let rows = run(
+        &mut client,
+        "SELECT nspname::text FROM pg_namespace WHERE nspname = 'myschema'",
+    );
+    assert_eq!(rows[0].rows.len(), 1);
+    assert_eq!(text(&rows[0], 0, 0).as_deref(), Some("myschema"));
+
+    // IF NOT EXISTS is idempotent.
+    run(&mut client, "CREATE SCHEMA IF NOT EXISTS myschema");
+    let rows = run(
+        &mut client,
+        "SELECT count(*) FROM pg_namespace WHERE nspname = 'myschema'",
+    );
+    assert_eq!(text(&rows[0], 0, 0).as_deref(), Some("1"));
+
+    // Duplicate without IF NOT EXISTS errors.
+    let err = client
+        .simple_query("CREATE SCHEMA myschema")
+        .expect_err("duplicate schema");
+    assert_eq!(err.sqlstate(), Some("42P06"));
+
+    run(&mut client, "DROP SCHEMA myschema");
+    let rows = run(
+        &mut client,
+        "SELECT count(*) FROM pg_namespace WHERE nspname = 'myschema'",
+    );
+    assert_eq!(text(&rows[0], 0, 0).as_deref(), Some("0"));
+
+    // IF EXISTS on missing schema is quiet.
+    run(&mut client, "DROP SCHEMA IF EXISTS no_such_schema");
+
+    let err = client
+        .simple_query("DROP SCHEMA no_such_schema")
+        .expect_err("missing schema");
+    assert_eq!(err.sqlstate(), Some("3F000"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
+fn drop_schema_restrict_and_cascade() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE SCHEMA s1");
+    run(&mut client, "CREATE TABLE s1.t (id int)");
+    run(&mut client, "INSERT INTO s1.t VALUES (1)");
+
+    // RESTRICT (default) fails when schema contains objects.
+    let err = client
+        .simple_query("DROP SCHEMA s1")
+        .expect_err("schema not empty");
+    assert_eq!(err.sqlstate(), Some("2BP01"));
+
+    let err = client
+        .simple_query("DROP SCHEMA s1 RESTRICT")
+        .expect_err("schema not empty restrict");
+    assert_eq!(err.sqlstate(), Some("2BP01"));
+
+    // CASCADE drops contained objects.
+    run(&mut client, "DROP SCHEMA s1 CASCADE");
+    let rows = run(
+        &mut client,
+        "SELECT count(*) FROM pg_namespace WHERE nspname = 's1'",
+    );
+    assert_eq!(text(&rows[0], 0, 0).as_deref(), Some("0"));
+
+    // The contained table is gone.
+    let err = client
+        .simple_query("SELECT * FROM s1.t")
+        .expect_err("table dropped by cascade");
+    assert!(matches!(err.sqlstate(), Some("3F000") | Some("42P01")));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
