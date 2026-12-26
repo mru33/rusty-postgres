@@ -71,6 +71,7 @@ use rusty_sql::ast::{
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind, ColumnDef,
     CommentStmt, CopyStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
+    SecurityLabelStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt,
@@ -2284,6 +2285,7 @@ impl EngineInner {
             Statement::Cluster(cluster) => self.cluster(cluster),
             Statement::Reindex(reindex) => self.reindex_stmt(reindex, snapshot, xid),
             Statement::Comment(comment) => self.comment(comment, snapshot, xid, command_id),
+            Statement::SecurityLabel(label) => self.security_label(label, snapshot),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
@@ -5401,6 +5403,155 @@ impl EngineInner {
         }
         self.persist_ddl()?;
         Ok(QueryResult::command("COMMENT"))
+    }
+
+    fn security_label(
+        &mut self,
+        label: &SecurityLabelStmt,
+        _snapshot: &Snapshot,
+    ) -> Result<QueryResult, DbError> {
+        let kind = label.object_type.to_ascii_uppercase();
+        match kind.as_str() {
+            "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" => {
+                let relation = self.resolve_relation(&label.object)?;
+                let expected = match kind.as_str() {
+                    "VIEW" => Some(RelKind::View),
+                    "MATERIALIZED VIEW" => Some(RelKind::MaterializedView),
+                    "SEQUENCE" => Some(RelKind::Sequence),
+                    "TABLE" => None,
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    if relation.relkind != expected {
+                        let label_kind = kind.to_ascii_lowercase();
+                        return Err(DbError::new(
+                            "42809",
+                            format!("\"{}\" is not a {label_kind}", relation.name),
+                        ));
+                    }
+                } else if !matches!(
+                    relation.relkind,
+                    RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable
+                ) {
+                    return Err(DbError::new(
+                        "42809",
+                        format!("\"{}\" is not a table", relation.name),
+                    ));
+                }
+            }
+            "INDEX" => {
+                let name = label
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let exists = self.indexes.values().any(|index| index.entry.name == name);
+                if !exists {
+                    return Err(DbError::new("42704", format!("index \"{name}\" does not exist")));
+                }
+            }
+            "COLUMN" => {
+                let parts = &label.object.parts;
+                if parts.len() < 2 {
+                    return Err(DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        "SECURITY LABEL ON COLUMN requires table.column",
+                    ));
+                }
+                let column = parts.last().expect("checked length").value.clone();
+                let table_name = ObjectName {
+                    parts: parts[..parts.len() - 1].to_vec(),
+                    span: label.object.span,
+                };
+                let relation = self.resolve_relation(&table_name)?;
+                relation
+                    .attribute(&column)
+                    .map_err(|_| DbError::undefined_column(&column))?;
+            }
+            "SCHEMA" => {
+                let schema_name = label
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                self.catalog.namespace(&schema_name).map_err(|_| {
+                    DbError::new(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        format!("schema \"{schema_name}\" does not exist"),
+                    )
+                })?;
+            }
+            "TYPE" | "DOMAIN" => {
+                let _ = self.resolve_type_entry(&label.object)?;
+            }
+            "ROLE" => {
+                let role_name = label
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                if self.catalog.role(&role_name).is_err() {
+                    return Err(DbError::new(
+                        "42704",
+                        format!("role \"{role_name}\" does not exist"),
+                    ));
+                }
+            }
+            "DATABASE" => {
+                let db_name = label
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                if self.catalog.database(&db_name).is_err() {
+                    return Err(DbError::new(
+                        "42704",
+                        format!("database \"{db_name}\" does not exist"),
+                    ));
+                }
+            }
+            "FUNCTION" | "PROCEDURE" | "ROUTINE" => {
+                let name = label
+                    .object
+                    .parts
+                    .last()
+                    .map(|part| part.value.clone())
+                    .unwrap_or_default();
+                let namespace_oid = if label.object.parts.len() == 2 {
+                    Some(
+                        self.catalog
+                            .namespace(&label.object.parts[0].value)
+                            .map_err(|_| {
+                                DbError::new(
+                                    sqlstate::INVALID_SCHEMA_NAME,
+                                    format!("schema \"{}\" does not exist", label.object.parts[0].value),
+                                )
+                            })?
+                            .oid,
+                    )
+                } else {
+                    None
+                };
+                let exists = self.catalog.functions().any(|entry| {
+                    entry.name == name
+                        && namespace_oid.is_none_or(|namespace| entry.namespace == namespace)
+                });
+                if !exists {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        format!("function \"{name}\" does not exist"),
+                    ));
+                }
+            }
+            _ => {
+                // Minimal no-op for other object kinds (tablespace, language, etc.).
+            }
+        }
+        Ok(QueryResult::command("SECURITY LABEL"))
     }
 
     fn insert_class_row(
@@ -13261,6 +13412,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::Reindex(_)
         | Statement::RefreshMaterializedView(_)
         | Statement::Comment(_)
+        | Statement::SecurityLabel(_)
         | Statement::CreatePublication(_)
         | Statement::AlterPublication(_)
         | Statement::CreateSubscription(_)
@@ -13477,6 +13629,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Cluster(_) => "CLUSTER",
         Statement::Reindex(_) => "REINDEX",
         Statement::Comment(_) => "COMMENT",
+        Statement::SecurityLabel(_) => "SECURITY LABEL",
         Statement::Do(_) => "DO",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
@@ -13915,6 +14068,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
             rusty_sql::ast::CopyDirection::To => TxnLockMode::AccessShare,
         }),
         Statement::Comment(_) => Some(TxnLockMode::AccessShare),
+        Statement::SecurityLabel(_) => Some(TxnLockMode::AccessShare),
         Statement::Lock(lock) => Some(match lock.mode {
             Some(rusty_sql::ast::LockTableMode::AccessShare) => TxnLockMode::AccessShare,
             Some(rusty_sql::ast::LockTableMode::RowShare) => TxnLockMode::RowShare,

@@ -2543,3 +2543,38 @@ fn alter_system_returns_command_tag() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn security_label_returns_command_tag() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE sec_t (id int, note text)");
+    let results = run(&mut client, "SECURITY LABEL ON TABLE sec_t IS 'classified'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let results = run(&mut client, "SECURITY LABEL FOR selinux ON TABLE sec_t IS 'system_u:object_r:sepgsql_table_t:s0'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let results = run(&mut client, "SECURITY LABEL ON COLUMN sec_t.note IS 'pii'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let results = run(&mut client, "SECURITY LABEL ON COLUMN sec_t.note IS NULL");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let results = run(&mut client, "SECURITY LABEL ON SCHEMA public IS 'trusted'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let results = run(&mut client, "SECURITY LABEL ON ROLE postgres IS 'admin'");
+    assert_eq!(results[0].command_tag.as_deref(), Some("SECURITY LABEL"));
+
+    let error = client
+        .simple_query("SECURITY LABEL ON TABLE no_such_table IS 'x'")
+        .expect_err("missing table");
+    assert_eq!(error.sqlstate(), Some("42P01"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
