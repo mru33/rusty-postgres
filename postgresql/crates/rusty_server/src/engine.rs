@@ -70,8 +70,8 @@ use rusty_sql::ast::{
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind, ColumnDef,
-    CommentStmt, CopyStmt, CreateCastStmt, CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt,
-    SecurityLabelStmt,
+    CommentStmt, CopyStmt, CreateAggregateStmt, CreateCastStmt, CreateDatabaseStmt,
+    CreateDomainStmt, CreateFunctionStmt, SecurityLabelStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
@@ -2299,6 +2299,9 @@ impl EngineInner {
             Statement::SecurityLabel(label) => self.security_label(label, snapshot),
             Statement::CreateStatistics(_) => Ok(QueryResult::command("CREATE STATISTICS")),
             Statement::AlterStatistics(_) => Ok(QueryResult::command("ALTER STATISTICS")),
+            Statement::CreateAggregate(create) => {
+                self.create_aggregate(create, xid, command_id, user)
+            }
             Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
             Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
@@ -7131,6 +7134,98 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE TRANSFORM"))
     }
 
+    /// Registers an aggregate in `pg_proc` with `prokind = 'a'`.
+    ///
+    /// The state type (`STYPE`) becomes the declared return type; the state
+    /// function itself is only recorded by name, so no call handler is
+    /// installed.
+    fn create_aggregate(
+        &mut self,
+        create: &CreateAggregateStmt,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        let namespace = self.resolve_namespace(&create.name)?;
+        let name = create
+            .name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        let mut arg_types = Vec::new();
+        if create.legacy {
+            if let Some(basetype) = create
+                .options
+                .iter()
+                .find(|option| option.name == "BASETYPE")
+                .and_then(|option| option.value.as_deref())
+            {
+                let (_, exec_oid) = self.resolve_declared_type(&type_words(basetype))?;
+                arg_types.push(Oid::new(exec_oid));
+            }
+        } else {
+            for type_name in &create.args {
+                let (_, exec_oid) = self.resolve_declared_type(&type_name.words)?;
+                arg_types.push(Oid::new(exec_oid));
+            }
+        }
+        let state_type = create
+            .options
+            .iter()
+            .find(|option| option.name == "STYPE")
+            .and_then(|option| option.value.as_deref())
+            .ok_or_else(|| {
+                DbError::new("42P18", "aggregate must have state type")
+            })?;
+        let (_, state_oid) = self.resolve_declared_type(&type_words(state_type))?;
+        let existing = self
+            .catalog
+            .functions()
+            .find(|entry| {
+                entry.namespace == namespace
+                    && entry.name == name
+                    && entry.arg_types == arg_types
+            })
+            .cloned();
+        match existing {
+            Some(entry) if entry.kind == FunctionKind::Aggregate => {
+                return Err(DbError::new(
+                    "42710",
+                    format!("aggregate \"{name}\" already exists"),
+                ));
+            }
+            Some(_) => {
+                return Err(DbError::new(
+                    "42723",
+                    format!("function \"{name}\" already exists with same argument types"),
+                ));
+            }
+            None => {}
+        }
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let owner = self.owner_oid(user);
+        let entry = FunctionEntry::new(oid, &name, namespace, owner, arg_types, Oid::new(state_oid), "")
+            .map_err(catalog_error)?
+            .with_kind(FunctionKind::Aggregate)
+            .with_volatility(Volatility::Immutable);
+        self.catalog
+            .add_function(entry.clone())
+            .map_err(catalog_error)?;
+        let meta = FunctionMeta {
+            entry,
+            language: "internal".to_owned(),
+            body: None,
+            arg_names: Vec::new(),
+            arg_modes: Vec::new(),
+            is_procedure: false,
+        };
+        self.insert_function_row(&meta, xid, command_id)?;
+        self.ddl.functions.insert(oid.value(), meta);
+        self.persist_ddl()?;
+        Ok(QueryResult::command("CREATE AGGREGATE"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drop_statement(
         &mut self,
@@ -7288,6 +7383,20 @@ impl EngineInner {
                     )?;
                 }
                 Ok(QueryResult::command("DROP FUNCTION"))
+            }
+            DropObjectType::Aggregate => {
+                for (position, name) in drop.names.iter().enumerate() {
+                    let signature = drop.signatures.get(position);
+                    self.drop_aggregate(
+                        name,
+                        signature.map(Vec::as_slice),
+                        drop.if_exists,
+                        snapshot,
+                        xid,
+                        command_id,
+                    )?;
+                }
+                Ok(QueryResult::command("DROP AGGREGATE"))
             }
             DropObjectType::Database => {
                 for name in &drop.names {
@@ -7934,6 +8043,77 @@ impl EngineInner {
         self.ddl.functions.remove(&oid);
         let _ = self.catalog.drop_function(Oid::new(oid));
         self.persist_ddl()?;
+        Ok(())
+    }
+
+    /// Removes one aggregate, resolving an optional argument list to pick
+    /// between same-named overloads.
+    fn drop_aggregate(
+        &mut self,
+        name: &ObjectName,
+        signature: Option<&[TypeName]>,
+        if_exists: bool,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let aggregate_name = name
+            .parts
+            .last()
+            .map(|part| part.value.clone())
+            .unwrap_or_default();
+        let namespace_oid = if name.parts.len() == 2 {
+            Some(
+                self.catalog
+                    .namespace(&name.parts[0].value)
+                    .map_err(|_| {
+                        DbError::new(
+                            sqlstate::INVALID_SCHEMA_NAME,
+                            format!("schema \"{}\" does not exist", name.parts[0].value),
+                        )
+                    })?
+                    .oid,
+            )
+        } else {
+            None
+        };
+        let mut arg_types = Vec::new();
+        if let Some(signature) = signature {
+            for type_name in signature {
+                let (_, exec_oid) = self.resolve_declared_type(&type_name.words)?;
+                arg_types.push(Oid::new(exec_oid));
+            }
+        }
+        let has_signature = signature.is_some_and(|signature| !signature.is_empty());
+        let candidates: Vec<FunctionEntry> = self
+            .catalog
+            .functions()
+            .filter(|entry| {
+                entry.kind == FunctionKind::Aggregate
+                    && entry.name == aggregate_name
+                    && namespace_oid.is_none_or(|namespace| entry.namespace == namespace)
+                    && (!has_signature || entry.arg_types == arg_types)
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(DbError::new(
+                "42704",
+                format!("aggregate \"{aggregate_name}\" does not exist"),
+            ));
+        }
+        if candidates.len() > 1 && !has_signature {
+            return Err(DbError::new(
+                "42725",
+                format!("aggregate name \"{aggregate_name}\" is not unique"),
+            ));
+        }
+        for candidate in candidates {
+            self.drop_function_oid(candidate.oid.value(), snapshot, xid, command_id)?;
+        }
         Ok(())
     }
 
@@ -13591,6 +13771,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
+        | Statement::CreateAggregate(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13716,6 +13897,21 @@ fn normalize_role_token(token: &str) -> String {
     }
 }
 
+/// Splits a raw option value into the words [`Engine::resolve_declared_type`]
+/// expects, dropping a single pair of surrounding quotes.
+fn type_words(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')))
+        .unwrap_or(trimmed);
+    unquoted
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 fn sql_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = text.chars().peekable();
@@ -13802,6 +13998,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::AlterTablespace(_) => "ALTER TABLESPACE",
         Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateTransform(_) => "CREATE TRANSFORM",
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14284,6 +14481,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
+        | Statement::CreateAggregate(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

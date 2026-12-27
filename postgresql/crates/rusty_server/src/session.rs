@@ -2521,6 +2521,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
+        | Statement::CreateAggregate(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)

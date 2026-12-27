@@ -2861,3 +2861,47 @@ fn vacuum_and_analyze_commands_and_options() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn aggregate_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE AGGREGATE my_avg (int) (SFUNC = int4avg_accum, STYPE = int)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE AGGREGATE"));
+
+    let err = client
+        .simple_query(
+            "CREATE AGGREGATE my_avg (int) (SFUNC = int4avg_accum, STYPE = int)",
+        )
+        .expect_err("duplicate aggregate");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let results = run(
+        &mut client,
+        "CREATE AGGREGATE legacy_avg (BASETYPE = int, SFUNC = int4avg_accum, STYPE = int)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE AGGREGATE"));
+
+    let results = run(&mut client, "DROP AGGREGATE my_avg");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP AGGREGATE"));
+
+    let results = run(&mut client, "DROP AGGREGATE legacy_avg (int)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP AGGREGATE"));
+
+    let results = run(&mut client, "DROP AGGREGATE IF EXISTS no_such_aggregate");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP AGGREGATE"));
+
+    let err = client
+        .simple_query("DROP AGGREGATE no_such_aggregate")
+        .expect_err("missing aggregate");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

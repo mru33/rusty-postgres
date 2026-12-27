@@ -95,6 +95,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
         Statement::CreateCast(_) => Ok(QueryResult::command("CREATE CAST")),
         Statement::CreateTransform(_) => Ok(QueryResult::command("CREATE TRANSFORM")),
+        Statement::CreateAggregate(_) => Ok(QueryResult::command("CREATE AGGREGATE")),
         Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
         Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
@@ -129,6 +130,7 @@ pub fn describe(
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
+        | Statement::CreateAggregate(_)
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -419,6 +421,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateTableAs(_) => "CREATE TABLE AS",
         Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateTransform(_) => "CREATE TRANSFORM",
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
