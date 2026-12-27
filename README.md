@@ -84,21 +84,23 @@ with signals). The roadmap and open work live in `tmp/TODO.md`; architecture dec
 
 ## Parity status
 
-`scripts/parity.sh` reports a **static parity snapshot** against the PostgreSQL 18.x reference scope. It measures server statement-surface wiring and test-backed command coverage; it is not a differential proof of behavioral equivalence.
+`scripts/parity.sh` reports a **functional parity snapshot** vs PostgreSQL 18. It compares what rusty-postgres exposes (functions, SQL command handling, tests) with the PostgreSQL 18 reference, and is meant to be readable at a glance.
 
-Current measured result (2026-12-28): **76 / 90 statement variants wired** in server dispatch/engine/session, **149** `rusty_server` e2e tests, **69** `utility_e2e` tests.
+Current measured result (2026-12-28):
 
-| Area | Measured | PostgreSQL 18 reference | Notes |
-| --- | ---: | ---: | --- |
-| AST statement variants (`rusty_sql::ast::Statement`) | 90 | n/a | Parser/AST surface in this codebase |
-| Statement variants wired in server (dispatch/engine/session) | 76 | 90 AST variants tracked | Name/dispatch wiring, not full semantics |
-| `rusty_server` end-to-end tests | 149 | reference behavior target | Differential/behavior checks where covered |
-| `utility_e2e` command-surface tests | 69 | reference command tags/SQLSTATEs | Command-tag and basic DDL/DML parity |
+| Area | rusty-postgres | PostgreSQL 18 reference |
+| --- | ---: | --- |
+| Built-in functions/operators (distinct names) | 347 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) |
+| SQL statement types handled by server | 76 / 90 | 90 statement types currently modeled in our AST |
+| Server end-to-end tests (`#[test]`) | 149 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered |
+| Utility/DDL command e2e tests | 69 | Command-surface smoke/behavior checks |
+
+PostgreSQL reference numbers come from the official PostgreSQL 18 catalog source (`pg_proc.dat`, `REL_18_0`).
 
 Recent parity additions: `CREATE/ALTER/DROP EVENT TRIGGER`, `CREATE/DROP OPERATOR`, `CREATE/DROP AGGREGATE`, `CREATE/DROP TRANSFORM`, `CREATE CONVERSION`, `CREATE/DROP ACCESS METHOD` command handling.
 
 ### What this means
 
-- **High surface movement, not proof of PostgreSQL equivalence.** A wired statement or passing e2e test means the covered path matches the expected PostgreSQL behavior for that case.
-- **Direct PostgreSQL comparison is test-driven.** Compatibility is validated by e2e tests against PostgreSQL-shaped behavior (command tags, SQLSTATEs, result shape); a live-reference differential corpus can be added to `scripts/parity.sh` when a reference PostgreSQL is available.
-- **Known gaps:** full SQLSTATE/behavior parity, catalog completeness, planner/executor semantics, wire-protocol edge cases, and pg_dump/psql coverage are incomplete.
+- **This is functional surface parity, not full PostgreSQL equivalence.** A handled statement or passing test means the covered case matches expected PostgreSQL behavior.
+- **Function parity is measured by registered name surface.** It does not yet measure full overload/signature, collation, type-coercion, or edge-case compatibility.
+- **Direct comparison is test-backed.** Where we claim behavior, it is backed by e2e tests; gaps remain in catalog completeness, planner/executor semantics, SQLSTATE/detail parity, protocol edge cases, and real-client/pg_dump coverage.
