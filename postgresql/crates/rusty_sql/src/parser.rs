@@ -806,7 +806,7 @@ impl<'a> Parser<'a> {
                     self.parse_utility("ALTER DEFAULT PRIVILEGES")?,
                 )),
                 Some(
-                    "function" | "procedure" | "aggregate" | "routine" | "conversion" | "collation"
+                    "function" | "procedure" | "aggregate" | "routine" | "conversion"
                     | "trigger" | "large",
                 ) => Ok(Statement::Utility(self.parse_utility("ALTER")?)),
                 Some("foreign") if self.word_at(2).as_deref() == Some("data") => {
@@ -821,6 +821,7 @@ impl<'a> Parser<'a> {
                 )),
                 Some("database") => Ok(Statement::AlterDatabase(self.parse_alter_database(start)?)),
                 Some("tablespace") => Ok(Statement::AlterTablespace(self.parse_alter_tablespace(start)?)),
+                Some("collation") => Ok(Statement::AlterCollation(self.parse_alter_collation(start)?)),
                 Some("schema") => Ok(Statement::AlterSchema(self.parse_alter_schema(start)?)),
                 Some("publication") => Ok(Statement::AlterPublication(
                     self.parse_alter_publication(start)?,
@@ -8270,6 +8271,29 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         };
         Ok(AlterStatisticsStmt {
+            name,
+            action,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_collation(&mut self, start: usize) -> Result<AlterCollationStmt, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_word("collation")?;
+        let name = self.parse_object_name()?;
+        let action = if self.eat_keyword(Keyword::Rename) {
+            self.expect_keyword(Keyword::To)?;
+            AlterCollationAction::RenameTo(self.parse_ident()?)
+        } else if self.eat_word("owner") {
+            self.expect_keyword(Keyword::To)?;
+            AlterCollationAction::OwnerTo(self.parse_word_ident()?)
+        } else if self.eat_keyword(Keyword::Set) {
+            self.expect_keyword(Keyword::Schema)?;
+            AlterCollationAction::SetSchema(self.parse_ident()?)
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(AlterCollationStmt {
             name,
             action,
             span: self.span_from(start),

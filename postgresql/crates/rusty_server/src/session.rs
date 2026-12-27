@@ -2545,7 +2545,9 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateSubscription(_)
         | Statement::AlterSubscription(_)
         | Statement::CreateStatistics(_)
-        | Statement::AlterStatistics(_) => true,
+        | Statement::AlterStatistics(_)
+        | Statement::CreateCollation(_)
+        | Statement::AlterCollation(_) => true,
         Statement::Do(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,

@@ -2666,3 +2666,44 @@ fn statistics_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn collation_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE COLLATION col_base (locale = 'en_US.UTF-8', deterministic = false)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE COLLATION"));
+
+    let results = run(&mut client, "CREATE COLLATION IF NOT EXISTS col_base (locale = 'C')");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE COLLATION"));
+
+    let results = run(&mut client, "CREATE COLLATION col_copy FROM col_base");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE COLLATION"));
+
+    let results = run(&mut client, "ALTER COLLATION col_base RENAME TO col_renamed");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER COLLATION"));
+
+    let results = run(&mut client, "ALTER COLLATION col_renamed OWNER TO postgres");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER COLLATION"));
+
+    let results = run(&mut client, "ALTER COLLATION col_renamed SET SCHEMA public");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER COLLATION"));
+
+    let results = run(&mut client, "DROP COLLATION col_renamed");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP COLLATION"));
+
+    let results = run(&mut client, "DROP COLLATION col_copy");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP COLLATION"));
+
+    let results = run(&mut client, "DROP COLLATION IF EXISTS no_such_collation");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP COLLATION"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

@@ -1851,6 +1851,7 @@ impl Deparser {
             Statement::AlterUserMapping(alter) => self.alter_user_mapping_stmt(alter),
             Statement::CreateAccessMethod(create) => self.create_access_method_stmt(create),
             Statement::CreateCollation(create) => self.create_collation_stmt(create),
+            Statement::AlterCollation(alter) => self.alter_collation_stmt(alter),
             Statement::CreateConversion(create) => self.create_conversion_stmt(create),
             Statement::CreateLanguage(create) => self.create_language_stmt(create),
             Statement::CreateTransform(create) => self.create_transform_stmt(create),
@@ -4653,6 +4654,38 @@ impl Deparser {
         if !create.options.is_empty() {
             self.space();
             self.raw_option_list(&create.options);
+        }
+    }
+
+    fn alter_collation_stmt(&mut self, alter: &AlterCollationStmt) {
+        self.kw("ALTER");
+        self.space();
+        self.kw("COLLATION");
+        self.space();
+        self.object_name(&alter.name);
+        self.space();
+        match &alter.action {
+            AlterCollationAction::RenameTo(name) => {
+                self.kw("RENAME");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterCollationAction::OwnerTo(name) => {
+                self.kw("OWNER");
+                self.space();
+                self.kw("TO");
+                self.space();
+                self.ident(name);
+            }
+            AlterCollationAction::SetSchema(name) => {
+                self.kw("SET");
+                self.space();
+                self.kw("SCHEMA");
+                self.space();
+                self.ident(name);
+            }
         }
     }
 
