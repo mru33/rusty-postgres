@@ -2526,6 +2526,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
+        | Statement::CreateAccessMethod(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)

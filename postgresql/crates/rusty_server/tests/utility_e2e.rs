@@ -3016,3 +3016,29 @@ fn conversion_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn access_method_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE ACCESS METHOD mymethod TYPE INDEX HANDLER myhandler",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE ACCESS METHOD")
+    );
+
+    let results = run(&mut client, "DROP ACCESS METHOD mymethod");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP ACCESS METHOD")
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
