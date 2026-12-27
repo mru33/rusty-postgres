@@ -284,6 +284,9 @@ struct EngineInner {
     /// `(type, language)` pairs accepted by `CREATE TRANSFORM`, kept in
     /// memory because there is no `pg_transform` catalog.
     transforms: BTreeSet<(String, String)>,
+    /// Event trigger names, kept in memory because there is no event trigger
+    /// catalog.
+    event_triggers: BTreeSet<String>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -493,6 +496,7 @@ impl Engine {
             ddl_path,
             ddl,
             transforms: BTreeSet::new(),
+            event_triggers: BTreeSet::new(),
             _wal: wal,
             _buffers: buffers,
         };
@@ -2375,6 +2379,8 @@ impl EngineInner {
             }
             Statement::CreateCast(create) => self.create_cast(create),
             Statement::CreateTransform(create) => self.create_transform(create),
+            Statement::CreateEventTrigger(create) => self.create_event_trigger(create),
+            Statement::AlterEventTrigger(alter) => self.alter_event_trigger(alter),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7134,6 +7140,48 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE TRANSFORM"))
     }
 
+    /// Handles `CREATE EVENT TRIGGER name ON event ...`.
+    fn create_event_trigger(
+        &mut self,
+        create: &rusty_sql::ast::CreateEventTriggerStmt,
+    ) -> Result<QueryResult, DbError> {
+        let name = create.name.value.to_ascii_lowercase();
+        if self.event_triggers.contains(&name) {
+            return Err(DbError::new(
+                "42710",
+                format!("event trigger \"{}\" already exists", create.name.value),
+            ));
+        }
+        self.event_triggers.insert(name);
+        Ok(QueryResult::command("CREATE EVENT TRIGGER"))
+    }
+
+    /// Handles `ALTER EVENT TRIGGER ...` (tag-only parity).
+    fn alter_event_trigger(
+        &mut self,
+        alter: &rusty_sql::ast::AlterEventTriggerStmt,
+    ) -> Result<QueryResult, DbError> {
+        let name = alter.name.value.to_ascii_lowercase();
+        if !self.event_triggers.contains(&name) {
+            return Err(DbError::new(
+                "42704",
+                format!("event trigger \"{}\" does not exist", alter.name.value),
+            ));
+        }
+        if let rusty_sql::ast::AlterEventTriggerAction::RenameTo(new_name) = &alter.action {
+            let new_key = new_name.value.to_ascii_lowercase();
+            if new_key != name && self.event_triggers.contains(&new_key) {
+                return Err(DbError::new(
+                    "42710",
+                    format!("event trigger \"{}\" already exists", new_name.value),
+                ));
+            }
+            self.event_triggers.remove(&name);
+            self.event_triggers.insert(new_key);
+        }
+        Ok(QueryResult::command("ALTER EVENT TRIGGER"))
+    }
+
     /// Registers an aggregate in `pg_proc` with `prokind = 'a'`.
     ///
     /// The state type (`STYPE`) becomes the declared return type; the state
@@ -7542,6 +7590,22 @@ impl EngineInner {
                     }
                 }
                 Ok(QueryResult::command("DROP SUBSCRIPTION"))
+            }
+            DropObjectType::EventTrigger => {
+                for name in &drop.names {
+                    let key = name
+                        .parts
+                        .last()
+                        .map(|part| part.value.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !self.event_triggers.remove(&key) && !drop.if_exists {
+                        return Err(DbError::new(
+                            "42704",
+                            format!("event trigger \"{}\" does not exist", name.parts.last().map(|p| p.value.as_str()).unwrap_or_default()),
+                        ));
+                    }
+                }
+                Ok(QueryResult::command("DROP EVENT TRIGGER"))
             }
             DropObjectType::Transform => {
                 let key = match (
@@ -13772,6 +13836,8 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
         | Statement::CreateAggregate(_)
+        | Statement::CreateEventTrigger(_)
+        | Statement::AlterEventTrigger(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13999,6 +14065,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateTransform(_) => "CREATE TRANSFORM",
         Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
+        Statement::AlterEventTrigger(_) => "ALTER EVENT TRIGGER",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14482,6 +14550,8 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
         | Statement::CreateAggregate(_)
+        | Statement::CreateEventTrigger(_)
+        | Statement::AlterEventTrigger(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

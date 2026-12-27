@@ -2905,3 +2905,59 @@ fn aggregate_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn event_trigger_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE EVENT TRIGGER et1 ON ddl_command_start EXECUTE FUNCTION pg_catalog.noop()",
+    );
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("CREATE EVENT TRIGGER")
+    );
+
+    let err = client
+        .simple_query(
+            "CREATE EVENT TRIGGER et1 ON sql_drop EXECUTE FUNCTION pg_catalog.noop()",
+        )
+        .expect_err("duplicate event trigger");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let results = run(&mut client, "ALTER EVENT TRIGGER et1 DISABLE");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("ALTER EVENT TRIGGER")
+    );
+
+    let results = run(&mut client, "ALTER EVENT TRIGGER et1 RENAME TO et2");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("ALTER EVENT TRIGGER")
+    );
+
+    let results = run(&mut client, "DROP EVENT TRIGGER et2");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP EVENT TRIGGER")
+    );
+
+    let err = client
+        .simple_query("DROP EVENT TRIGGER et2")
+        .expect_err("missing event trigger");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP EVENT TRIGGER IF EXISTS et2");
+    assert_eq!(
+        results[0].command_tag.as_deref(),
+        Some("DROP EVENT TRIGGER")
+    );
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
