@@ -24,7 +24,14 @@ fn pg_catalog_stubs_return_null() {
         assert_eq!(result, Datum::Null, "{name}");
     }
     assert_eq!(registry.call("pg_get_serial_sequence", &[Datum::Text("t".into()), Datum::Text("c".into())]).unwrap(), Datum::Null);
-    assert_eq!(registry.call("pg_get_userbyid", &[Datum::Oid(1)]).unwrap(), Datum::Null);
+    assert_eq!(
+        registry.call("pg_get_userbyid", &[Datum::Oid(1)]).unwrap(),
+        Datum::Text("postgres".to_owned())
+    );
+    assert_eq!(
+        registry.call("pg_get_userbyid", &[Datum::Oid(0)]).unwrap(),
+        Datum::Text("unknown".to_owned())
+    );
     assert_eq!(registry.call("pg_get_replica_identity_index", &[Datum::Oid(1)]).unwrap(), Datum::Null);
     assert_eq!(registry.call("pg_get_replica_identity", &[Datum::Oid(1)]).unwrap(), Datum::Null);
     let _ = OID_OID;
