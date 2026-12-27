@@ -47,7 +47,7 @@ use rusty_types::TypeIo;
 
 use crate::auth;
 use crate::dispatch::{self, QueryResult};
-use crate::engine::{Engine, TxnContext};
+use crate::engine::{Engine, TxnContext, set_catalog_introspect_dir};
 use crate::error::{DbError, sqlstate};
 use crate::guc::{GucError, GucMap, GucSource};
 use crate::server::ServerState;
@@ -1751,6 +1751,7 @@ impl Session {
     // -- shared ------------------------------------------------------------
 
     fn execute_statement(&mut self, statement: &Statement, params: &[Datum]) -> Result<QueryResult, DbError> {
+        set_catalog_introspect_dir(self.engine.as_deref().map(Engine::data_dir));
         self.state.params = params.to_vec();
         if self.state.failed() && !dispatch::is_transaction_end(statement) {
             return Err(DbError::new(

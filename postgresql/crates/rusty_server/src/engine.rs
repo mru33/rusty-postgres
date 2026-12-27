@@ -298,6 +298,7 @@ impl Engine {
         transactions: Arc<SharedTransactions>,
         stats: StatsHandle,
     ) -> Result<EngineInner, DbError> {
+        set_catalog_introspect_dir(Some(&data_dir));
         for directory in ["base", "global", "pg_wal", "pg_xact"] {
             let path = data_dir.join(directory);
             fs::create_dir_all(&path).map_err(|error| io_error(&path, &error))?;
@@ -3220,7 +3221,7 @@ impl EngineInner {
                 }
             }
         }
-        install_catalog_introspect(data);
+        install_catalog_introspect(&self.data_dir, data);
     }
 
     /// Inserts one row into a system catalog.
@@ -13849,21 +13850,40 @@ fn builtin_type_oid(words: &[String]) -> Option<u32> {
     }
 }
 
-static CATALOG_INTROSPECT_DATA: Mutex<Option<Arc<CatalogIntrospectData>>> = Mutex::new(None);
+// DDL definition snapshots backing the `pg_get_*` builtins, keyed by cluster
+// data directory. Each thread that evaluates functions (the engine loop and
+// each session) names the cluster it belongs to, so concurrently running
+// servers never observe another cluster's definitions.
+static CATALOG_INTROSPECT_SNAPSHOTS: Mutex<BTreeMap<PathBuf, Arc<CatalogIntrospectData>>> =
+    Mutex::new(BTreeMap::new());
 
-fn catalog_introspect_provider() -> Option<Arc<CatalogIntrospectData>> {
-    CATALOG_INTROSPECT_DATA
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+thread_local! {
+    static CATALOG_INTROSPECT_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-fn install_catalog_introspect(data: CatalogIntrospectData) {
-    let mut slot = CATALOG_INTROSPECT_DATA
+/// Binds the calling thread to the cluster whose definitions `pg_get_*`
+/// builtins should report.
+pub(crate) fn set_catalog_introspect_dir(dir: Option<&Path>) {
+    CATALOG_INTROSPECT_DIR.with(|key| {
+        *key.borrow_mut() = dir.map(Path::to_path_buf);
+    });
+}
+
+fn catalog_introspect_provider() -> Option<Arc<CatalogIntrospectData>> {
+    let key = CATALOG_INTROSPECT_DIR.with(|key| key.borrow().clone())?;
+    CATALOG_INTROSPECT_SNAPSHOTS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *slot = Some(Arc::new(data));
-    drop(slot);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+fn install_catalog_introspect(data_dir: &Path, data: CatalogIntrospectData) {
+    CATALOG_INTROSPECT_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(data_dir.to_path_buf(), Arc::new(data));
     set_catalog_introspect_provider(Some(catalog_introspect_provider));
 }
 
