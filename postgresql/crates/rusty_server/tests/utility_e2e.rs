@@ -2751,6 +2751,58 @@ fn collation_commands_return_command_tags() {
 }
 
 #[test]
+fn transform_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE TRANSFORM FOR int LANGUAGE plpython3u \
+         (FROM SQL WITH FUNCTION int_recv, TO SQL WITH FUNCTION int_send)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TRANSFORM"));
+
+    let results = run(
+        &mut client,
+        "CREATE TRANSFORM FOR text LANGUAGE plpython3u (FROM SQL WITH FUNCTION text_recv)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE TRANSFORM"));
+
+    let err = client
+        .simple_query(
+            "CREATE TRANSFORM FOR int LANGUAGE plpython3u (TO SQL WITH FUNCTION int_send)",
+        )
+        .expect_err("duplicate transform");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let err = client
+        .simple_query(
+            "CREATE TRANSFORM FOR nosuchtype LANGUAGE plpython3u (FROM SQL WITH FUNCTION f)",
+        )
+        .expect_err("unknown type");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP TRANSFORM FOR int LANGUAGE plpython3u");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TRANSFORM"));
+
+    let err = client
+        .simple_query("DROP TRANSFORM FOR int LANGUAGE plpython3u")
+        .expect_err("missing transform");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP TRANSFORM IF EXISTS FOR int LANGUAGE plpython3u");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TRANSFORM"));
+
+    let results = run(&mut client, "DROP TRANSFORM FOR text LANGUAGE plpython3u");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP TRANSFORM"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
+
+#[test]
 fn vacuum_and_analyze_commands_and_options() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);

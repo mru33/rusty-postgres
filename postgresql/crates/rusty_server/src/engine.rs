@@ -75,7 +75,7 @@ use rusty_sql::ast::{
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
-    CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
+    CreateTransformStmt, CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
     ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
     InsertSource, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
@@ -281,6 +281,9 @@ struct EngineInner {
     relations_path: PathBuf,
     ddl_path: PathBuf,
     ddl: DdlState,
+    /// `(type, language)` pairs accepted by `CREATE TRANSFORM`, kept in
+    /// memory because there is no `pg_transform` catalog.
+    transforms: BTreeSet<(String, String)>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -489,6 +492,7 @@ impl Engine {
             relations_path,
             ddl_path,
             ddl,
+            transforms: BTreeSet::new(),
             _wal: wal,
             _buffers: buffers,
         };
@@ -897,6 +901,12 @@ fn describe_statement(
         }
         _ => Ok(None),
     }
+}
+
+/// The key identifying a transform: the joined type words and the language
+/// name, as PostgreSQL stores them in `pg_transform`.
+fn transform_key(type_name: &TypeName, language: &str) -> (String, String) {
+    (type_name.words.join(" "), language.to_owned())
 }
 
 /// The table access methods the server knows.
@@ -2361,6 +2371,7 @@ impl EngineInner {
                 self.alter_tablespace(alter, snapshot, xid, command_id)
             }
             Statement::CreateCast(create) => self.create_cast(create),
+            Statement::CreateTransform(create) => self.create_transform(create),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7099,6 +7110,27 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE CAST"))
     }
 
+    /// Handles `CREATE TRANSFORM FOR type LANGUAGE lang (...)`.
+    ///
+    /// The type must resolve the way column types do. The transform functions
+    /// are not recorded in a catalog, so the engine tracks the accepted
+    /// `(type, language)` pairs to reject duplicates the way PostgreSQL does.
+    fn create_transform(&mut self, create: &CreateTransformStmt) -> Result<QueryResult, DbError> {
+        self.resolve_declared_type(&create.type_name.words)?;
+        let key = transform_key(&create.type_name, &create.language.value);
+        if !create.or_replace && self.transforms.contains(&key) {
+            return Err(DbError::new(
+                "42710",
+                format!(
+                    "transform for type \"{}\" and language \"{}\" already exists",
+                    key.0, key.1
+                ),
+            ));
+        }
+        self.transforms.insert(key);
+        Ok(QueryResult::command("CREATE TRANSFORM"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drop_statement(
         &mut self,
@@ -7401,6 +7433,27 @@ impl EngineInner {
                     }
                 }
                 Ok(QueryResult::command("DROP SUBSCRIPTION"))
+            }
+            DropObjectType::Transform => {
+                let key = match (
+                    drop.transform_type.as_ref(),
+                    drop.transform_language.as_ref(),
+                ) {
+                    (Some(type_name), Some(language)) => {
+                        transform_key(type_name, &language.value)
+                    }
+                    _ => (String::new(), String::new()),
+                };
+                if !self.transforms.remove(&key) && !drop.if_exists {
+                    return Err(DbError::new(
+                        "42704",
+                        format!(
+                            "transform for type \"{}\" and language \"{}\" does not exist",
+                            key.0, key.1
+                        ),
+                    ));
+                }
+                Ok(QueryResult::command("DROP TRANSFORM"))
             }
             other => Ok(QueryResult::command(match other {
                 DropObjectType::Aggregate => "DROP AGGREGATE",
@@ -13537,6 +13590,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
+        | Statement::CreateTransform(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13747,6 +13801,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateTablespace(_) => "CREATE TABLESPACE",
         Statement::AlterTablespace(_) => "ALTER TABLESPACE",
         Statement::CreateCast(_) => "CREATE CAST",
+        Statement::CreateTransform(_) => "CREATE TRANSFORM",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
