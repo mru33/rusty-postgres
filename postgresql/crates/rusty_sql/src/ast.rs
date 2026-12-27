@@ -216,6 +216,8 @@ pub enum Statement {
     CreateAccessMethod(CreateAccessMethodStmt),
     /// A `CREATE COLLATION`.
     CreateCollation(CreateCollationStmt),
+    /// An `ALTER COLLATION`.
+    AlterCollation(AlterCollationStmt),
     /// A `CREATE CONVERSION`.
     CreateConversion(CreateConversionStmt),
     /// A `CREATE LANGUAGE`.
@@ -330,6 +332,7 @@ impl Statement {
             Self::AlterUserMapping(stmt) => stmt.span,
             Self::CreateAccessMethod(stmt) => stmt.span,
             Self::CreateCollation(stmt) => stmt.span,
+            Self::AlterCollation(stmt) => stmt.span,
             Self::CreateConversion(stmt) => stmt.span,
             Self::CreateLanguage(stmt) => stmt.span,
             Self::CreateTransform(stmt) => stmt.span,
@@ -2878,6 +2881,28 @@ pub struct CreateCollationStmt {
     pub options: Vec<RawOption>,
     /// Source span.
     pub span: Span,
+}
+
+/// An `ALTER COLLATION` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterCollationStmt {
+    /// Collation name.
+    pub name: ObjectName,
+    /// The requested change.
+    pub action: AlterCollationAction,
+    /// Source span.
+    pub span: Span,
+}
+
+/// One action of an [`AlterCollationStmt`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterCollationAction {
+    /// `RENAME TO name`
+    RenameTo(Ident),
+    /// `OWNER TO role`
+    OwnerTo(Ident),
+    /// `SET SCHEMA name`
+    SetSchema(Ident),
 }
 
 /// A `CREATE CONVERSION` statement.

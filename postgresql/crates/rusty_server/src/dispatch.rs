@@ -94,6 +94,8 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateTablespace(_) => Ok(QueryResult::command("CREATE TABLESPACE")),
         Statement::AlterTablespace(_) => Ok(QueryResult::command("ALTER TABLESPACE")),
         Statement::CreateCast(_) => Ok(QueryResult::command("CREATE CAST")),
+        Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
+        Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
             if matches!(drop.object_type, rusty_sql::ast::DropObjectType::Tablespace) =>
         {
@@ -124,7 +126,9 @@ pub fn describe(
         | Statement::Empty(_)
         | Statement::CreateTablespace(_)
         | Statement::AlterTablespace(_)
-        | Statement::CreateCast(_) => Ok(None),
+        | Statement::CreateCast(_)
+        | Statement::CreateCollation(_)
+        | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
     }
 }

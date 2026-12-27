@@ -2288,6 +2288,8 @@ impl EngineInner {
             Statement::SecurityLabel(label) => self.security_label(label, snapshot),
             Statement::CreateStatistics(_) => Ok(QueryResult::command("CREATE STATISTICS")),
             Statement::AlterStatistics(_) => Ok(QueryResult::command("ALTER STATISTICS")),
+            Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
+            Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
@@ -13557,7 +13559,9 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateSubscription(_)
         | Statement::AlterSubscription(_)
         | Statement::CreateStatistics(_)
-        | Statement::AlterStatistics(_) => true,
+        | Statement::AlterStatistics(_)
+        | Statement::CreateCollation(_)
+        | Statement::AlterCollation(_) => true,
         Statement::Drop(_) => true,
         Statement::Do(_) => true,
         Statement::Utility(utility)
@@ -13746,6 +13750,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreatePolicy(_) => "CREATE POLICY",
         Statement::CreateStatistics(_) => "CREATE STATISTICS",
         Statement::AlterStatistics(_) => "ALTER STATISTICS",
+        Statement::CreateCollation(_) => "CREATE COLLATION",
+        Statement::AlterCollation(_) => "ALTER COLLATION",
         Statement::Drop(_) => "DROP",
         Statement::AlterTable(_) => "ALTER TABLE",
         Statement::AlterSchema(_) => "ALTER SCHEMA",
