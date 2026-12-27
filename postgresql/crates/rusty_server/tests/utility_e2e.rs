@@ -2996,3 +2996,23 @@ fn operator_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn conversion_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE CONVERSION myconv FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE CONVERSION"));
+
+    let results = run(&mut client, "DROP CONVERSION myconv");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP CONVERSION"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
