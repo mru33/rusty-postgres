@@ -2524,6 +2524,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateAggregate(_)
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
+        | Statement::CreateOperator(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
