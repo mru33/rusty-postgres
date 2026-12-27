@@ -284,6 +284,9 @@ struct EngineInner {
     /// `(type, language)` pairs accepted by `CREATE TRANSFORM`, kept in
     /// memory because there is no `pg_transform` catalog.
     transforms: BTreeSet<(String, String)>,
+    /// Operator names accepted by `CREATE OPERATOR`, kept in memory because
+    /// there is no operator catalog.
+    operators: BTreeSet<String>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -493,6 +496,7 @@ impl Engine {
             ddl_path,
             ddl,
             transforms: BTreeSet::new(),
+            operators: BTreeSet::new(),
             _wal: wal,
             _buffers: buffers,
         };
@@ -2375,6 +2379,7 @@ impl EngineInner {
             }
             Statement::CreateCast(create) => self.create_cast(create),
             Statement::CreateTransform(create) => self.create_transform(create),
+            Statement::CreateOperator(create) => self.create_operator(create),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7134,6 +7139,46 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE TRANSFORM"))
     }
 
+    /// Handles `CREATE OPERATOR name (...)`.
+    fn create_operator(
+        &mut self,
+        create: &rusty_sql::ast::CreateOperatorStmt,
+    ) -> Result<QueryResult, DbError> {
+        let mut left: Option<String> = None;
+        let mut right: Option<String> = None;
+        for opt in &create.options {
+            match opt.name.to_ascii_uppercase().as_str() {
+                "LEFTARG" => {
+                    if let Some(value) = &opt.value {
+                        self.resolve_declared_type(&type_words(value))?;
+                        left = Some(value.clone());
+                    }
+                }
+                "RIGHTARG" => {
+                    if let Some(value) = &opt.value {
+                        self.resolve_declared_type(&type_words(value))?;
+                        right = Some(value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let key = format!(
+            "{}({},{})",
+            create.name,
+            left.unwrap_or_default().to_ascii_lowercase(),
+            right.unwrap_or_default().to_ascii_lowercase()
+        );
+        if self.operators.contains(&key) {
+            return Err(DbError::new(
+                "42710",
+                format!("operator {} already exists", create.name),
+            ));
+        }
+        self.operators.insert(key);
+        Ok(QueryResult::command("CREATE OPERATOR"))
+    }
+
     /// Registers an aggregate in `pg_proc` with `prokind = 'a'`.
     ///
     /// The state type (`STYPE`) becomes the declared return type; the state
@@ -7542,6 +7587,55 @@ impl EngineInner {
                     }
                 }
                 Ok(QueryResult::command("DROP SUBSCRIPTION"))
+            }
+            DropObjectType::Operator => {
+                for (position, name) in drop.names.iter().enumerate() {
+                    let raw = name
+                        .parts
+                        .iter()
+                        .map(|p| p.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let sig = drop
+                        .signatures
+                        .get(position)
+                        .map(|s| s.as_slice())
+                        .unwrap_or(&[]);
+                    let left = sig
+                        .first()
+                        .map(|t| t.words.join(" ").to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let right = sig
+                        .get(1)
+                        .map(|t| t.words.join(" ").to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let key = format!("{raw}({left},{right})");
+                    // Also try matching any stored operator with this name when
+                    // a signature was not supplied.
+                    let removed = if sig.is_empty() {
+                        let prefix = format!("{raw}(");
+                        let matches: Vec<String> = self
+                            .operators
+                            .iter()
+                            .filter(|k| k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        if let Some(found) = matches.first() {
+                            self.operators.remove(found)
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.operators.remove(&key)
+                    };
+                    if !removed && !drop.if_exists {
+                        return Err(DbError::new(
+                            "42704",
+                            format!("operator {raw} does not exist"),
+                        ));
+                    }
+                }
+                Ok(QueryResult::command("DROP OPERATOR"))
             }
             DropObjectType::Transform => {
                 let key = match (
@@ -13772,6 +13866,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
         | Statement::CreateAggregate(_)
+        | Statement::CreateOperator(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -13999,6 +14094,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateTransform(_) => "CREATE TRANSFORM",
         Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::CreateOperator(_) => "CREATE OPERATOR",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14482,6 +14578,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::AlterTablespace(_)
         | Statement::CreateCast(_)
         | Statement::CreateAggregate(_)
+        | Statement::CreateOperator(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

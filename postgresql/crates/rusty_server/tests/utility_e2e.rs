@@ -2905,3 +2905,38 @@ fn aggregate_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn operator_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE OPERATOR +++ (LEFTARG = integer, RIGHTARG = integer, PROCEDURE = int4pl)",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE OPERATOR"));
+
+    let err = client
+        .simple_query(
+            "CREATE OPERATOR +++ (LEFTARG = integer, RIGHTARG = integer, PROCEDURE = int4pl)",
+        )
+        .expect_err("duplicate operator");
+    assert_eq!(err.sqlstate(), Some("42710"));
+
+    let results = run(&mut client, "DROP OPERATOR +++ (integer, integer)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP OPERATOR"));
+
+    let err = client
+        .simple_query("DROP OPERATOR +++ (integer, integer)")
+        .expect_err("missing operator");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP OPERATOR IF EXISTS +++ (integer, integer)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP OPERATOR"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

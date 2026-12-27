@@ -96,6 +96,7 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateCast(_) => Ok(QueryResult::command("CREATE CAST")),
         Statement::CreateTransform(_) => Ok(QueryResult::command("CREATE TRANSFORM")),
         Statement::CreateAggregate(_) => Ok(QueryResult::command("CREATE AGGREGATE")),
+        Statement::CreateOperator(_) => Ok(QueryResult::command("CREATE OPERATOR")),
         Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
         Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
         Statement::Drop(drop)
@@ -131,6 +132,7 @@ pub fn describe(
         | Statement::CreateCast(_)
         | Statement::CreateTransform(_)
         | Statement::CreateAggregate(_)
+        | Statement::CreateOperator(_)
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => Ok(None),
         other => Err(DbError::feature_not_supported(statement_kind(other))),
@@ -422,6 +424,7 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateCast(_) => "CREATE CAST",
         Statement::CreateTransform(_) => "CREATE TRANSFORM",
         Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::CreateOperator(_) => "CREATE OPERATOR",
         Statement::Grant(_) => "GRANT",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::Drop(_) => "DROP",
