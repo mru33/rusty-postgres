@@ -2386,6 +2386,7 @@ impl EngineInner {
             Statement::CreateEventTrigger(create) => self.create_event_trigger(create),
             Statement::AlterEventTrigger(alter) => self.alter_event_trigger(alter),
             Statement::CreateOperator(create) => self.create_operator(create),
+            Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -13933,6 +13934,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
+        | Statement::CreateAccessMethod(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -14163,6 +14165,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateEventTrigger(_) => "CREATE EVENT TRIGGER",
         Statement::AlterEventTrigger(_) => "ALTER EVENT TRIGGER",
         Statement::CreateOperator(_) => "CREATE OPERATOR",
+        Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14649,6 +14652,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateEventTrigger(_)
         | Statement::AlterEventTrigger(_)
         | Statement::CreateOperator(_)
+        | Statement::CreateAccessMethod(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)
