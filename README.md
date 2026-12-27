@@ -82,15 +82,23 @@ The admin UI is split between `pgadmin/crates/pgadmin_server` (Rust API) and `pg
 with signals). The roadmap and open work live in `tmp/TODO.md`; architecture decisions are recorded in
 `postgresql/docs/adr/`.
 
-## Parity snapshot
+## Parity status
 
-Measured by repository tests and server statement wiring (not full PostgreSQL behavioral parity):
+`scripts/parity.sh` reports a **static parity snapshot** against the PostgreSQL 18.x reference scope. It measures server statement-surface wiring and test-backed command coverage; it is not a differential proof of behavioral equivalence.
 
-| Metric | Value |
-| --- | ---: |
-| AST statement variants (`rusty_sql::ast::Statement`) | 90 |
-| Statement variants mentioned in server dispatch/engine | 74 |
-| `rusty_server` end-to-end tests (`#[test]` in `crates/rusty_server/tests`) | 149 |
-| `utility_e2e` passing tests | 69 |
+Current measured result (2026-12-28): **76 / 90 statement variants wired** in server dispatch/engine/session, **149** `rusty_server` e2e tests, **69** `utility_e2e` tests.
+
+| Area | Measured | PostgreSQL 18 reference | Notes |
+| --- | ---: | ---: | --- |
+| AST statement variants (`rusty_sql::ast::Statement`) | 90 | n/a | Parser/AST surface in this codebase |
+| Statement variants wired in server (dispatch/engine/session) | 76 | 90 AST variants tracked | Name/dispatch wiring, not full semantics |
+| `rusty_server` end-to-end tests | 149 | reference behavior target | Differential/behavior checks where covered |
+| `utility_e2e` command-surface tests | 69 | reference command tags/SQLSTATEs | Command-tag and basic DDL/DML parity |
 
 Recent parity additions: `CREATE/ALTER/DROP EVENT TRIGGER`, `CREATE/DROP OPERATOR`, `CREATE/DROP AGGREGATE`, `CREATE/DROP TRANSFORM`, `CREATE CONVERSION`, `CREATE/DROP ACCESS METHOD` command handling.
+
+### What this means
+
+- **High surface movement, not proof of PostgreSQL equivalence.** A wired statement or passing e2e test means the covered path matches the expected PostgreSQL behavior for that case.
+- **Direct PostgreSQL comparison is test-driven.** Compatibility is validated by e2e tests against PostgreSQL-shaped behavior (command tags, SQLSTATEs, result shape); a live-reference differential corpus can be added to `scripts/parity.sh` when a reference PostgreSQL is available.
+- **Known gaps:** full SQLSTATE/behavior parity, catalog completeness, planner/executor semantics, wire-protocol edge cases, and pg_dump/psql coverage are incomplete.
