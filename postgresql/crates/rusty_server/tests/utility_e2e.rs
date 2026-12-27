@@ -2666,3 +2666,45 @@ fn statistics_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn create_and_drop_cast_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(
+        &mut client,
+        "CREATE CAST (int AS text) WITH FUNCTION int4out(int) AS ASSIGNMENT",
+    );
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE CAST"));
+
+    let results = run(&mut client, "CREATE CAST (text AS int) WITHOUT FUNCTION");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE CAST"));
+
+    let results = run(&mut client, "CREATE CAST (int AS bigint) WITH INOUT AS IMPLICIT");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE CAST"));
+
+    let err = client
+        .simple_query("CREATE CAST (nosuchtype AS text) WITHOUT FUNCTION")
+        .expect_err("unknown source type");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let err = client
+        .simple_query("CREATE CAST (int AS nosuchtype) WITHOUT FUNCTION")
+        .expect_err("unknown target type");
+    assert_eq!(err.sqlstate(), Some("42704"));
+
+    let results = run(&mut client, "DROP CAST (int AS text)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP CAST"));
+
+    let results = run(&mut client, "DROP CAST IF EXISTS (text AS int) CASCADE");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP CAST"));
+
+    let results = run(&mut client, "DROP CAST IF EXISTS (int AS bigint) RESTRICT");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP CAST"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
