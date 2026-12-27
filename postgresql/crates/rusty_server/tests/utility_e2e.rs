@@ -673,7 +673,7 @@ fn create_and_drop_index_round_trip() {
     assert_eq!(results[0].command_tag.as_deref(), Some("CREATE INDEX"));
 
     let err = client.simple_query("CREATE INDEX t_id_idx ON t (id)").expect_err("dup");
-    assert_eq!(err.sqlstate(), Some("42710"));
+    assert_eq!(err.sqlstate(), Some("42P07"));
 
     let err = client.simple_query("CREATE INDEX x ON missing (id)").expect_err("missing table");
     assert_eq!(err.sqlstate(), Some("42P01"));

@@ -4626,8 +4626,8 @@ impl EngineInner {
                 return Ok(QueryResult::command("CREATE INDEX"));
             }
             return Err(DbError::new(
-                "42710",
-                format!("index \"{name}\" already exists"),
+                "42P07",
+                format!("relation \"{name}\" already exists"),
             ));
         }
         if self.catalog.relation_in(namespace, &name).is_ok() {
