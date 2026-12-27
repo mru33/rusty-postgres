@@ -2749,3 +2749,63 @@ fn collation_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn vacuum_and_analyze_commands_and_options() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    run(&mut client, "CREATE TABLE vac_t (id int, name text)");
+    run(&mut client, "INSERT INTO vac_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    run(&mut client, "UPDATE vac_t SET name = 'bb' WHERE id = 2");
+    run(&mut client, "DELETE FROM vac_t WHERE id = 3");
+
+    // VACUUM [table]
+    let results = run(&mut client, "VACUUM vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+
+    // VACUUM FULL (accepted/minimal)
+    let results = run(&mut client, "VACUUM FULL vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+
+    // ANALYZE [table]
+    let results = run(&mut client, "ANALYZE vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ANALYZE"));
+
+    // VACUUM ANALYZE [table]
+    let results = run(&mut client, "VACUUM ANALYZE vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+
+    // VACUUM (VERBOSE, ANALYZE) table(col) style options parsed minimally
+    let results = run(&mut client, "VACUUM (VERBOSE, ANALYZE) vac_t(id)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+
+    // ANALYZE with parenthesized options and column list
+    let results = run(&mut client, "ANALYZE (VERBOSE) vac_t(name)");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ANALYZE"));
+
+    // Common options should not crash / minimal handling
+    let results = run(&mut client, "VACUUM (FULL FALSE, FREEZE, VERBOSE FALSE, ANALYZE TRUE, SKIP_LOCKED, TRUNCATE FALSE, PARALLEL 0) vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+    let results = run(&mut client, "ANALYZE (VERBOSE FALSE, SKIP_LOCKED) vac_t");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ANALYZE"));
+
+    // Whole-database forms
+    let results = run(&mut client, "VACUUM");
+    assert_eq!(results[0].command_tag.as_deref(), Some("VACUUM"));
+    let results = run(&mut client, "ANALYZE");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ANALYZE"));
+
+    // Table remains usable after maintenance commands
+    let results = run(&mut client, "SELECT id, name FROM vac_t ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 0, 1).as_deref(), Some("a"));
+    assert_eq!(text(&results[0], 1, 0).as_deref(), Some("2"));
+    assert_eq!(text(&results[0], 1, 1).as_deref(), Some("bb"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}

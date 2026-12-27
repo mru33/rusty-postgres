@@ -5217,6 +5217,9 @@ impl EngineInner {
                     table
                         .vacuum_mvcc(oldest_xmin, &self.clog)
                         .map_err(columnar_error)?;
+                    if vacuum.analyze {
+                        table.analyze().map_err(columnar_error)?;
+                    }
                 }
             }
         }
