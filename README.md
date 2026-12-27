@@ -81,3 +81,16 @@ production-ready.
 The admin UI is split between `pgadmin/crates/pgadmin_server` (Rust API) and `pgadmin/ui` (Angular
 with signals). The roadmap and open work live in `tmp/TODO.md`; architecture decisions are recorded in
 `postgresql/docs/adr/`.
+
+## Parity snapshot
+
+Measured by repository tests and server statement wiring (not full PostgreSQL behavioral parity):
+
+| Metric | Value |
+| --- | ---: |
+| AST statement variants (`rusty_sql::ast::Statement`) | 90 |
+| Statement variants mentioned in server dispatch/engine | 74 |
+| `rusty_server` end-to-end tests (`#[test]` in `crates/rusty_server/tests`) | 149 |
+| `utility_e2e` passing tests | 69 |
+
+Recent parity additions: `CREATE/ALTER/DROP EVENT TRIGGER`, `CREATE/DROP OPERATOR`, `CREATE/DROP AGGREGATE`, `CREATE/DROP TRANSFORM`, `CREATE CONVERSION`, `CREATE/DROP ACCESS METHOD` command handling.
