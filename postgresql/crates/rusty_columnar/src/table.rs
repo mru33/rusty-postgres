@@ -738,6 +738,21 @@ impl RowStore {
         }
     }
 
+    /// Removes the deletion/update marker from a row-store version.
+    fn clear_xmax(&mut self, index: u32) -> bool {
+        match self.rows.get_mut(index as usize) {
+            Some(Some(stored)) if stored.version.xmax.is_valid() => {
+                stored.version.xmax = TransactionId::INVALID;
+                // The single `cid` field was overwritten by the undone delete or
+                // update; reset it to the first command so the row is visible to
+                // the current transaction.
+                stored.version.cid = CommandId::FIRST;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn versions(&self) -> impl Iterator<Item = (u32, StableRowId, &RowVersion)> {
         self.rows.iter().enumerate().filter_map(|(index, stored)| {
             stored
@@ -2142,6 +2157,99 @@ impl ColumnarTable {
             }
         }
         Ok(updates.len())
+    }
+
+    /// Hides row versions inserted after a savepoint.
+    ///
+    /// Row-store versions and part delete vectors are marked with
+    /// [`TransactionId::FROZEN`], which [`scan_mvcc`](Self::scan_mvcc) never
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableError::NotFound`] when a row id does not exist.
+    pub fn undo_insert(&mut self, ids: &[RowId]) -> Result<usize, TableError> {
+        let mut changed = 0;
+        let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            if id.is_row_store() {
+                if self
+                    .row_store
+                    .mark_deleted(id.row, TransactionId::FROZEN, CommandId::MAX)
+                {
+                    changed += 1;
+                }
+            } else {
+                per_part.entry(id.part).or_default().push(id.row);
+            }
+        }
+        for (part_id, rows) in per_part {
+            let index = self
+                .parts
+                .iter()
+                .position(|part| part.id() == part_id)
+                .ok_or_else(|| TableError::NotFound(format!("part {part_id}")))?;
+            let part = &mut self.parts[index];
+            let total = part.row_count() as usize;
+            for row in rows {
+                let row = row as usize;
+                if row >= total {
+                    return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
+                }
+                if part
+                    .footer_mut()
+                    .delete_vector
+                    .mark(row, TransactionId::FROZEN.as_u32())
+                {
+                    changed += 1;
+                }
+            }
+            part.rewrite_footer()?;
+        }
+        Ok(changed)
+    }
+
+    /// Clears deletion/update markers set after a savepoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableError::NotFound`] when a row id does not exist.
+    pub fn undo_delete(&mut self, ids: &[RowId]) -> Result<usize, TableError> {
+        let mut changed = 0;
+        let mut per_part: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            if id.is_row_store() {
+                if self.row_store.clear_xmax(id.row) {
+                    changed += 1;
+                }
+            } else {
+                per_part.entry(id.part).or_default().push(id.row);
+            }
+        }
+        for (part_id, rows) in per_part {
+            let index = self
+                .parts
+                .iter()
+                .position(|part| part.id() == part_id)
+                .ok_or_else(|| TableError::NotFound(format!("part {part_id}")))?;
+            let part = &mut self.parts[index];
+            let total = part.row_count() as usize;
+            let mut part_changed = false;
+            for row in rows {
+                let row = row as usize;
+                if row >= total {
+                    return Err(TableError::NotFound(format!("row {row} in part {part_id}")));
+                }
+                if part.footer_mut().delete_vector.remove(row) {
+                    changed += 1;
+                    part_changed = true;
+                }
+            }
+            if part_changed {
+                part.rewrite_footer()?;
+            }
+        }
+        Ok(changed)
     }
 }
 

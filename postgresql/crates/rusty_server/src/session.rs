@@ -2634,7 +2634,7 @@ impl Session {
             TransactionKind::Rollback => self.end_transaction(engine, false),
             TransactionKind::Savepoint => self.create_savepoint(transaction),
             TransactionKind::Release => self.release_savepoint(transaction),
-            TransactionKind::RollbackTo => self.rollback_to_savepoint(transaction),
+            TransactionKind::RollbackTo => self.rollback_to_savepoint(engine, transaction),
         }
     }
 
@@ -2739,6 +2739,7 @@ impl Session {
 
     fn rollback_to_savepoint(
         &mut self,
+        engine: &Engine,
         transaction: &rusty_sql::ast::TransactionStmt,
     ) -> Result<QueryResult, DbError> {
         use rusty_pgwire::TransactionStatus;
@@ -2755,6 +2756,7 @@ impl Session {
                 )
             })?;
         let target = self.txn.savepoints.rollback_to(&name)?;
+        engine.rollback_to_savepoint(&mut self.txn, target.command_id())?;
         self.txn.command_id = target.command_id();
         if let Some(snapshot) = target.snapshot() {
             self.txn.snapshot = Some(snapshot.clone());

@@ -206,6 +206,73 @@ impl TxnContext {
     }
 }
 
+/// One reversible row-level change, recorded so `ROLLBACK TO SAVEPOINT` can
+/// undo the statements executed after the savepoint.
+#[derive(Debug, Clone)]
+enum UndoEntry {
+    /// A row was inserted at `tid`.
+    Insert { oid: u32, tid: u64 },
+    /// A row at `old_tid` was updated into `new_tid`.
+    Update {
+        oid: u32,
+        old_tid: u64,
+        new_tid: u64,
+    },
+    /// A row at `tid` was deleted.
+    Delete { oid: u32, tid: u64 },
+}
+
+/// Row-level undo history keyed by `(xid, command_id)`.
+#[derive(Debug, Default)]
+struct UndoLog {
+    entries: BTreeMap<(u32, u32), Vec<UndoEntry>>,
+}
+
+impl UndoLog {
+    /// Appends one entry for a statement.
+    fn record(&mut self, xid: u32, command_id: u32, entry: UndoEntry) {
+        self.entries
+            .entry((xid, command_id))
+            .or_default()
+            .push(entry);
+    }
+
+    /// Removes and returns, in reverse chronological order, every entry of
+    /// `xid` from commands newer than `command_id`.
+    fn take_after(&mut self, xid: u32, command_id: u32) -> Vec<UndoEntry> {
+        let keys: Vec<(u32, u32)> = self
+            .entries
+            .keys()
+            .filter(|(entry_xid, entry_command)| {
+                *entry_xid == xid && *entry_command > command_id
+            })
+            .copied()
+            .collect();
+        let mut entries = Vec::new();
+        for key in keys.into_iter().rev() {
+            if let Some(mut command_entries) = self.entries.remove(&key) {
+                command_entries.reverse();
+                entries.extend(command_entries);
+            }
+        }
+        entries
+    }
+
+    /// Drops every entry belonging to `xid`.
+    fn clear_xid(&mut self, xid: u32) {
+        self.entries.retain(|(entry_xid, _), _| *entry_xid != xid);
+    }
+}
+
+/// A relation created by an uncommitted transaction.
+#[derive(Clone, Copy, Debug)]
+struct PendingRelation {
+    /// Transaction that created the relation.
+    xid: u32,
+    /// Command id of the creating statement.
+    command_id: u32,
+}
+
 /// Per-session sequence state used by `currval` and `lastval`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SequenceSessionState {
@@ -515,6 +582,11 @@ enum Request {
         context: TxnContext,
         reply: SyncSender<(TxnContext, Result<(), DbError>)>,
     },
+    RollbackToSavepoint {
+        context: TxnContext,
+        command_id: u32,
+        reply: SyncSender<(TxnContext, Result<(), DbError>)>,
+    },
     Describe {
         statement: Statement,
         session: SessionContext,
@@ -616,9 +688,13 @@ pub(crate) struct EngineInner {
     /// the table like PostgreSQL's transactional DDL.
     temp_create_xids: BTreeMap<u32, u32>,
     /// Relations created by an uncommitted transaction, keyed by relation OID
-    /// with the creating xid. They are hidden from other transactions until
-    /// that transaction commits.
-    pending_relations: BTreeMap<u32, u32>,
+    /// with the creating transaction and command. They are hidden from other
+    /// transactions until that transaction commits.
+    pending_relations: BTreeMap<u32, PendingRelation>,
+    /// Row-level undo history for savepoint rollbacks.
+    undo: Rc<RefCell<UndoLog>>,
+    /// Whether the statement currently executing should record undo entries.
+    track_undo: bool,
     /// Transaction id of the statement currently executing, used to decide
     /// which pending relations are visible.
     current_xid: TransactionId,
@@ -1002,6 +1078,8 @@ impl Engine {
             temp_on_commit: BTreeMap::new(),
             temp_create_xids: BTreeMap::new(),
             pending_relations: BTreeMap::new(),
+            undo: Rc::new(RefCell::new(UndoLog::default())),
+            track_undo: false,
             current_xid: TransactionId::INVALID,
             session_search_path: initial_search_path,
             sequence_sessions: BTreeMap::new(),
@@ -1100,6 +1178,30 @@ impl Engine {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::Rollback {
             context: context.clone(),
+            reply: reply_tx,
+        })?;
+        let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
+        *context = updated;
+        result
+    }
+
+    /// Undoes changes made after a savepoint.
+    ///
+    /// Runs on the engine thread even while the transaction is in the failed
+    /// state, so `ROLLBACK TO SAVEPOINT` can clear the error and make the
+    /// transaction usable again.
+    pub(crate) fn rollback_to_savepoint(
+        &self,
+        context: &mut TxnContext,
+        command_id: u32,
+    ) -> Result<(), DbError> {
+        if !context.open {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::RollbackToSavepoint {
+            context: context.clone(),
+            command_id,
             reply: reply_tx,
         })?;
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
@@ -1375,6 +1477,22 @@ fn engine_loop(requests: Receiver<Request>) {
                 };
                 context.clear();
                 let _ = reply.send((context, result));
+            }
+            Request::RollbackToSavepoint {
+                context,
+                command_id,
+                reply,
+            } => {
+                let outcome = match inner.as_mut() {
+                    Some(inner) => {
+                        inner.invalidate_plan_cache();
+                        let result = inner.rollback_to_savepoint(&context, command_id);
+                        inner.invalidate_plan_cache();
+                        (context, result)
+                    }
+                    None => (context, Err(engine_gone())),
+                };
+                let _ = reply.send(outcome);
             }
             Request::Describe {
                 statement,
@@ -2046,6 +2164,8 @@ struct HeapStore {
     consumed: BTreeSet<(u32, Tid)>,
     consumed_row_ids: BTreeSet<(u32, RowId)>,
     dirty: BTreeSet<u32>,
+    undo: Rc<RefCell<UndoLog>>,
+    track_undo: bool,
     inserted: u64,
     updated: u64,
     deleted: u64,
@@ -2538,6 +2658,16 @@ impl HeapStore {
             raw_tid = encode_row_id(self.flush_and_locate_columnar(oid, row)?);
         }
         self.index_add(oid, row, raw_tid, xid)?;
+        if self.track_undo && xid.is_normal() {
+            self.undo.borrow_mut().record(
+                xid.as_u32(),
+                command_id.as_u32(),
+                UndoEntry::Insert {
+                    oid: oid.value(),
+                    tid: raw_tid,
+                },
+            );
+        }
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 1, 0, 0);
         self.stats
@@ -2562,17 +2692,28 @@ impl HeapStore {
                     None => self.find_heap_tid_in(oid, old, true)?,
                 };
                 let old_tid = encode_heap_tid(tid);
-                let new_tid = {
+                let (new_tid, old_version) = {
                     let table =
                         ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
                     let TableStorage::Heap(table) = table else {
                         return Err(wrong_storage());
                     };
                     table
-                        .update(tid, xid, command_id, new)
+                        .update_with_history(tid, xid, command_id, new)
                         .map_err(heap_error)?
                 };
                 let new_tid = encode_heap_tid(new_tid);
+                if self.track_undo && xid.is_normal() {
+                    self.undo.borrow_mut().record(
+                        xid.as_u32(),
+                        command_id.as_u32(),
+                        UndoEntry::Update {
+                            oid: oid.value(),
+                            old_tid: encode_heap_tid(old_version),
+                            new_tid,
+                        },
+                    );
+                }
                 self.index_remove(oid, old, old_tid)?;
                 self.index_add(oid, new, new_tid, xid)?;
                 self.dirty.insert(oid.value());
@@ -2605,6 +2746,17 @@ impl HeapStore {
                         .map_err(columnar_error)?;
                 }
                 let new_tid = encode_row_id(self.flush_and_locate_columnar(oid, new)?);
+                if self.track_undo && xid.is_normal() {
+                    self.undo.borrow_mut().record(
+                        xid.as_u32(),
+                        command_id.as_u32(),
+                        UndoEntry::Update {
+                            oid: oid.value(),
+                            old_tid,
+                            new_tid,
+                        },
+                    );
+                }
                 self.index_remove(oid, old, old_tid)?;
                 self.index_add(oid, new, new_tid, xid)?;
                 self.dirty.insert(oid.value());
@@ -2658,6 +2810,16 @@ impl HeapStore {
                 encode_row_id(row_id)
             }
         };
+        if self.track_undo && xid.is_normal() {
+            self.undo.borrow_mut().record(
+                xid.as_u32(),
+                command_id.as_u32(),
+                UndoEntry::Delete {
+                    oid: oid.value(),
+                    tid: raw_tid,
+                },
+            );
+        }
         self.index_remove(oid, row, raw_tid)?;
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 0, 0, 1);
@@ -3577,9 +3739,12 @@ impl EngineInner {
             }
         };
         self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
+        let previous_track_undo = self.track_undo;
+        self.track_undo = context.explicit && !context.savepoints.is_empty();
         if let Err(error) = self.acquire_statement_locks(&statement, &mut context) {
             // A pending lock wait leaves the transaction open so the session
             // can wait and retry the statement; any other error ends it.
+            self.track_undo = previous_track_undo;
             if error.wait.is_none() {
                 self.end_statement(&mut context, implicit, false);
             }
@@ -3610,6 +3775,7 @@ impl EngineInner {
             self.stats.record_deadlock();
         }
 
+        self.track_undo = previous_track_undo;
         self.end_statement(&mut context, implicit, result.is_ok());
         if !cacheable {
             self.invalidate_plan_cache();
@@ -4110,6 +4276,7 @@ impl EngineInner {
             LockOwner::transaction(0, xid.as_u32()),
         );
         write_next_xid(&self.next_xid_path, self.next_xid)?;
+        self.undo.borrow_mut().clear_xid(xid.as_u32());
         context.clear();
         Ok(QueryResult::command("PREPARE TRANSACTION"))
     }
@@ -4150,6 +4317,7 @@ impl EngineInner {
             .locks
             .release_owner(LockOwner::transaction(0, entry.xid));
         self.publish_pending_relations(entry.xid);
+        self.undo.borrow_mut().clear_xid(entry.xid);
         self.temp_create_xids
             .retain(|_, created| *created != entry.xid);
         Ok(QueryResult::command("COMMIT PREPARED"))
@@ -4188,6 +4356,7 @@ impl EngineInner {
             .locks
             .release_owner(LockOwner::transaction(0, entry.xid));
         self.rollback_pending_relations(entry.xid)?;
+        self.undo.borrow_mut().clear_xid(entry.xid);
         Ok(QueryResult::command("ROLLBACK PREPARED"))
     }
 
@@ -4197,7 +4366,7 @@ impl EngineInner {
         let oids: Vec<u32> = self
             .pending_relations
             .iter()
-            .filter(|(_, creating)| **creating == xid)
+            .filter(|(_, creating)| creating.xid == xid)
             .map(|(oid, _)| *oid)
             .collect();
         if oids.is_empty() {
@@ -4215,6 +4384,198 @@ impl EngineInner {
         self.active.remove(&fresh.as_u32());
         self.clog.checkpoint().map_err(mvcc_error)?;
         write_next_xid(&self.next_xid_path, self.next_xid)?;
+        Ok(())
+    }
+
+    /// Drops relations created by `xid` after the savepoint at `command_id`.
+    fn rollback_pending_relations_after(
+        &mut self,
+        xid: u32,
+        command_id: u32,
+    ) -> Result<(), DbError> {
+        let oids: Vec<u32> = self
+            .pending_relations
+            .iter()
+            .filter(|(_, pending)| pending.xid == xid && pending.command_id > command_id)
+            .map(|(oid, _)| *oid)
+            .collect();
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let fresh = self.assign_xid()?;
+        let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
+        for raw in oids {
+            self.pending_relations.remove(&raw);
+            self.drop_relation_oid(Oid::new(raw), &snapshot, fresh, CommandId::MAX)?;
+        }
+        self.clog
+            .set_status(fresh, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.active.remove(&fresh.as_u32());
+        self.clog.checkpoint().map_err(mvcc_error)?;
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        Ok(())
+    }
+
+    /// Undoes row changes and relation creations made after a savepoint.
+    fn rollback_to_savepoint(
+        &mut self,
+        context: &TxnContext,
+        command_id: u32,
+    ) -> Result<(), DbError> {
+        let Some(xid) = context.xid else {
+            return Ok(());
+        };
+        let entries = self
+            .undo
+            .borrow_mut()
+            .take_after(xid.as_u32(), command_id);
+        if !entries.is_empty() {
+            let abort_xid = self.assign_xid()?;
+            let mut affected: BTreeSet<u32> = BTreeSet::new();
+            let mut failure: Option<DbError> = None;
+            for entry in entries {
+                let result = self.undo_row_entry(entry, abort_xid, &mut affected);
+                if let Err(error) = result {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            self.clog
+                .set_status(abort_xid, TransactionStatus::Aborted)
+                .map_err(mvcc_error)?;
+            self.active.remove(&abort_xid.as_u32());
+            self.clog.checkpoint().map_err(mvcc_error)?;
+            write_next_xid(&self.next_xid_path, self.next_xid)?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if !affected.is_empty() {
+                let snapshot =
+                    self.snapshot(CommandId::from_u32(command_id.saturating_add(1)));
+                for oid in affected {
+                    let relation_oid = Oid::new(oid);
+                    if self.catalog.relation_by_oid(relation_oid).is_ok() {
+                        self.rebuild_indexes_for_relation(relation_oid, &snapshot, xid)?;
+                    }
+                }
+            }
+        }
+        self.rollback_pending_relations_after(xid.as_u32(), command_id)?;
+        Ok(())
+    }
+
+    /// Applies one inverse row operation and records its relation as affected.
+    fn undo_row_entry(
+        &mut self,
+        entry: UndoEntry,
+        abort_xid: TransactionId,
+        affected: &mut BTreeSet<u32>,
+    ) -> Result<(), DbError> {
+        match entry {
+            UndoEntry::Insert { oid, tid } => {
+                let relation_oid = Oid::new(oid);
+                if self.catalog.relation_by_oid(relation_oid).is_err() {
+                    return Ok(());
+                }
+                let method = self.relation_method(relation_oid)?;
+                let table = ensure_storage(
+                    &mut self.relations,
+                    &self.data_dir,
+                    relation_oid,
+                    method,
+                )?;
+                match table {
+                    TableStorage::Heap(table) => {
+                        let target =
+                            Tid::new((tid >> 16) as u32, (tid & 0xffff) as u16);
+                        table
+                            .abort_version_family(target, abort_xid)
+                            .map_err(heap_error)?;
+                    }
+                    TableStorage::Columnar(table) => {
+                        let id = RowId {
+                            part: tid >> 32,
+                            row: tid as u32,
+                        };
+                        table.undo_insert(&[id]).map_err(columnar_error)?;
+                    }
+                }
+                affected.insert(oid);
+            }
+            UndoEntry::Update {
+                oid,
+                old_tid,
+                new_tid,
+            } => {
+                let relation_oid = Oid::new(oid);
+                if self.catalog.relation_by_oid(relation_oid).is_err() {
+                    return Ok(());
+                }
+                let method = self.relation_method(relation_oid)?;
+                let table = ensure_storage(
+                    &mut self.relations,
+                    &self.data_dir,
+                    relation_oid,
+                    method,
+                )?;
+                match table {
+                    TableStorage::Heap(table) => {
+                        let old =
+                            Tid::new((old_tid >> 16) as u32, (old_tid & 0xffff) as u16);
+                        let new =
+                            Tid::new((new_tid >> 16) as u32, (new_tid & 0xffff) as u16);
+                        table
+                            .abort_version_family(new, abort_xid)
+                            .map_err(heap_error)?;
+                        table.restore_version(old, abort_xid).map_err(heap_error)?;
+                    }
+                    TableStorage::Columnar(table) => {
+                        let old = RowId {
+                            part: old_tid >> 32,
+                            row: old_tid as u32,
+                        };
+                        let new = RowId {
+                            part: new_tid >> 32,
+                            row: new_tid as u32,
+                        };
+                        table.undo_delete(&[old]).map_err(columnar_error)?;
+                        table.undo_insert(&[new]).map_err(columnar_error)?;
+                    }
+                }
+                affected.insert(oid);
+            }
+            UndoEntry::Delete { oid, tid } => {
+                let relation_oid = Oid::new(oid);
+                if self.catalog.relation_by_oid(relation_oid).is_err() {
+                    return Ok(());
+                }
+                let method = self.relation_method(relation_oid)?;
+                let table = ensure_storage(
+                    &mut self.relations,
+                    &self.data_dir,
+                    relation_oid,
+                    method,
+                )?;
+                match table {
+                    TableStorage::Heap(table) => {
+                        let target =
+                            Tid::new((tid >> 16) as u32, (tid & 0xffff) as u16);
+                        table
+                            .restore_version(target, abort_xid)
+                            .map_err(heap_error)?;
+                    }
+                    TableStorage::Columnar(table) => {
+                        let id = RowId {
+                            part: tid >> 32,
+                            row: tid as u32,
+                        };
+                        table.undo_delete(&[id]).map_err(columnar_error)?;
+                    }
+                }
+                affected.insert(oid);
+            }
+        }
         Ok(())
     }
 
@@ -4245,6 +4606,7 @@ impl EngineInner {
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
             self.publish_pending_relations(xid.as_u32());
+            self.undo.borrow_mut().clear_xid(xid.as_u32());
         }
         self.apply_on_commit_actions(context.backend_pid)?;
         if let Some(xid) = context.xid {
@@ -4272,6 +4634,7 @@ impl EngineInner {
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
             self.rollback_pending_relations(xid.as_u32())?;
+            self.undo.borrow_mut().clear_xid(xid.as_u32());
         }
         self.rollback_temporary_creations(context.xid)?;
         Ok(())
@@ -5597,7 +5960,13 @@ impl EngineInner {
 
         self.catalog.add_relation(relation).map_err(catalog_error)?;
         if xid.is_normal() {
-            self.pending_relations.insert(oid.value(), xid.as_u32());
+            self.pending_relations.insert(
+                oid.value(),
+                PendingRelation {
+                    xid: xid.as_u32(),
+                    command_id: command_id.as_u32(),
+                },
+            );
         }
         let schema_name = self
             .catalog
@@ -8264,9 +8633,9 @@ impl EngineInner {
     /// the statement currently executing.
     fn relation_visible(&self, oid: Oid) -> bool {
         match self.pending_relations.get(&oid.value()) {
-            Some(creating_xid) => {
-                *creating_xid == self.current_xid.as_u32()
-                    || self.clog.get_status(TransactionId::from_u32(*creating_xid))
+            Some(pending) => {
+                pending.xid == self.current_xid.as_u32()
+                    || self.clog.get_status(TransactionId::from_u32(pending.xid))
                         == TransactionStatus::Committed
             }
             None => true,
@@ -8277,7 +8646,7 @@ impl EngineInner {
     /// relation set, making them visible.
     fn publish_pending_relations(&mut self, xid: u32) {
         self.pending_relations
-            .retain(|_, creating_xid| *creating_xid != xid);
+            .retain(|_, pending| pending.xid != xid);
     }
 
     /// Rejects explicit values supplied for `GENERATED ALWAYS AS IDENTITY`
@@ -16689,7 +17058,13 @@ impl EngineInner {
                 }
                 self.catalog.add_relation(relation).map_err(catalog_error)?;
                 if xid.is_normal() {
-                    self.pending_relations.insert(oid.value(), xid.as_u32());
+                    self.pending_relations.insert(
+                oid.value(),
+                PendingRelation {
+                    xid: xid.as_u32(),
+                    command_id: command_id.as_u32(),
+                },
+            );
                 }
                 self.write_relation_rows(oid, xid, command_id)?;
                 oid
@@ -16821,7 +17196,13 @@ impl EngineInner {
         }
         self.catalog.add_relation(relation).map_err(catalog_error)?;
         if xid.is_normal() {
-            self.pending_relations.insert(oid.value(), xid.as_u32());
+            self.pending_relations.insert(
+                oid.value(),
+                PendingRelation {
+                    xid: xid.as_u32(),
+                    command_id: command_id.as_u32(),
+                },
+            );
         }
         let storage = match method {
             AccessMethod::Heap => {
@@ -16933,7 +17314,13 @@ impl EngineInner {
         }
         self.catalog.add_relation(relation).map_err(catalog_error)?;
         if xid.is_normal() {
-            self.pending_relations.insert(oid.value(), xid.as_u32());
+            self.pending_relations.insert(
+                oid.value(),
+                PendingRelation {
+                    xid: xid.as_u32(),
+                    command_id: command_id.as_u32(),
+                },
+            );
         }
         let storage = match method {
             AccessMethod::Heap => {
@@ -17492,7 +17879,13 @@ impl EngineInner {
             .add_relation(relation)
             .map_err(catalog_error)?;
         if xid.is_normal() {
-            self.pending_relations.insert(oid.value(), xid.as_u32());
+            self.pending_relations.insert(
+                oid.value(),
+                PendingRelation {
+                    xid: xid.as_u32(),
+                    command_id: command_id.as_u32(),
+                },
+            );
         }
         self.write_relation_rows(oid, xid, command_id)?;
         self.ddl.sequences.insert(oid.value(), sequence);
@@ -20697,6 +21090,8 @@ impl EngineInner {
             consumed: BTreeSet::new(),
             consumed_row_ids: BTreeSet::new(),
             dirty: BTreeSet::new(),
+            undo: Rc::clone(&self.undo),
+            track_undo: self.track_undo,
             inserted: 0,
             updated: 0,
             deleted: 0,
@@ -21078,6 +21473,8 @@ impl EngineInner {
         let session_id = context.backend_pid;
         let user = context.user.clone();
         let database = context.database.clone();
+        let previous_track_undo = self.track_undo;
+        self.track_undo = context.explicit && !context.savepoints.is_empty();
         let result = self.copy_rows_in(
             statement,
             data,
@@ -21089,6 +21486,7 @@ impl EngineInner {
             &database,
             &mut context.command_id,
         );
+        self.track_undo = previous_track_undo;
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
     }
@@ -21119,6 +21517,8 @@ impl EngineInner {
         let xid = context.xid.unwrap_or(TransactionId::INVALID);
         let user = context.user.clone();
         let database = context.database.clone();
+        let previous_track_undo = self.track_undo;
+        self.track_undo = write && context.explicit && !context.savepoints.is_empty();
         let result = self.copy_rows_out(
             statement,
             &snapshot,
@@ -21129,6 +21529,7 @@ impl EngineInner {
             &database,
             &mut context.command_id,
         );
+        self.track_undo = previous_track_undo;
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
     }
@@ -21299,6 +21700,16 @@ impl EngineInner {
                 )?);
             }
             self.index_add_direct(relation_oid, &full, raw_tid, xid)?;
+            if self.track_undo && xid.is_normal() {
+                self.undo.borrow_mut().record(
+                    xid.as_u32(),
+                    command_id.as_u32(),
+                    UndoEntry::Insert {
+                        oid: relation_oid.value(),
+                        tid: raw_tid,
+                    },
+                );
+            }
             inserted += 1;
             if !after_row_triggers.is_empty() {
                 self.fire_row_triggers(
