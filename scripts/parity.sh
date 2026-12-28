@@ -19,6 +19,9 @@ fi
 export CARGO_INCREMENTAL=0
 
 mkdir -p "$root/tmp"
+# Touch sources so cargo does not reuse artifacts built from another worktree
+# sharing the same target directory.
+touch postgresql/crates/*/src/*.rs postgresql/crates/*/src/*/*.rs 2>/dev/null || true
 cargo run -q -p rusty_funcs --example list_functions 2>/dev/null | sort -u > "$root/tmp/parity_fn_names.txt" || true
 
 python3 - "$root/tmp/parity_fn_names.txt" <<'PY'
