@@ -1526,11 +1526,7 @@ fn registered_call(
     }
     let mut arguments = Vec::with_capacity(call.args.len());
     for argument in &call.args {
-        match argument {
-            rusty_sql::ast::FunctionArg::Expr(expression) => {
-                arguments.push(expression.span.text(sql).to_owned());
-            }
-        }
+        arguments.push(argument.expr().span.text(sql).to_owned());
     }
     Some((name, arguments))
 }

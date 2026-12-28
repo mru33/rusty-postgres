@@ -339,7 +339,39 @@ pub(crate) fn eval(expr: &Expr, context: &mut impl EvalContext) -> Result<Datum>
             if call.star {
                 return Err(unsupported());
             }
-            let args = eval_call_arguments(&call.args, context)?;
+            let resolved_args = if call.args.iter().any(|arg| {
+                matches!(arg, FunctionArg::Named { .. })
+            }) {
+                match rusty_funcs::function_arg_names(&name) {
+                    Some(names) => match rusty_sql::ast::resolve_function_arguments(&call.args, names)
+                    {
+                        Ok(Some(args)) => Some(args),
+                        Ok(None) => None,
+                        Err(rusty_sql::ast::FunctionArgError::DuplicateName(argument)) => {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::SYNTAX_ERROR,
+                                format!("argument name \"{argument}\" used more than once"),
+                            ));
+                        }
+                        Err(rusty_sql::ast::FunctionArgError::PositionalAfterNamed) => {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::SYNTAX_ERROR,
+                                "positional argument cannot follow named argument",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(PlpgsqlError::new(
+                                sqlstate::UNDEFINED_FUNCTION,
+                                format!("function {name}(...) does not exist"),
+                            ));
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let args = eval_call_arguments(resolved_args.as_deref().unwrap_or(&call.args), context)?;
             let values: Vec<Datum> = args.iter().map(|(_, value)| value.clone()).collect();
             if args.iter().all(|(name, _)| name.is_none()) {
                 let outcome = context.registry().call(&name, &values);
@@ -441,18 +473,25 @@ pub(crate) fn eval_call_arguments(
     let mut evaluated = Vec::with_capacity(args.len());
     let mut named_seen = false;
     for arg in args {
-        let FunctionArg::Expr(expr) = arg;
-        if let Some((name, inner)) = named_argument(expr) {
-            named_seen = true;
-            evaluated.push((Some(name), eval(inner, context)?));
-        } else {
-            if named_seen {
-                return Err(PlpgsqlError::new(
-                    sqlstate::SYNTAX_ERROR,
-                    "positional argument cannot follow named argument",
-                ));
+        match arg {
+            FunctionArg::Named { name, value } => {
+                named_seen = true;
+                evaluated.push((Some(name.value.clone()), eval(value, context)?));
             }
-            evaluated.push((None, eval(expr, context)?));
+            FunctionArg::Expr(expr) => {
+                if let Some((name, inner)) = named_argument(expr) {
+                    named_seen = true;
+                    evaluated.push((Some(name), eval(inner, context)?));
+                } else {
+                    if named_seen {
+                        return Err(PlpgsqlError::new(
+                            sqlstate::SYNTAX_ERROR,
+                            "positional argument cannot follow named argument",
+                        ));
+                    }
+                    evaluated.push((None, eval(expr, context)?));
+                }
+            }
         }
     }
     Ok(evaluated)

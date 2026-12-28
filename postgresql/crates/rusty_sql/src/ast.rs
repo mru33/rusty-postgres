@@ -4292,6 +4292,125 @@ pub struct NamedWindow {
 pub enum FunctionArg {
     /// A positional expression argument.
     Expr(Expr),
+    /// A named expression argument (`name => value` or `name := value`).
+    Named {
+        /// Parameter name.
+        name: Ident,
+        /// Argument value.
+        value: Expr,
+    },
+}
+
+impl FunctionArg {
+    /// Returns the argument's expression, whether it was written positionally
+    /// or by name.
+    #[must_use]
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Expr(expr) | Self::Named { value: expr, .. } => expr,
+        }
+    }
+
+    /// Returns a mutable reference to the argument's expression.
+    pub fn expr_mut(&mut self) -> &mut Expr {
+        match self {
+            Self::Expr(expr) | Self::Named { value: expr, .. } => expr,
+        }
+    }
+
+    /// Returns the parameter name when the argument uses named notation.
+    #[must_use]
+    pub fn name(&self) -> Option<&Ident> {
+        match self {
+            Self::Expr(_) => None,
+            Self::Named { name, .. } => Some(name),
+        }
+    }
+
+    /// Consumes the argument and returns its expression.
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        match self {
+            Self::Expr(expr) | Self::Named { value: expr, .. } => expr,
+        }
+    }
+}
+
+/// Why named function arguments could not be matched to parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionArgError {
+    /// A positional argument appears after a named argument.
+    PositionalAfterNamed,
+    /// A parameter name is supplied more than once.
+    DuplicateName(String),
+    /// A named argument does not match any parameter.
+    UnknownName(String),
+    /// More arguments were supplied than there are parameters.
+    TooManyArguments,
+    /// A parameter before a supplied argument is missing.
+    MissingArgument(usize),
+}
+
+/// Converts a function argument list to positional order using the parameter
+/// names of the function.
+///
+/// Returns `Ok(None)` when every argument is already positional. Positional
+/// arguments must precede named ones, and a supplied named argument cannot
+/// skip over an earlier parameter.
+///
+/// # Errors
+///
+/// Returns a [`FunctionArgError`] when the arguments cannot be matched to
+/// `parameter_names`.
+pub fn resolve_function_arguments(
+    args: &[FunctionArg],
+    parameter_names: &[&str],
+) -> Result<Option<Vec<FunctionArg>>, FunctionArgError> {
+    if !args
+        .iter()
+        .any(|arg| matches!(arg, FunctionArg::Named { .. }))
+    {
+        return Ok(None);
+    }
+    let mut slots: Vec<Option<Expr>> = vec![None; parameter_names.len()];
+    let mut next_positional = 0usize;
+    let mut named_seen = false;
+    for arg in args {
+        match arg {
+            FunctionArg::Expr(expr) => {
+                if named_seen {
+                    return Err(FunctionArgError::PositionalAfterNamed);
+                }
+                if next_positional >= parameter_names.len() {
+                    return Err(FunctionArgError::TooManyArguments);
+                }
+                slots[next_positional] = Some(expr.clone());
+                next_positional += 1;
+            }
+            FunctionArg::Named { name, value } => {
+                named_seen = true;
+                let index = parameter_names
+                    .iter()
+                    .position(|candidate| *candidate == name.value)
+                    .ok_or_else(|| FunctionArgError::UnknownName(name.value.clone()))?;
+                if slots[index].is_some() {
+                    return Err(FunctionArgError::DuplicateName(name.value.clone()));
+                }
+                slots[index] = Some(value.clone());
+            }
+        }
+    }
+    let Some(last) = slots.iter().rposition(Option::is_some) else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut out = Vec::with_capacity(last + 1);
+    for (index, slot) in slots.into_iter().enumerate().take(last + 1) {
+        match slot {
+            Some(expr) => out.push(FunctionArg::Expr(expr)),
+            None => return Err(FunctionArgError::MissingArgument(index)),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// A `CASE` expression.

@@ -1049,9 +1049,7 @@ impl Deparser {
             self.space();
             self.kw("FROM");
             self.space();
-            if let FunctionArg::Expr(source) = &call.args[1] {
-                self.expr(source);
-            }
+            self.expr(call.args[1].expr());
             self.push_char(')');
             return;
         }
@@ -1078,6 +1076,14 @@ impl Deparser {
                 }
                 match arg {
                     FunctionArg::Expr(expr) => self.expr(expr),
+                    FunctionArg::Named { name, value } => {
+                        self.ident(name);
+                        self.space();
+                        self.push_char('=');
+                        self.push_char('>');
+                        self.space();
+                        self.expr(value);
+                    }
                 }
             }
             if !call.order_by.is_empty() && call.within_group.is_empty() {

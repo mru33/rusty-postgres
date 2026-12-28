@@ -1124,10 +1124,21 @@ impl<'a> Analyzer<'a> {
             .map(|part| part.value.as_str())
             .collect::<Vec<_>>()
             .join(".");
-        let mut arg_types = Vec::with_capacity(call.args.len());
-        for arg in &call.args {
-            let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
-            let ty = self.analyze_expr(expr);
+        let resolved_args = if call.args.iter().any(|arg| {
+            matches!(arg, rusty_sql::ast::FunctionArg::Named { .. })
+        }) {
+            rusty_funcs::function_arg_names(&name).and_then(|names| {
+                rusty_sql::ast::resolve_function_arguments(&call.args, names)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let args = resolved_args.as_deref().unwrap_or(&call.args);
+        let mut arg_types = Vec::with_capacity(args.len());
+        for arg in args {
+            let ty = self.analyze_expr(arg.expr());
             arg_types.push(ty.oid().unwrap_or(rusty_types::oid::OID_INVALID));
         }
         if call.star {

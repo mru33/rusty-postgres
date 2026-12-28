@@ -130,10 +130,18 @@ pub(crate) fn statement_uses_function(
     };
     let mut found = false;
     let _ = walk_statement_mut(&mut probe, &mut |expr| {
-        if let ExprKind::Function(call) = &expr.kind
-            && expander.lookup(&call.name, call.args.len()).is_some()
-        {
-            found = true;
+        if let ExprKind::Function(call) = &expr.kind {
+            let has_named = call
+                .args
+                .iter()
+                .any(|arg| matches!(arg, FunctionArg::Named { .. }));
+            if has_named {
+                if expander.function_name_exists(&call.name) {
+                    found = true;
+                }
+            } else if expander.resolve_call(call).ok().flatten().is_some() {
+                found = true;
+            }
         }
         Ok(())
     });
@@ -147,45 +155,162 @@ struct Expander<'a, 'r> {
     options: Option<ExpandOptions<'r>>,
 }
 
+/// Returns the names of the input parameters of `meta`, aligned with
+/// `meta.entry.arg_types`. Unnamed parameters have an empty name.
+fn input_parameter_names(meta: &FunctionMeta) -> Vec<&str> {
+    let parameter_count = meta.entry.arg_types.len();
+    let mut names = Vec::with_capacity(parameter_count);
+    for (index, name) in meta.arg_names.iter().enumerate() {
+        let mode = meta.arg_modes.get(index).map(String::as_str).unwrap_or("i");
+        if mode == "o" {
+            continue;
+        }
+        names.push(name.as_str());
+    }
+    while names.len() < parameter_count {
+        names.push("");
+    }
+    names.truncate(parameter_count);
+    names
+}
+
+/// Matches a call's positional and named arguments to the parameters of
+/// `meta`, filling omitted parameters with their defaults.
+///
+/// Returns the rewritten positional call and whether any default was used.
+fn instantiate_call(
+    call: &FunctionCall,
+    meta: &FunctionMeta,
+) -> Result<(FunctionCall, bool), DbError> {
+    let parameter_count = meta.entry.arg_types.len();
+    let names = input_parameter_names(meta);
+    let mut slots: Vec<Option<Expr>> = vec![None; parameter_count];
+    let mut next_positional = 0usize;
+    let mut named_seen = false;
+    for arg in &call.args {
+        match arg {
+            FunctionArg::Expr(expr) => {
+                if named_seen {
+                    return Err(DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        "positional argument cannot follow named argument",
+                    ));
+                }
+                if next_positional >= parameter_count {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        format!(
+                            "function {}({}) does not exist",
+                            meta.entry.name,
+                            call.args.len()
+                        ),
+                    ));
+                }
+                slots[next_positional] = Some(expr.clone());
+                next_positional += 1;
+            }
+            FunctionArg::Named { name, value } => {
+                named_seen = true;
+                let Some(index) = names
+                    .iter()
+                    .position(|candidate| !candidate.is_empty() && *candidate == name.value)
+                else {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_FUNCTION,
+                        format!(
+                            "function {} has no parameter named \"{}\"",
+                            meta.entry.name, name.value
+                        ),
+                    ));
+                };
+                if slots[index].is_some() {
+                    return Err(DbError::new(
+                        sqlstate::SYNTAX_ERROR,
+                        format!("argument name \"{}\" used more than once", name.value),
+                    ));
+                }
+                slots[index] = Some(value.clone());
+            }
+        }
+    }
+    let mut uses_defaults = false;
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        let default_sql = meta
+            .arg_defaults
+            .get(index)
+            .and_then(|default| default.as_deref());
+        let Some(default_sql) = default_sql else {
+            return Err(DbError::new(
+                sqlstate::UNDEFINED_FUNCTION,
+                format!(
+                    "function {}({}) does not exist",
+                    meta.entry.name,
+                    call.args.len()
+                ),
+            ));
+        };
+        *slot = Some(parse_default_expression(default_sql)?);
+        uses_defaults = true;
+    }
+    let mut filled = call.clone();
+    filled.args = slots
+        .into_iter()
+        .map(|slot| FunctionArg::Expr(slot.expect("slot filled")))
+        .collect();
+    Ok((filled, uses_defaults))
+}
+
 impl Expander<'_, '_> {
     fn expand_node(&mut self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
         let ExprKind::Function(call) = &expr.kind else {
             return Ok(());
         };
-        let Some(meta) = self.lookup(&call.name, call.args.len()) else {
+        let Some((meta, call)) = self.resolve_call(call)? else {
             return Ok(());
         };
         check_function_privilege(self.catalog, self.user, &meta.entry)?;
         if depth >= MAX_FUNCTION_DEPTH {
             return Err(DbError::new("54001", "stack depth limit exceeded"));
         }
-        let call = self.with_defaults(call, &meta)?;
         let replacement = self.expand_call(&call, &meta, depth)?;
         expr.kind = replacement;
         Ok(())
     }
 
-    fn lookup(&self, name: &ObjectName, arg_count: usize) -> Option<FunctionMeta> {
-        let function_name = name.parts.last()?.value.as_str();
-        let schema = if name.parts.len() >= 2 {
-            Some(name.parts[name.parts.len() - 2].value.as_str())
+    fn function_name_exists(&self, name: &ObjectName) -> bool {
+        let Some(function_name) = name.parts.last().map(|part| part.value.as_str()) else {
+            return false;
+        };
+        self.functions
+            .values()
+            .any(|meta| !meta.is_procedure && meta.entry.name == function_name)
+    }
+
+    fn resolve_call(
+        &self,
+        call: &FunctionCall,
+    ) -> Result<Option<(FunctionMeta, FunctionCall)>, DbError> {
+        let Some(function_name) = call.name.parts.last().map(|part| part.value.as_str()) else {
+            return Ok(None);
+        };
+        let schema = if call.name.parts.len() >= 2 {
+            Some(call.name.parts[call.name.parts.len() - 2].value.as_str())
         } else {
             None
         };
-        let mut exact: Option<FunctionMeta> = None;
-        let mut with_defaults: Option<FunctionMeta> = None;
+        let has_named = call
+            .args
+            .iter()
+            .any(|arg| matches!(arg, FunctionArg::Named { .. }));
+        let mut exact: Option<(FunctionMeta, FunctionCall)> = None;
+        let mut with_defaults: Option<(FunctionMeta, FunctionCall)> = None;
+        let mut named_error: Option<DbError> = None;
+        let mut name_matched = false;
         for meta in self.functions.values() {
             if meta.is_procedure || meta.entry.name != function_name {
-                continue;
-            }
-            let parameter_count = meta.entry.arg_types.len();
-            let is_exact = parameter_count == arg_count;
-            let matches_defaults = arg_count < parameter_count
-                && meta.arg_defaults.len() >= parameter_count
-                && meta.arg_defaults[arg_count..parameter_count]
-                    .iter()
-                    .all(Option::is_some);
-            if !is_exact && !matches_defaults {
                 continue;
             }
             if let Some(schema) = schema {
@@ -196,55 +321,43 @@ impl Expander<'_, '_> {
                     continue;
                 }
             }
-            let slot = if is_exact {
-                &mut exact
-            } else {
-                &mut with_defaults
-            };
-            let replace = match slot.as_ref() {
-                Some(existing) => meta.entry.oid.value() < existing.entry.oid.value(),
-                None => true,
-            };
-            if replace {
-                *slot = Some(meta.clone());
+            name_matched = true;
+            match instantiate_call(call, meta) {
+                Ok((filled, uses_defaults)) => {
+                    let slot = if uses_defaults {
+                        &mut with_defaults
+                    } else {
+                        &mut exact
+                    };
+                    let replace = match slot.as_ref() {
+                        Some((existing, _)) => {
+                            meta.entry.oid.value() < existing.entry.oid.value()
+                        }
+                        None => true,
+                    };
+                    if replace {
+                        *slot = Some((meta.clone(), filled));
+                    }
+                }
+                Err(error) => {
+                    if has_named && named_error.is_none() {
+                        named_error = Some(error);
+                    }
+                }
             }
         }
-        exact.or(with_defaults)
-    }
-
-    fn with_defaults(
-        &self,
-        call: &FunctionCall,
-        meta: &FunctionMeta,
-    ) -> Result<FunctionCall, DbError> {
-        let parameter_count = meta.entry.arg_types.len();
-        if call.args.len() >= parameter_count {
-            return Ok(call.clone());
+        if let Some(found) = exact.or(with_defaults) {
+            return Ok(Some(found));
         }
-        let mut filled = call.clone();
-        for index in call.args.len()..parameter_count {
-            let default_sql = meta
-                .arg_defaults
-                .get(index)
-                .and_then(|default| default.as_deref())
-                .ok_or_else(|| {
-                    DbError::new(
-                        "42883",
-                        format!(
-                            "function {}({}) does not exist",
-                            meta.entry.name, call.args.len()
-                        ),
-                    )
-                })?;
-            let expression = parse_default_expression(default_sql)?;
-            filled.args.push(FunctionArg::Expr(expression));
+        if has_named && name_matched {
+            return Err(named_error.unwrap_or_else(|| {
+                DbError::new(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    format!("function {function_name} does not exist"),
+                )
+            }));
         }
-        Ok(filled)
-    }
-
-    fn lookup_srf(&self, name: &ObjectName, arg_count: usize) -> Option<FunctionMeta> {
-        self.lookup(name, arg_count)
-            .filter(|meta| meta.returns_set || !meta.returns_table.is_empty())
+        Ok(None)
     }
 
     /// Rewrites every `FROM` entry that calls a user-defined set-returning
@@ -524,14 +637,13 @@ impl Expander<'_, '_> {
                 alias,
             } => {
                 let user_srf = match &call.kind {
-                    ExprKind::Function(func_call) => match self
-                        .lookup_srf(&func_call.name, func_call.args.len())
-                    {
-                        Some(meta) => {
-                            let filled = self.with_defaults(func_call, &meta)?;
+                    ExprKind::Function(func_call) => match self.resolve_call(func_call)? {
+                        Some((meta, filled))
+                            if meta.returns_set || !meta.returns_table.is_empty() =>
+                        {
                             Some((meta, filled))
                         }
-                        None => None,
+                        _ => None,
                     },
                     _ => None,
                 };
@@ -557,9 +669,8 @@ impl Expander<'_, '_> {
                 let original_lateral = *lateral;
                 let existing_alias = alias.clone();
                 let uses_outer = func_call.args.iter().any(|argument| {
-                    let FunctionArg::Expr(expr) = argument;
                     let param_count = self.options.as_ref().map_or(0, |o| o.params.len());
-                    !is_constant_argument(expr, param_count)
+                    !is_constant_argument(argument.expr(), param_count)
                 });
                 let effective_alias = existing_alias.unwrap_or_else(|| Alias {
                     name: Ident {
@@ -636,7 +747,7 @@ impl Expander<'_, '_> {
         let args: Vec<Expr> = call
             .args
             .iter()
-            .map(|FunctionArg::Expr(argument)| argument.clone())
+            .map(|argument| argument.expr().clone())
             .collect();
         substitute_parameters(&mut select, meta, &args)?;
         if !meta.returns_table.is_empty() {
@@ -868,7 +979,7 @@ impl Expander<'_, '_> {
         let args: Vec<Expr> = call
             .args
             .iter()
-            .map(|FunctionArg::Expr(argument)| argument.clone())
+            .map(|argument| argument.expr().clone())
             .collect();
         substitute_parameters(&mut select, meta, &args)?;
         let kind = if let Some(mut expression) = simple_select_expression(&select) {
@@ -939,7 +1050,7 @@ fn eval_plpgsql_arguments(
     state.params = params.to_vec();
     let mut values = Vec::with_capacity(call.args.len());
     for argument in &call.args {
-        let FunctionArg::Expr(expr) = argument;
+        let expr = argument.expr();
         if !is_constant_argument(expr, state.params.len()) {
             return Err(DbError::new(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1783,8 +1894,7 @@ where
         }
         ExprKind::Function(call) => {
             for argument in &mut call.args {
-                let FunctionArg::Expr(argument) = argument;
-                walk_expr_mut(argument, visit)?;
+                walk_expr_mut(argument.expr_mut(), visit)?;
             }
             for item in &mut call.order_by {
                 walk_expr_mut(&mut item.expr, visit)?;

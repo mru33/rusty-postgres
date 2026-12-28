@@ -9529,8 +9529,7 @@ impl EngineInner {
         match &mut expr.kind {
             ExprKind::Function(call) => {
                 for arg in &mut call.args {
-                    let rusty_sql::ast::FunctionArg::Expr(arg_expr) = arg;
-                    self.rewrite_introspection_expr(arg_expr);
+                    self.rewrite_introspection_expr(arg.expr_mut());
                 }
                 let name = call
                     .name
@@ -9647,7 +9646,7 @@ impl EngineInner {
 
     fn eval_expr_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<Option<String>> {
         let arg = arg?;
-        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+        let expr = arg.expr();
         match &expr.kind {
             ExprKind::Literal(rusty_sql::ast::Literal::Null) => Some(None),
             ExprKind::Literal(rusty_sql::ast::Literal::String(s)) => Some(Some(s.clone())),
@@ -9664,8 +9663,7 @@ impl EngineInner {
 
     fn eval_oid_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<u32> {
         let arg = arg?;
-        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
-        self.eval_oid_expr(expr)
+        self.eval_oid_expr(arg.expr())
     }
 
     fn eval_oid_expr(&self, expr: &Expr) -> Option<u32> {
@@ -9680,7 +9678,7 @@ impl EngineInner {
 
     fn eval_i16_arg(&self, arg: Option<&rusty_sql::ast::FunctionArg>) -> Option<i16> {
         let arg = arg?;
-        let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+        let expr = arg.expr();
         match &expr.kind {
             ExprKind::Literal(rusty_sql::ast::Literal::Number(s)) => s.parse::<i16>().ok(),
             ExprKind::Cast { expr: inner, .. } => match &inner.kind {
@@ -21424,8 +21422,7 @@ impl EngineInner {
         let _sequence_call: Option<()> = match &mut expr.kind {
             ExprKind::Function(call) => {
                 for arg in &mut call.args {
-                    let rusty_sql::ast::FunctionArg::Expr(arg_expr) = arg;
-                    self.rewrite_sequence_in_expr(arg_expr, session_id)?;
+                    self.rewrite_sequence_in_expr(arg.expr_mut(), session_id)?;
                 }
                 for item in &mut call.order_by {
                     self.rewrite_sequence_in_expr(&mut item.expr, session_id)?;
@@ -21448,15 +21445,14 @@ impl EngineInner {
                     .map(|ident| ident.value.to_ascii_lowercase())
                     .unwrap_or_default();
                 if matches!(name.as_str(), "nextval" | "currval" | "setval") {
-                    if let Some(rusty_sql::ast::FunctionArg::Expr(first)) = call.args.first() {
+                    if let Some(first) = call.args.first() {
+                        let first = first.expr();
                         if let Some(target) = sequence_target_from_expr(first) {
                             let relation = self.resolve_sequence_relation(&target)?;
                             let oid = relation.oid.value();
                             let span = first.span;
-                            if let Some(rusty_sql::ast::FunctionArg::Expr(first)) =
-                                call.args.first_mut()
-                            {
-                                first.kind = sequence_oid_literal(oid, span);
+                            if let Some(first) = call.args.first_mut() {
+                                first.expr_mut().kind = sequence_oid_literal(oid, span);
                             }
                         }
                     }
@@ -27187,9 +27183,8 @@ fn validate_generated_expression(
                 ));
             }
             for arg in &call.args {
-                let rusty_sql::ast::FunctionArg::Expr(arg) = arg;
                 validate_generated_expression(
-                    arg,
+                    arg.expr(),
                     owner_attnum,
                     owner_name,
                     columns,
@@ -28392,10 +28387,10 @@ fn expr_uses_sequence_function(expr: &Expr) -> bool {
                 .map(|ident| ident.value.to_ascii_lowercase())
                 .unwrap_or_default();
             is_sequence_function(&name)
-                || call.args.iter().any(|arg| {
-                    let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
-                    expr_uses_sequence_function(expr)
-                })
+                || call
+                    .args
+                    .iter()
+                    .any(|arg| expr_uses_sequence_function(arg.expr()))
                 || call
                     .order_by
                     .iter()
@@ -28852,8 +28847,7 @@ fn substitute_trigger_when_columns(
         }
         ExprKind::Function(call) => {
             for arg in &mut call.args {
-                let rusty_sql::ast::FunctionArg::Expr(argument) = arg;
-                substitute_trigger_when_columns(argument, names, old, new)?;
+                substitute_trigger_when_columns(arg.expr_mut(), names, old, new)?;
             }
         }
         ExprKind::Coalesce(items)
@@ -28942,8 +28936,7 @@ fn substitute_row_columns(expr: &mut Expr, names: &[String], values: &[Datum]) {
         }
         ExprKind::Function(call) => {
             for arg in &mut call.args {
-                let rusty_sql::ast::FunctionArg::Expr(argument) = arg;
-                substitute_row_columns(argument, names, values);
+                substitute_row_columns(arg.expr_mut(), names, values);
             }
         }
         ExprKind::Coalesce(items)
@@ -29486,8 +29479,7 @@ fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
         ExprKind::Unary { expr, .. } => collect_expr_relations(expr, out),
         ExprKind::Function(call) => {
             for arg in &call.args {
-                let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
-                collect_expr_relations(expr, out);
+                collect_expr_relations(arg.expr(), out);
             }
         }
         ExprKind::Coalesce(items)
@@ -30631,9 +30623,14 @@ fn collect_expr_column_needs(
         }
         ExprKind::Function(call) => {
             for arg in &call.args {
-                let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
                 collect_expr_column_needs(
-                    engine, expr, privilege, locals, has_unknown, cte_names, out,
+                    engine,
+                    arg.expr(),
+                    privilege,
+                    locals,
+                    has_unknown,
+                    cte_names,
+                    out,
                 );
             }
             for item in call.order_by.iter().chain(call.within_group.iter()) {

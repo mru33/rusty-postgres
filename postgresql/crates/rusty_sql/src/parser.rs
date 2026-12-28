@@ -3027,7 +3027,19 @@ impl<'a> Parser<'a> {
                 if self.eat_word("variadic") {
                     variadic = true;
                 }
-                args.push(FunctionArg::Expr(self.parse_expr()?));
+                if self.starts_named_argument() {
+                    let name = self.parse_word_ident()?;
+                    if !self.eat_operator("=>") {
+                        self.expect_punct(Punct::Colon)?;
+                        if !self.eat_operator("=") {
+                            return Err(self.syntax_error());
+                        }
+                    }
+                    let value = self.parse_expr()?;
+                    args.push(FunctionArg::Named { name, value });
+                } else {
+                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                }
                 if !self.eat_punct(Punct::Comma) {
                     break;
                 }
@@ -3103,19 +3115,65 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Returns whether the next tokens begin a named argument (`name => expr`
-    /// or `name := expr`).
-    fn starts_named_argument(&self) -> bool {
-        if !self.is_ident_like(0) {
+    /// Returns whether token `offset` can be an argument name. Keywords are
+    /// accepted because documented parameter names such as `from` and `for`
+    /// are keywords in SQL.
+    fn is_argument_name_at(&self, offset: usize) -> bool {
+        matches!(
+            self.token_at(offset).kind,
+            TokenKind::Ident(_)
+                | TokenKind::QuotedIdent(_)
+                | TokenKind::Keyword(_)
+        )
+    }
+
+    /// Returns whether the tokens at `offset` begin a named argument
+    /// (`name => expr` or `name := expr`).
+    fn named_argument_at(&self, offset: usize) -> bool {
+        if !self.is_argument_name_at(offset) {
             return false;
         }
-        match &self.token_at(1).kind {
+        match &self.token_at(offset + 1).kind {
             TokenKind::Operator(op) if op == "=>" => true,
             TokenKind::Punct(Punct::Colon) => matches!(
-                &self.token_at(2).kind,
+                &self.token_at(offset + 2).kind,
                 TokenKind::Operator(op) if op == "="
             ),
             _ => false,
+        }
+    }
+
+    /// Returns whether the next tokens begin a named argument (`name => expr`
+    /// or `name := expr`).
+    fn starts_named_argument(&self) -> bool {
+        self.named_argument_at(0)
+    }
+
+    /// Returns whether the argument list starting at the current token (just
+    /// after `(`) contains a named argument at the top level.
+    fn call_has_named_argument(&self) -> bool {
+        let mut offset = 0usize;
+        let mut depth = 0usize;
+        loop {
+            match &self.token_at(offset).kind {
+                TokenKind::Eof => return false,
+                TokenKind::Punct(Punct::LeftParen) | TokenKind::Punct(Punct::LeftBracket) => {
+                    depth += 1;
+                }
+                TokenKind::Punct(Punct::RightParen) | TokenKind::Punct(Punct::RightBracket) => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                _ if depth == 0 => {
+                    if self.named_argument_at(offset) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            offset += 1;
         }
     }
 
@@ -3411,6 +3469,9 @@ impl<'a> Parser<'a> {
         &mut self,
         name: &str,
     ) -> Result<Option<Vec<FunctionArg>>, ParseError> {
+        if self.call_has_named_argument() {
+            return Ok(None);
+        }
         let arg = FunctionArg::Expr;
         match name {
             "extract" => {

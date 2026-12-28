@@ -211,16 +211,52 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
                     "ORDER BY/FILTER in a function call",
                 ));
             }
-            let mut args = Vec::with_capacity(call.args.len());
-            for arg in &call.args {
-                let FunctionArg::Expr(expr) = arg;
-                args.push(eval_expr(state, expr)?);
-            }
             let name = call
                 .name
                 .last()
                 .map(|ident| ident.value.as_str())
                 .unwrap_or("");
+            let resolved_args = if call
+                .args
+                .iter()
+                .any(|arg| matches!(arg, FunctionArg::Named { .. }))
+            {
+                let Some(names) = rusty_funcs::function_arg_names(name) else {
+                    return Err(DbError::new(
+                        crate::error::sqlstate::UNDEFINED_FUNCTION,
+                        format!("function {name}(...) does not exist"),
+                    ));
+                };
+                match rusty_sql::ast::resolve_function_arguments(&call.args, names) {
+                    Ok(Some(args)) => Some(args),
+                    Ok(None) => None,
+                    Err(rusty_sql::ast::FunctionArgError::DuplicateName(argument)) => {
+                        return Err(DbError::new(
+                            crate::error::sqlstate::SYNTAX_ERROR,
+                            format!("argument name \"{argument}\" used more than once"),
+                        ));
+                    }
+                    Err(rusty_sql::ast::FunctionArgError::PositionalAfterNamed) => {
+                        return Err(DbError::new(
+                            crate::error::sqlstate::SYNTAX_ERROR,
+                            "positional argument cannot follow named argument",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(DbError::new(
+                            crate::error::sqlstate::UNDEFINED_FUNCTION,
+                            format!("function {name}(...) does not exist"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let call_args = resolved_args.as_deref().unwrap_or(&call.args);
+            let mut args = Vec::with_capacity(call_args.len());
+            for arg in call_args {
+                args.push(eval_expr(state, arg.expr())?);
+            }
             eval_function(state, name, &args)
         }
         ExprKind::Cast { expr, type_name } => {
