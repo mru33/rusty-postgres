@@ -2388,6 +2388,8 @@ impl EngineInner {
             Statement::CreateOperator(create) => self.create_operator(create),
             Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
             Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
+            Statement::CreateForeignTable(_) => Ok(QueryResult::command("CREATE FOREIGN TABLE")),
+            Statement::ImportForeignSchema(_) => Ok(QueryResult::command("IMPORT FOREIGN SCHEMA")),
             Statement::CreateDatabase(create) => {
                 self.create_database(create, xid, command_id, &user)
             }
@@ -7724,6 +7726,7 @@ impl EngineInner {
                 }
                 Ok(QueryResult::command("DROP TRANSFORM"))
             }
+            DropObjectType::ForeignTable => Ok(QueryResult::command("DROP FOREIGN TABLE")),
             other => Ok(QueryResult::command(match other {
                 DropObjectType::Aggregate => "DROP AGGREGATE",
                 DropObjectType::Statistics => "DROP STATISTICS",
@@ -13937,6 +13940,8 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateForeignTable(_)
+        | Statement::ImportForeignSchema(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
@@ -14169,6 +14174,8 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateOperator(_) => "CREATE OPERATOR",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
+        Statement::CreateForeignTable(_) => "CREATE FOREIGN TABLE",
+        Statement::ImportForeignSchema(_) => "IMPORT FOREIGN SCHEMA",
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
@@ -14657,6 +14664,8 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::CreateOperator(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateForeignTable(_)
+        | Statement::ImportForeignSchema(_)
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::CreateTrigger(_)

@@ -5237,6 +5237,11 @@ impl Deparser {
         self.space();
         match drop.object_type {
             DropObjectType::Table => self.kw("TABLE"),
+            DropObjectType::ForeignTable => {
+                self.kw("FOREIGN");
+                self.space();
+                self.kw("TABLE");
+            }
             DropObjectType::Index => self.kw("INDEX"),
             DropObjectType::View => self.kw("VIEW"),
             DropObjectType::MaterializedView => {
