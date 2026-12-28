@@ -5,6 +5,8 @@
 //! [`MultirangeDatum`] variant, so a mismatched pair such as `int4range` and
 //! `daterange` is rejected at run time.
 
+use std::cmp::Ordering;
+
 use rusty_types::datetime::{Date, Timestamp};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
@@ -177,6 +179,479 @@ macro_rules! register_family {
             OID_BOOL,
             true,
             element_contained_multi,
+        )?;
+
+        // Named range comparison and positioning functions.
+        scalar(
+            $registry,
+            "range_eq",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_eq,
+        )?;
+        scalar(
+            $registry,
+            "range_ne",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_ne,
+        )?;
+        scalar(
+            $registry,
+            "range_lt",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_lt,
+        )?;
+        scalar(
+            $registry,
+            "range_le",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_le,
+        )?;
+        scalar(
+            $registry,
+            "range_gt",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_gt,
+        )?;
+        scalar(
+            $registry,
+            "range_ge",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_ge,
+        )?;
+        scalar(
+            $registry,
+            "range_cmp",
+            &[$oid, $oid],
+            OID_INT4,
+            true,
+            range_cmp,
+        )?;
+        scalar(
+            $registry,
+            "range_contains",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_contains,
+        )?;
+        scalar(
+            $registry,
+            "range_contained_by",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_contained,
+        )?;
+        scalar(
+            $registry,
+            "range_contains_elem",
+            &[$oid, $elem],
+            OID_BOOL,
+            true,
+            range_contains_element,
+        )?;
+        scalar(
+            $registry,
+            "elem_contained_by_range",
+            &[$elem, $oid],
+            OID_BOOL,
+            true,
+            element_contained_range,
+        )?;
+        scalar(
+            $registry,
+            "range_overlaps",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_overlaps,
+        )?;
+        scalar(
+            $registry,
+            "range_overleft",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_overleft,
+        )?;
+        scalar(
+            $registry,
+            "range_overright",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_overright,
+        )?;
+        scalar(
+            $registry,
+            "range_adjacent",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_adjacent,
+        )?;
+        scalar(
+            $registry,
+            "range_before",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_before,
+        )?;
+        scalar(
+            $registry,
+            "range_after",
+            &[$oid, $oid],
+            OID_BOOL,
+            true,
+            range_after,
+        )?;
+        scalar(
+            $registry,
+            "range_union",
+            &[$oid, $oid],
+            $oid,
+            true,
+            range_union,
+        )?;
+        scalar(
+            $registry,
+            "range_intersect",
+            &[$oid, $oid],
+            $oid,
+            true,
+            range_intersection,
+        )?;
+        scalar(
+            $registry,
+            "range_minus",
+            &[$oid, $oid],
+            $oid,
+            true,
+            range_difference,
+        )?;
+
+        // Named multirange comparison functions.
+        scalar(
+            $registry,
+            "multirange_eq",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_eq,
+        )?;
+        scalar(
+            $registry,
+            "multirange_ne",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_ne,
+        )?;
+        scalar(
+            $registry,
+            "multirange_lt",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_lt,
+        )?;
+        scalar(
+            $registry,
+            "multirange_le",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_le,
+        )?;
+        scalar(
+            $registry,
+            "multirange_gt",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_gt,
+        )?;
+        scalar(
+            $registry,
+            "multirange_ge",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_ge,
+        )?;
+        scalar(
+            $registry,
+            "multirange_cmp",
+            &[$moid, $moid],
+            OID_INT4,
+            true,
+            multi_cmp,
+        )?;
+        scalar(
+            $registry,
+            "multirange_contains_elem",
+            &[$moid, $elem],
+            OID_BOOL,
+            true,
+            multi_contains_element,
+        )?;
+        scalar(
+            $registry,
+            "elem_contained_by_multirange",
+            &[$elem, $moid],
+            OID_BOOL,
+            true,
+            element_contained_multi,
+        )?;
+
+        // Multirange/range cross-type predicates.
+        scalar(
+            $registry,
+            "multirange_contains_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_contains_range,
+        )?;
+        scalar(
+            $registry,
+            "range_contained_by_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_contained_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_contained_by_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_contained_by_range,
+        )?;
+        scalar(
+            $registry,
+            "range_contains_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_contains_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overlaps_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_overlaps_range,
+        )?;
+        scalar(
+            $registry,
+            "range_overlaps_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_overlaps_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overlaps_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_overlaps,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overleft_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_overleft_range,
+        )?;
+        scalar(
+            $registry,
+            "range_overleft_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_overleft_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overleft_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_overleft,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overright_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_overright_range,
+        )?;
+        scalar(
+            $registry,
+            "range_overright_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_overright_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_overright_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_overright,
+        )?;
+        scalar(
+            $registry,
+            "multirange_adjacent_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_adjacent_range,
+        )?;
+        scalar(
+            $registry,
+            "range_adjacent_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_adjacent_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_adjacent_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_adjacent,
+        )?;
+        scalar(
+            $registry,
+            "multirange_before_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_before_range,
+        )?;
+        scalar(
+            $registry,
+            "range_before_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_before_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_before_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_before,
+        )?;
+        scalar(
+            $registry,
+            "multirange_after_range",
+            &[$moid, $oid],
+            OID_BOOL,
+            true,
+            multi_after_range,
+        )?;
+        scalar(
+            $registry,
+            "range_after_multirange",
+            &[$oid, $moid],
+            OID_BOOL,
+            true,
+            range_after_multi,
+        )?;
+        scalar(
+            $registry,
+            "multirange_after_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_after,
+        )?;
+        scalar(
+            $registry,
+            "multirange_contains_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_contains,
+        )?;
+        scalar(
+            $registry,
+            "multirange_contained_by_multirange",
+            &[$moid, $moid],
+            OID_BOOL,
+            true,
+            multi_contained,
+        )?;
+        scalar(
+            $registry,
+            "multirange_union",
+            &[$moid, $moid],
+            $moid,
+            true,
+            multi_union,
+        )?;
+        scalar(
+            $registry,
+            "multirange_intersect",
+            &[$moid, $moid],
+            $moid,
+            true,
+            multi_intersection,
+        )?;
+        scalar(
+            $registry,
+            "multirange_minus",
+            &[$moid, $moid],
+            $moid,
+            true,
+            multi_difference,
+        )?;
+
+        $registry.register_builtin(
+            "range_intersect_agg",
+            &[$oid],
+            $oid,
+            FunctionKind::Aggregate,
+            Volatility::Immutable,
+            false,
+            Implementation::Aggregate(AggregateKind::RangeIntersectAgg),
+        )?;
+        $registry.register_builtin(
+            "range_intersect_agg",
+            &[$moid],
+            $moid,
+            FunctionKind::Aggregate,
+            Volatility::Immutable,
+            false,
+            Implementation::Aggregate(AggregateKind::RangeIntersectAgg),
         )?;
     }};
 }
@@ -698,6 +1173,196 @@ fn range_adjacent(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(range_compare!(left, right, adjacent_to)))
 }
 
+/// Compares two bounds using PostgreSQL's `range_cmp_bounds` ordering.
+fn compare_bounds<T: Ord>(
+    left: &Bound<T>,
+    left_lower: bool,
+    right: &Bound<T>,
+    right_lower: bool,
+) -> Ordering {
+    match (left, right) {
+        (Bound::Unbounded, Bound::Unbounded) => {
+            if left_lower == right_lower {
+                Ordering::Equal
+            } else if left_lower {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Bound::Unbounded, _) => {
+            if left_lower {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (_, Bound::Unbounded) => {
+            if right_lower {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        _ => {
+            let left_value = left.as_value().expect("finite bound");
+            let right_value = right.as_value().expect("finite bound");
+            let by_value = left_value.cmp(right_value);
+            if by_value != Ordering::Equal {
+                return by_value;
+            }
+            let left_included = matches!(left, Bound::Included(_));
+            let right_included = matches!(right, Bound::Included(_));
+            match (left_included, right_included) {
+                (true, true) => Ordering::Equal,
+                (false, false) => {
+                    if left_lower == right_lower {
+                        Ordering::Equal
+                    } else if left_lower {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, true) => {
+                    if left_lower {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (true, false) => {
+                    if right_lower {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compares two ranges using PostgreSQL's `range_cmp` ordering.
+fn compare_ranges<T: Ord>(left: &Range<T>, right: &Range<T>) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        (false, false) => {}
+    }
+    let lower = compare_bounds(&left.lower, true, &right.lower, true);
+    if lower != Ordering::Equal {
+        return lower;
+    }
+    compare_bounds(&left.upper, false, &right.upper, false)
+}
+
+/// Compares two ranges of the same family.
+fn range_cmp_values(left: &RangeDatum, right: &RangeDatum) -> Result<Ordering, FuncError> {
+    match (left, right) {
+        (RangeDatum::Int4(a), RangeDatum::Int4(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::Int8(a), RangeDatum::Int8(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::Date(a), RangeDatum::Date(b)) => Ok(compare_ranges(a, b)),
+        (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => Ok(compare_ranges(a, b)),
+        (a, b) => Err(range_mismatch(a, b)),
+    }
+}
+
+/// Converts an ordering to PostgreSQL's `int4` comparison result.
+fn ordering_to_int4(ordering: Ordering) -> i32 {
+    match ordering {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+/// `range_cmp(range, range)`: three-way comparison.
+fn range_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = range_arg(args, 0)?;
+    let right = range_arg(args, 1)?;
+    Ok(Datum::Int4(ordering_to_int4(range_cmp_values(
+        left, right,
+    )?)))
+}
+
+/// Builds a boolean range comparison function.
+macro_rules! range_cmp_fn {
+    ($name:ident, $pattern:pat) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = range_arg(args, 0)?;
+            let right = range_arg(args, 1)?;
+            let ordering = range_cmp_values(left, right)?;
+            Ok(Datum::Bool(matches!(ordering, $pattern)))
+        }
+    };
+}
+
+range_cmp_fn!(range_eq, Ordering::Equal);
+range_cmp_fn!(range_ne, Ordering::Less | Ordering::Greater);
+range_cmp_fn!(range_lt, Ordering::Less);
+range_cmp_fn!(range_le, Ordering::Less | Ordering::Equal);
+range_cmp_fn!(range_gt, Ordering::Greater);
+range_cmp_fn!(range_ge, Ordering::Greater | Ordering::Equal);
+
+/// `range &< range` semantics: does not extend to the right of.
+fn range_overleft_values<T: Ord>(left: &Range<T>, right: &Range<T>) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    compare_bounds(&left.upper, false, &right.upper, false) != Ordering::Greater
+}
+
+/// `range &> range` semantics: does not extend to the left of.
+fn range_overright_values<T: Ord>(left: &Range<T>, right: &Range<T>) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    compare_bounds(&left.lower, true, &right.lower, true) != Ordering::Less
+}
+
+/// Strictly-left-of semantics used by `range_before`.
+fn range_before_values<T: Ord>(left: &Range<T>, right: &Range<T>) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    compare_bounds(&left.upper, false, &right.lower, true) == Ordering::Less
+}
+
+/// Strictly-right-of semantics used by `range_after`.
+fn range_after_values<T: Ord>(left: &Range<T>, right: &Range<T>) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    compare_bounds(&left.lower, true, &right.upper, false) == Ordering::Greater
+}
+
+/// Builds a boolean predicate function over two ranges.
+macro_rules! range_bool_fn {
+    ($name:ident, $function:ident) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = range_arg(args, 0)?;
+            let right = range_arg(args, 1)?;
+            let result = match (left, right) {
+                (RangeDatum::Int4(a), RangeDatum::Int4(b)) => $function(a, b),
+                (RangeDatum::Int8(a), RangeDatum::Int8(b)) => $function(a, b),
+                (RangeDatum::Numeric(a), RangeDatum::Numeric(b)) => $function(a, b),
+                (RangeDatum::Date(a), RangeDatum::Date(b)) => $function(a, b),
+                (RangeDatum::Timestamp(a), RangeDatum::Timestamp(b)) => $function(a, b),
+                (a, b) => return Err(range_mismatch(a, b)),
+            };
+            Ok(Datum::Bool(result))
+        }
+    };
+}
+
+range_bool_fn!(range_overleft, range_overleft_values);
+range_bool_fn!(range_overright, range_overright_values);
+range_bool_fn!(range_before, range_before_values);
+range_bool_fn!(range_after, range_after_values);
+
 /// The set operation applied by `+`, `*` and `-` on ranges.
 #[derive(Clone, Copy)]
 enum RangeSetOp {
@@ -829,13 +1494,18 @@ fn multirange_left<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) 
 
 /// Returns whether two multiranges touch without overlapping.
 fn multirange_adjacent<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> bool {
-    match (left.ranges().last(), right.ranges().first()) {
-        (Some(left), Some(right)) if left.adjacent_to(right) => true,
-        _ => match (right.ranges().last(), left.ranges().first()) {
-            (Some(right), Some(left)) => right.adjacent_to(left),
-            _ => false,
-        },
+    let (Some(left_first), Some(left_last), Some(right_first), Some(right_last)) = (
+        left.ranges().first(),
+        left.ranges().last(),
+        right.ranges().first(),
+        right.ranges().last(),
+    ) else {
+        return false;
+    };
+    if adjacent_bounds(&left_last.upper, &right_first.lower) {
+        return true;
     }
+    adjacent_bounds(&right_last.upper, &left_first.lower)
 }
 
 /// Wraps a boolean multirange helper as a function.
@@ -879,6 +1549,334 @@ fn multi_right(args: &[Datum]) -> Result<Datum, FuncError> {
         left,
         multirange_left
     )))
+}
+
+/// Returns whether an upper bound touches a lower bound with exactly one side
+/// including the shared value.
+fn adjacent_bounds<T: PartialEq>(upper: &Bound<T>, lower: &Bound<T>) -> bool {
+    match (upper, lower) {
+        (Bound::Included(a), Bound::Excluded(b)) | (Bound::Excluded(a), Bound::Included(b)) => {
+            a == b
+        }
+        _ => false,
+    }
+}
+
+/// Compares two multiranges lexicographically by their normalized ranges.
+fn compare_multiranges<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> Ordering {
+    let left_ranges = left.ranges();
+    let right_ranges = right.ranges();
+    let max = left_ranges.len().max(right_ranges.len());
+    for index in 0..max {
+        if index >= left_ranges.len() {
+            return Ordering::Less;
+        }
+        if index >= right_ranges.len() {
+            return Ordering::Greater;
+        }
+        let ordering = compare_ranges(&left_ranges[index], &right_ranges[index]);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Compares two multiranges of the same family.
+fn multirange_cmp_values(
+    left: &MultirangeDatum,
+    right: &MultirangeDatum,
+) -> Result<Ordering, FuncError> {
+    match (left, right) {
+        (MultirangeDatum::Int4(a), MultirangeDatum::Int4(b)) => Ok(compare_multiranges(a, b)),
+        (MultirangeDatum::Int8(a), MultirangeDatum::Int8(b)) => Ok(compare_multiranges(a, b)),
+        (MultirangeDatum::Numeric(a), MultirangeDatum::Numeric(b)) => Ok(compare_multiranges(a, b)),
+        (MultirangeDatum::Date(a), MultirangeDatum::Date(b)) => Ok(compare_multiranges(a, b)),
+        (MultirangeDatum::Timestamp(a), MultirangeDatum::Timestamp(b)) => {
+            Ok(compare_multiranges(a, b))
+        }
+        (a, b) => Err(multirange_mismatch(a, b)),
+    }
+}
+
+/// `multirange_cmp(multirange, multirange)`: three-way comparison.
+fn multi_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = multirange_arg(args, 0)?;
+    let right = multirange_arg(args, 1)?;
+    Ok(Datum::Int4(ordering_to_int4(multirange_cmp_values(
+        left, right,
+    )?)))
+}
+
+/// Builds a boolean multirange comparison function.
+macro_rules! multirange_cmp_fn {
+    ($name:ident, $pattern:pat) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let left = multirange_arg(args, 0)?;
+            let right = multirange_arg(args, 1)?;
+            let ordering = multirange_cmp_values(left, right)?;
+            Ok(Datum::Bool(matches!(ordering, $pattern)))
+        }
+    };
+}
+
+multirange_cmp_fn!(multi_eq, Ordering::Equal);
+multirange_cmp_fn!(multi_ne, Ordering::Less | Ordering::Greater);
+multirange_cmp_fn!(multi_lt, Ordering::Less);
+multirange_cmp_fn!(multi_le, Ordering::Less | Ordering::Equal);
+multirange_cmp_fn!(multi_gt, Ordering::Greater);
+multirange_cmp_fn!(multi_ge, Ordering::Greater | Ordering::Equal);
+
+/// `multirange &< multirange`: does not extend to the right of.
+fn multirange_overleft<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> bool {
+    match (left.ranges().last(), right.ranges().last()) {
+        (Some(left), Some(right)) => range_overleft_values(left, right),
+        _ => false,
+    }
+}
+
+/// `multirange &> multirange`: does not extend to the left of.
+fn multirange_overright<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> bool {
+    match (left.ranges().first(), right.ranges().first()) {
+        (Some(left), Some(right)) => range_overright_values(left, right),
+        _ => false,
+    }
+}
+
+/// `multirange << multirange`: strictly left of.
+fn multirange_before<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> bool {
+    match (left.ranges().last(), right.ranges().first()) {
+        (Some(left), Some(right)) => range_before_values(left, right),
+        _ => false,
+    }
+}
+
+/// `multirange >> multirange`: strictly right of.
+fn multirange_after<T: Ord + Clone>(left: &Multirange<T>, right: &Multirange<T>) -> bool {
+    match (left.ranges().first(), right.ranges().last()) {
+        (Some(left), Some(right)) => range_after_values(left, right),
+        _ => false,
+    }
+}
+
+multirange_bool_fn!(multi_overleft, multirange_overleft);
+multirange_bool_fn!(multi_overright, multirange_overright);
+multirange_bool_fn!(multi_before, multirange_before);
+multirange_bool_fn!(multi_after, multirange_after);
+
+/// Returns whether any range of a multirange overlaps a range.
+fn multirange_overlaps_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    multirange
+        .ranges()
+        .iter()
+        .any(|candidate| candidate.overlaps(range))
+}
+
+/// Returns whether a multirange does not extend right of a range.
+fn multirange_overleft_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    match multirange.ranges().last() {
+        Some(last) => range_overleft_values(last, range),
+        None => false,
+    }
+}
+
+/// Returns whether a multirange does not extend left of a range.
+fn multirange_overright_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    match multirange.ranges().first() {
+        Some(first) => range_overright_values(first, range),
+        None => false,
+    }
+}
+
+/// Returns whether a multirange and a range are adjacent.
+fn multirange_adjacent_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    let (Some(first), Some(last)) = (multirange.ranges().first(), multirange.ranges().last())
+    else {
+        return false;
+    };
+    if range.is_empty() {
+        return false;
+    }
+    adjacent_bounds(&range.upper, &first.lower) || adjacent_bounds(&last.upper, &range.lower)
+}
+
+/// Returns whether a range and a multirange are adjacent.
+fn range_adjacent_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    multirange_adjacent_range_value(multirange, range)
+}
+
+/// Returns whether a range overlaps a multirange.
+fn range_overlaps_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    multirange_overlaps_range_value(multirange, range)
+}
+
+/// Returns whether a multirange is strictly left of a range.
+fn multirange_before_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    match multirange.ranges().last() {
+        Some(last) => range_before_values(last, range),
+        None => false,
+    }
+}
+
+/// Returns whether a range is strictly left of a multirange.
+fn range_before_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    match multirange.ranges().first() {
+        Some(first) => range_before_values(range, first),
+        None => false,
+    }
+}
+
+/// Returns whether a multirange is strictly right of a range.
+fn multirange_after_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    match multirange.ranges().first() {
+        Some(first) => range_after_values(first, range),
+        None => false,
+    }
+}
+
+/// Returns whether a range is strictly right of a multirange.
+fn range_after_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    match multirange.ranges().last() {
+        Some(last) => range_after_values(range, last),
+        None => false,
+    }
+}
+
+/// Returns whether a range contains every range of a multirange.
+fn range_contains_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    multirange
+        .ranges()
+        .iter()
+        .all(|item| range.contains_range(item))
+}
+
+/// Returns whether a multirange is contained by a range.
+fn multirange_contained_by_range_value<T: Ord + Clone>(
+    multirange: &Multirange<T>,
+    range: &Range<T>,
+) -> bool {
+    range_contains_multirange_value(range, multirange)
+}
+
+/// Builds an error for mismatched range and multirange families.
+fn multirange_range_mismatch(multirange: &MultirangeDatum, range: &RangeDatum) -> FuncError {
+    FuncError::InvalidArgument(format!(
+        "range types {} and {} do not match",
+        multirange.type_name(),
+        range.type_name()
+    ))
+}
+
+/// Builds a boolean predicate function taking a multirange then a range.
+macro_rules! multirange_range_bool_fn {
+    ($name:ident, $function:ident) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let multirange = multirange_arg(args, 0)?;
+            let range = range_arg(args, 1)?;
+            let result = match (multirange, range) {
+                (MultirangeDatum::Int4(m), RangeDatum::Int4(r)) => $function(m, r),
+                (MultirangeDatum::Int8(m), RangeDatum::Int8(r)) => $function(m, r),
+                (MultirangeDatum::Numeric(m), RangeDatum::Numeric(r)) => $function(m, r),
+                (MultirangeDatum::Date(m), RangeDatum::Date(r)) => $function(m, r),
+                (MultirangeDatum::Timestamp(m), RangeDatum::Timestamp(r)) => $function(m, r),
+                (m, r) => return Err(multirange_range_mismatch(m, r)),
+            };
+            Ok(Datum::Bool(result))
+        }
+    };
+}
+
+multirange_range_bool_fn!(multi_overlaps_range, multirange_overlaps_range_value);
+multirange_range_bool_fn!(multi_overleft_range, multirange_overleft_range_value);
+multirange_range_bool_fn!(multi_overright_range, multirange_overright_range_value);
+multirange_range_bool_fn!(multi_adjacent_range, multirange_adjacent_range_value);
+multirange_range_bool_fn!(multi_before_range, multirange_before_range_value);
+multirange_range_bool_fn!(multi_after_range, multirange_after_range_value);
+multirange_range_bool_fn!(
+    multi_contained_by_range,
+    multirange_contained_by_range_value
+);
+
+/// Builds a boolean predicate function taking a range then a multirange.
+macro_rules! range_multirange_bool_fn {
+    ($name:ident, $function:ident) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            let range = range_arg(args, 0)?;
+            let multirange = multirange_arg(args, 1)?;
+            let result = match (range, multirange) {
+                (RangeDatum::Int4(r), MultirangeDatum::Int4(m)) => $function(r, m),
+                (RangeDatum::Int8(r), MultirangeDatum::Int8(m)) => $function(r, m),
+                (RangeDatum::Numeric(r), MultirangeDatum::Numeric(m)) => $function(r, m),
+                (RangeDatum::Date(r), MultirangeDatum::Date(m)) => $function(r, m),
+                (RangeDatum::Timestamp(r), MultirangeDatum::Timestamp(m)) => $function(r, m),
+                (r, m) => return Err(multirange_range_mismatch(m, r)),
+            };
+            Ok(Datum::Bool(result))
+        }
+    };
+}
+
+range_multirange_bool_fn!(range_overlaps_multi, range_overlaps_multirange_value);
+range_multirange_bool_fn!(range_overleft_multi, range_overleft_multirange_value);
+range_multirange_bool_fn!(range_overright_multi, range_overright_multirange_value);
+range_multirange_bool_fn!(range_adjacent_multi, range_adjacent_multirange_value);
+range_multirange_bool_fn!(range_before_multi, range_before_multirange_value);
+range_multirange_bool_fn!(range_after_multi, range_after_multirange_value);
+range_multirange_bool_fn!(range_contains_multi, range_contains_multirange_value);
+
+/// Returns whether a range does not extend right of a multirange.
+fn range_overleft_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    match multirange.ranges().last() {
+        Some(last) => range_overleft_values(range, last),
+        None => false,
+    }
+}
+
+/// Returns whether a range does not extend left of a multirange.
+fn range_overright_multirange_value<T: Ord + Clone>(
+    range: &Range<T>,
+    multirange: &Multirange<T>,
+) -> bool {
+    match multirange.ranges().first() {
+        Some(first) => range_overright_values(range, first),
+        None => false,
+    }
 }
 
 /// Applies a multirange set operation, wrapping the result in its family.
@@ -932,6 +1930,26 @@ fn multi_difference(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Multirange(Box::new(multirange_set_apply!(
         left, right, difference
     ))))
+}
+
+/// Intersects two accumulated range or multirange values for
+/// `range_intersect_agg`.
+pub(crate) fn intersect_aggregate_values(left: &Datum, right: &Datum) -> Result<Datum, FuncError> {
+    match (left, right) {
+        (Datum::Range(a), Datum::Range(b)) => Ok(Datum::Range(Box::new(range_set_apply!(
+            &**a,
+            &**b,
+            RangeSetOp::Intersection
+        )))),
+        (Datum::Multirange(a), Datum::Multirange(b)) => Ok(Datum::Multirange(Box::new(
+            multirange_set_apply!(&**a, &**b, intersection),
+        ))),
+        (Datum::Null, other) => Ok(other.clone()),
+        (other, Datum::Null) => Ok(other.clone()),
+        _ => Err(FuncError::InvalidArgument(
+            "range_intersect_agg arguments must have matching types".into(),
+        )),
+    }
 }
 
 /// Returns a range's lower endpoint when it is non-empty.
