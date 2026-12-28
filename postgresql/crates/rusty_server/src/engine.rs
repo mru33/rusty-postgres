@@ -14431,6 +14431,40 @@ impl EngineInner {
         user: &str,
         database: &str,
     ) -> Result<Datum, DbError> {
+        let return_oid = meta.entry.return_type.value();
+        let result = self.invoke_plpgsql_call(
+            meta,
+            args,
+            xid,
+            command_counter,
+            batch_size,
+            access_method,
+            session_id,
+            user,
+            database,
+        )?;
+        if return_oid == oid::OID_VOID {
+            Ok(Datum::Null)
+        } else {
+            Ok(result.value)
+        }
+    }
+
+    /// Runs a user-defined PL/pgSQL function and returns its full result,
+    /// including the rows emitted by `RETURN NEXT` and `RETURN QUERY`.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_plpgsql_call(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+        xid: TransactionId,
+        command_counter: &mut u32,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+    ) -> Result<rusty_plpgsql::CallResult, DbError> {
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let params: Vec<rusty_plpgsql::ParamDef> = meta
             .entry
@@ -14466,14 +14500,9 @@ impl EngineInner {
             user: user.to_owned(),
             database: database.to_owned(),
         };
-        let result = function
+        function
             .call_with_resolver(args, &mut spi, &mut resolver)
-            .map_err(plpgsql_to_db)?;
-        if return_oid == oid::OID_VOID {
-            Ok(Datum::Null)
-        } else {
-            Ok(result.value)
-        }
+            .map_err(plpgsql_to_db)
     }
 
     fn call_procedure(
@@ -21144,6 +21173,25 @@ impl crate::user_functions::PlpgsqlRunner for EnginePlpgsqlRunner<'_> {
             &self.user,
             &self.database,
         )
+    }
+
+    fn call_set_function(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+    ) -> Result<Vec<Vec<Datum>>, DbError> {
+        let result = self.inner.invoke_plpgsql_call(
+            meta,
+            args,
+            self.xid,
+            self.command_counter,
+            self.batch_size,
+            &self.access_method,
+            self.session_id,
+            &self.user,
+            &self.database,
+        )?;
+        Ok(result.rows)
     }
 }
 

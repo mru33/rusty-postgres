@@ -28,10 +28,20 @@ use crate::state::SessionState;
 /// Maximum nesting depth of expanded function calls.
 pub(crate) const MAX_FUNCTION_DEPTH: usize = 32;
 
+/// The `record` type OID, used by `RETURNS TABLE` functions.
+const OID_RECORD: u32 = 2249;
+
 /// Executes a PL/pgSQL function on behalf of the statement expander.
 pub(crate) trait PlpgsqlRunner {
     /// Runs `meta` with the already evaluated `args` and returns its value.
     fn call_function(&mut self, meta: &FunctionMeta, args: &[Datum]) -> Result<Datum, DbError>;
+    /// Runs the set-returning `meta` with the already evaluated `args` and
+    /// returns the rows emitted by `RETURN NEXT` and `RETURN QUERY`.
+    fn call_set_function(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+    ) -> Result<Vec<Vec<Datum>>, DbError>;
 }
 
 /// What the expander does when it encounters a PL/pgSQL function call.
@@ -495,6 +505,11 @@ impl Expander<'_, '_> {
                 let Some((meta, func_call)) = user_srf else {
                     return self.rewrite_expr_srfs(call, depth);
                 };
+                if meta.language.eq_ignore_ascii_case("plpgsql") && self.options.is_none() {
+                    // Leave PL/pgSQL set-returning functions untouched until the
+                    // pass that has a runtime for them.
+                    return Ok(());
+                }
                 if *with_ordinality {
                     return Err(DbError::feature_not_supported(
                         "WITH ORDINALITY on user-defined functions",
@@ -574,9 +589,7 @@ impl Expander<'_, '_> {
         call: &FunctionCall,
     ) -> Result<SelectStmt, DbError> {
         if meta.language.eq_ignore_ascii_case("plpgsql") {
-            return Err(DbError::feature_not_supported(
-                "PL/pgSQL set-returning functions in FROM",
-            ));
+            return self.expand_plpgsql_from_srf(meta, call);
         }
         if !meta.language.eq_ignore_ascii_case("sql") {
             return Err(DbError::feature_not_supported(&format!(
@@ -603,6 +616,202 @@ impl Expander<'_, '_> {
             apply_srf_column_names(&mut select, &[meta.entry.name.clone()], false)?;
         }
         Ok(select)
+    }
+
+    /// Runs a PL/pgSQL set-returning function with constant arguments and
+    /// materializes its rows as a subquery.
+    fn expand_plpgsql_from_srf(
+        &mut self,
+        meta: &FunctionMeta,
+        call: &FunctionCall,
+    ) -> Result<SelectStmt, DbError> {
+        let Some(options) = self.options.as_mut() else {
+            return Err(DbError::feature_not_supported(
+                "PL/pgSQL set-returning functions in FROM",
+            ));
+        };
+        let rows = match &mut options.plpgsql {
+            PlpgsqlAction::Describe => {
+                return self.plpgsql_srf_select(meta, &[]);
+            }
+            PlpgsqlAction::Call(runner) => {
+                let args = eval_plpgsql_arguments(
+                    call,
+                    &options.params,
+                    &options.user,
+                    &options.database,
+                    options.backend_pid,
+                    "PL/pgSQL set-returning functions with non-constant arguments are not supported",
+                )?;
+                runner.call_set_function(meta, &args)?
+            }
+        };
+        self.plpgsql_srf_select(meta, &rows)
+    }
+
+    /// Builds a `SELECT` producing the rows of a PL/pgSQL set-returning
+    /// function, with declared column names and types.
+    fn plpgsql_srf_select(
+        &self,
+        meta: &FunctionMeta,
+        rows: &[Vec<Datum>],
+    ) -> Result<SelectStmt, DbError> {
+        use rusty_sql::ast::{Literal, SimpleSelect};
+        let span = Span::default();
+        let (names, types) = self.plpgsql_srf_columns(meta, rows);
+        if rows.is_empty() {
+            let targets: Vec<SelectItem> = names
+                .iter()
+                .zip(&types)
+                .map(|(name, type_oid)| {
+                    let null = Expr {
+                        kind: ExprKind::Literal(Literal::Null),
+                        span,
+                    };
+                    SelectItem {
+                        kind: SelectItemKind::Expr(self.cast_to_oid(null, *type_oid)),
+                        alias: Some(Ident {
+                            value: name.clone(),
+                            quoted: false,
+                            span,
+                        }),
+                        span,
+                    }
+                })
+                .collect();
+            return Ok(SelectStmt {
+                with: None,
+                body: SelectBody::Simple(Box::new(SimpleSelect {
+                    distinct: None,
+                    targets,
+                    into: None,
+                    from: Vec::new(),
+                    selection: Some(Expr {
+                        kind: ExprKind::Literal(Literal::Boolean(false)),
+                        span,
+                    }),
+                    group_by: Vec::new(),
+                    having: None,
+                    window: Vec::new(),
+                    span,
+                })),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                fetch: None,
+                locking: Vec::new(),
+                span,
+            });
+        }
+        let value_rows: Vec<Vec<Expr>> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        let type_oid = types.get(index).copied().unwrap_or(oid::OID_INVALID);
+                        self.cast_to_oid(datum_expr(value), type_oid)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut select = SelectStmt {
+            with: None,
+            body: SelectBody::Values {
+                rows: value_rows,
+                span,
+            },
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            fetch: None,
+            locking: Vec::new(),
+            span,
+        };
+        apply_srf_column_names(&mut select, &names, true)?;
+        Ok(select)
+    }
+
+    /// Determines the column names and type OIDs of a PL/pgSQL set-returning
+    /// function from its declaration and emitted rows.
+    fn plpgsql_srf_columns(
+        &self,
+        meta: &FunctionMeta,
+        rows: &[Vec<Datum>],
+    ) -> (Vec<String>, Vec<u32>) {
+        let row_width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let return_oid = meta.entry.return_type.value();
+        let infer_type = |index: usize| {
+            rows.iter()
+                .filter_map(|row| row.get(index))
+                .find(|value| !value.is_null())
+                .map(Datum::type_oid)
+                .filter(|type_oid| *type_oid != oid::OID_INVALID)
+                .unwrap_or(oid::OID_TEXT)
+        };
+        if !meta.returns_table.is_empty() {
+            let width = meta.returns_table.len().max(row_width);
+            let mut names = Vec::with_capacity(width);
+            let mut types = Vec::with_capacity(width);
+            for index in 0..width {
+                if let Some((name, type_oid)) = meta.returns_table.get(index) {
+                    names.push(name.clone());
+                    types.push(*type_oid);
+                } else {
+                    names.push(format!("column{}", index + 1));
+                    types.push(infer_type(index));
+                }
+            }
+            return (names, types);
+        }
+        let width = row_width.max(1);
+        if width == 1 && return_oid != oid::OID_INVALID && return_oid != OID_RECORD {
+            return (vec![meta.entry.name.clone()], vec![return_oid]);
+        }
+        let names = if width == 1 {
+            vec![meta.entry.name.clone()]
+        } else {
+            (1..=width).map(|index| format!("column{index}")).collect()
+        };
+        let types = (0..width).map(infer_type).collect();
+        (names, types)
+    }
+
+    /// Casts `expr` to the named type of `type_oid`, if the type is known.
+    fn cast_to_oid(&self, expr: Expr, type_oid: u32) -> Expr {
+        if type_oid == oid::OID_INVALID || type_oid == OID_RECORD {
+            return expr;
+        }
+        let name = self
+            .catalog
+            .type_name(rusty_catalog::Oid::new(type_oid))
+            .or_else(|| {
+                let name = rusty_funcs::type_name(type_oid);
+                (!name.eq_ignore_ascii_case("unknown")).then(|| name.to_owned())
+            });
+        let Some(name) = name else {
+            return expr;
+        };
+        if name.eq_ignore_ascii_case("unknown") || name.eq_ignore_ascii_case("record") {
+            return expr;
+        }
+        let span = expr.span;
+        let words: Vec<String> = name.split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() {
+            return expr;
+        }
+        Expr {
+            kind: ExprKind::Cast {
+                expr: Box::new(expr),
+                type_name: TypeName {
+                    words,
+                    modifiers: Vec::new(),
+                    array_dims: Vec::new(),
+                    span,
+                },
+            },
+            span,
+        }
     }
 
     fn expand_call(
@@ -658,6 +867,7 @@ impl Expander<'_, '_> {
                     &options.user,
                     &options.database,
                     options.backend_pid,
+                    "PL/pgSQL functions with non-constant arguments are not supported",
                 )?;
                 let value = runner.call_function(meta, &args)?;
                 let kind = datum_expr(&value).kind;
@@ -683,6 +893,7 @@ fn eval_plpgsql_arguments(
     user: &str,
     database: &str,
     backend_pid: i32,
+    non_constant_message: &str,
 ) -> Result<Vec<Datum>, DbError> {
     let mut state = SessionState::new(
         GucMap::with_defaults(),
@@ -698,7 +909,7 @@ fn eval_plpgsql_arguments(
         if !is_constant_argument(expr, state.params.len()) {
             return Err(DbError::new(
                 sqlstate::FEATURE_NOT_SUPPORTED,
-                "PL/pgSQL functions with non-constant arguments are not supported",
+                non_constant_message,
             ));
         }
         values.push(crate::exec::eval_expr(&state, expr)?.datum);
