@@ -1504,10 +1504,24 @@ impl Session {
             }
         };
         let fields = match &statement {
-            Some(statement) => match &self.engine {
-                Some(engine) if engine_describes(statement) => engine.describe(statement)?,
-                _ => dispatch::describe(&self.state, statement)?,
-            },
+            Some(statement) => {
+                let route_to_engine = match &self.engine {
+                    Some(engine) => {
+                        engine_describes(statement)
+                            || (matches!(statement, Statement::Select(_))
+                                && engine.uses_user_function(statement)?)
+                    }
+                    None => false,
+                };
+                if route_to_engine {
+                    self.engine
+                        .as_ref()
+                        .expect("engine checked above")
+                        .describe(statement)?
+                } else {
+                    dispatch::describe(&self.state, statement)?
+                }
+            }
             None => None,
         };
         self.prepared.insert(
@@ -1785,7 +1799,10 @@ impl Session {
             if let Statement::Transaction(transaction) = statement {
                 return self.execute_transaction(&engine, transaction);
             }
-            if needs_engine(statement) {
+            let route_to_engine = needs_engine(statement)
+                || (matches!(statement, Statement::Select(_))
+                    && engine.uses_user_function(statement)?);
+            if route_to_engine {
                 let batch_size = self
                     .state
                     .gucs
@@ -2498,6 +2515,7 @@ fn engine_describes(statement: &Statement) -> bool {
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
+            | Statement::Call(_)
             | Statement::Explain(_)
             | Statement::CreateTable(_)
             | Statement::CreateTableAs(_)
@@ -2630,6 +2648,7 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateCollation(_)
         | Statement::AlterCollation(_) => true,
         Statement::Do(_) => true,
+        Statement::Call(_) => true,
         Statement::Drop(_) => true,
         Statement::Merge(_) => true,
         Statement::Utility(utility)

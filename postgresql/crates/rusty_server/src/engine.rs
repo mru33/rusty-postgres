@@ -478,6 +478,10 @@ enum Request {
         statement: Statement,
         reply: SyncSender<Result<Option<Vec<rusty_pgwire::FieldDescription>>, DbError>>,
     },
+    UsesUserFunction {
+        statement: Statement,
+        reply: SyncSender<bool>,
+    },
     CopyColumns {
         statement: CopyStmt,
         reply: SyncSender<Result<usize, DbError>>,
@@ -987,6 +991,20 @@ impl Engine {
         result
     }
 
+    /// Returns whether `statement` calls a user-defined function.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] when the engine thread is gone.
+    pub(crate) fn uses_user_function(&self, statement: &Statement) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::UsesUserFunction {
+            statement: statement.clone(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())
+    }
+
     /// Returns the row shape of a statement for the extended protocol's
     /// `Describe` message.
     ///
@@ -1102,6 +1120,17 @@ fn engine_loop(requests: Receiver<Request>) {
                 };
                 let _ = reply.send(result);
             }
+            Request::UsesUserFunction { statement, reply } => {
+                let result = match inner.as_ref() {
+                    Some(inner) => crate::user_functions::statement_uses_function(
+                        &inner.ddl.functions,
+                        &inner.catalog,
+                        &statement,
+                    ),
+                    None => false,
+                };
+                let _ = reply.send(result);
+            }
             Request::CopyColumns { statement, reply } => {
                 let result = match inner.as_ref() {
                     Some(inner) => inner.copy_columns(&statement),
@@ -1184,6 +1213,13 @@ fn describe_statement(
     inner: &EngineInner,
     statement: &Statement,
 ) -> Result<Option<Vec<rusty_pgwire::FieldDescription>>, DbError> {
+    let mut expanded = statement.clone();
+    crate::user_functions::expand_statement(
+        &inner.ddl.functions,
+        &inner.catalog,
+        &mut expanded,
+    )?;
+    let statement = &expanded;
     match statement {
         Statement::CreateTable(_)
         | Statement::CreatePublication(_)
@@ -2837,11 +2873,21 @@ impl EngineInner {
     fn run_context(
         &mut self,
         mut context: TxnContext,
-        statement: Statement,
+        mut statement: Statement,
         params: Vec<rusty_types::Datum>,
         batch_size: usize,
         access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
+        if let Err(error) = crate::user_functions::expand_statement(
+            &self.ddl.functions,
+            &self.catalog,
+            &mut statement,
+        ) {
+            if !context.explicit {
+                context.clear();
+            }
+            return (context, Err(error));
+        }
         let write = is_write(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
             Ok(prepared) => prepared,
@@ -3202,6 +3248,13 @@ impl EngineInner {
         database: &str,
         command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
+        let mut expanded = statement.clone();
+        crate::user_functions::expand_statement(
+            &self.ddl.functions,
+            &self.catalog,
+            &mut expanded,
+        )?;
+        let statement = &expanded;
         match statement {
             Statement::CreateTable(create) => {
                 self.create_table(create, access_method, xid, command_id, session_id, &user)
@@ -3288,7 +3341,18 @@ impl EngineInner {
             Statement::CreateFunction(create) => {
                 self.create_function(create, xid, command_id, &user)
             }
-            Statement::Call(call) => self.call_procedure(call, xid, command_id),            Statement::CreateLanguage(create) => self.create_language(create, xid, command_id),
+            Statement::Call(call) => self.call_procedure(
+                call,
+                xid,
+                command_id,
+                batch_size,
+                access_method,
+                session_id,
+                user,
+                database,
+                command_counter,
+            ),
+            Statement::CreateLanguage(create) => self.create_language(create, xid, command_id),
             Statement::CreateTablespace(create) => {
                 self.create_tablespace(create, xid, command_id, &user)
             }
@@ -11802,11 +11866,18 @@ impl EngineInner {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_procedure(
         &mut self,
         call: &rusty_sql::ast::CallStmt,
         xid: TransactionId,
-        command_id: CommandId,
+        _command_id: CommandId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         let name = call
             .name
@@ -11826,30 +11897,65 @@ impl EngineInner {
                 format!("procedure {name} does not exist"),
             ));
         };
-        if meta.language.eq_ignore_ascii_case("plpgsql") {
+        let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
+        if meta.language.eq_ignore_ascii_case("sql") {
+            let statements = rusty_sql::parse_sql(body).map_err(|error| {
+                DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("{} at or near \"{}\"", error.message, error.near),
+                )
+            })?;
+            for mut statement in statements {
+                if matches!(statement, Statement::Empty(_)) {
+                    continue;
+                }
+                crate::user_functions::expand_statement(
+                    &self.ddl.functions,
+                    &self.catalog,
+                    &mut statement,
+                )?;
+                *command_counter = command_counter.saturating_add(1);
+                let inner_command_id = CommandId::from_u32(*command_counter);
+                let snapshot = self.snapshot(inner_command_id);
+                self.run(
+                    &statement,
+                    &[],
+                    &snapshot,
+                    xid,
+                    inner_command_id,
+                    batch_size.max(1),
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?;
+            }
+        } else if meta.language.eq_ignore_ascii_case("plpgsql") {
             let params: Vec<rusty_plpgsql::ParamDef> = meta
                 .arg_names
                 .iter()
                 .zip(meta.entry.arg_types.iter())
                 .map(|(n, oid)| rusty_plpgsql::ParamDef::new(n.clone(), oid.value()))
                 .collect();
-            let mut function = rusty_plpgsql::PlpgsqlFunction::compile_procedure(
-                meta.body.as_deref().unwrap_or(&meta.entry.source),
-                &params,
-            )
-            .map_err(plpgsql_to_db)?;
-            let mut command_counter = 0u32;
+            let mut function = rusty_plpgsql::PlpgsqlFunction::compile_procedure(body, &params)
+                .map_err(plpgsql_to_db)?;
             let mut spi = EngineSpi {
                 inner: self,
                 xid,
-                command_counter: &mut command_counter,
-                batch_size: 1000,
-                access_method: "heap".to_owned(),
-                session_id: 0,
-                user: "postgres".to_owned(),
-                database: "postgres".to_owned(),
+                command_counter,
+                batch_size: batch_size.max(1),
+                access_method: access_method.to_owned(),
+                session_id,
+                user: user.to_owned(),
+                database: database.to_owned(),
             };
             function.call(&[], &mut spi).map_err(plpgsql_to_db)?;
+        } else {
+            return Err(DbError::feature_not_supported(&format!(
+                "procedures in language \"{}\"",
+                meta.language
+            )));
         }
         Ok(QueryResult::command("CALL"))
     }
@@ -16816,6 +16922,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::AlterCollation(_) => true,
         Statement::Drop(_) => true,
         Statement::Do(_) => true,
+        Statement::Call(_) => true,
         Statement::Utility(utility)
             if matches!(utility.kind.as_str(), "REFRESH" | "DROP OWNED" | "REASSIGN OWNED") =>
         {
@@ -17087,6 +17194,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Comment(_) => "COMMENT",
         Statement::SecurityLabel(_) => "SECURITY LABEL",
         Statement::Do(_) => "DO",
+        Statement::Call(_) => "CALL",
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
         _ => "statement",
@@ -17902,6 +18010,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
             Some(TxnLockMode::RowExclusive)
         }
+        Statement::Call(_) => Some(TxnLockMode::RowExclusive),
         Statement::CreateIndex(_) => Some(TxnLockMode::Share),
         Statement::Drop(_)
         | Statement::AlterTable(_)
