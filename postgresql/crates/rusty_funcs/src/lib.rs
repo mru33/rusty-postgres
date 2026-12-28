@@ -120,6 +120,7 @@ mod geometry;
 mod hash;
 mod hooks;
 mod introspect;
+mod json_query;
 mod jsonb;
 mod jsonpath;
 mod keywords;
@@ -155,6 +156,10 @@ pub use introspect::{CatalogIntrospectData, catalog_introspect, set_catalog_intr
 pub use hooks::{
     DomainTypeResolver, EnumTypeResolver, cast_to_domain, set_domain_type_resolver,
     set_enum_type_resolver,
+};
+pub use json_query::{
+    JsonBehaviorKind, JsonFuncKind, JsonFuncOutcome, ResolvedJsonOutcome, eval_json_function,
+    resolve_json_outcome,
 };
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};

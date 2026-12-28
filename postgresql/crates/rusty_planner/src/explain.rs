@@ -870,6 +870,17 @@ pub fn render_expr(expr: &Expr) -> String {
             "GROUPING({})",
             args.iter().map(render_expr).collect::<Vec<_>>().join(", ")
         ),
+        Expr::JsonFunction {
+            kind,
+            context,
+            path,
+            ..
+        } => format!(
+            "{}({}, {})",
+            kind.sql_name().to_uppercase(),
+            render_expr(context),
+            render_expr(path)
+        ),
         Expr::Default => "DEFAULT".to_owned(),
     }
 }

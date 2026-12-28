@@ -11,11 +11,14 @@ use std::cmp::Ordering;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use rusty_funcs::{AggregateKind, Registry, cast};
+use rusty_funcs::{
+    AggregateKind, JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, cast,
+    eval_json_function, resolve_json_outcome,
+};
 use rusty_planner::plan::{PlanColumn, WindowAggPlan};
 use rusty_planner::query::{
-    AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, OpKind, SubPlanKind,
-    UnaryKind, Var, WindowFuncExpr,
+    AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, JsonBehaviorExpr, OpKind,
+    SubPlanKind, UnaryKind, Var, WindowFuncExpr,
 };
 use rusty_planner::types::OID_RECORD;
 use rusty_types::datum::Datum;
@@ -274,6 +277,13 @@ fn var_expr(varno: usize, varattno: i16, name: &str, var_type: u32) -> Expr {
     })
 }
 
+/// A compiled `ON EMPTY`/`ON ERROR` behavior of a SQL/JSON function.
+#[derive(Clone, Debug)]
+struct CompiledJsonBehavior {
+    kind: JsonBehaviorKind,
+    expr: Option<Box<CompiledExpr>>,
+}
+
 /// The kind of a compiled expression.
 #[derive(Clone, Debug)]
 enum ExprKind {
@@ -370,6 +380,13 @@ enum ExprKind {
         negated: bool,
         compare: Option<OpKind>,
         all: bool,
+    },
+    JsonFunction {
+        kind: JsonFuncKind,
+        context: Box<CompiledExpr>,
+        path: Box<CompiledExpr>,
+        on_empty: CompiledJsonBehavior,
+        on_error: CompiledJsonBehavior,
     },
 }
 
@@ -944,6 +961,38 @@ impl CompiledExpr {
                 }
                 Vector::try_from_datums(&out, OID_BOOL)
             }
+            ExprKind::JsonFunction {
+                kind,
+                context,
+                path,
+                on_empty,
+                on_error,
+            } => {
+                let context_vector = context.eval(batch)?;
+                let path_vector = path.eval(batch)?;
+                let mut out = Vec::with_capacity(batch.len());
+                for row in 0..batch.len() {
+                    let context_value = context_vector.get(row).unwrap_or(Datum::Null);
+                    let path_value = path_vector.get(row).unwrap_or(Datum::Null);
+                    let outcome =
+                        eval_json_function(*kind, &context_value, &path_value, self.type_oid)
+                            .map_err(ExecError::Function)?;
+                    let resolved =
+                        resolve_json_outcome(outcome, on_empty.kind, on_error.kind, self.type_oid)
+                            .map_err(ExecError::Function)?;
+                    let value = match resolved {
+                        ResolvedJsonOutcome::Value(value) => value,
+                        ResolvedJsonOutcome::DefaultEmpty => {
+                            eval_json_default(on_empty, batch, row)?
+                        }
+                        ResolvedJsonOutcome::DefaultError => {
+                            eval_json_default(on_error, batch, row)?
+                        }
+                    };
+                    out.push(value);
+                }
+                Vector::try_from_datums(&out, self.type_oid)
+            }
             ExprKind::Subquery {
                 entry,
                 scope,
@@ -1042,6 +1091,25 @@ impl CompiledExpr {
         }
         Ok(Vector::Bool(values))
     }
+}
+
+/// Evaluates a compiled `ON EMPTY`/`ON ERROR` `DEFAULT` expression at one row
+/// of `batch`.
+fn eval_json_default(
+    behavior: &CompiledJsonBehavior,
+    batch: &Batch,
+    row: usize,
+) -> Result<Datum, ExecError> {
+    let Some(expr) = &behavior.expr else {
+        return Ok(Datum::Null);
+    };
+    let mut mask = vec![false; batch.len()];
+    if let Some(keep) = mask.get_mut(row) {
+        *keep = true;
+    }
+    let single = batch.filter(&mask);
+    let vector = expr.eval(&single)?;
+    Ok(vector.get(0).unwrap_or(Datum::Null))
 }
 
 /// Extracts an integer subscript from a datum.
@@ -1565,6 +1633,24 @@ impl<'a> ExprCompiler<'a> {
         })
     }
 
+    /// Compiles one `ON EMPTY`/`ON ERROR` behavior.
+    fn compile_json_behavior(
+        &self,
+        behavior: &Option<JsonBehaviorExpr>,
+    ) -> Result<CompiledJsonBehavior, ExecError> {
+        let kind = behavior
+            .as_ref()
+            .map_or(JsonBehaviorKind::Null, |behavior| behavior.kind);
+        let expr = match behavior
+            .as_ref()
+            .and_then(|behavior| behavior.expr.as_deref())
+        {
+            Some(expr) => Some(Box::new(self.compile(expr)?)),
+            None => None,
+        };
+        Ok(CompiledJsonBehavior { kind, expr })
+    }
+
     /// Compiles one expression.
     ///
     /// # Errors
@@ -1824,6 +1910,24 @@ impl<'a> ExprCompiler<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(self.function(name.clone(), args, *result_type))
             }
+            Expr::JsonFunction {
+                kind,
+                context,
+                path,
+                on_empty,
+                on_error,
+                result_type,
+            } => Ok(CompiledExpr::new(
+                ExprKind::JsonFunction {
+                    kind: *kind,
+                    context: Box::new(self.compile(context)?),
+                    path: Box::new(self.compile(path)?),
+                    on_empty: self.compile_json_behavior(on_empty)?,
+                    on_error: self.compile_json_behavior(on_error)?,
+                },
+                *result_type,
+                self.registry(),
+            )),
             Expr::Aggregate(aggregate) => Err(ExecError::Plan(format!(
                 "aggregate {} is not available from the input",
                 aggregate.name

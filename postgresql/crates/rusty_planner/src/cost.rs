@@ -902,7 +902,7 @@ pub fn selectivity(expr: &Expr) -> f64 {
         Expr::InList { list, .. } => (list.len() as f64 * DEFAULT_EQ_SEL).min(1.0),
         Expr::Like { .. } => DEFAULT_MATCH_SEL,
         Expr::Cast { expr, .. } => selectivity(expr),
-        Expr::Func { .. } | Expr::Aggregate(_) => DEFAULT_FUNCTION_SEL,
+        Expr::Func { .. } | Expr::Aggregate(_) | Expr::JsonFunction { .. } => DEFAULT_FUNCTION_SEL,
         Expr::Case { .. }
         | Expr::Coalesce { .. }
         | Expr::NullIf { .. }

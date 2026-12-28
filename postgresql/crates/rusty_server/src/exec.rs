@@ -10,7 +10,10 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use rusty_funcs::{FuncError, Registry};
+use rusty_funcs::{
+    FuncError, JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, eval_json_function,
+    resolve_json_outcome,
+};
 use rusty_regex::{
     Regex, RegexError, like_match_with_escape, like_to_regex_with_escape,
     similar_to_regex_with_escape,
@@ -224,6 +227,7 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
             cast_value(value, &typed.type_name.words, &modifiers)
         }
         ExprKind::Interval(interval) => eval_interval(&interval.value, &interval.fields),
+        ExprKind::JsonFunction(function) => eval_sql_json_function(state, function),
         ExprKind::Subquery(select) => eval_scalar_subquery(state, select),
         ExprKind::Exists(select) => eval_exists_subquery(state, select),
         ExprKind::InSubquery {
@@ -260,6 +264,108 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
             expression_name(other)
         ))),
     }
+}
+
+/// Converts a SQL/JSON function kind from the AST.
+fn sql_json_kind(kind: &rusty_sql::ast::JsonFunctionKind) -> JsonFuncKind {
+    match kind {
+        rusty_sql::ast::JsonFunctionKind::Exists => JsonFuncKind::Exists,
+        rusty_sql::ast::JsonFunctionKind::Value => JsonFuncKind::Value,
+        rusty_sql::ast::JsonFunctionKind::Query => JsonFuncKind::Query,
+    }
+}
+
+/// Converts a SQL/JSON behavior kind from the AST.
+fn sql_json_behavior_kind(kind: &rusty_sql::ast::JsonBehaviorKind) -> JsonBehaviorKind {
+    match kind {
+        rusty_sql::ast::JsonBehaviorKind::Error => JsonBehaviorKind::Error,
+        rusty_sql::ast::JsonBehaviorKind::Null => JsonBehaviorKind::Null,
+        rusty_sql::ast::JsonBehaviorKind::Default => JsonBehaviorKind::Default,
+        rusty_sql::ast::JsonBehaviorKind::Empty => JsonBehaviorKind::Empty,
+        rusty_sql::ast::JsonBehaviorKind::EmptyArray => JsonBehaviorKind::EmptyArray,
+        rusty_sql::ast::JsonBehaviorKind::EmptyObject => JsonBehaviorKind::EmptyObject,
+        rusty_sql::ast::JsonBehaviorKind::True => JsonBehaviorKind::True,
+        rusty_sql::ast::JsonBehaviorKind::False => JsonBehaviorKind::False,
+        rusty_sql::ast::JsonBehaviorKind::Unknown => JsonBehaviorKind::Unknown,
+    }
+}
+
+/// Evaluates a `DEFAULT` expression of a SQL/JSON behavior.
+fn eval_json_default(
+    state: &SessionState,
+    behavior: Option<&rusty_sql::ast::JsonBehavior>,
+    result_type: u32,
+) -> Result<Datum, DbError> {
+    let Some(expr) = behavior.and_then(|behavior| behavior.expr.as_deref()) else {
+        return Ok(Datum::Null);
+    };
+    let value = eval_expr(state, expr)?;
+    if value.datum.is_null()
+        || value.type_oid == result_type
+        || result_type == oid::OID_INVALID
+        || result_type == 705
+        || result_type == rusty_funcs::OID_ANY
+    {
+        Ok(value.datum)
+    } else {
+        rusty_funcs::cast(&value.datum, result_type).map_err(function_error)
+    }
+}
+
+/// Evaluates a SQL/JSON query function (`JSON_EXISTS`, `JSON_VALUE` or
+/// `JSON_QUERY`) in a constant expression.
+fn eval_sql_json_function(
+    state: &SessionState,
+    function: &rusty_sql::ast::JsonFunction,
+) -> Result<Value, DbError> {
+    let kind = sql_json_kind(&function.kind);
+    let result_type = match kind {
+        JsonFuncKind::Exists => oid::OID_BOOL,
+        JsonFuncKind::Value | JsonFuncKind::Query => match &function.returning {
+            Some(type_name) => cast_target_oid(&type_name.words).ok_or_else(|| {
+                DbError::new(
+                    "42704",
+                    format!("type \"{}\" does not exist", type_name.words.join(" ")),
+                )
+            })?,
+            None => kind.default_returning(),
+        },
+    };
+    let context = eval_expr(state, &function.context)?;
+    let path = eval_expr(state, &function.path)?;
+    let outcome = eval_json_function(kind, &context.datum, &path.datum, result_type)
+        .map_err(function_error)?;
+    let empty_behavior = function
+        .on_empty
+        .as_ref()
+        .map_or(JsonBehaviorKind::Null, |behavior| {
+            sql_json_behavior_kind(&behavior.kind)
+        });
+    let default_error = match kind {
+        JsonFuncKind::Exists => JsonBehaviorKind::False,
+        JsonFuncKind::Value | JsonFuncKind::Query => JsonBehaviorKind::Null,
+    };
+    let error_behavior = function
+        .on_error
+        .as_ref()
+        .map_or(default_error, |behavior| {
+            sql_json_behavior_kind(&behavior.kind)
+        });
+    let datum = match resolve_json_outcome(outcome, empty_behavior, error_behavior, result_type)
+        .map_err(function_error)?
+    {
+        ResolvedJsonOutcome::Value(value) => value,
+        ResolvedJsonOutcome::DefaultEmpty => {
+            eval_json_default(state, function.on_empty.as_ref(), result_type)?
+        }
+        ResolvedJsonOutcome::DefaultError => {
+            eval_json_default(state, function.on_error.as_ref(), result_type)?
+        }
+    };
+    Ok(Value {
+        datum,
+        type_oid: result_type,
+    })
 }
 
 fn eval_literal(literal: &Literal) -> Result<Value, DbError> {

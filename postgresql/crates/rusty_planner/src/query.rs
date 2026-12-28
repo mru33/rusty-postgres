@@ -505,8 +505,32 @@ pub enum Expr {
         /// Result type OID (`integer`).
         result_type: u32,
     },
+    /// A SQL/JSON query function (`JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY`).
+    JsonFunction {
+        /// Which function.
+        kind: rusty_funcs::JsonFuncKind,
+        /// JSON context expression.
+        context: Box<Expr>,
+        /// JSON path expression.
+        path: Box<Expr>,
+        /// `ON EMPTY` behavior, if explicitly written.
+        on_empty: Option<JsonBehaviorExpr>,
+        /// `ON ERROR` behavior, if explicitly written.
+        on_error: Option<JsonBehaviorExpr>,
+        /// Result type OID.
+        result_type: u32,
+    },
     /// The `DEFAULT` keyword in `INSERT`/`UPDATE`.
     Default,
+}
+
+/// A resolved `ON EMPTY`/`ON ERROR` behavior of a SQL/JSON function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonBehaviorExpr {
+    /// The behavior kind.
+    pub kind: rusty_funcs::JsonBehaviorKind,
+    /// The expression of a `DEFAULT` behavior.
+    pub expr: Option<Box<Expr>>,
 }
 
 impl Expr {
@@ -524,7 +548,8 @@ impl Expr {
             | Self::Coalesce { result_type, .. }
             | Self::NullIf { result_type, .. }
             | Self::Greatest { result_type, .. }
-            | Self::Least { result_type, .. } => *result_type,
+            | Self::Least { result_type, .. }
+            | Self::JsonFunction { result_type, .. } => *result_type,
             Self::Aggregate(aggregate) => aggregate.result_type,
             Self::WindowFunc(window) => window.result_type,
             Self::Grouping { result_type, .. } => *result_type,
@@ -622,6 +647,24 @@ impl Expr {
                 .iter()
                 .any(|expr| expr.contains_aggregate()),
             Self::Grouping { args, .. } => args.iter().any(Self::contains_aggregate),
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.contains_aggregate()
+                    || path.contains_aggregate()
+                    || on_empty
+                        .as_ref()
+                        .and_then(|behavior| behavior.expr.as_deref())
+                        .is_some_and(Self::contains_aggregate)
+                    || on_error
+                        .as_ref()
+                        .and_then(|behavior| behavior.expr.as_deref())
+                        .is_some_and(Self::contains_aggregate)
+            }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => false,
         }
     }
@@ -746,6 +789,21 @@ impl Expr {
                     arg.collect_vars(out);
                 }
             }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_vars(out);
+                path.collect_vars(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_vars(out);
+                    }
+                }
+            }
             Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -854,6 +912,21 @@ impl Expr {
             Self::Grouping { args, .. } => {
                 for arg in args {
                     arg.collect_non_aggregate_vars(out);
+                }
+            }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_non_aggregate_vars(out);
+                path.collect_non_aggregate_vars(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_non_aggregate_vars(out);
+                    }
                 }
             }
             Self::Var(var) => out.push(var.clone()),
@@ -995,6 +1068,21 @@ impl Expr {
             Self::Grouping { args, .. } => {
                 for arg in args {
                     arg.collect_subqueries(out);
+                }
+            }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_subqueries(out);
+                path.collect_subqueries(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_subqueries(out);
+                    }
                 }
             }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
@@ -1140,6 +1228,21 @@ impl Expr {
                     arg.collect_aggregates(out);
                 }
             }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_aggregates(out);
+                path.collect_aggregates(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_aggregates(out);
+                    }
+                }
+            }
             Self::Var(_) | Self::Const(_) | Self::Param(_) | Self::Default => {}
         }
     }
@@ -1257,6 +1360,21 @@ impl Expr {
             Self::Grouping { args, .. } => {
                 for arg in args {
                     arg.collect_windows(out);
+                }
+            }
+            Self::JsonFunction {
+                context,
+                path,
+                on_empty,
+                on_error,
+                ..
+            } => {
+                context.collect_windows(out);
+                path.collect_windows(out);
+                for behavior in [on_empty, on_error].into_iter().flatten() {
+                    if let Some(expr) = &behavior.expr {
+                        expr.collect_windows(out);
+                    }
                 }
             }
             Self::WindowFunc(_)
