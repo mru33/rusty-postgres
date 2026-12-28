@@ -2817,10 +2817,46 @@ impl<'a> Parser<'a> {
         ) {
             offset += 1;
         }
-        matches!(
+        if !matches!(
             self.token_at(offset).kind,
             TokenKind::Keyword(Keyword::Select | Keyword::Values | Keyword::With | Keyword::Table)
-        )
+        ) {
+            return false;
+        }
+        if offset == 0 {
+            return true;
+        }
+        // When the query is wrapped in extra parentheses, make sure the
+        // matching close paren ends the query body: otherwise constructs like
+        // `((SELECT 1) + 1)` are ordinary expressions containing a subquery.
+        let mut depth = offset;
+        let mut index = offset;
+        loop {
+            match self.token_at(index).kind {
+                TokenKind::Punct(Punct::LeftParen) => depth += 1,
+                TokenKind::Punct(Punct::RightParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(
+                            self.token_at(index + 1).kind,
+                            TokenKind::Punct(Punct::RightParen)
+                                | TokenKind::Keyword(
+                                    Keyword::Union
+                                        | Keyword::Intersect
+                                        | Keyword::Except
+                                        | Keyword::Order
+                                        | Keyword::Limit
+                                        | Keyword::Offset
+                                        | Keyword::Fetch
+                                )
+                        );
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            index += 1;
+        }
     }
 
     fn parse_parenthesized_expr(&mut self) -> Result<Expr, ParseError> {

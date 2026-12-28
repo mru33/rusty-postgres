@@ -546,3 +546,11 @@ fn empty_statement_spans() {
     assert_eq!(statements.len(), 1);
     assert_eq!(statements[0].span(), Span::new(0, 1));
 }
+
+#[test]
+fn parenthesized_subquery_expression_is_not_a_select() {
+    let statements = parse_sql("SELECT ((SELECT 1) + 1);").expect("parse");
+    assert_eq!(statements.len(), 1);
+    let statements = parse_sql("SELECT ((SELECT 1) + ((SELECT 2) IS NULL));").expect("parse");
+    assert_eq!(statements.len(), 1);
+}
