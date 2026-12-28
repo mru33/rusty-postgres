@@ -775,6 +775,23 @@ impl Compiler<'_> {
             Plan::BitmapIndexScan(node) => operators::index::compile_bitmap_index_scan(self, node),
             Plan::BitmapHeapScan(node) => operators::index::compile_bitmap_heap_scan(self, node),
             Plan::MergeJoin(node) => {
+                if matches!(
+                    node.join_type,
+                    rusty_planner::query::JoinType::Semi | rusty_planner::query::JoinType::Anti
+                ) {
+                    let hash = HashJoin {
+                        build: node.right.clone(),
+                        probe: node.left.clone(),
+                        join_type: node.join_type,
+                        hash_condition: node.merge_clauses.clone(),
+                        join_filter: node.join_filter.clone(),
+                        null_aware: node.null_aware,
+                        parallel_aware: false,
+                        schema: node.schema.clone(),
+                        stats: node.stats,
+                    };
+                    return operators::join::compile_hash(self, &hash);
+                }
                 let mut arguments: Vec<Expr> = node
                     .merge_clauses
                     .iter()
@@ -842,6 +859,7 @@ impl Compiler<'_> {
             Plan::NestedLoopJoin(node) => operators::join::compile_nested_loop(self, node),
             Plan::HashJoin(node) => operators::join::compile_hash(self, node),
             Plan::HashAggregate(node) => operators::aggregate::compile(self, node),
+            Plan::Grouping(node) => operators::grouping::compile(self, node),
             Plan::Result(node) => operators::result::compile(self, node),
             Plan::Values(node) => operators::values::compile(self, node),
             Plan::WindowAgg(node) => operators::misc::compile_window_agg(self, node),
@@ -1049,12 +1067,17 @@ impl Compiler<'_> {
             Plan::IndexOnlyScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
             Plan::BitmapIndexScan(_) => Ok(Layout::empty()),
             Plan::BitmapHeapScan(node) => Ok(Layout::from_scan(1, &node.schema)),
-            Plan::MergeJoin(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::MergeJoin(node) => match node.join_type {
+                rusty_planner::query::JoinType::Semi | rusty_planner::query::JoinType::Anti => {
+                    self.layout_of(&node.left)
+                }
+                _ => Ok(Layout::concat(
+                    &self.layout_of(&node.left)?,
+                    &self.layout_of(&node.right)?,
+                )),
+            },
             Plan::Gather(node) => self.layout_of(&node.input),
-            Plan::SubqueryScan(node) => {
-                let hints: Vec<&Expr> = node.filter.iter().collect();
-                Ok(Layout::from_scan(rte_hint(&hints), &node.schema))
-            }
+            Plan::SubqueryScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
             Plan::Unique(node) => self.layout_of(&node.input),
             Plan::SetOp(node) => Ok(Layout::from_columns(&node.schema)),
             Plan::Append(node) => Ok(Layout::from_columns(&node.schema)),
@@ -1072,9 +1095,15 @@ impl Compiler<'_> {
                 &self.layout_of(&node.right)?,
             )),
             Plan::HashJoin(node) => {
-                let (build_first, _) = self.hash_join_order(node)?;
                 let build = self.layout_of(&node.build)?;
                 let probe = self.layout_of(&node.probe)?;
+                if matches!(
+                    node.join_type,
+                    rusty_planner::query::JoinType::Semi | rusty_planner::query::JoinType::Anti
+                ) {
+                    return Ok(probe);
+                }
+                let (build_first, _) = self.hash_join_order(node)?;
                 Ok(if build_first {
                     Layout::concat(&build, &probe)
                 } else {
@@ -1086,6 +1115,7 @@ impl Compiler<'_> {
                 &node.group_by,
                 &node.aggregates,
             )),
+            Plan::Grouping(node) => Ok(Layout::from_grouping(node)),
             Plan::Result(_) => Ok(Layout::empty()),
             Plan::Values(node) => Ok(Layout::from_columns(&node.schema)),
             Plan::WindowAgg(node) => {
@@ -1114,6 +1144,17 @@ impl Compiler<'_> {
     pub fn hash_join_order(&self, node: &HashJoin) -> Result<(bool, Layout), ExecError> {
         let build = self.layout_of(&node.build)?;
         let probe = self.layout_of(&node.probe)?;
+        if matches!(
+            node.join_type,
+            rusty_planner::query::JoinType::Semi | rusty_planner::query::JoinType::Anti
+        ) {
+            if schema_matches(&self.schema_of_layout(&probe), &[], &node.schema) {
+                return Ok((true, Layout::concat(&build, &probe)));
+            }
+            return Err(ExecError::Plan(
+                "hash join schema does not match either build/probe order".into(),
+            ));
+        }
         if schema_matches(
             &self.schema_of_layout(&build),
             &self.schema_of_layout(&probe),
@@ -1137,18 +1178,6 @@ impl Compiler<'_> {
     fn schema_of_layout(&self, layout: &Layout) -> Vec<PlanColumn> {
         layout.as_plan_columns()
     }
-}
-
-/// Returns the range-table index referenced by the first column in `exprs`.
-fn rte_hint(exprs: &[&Expr]) -> usize {
-    for expr in exprs {
-        let mut vars = Vec::new();
-        expr.collect_vars(&mut vars);
-        if let Some(var) = vars.first() {
-            return var.varno;
-        }
-    }
-    1
 }
 
 /// Returns `true` when `first ++ second` equals `expected` column by column.

@@ -6194,7 +6194,7 @@ fn analyze_merge(catalog: &Catalog, stmt: &sql::MergeStmt) -> Result<MergeQuery,
     let on = analyze_expr(&stmt.on, &on_ctx, false)?;
     let on = analyze_boolean(on, stmt.on.span, "MERGE/ON")?;
     let jointree = JoinTree::Join(Box::new(JoinNode {
-        join_type: JoinType::Left,
+        join_type: JoinType::Right,
         left: JoinTree::RangeTblRef(1),
         right: source_tree,
         quals: vec![on.clone()],

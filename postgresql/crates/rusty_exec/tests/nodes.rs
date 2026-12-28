@@ -252,6 +252,7 @@ fn subquery_scan_delegates_and_remaps_schema() {
         vec![column("id", OID_INT4), column("name", OID_TEXT)],
     );
     let plan = Plan::SubqueryScan(SubqueryScan {
+        rte_index: 1,
         alias: "s".into(),
         subplan: Box::new(subplan),
         filter: Some(compare(

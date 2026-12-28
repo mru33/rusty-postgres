@@ -686,6 +686,7 @@ impl<'a> Planner<'a> {
             subplan.total_cost() + rows * self.model.cpu_tuple_cost,
         );
         Ok(Plan::SubqueryScan(SubqueryScan {
+            rte_index: rte.rte_index,
             alias: rte.alias.clone(),
             subplan: Box::new(subplan),
             filter: residual,
@@ -1650,17 +1651,23 @@ impl<'a> Planner<'a> {
         let mut total_rows = 0.0;
         let mut extra_cost = 0.0;
         for set in &query.grouping_sets {
-            let groups = if set.is_empty() {
+            let ordered: Vec<Expr> = query
+                .group_by
+                .iter()
+                .filter(|expr| set.contains(expr))
+                .cloned()
+                .collect();
+            let groups = if ordered.is_empty() {
                 1.0
             } else {
-                estimate_groups(input.rows(), set.len())
+                estimate_groups(input.rows(), ordered.len())
             };
             let cost =
                 self.model
                     .hash_aggregate(input.cost(), input.rows(), groups, aggregates.len());
             extra_cost += cost.total - input.cost().total;
             total_rows += groups;
-            let mut schema: Vec<PlanColumn> = set
+            let mut schema: Vec<PlanColumn> = ordered
                 .iter()
                 .map(|expr| PlanColumn::new(expr_label(expr), expr.expr_type()))
                 .collect();
@@ -1673,7 +1680,7 @@ impl<'a> Planner<'a> {
             let width = schema_width(&schema).max(1);
             inputs.push(Plan::HashAggregate(HashAggregate {
                 input: Box::new(input.clone()),
-                group_by: set.clone(),
+                group_by: ordered,
                 aggregates: aggregates.to_vec(),
                 schema,
                 stats: NodeStats::new(cost, groups, width),
@@ -1720,6 +1727,7 @@ impl<'a> Planner<'a> {
             input: Box::new(plan),
             group_by: query.group_by.clone(),
             set_masks,
+            aggregates: aggregates.to_vec(),
             schema,
             stats: NodeStats::new(cost, rows, width),
         });
@@ -2158,10 +2166,7 @@ impl<'a> Planner<'a> {
         }))
     }
 
-    fn plan_truncate(
-        &self,
-        query: &crate::query::TruncateQuery,
-    ) -> Result<Plan, PlannerError> {
+    fn plan_truncate(&self, query: &crate::query::TruncateQuery) -> Result<Plan, PlannerError> {
         let relation_names = query
             .targets
             .iter()
