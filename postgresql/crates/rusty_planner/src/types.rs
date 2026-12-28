@@ -177,6 +177,7 @@ fn assign_type(expr: Expr, target: u32) -> Expr {
         other => Expr::Cast {
             expr: Box::new(other),
             target_type: target,
+            typmod: -1,
         },
     }
 }
@@ -199,6 +200,7 @@ pub fn coerce_to(expr: Expr, target: u32, position: Option<usize>) -> Result<Exp
         return Ok(Expr::Cast {
             expr: Box::new(expr),
             target_type: target,
+            typmod: -1,
         });
     }
     Err(PlannerError::TypeMismatch {
@@ -217,12 +219,22 @@ pub fn coerce_to(expr: Expr, target: u32, position: Option<usize>) -> Result<Exp
 /// type and leaves validation to the executor's cast functions.
 #[must_use]
 pub fn coerce_explicit(expr: Expr, target: u32) -> Expr {
-    if expr.expr_type() == target {
+    coerce_explicit_typmod(expr, target, -1)
+}
+
+/// Coerces `expr` to `target` with an explicit cast carrying a type modifier.
+///
+/// When the expression already has the target type and there is no modifier,
+/// no cast node is added.
+#[must_use]
+pub fn coerce_explicit_typmod(expr: Expr, target: u32, typmod: i32) -> Expr {
+    if expr.expr_type() == target && typmod < 0 {
         expr
     } else {
         Expr::Cast {
             expr: Box::new(expr),
             target_type: target,
+            typmod,
         }
     }
 }

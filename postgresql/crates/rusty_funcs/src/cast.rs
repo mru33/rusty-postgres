@@ -16,7 +16,7 @@ use rusty_types::oid::{
     OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE,
     OID_TEXT,
     OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
-    OID_VARBIT, OID_XID8, OID_XML,
+    OID_VARBIT, OID_VARCHAR, OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -58,7 +58,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
     match target_oid {
         OID_TEXT => to_text(value),
         OID_NAME => to_name(value),
-        OID_BPCHAR => to_bpchar(value),
+        OID_BPCHAR | OID_VARCHAR => to_bpchar(value),
         OID_CHAR => to_char_value(value),
         OID_OID
         | OID_REGCLASS
@@ -153,7 +153,35 @@ fn to_name(value: &Datum) -> Result<Datum, FuncError> {
     Ok(Datum::Text(text[..end].to_owned()))
 }
 
-/// Renders a value as `bpchar` (represented by [`Datum::Text`]).
+/// Converts `value` to `target_oid` and applies `typmod` with explicit-cast
+/// semantics.
+///
+/// A negative `typmod` means there is no type modifier. `bpchar(n)` is padded
+/// (or truncated) to `n` characters and `varchar(n)` is truncated to `n`
+/// characters.
+///
+/// # Errors
+///
+/// Returns the same errors as [`cast`], or an invalid-typmod error when the
+/// modifier is not valid for the target type.
+pub fn cast_with_typmod(
+    value: &Datum,
+    target_oid: u32,
+    typmod: i32,
+) -> Result<Datum, FuncError> {
+    let cast_value = cast(value, target_oid)?;
+    if typmod < 0 || cast_value.is_null() {
+        return Ok(cast_value);
+    }
+    rusty_types::typeio::TypeIo::coerce_typmod(target_oid, cast_value, Some(typmod)).map_err(
+        |error| FuncError::Runtime {
+            sqlstate: error.sqlstate(),
+            message: error.message().to_owned(),
+        },
+    )
+}
+
+/// Renders a value as `bpchar`/`varchar` (represented by [`Datum::Text`]).
 fn to_bpchar(value: &Datum) -> Result<Datum, FuncError> {
     match value {
         Datum::Text(text) => Ok(Datum::Text(text.clone())),

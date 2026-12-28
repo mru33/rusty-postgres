@@ -902,9 +902,14 @@ fn remap_to_branch(expr: &Expr, parent: &RangeTblEntry, branch: &RangeTblEntry) 
                 .collect::<Option<Vec<_>>>()?,
             negated: *negated,
         }),
-        Expr::Cast { expr, target_type } => Some(Expr::Cast {
+        Expr::Cast {
+            expr,
+            target_type,
+            typmod,
+        } => Some(Expr::Cast {
             expr: Box::new(remap_to_branch(expr, parent, branch)?),
             target_type: *target_type,
+            typmod: *typmod,
         }),
         Expr::IsNull { expr, negated } => Some(Expr::IsNull {
             expr: Box::new(remap_to_branch(expr, parent, branch)?),
@@ -1342,6 +1347,7 @@ fn analyze_from_relation(
                             name: cte.name.clone(),
                             materialized: cte.materialized,
                             recursive: cte.recursive,
+                            self_reference: cte.seed_only,
                         }),
                     };
                     if let Some(alias) = alias {
@@ -1726,7 +1732,11 @@ fn infer_from_function_type(datum: &Datum, result_type: u32, args: &[Expr]) -> u
 fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> {
     match expr {
         Expr::Const(constant) => Ok(Some(constant_to_datum(constant)?)),
-        Expr::Cast { expr, target_type } => {
+        Expr::Cast {
+            expr,
+            target_type,
+            typmod,
+        } => {
             let Some(value) = eval_constant_expression(expr)? else {
                 return Ok(None);
             };
@@ -1734,11 +1744,11 @@ fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> 
                 || *target_type == OID_UNKNOWN
                 || *target_type == OID_INVALID
                 || *target_type == rusty_funcs::OID_ANY
-                || value.type_oid() == *target_type
+                || (value.type_oid() == *target_type && *typmod < 0)
             {
                 return Ok(Some(value));
             }
-            rusty_funcs::cast(&value, *target_type)
+            rusty_funcs::cast_with_typmod(&value, *target_type, *typmod)
                 .map(Some)
                 .map_err(|error| from_function_error(error, None))
         }
@@ -2612,7 +2622,10 @@ fn analyze_expr(
         } => {
             let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
             let target = resolve_type_name(type_name)?;
-            Ok(crate::types::coerce_explicit(analyzed, target))
+            let typmod = resolve_cast_typmod(target, type_name)?;
+            Ok(crate::types::coerce_explicit_typmod(
+                analyzed, target, typmod,
+            ))
         }
         ExprKind::Function(call) => analyze_function(call, ctx, allow_aggregates),
         ExprKind::Coalesce(args) => {
@@ -3240,6 +3253,48 @@ fn registry_function_type(name: &str, args: &[Expr]) -> Option<u32> {
         })
         .collect();
     registry().lookup(name, &arg_types).ok().map(|def| def.ret)
+}
+
+/// Resolves the parenthesized type modifiers of a cast into its binary
+/// typmod, or `-1` when the type has no modifier.
+fn resolve_cast_typmod(
+    target: u32,
+    type_name: &TypeName,
+) -> Result<i32, PlannerError> {
+    if type_name.modifiers.is_empty() {
+        return Ok(-1);
+    }
+    let mut modifiers = Vec::with_capacity(type_name.modifiers.len());
+    for modifier in &type_name.modifiers {
+        let text = match &modifier.kind {
+            ExprKind::Literal(sql::Literal::Number(text))
+            | ExprKind::Literal(sql::Literal::String(text)) => text.clone(),
+            ExprKind::Nested(inner) => match &inner.kind {
+                ExprKind::Literal(sql::Literal::Number(text))
+                | ExprKind::Literal(sql::Literal::String(text)) => text.clone(),
+                _ => {
+                    return Err(PlannerError::Unsupported {
+                        feature: "non-constant type modifiers".to_owned(),
+                        position: position(modifier.span),
+                    });
+                }
+            },
+            _ => {
+                return Err(PlannerError::Unsupported {
+                    feature: "non-constant type modifiers".to_owned(),
+                    position: position(modifier.span),
+                });
+            }
+        };
+        modifiers.push(text);
+    }
+    let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+    rusty_types::typeio::TypeIo::typmod_in(target, &refs)
+        .map_err(|error| PlannerError::Message {
+            sqlstate: SqlState::DatatypeMismatch,
+            message: error.message().to_owned(),
+            position: position(type_name.span),
+        })
 }
 
 /// Analyzes a SQL/JSON query function expression.
@@ -4656,6 +4711,7 @@ fn analyze_with_clause(
                         materialized: false,
                         explicit: cte.materialized,
                         recursive: true,
+                        seed_only: true,
                         references: 0,
                     });
                     recursive = true;
@@ -4686,6 +4742,7 @@ fn analyze_with_clause(
             materialized: cte.materialized.unwrap_or(false),
             explicit: cte.materialized,
             recursive,
+            seed_only: false,
             references: 0,
         });
     }

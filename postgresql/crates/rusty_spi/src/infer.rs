@@ -234,7 +234,9 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
             hint(expr, OID_TEXT, context);
             hint(pattern, OID_TEXT, context);
         }
-        Expr::Cast { expr, target_type } => {
+        Expr::Cast {
+            expr, target_type, ..
+        } => {
             infer_expr(expr, context);
             hint(expr, *target_type, context);
         }

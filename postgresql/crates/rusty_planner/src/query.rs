@@ -46,6 +46,9 @@ pub struct CteRef {
     pub materialized: bool,
     /// Whether the CTE is recursive.
     pub recursive: bool,
+    /// Whether this reference is the recursive term's scan of its own
+    /// working table.
+    pub self_reference: bool,
 }
 
 /// One analyzed common table expression.
@@ -65,6 +68,9 @@ pub struct CteQuery {
     pub explicit: Option<bool>,
     /// Whether the CTE is recursive.
     pub recursive: bool,
+    /// Whether this entry exposes only the seed query while analyzing the
+    /// recursive term.
+    pub seed_only: bool,
     /// How many times the CTE is referenced in the query.
     pub references: usize,
 }
@@ -396,6 +402,8 @@ pub enum Expr {
         expr: Box<Expr>,
         /// Target type OID.
         target_type: u32,
+        /// Type modifier, or `-1` when the cast has no modifier.
+        typmod: i32,
     },
     /// A scalar function call.
     Func {

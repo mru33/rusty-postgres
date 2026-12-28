@@ -707,7 +707,11 @@ pub fn render_expr(expr: &Expr) -> String {
                 render_expr(pattern)
             )
         }
-        Expr::Cast { expr, target_type } => {
+        Expr::Cast {
+            expr,
+            target_type,
+            ..
+        } => {
             format!("({})::{}", render_expr(expr), type_name(*target_type))
         }
         Expr::Func { name, args, .. } => format!(

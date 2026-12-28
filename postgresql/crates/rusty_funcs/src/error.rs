@@ -92,6 +92,14 @@ pub enum FuncError {
     DateTimeFieldOutOfRange(String),
     /// A time-zone displacement was outside its valid range (`22009`).
     TimeZoneOutOfRange(String),
+    /// An error raised by a server-installed runtime provider, carrying an
+    /// explicit SQLSTATE and user-facing message.
+    Runtime {
+        /// PostgreSQL SQLSTATE code.
+        sqlstate: &'static str,
+        /// User-facing message.
+        message: String,
+    },
 }
 
 impl FuncError {
@@ -114,6 +122,7 @@ impl FuncError {
             Self::InvalidDatetimeFormat(_) => "22007",
             Self::DateTimeFieldOutOfRange(_) => "22008",
             Self::TimeZoneOutOfRange(_) => "22009",
+            Self::Runtime { sqlstate, .. } => sqlstate,
         }
     }
 }
@@ -154,7 +163,8 @@ impl fmt::Display for FuncError {
             Self::InvalidTextRepresentation(message)
             | Self::InvalidDatetimeFormat(message)
             | Self::DateTimeFieldOutOfRange(message)
-            | Self::TimeZoneOutOfRange(message) => f.write_str(message),
+            | Self::TimeZoneOutOfRange(message)
+            | Self::Runtime { message, .. } => f.write_str(message),
         }
     }
 }

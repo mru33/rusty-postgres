@@ -1415,6 +1415,9 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
 
     let datum = match target {
         oid::OID_TEXT => Datum::Text(value.datum.to_string()),
+        oid::OID_VARCHAR | oid::OID_BPCHAR => {
+            rusty_funcs::cast(&value.datum, target).map_err(function_error)?
+        }
         oid::OID_INT4 => Datum::Int4(parse_i32(&value.datum)?),
         oid::OID_INT2 => Datum::Int2(i16::try_from(parse_i32(&value.datum)?).map_err(|_| {
             DbError::new(
@@ -1465,7 +1468,10 @@ fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Va
         TypeIo::coerce_typmod(target, datum, Some(typmod))
             .map_err(|error| DbError::new(error.sqlstate(), error.message().to_owned()))?
     };
-    Ok(Value::from_datum(datum))
+    Ok(Value {
+        datum,
+        type_oid: target,
+    })
 }
 
 fn parse_oid(datum: &Datum) -> Result<Datum, DbError> {
@@ -1493,41 +1499,47 @@ fn parse_oid(datum: &Datum) -> Result<Datum, DbError> {
 fn cast_target_oid(words: &[String]) -> Option<u32> {
     let first = words.first()?.to_ascii_lowercase();
     let joined = words.join(" ").to_ascii_lowercase();
-    let target = match first.as_str() {
-        "text" | "varchar" | "char" | "character" | "bpchar" => oid::OID_TEXT,
-        "name" => oid::OID_NAME,
-        "int" | "int4" | "integer" => oid::OID_INT4,
-        "int2" | "smallint" => oid::OID_INT2,
-        "int8" | "bigint" => oid::OID_INT8,
-        "bool" | "boolean" => oid::OID_BOOL,
-        "numeric" | "decimal" => oid::OID_NUMERIC,
-        "float4" | "real" => oid::OID_FLOAT4,
-        "float8" | "double" => oid::OID_FLOAT8,
-        "oid" => oid::OID_OID,
-        "bytea" => oid::OID_BYTEA,
-        "date" => oid::OID_DATE,
-        "time" if joined.contains("time zone") => oid::OID_TIMETZ,
-        "time" => oid::OID_TIME,
-        "timetz" => oid::OID_TIMETZ,
-        "timestamp" if joined.contains("time zone") => oid::OID_TIMESTAMPTZ,
-        "timestamp" => oid::OID_TIMESTAMP,
-        "timestamptz" => oid::OID_TIMESTAMPTZ,
-        "interval" => oid::OID_INTERVAL,
-        "json" => oid::OID_JSON,
-        "jsonb" => oid::OID_JSONB,
-        "jsonpath" => oid::OID_JSONPATH,
-        "tsvector" => oid::OID_TSVECTOR,
-        "tsquery" => oid::OID_TSQUERY,
-        "uuid" => oid::OID_UUID,
-        "inet" => oid::OID_INET,
-        "cidr" => oid::OID_CIDR,
-        "macaddr" => oid::OID_MACADDR,
-        "macaddr8" => oid::OID_MACADDR8,
-        "money" => oid::OID_MONEY,
-        "xml" => oid::OID_XML,
-        "bit" => oid::OID_BIT,
-        "varbit" | "bit varying" => oid::OID_VARBIT,
-        _ => return None,
+    let target = match joined.as_str() {
+        "character varying" => oid::OID_VARCHAR,
+        "char" | "character" | "bpchar" => oid::OID_BPCHAR,
+        "bit varying" => oid::OID_VARBIT,
+        _ => match first.as_str() {
+            "text" => oid::OID_TEXT,
+            "varchar" => oid::OID_VARCHAR,
+            "name" => oid::OID_NAME,
+            "int" | "int4" | "integer" => oid::OID_INT4,
+            "int2" | "smallint" => oid::OID_INT2,
+            "int8" | "bigint" => oid::OID_INT8,
+            "bool" | "boolean" => oid::OID_BOOL,
+            "numeric" | "decimal" => oid::OID_NUMERIC,
+            "float4" | "real" => oid::OID_FLOAT4,
+            "float8" | "double" => oid::OID_FLOAT8,
+            "oid" => oid::OID_OID,
+            "bytea" => oid::OID_BYTEA,
+            "date" => oid::OID_DATE,
+            "time" if joined.contains("time zone") => oid::OID_TIMETZ,
+            "time" => oid::OID_TIME,
+            "timetz" => oid::OID_TIMETZ,
+            "timestamp" if joined.contains("time zone") => oid::OID_TIMESTAMPTZ,
+            "timestamp" => oid::OID_TIMESTAMP,
+            "timestamptz" => oid::OID_TIMESTAMPTZ,
+            "interval" => oid::OID_INTERVAL,
+            "json" => oid::OID_JSON,
+            "jsonb" => oid::OID_JSONB,
+            "jsonpath" => oid::OID_JSONPATH,
+            "tsvector" => oid::OID_TSVECTOR,
+            "tsquery" => oid::OID_TSQUERY,
+            "uuid" => oid::OID_UUID,
+            "inet" => oid::OID_INET,
+            "cidr" => oid::OID_CIDR,
+            "macaddr" => oid::OID_MACADDR,
+            "macaddr8" => oid::OID_MACADDR8,
+            "money" => oid::OID_MONEY,
+            "xml" => oid::OID_XML,
+            "bit" => oid::OID_BIT,
+            "varbit" => oid::OID_VARBIT,
+            _ => return None,
+        },
     };
     Some(target)
 }
