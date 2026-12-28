@@ -51,6 +51,27 @@ impl Xml {
         Ok(Self(input.to_owned()))
     }
 
+    /// Validates and stores XML content.
+    ///
+    /// Unlike [`Xml::parse`], this accepts XML content without requiring a
+    /// single root element: character data, comments, processing
+    /// instructions, CDATA sections and any number of elements are allowed,
+    /// matching PostgreSQL's `xmloption = content` parsing mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XmlError`] when the content is not well formed.
+    pub fn from_content(input: &str) -> Result<Self, XmlError> {
+        let mut parser = XmlParser {
+            input,
+            position: 0,
+            entity_count: 0,
+            namespaces: Vec::new(),
+        };
+        parser.parse_content()?;
+        Ok(Self(input.to_owned()))
+    }
+
     /// Returns the document text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -179,6 +200,29 @@ impl XmlParser<'_> {
             return Err(self.error("unexpected content after the root element"));
         }
         Ok(())
+    }
+
+    /// Parses a sequence of XML content nodes without requiring a root element.
+    fn parse_content(&mut self) -> Result<(), XmlError> {
+        loop {
+            self.skip_whitespace();
+            if self.rest().is_empty() {
+                return Ok(());
+            }
+            if self.starts_with("<!--") {
+                self.parse_comment()?;
+            } else if self.starts_with("<![CDATA[") {
+                self.parse_cdata()?;
+            } else if self.starts_with("<?") {
+                self.parse_processing_instruction()?;
+            } else if self.starts_with("</") {
+                return Err(self.error("unexpected closing tag"));
+            } else if self.starts_with("<") {
+                self.parse_element()?;
+            } else {
+                self.parse_text()?;
+            }
+        }
     }
 
     /// Skips whitespace, comments, and processing instructions.

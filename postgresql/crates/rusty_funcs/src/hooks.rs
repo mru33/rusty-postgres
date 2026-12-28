@@ -90,7 +90,7 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 }
 
 /// Resolves the enum type of a value, or reports SQLSTATE 42704.
-fn resolve_enum(value: &Datum) -> Result<EnumType, FuncError> {
+pub(crate) fn resolve_enum(value: &Datum) -> Result<EnumType, FuncError> {
     let resolver = *ENUM_RESOLVER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -99,15 +99,40 @@ fn resolve_enum(value: &Datum) -> Result<EnumType, FuncError> {
         .ok_or_else(|| FuncError::UndefinedType("type \"enum\" does not exist".into()))
 }
 
-/// Resolves the domain type of a value, defaulting to an unconstrained domain
-/// over its own type.
-fn resolve_domain(value: &Datum) -> DomainType {
+/// Parses an enum label for the type `oid`, validating it against the
+/// definition returned by the installed resolver.
+pub(crate) fn enum_from_label(oid: u32, label: &str) -> Result<Datum, FuncError> {
+    let candidate = Datum::Enum {
+        oid,
+        label: label.to_owned(),
+    };
+    let definition = resolve_enum(&candidate)
+        .or_else(|_| resolve_enum(&Datum::Oid(oid)))
+        .or_else(|_| resolve_enum(&Datum::Text(label.to_owned())))?;
+    definition
+        .validate_label(label)
+        .map_err(|error| FuncError::InvalidTextRepresentation(error.to_string()))?;
+    Ok(Datum::Enum {
+        oid: definition.oid,
+        label: label.to_owned(),
+    })
+}
+
+/// Looks up a domain using the installed resolver.
+///
+/// Returns `None` when no resolver is installed or the resolver does not
+/// recognize `value`.
+pub(crate) fn lookup_domain(value: &Datum) -> Option<DomainType> {
     let resolver = *DOMAIN_RESOLVER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    resolver
-        .and_then(|resolve| resolve(value))
-        .unwrap_or_else(|| DomainType::new(value.type_oid()))
+    resolver.and_then(|resolve| resolve(value))
+}
+
+/// Resolves the domain type of a value, defaulting to an unconstrained domain
+/// over its own type.
+pub(crate) fn resolve_domain(value: &Datum) -> DomainType {
+    lookup_domain(value).unwrap_or_else(|| DomainType::new(value.type_oid()))
 }
 
 /// Extracts the text of a datum for enum label comparison.

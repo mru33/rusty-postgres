@@ -10,6 +10,40 @@ use crate::registry::{OID_ANY, Registry, scalar};
 
 /// Registers XML constructors, predicates and stubs.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    scalar(registry, "xml", &[OID_TEXT], OID_XML, true, xml_constructor)?;
+    scalar(registry, "xmltext", &[OID_TEXT], OID_XML, true, xmltext)?;
+    scalar(
+        registry,
+        "xmlcomment",
+        &[OID_TEXT],
+        OID_XML,
+        true,
+        xmlcomment,
+    )?;
+    scalar(
+        registry,
+        "xmlconcat2",
+        &[OID_XML, OID_XML],
+        OID_XML,
+        false,
+        xmlconcat2,
+    )?;
+    scalar(
+        registry,
+        "xmlvalidate",
+        &[OID_XML, OID_TEXT],
+        OID_BOOL,
+        true,
+        xmlvalidate,
+    )?;
+    scalar(
+        registry,
+        "xmlexists",
+        &[OID_TEXT, OID_XML],
+        OID_BOOL,
+        true,
+        xpath_exists,
+    )?;
     scalar(registry, "xmlparse", &[OID_TEXT], OID_XML, true, xmlparse)?;
     scalar(
         registry,
@@ -73,6 +107,103 @@ fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
             None => "missing text argument".to_owned(),
         })),
     }
+}
+
+/// `xml(text)`: parses text as XML content.
+fn xml_constructor(args: &[Datum]) -> Result<Datum, FuncError> {
+    Xml::from_content(text_arg(args, 0)?)
+        .map(Datum::Xml)
+        .map_err(|error| FuncError::InvalidArgument(format!("invalid XML content: {error}")))
+}
+
+/// `xmltext(text)`: generates an XML text node.
+///
+/// Escapes the characters libxml2's `xmlEncodeSpecialChars` escapes: `&`,
+/// `<`, `>`, `"` and carriage return.
+fn xmltext(args: &[Datum]) -> Result<Datum, FuncError> {
+    let escaped = escape_xml_text(text_arg(args, 0)?);
+    Xml::from_content(&escaped)
+        .map(Datum::Xml)
+        .map_err(|error| FuncError::InvalidArgument(format!("invalid XML content: {error}")))
+}
+
+/// Escapes text for use as an XML text node.
+fn escape_xml_text(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\r' => output.push_str("&#13;"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+/// `xmlcomment(text)`: generates an XML comment.
+fn xmlcomment(args: &[Datum]) -> Result<Datum, FuncError> {
+    let comment = text_arg(args, 0)?;
+    if comment.contains("--") || comment.ends_with('-') {
+        return Err(FuncError::Runtime {
+            sqlstate: "2200S",
+            message: "invalid XML comment".to_owned(),
+        });
+    }
+    let wrapped = format!("<!--{comment}-->");
+    Xml::from_content(&wrapped)
+        .map(Datum::Xml)
+        .map_err(|error| FuncError::InvalidArgument(format!("invalid XML comment: {error}")))
+}
+
+/// `xmlconcat2(xml, xml)`: concatenates two XML values.
+///
+/// As in PostgreSQL this function is not strict: a NULL argument is ignored,
+/// and two NULLs produce NULL.
+fn xmlconcat2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let first = args.first().unwrap_or(&Datum::Null);
+    let second = args.get(1).unwrap_or(&Datum::Null);
+    match (first, second) {
+        (Datum::Null, Datum::Null) => Ok(Datum::Null),
+        (Datum::Null, other) => clone_xml(other),
+        (other, Datum::Null) => clone_xml(other),
+        _ => {
+            let mut combined = xml_text_arg(args, 0)?.to_owned();
+            combined.push_str(xml_text_arg(args, 1)?);
+            Xml::from_content(&combined)
+                .map(Datum::Xml)
+                .map_err(|error| FuncError::InvalidArgument(format!("invalid XML content: {error}")))
+        }
+    }
+}
+
+/// Returns an XML argument unchanged.
+fn clone_xml(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Xml(xml) => Ok(Datum::Xml(xml.clone())),
+        Datum::Text(text) => Xml::from_content(text)
+            .map(Datum::Xml)
+            .map_err(|error| FuncError::InvalidArgument(format!("invalid XML content: {error}"))),
+        other => Err(FuncError::InvalidArgument(format!(
+            "expected xml, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// `xmlvalidate(xml, text)`: validates an XML value against a DTD.
+///
+/// A complete DTD validator is not available in this engine (PostgreSQL's own
+/// `xmlvalidate` is disabled upstream for security reasons), so the XML value
+/// is checked for document well-formedness, equivalent to
+/// `xml_is_well_formed_document`. The DTD text is accepted but not resolved
+/// or validated.
+fn xmlvalidate(args: &[Datum]) -> Result<Datum, FuncError> {
+    let document = xml_text_arg(args, 0)?;
+    let _dtd = text_arg(args, 1)?;
+    Ok(Datum::Bool(Xml::parse(document).is_ok()))
 }
 
 /// `xmlparse(document text)`.

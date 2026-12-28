@@ -11,9 +11,10 @@
 //! PostgreSQL.
 //!
 //! Polymorphic binary functions (`array_recv`/`array_send`,
-//! `range_recv`/`range_send`, `multirange_recv`/`multirange_send`) are not
-//! registered: their PostgreSQL signatures pass a type OID or use `anyarray`
-//! / `anyrange` pseudo-types, which the registry does not model.
+//! `range_recv`/`range_send`, `multirange_recv`/`multirange_send`,
+//! `enum_recv`/`enum_send`, `domain_recv`) use `OID_ANY` for the polymorphic
+//! pseudo-types and take the type OID as an explicit `oid` argument where
+//! PostgreSQL does.
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
@@ -21,14 +22,16 @@ use rusty_types::oid::{
     OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT2VECTOR, OID_INT4, OID_INT8,
     OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_LINE, OID_LSEG, OID_MACADDR, OID_MACADDR8,
     OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_OIDVECTOR, OID_PATH, OID_PG_LSN, OID_POINT,
-    OID_POLYGON, OID_REGCLASS, OID_REGNAMESPACE, OID_REGPROC, OID_REGROLE, OID_REGTYPE, OID_TEXT,
-    OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR,
-    OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
+    OID_POLYGON, OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY,
+    OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE,
+    OID_REGTYPE, OID_TEXT, OID_TID, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ,
+    OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_VARCHAR, OID_XID, OID_XID8, OID_XML,
 };
 use rusty_types::typeio::{TypeIo, TypeIoError};
 
 use crate::error::FuncError;
-use crate::registry::{Registry, scalar};
+use crate::hooks::{cast_to_domain, enum_from_label, lookup_domain, resolve_domain};
+use crate::registry::{OID_ANY, Registry, scalar};
 
 /// The single `bytea` argument of every registered receive function.
 const ARG_BYTEA: &[u32] = &[OID_BYTEA];
@@ -195,6 +198,48 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     );
     register_pair!(
         registry,
+        "regprocedurerecv",
+        "regproceduresend",
+        OID_REGPROCEDURE,
+        OID_REGPROCEDURE
+    );
+    register_pair!(
+        registry,
+        "regoperrecv",
+        "regopersend",
+        OID_REGOPER,
+        OID_REGOPER
+    );
+    register_pair!(
+        registry,
+        "regoperatorrecv",
+        "regoperatorsend",
+        OID_REGOPERATOR,
+        OID_REGOPERATOR
+    );
+    register_pair!(
+        registry,
+        "regconfigrecv",
+        "regconfigsend",
+        OID_REGCONFIG,
+        OID_REGCONFIG
+    );
+    register_pair!(
+        registry,
+        "regdictionaryrecv",
+        "regdictionarysend",
+        OID_REGDICTIONARY,
+        OID_REGDICTIONARY
+    );
+    register_pair!(
+        registry,
+        "regcollationrecv",
+        "regcollationsend",
+        OID_REGCOLLATION,
+        OID_REGCOLLATION
+    );
+    register_pair!(
+        registry,
         "regnamespacerecv",
         "regnamespacesend",
         OID_REGNAMESPACE,
@@ -230,7 +275,254 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_JSONPATH,
         OID_JSONPATH
     );
+
+    // Polymorphic binary receive and send functions.
+    scalar(
+        registry,
+        "array_recv",
+        &[OID_BYTEA, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        array_recv,
+    )?;
+    scalar(
+        registry,
+        "array_send",
+        &[OID_ANY],
+        OID_BYTEA,
+        true,
+        array_send,
+    )?;
+    scalar(
+        registry,
+        "enum_recv",
+        &[OID_BYTEA, OID_OID],
+        OID_ANY,
+        true,
+        enum_recv,
+    )?;
+    scalar(
+        registry,
+        "enum_send",
+        &[OID_ANY],
+        OID_BYTEA,
+        true,
+        enum_send,
+    )?;
+    scalar(
+        registry,
+        "domain_recv",
+        &[OID_BYTEA, OID_OID, OID_INT4],
+        OID_ANY,
+        false,
+        domain_recv,
+    )?;
+    scalar(
+        registry,
+        "range_recv",
+        &[OID_BYTEA, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        range_recv,
+    )?;
+    scalar(
+        registry,
+        "range_send",
+        &[OID_ANY],
+        OID_BYTEA,
+        true,
+        range_send,
+    )?;
+    scalar(
+        registry,
+        "multirange_recv",
+        &[OID_BYTEA, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        multirange_recv,
+    )?;
+    scalar(
+        registry,
+        "multirange_send",
+        &[OID_ANY],
+        OID_BYTEA,
+        true,
+        multirange_send,
+    )?;
     Ok(())
+}
+
+/// Extracts a bytea argument.
+fn bytea_arg(args: &[Datum], index: usize) -> Result<&[u8], FuncError> {
+    match args.get(index) {
+        Some(Datum::Bytea(bytes)) => Ok(bytes.as_slice()),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected bytea, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument(
+            "missing bytea argument".into(),
+        )),
+    }
+}
+
+/// Extracts an OID argument.
+fn oid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected oid, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing oid argument".into())),
+    }
+}
+
+/// Extracts an optional typmod argument; NULL and negative values mean none.
+fn typmod_arg(args: &[Datum], index: usize) -> Option<i32> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) if *value >= 0 => Some(*value),
+        _ => None,
+    }
+}
+
+/// `array_recv(bytea, oid, int4)`: decodes a binary array with the given
+/// element type OID.
+///
+/// The typmod argument is accepted for signature compatibility; array
+/// element typmods are not applied when decoding binary input.
+fn array_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let element_oid = oid_arg(args, 1)?;
+    let _typmod = typmod_arg(args, 2);
+    TypeIo::array_from_binary(element_oid, bytes).map_err(convert_type_io_error)
+}
+
+/// `array_send(anyarray)`: encodes an array in binary format.
+fn array_send(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Array(_)) => TypeIo::to_binary(&args[0])
+            .map(Datum::Bytea)
+            .map_err(convert_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected array, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing array argument".into())),
+    }
+}
+
+/// `enum_recv(bytea, oid)`: decodes an enum label for the given enum type OID.
+fn enum_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let label = std::str::from_utf8(bytes)
+        .map_err(|_| FuncError::InvalidTextRepresentation("invalid enum label".into()))?;
+    enum_from_label(oid, label)
+}
+
+/// `enum_send(anyenum)`: encodes an enum value as its label bytes.
+fn enum_send(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Enum { label, .. }) | Some(Datum::Text(label)) => {
+            Ok(Datum::Bytea(label.as_bytes().to_vec()))
+        }
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected enum, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing enum argument".into())),
+    }
+}
+
+/// Validates a parsed value against the domain resolved for `value`, falling
+/// back to the domain registered for `oid` and finally an unconstrained domain.
+fn validate_domain_value(value: Datum, oid: u32) -> Result<Datum, FuncError> {
+    let domain = lookup_domain(&value)
+        .or_else(|| lookup_domain(&Datum::Oid(oid)))
+        .unwrap_or_else(|| resolve_domain(&value));
+    cast_to_domain(&value, &domain)
+}
+
+/// `domain_recv(bytea, oid, int4)`: decodes a value over the base type `oid`
+/// and checks it against the domain returned by the installed hook.
+fn domain_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let typmod = typmod_arg(args, 2);
+    let value =
+        match TypeIo::from_binary_typmod(oid, bytes, typmod) {
+            Ok(value) => value,
+            Err(error) if error.sqlstate() == "42704" => {
+                let domain = lookup_domain(&Datum::Oid(oid))
+                    .ok_or_else(|| convert_type_io_error(error))?;
+                let value = TypeIo::from_binary_typmod(domain.base_oid, bytes, typmod)
+                    .map_err(convert_type_io_error)?;
+                return cast_to_domain(&value, &domain);
+            }
+            Err(error) => return Err(convert_type_io_error(error)),
+        };
+    validate_domain_value(value, oid)
+}
+
+/// `range_recv(bytea, oid, int4)`: decodes a binary range of the given type
+/// OID.
+fn range_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let _typmod = typmod_arg(args, 2);
+    let datum = TypeIo::from_binary(oid, bytes).map_err(convert_type_io_error)?;
+    if !matches!(datum, Datum::Range(_)) {
+        return Err(FuncError::InvalidArgument(format!(
+            "type OID {oid} is not a range type"
+        )));
+    }
+    Ok(datum)
+}
+
+/// `range_send(anyrange)`: encodes a range in binary format.
+fn range_send(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Range(_)) => TypeIo::to_binary(&args[0])
+            .map(Datum::Bytea)
+            .map_err(convert_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected range, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing range argument".into())),
+    }
+}
+
+/// `multirange_recv(bytea, oid, int4)`: decodes a binary multirange of the
+/// given type OID.
+fn multirange_recv(args: &[Datum]) -> Result<Datum, FuncError> {
+    let bytes = bytea_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let _typmod = typmod_arg(args, 2);
+    let datum = TypeIo::from_binary(oid, bytes).map_err(convert_type_io_error)?;
+    if !matches!(datum, Datum::Multirange(_)) {
+        return Err(FuncError::InvalidArgument(format!(
+            "type OID {oid} is not a multirange type"
+        )));
+    }
+    Ok(datum)
+}
+
+/// `multirange_send(anymultirange)`: encodes a multirange in binary format.
+fn multirange_send(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Multirange(_)) => TypeIo::to_binary(&args[0])
+            .map(Datum::Bytea)
+            .map_err(convert_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected multirange, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument(
+            "missing multirange argument".into(),
+        )),
+    }
 }
 
 /// `*recv(bytea)`: decodes a binary value for `OID`.
