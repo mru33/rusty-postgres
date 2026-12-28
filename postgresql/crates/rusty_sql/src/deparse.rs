@@ -5679,6 +5679,21 @@ impl Deparser {
                         None => {}
                     }
                 }
+                AlterTableAction::EnableTrigger { target, enable } => {
+                    if *enable {
+                        self.kw("ENABLE");
+                    } else {
+                        self.kw("DISABLE");
+                    }
+                    self.space();
+                    self.kw("TRIGGER");
+                    self.space();
+                    match target {
+                        TriggerTarget::Name(name) => self.ident(name),
+                        TriggerTarget::All => self.kw("ALL"),
+                        TriggerTarget::User => self.kw("USER"),
+                    }
+                }
                 AlterTableAction::AttachPartition { partition, bound } => {
                     self.kw("ATTACH");
                     self.space();

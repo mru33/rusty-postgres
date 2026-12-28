@@ -9618,6 +9618,60 @@ impl EngineInner {
                         .map_err(catalog_error)?;
                     self.update_class_row(oid, snapshot, xid, command_id)?;
                 }
+                AlterTableAction::EnableTrigger { target, enable } => {
+                    let mut targets = Vec::new();
+                    match target {
+                        rusty_sql::ast::TriggerTarget::Name(name) => {
+                            let found = self
+                                .ddl
+                                .triggers
+                                .values()
+                                .find(|trigger| {
+                                    trigger.relation == oid.value()
+                                        && trigger.name == name.value
+                                })
+                                .map(|trigger| trigger.oid);
+                            match found {
+                                Some(trigger_oid) => targets.push(trigger_oid),
+                                None => {
+                                    return Err(DbError::new(
+                                        "42704",
+                                        format!(
+                                            "trigger \"{}\" for table \"{}\" does not exist",
+                                            name.value, relation.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        rusty_sql::ast::TriggerTarget::All
+                        | rusty_sql::ast::TriggerTarget::User => {
+                            for trigger in self.ddl.triggers.values() {
+                                if trigger.relation == oid.value() {
+                                    targets.push(trigger.oid);
+                                }
+                            }
+                        }
+                    }
+                    for trigger_oid in targets {
+                        let Some(mut meta) = self.ddl.triggers.get(&trigger_oid).cloned() else {
+                            continue;
+                        };
+                        if meta.enabled == *enable {
+                            continue;
+                        }
+                        meta.enabled = *enable;
+                        self.delete_system_row_by_oid(
+                            PG_TRIGGER_RELATION,
+                            trigger_oid,
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                        self.insert_trigger_row(&meta, xid, command_id)?;
+                        self.ddl.triggers.insert(trigger_oid, meta);
+                    }
+                }
                 AlterTableAction::AddConstraint(constraint) => match &constraint.kind {
                     rusty_sql::ast::TableConstraintKind::Check(expression) => {
                         let expression_text = rusty_sql::deparse_expr(expression);
@@ -14368,29 +14422,19 @@ impl EngineInner {
             rusty_sql::ast::TriggerTiming::InsteadOf => "INSTEAD OF",
         };
         let mut events = Vec::new();
-        let mut tgtype = if create.for_each_row { 1 } else { 0 };
-        tgtype |= match create.timing {
-            rusty_sql::ast::TriggerTiming::Before => 2,
-            rusty_sql::ast::TriggerTiming::After => 0,
-            rusty_sql::ast::TriggerTiming::InsteadOf => 64,
-        };
         for event in &create.events {
             match &event.kind {
                 rusty_sql::ast::TriggerEventKind::Insert => {
                     events.push("INSERT");
-                    tgtype |= 4;
                 }
                 rusty_sql::ast::TriggerEventKind::Delete => {
                     events.push("DELETE");
-                    tgtype |= 8;
                 }
                 rusty_sql::ast::TriggerEventKind::Update(_) => {
                     events.push("UPDATE");
-                    tgtype |= 16;
                 }
                 rusty_sql::ast::TriggerEventKind::Truncate => {
                     events.push("TRUNCATE");
-                    tgtype |= 32;
                 }
             }
         }
@@ -14405,8 +14449,9 @@ impl EngineInner {
             for_each_row: create.for_each_row,
             when: create.when.as_ref().map(rusty_sql::deparse_expr),
             args: create.args.clone(),
+            enabled: true,
         };
-        self.insert_trigger_row(&meta, tgtype, xid, command_id)?;
+        self.insert_trigger_row(&meta, xid, command_id)?;
         self.ddl.triggers.insert(oid.value(), meta);
         self.persist_ddl()?;
         Ok(QueryResult::command("CREATE TRIGGER"))
@@ -14415,7 +14460,6 @@ impl EngineInner {
     fn insert_trigger_row(
         &mut self,
         meta: &TriggerMeta,
-        tgtype: i32,
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
@@ -14424,6 +14468,7 @@ impl EngineInner {
         } else {
             Datum::Bytea(meta.args.join("\0").into_bytes())
         };
+        let tgtype = trigger_tgtype(meta);
         self.insert_system_row(
             PG_TRIGGER_RELATION,
             &[
@@ -14435,7 +14480,10 @@ impl EngineInner {
                     "tgtype",
                     Datum::Int2(i16::try_from(tgtype).unwrap_or(i16::MAX)),
                 ),
-                ("tgenabled", Datum::Text("O".to_owned())),
+                (
+                    "tgenabled",
+                    Datum::Text(if meta.enabled { "O" } else { "D" }.to_owned()),
+                ),
                 ("tgisinternal", Datum::Bool(false)),
                 ("tgconstraint", Datum::Oid(0)),
                 ("tgdeferrable", Datum::Bool(false)),
@@ -16751,7 +16799,7 @@ impl EngineInner {
             Plan::Delete(_) => Some("DELETE"),
             _ => None,
         };
-        if trigger_event.is_some_and(|event| self.has_row_triggers(relation_oid.value(), event)) {
+        if trigger_event.is_some_and(|event| self.has_triggers(relation_oid.value(), event)) {
             return self.modify_with_row_triggers(
                 &plan,
                 params,
@@ -16791,11 +16839,11 @@ impl EngineInner {
         ))
     }
 
-    /// Returns whether a relation has a row-level trigger for `event`.
-    fn has_row_triggers(&self, relation_oid: u32, event: &str) -> bool {
+    /// Returns whether a relation has an enabled trigger for `event`.
+    fn has_triggers(&self, relation_oid: u32, event: &str) -> bool {
         self.ddl.triggers.values().any(|trigger| {
             trigger.relation == relation_oid
-                && trigger.for_each_row
+                && trigger.enabled
                 && trigger_matches_event(&trigger.events, event)
                 && (trigger.timing.eq_ignore_ascii_case("BEFORE")
                     || trigger.timing.eq_ignore_ascii_case("AFTER"))
@@ -16816,7 +16864,33 @@ impl EngineInner {
             .values()
             .filter(|trigger| {
                 trigger.relation == relation_oid
+                    && trigger.enabled
                     && trigger.for_each_row
+                    && trigger.timing.eq_ignore_ascii_case(timing)
+                    && trigger_matches_event(&trigger.events, event)
+            })
+            .cloned()
+            .collect();
+        triggers.sort_by(|left, right| left.name.cmp(&right.name));
+        triggers
+    }
+
+    /// Returns the statement triggers of `relation_oid` firing at `timing` for
+    /// `event`, ordered by trigger name.
+    fn matching_statement_triggers(
+        &self,
+        relation_oid: u32,
+        timing: &str,
+        event: &str,
+    ) -> Vec<TriggerMeta> {
+        let mut triggers: Vec<TriggerMeta> = self
+            .ddl
+            .triggers
+            .values()
+            .filter(|trigger| {
+                trigger.relation == relation_oid
+                    && trigger.enabled
+                    && !trigger.for_each_row
                     && trigger.timing.eq_ignore_ascii_case(timing)
                     && trigger_matches_event(&trigger.events, event)
             })
@@ -16854,20 +16928,6 @@ impl EngineInner {
                 ));
             }
         };
-        let capture = Rc::new(RefCell::new(CaptureLog::default()));
-        self.execute_plan_impl(
-            plan,
-            params,
-            snapshot,
-            xid,
-            command_id,
-            batch_size,
-            Some(relation_oid),
-            session_id,
-            user,
-            Some(Rc::clone(&capture)),
-        )?;
-        let captured = std::mem::take(&mut capture.borrow_mut().ops);
         let relation = self
             .catalog
             .relation_by_oid(relation_oid)
@@ -16882,6 +16942,38 @@ impl EngineInner {
             .namespace_by_oid(relation.namespace)
             .map(|namespace| namespace.name.clone())
             .unwrap_or_else(|_| "public".to_owned());
+        let before_statement_triggers =
+            self.matching_statement_triggers(relation_oid.value(), "BEFORE", event);
+        let after_statement_triggers =
+            self.matching_statement_triggers(relation_oid.value(), "AFTER", event);
+        self.fire_statement_triggers(
+            &relation,
+            &table_schema,
+            &before_statement_triggers,
+            TriggerWhen::Before,
+            op,
+            xid,
+            batch_size,
+            access_method,
+            session_id,
+            user,
+            database,
+            command_counter,
+        )?;
+        let capture = Rc::new(RefCell::new(CaptureLog::default()));
+        self.execute_plan_impl(
+            plan,
+            params,
+            snapshot,
+            xid,
+            command_id,
+            batch_size,
+            Some(relation_oid),
+            session_id,
+            user,
+            Some(Rc::clone(&capture)),
+        )?;
+        let captured = std::mem::take(&mut capture.borrow_mut().ops);
         let before_triggers = self.matching_row_triggers(relation_oid.value(), "BEFORE", event);
         let after_triggers = self.matching_row_triggers(relation_oid.value(), "AFTER", event);
         let mut actions = Vec::new();
@@ -16999,6 +17091,20 @@ impl EngineInner {
                 )?;
             }
         }
+        self.fire_statement_triggers(
+            &relation,
+            &table_schema,
+            &after_statement_triggers,
+            TriggerWhen::After,
+            op,
+            xid,
+            batch_size,
+            access_method,
+            session_id,
+            user,
+            database,
+            command_counter,
+        )?;
         let mut rows = Vec::new();
         if !returning.is_empty() {
             for (action, stored) in actions.iter().zip(stored_rows.iter()) {
@@ -17030,6 +17136,74 @@ impl EngineInner {
             _ => String::new(),
         };
         Ok(QueryResult::new(returning_fields(returning), rows, tag))
+    }
+
+    /// Runs all statement-level triggers of one timing once for a statement.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_statement_triggers(
+        &mut self,
+        relation: &Relation,
+        table_schema: &str,
+        triggers: &[TriggerMeta],
+        when: TriggerWhen,
+        op: TriggerOp,
+        xid: TransactionId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<(), DbError> {
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        if self.trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(DbError::new("54001", "too many trigger levels"));
+        }
+        self.trigger_depth += 1;
+        let result = (|| -> Result<(), DbError> {
+            for trigger in triggers {
+                if let Some(condition) = &trigger.when {
+                    let value = eval_trigger_when(condition, &[], None, None)?;
+                    if !matches!(value, Datum::Bool(true)) {
+                        continue;
+                    }
+                }
+                let Some(meta) = self.ddl.functions.get(&trigger.function_oid).cloned() else {
+                    return Err(DbError::new(
+                        "42883",
+                        format!("function for trigger \"{}\" does not exist", trigger.name),
+                    ));
+                };
+                let mut context = TriggerContext::new(
+                    trigger.name.clone(),
+                    when,
+                    TriggerLevel::Statement,
+                    op,
+                    relation.oid.value(),
+                    relation.name.clone(),
+                    table_schema.to_owned(),
+                );
+                if !trigger.args.is_empty() {
+                    context = context.with_argv(trigger.args.clone());
+                }
+                self.invoke_trigger(
+                    &meta,
+                    &context,
+                    xid,
+                    batch_size,
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?;
+            }
+            Ok(())
+        })();
+        self.trigger_depth -= 1;
+        result
     }
 
     /// Runs all triggers of one row-level timing against one row.
@@ -17069,6 +17243,17 @@ impl EngineInner {
         let mut current_new = new.map(<[Datum]>::to_vec);
         let result = (|| -> Result<Option<Vec<Datum>>, DbError> {
             for trigger in triggers {
+                if let Some(condition) = &trigger.when {
+                    let value = eval_trigger_when(
+                        condition,
+                        names,
+                        old,
+                        current_new.as_deref(),
+                    )?;
+                    if !matches!(value, Datum::Bool(true)) {
+                        continue;
+                    }
+                }
                 let Some(meta) = self.ddl.functions.get(&trigger.function_oid).cloned() else {
                     return Err(DbError::new(
                         "42883",
@@ -18768,6 +18953,29 @@ fn escape_copy_csv(value: &str, delimiter: u8) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// Computes the `pg_trigger.tgtype` bitmask for a trigger.
+fn trigger_tgtype(meta: &TriggerMeta) -> i32 {
+    let mut tgtype = if meta.for_each_row { 1 } else { 0 };
+    if meta.timing.eq_ignore_ascii_case("BEFORE") {
+        tgtype |= 2;
+    } else if meta.timing.eq_ignore_ascii_case("INSTEAD OF") {
+        tgtype |= 64;
+    }
+    for event in meta.events.split("OR") {
+        let event = event.trim();
+        if event.eq_ignore_ascii_case("INSERT") {
+            tgtype |= 4;
+        } else if event.eq_ignore_ascii_case("DELETE") {
+            tgtype |= 8;
+        } else if event.eq_ignore_ascii_case("UPDATE") {
+            tgtype |= 16;
+        } else if event.eq_ignore_ascii_case("TRUNCATE") {
+            tgtype |= 32;
+        }
+    }
+    tgtype
 }
 
 /// Returns whether a trigger's event list includes `event`.
@@ -20759,6 +20967,20 @@ fn eval_row_expr_as(
     values: &[Datum],
     user: &str,
 ) -> Result<Datum, DbError> {
+    let mut rewritten = parse_row_expression(text)?;
+    substitute_row_columns(&mut rewritten, names, values);
+    let state = SessionState::new(
+        GucMap::with_defaults(),
+        user.to_owned(),
+        "postgres".to_owned(),
+        0,
+        0,
+    );
+    crate::exec::eval_expr(&state, &rewritten).map(|value| value.datum)
+}
+
+/// Parses a standalone SQL expression by wrapping it in a `SELECT`.
+fn parse_row_expression(text: &str) -> Result<Expr, DbError> {
     let statements = rusty_sql::parse_sql(&format!("SELECT {text}")).map_err(|error| {
         DbError::new(
             sqlstate::SYNTAX_ERROR,
@@ -20789,16 +21011,158 @@ fn eval_row_expr_as(
             format!("invalid expression \"{text}\""),
         ));
     };
-    let mut rewritten = expr.clone();
-    substitute_row_columns(&mut rewritten, names, values);
+    Ok(expr.clone())
+}
+
+/// Evaluates a trigger `WHEN` condition over optional `OLD` and `NEW` rows.
+fn eval_trigger_when(
+    text: &str,
+    names: &[String],
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Datum, DbError> {
+    let mut rewritten = parse_row_expression(text)?;
+    substitute_trigger_when_columns(&mut rewritten, names, old, new)?;
     let state = SessionState::new(
         GucMap::with_defaults(),
-        user.to_owned(),
+        "postgres".to_owned(),
         "postgres".to_owned(),
         0,
         0,
     );
     crate::exec::eval_expr(&state, &rewritten).map(|value| value.datum)
+}
+
+/// Replaces `OLD.col`/`NEW.col` references in a trigger `WHEN` expression with
+/// literals from the trigger's row values.
+fn substitute_trigger_when_columns(
+    expr: &mut Expr,
+    names: &[String],
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<(), DbError> {
+    match &mut expr.kind {
+        ExprKind::ColumnRef(reference) => {
+            let parts: Vec<String> = reference
+                .parts
+                .iter()
+                .map(|part| part.value.clone())
+                .collect();
+            let (row, qualifier) = if parts.len() >= 2
+                && parts[0].eq_ignore_ascii_case("new")
+            {
+                (new, Some("new"))
+            } else if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("old") {
+                (old, Some("old"))
+            } else if parts.len() == 1 {
+                (new.or(old), None)
+            } else {
+                (None, None)
+            };
+            if let Some(qualifier) = qualifier
+                && row.is_none()
+            {
+                return Err(DbError::new(
+                    "55000",
+                    format!("record \"{qualifier}\" is not assigned yet"),
+                ));
+            }
+            if let Some(values) = row {
+                let column = parts.last().map(String::as_str).unwrap_or_default();
+                let Some(position) = names.iter().position(|name| name == column) else {
+                    return Err(DbError::new(
+                        "42703",
+                        format!("column \"{column}\" does not exist"),
+                    ));
+                };
+                let value = values.get(position).cloned().unwrap_or(Datum::Null);
+                expr.kind = datum_expr(&value).kind;
+            } else {
+                return Err(DbError::new(
+                    "42703",
+                    format!(
+                        "column \"{}\" does not exist",
+                        parts.last().map(String::as_str).unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::IsNull { expr: inner, .. }
+        | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Collate { expr: inner, .. }
+        | ExprKind::Nested(inner)
+        | ExprKind::FieldAccess { expr: inner, .. }
+        | ExprKind::Subscript { expr: inner, .. } => {
+            substitute_trigger_when_columns(inner, names, old, new)?;
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::IsDistinctFrom { left, right, .. }
+        | ExprKind::NullIf { left, right } => {
+            substitute_trigger_when_columns(left, names, old, new)?;
+            substitute_trigger_when_columns(right, names, old, new)?;
+        }
+        ExprKind::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            substitute_trigger_when_columns(inner, names, old, new)?;
+            substitute_trigger_when_columns(low, names, old, new)?;
+            substitute_trigger_when_columns(high, names, old, new)?;
+        }
+        ExprKind::InList {
+            expr: inner, list, ..
+        } => {
+            substitute_trigger_when_columns(inner, names, old, new)?;
+            for item in list {
+                substitute_trigger_when_columns(item, names, old, new)?;
+            }
+        }
+        ExprKind::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            substitute_trigger_when_columns(inner, names, old, new)?;
+            substitute_trigger_when_columns(pattern, names, old, new)?;
+            if let Some(escape) = escape {
+                substitute_trigger_when_columns(escape, names, old, new)?;
+            }
+        }
+        ExprKind::Function(call) => {
+            for arg in &mut call.args {
+                let rusty_sql::ast::FunctionArg::Expr(argument) = arg;
+                substitute_trigger_when_columns(argument, names, old, new)?;
+            }
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => {
+            for item in items {
+                substitute_trigger_when_columns(item, names, old, new)?;
+            }
+        }
+        ExprKind::Case(case) => {
+            if let Some(operand) = &mut case.operand {
+                substitute_trigger_when_columns(operand, names, old, new)?;
+            }
+            for clause in &mut case.whens {
+                substitute_trigger_when_columns(&mut clause.condition, names, old, new)?;
+                substitute_trigger_when_columns(&mut clause.result, names, old, new)?;
+            }
+            if let Some(else_result) = &mut case.else_result {
+                substitute_trigger_when_columns(else_result, names, old, new)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Replaces column references in `expr` with literals from `values`.

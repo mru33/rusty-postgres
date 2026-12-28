@@ -5464,6 +5464,16 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn parse_trigger_target(&mut self) -> Result<TriggerTarget, ParseError> {
+        if self.eat_word("all") {
+            Ok(TriggerTarget::All)
+        } else if self.eat_word("user") {
+            Ok(TriggerTarget::User)
+        } else {
+            Ok(TriggerTarget::Name(self.parse_name_ident()?))
+        }
+    }
+
     fn parse_create_trigger(&mut self, start: usize) -> Result<CreateTriggerStmt, ParseError> {
         let name = self.parse_ident()?;
         let timing = if self.eat_word("before") {
@@ -7868,21 +7878,35 @@ impl<'a> Parser<'a> {
                 self.expect_keyword(Keyword::To)?;
                 AlterTableAction::OwnerTo(self.parse_ident()?)
             } else if self.eat_word("enable") {
-                self.expect_keyword(Keyword::Row)?;
-                self.expect_keyword(Keyword::Level)?;
-                self.expect_word("security")?;
-                AlterTableAction::RowSecurity(RowSecurityAction {
-                    enable: Some(true),
-                    force: None,
-                })
+                if self.eat_word("trigger") {
+                    AlterTableAction::EnableTrigger {
+                        target: self.parse_trigger_target()?,
+                        enable: true,
+                    }
+                } else {
+                    self.expect_keyword(Keyword::Row)?;
+                    self.expect_keyword(Keyword::Level)?;
+                    self.expect_word("security")?;
+                    AlterTableAction::RowSecurity(RowSecurityAction {
+                        enable: Some(true),
+                        force: None,
+                    })
+                }
             } else if self.eat_word("disable") {
-                self.expect_keyword(Keyword::Row)?;
-                self.expect_keyword(Keyword::Level)?;
-                self.expect_word("security")?;
-                AlterTableAction::RowSecurity(RowSecurityAction {
-                    enable: Some(false),
-                    force: None,
-                })
+                if self.eat_word("trigger") {
+                    AlterTableAction::EnableTrigger {
+                        target: self.parse_trigger_target()?,
+                        enable: false,
+                    }
+                } else {
+                    self.expect_keyword(Keyword::Row)?;
+                    self.expect_keyword(Keyword::Level)?;
+                    self.expect_word("security")?;
+                    AlterTableAction::RowSecurity(RowSecurityAction {
+                        enable: Some(false),
+                        force: None,
+                    })
+                }
             } else if self.eat_word("force") {
                 self.expect_keyword(Keyword::Row)?;
                 self.expect_keyword(Keyword::Level)?;
