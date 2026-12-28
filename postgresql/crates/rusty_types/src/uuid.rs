@@ -91,6 +91,25 @@ impl Uuid {
         Self(bytes)
     }
 
+    /// Generates a version 7 identifier per RFC 9562.
+    ///
+    /// The first 48 bits hold the current Unix time in milliseconds in
+    /// big-endian order. The remaining bits are random, apart from the
+    /// version (`7`) and variant (`10`) fields. Random bytes come from
+    /// `/dev/urandom` when available, using the same non-cryptographic
+    /// fallback as [`Uuid::new_v4`].
+    pub fn new_v7() -> Self {
+        let mut bytes = random_bytes().unwrap_or_else(fallback_bytes);
+        let milliseconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() & 0x0000_ffff_ffff_ffff)
+            .unwrap_or(0) as u64;
+        bytes[..6].copy_from_slice(&milliseconds.to_be_bytes()[2..]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+
     /// Returns the version nibble.
     pub const fn version(&self) -> u8 {
         self.0[6] >> 4
