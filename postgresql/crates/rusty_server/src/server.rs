@@ -20,11 +20,13 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusty_tls::{AnonymousIdentity, CertificateKey, ServerIdentity};
+use rusty_vacuum::AutoVacuumConfig;
 
 use rusty_txn::{PreparedTransactions, SharedTransactions};
 
@@ -227,6 +229,8 @@ impl ShutdownHandle {
 /// A running server.
 pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
+    /// Wakes the autovacuum thread from its naptime on shutdown.
+    autovacuum_wake: Option<Sender<()>>,
     local_addr: Option<SocketAddr>,
     socket_path: Option<PathBuf>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -254,6 +258,9 @@ impl ServerHandle {
     /// Requests a graceful shutdown of the accept loops.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(wake) = &self.autovacuum_wake {
+            let _ = wake.send(());
+        }
     }
 
     /// Whether shutdown was already requested.
@@ -352,6 +359,18 @@ impl Server {
             stats,
         ));
         let mut threads = Vec::new();
+        let mut autovacuum_wake = None;
+        if state.config.gucs().get("autovacuum") == Some("on")
+            && let Some(engine) = state.engine()
+        {
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+            let config = state.config.clone();
+            let shutdown = Arc::clone(&shutdown);
+            threads.push(thread::spawn(move || {
+                autovacuum_loop(engine, config, shutdown, wake_rx);
+            }));
+            autovacuum_wake = Some(wake_tx);
+        }
         let mut local_addr = None;
         let mut port = state.config.port();
 
@@ -388,11 +407,88 @@ impl Server {
 
         Ok(ServerHandle {
             shutdown,
+            autovacuum_wake,
             local_addr,
             socket_path,
             threads: Mutex::new(threads),
         })
     }
+}
+
+/// Background autovacuum loop: every `autovacuum_naptime` runs one engine
+/// cycle with the server-wide GUCs. The wait is woken early on shutdown.
+fn autovacuum_loop(
+    engine: Arc<Engine>,
+    config: Config,
+    shutdown: Arc<AtomicBool>,
+    wake: Receiver<()>,
+) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let autovacuum_config = autovacuum_config(&config);
+        let _ = engine.run_autovacuum_cycle(&autovacuum_config);
+        match wake.recv_timeout(autovacuum_config.naptime) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Builds the autovacuum configuration from the server GUCs.
+fn autovacuum_config(config: &Config) -> AutoVacuumConfig {
+    let gucs = config.gucs();
+    let mut settings = AutoVacuumConfig::default();
+    settings.naptime = gucs
+        .get("autovacuum_naptime")
+        .and_then(parse_duration)
+        .unwrap_or(settings.naptime)
+        .max(Duration::from_millis(10));
+    settings.vacuum_threshold = gucs
+        .get("autovacuum_vacuum_threshold")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(settings.vacuum_threshold);
+    settings.vacuum_scale_factor = gucs
+        .get("autovacuum_vacuum_scale_factor")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(settings.vacuum_scale_factor);
+    settings.analyze_threshold = gucs
+        .get("autovacuum_analyze_threshold")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(settings.analyze_threshold);
+    settings.analyze_scale_factor = gucs
+        .get("autovacuum_analyze_scale_factor")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(settings.analyze_scale_factor);
+    settings
+}
+
+/// Parses a duration such as `60s`, `100ms` or `2min`.
+fn parse_duration(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let split = value
+        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let unit = unit.trim().to_ascii_lowercase();
+    let seconds = match unit.as_str() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => number,
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => number / 1_000.0,
+        "us" | "usec" | "usecs" | "microsecond" | "microseconds" => number / 1_000_000.0,
+        "min" | "mins" | "minute" | "minutes" | "m" => number * 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => number * 3_600.0,
+        "d" | "day" | "days" => number * 86_400.0,
+        _ => return None,
+    };
+    Some(Duration::from_secs_f64(seconds))
 }
 
 /// Loads the HBA rule table and the stored password verifiers.

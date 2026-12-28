@@ -96,7 +96,9 @@ use rusty_txn::{
 use rusty_types::Datum;
 use rusty_types::typeio::TypeIo;
 use rusty_types::oid;
-use rusty_vacuum::{VacuumDriver, VacuumOptions, VacuumParams};
+use rusty_vacuum::{
+    AutoVacuumAction, AutoVacuumConfig, TableActivity, VacuumDriver, VacuumOptions, VacuumParams,
+};
 use rusty_wal::{WalConfig, WalWriter};
 
 use crate::ddl::{
@@ -470,6 +472,28 @@ type CopyColumn = (usize, u32, String);
 /// Resolved COPY target: relation OID, selected columns and heap width.
 type CopyShape = (Oid, Vec<CopyColumn>, usize);
 
+/// Summary of one autovacuum cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AutoVacuumReport {
+    /// Relations analyzed by the cycle.
+    pub analyzed: u64,
+    /// Relations vacuumed by the cycle.
+    pub vacuumed: u64,
+    /// Relations whose maintenance failed.
+    pub failed: u64,
+}
+
+/// Autovacuum watermarks for one relation, in cumulative statistics units.
+#[derive(Clone, Copy, Debug, Default)]
+struct AutoVacuumMarks {
+    /// Total modifications (insert + update + delete) at the last analyze.
+    modifications: u64,
+    /// Total deletes at the last vacuum.
+    deletes: u64,
+    /// Total inserts at the last vacuum.
+    inserts: u64,
+}
+
 /// One request handled by the engine thread.
 enum Request {
     Open {
@@ -527,6 +551,10 @@ enum Request {
         context: TxnContext,
         target: Option<String>,
         reply: SyncSender<(TxnContext, Result<QueryResult, DbError>)>,
+    },
+    AutoVacuum {
+        config: AutoVacuumConfig,
+        reply: SyncSender<Result<AutoVacuumReport, DbError>>,
     },
     DropTemporary {
         session_id: i32,
@@ -605,6 +633,8 @@ pub(crate) struct EngineInner {
     operators: BTreeSet<String>,
     /// Current trigger recursion depth.
     trigger_depth: usize,
+    /// Autovacuum watermarks, keyed by relation OID.
+    autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -873,6 +903,7 @@ impl Engine {
             event_triggers: BTreeSet::new(),
             operators: BTreeSet::new(),
             trigger_depth: 0,
+            autovacuum_marks: BTreeMap::new(),
             _wal: wal,
             _buffers: buffers,
         };
@@ -974,6 +1005,23 @@ impl Engine {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::DropTemporary {
             session_id,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
+    }
+
+    /// Runs one autovacuum cycle on the engine thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] when the engine is no longer running.
+    pub(crate) fn run_autovacuum_cycle(
+        &self,
+        config: &AutoVacuumConfig,
+    ) -> Result<AutoVacuumReport, DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::AutoVacuum {
+            config: config.clone(),
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| engine_gone())?
@@ -1301,6 +1349,13 @@ fn engine_loop(requests: Receiver<Request>) {
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
+            }
+            Request::AutoVacuum { config, reply } => {
+                let result = match inner.as_mut() {
+                    Some(inner) => inner.autovacuum_cycle(&config),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
             }
             Request::DropTemporary { session_id, reply } => {
                 let result = match inner.as_mut() {
@@ -5209,6 +5264,12 @@ impl EngineInner {
         if xid.is_normal() {
             self.pending_relations.insert(oid.value(), xid.as_u32());
         }
+        let schema_name = self
+            .catalog
+            .namespace_by_oid(namespace)
+            .map_or_else(|_| "public".to_owned(), |entry| entry.name.clone());
+        self.stats
+            .register_relation(oid.value(), &name, &schema_name, false, false, None);
         for attribute in &attributes {
             self.catalog
                 .add_attribute(oid, attribute.clone())
@@ -8854,64 +8915,17 @@ impl EngineInner {
         command_id: CommandId,
     ) -> Result<QueryResult, DbError> {
         let oids = self.target_relation_oids(&vacuum.tables)?;
-        let oldest_xmin = self
-            .active
-            .first()
-            .map(|raw| TransactionId::from_u32(*raw))
-            .unwrap_or(self.next_xid);
+        let oldest_xmin = self.oldest_active_xmin();
         let mut analyzed = false;
         for oid in oids {
-            let relation = self
-                .catalog
-                .relation_by_oid(oid)
-                .map_err(catalog_error)?
-                .clone();
-            if relation.is_system() {
-                continue;
-            }
-            let method = AccessMethod::from_name(&relation.options.access_method);
-            match method {
-                AccessMethod::Heap => {
-                    let path = relation_path(&self.data_dir, oid.value());
-                    self.relations.remove(&oid.value());
-                    let driver =
-                        VacuumDriver::new(&path, VacuumOptions::new().with_analyze(vacuum.analyze));
-                    let params = VacuumParams::new(snapshot, &self.clog, xid, oldest_xmin);
-                    let outcome = driver.vacuum(&params).map_err(vacuum_error)?;
-                    let table = HeapTable::open(&path).map_err(heap_error)?;
-                    self.relations
-                        .insert(oid.value(), TableStorage::Heap(Box::new(table)));
-                    let dead: BTreeSet<u64> = outcome
-                        .dead_tids
-                        .iter()
-                        .map(|tid| {
-                            let (block, offset) = rusty_vacuum::heap_tid(*tid);
-                            encode_heap_tid(Tid::new(block, offset))
-                        })
-                        .collect();
-                    for index in self
-                        .indexes
-                        .values_mut()
-                        .filter(|index| index.entry.relation == oid)
-                    {
-                        index.rows.retain(|row| !dead.contains(&row.tid));
-                    }
-                }
-                AccessMethod::Columnar => {
-                    let storage = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
-                    let TableStorage::Columnar(table) = storage else {
-                        return Err(wrong_storage());
-                    };
-                    table
-                        .vacuum_mvcc(oldest_xmin, &self.clog)
-                        .map_err(columnar_error)?;
-                    if vacuum.analyze {
-                        table.analyze().map_err(columnar_error)?;
-                    }
-                }
-            }
-            if vacuum.analyze {
-                self.analyze_relation_statistics(oid, snapshot, xid, command_id)?;
+            if self.vacuum_relation(
+                oid,
+                vacuum.analyze,
+                snapshot,
+                xid,
+                command_id,
+                oldest_xmin,
+            )? {
                 analyzed = true;
             }
         }
@@ -8920,6 +8934,215 @@ impl EngineInner {
             self.persist_ddl()?;
         }
         Ok(QueryResult::command("VACUUM"))
+    }
+
+    /// The oldest xid any live transaction can still see.
+    fn oldest_active_xmin(&self) -> TransactionId {
+        self.active
+            .first()
+            .map(|raw| TransactionId::from_u32(*raw))
+            .unwrap_or(self.next_xid)
+    }
+
+    /// Vacuums one relation, optionally refreshing its planner statistics.
+    ///
+    /// Returns `true` when the statistics were refreshed.
+    fn vacuum_relation(
+        &mut self,
+        oid: Oid,
+        analyze: bool,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        oldest_xmin: TransactionId,
+    ) -> Result<bool, DbError> {
+        let relation = self
+            .catalog
+            .relation_by_oid(oid)
+            .map_err(catalog_error)?
+            .clone();
+        if relation.is_system() {
+            return Ok(false);
+        }
+        let method = AccessMethod::from_name(&relation.options.access_method);
+        match method {
+            AccessMethod::Heap => {
+                let path = relation_path(&self.data_dir, oid.value());
+                self.relations.remove(&oid.value());
+                let driver = VacuumDriver::new(&path, VacuumOptions::new().with_analyze(analyze));
+                let params = VacuumParams::new(snapshot, &self.clog, xid, oldest_xmin);
+                let outcome = driver.vacuum(&params).map_err(vacuum_error)?;
+                let table = HeapTable::open(&path).map_err(heap_error)?;
+                self.relations
+                    .insert(oid.value(), TableStorage::Heap(Box::new(table)));
+                let dead: BTreeSet<u64> = outcome
+                    .dead_tids
+                    .iter()
+                    .map(|tid| {
+                        let (block, offset) = rusty_vacuum::heap_tid(*tid);
+                        encode_heap_tid(Tid::new(block, offset))
+                    })
+                    .collect();
+                for index in self
+                    .indexes
+                    .values_mut()
+                    .filter(|index| index.entry.relation == oid)
+                {
+                    index.rows.retain(|row| !dead.contains(&row.tid));
+                }
+            }
+            AccessMethod::Columnar => {
+                let storage = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let TableStorage::Columnar(table) = storage else {
+                    return Err(wrong_storage());
+                };
+                table
+                    .vacuum_mvcc(oldest_xmin, &self.clog)
+                    .map_err(columnar_error)?;
+                if analyze {
+                    table.analyze().map_err(columnar_error)?;
+                }
+            }
+        }
+        self.stats.record_vacuum(oid.value());
+        if analyze {
+            self.analyze_relation_statistics(oid, snapshot, xid, command_id)?;
+        }
+        Ok(analyze)
+    }
+
+    /// Runs one autovacuum pass over every user table.
+    ///
+    /// Each relation is evaluated with the activity counters gathered since
+    /// the server started; a relation that crosses a threshold gets one
+    /// implicit maintenance transaction for its selected actions. Failures
+    /// are counted and do not stop the cycle.
+    fn autovacuum_cycle(
+        &mut self,
+        config: &AutoVacuumConfig,
+    ) -> Result<AutoVacuumReport, DbError> {
+        let mut report = AutoVacuumReport::default();
+        let database = self
+            .catalog
+            .databases()
+            .next()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| "postgres".to_owned());
+        let relations: Vec<Relation> = self
+            .catalog
+            .relations()
+            .filter(|relation| {
+                matches!(relation.relkind, RelKind::Table | RelKind::PartitionedTable)
+            })
+            .filter(|relation| !relation.is_system())
+            .filter(|relation| {
+                self.catalog
+                    .namespace_by_oid(relation.namespace)
+                    .map_or(false, |namespace| {
+                        !namespace.name.starts_with("pg_temp")
+                            && namespace.name != "pg_toast"
+                            && namespace.name != "information_schema"
+                    })
+            })
+            .cloned()
+            .collect();
+        let now = self.next_xid;
+        for relation in relations {
+            let oid = relation.oid;
+            let Some((live, inserted, updated, deleted)) =
+                self.stats.table_activity(oid.value())
+            else {
+                continue;
+            };
+            let live_tuples = u64::try_from(live.max(0)).unwrap_or(u64::MAX);
+            let modifications = inserted.saturating_add(updated).saturating_add(deleted);
+            let marks = self
+                .autovacuum_marks
+                .get(&oid.value())
+                .copied()
+                .unwrap_or_default();
+            let activity = TableActivity::new(oid.value(), now)
+                .with_live_tuples(live_tuples)
+                .with_dead_tuples(deleted.saturating_sub(marks.deletes))
+                .with_modifications_since_analyze(
+                    modifications.saturating_sub(marks.modifications),
+                )
+                .with_inserts_since_vacuum(inserted.saturating_sub(marks.inserts));
+            let actions = config.actions_for(&activity, now);
+            let analyze = actions.contains(&AutoVacuumAction::Analyze);
+            let vacuum = actions
+                .iter()
+                .any(|action| {
+                    matches!(action, AutoVacuumAction::Vacuum | AutoVacuumAction::Freeze)
+                })
+                && relation.relkind == RelKind::Table;
+            if !analyze && !vacuum {
+                continue;
+            }
+            let mut context = TxnContext::default();
+            context.backend_pid = 0;
+            context.user = "postgres".to_owned();
+            context.database = database.clone();
+            context.isolation = IsolationLevel::ReadCommitted;
+            let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, true) {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            let xid = context.xid.unwrap_or(TransactionId::INVALID);
+            self.current_xid = xid;
+            let oldest_xmin = self.oldest_active_xmin();
+            let mut analyzed = false;
+            let mut vacuumed = false;
+            let outcome: Result<(), DbError> = (|| {
+                if vacuum
+                    && self.vacuum_relation(
+                        oid,
+                        analyze,
+                        &snapshot,
+                        xid,
+                        command_id,
+                        oldest_xmin,
+                    )?
+                {
+                    vacuumed = true;
+                    analyzed = true;
+                } else if vacuum {
+                    vacuumed = true;
+                }
+                if analyze && !analyzed {
+                    self.analyze_relation_statistics(oid, &snapshot, xid, command_id)?;
+                    analyzed = true;
+                }
+                if analyzed || vacuumed {
+                    self.persist_relations()?;
+                    self.persist_ddl()?;
+                }
+                Ok(())
+            })();
+            self.end_statement(&mut context, implicit, outcome.is_ok());
+            self.current_xid = TransactionId::INVALID;
+            match outcome {
+                Ok(()) => {
+                    let marks = self.autovacuum_marks.entry(oid.value()).or_default();
+                    if analyzed {
+                        marks.modifications = modifications;
+                        report.analyzed += 1;
+                    }
+                    if vacuumed {
+                        marks.deletes = deleted;
+                        marks.inserts = inserted;
+                        report.vacuumed += 1;
+                    }
+                }
+                Err(_) => {
+                    report.failed += 1;
+                }
+            }
+        }
+        Ok(report)
     }
 
     fn comment(
