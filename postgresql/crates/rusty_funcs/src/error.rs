@@ -17,6 +17,7 @@
 //! | [`FuncError::OutOfRange`] | `22003` | `numeric_value_out_of_range` |
 //! | [`FuncError::NullValueNotAllowed`] | `23502` | `not_null_violation` |
 //! | [`FuncError::DuplicateJsonObjectKey`] | `22033` | `duplicate_json_object_key_value` |
+//! | [`FuncError::UndefinedFile`] | `58P01` | `undefined_file` |
 //! | [`FuncError::Unsupported`] | `0A000` | `feature_not_supported` |
 
 use std::error::Error;
@@ -82,6 +83,10 @@ pub enum FuncError {
     ///
     /// The string is the user-facing message.
     DuplicateJsonObjectKey(String),
+    /// A server-side file or directory could not be opened (`58P01`).
+    ///
+    /// The string is the user-facing message.
+    UndefinedFile(String),
     /// The requested feature is recognized but not implemented.
     Unsupported(String),
     /// Text could not be parsed as the requested type (`22P02`).
@@ -117,6 +122,7 @@ impl FuncError {
             Self::UndefinedType(_) => "42704",
             Self::NullValueNotAllowed(_) => "23502",
             Self::DuplicateJsonObjectKey(_) => "22033",
+            Self::UndefinedFile(_) => "58P01",
             Self::Unsupported(_) => "0A000",
             Self::InvalidTextRepresentation(_) => "22P02",
             Self::InvalidDatetimeFormat(_) => "22007",
@@ -157,7 +163,8 @@ impl fmt::Display for FuncError {
             | Self::InvalidArgumentForLogarithm(message)
             | Self::OutOfRange(message)
             | Self::NullValueNotAllowed(message)
-            | Self::DuplicateJsonObjectKey(message) => f.write_str(message),
+            | Self::DuplicateJsonObjectKey(message)
+            | Self::UndefinedFile(message) => f.write_str(message),
             Self::UndefinedType(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
             Self::InvalidTextRepresentation(message)

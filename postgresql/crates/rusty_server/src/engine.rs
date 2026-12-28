@@ -1212,6 +1212,7 @@ struct SessionContextGuard;
 impl Drop for SessionContextGuard {
     fn drop(&mut self) {
         rusty_funcs::set_session_context(None);
+        rusty_funcs::set_data_directory(None);
         rusty_funcs::set_relation_oid_resolver(None);
     }
 }
@@ -1353,6 +1354,9 @@ fn engine_loop(requests: Receiver<Request>) {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
+                        rusty_funcs::set_data_directory(Some(
+                            inner.data_dir.to_string_lossy().into_owned(),
+                        ));
                         rusty_funcs::set_session_context(Some(session.clone()));
                         let _guard = SessionContextGuard;
                         let mut context = context;
