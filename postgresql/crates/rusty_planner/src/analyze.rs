@@ -1543,10 +1543,12 @@ struct FromFunctionResult {
 /// Analyzes a `FROM` item consisting of one or more set-returning function
 /// calls.
 ///
-/// Constant calls are evaluated at planning time and expanded into a
-/// `VALUES`-backed subquery. Calls that reference earlier `FROM` items become
-/// a [`crate::query::FromFunction`] entry resolved to a runtime function scan
-/// that is re-executed for every outer row.
+/// Non-lateral constant calls are evaluated at planning time and expanded
+/// into a `VALUES`-backed subquery. Lateral calls (including constant ones,
+/// so their position relative to earlier `FROM` items is preserved) and calls
+/// that reference earlier `FROM` items become a [`crate::query::FromFunction`]
+/// entry resolved to a runtime function scan that is re-executed for every
+/// outer row.
 ///
 /// # Errors
 ///
@@ -1557,7 +1559,7 @@ fn analyze_from_functions(
     catalog: &Catalog,
     functions: &[sql::Expr],
     with_ordinality: bool,
-    _lateral: bool,
+    lateral: bool,
     alias: &Option<Alias>,
     rtable: &mut Vec<RangeTblEntry>,
     outer: &[&[RangeTblEntry]],
@@ -1607,7 +1609,7 @@ fn analyze_from_functions(
             });
         }
     }
-    if analyzed_functions.iter().all(|function| function.constant.is_some()) {
+    if !lateral && analyzed_functions.iter().all(|function| function.constant.is_some()) {
         let evaluated: Vec<FromFunctionResult> = analyzed_functions
             .iter()
             .map(|function| {
