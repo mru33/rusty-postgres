@@ -1108,6 +1108,7 @@ fn planner_window_agg_compiles_its_function_list() {
         functions: vec![WindowFuncPlan {
             name: "row_number".into(),
             args: Vec::new(),
+            filter: None,
             star: false,
             frame: PlannerWindowFrame::default_for(true),
             frame_descriptor: rusty_planner::query::FrameDescriptor::compile(
@@ -1155,6 +1156,7 @@ fn push_window_matches_pull_window() {
             WindowFuncPlan {
                 name: "row_number".into(),
                 args: Vec::new(),
+                filter: None,
                 star: false,
                 frame: PlannerWindowFrame::default_for(true),
                 frame_descriptor: rusty_planner::query::FrameDescriptor::compile(
@@ -1166,6 +1168,7 @@ fn push_window_matches_pull_window() {
             WindowFuncPlan {
                 name: "sum".into(),
                 args: vec![value()],
+                filter: None,
                 star: false,
                 frame: PlannerWindowFrame::default_for(true),
                 frame_descriptor: rusty_planner::query::FrameDescriptor::compile(

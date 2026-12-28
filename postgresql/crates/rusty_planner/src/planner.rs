@@ -1907,6 +1907,7 @@ impl<'a> Planner<'a> {
                 planned_functions.push(WindowFuncPlan {
                     name: function.name.clone(),
                     args: function.args.clone(),
+                    filter: function.filter.clone(),
                     star: function.star,
                     frame: function.frame.clone(),
                     frame_descriptor: crate::query::FrameDescriptor::compile(

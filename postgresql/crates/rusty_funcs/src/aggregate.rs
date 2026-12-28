@@ -725,8 +725,6 @@ enum State {
         values: Vec<Datum>,
         fractions: Vec<f64>,
     },
-    /// An aggregate whose execution is not supported.
-    Unsupported,
 }
 
 /// The integer width of a bitwise aggregate.
@@ -828,8 +826,8 @@ impl AggregateState {
             },
             AggregateKind::JsonAgg | AggregateKind::JsonAggStrict => State::Json(Vec::new()),
             AggregateKind::XmlAgg => State::Xml(String::new()),
-            AggregateKind::JsonObjectAgg => State::Unsupported,
-            AggregateKind::JsonObjectAggStrict
+            AggregateKind::JsonObjectAgg
+            | AggregateKind::JsonObjectAggStrict
             | AggregateKind::JsonbObjectAggStrict
             | AggregateKind::JsonObjectAggUnique
             | AggregateKind::JsonbObjectAggUnique
@@ -1164,11 +1162,6 @@ impl AggregateState {
                 }
                 values.push(value.clone());
             }
-            State::Unsupported => {
-                return Err(FuncError::Unsupported(
-                    "json_objectagg is not supported".into(),
-                ));
-            }
         }
         Ok(())
     }
@@ -1326,9 +1319,6 @@ impl AggregateState {
                 mut values,
                 fractions,
             } => finalize_percentile_array(&mut values, &fractions, preserve_order),
-            State::Unsupported => Err(FuncError::Unsupported(
-                "json_objectagg is not supported".into(),
-            )),
         }
     }
 }

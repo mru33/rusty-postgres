@@ -285,10 +285,15 @@ fn xmlagg_concatenates_and_validates() {
 }
 
 #[test]
-fn json_objectagg_is_a_stub() {
+fn json_objectagg_builds_an_object() {
     let mut state = AggregateState::init(AggregateKind::JsonObjectAgg);
-    let error = state.accumulate(&[text("a"), Datum::Int4(1)]).unwrap_err();
-    assert_eq!(error.sqlstate(), "0A000");
+    state.accumulate(&[text("a"), Datum::Int4(1)]).unwrap();
+    assert_eq!(
+        state.finalize().unwrap(),
+        Datum::Json(r#"{"a":1}"#.to_owned())
+    );
+    let empty = AggregateState::init(AggregateKind::JsonObjectAgg);
+    assert_eq!(empty.finalize().unwrap(), Datum::Null);
 }
 
 #[test]

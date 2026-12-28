@@ -1703,9 +1703,14 @@ fn unknown_window_function_is_0a000() {
 }
 
 #[test]
-fn filter_on_a_window_function_is_0a000() {
-    let err = error("SELECT count(*) FILTER (WHERE active) OVER () FROM users");
-    assert_eq!(err.code(), "0A000");
+fn filter_on_a_window_function_is_planned() {
+    let plan = plan("SELECT count(*) FILTER (WHERE active) OVER () FROM users");
+    let window = find_node(&plan, |node| matches!(node, Plan::WindowAgg(_))).expect("window");
+    let Plan::WindowAgg(window) = window else {
+        unreachable!()
+    };
+    assert_eq!(window.functions.len(), 1);
+    assert!(window.functions[0].filter.is_some());
 }
 
 #[test]
