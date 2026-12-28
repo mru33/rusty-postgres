@@ -48,6 +48,8 @@ pub enum AggregateKind {
     ArrayAgg,
     /// `range_agg(range_or_multirange)`: merges ranges into a multirange.
     RangeAgg,
+    /// `range_intersect_agg(range_or_multirange)`: intersects ranges.
+    RangeIntersectAgg,
     /// `stddev(expr)`: sample standard deviation.
     Stddev,
     /// `stddev_pop(expr)`: population standard deviation.
@@ -648,6 +650,8 @@ enum State {
     Array(Vec<Datum>),
     /// Merged ranges, typed by the first input.
     Range(Option<RangeAccumulator>),
+    /// Intersected ranges, typed by the first input.
+    RangeIntersect(Option<Datum>),
     /// Numeric samples for statistics aggregates.
     Statistic {
         values: Vec<f64>,
@@ -753,6 +757,7 @@ impl AggregateState {
             AggregateKind::JsonbAgg | AggregateKind::JsonbAggStrict => State::Jsonb(Vec::new()),
             AggregateKind::ArrayAgg => State::Array(Vec::new()),
             AggregateKind::RangeAgg => State::Range(None),
+            AggregateKind::RangeIntersectAgg => State::RangeIntersect(None),
             AggregateKind::Stddev
             | AggregateKind::StddevPop
             | AggregateKind::Variance
@@ -929,6 +934,17 @@ impl AggregateState {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
                 if !value.is_null() {
                     crate::range::extend_accumulator(accumulator, value)?;
+                }
+            }
+            State::RangeIntersect(current) => {
+                let value = args.first().ok_or_else(|| missing_argument("value"))?;
+                if !value.is_null() {
+                    *current = Some(match current.take() {
+                        None => value.clone(),
+                        Some(existing) => {
+                            crate::range::intersect_aggregate_values(&existing, value)?
+                        }
+                    });
                 }
             }
             State::Statistic {
@@ -1175,6 +1191,7 @@ impl AggregateState {
                     rusty_types::range::MultirangeDatum::Timestamp(ranges),
                 )),
             }),
+            State::RangeIntersect(value) => Ok(value.unwrap_or(Datum::Null)),
             State::Statistic {
                 values,
                 pairs,
