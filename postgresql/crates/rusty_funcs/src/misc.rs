@@ -9,8 +9,8 @@ use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ,
+    OID_BOOL, OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_OID,
+    OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_XID, OID_XID8,
 };
 
 use crate::error::FuncError;
@@ -207,6 +207,25 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(pg_sleep_until),
     )?;
+    scalar(
+        registry,
+        "makeaclitem",
+        &[OID_OID, OID_OID, OID_TEXT, OID_BOOL],
+        OID_TEXT,
+        true,
+        makeaclitem,
+    )?;
+    for args in [&[OID_XID][..], &[OID_XID8]] {
+        registry.register_builtin(
+            "mxid_age",
+            args,
+            OID_INT4,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(mxid_age),
+        )?;
+    }
     Ok(())
 }
 
@@ -653,9 +672,11 @@ impl NumberTemplateState {
         if let Some(character) = self.peek() {
             if let Some(digit) = character.to_digit(10) {
                 if self.decimal_seen {
-                    self.fraction.push(char::from_digit(digit, 10).unwrap_or('0'));
+                    self.fraction
+                        .push(char::from_digit(digit, 10).unwrap_or('0'));
                 } else {
-                    self.integer.push(char::from_digit(digit, 10).unwrap_or('0'));
+                    self.integer
+                        .push(char::from_digit(digit, 10).unwrap_or('0'));
                 }
                 self.saw_digit = true;
                 self.position += 1;
@@ -696,8 +717,7 @@ fn parse_number_template(
             NumberTemplateToken::Decimal => {
                 if !state.decimal_seen
                     && let Some(character) = state.peek()
-                    && (character == '.'
-                        || (character == ',' && !has_group))
+                    && (character == '.' || (character == ',' && !has_group))
                 {
                     state.decimal_seen = true;
                     state.position += 1;
@@ -709,10 +729,9 @@ fn parse_number_template(
                 }
             }
             NumberTemplateToken::Currency => {
-                if state
-                    .peek()
-                    .is_some_and(|character| !matches!(character, '0'..='9' | '.' | ',' | '+' | '-'))
-                {
+                if state.peek().is_some_and(|character| {
+                    !matches!(character, '0'..='9' | '.' | ',' | '+' | '-')
+                }) {
                     state.position += 1;
                 }
             }
@@ -1439,4 +1458,110 @@ fn pg_sleep_until(args: &[Datum]) -> Result<Datum, FuncError> {
     let micros = (target.micros() - now) as u64;
     sleep_micros(micros);
     Ok(Datum::Null)
+}
+
+/// The privilege characters in PostgreSQL's `ACL_ALL_RIGHTS_STR` order,
+/// paired with the case-insensitive privilege names accepted by
+/// `makeaclitem`.
+const ACL_PRIVILEGES: &[(&str, char)] = &[
+    ("INSERT", 'a'),
+    ("SELECT", 'r'),
+    ("UPDATE", 'w'),
+    ("DELETE", 'd'),
+    ("TRUNCATE", 'D'),
+    ("REFERENCES", 'x'),
+    ("TRIGGER", 't'),
+    ("EXECUTE", 'X'),
+    ("USAGE", 'U'),
+    ("CREATE", 'C'),
+    ("TEMP", 'T'),
+    ("TEMPORARY", 'T'),
+    ("CONNECT", 'c'),
+    ("SET", 's'),
+    ("ALTER SYSTEM", 'A'),
+    ("MAINTAIN", 'm'),
+];
+
+/// Parses the privilege list accepted by `makeaclitem`, returning the set of
+/// privilege characters in output order.
+fn parse_acl_privileges(input: &str) -> Result<Vec<char>, FuncError> {
+    let mut selected: Vec<char> = Vec::new();
+    for raw in input.split(',') {
+        let name = raw.trim();
+        let found = ACL_PRIVILEGES
+            .iter()
+            .find(|(privilege, _)| privilege.eq_ignore_ascii_case(name))
+            .map(|(_, character)| *character);
+        let Some(character) = found else {
+            return Err(FuncError::InvalidArgument(format!(
+                "unrecognized privilege type: \"{name}\""
+            )));
+        };
+        if !selected.contains(&character) {
+            selected.push(character);
+        }
+    }
+    selected.sort_by_key(|character| {
+        ACL_PRIVILEGES
+            .iter()
+            .position(|(_, candidate)| candidate == character)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(selected)
+}
+
+/// Extracts an `oid` argument.
+fn oid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        other => Err(wrong_type("oid", other)),
+    }
+}
+
+/// Extracts a boolean argument.
+fn bool_arg(args: &[Datum], index: usize) -> Result<bool, FuncError> {
+    match args.get(index) {
+        Some(Datum::Bool(value)) => Ok(*value),
+        other => Err(wrong_type("boolean", other)),
+    }
+}
+
+/// `makeaclitem(grantee oid, grantor oid, privileges text, grant_option bool)`.
+///
+/// The registry has no role catalog or `aclitem` datum, so the result is the
+/// textual `grantee=privs/grantor` form with numeric OIDs (an empty grantee
+/// name denotes PUBLIC, OID 0), matching `aclitemout` when no role names can
+/// be resolved.
+fn makeaclitem(args: &[Datum]) -> Result<Datum, FuncError> {
+    let grantee = oid_arg(args, 0)?;
+    let grantor = oid_arg(args, 1)?;
+    let privileges = parse_acl_privileges(text_arg(args, 2)?)?;
+    let grant_option = bool_arg(args, 3)?;
+    let grantee_text = if grantee == 0 {
+        String::new()
+    } else {
+        grantee.to_string()
+    };
+    let mut privileges_text = String::new();
+    for character in privileges {
+        privileges_text.push(character);
+        if grant_option {
+            privileges_text.push('*');
+        }
+    }
+    Ok(Datum::Text(format!(
+        "{grantee_text}={privileges_text}/{grantor}"
+    )))
+}
+
+/// `mxid_age(xid)` / `mxid_age(xid8)`.
+///
+/// PostgreSQL computes the age of a multixact ID against the current next
+/// multixact ID. The registry has no multixact state, so the deterministic
+/// answer is 0.
+fn mxid_age(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Xid(_) | Datum::Xid8(_)) => Ok(Datum::Int4(0)),
+        other => Err(wrong_type("xid", other)),
+    }
 }

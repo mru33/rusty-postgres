@@ -98,22 +98,24 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         phraseto_tsquery_config,
     )?;
-    scalar(
-        registry,
-        "@@",
-        &[OID_TSVECTOR, OID_TSQUERY],
-        OID_BOOL,
-        true,
-        vector_matches_query,
-    )?;
-    scalar(
-        registry,
-        "@@",
-        &[OID_TSQUERY, OID_TSVECTOR],
-        OID_BOOL,
-        true,
-        query_matches_vector,
-    )?;
+    for name in ["@@", "@@@"] {
+        scalar(
+            registry,
+            name,
+            &[OID_TSVECTOR, OID_TSQUERY],
+            OID_BOOL,
+            true,
+            vector_matches_query,
+        )?;
+        scalar(
+            registry,
+            name,
+            &[OID_TSQUERY, OID_TSVECTOR],
+            OID_BOOL,
+            true,
+            query_matches_vector,
+        )?;
+    }
     scalar(
         registry,
         "&&",

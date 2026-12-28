@@ -4,6 +4,8 @@
 //! bytes, matching PostgreSQL's behavior in a UTF-8 database. `octet_length`
 //! and `starts_with` are the byte-oriented exceptions.
 
+use std::cmp::Ordering;
+
 use rusty_regex::Regex;
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_TEXT};
@@ -74,13 +76,31 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "lpad", text_int_text, OID_TEXT, true, lpad_with)?;
     scalar(registry, "rpad", text_int, OID_TEXT, true, rpad)?;
     scalar(registry, "rpad", text_int_text, OID_TEXT, true, rpad_with)?;
+    for name in ["starts_with", "^@"] {
+        scalar(registry, name, text_text, OID_BOOL, true, starts_with)?;
+    }
+    for (name, function) in [
+        (
+            "text_pattern_lt",
+            text_pattern_lt as crate::function::ScalarFn,
+        ),
+        ("~<~", text_pattern_lt),
+        ("text_pattern_le", text_pattern_le),
+        ("~<=~", text_pattern_le),
+        ("text_pattern_ge", text_pattern_ge),
+        ("~>=~", text_pattern_ge),
+        ("text_pattern_gt", text_pattern_gt),
+        ("~>~", text_pattern_gt),
+    ] {
+        scalar(registry, name, text_text, OID_BOOL, true, function)?;
+    }
     scalar(
         registry,
-        "starts_with",
+        "bttext_pattern_cmp",
         text_text,
-        OID_BOOL,
+        OID_INT4,
         true,
-        starts_with,
+        bttext_pattern_cmp,
     )?;
     scalar(registry, "chr", &[OID_INT4], OID_TEXT, true, chr)?;
     scalar(registry, "ascii", text, OID_INT4, true, ascii)?;
@@ -552,6 +572,44 @@ fn starts_with(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(
         text_arg(args, 0)?.starts_with(text_arg(args, 1)?),
     ))
+}
+
+/// Compares two text values bytewise, like PostgreSQL's
+/// `internal_text_pattern_compare`.
+fn text_pattern_order(args: &[Datum]) -> Result<Ordering, FuncError> {
+    let left = text_arg(args, 0)?;
+    let right = text_arg(args, 1)?;
+    Ok(left.as_bytes().cmp(right.as_bytes()))
+}
+
+/// `text_pattern_lt(text, text)` / `~<~`.
+fn text_pattern_lt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(text_pattern_order(args)? == Ordering::Less))
+}
+
+/// `text_pattern_le(text, text)` / `~<=~`.
+fn text_pattern_le(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(text_pattern_order(args)? != Ordering::Greater))
+}
+
+/// `text_pattern_ge(text, text)` / `~>=~`.
+fn text_pattern_ge(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(text_pattern_order(args)? != Ordering::Less))
+}
+
+/// `text_pattern_gt(text, text)` / `~>~`.
+fn text_pattern_gt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(text_pattern_order(args)? == Ordering::Greater))
+}
+
+/// `bttext_pattern_cmp(text, text)`.
+fn bttext_pattern_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let result = match text_pattern_order(args)? {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    Ok(Datum::Int4(result))
 }
 
 /// `chr(code)`.
@@ -1070,8 +1128,8 @@ fn unescape_unistr(input: &str) -> Result<String, FuncError> {
         };
 
         let mut cursor = escape_start;
-        let code = read_hex_digits(&chars, &mut cursor, digits)
-            .ok_or_else(invalid_unicode_escape)?;
+        let code =
+            read_hex_digits(&chars, &mut cursor, digits).ok_or_else(invalid_unicode_escape)?;
         index = cursor;
 
         if code == 0 || code > 0x10FFFF {

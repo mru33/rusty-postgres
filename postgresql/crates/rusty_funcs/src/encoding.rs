@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use rusty_encoding::{
     CollationRegistry, Encoding, NormalizationForm, case_fold, char_length as encoded_char_length,
-    convert_from_utf8, convert_to_utf8, initcap as fold_initcap,
+    convert as convert_bytes, convert_from_utf8, convert_to_utf8, initcap as fold_initcap,
     is_normalized as encoding_is_normalized, like_escape, lower as fold_lower,
     normalize as encoding_normalize, octet_length as encoded_octet_length,
     to_ascii as encode_to_ascii, upper as fold_upper,
@@ -209,7 +209,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "upper", text, OID_TEXT, true, upper)?;
     scalar(registry, "initcap", text, OID_TEXT, true, initcap)?;
     scalar(registry, "casefold", text, OID_TEXT, true, casefold)?;
-    scalar(registry, "unicode_version", &[], OID_TEXT, true, unicode_version)?;
+    scalar(
+        registry,
+        "unicode_version",
+        &[],
+        OID_TEXT,
+        true,
+        unicode_version,
+    )?;
     scalar(
         registry,
         "icu_unicode_version",
@@ -295,6 +302,27 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             true,
             crate::function::Implementation::Scalar(function),
         )?;
+    }
+
+    for (name, function) in [
+        ("utf8_to_koi8r", utf8_to_koi8r as crate::function::ScalarFn),
+        ("koi8r_to_utf8", koi8r_to_utf8),
+        ("utf8_to_koi8u", utf8_to_koi8u),
+        ("koi8u_to_utf8", koi8u_to_utf8),
+        ("utf8_to_win", utf8_to_win),
+        ("win_to_utf8", win_to_utf8),
+        ("iso_to_koi8r", iso_to_koi8r),
+        ("koi8r_to_iso", koi8r_to_iso),
+        ("iso_to_win1251", iso_to_win1251),
+        ("win1251_to_iso", win1251_to_iso),
+        ("win1250_to_latin2", win1250_to_latin2),
+        ("latin2_to_win1250", latin2_to_win1250),
+        ("win1251_to_koi8r", win1251_to_koi8r),
+        ("koi8r_to_win1251", koi8r_to_win1251),
+        ("iso8859_1_to_utf8", iso8859_1_to_utf8),
+        ("utf8_to_iso8859_1", utf8_to_iso8859_1),
+    ] {
+        scalar(registry, name, text, OID_TEXT, true, function)?;
     }
     Ok(())
 }
@@ -964,6 +992,80 @@ fn convert(args: &[Datum]) -> Result<Datum, FuncError> {
         .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
     Ok(Datum::Bytea(bytes))
 }
+
+/// Converts a text argument from one encoding to another.
+///
+/// A `text` datum is a Rust string and therefore valid UTF-8. When the source
+/// is UTF8, the input is the actual Unicode text and the result of encoding
+/// into a single-byte destination is represented with one Latin-1 character
+/// per output byte (`byte as char`), so arbitrary single-byte encodings can
+/// round-trip through `text`. When the destination is UTF8, the input is
+/// decoded from that same byte-preserving representation and returned as real
+/// UTF-8 text. Conversions between two non-UTF8 encodings treat both sides in
+/// the byte-preserving representation.
+fn convert_text_value(from: Encoding, to: Encoding, text: &str) -> Result<Datum, FuncError> {
+    let converted = if from == Encoding::Utf8 {
+        let bytes = convert_from_utf8(text, to)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+        bytes_to_text(&bytes)
+    } else if to == Encoding::Utf8 {
+        let bytes = text_to_bytes(text)?;
+        convert_to_utf8(&bytes, from)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string()))?
+    } else {
+        let bytes = text_to_bytes(text)?;
+        let converted = convert_bytes(&bytes, from, to)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+        bytes_to_text(&converted)
+    };
+    Ok(Datum::Text(converted))
+}
+
+/// Views each byte as the Latin-1 character with the same code point.
+fn bytes_to_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+/// Recovers the bytes of a Latin-1 byte-preserving text value.
+fn text_to_bytes(text: &str) -> Result<Vec<u8>, FuncError> {
+    text.chars()
+        .map(|character| {
+            u8::try_from(character as u32).map_err(|_| {
+                FuncError::InvalidArgument(format!(
+                    "character {character:?} is not a single-byte character"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Defines one `(text) -> text` encoding conversion function.
+macro_rules! define_text_conversion {
+    ($name:ident, $from:expr, $to:expr) => {
+        fn $name(args: &[Datum]) -> Result<Datum, FuncError> {
+            convert_text_value($from, $to, text_arg(args, 0)?)
+        }
+    };
+}
+
+define_text_conversion!(utf8_to_koi8r, Encoding::Utf8, Encoding::Koi8R);
+define_text_conversion!(koi8r_to_utf8, Encoding::Koi8R, Encoding::Utf8);
+define_text_conversion!(utf8_to_koi8u, Encoding::Utf8, Encoding::Koi8U);
+define_text_conversion!(koi8u_to_utf8, Encoding::Koi8U, Encoding::Utf8);
+// PostgreSQL's `utf8_to_win`/`win_to_utf8` are shared dispatchers for the
+// Windows code pages. With a single-argument text signature we use WIN1251.
+define_text_conversion!(utf8_to_win, Encoding::Utf8, Encoding::Win1251);
+define_text_conversion!(win_to_utf8, Encoding::Win1251, Encoding::Utf8);
+define_text_conversion!(iso_to_koi8r, Encoding::Iso88595, Encoding::Koi8R);
+define_text_conversion!(koi8r_to_iso, Encoding::Koi8R, Encoding::Iso88595);
+define_text_conversion!(iso_to_win1251, Encoding::Iso88595, Encoding::Win1251);
+define_text_conversion!(win1251_to_iso, Encoding::Win1251, Encoding::Iso88595);
+define_text_conversion!(win1250_to_latin2, Encoding::Win1250, Encoding::Latin2);
+define_text_conversion!(latin2_to_win1250, Encoding::Latin2, Encoding::Win1250);
+define_text_conversion!(win1251_to_koi8r, Encoding::Win1251, Encoding::Koi8R);
+define_text_conversion!(koi8r_to_win1251, Encoding::Koi8R, Encoding::Win1251);
+define_text_conversion!(iso8859_1_to_utf8, Encoding::Latin1, Encoding::Utf8);
+define_text_conversion!(utf8_to_iso8859_1, Encoding::Utf8, Encoding::Latin1);
 
 /// Compares two strings using a named collation and applies `predicate`.
 fn collate(args: &[Datum], predicate: fn(Ordering) -> bool) -> Result<Datum, FuncError> {
