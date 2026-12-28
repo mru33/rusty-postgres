@@ -292,6 +292,69 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "make_timestamptz",
+        &[OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_FLOAT8],
+        OID_TIMESTAMPTZ,
+        true,
+        make_timestamptz,
+    )?;
+    scalar(
+        registry,
+        "make_timestamptz",
+        &[
+            OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_INT4, OID_FLOAT8, OID_TEXT,
+        ],
+        OID_TIMESTAMPTZ,
+        true,
+        make_timestamptz_zone,
+    )?;
+    registry.register_builtin(
+        "now",
+        &[],
+        OID_TIMESTAMPTZ,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(now),
+    )?;
+    registry.register_builtin(
+        "transaction_timestamp",
+        &[],
+        OID_TIMESTAMPTZ,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(transaction_timestamp),
+    )?;
+    registry.register_builtin(
+        "statement_timestamp",
+        &[],
+        OID_TIMESTAMPTZ,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(statement_timestamp),
+    )?;
+    registry.register_builtin(
+        "clock_timestamp",
+        &[],
+        OID_TIMESTAMPTZ,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(clock_timestamp),
+    )?;
+    registry.register_builtin(
+        "timeofday",
+        &[],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(timeofday),
+    )?;
+    scalar(
+        registry,
         "date_bin",
         &[OID_INTERVAL, OID_TIMESTAMP, OID_TIMESTAMP],
         OID_TIMESTAMP,
@@ -1475,6 +1538,89 @@ fn make_timestamp(args: &[Datum]) -> Result<Datum, FuncError> {
     Timestamp::from_date_time(date, time)
         .map(Datum::Timestamp)
         .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))
+}
+
+/// `make_timestamptz(year, month, day, hour, minute, second)`.
+///
+/// The session time zone is UTC, so the fields are interpreted as UTC.
+fn make_timestamptz(args: &[Datum]) -> Result<Datum, FuncError> {
+    let date = checked_date(int4_arg(args, 0)?, int4_arg(args, 1)?, int4_arg(args, 2)?)?;
+    let time = checked_time(int4_arg(args, 3)?, int4_arg(args, 4)?, float8_arg(args, 5)?)?;
+    let timestamp = Timestamp::from_date_time(date, time)
+        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))?;
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(
+        timestamp.micros(),
+    )))
+}
+
+/// `make_timestamptz(year, month, day, hour, minute, second, timezone)`.
+fn make_timestamptz_zone(args: &[Datum]) -> Result<Datum, FuncError> {
+    let date = checked_date(int4_arg(args, 0)?, int4_arg(args, 1)?, int4_arg(args, 2)?)?;
+    let time = checked_time(int4_arg(args, 3)?, int4_arg(args, 4)?, float8_arg(args, 5)?)?;
+    let timestamp = Timestamp::from_date_time(date, time)
+        .map_err(|_| FuncError::InvalidArgument("timestamp field value out of range".into()))?;
+    let zone = resolve_timezone(text_arg(args, 6)?)?;
+    timestamp
+        .at_time_zone(&zone)
+        .map(Datum::TimestampTz)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
+/// Returns the current instant as microseconds since the PostgreSQL epoch.
+fn current_timestamp_micros() -> Result<i64, FuncError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| FuncError::InvalidArgument("system time is before 1970".into()))?;
+    let seconds = i64::try_from(now.as_secs()).map_err(|_| FuncError::Overflow)?;
+    seconds
+        .checked_mul(MICROS_PER_SECOND)
+        .and_then(|value| value.checked_add(i64::from(now.subsec_micros())))
+        .and_then(|value| value.checked_sub(UNIX_TO_POSTGRES_SECONDS * MICROS_PER_SECOND))
+        .ok_or(FuncError::Overflow)
+}
+
+/// Builds the current timestamp with time zone.
+fn current_timestamptz() -> Result<Datum, FuncError> {
+    Ok(Datum::TimestampTz(TimestampTz::from_micros(
+        current_timestamp_micros()?,
+    )))
+}
+
+/// `now()`: transaction start time.
+fn now(_: &[Datum]) -> Result<Datum, FuncError> {
+    current_timestamptz()
+}
+
+/// `transaction_timestamp()`: transaction start time.
+fn transaction_timestamp(_: &[Datum]) -> Result<Datum, FuncError> {
+    current_timestamptz()
+}
+
+/// `statement_timestamp()`: statement start time.
+fn statement_timestamp(_: &[Datum]) -> Result<Datum, FuncError> {
+    current_timestamptz()
+}
+
+/// `clock_timestamp()`: the actual current time.
+fn clock_timestamp(_: &[Datum]) -> Result<Datum, FuncError> {
+    current_timestamptz()
+}
+
+/// `timeofday()`: the actual current time as PostgreSQL's historical text form.
+fn timeofday(_: &[Datum]) -> Result<Datum, FuncError> {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let timestamp = Timestamp::from_micros(current_timestamp_micros()?);
+    let date = timestamp.date();
+    let (year, month, day) = date.to_ymd();
+    let (hour, minute, second, micro) = timestamp.time().hms_micro();
+    let weekday = WEEKDAYS[(day_of_week(date) as usize).min(6)];
+    let month_name = MONTHS[(month as usize).saturating_sub(1).min(11)];
+    Ok(Datum::Text(format!(
+        "{weekday} {month_name} {day:02} {hour:02}:{minute:02}:{second:02}.{micro:06} {year:04} UTC"
+    )))
 }
 
 /// Extracts an interval argument.

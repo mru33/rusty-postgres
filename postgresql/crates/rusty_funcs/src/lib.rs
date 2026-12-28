@@ -130,6 +130,7 @@ mod pg_catalog_intro;
 mod range;
 mod registry;
 mod session;
+mod sha2;
 mod size;
 mod text;
 mod textsearch;

@@ -6,9 +6,10 @@
 
 use rusty_regex::Regex;
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_INT8, OID_TEXT};
 
 use crate::error::FuncError;
+use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{OID_ANY, Registry, scalar};
 
 /// Registers the built-in text functions.
@@ -141,6 +142,25 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         translate,
     )?;
+    scalar(
+        registry,
+        "parse_ident",
+        text,
+        OID_TEXT_ARRAY,
+        true,
+        parse_ident,
+    )?;
+    scalar(
+        registry,
+        "parse_ident",
+        &[OID_TEXT, OID_BOOL],
+        OID_TEXT_ARRAY,
+        true,
+        parse_ident_strict,
+    )?;
+    scalar(registry, "unistr", text, OID_TEXT, true, unistr)?;
+    scalar(registry, "to_hex", &[OID_INT4], OID_TEXT, true, to_hex_int4)?;
+    scalar(registry, "to_hex", &[OID_INT8], OID_TEXT, true, to_hex_int8)?;
     Ok(())
 }
 
@@ -870,4 +890,230 @@ fn translate(args: &[Datum]) -> Result<Datum, FuncError> {
         }
     }
     Ok(Datum::Text(out))
+}
+
+/// Returns whether a character can start a PostgreSQL identifier.
+fn is_ident_start(character: char) -> bool {
+    character == '_' || character.is_ascii_alphabetic() || !character.is_ascii()
+}
+
+/// Returns whether a character can continue a PostgreSQL identifier.
+fn is_ident_cont(character: char) -> bool {
+    is_ident_start(character) || character.is_ascii_digit() || character == '$'
+}
+
+/// Builds PostgreSQL's `parse_ident` error.
+fn invalid_identifier(input: &str) -> FuncError {
+    FuncError::InvalidArgument(format!("string is not a valid identifier: \"{input}\""))
+}
+
+/// `parse_ident(str)`: split at dots, defaulting to strict mode.
+fn parse_ident(args: &[Datum]) -> Result<Datum, FuncError> {
+    parse_ident_impl(text_arg(args, 0)?, true)
+}
+
+/// `parse_ident(str, strict)`.
+fn parse_ident_strict(args: &[Datum]) -> Result<Datum, FuncError> {
+    let input = text_arg(args, 0)?;
+    let strict = match args.get(1) {
+        Some(Datum::Bool(value)) => *value,
+        other => return Err(wrong_type("boolean", other)),
+    };
+    parse_ident_impl(input, strict)
+}
+
+/// Shared implementation of `parse_ident`.
+fn parse_ident_impl(input: &str, strict: bool) -> Result<Datum, FuncError> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let mut names = Vec::new();
+    loop {
+        let mut parsed = false;
+        if index < chars.len() && chars[index] == '"' {
+            index += 1;
+            let mut name = String::new();
+            let mut closed = false;
+            while index < chars.len() {
+                if chars[index] == '"' {
+                    if index + 1 < chars.len() && chars[index + 1] == '"' {
+                        name.push('"');
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    closed = true;
+                    break;
+                }
+                name.push(chars[index]);
+                index += 1;
+            }
+            if !closed || name.is_empty() {
+                return Err(invalid_identifier(input));
+            }
+            names.push(Datum::Text(name));
+            parsed = true;
+        } else if index < chars.len() && is_ident_start(chars[index]) {
+            let start = index;
+            while index < chars.len() && is_ident_cont(chars[index]) {
+                index += 1;
+            }
+            let part: String = chars[start..index]
+                .iter()
+                .map(|character| character.to_ascii_lowercase())
+                .collect();
+            names.push(Datum::Text(part));
+            parsed = true;
+        }
+
+        if !parsed {
+            return Err(invalid_identifier(input));
+        }
+
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        if index < chars.len() && chars[index] == '.' {
+            index += 1;
+            while index < chars.len() && chars[index].is_whitespace() {
+                index += 1;
+            }
+        } else if index >= chars.len() {
+            break;
+        } else if strict {
+            return Err(invalid_identifier(input));
+        } else {
+            break;
+        }
+    }
+    Ok(Datum::Array(names))
+}
+
+/// Reads `count` hexadecimal digits starting at `index`.
+fn read_hex_digits(chars: &[char], index: &mut usize, count: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for offset in 0..count {
+        let digit = chars.get(*index + offset)?.to_digit(16)?;
+        value = value * 16 + digit;
+    }
+    *index += count;
+    Some(value)
+}
+
+/// Returns whether `chars[start..start + count]` are all hexadecimal digits.
+fn has_hex_digits(chars: &[char], start: usize, count: usize) -> bool {
+    start + count <= chars.len()
+        && chars[start..start + count]
+            .iter()
+            .all(|character| character.is_ascii_hexdigit())
+}
+
+/// Builds the error for an invalid Unicode escape.
+fn invalid_unicode_escape() -> FuncError {
+    FuncError::InvalidArgument("invalid Unicode escape".into())
+}
+
+/// Builds the error for an invalid surrogate pair.
+fn invalid_surrogate_pair() -> FuncError {
+    FuncError::InvalidArgument("invalid Unicode surrogate pair".into())
+}
+
+/// Evaluates Unicode escapes in `input`.
+fn unescape_unistr(input: &str) -> Result<String, FuncError> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    let mut pair_first: Option<u32> = None;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate_pair());
+            }
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if index + 1 < chars.len() && chars[index + 1] == '\\' {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate_pair());
+            }
+            out.push('\\');
+            index += 2;
+            continue;
+        }
+
+        let (escape_start, digits) = if has_hex_digits(&chars, index + 1, 4) {
+            (index + 1, 4)
+        } else if index + 1 < chars.len()
+            && chars[index + 1] == 'u'
+            && has_hex_digits(&chars, index + 2, 4)
+        {
+            (index + 2, 4)
+        } else if index + 1 < chars.len()
+            && chars[index + 1] == '+'
+            && has_hex_digits(&chars, index + 2, 6)
+        {
+            (index + 2, 6)
+        } else if index + 1 < chars.len()
+            && chars[index + 1] == 'U'
+            && has_hex_digits(&chars, index + 2, 8)
+        {
+            (index + 2, 8)
+        } else {
+            return Err(invalid_unicode_escape());
+        };
+
+        let mut cursor = escape_start;
+        let code = read_hex_digits(&chars, &mut cursor, digits)
+            .ok_or_else(invalid_unicode_escape)?;
+        index = cursor;
+
+        if code == 0 || code > 0x10FFFF {
+            return Err(FuncError::InvalidArgument(format!(
+                "invalid Unicode code point: {code:04X}"
+            )));
+        }
+        let is_first = (0xD800..=0xDBFF).contains(&code);
+        let is_second = (0xDC00..=0xDFFF).contains(&code);
+        let resolved = if let Some(first) = pair_first.take() {
+            if !is_second {
+                return Err(invalid_surrogate_pair());
+            }
+            ((first & 0x3FF) << 10) + 0x10000 + (code & 0x3FF)
+        } else if is_second {
+            return Err(invalid_surrogate_pair());
+        } else {
+            code
+        };
+        if is_first {
+            pair_first = Some(resolved);
+        } else {
+            let character = char::from_u32(resolved).ok_or_else(invalid_surrogate_pair)?;
+            out.push(character);
+        }
+    }
+    if pair_first.is_some() {
+        return Err(invalid_surrogate_pair());
+    }
+    Ok(out)
+}
+
+/// `unistr(text)`.
+fn unistr(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(unescape_unistr(text_arg(args, 0)?)?))
+}
+
+/// `to_hex(int4)`.
+fn to_hex_int4(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(format!("{:x}", int_arg(args, 0)? as u32)))
+}
+
+/// `to_hex(int8)`.
+fn to_hex_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Int8(value)) => Ok(Datum::Text(format!("{:x}", *value as u64))),
+        other => Err(wrong_type("bigint", other)),
+    }
 }

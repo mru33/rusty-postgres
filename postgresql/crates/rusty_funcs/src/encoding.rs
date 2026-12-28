@@ -6,7 +6,8 @@ use rusty_encoding::{
     CollationRegistry, Encoding, NormalizationForm, char_length as encoded_char_length,
     convert_from_utf8, convert_to_utf8, initcap as fold_initcap,
     is_normalized as encoding_is_normalized, like_escape, lower as fold_lower,
-    normalize as encoding_normalize, octet_length as encoded_octet_length, upper as fold_upper,
+    normalize as encoding_normalize, octet_length as encoded_octet_length,
+    to_ascii as encode_to_ascii, upper as fold_upper,
 };
 use rusty_types::datum::Datum;
 use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_TEXT};
@@ -14,6 +15,7 @@ use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_TEXT};
 use crate::codec;
 use crate::error::FuncError;
 use crate::registry::{Registry, scalar};
+use crate::sha2;
 
 /// Registers the encoding-aware text functions.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
@@ -22,6 +24,40 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
 
     scalar(registry, "length", text, OID_INT4, true, length)?;
     scalar(registry, "char_length", text, OID_INT4, true, length)?;
+    scalar(registry, "character_length", text, OID_INT4, true, length)?;
+    scalar(registry, "to_ascii", text, OID_TEXT, true, to_ascii)?;
+    scalar(
+        registry,
+        "to_ascii",
+        text_text,
+        OID_TEXT,
+        true,
+        to_ascii_encoding_name,
+    )?;
+    scalar(
+        registry,
+        "to_ascii",
+        &[OID_TEXT, OID_INT4],
+        OID_TEXT,
+        true,
+        to_ascii_encoding_code,
+    )?;
+    scalar(
+        registry,
+        "pg_encoding_to_char",
+        &[OID_INT4],
+        OID_TEXT,
+        true,
+        pg_encoding_to_char,
+    )?;
+    scalar(
+        registry,
+        "pg_char_to_encoding",
+        text,
+        OID_INT4,
+        true,
+        pg_char_to_encoding,
+    )?;
     scalar(registry, "octet_length", text, OID_INT4, true, octet_length)?;
     scalar(registry, "bit_length", text, OID_INT4, true, bit_length)?;
     scalar(
@@ -157,6 +193,10 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "upper", text, OID_TEXT, true, upper)?;
     scalar(registry, "initcap", text, OID_TEXT, true, initcap)?;
     scalar(registry, "md5", text, OID_TEXT, true, md5)?;
+    scalar(registry, "sha224", &[OID_BYTEA], OID_BYTEA, true, sha224)?;
+    scalar(registry, "sha256", &[OID_BYTEA], OID_BYTEA, true, sha256)?;
+    scalar(registry, "sha384", &[OID_BYTEA], OID_BYTEA, true, sha384)?;
+    scalar(registry, "sha512", &[OID_BYTEA], OID_BYTEA, true, sha512)?;
     scalar(
         registry,
         "encode",
@@ -488,6 +528,188 @@ fn initcap(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `md5(text)`.
 fn md5(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text(codec::md5_hex(text_arg(args, 0)?)))
+}
+
+/// `sha224(bytea)`.
+fn sha224(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bytea(sha2::sha224(bytea_arg(args, 0)?).to_vec()))
+}
+
+/// `sha256(bytea)`.
+fn sha256(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bytea(sha2::sha256(bytea_arg(args, 0)?).to_vec()))
+}
+
+/// `sha384(bytea)`.
+fn sha384(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bytea(sha2::sha384(bytea_arg(args, 0)?).to_vec()))
+}
+
+/// `sha512(bytea)`.
+fn sha512(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bytea(sha2::sha512(bytea_arg(args, 0)?).to_vec()))
+}
+
+/// Official PostgreSQL encoding names indexed by encoding number.
+const ENCODING_NAMES: [&str; 42] = [
+    "SQL_ASCII",
+    "EUC_JP",
+    "EUC_CN",
+    "EUC_KR",
+    "EUC_TW",
+    "EUC_JIS_2004",
+    "UTF8",
+    "MULE_INTERNAL",
+    "LATIN1",
+    "LATIN2",
+    "LATIN3",
+    "LATIN4",
+    "LATIN5",
+    "LATIN6",
+    "LATIN7",
+    "LATIN8",
+    "LATIN9",
+    "LATIN10",
+    "WIN1256",
+    "WIN1258",
+    "WIN866",
+    "WIN874",
+    "KOI8R",
+    "WIN1251",
+    "WIN1252",
+    "ISO_8859_5",
+    "ISO_8859_6",
+    "ISO_8859_7",
+    "ISO_8859_8",
+    "WIN1250",
+    "WIN1253",
+    "WIN1254",
+    "WIN1255",
+    "WIN1257",
+    "KOI8U",
+    "SJIS",
+    "BIG5",
+    "GBK",
+    "UHC",
+    "GB18030",
+    "JOHAB",
+    "SHIFT_JIS_2004",
+];
+
+/// Returns the official name for an encoding number, or an empty string.
+fn encoding_name(code: i32) -> &'static str {
+    usize::try_from(code)
+        .ok()
+        .and_then(|index| ENCODING_NAMES.get(index))
+        .copied()
+        .unwrap_or("")
+}
+
+/// Resolves an encoding name the way PostgreSQL's `pg_char_to_encoding` does.
+fn char_to_encoding(name: &str) -> i32 {
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    if normalized.is_empty() {
+        return -1;
+    }
+    match normalized.as_str() {
+        "abc" | "tcvn" | "tcvn5712" | "vscii" | "win1258" | "windows1258" => 19,
+        "alt" | "win866" | "windows866" => 20,
+        "big5" | "win950" | "windows950" => 36,
+        "euccn" => 2,
+        "eucjis2004" => 5,
+        "eucjp" => 1,
+        "euckr" => 3,
+        "euctw" => 4,
+        "gb18030" => 39,
+        "gbk" | "win936" | "windows936" => 37,
+        "iso88591" | "latin1" => 8,
+        "iso885910" | "latin6" => 13,
+        "iso885913" | "latin7" => 14,
+        "iso885914" | "latin8" => 15,
+        "iso885915" | "latin9" => 16,
+        "iso885916" | "latin10" => 17,
+        "iso88592" | "latin2" => 9,
+        "iso88593" | "latin3" => 10,
+        "iso88594" | "latin4" => 11,
+        "iso88595" => 25,
+        "iso88596" => 26,
+        "iso88597" => 27,
+        "iso88598" => 28,
+        "iso88599" | "latin5" => 12,
+        "johab" => 40,
+        "koi8" | "koi8r" => 22,
+        "koi8u" => 34,
+        "mskanji" | "shiftjis" | "sjis" | "win932" | "windows932" => 35,
+        "muleinternal" => 7,
+        "shiftjis2004" => 41,
+        "sqlascii" => 0,
+        "uhc" | "win949" | "windows949" => 38,
+        "unicode" | "utf8" => 6,
+        "win" | "win1251" | "windows1251" => 23,
+        "win1250" | "windows1250" => 29,
+        "win1252" | "windows1252" => 24,
+        "win1253" | "windows1253" => 30,
+        "win1254" | "windows1254" => 31,
+        "win1255" | "windows1255" => 32,
+        "win1256" | "windows1256" => 18,
+        "win1257" | "windows1257" => 33,
+        "win874" | "windows874" => 21,
+        _ => -1,
+    }
+}
+
+/// `pg_encoding_to_char(encoding int4)`.
+fn pg_encoding_to_char(args: &[Datum]) -> Result<Datum, FuncError> {
+    let code = int_arg(args, 0)?;
+    Ok(Datum::Text(encoding_name(code).to_owned()))
+}
+
+/// `pg_char_to_encoding(encoding text)`.
+fn pg_char_to_encoding(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int4(char_to_encoding(text_arg(args, 0)?)))
+}
+
+/// `to_ascii(text)`: approximate the database encoding (UTF-8) conversion.
+fn to_ascii(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let converted = encode_to_ascii(text, Encoding::Utf8)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    Ok(Datum::Text(converted))
+}
+
+/// `to_ascii(text, encoding name)`.
+fn to_ascii_encoding_name(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let name = text_arg(args, 1)?;
+    let encoding = Encoding::from_name(name)
+        .map_err(|_| FuncError::InvalidArgument(format!("{name} is not a valid encoding name")))?;
+    let converted = encode_to_ascii(text, encoding)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    Ok(Datum::Text(converted))
+}
+
+/// `to_ascii(text, encoding integer)`.
+fn to_ascii_encoding_code(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let code = int_arg(args, 1)?;
+    let name = encoding_name(code);
+    if name.is_empty() {
+        return Err(FuncError::InvalidArgument(format!(
+            "{code} is not a valid encoding code"
+        )));
+    }
+    let encoding = Encoding::from_name(name).map_err(|_| {
+        FuncError::InvalidArgument(format!(
+            "encoding conversion from {name} to ASCII not supported"
+        ))
+    })?;
+    let converted = encode_to_ascii(text, encoding)
+        .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    Ok(Datum::Text(converted))
 }
 
 /// `encode(bytea, format)` with `base64`, `hex` or `escape`.

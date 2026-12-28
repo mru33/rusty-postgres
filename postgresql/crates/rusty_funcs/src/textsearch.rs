@@ -64,6 +64,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "websearch_to_tsquery",
+        &[OID_TEXT],
+        OID_TSQUERY,
+        true,
+        websearch_to_tsquery,
+    )?;
+    scalar(
+        registry,
+        "websearch_to_tsquery",
+        &[OID_TEXT, OID_TEXT],
+        OID_TSQUERY,
+        true,
+        websearch_to_tsquery_config,
+    )?;
+    scalar(
+        registry,
         "phraseto_tsquery",
         &[OID_TEXT],
         OID_TSQUERY,
@@ -300,6 +316,20 @@ fn plainto_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
 fn plainto_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
     text_arg(args, 0)?;
     plainto_tsquery(&args[1..])
+}
+
+/// `websearch_to_tsquery(text)`.
+///
+/// Web-search syntax is approximated by the plain-text conversion, which
+/// yields the same lexemes for bare words.
+fn websearch_to_tsquery(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::TsQuery(plain_query(text_arg(args, 0)?)))
+}
+
+/// `websearch_to_tsquery(config, text)`.
+fn websearch_to_tsquery_config(args: &[Datum]) -> Result<Datum, FuncError> {
+    text_arg(args, 0)?;
+    websearch_to_tsquery(&args[1..])
 }
 
 /// `phraseto_tsquery(text)`.

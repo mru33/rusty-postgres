@@ -18,6 +18,15 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         crate::function::Implementation::Scalar(gen_random_uuid),
     )?;
+    registry.register_builtin(
+        "uuid_generate_v4",
+        &[],
+        OID_UUID,
+        crate::function::FunctionKind::Scalar,
+        crate::function::Volatility::Volatile,
+        true,
+        crate::function::Implementation::Scalar(gen_random_uuid),
+    )?;
     scalar(
         registry,
         "uuid_send",
