@@ -3,7 +3,7 @@
 
 use rusty_regex::{Captures, Regex, similar_to_regex_with_escape};
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT4, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_INT4, OID_NAME, OID_TEXT};
 
 use crate::encoding::like_with_escape;
 use crate::error::FuncError;
@@ -26,6 +26,31 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     }
     for name in ["texticnlike", "!~~*"] {
         scalar(registry, name, text_text, OID_BOOL, true, notilike)?;
+    }
+    let bpchar_text = &[OID_BPCHAR, OID_TEXT];
+    for (name, function) in [
+        ("bpcharlike", bpcharlike as crate::function::ScalarFn),
+        ("bpchariclike", bpchariclike),
+        ("bpcharnlike", bpcharnlike),
+        ("bpcharicnlike", bpcharicnlike),
+    ] {
+        scalar(registry, name, bpchar_text, OID_BOOL, true, function)?;
+    }
+    let name_text = &[OID_NAME, OID_TEXT];
+    for (name, function) in [
+        ("namelike", namelike as crate::function::ScalarFn),
+        ("nameiclike", nameiclike),
+        ("namenlike", namenlike),
+        ("nameicnlike", nameicnlike),
+    ] {
+        scalar(registry, name, name_text, OID_BOOL, true, function)?;
+    }
+    let bytea_pair = &[OID_BYTEA, OID_BYTEA];
+    for (name, function) in [
+        ("bytealike", bytealike as crate::function::ScalarFn),
+        ("byteanlike", byteanlike),
+    ] {
+        scalar(registry, name, bytea_pair, OID_BOOL, true, function)?;
     }
     scalar(
         registry,
@@ -338,6 +363,103 @@ fn like_impl(
         escape,
         case_insensitive,
     )))
+}
+
+/// Matches a non-text string type (bpchar or name) against a text pattern.
+fn typed_like_impl(
+    args: &[Datum],
+    case_insensitive: bool,
+    truncate_at_nul: bool,
+) -> Result<Datum, FuncError> {
+    let value = text_arg(args, 0)?;
+    let value = if truncate_at_nul {
+        value.split('\0').next().unwrap_or("")
+    } else {
+        value
+    };
+    let pattern = text_arg(args, 1)?;
+    let escape = Some('\\');
+    check_trailing_escape(pattern, escape)?;
+    Ok(Datum::Bool(like_with_escape(
+        value,
+        pattern,
+        escape,
+        case_insensitive,
+    )))
+}
+
+/// `bpcharlike(bpchar, text)`.
+fn bpcharlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_like_impl(args, false, false)
+}
+
+/// `bpchariclike(bpchar, text)`.
+fn bpchariclike(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_like_impl(args, true, false)
+}
+
+/// `bpcharnlike(bpchar, text)`.
+fn bpcharnlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(bpcharlike(args)?)
+}
+
+/// `bpcharicnlike(bpchar, text)`.
+fn bpcharicnlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(bpchariclike(args)?)
+}
+
+/// `namelike(name, text)`.
+fn namelike(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_like_impl(args, false, true)
+}
+
+/// `nameiclike(name, text)`.
+fn nameiclike(args: &[Datum]) -> Result<Datum, FuncError> {
+    typed_like_impl(args, true, true)
+}
+
+/// `namenlike(name, text)`.
+fn namenlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(namelike(args)?)
+}
+
+/// `nameicnlike(name, text)`.
+fn nameicnlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(nameiclike(args)?)
+}
+
+/// Maps a byte string to a one-character-per-byte string so that the text
+/// matcher operates on raw bytes, like PostgreSQL's single-byte `bytealike`.
+fn bytes_to_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+/// `bytealike(bytea, bytea)`.
+fn bytealike(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = bytea_arg(args, 0)?;
+    let pattern = bytea_arg(args, 1)?;
+    let pattern_text = bytes_to_latin1(pattern);
+    let escape = Some('\\');
+    check_trailing_escape(&pattern_text, escape)?;
+    Ok(Datum::Bool(like_with_escape(
+        &bytes_to_latin1(value),
+        &pattern_text,
+        escape,
+        false,
+    )))
+}
+
+/// `byteanlike(bytea, bytea)`.
+fn byteanlike(args: &[Datum]) -> Result<Datum, FuncError> {
+    negate(bytealike(args)?)
+}
+
+/// Extracts a `bytea` argument.
+fn bytea_arg<'a>(args: &'a [Datum], index: usize) -> Result<&'a [u8], FuncError> {
+    match args.get(index) {
+        Some(Datum::Bytea(value)) => Ok(value),
+        other => Err(wrong_type("bytea", other)),
+    }
 }
 
 /// `like(text, pattern)`.

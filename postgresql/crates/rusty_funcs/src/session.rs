@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_NAME, OID_NAME_ARRAY,
-    OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_TEXT, OID_VOID, OID_XID8,
+    OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4_ARRAY, OID_INT8, OID_NAME,
+    OID_NAME_ARRAY, OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_REGNAMESPACE, OID_TEXT,
+    OID_VOID, OID_XID8,
 };
 
 use crate::error::FuncError;
@@ -540,6 +541,108 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         Implementation::Scalar(missing_value),
     )?;
+
+    // Backend control and administration stubs.
+    for name in ["pg_terminate_backend", "pg_cancel_backend"] {
+        registry.register_builtin(
+            name,
+            &[OID_INT4],
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(pg_terminate_backend),
+        )?;
+    }
+    registry.register_builtin(
+        "pg_terminate_backend",
+        &[OID_INT4, OID_INT8],
+        OID_BOOL,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_terminate_backend),
+    )?;
+    registry.register_builtin(
+        "pg_blocking_pids",
+        &[OID_INT4],
+        OID_INT4_ARRAY,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_blocking_pids),
+    )?;
+    registry.register_builtin(
+        "pg_trigger_depth",
+        &[],
+        OID_INT4,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(pg_trigger_depth),
+    )?;
+    let stat_reset_functions: [(&str, &[u32], bool); 4] = [
+        ("pg_stat_reset_shared", &[OID_TEXT], false),
+        (
+            "pg_stat_reset_single_function_counters",
+            &[OID_OID],
+            true,
+        ),
+        ("pg_stat_reset_backend_stats", &[OID_INT4], true),
+        ("pg_stat_force_next_flush", &[], false),
+    ];
+    for (name, args, strict) in stat_reset_functions {
+        registry.register_builtin(
+            name,
+            args,
+            OID_VOID,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            strict,
+            Implementation::Scalar(missing_value),
+        )?;
+    }
+    for args in [
+        &[OID_TEXT, OID_OID, OID_INT8][..],
+        &[OID_TEXT, OID_OID, OID_OID],
+    ] {
+        registry.register_builtin(
+            "pg_stat_have_stats",
+            args,
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(pg_stat_have_stats),
+        )?;
+    }
+    registry.register_builtin(
+        "pg_isolation_test_session_is_blocked",
+        &[OID_INT4, OID_INT4_ARRAY],
+        OID_BOOL,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_isolation_test_session_is_blocked),
+    )?;
+    registry.register_builtin(
+        "pg_import_system_collations",
+        &[OID_REGNAMESPACE],
+        OID_INT4,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_import_system_collations),
+    )?;
+    registry.register_builtin(
+        "pg_log_backend_memory_contexts",
+        &[OID_INT4],
+        OID_BOOL,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        true,
+        Implementation::Scalar(pg_log_backend_memory_contexts),
+    )?;
     Ok(())
 }
 
@@ -786,6 +889,44 @@ fn relation_is_view(oid: u32) -> bool {
 /// A constant `void`/`NULL` result used by stub functions.
 fn missing_value(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Null)
+}
+
+/// `pg_terminate_backend(pid)` / `pg_cancel_backend(pid)`: no real backend
+/// signal is sent, and the request is reported as accepted.
+fn pg_terminate_backend(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(true))
+}
+
+/// `pg_blocking_pids(pid)`: no lock manager is tracked, so no backend blocks
+/// the requested PID.
+fn pg_blocking_pids(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Array(Vec::new()))
+}
+
+/// `pg_trigger_depth()`: no trigger is executing.
+fn pg_trigger_depth(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int4(0))
+}
+
+/// `pg_stat_have_stats(kind, dboid, objoid)`: no statistics entries exist.
+fn pg_stat_have_stats(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_isolation_test_session_is_blocked(pid, blocked_pids)`: no sessions are
+/// tracked as blocked.
+fn pg_isolation_test_session_is_blocked(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_import_system_collations(schema)`: no collations are imported.
+fn pg_import_system_collations(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Int4(0))
+}
+
+/// `pg_log_backend_memory_contexts(pid)`: reported as queued.
+fn pg_log_backend_memory_contexts(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(true))
 }
 
 /// `current_query()`: the text of the current query.

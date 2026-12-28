@@ -105,6 +105,18 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         bttext_pattern_cmp,
     )?;
+    let bpchar_pair: &'static [u32] = &[OID_BPCHAR, OID_BPCHAR];
+    for (name, function) in [
+        (
+            "bpchar_pattern_lt",
+            bpchar_pattern_lt as crate::function::ScalarFn,
+        ),
+        ("bpchar_pattern_le", bpchar_pattern_le),
+        ("bpchar_pattern_ge", bpchar_pattern_ge),
+        ("bpchar_pattern_gt", bpchar_pattern_gt),
+    ] {
+        scalar(registry, name, bpchar_pair, OID_BOOL, true, function)?;
+    }
     scalar(registry, "chr", &[OID_INT4], OID_TEXT, true, chr)?;
     scalar(registry, "ascii", text, OID_INT4, true, ascii)?;
     scalar(registry, "quote_ident", text, OID_TEXT, true, quote_ident)?;
@@ -877,6 +889,34 @@ fn text_pattern_ge(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `text_pattern_gt(text, text)` / `~>~`.
 fn text_pattern_gt(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Bool(text_pattern_order(args)? == Ordering::Greater))
+}
+
+/// Compares two bpchar values bytewise, ignoring trailing spaces like
+/// PostgreSQL's `internal_bpchar_pattern_compare`.
+fn bpchar_pattern_order(args: &[Datum]) -> Result<Ordering, FuncError> {
+    let left = bpchar_text(args, 0)?;
+    let right = bpchar_text(args, 1)?;
+    Ok(left.as_bytes().cmp(right.as_bytes()))
+}
+
+/// `bpchar_pattern_lt(bpchar, bpchar)`.
+fn bpchar_pattern_lt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(bpchar_pattern_order(args)? == Ordering::Less))
+}
+
+/// `bpchar_pattern_le(bpchar, bpchar)`.
+fn bpchar_pattern_le(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(bpchar_pattern_order(args)? != Ordering::Greater))
+}
+
+/// `bpchar_pattern_ge(bpchar, bpchar)`.
+fn bpchar_pattern_ge(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(bpchar_pattern_order(args)? != Ordering::Less))
+}
+
+/// `bpchar_pattern_gt(bpchar, bpchar)`.
+fn bpchar_pattern_gt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(bpchar_pattern_order(args)? == Ordering::Greater))
 }
 
 /// `bttext_pattern_cmp(text, text)`.

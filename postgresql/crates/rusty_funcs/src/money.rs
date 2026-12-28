@@ -133,6 +133,54 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "cash_mul_int2",
+        &[OID_MONEY, OID_INT2],
+        OID_MONEY,
+        true,
+        cash_mul_int2,
+    )?;
+    scalar(
+        registry,
+        "cash_mul_int8",
+        &[OID_MONEY, OID_INT8],
+        OID_MONEY,
+        true,
+        cash_mul_int8,
+    )?;
+    scalar(
+        registry,
+        "cash_div_int2",
+        &[OID_MONEY, OID_INT2],
+        OID_MONEY,
+        true,
+        cash_div_int2,
+    )?;
+    scalar(
+        registry,
+        "cash_div_int8",
+        &[OID_MONEY, OID_INT8],
+        OID_MONEY,
+        true,
+        cash_div_int8,
+    )?;
+    scalar(
+        registry,
+        "cash_div_cash",
+        money_pair,
+        OID_FLOAT8,
+        true,
+        cash_div_cash,
+    )?;
+    scalar(
+        registry,
+        "cash_div_flt4",
+        money_float4,
+        OID_MONEY,
+        true,
+        money_div_float4,
+    )?;
+    scalar(
+        registry,
         "cashlarger",
         money_pair,
         OID_MONEY,
@@ -282,6 +330,60 @@ fn money_mul_int(args: &[Datum]) -> Result<Datum, FuncError> {
         .map_err(money_error)
 }
 
+/// `money * smallint`.
+fn cash_mul_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    money_arg(args, 0)?
+        .checked_mul(i64::from(int2_arg(args, 1)?))
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money * bigint`.
+fn cash_mul_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    money_arg(args, 0)?
+        .checked_mul(int8_arg(args, 1)?)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `money / smallint`, truncating toward zero like PostgreSQL.
+fn cash_div_int2(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = i64::from(int2_arg(args, 1)?);
+    divide_money_int(value, divisor)
+}
+
+/// `money / bigint`, truncating toward zero like PostgreSQL.
+fn cash_div_int8(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = int8_arg(args, 1)?;
+    divide_money_int(value, divisor)
+}
+
+/// Truncating integer division of a money value by an integer.
+fn divide_money_int(value: Money, divisor: i64) -> Result<Datum, FuncError> {
+    if divisor == 0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    value
+        .cents()
+        .checked_div(divisor)
+        .map(|cents| Datum::Money(Money::from_cents(cents)))
+        .ok_or(FuncError::Overflow)
+}
+
+/// `cash_div_cash(money, money)`: ratio of two money values as `float8`.
+fn cash_div_cash(args: &[Datum]) -> Result<Datum, FuncError> {
+    let dividend = money_arg(args, 0)?;
+    let divisor = money_arg(args, 1)?;
+    if divisor.cents() == 0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    Ok(Datum::Float8(
+        dividend.cents() as f64 / divisor.cents() as f64,
+    ))
+}
+
 /// `int2 * cash`.
 fn int2_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
     let factor = i64::from(int2_arg(args, 0)?);
@@ -369,6 +471,24 @@ fn money_mul_float4(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = money_arg(args, 0)?;
     let factor = f64::from(float4_arg(args, 1)?);
     scale_money(value, factor)
+}
+
+/// `cash / real`, rounding to cents like PostgreSQL's `cash_div_flt4`.
+fn money_div_float4(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = money_arg(args, 0)?;
+    let divisor = f64::from(float4_arg(args, 1)?);
+    if divisor == 0.0 {
+        return Err(FuncError::DivisionByZero);
+    }
+    let quotient = value.cents() as f64 / divisor;
+    if !quotient.is_finite() {
+        return Err(FuncError::Overflow);
+    }
+    let rounded = quotient.round_ties_even();
+    if rounded < i64::MIN as f64 || rounded > i64::MAX as f64 {
+        return Err(FuncError::Overflow);
+    }
+    Ok(Datum::Money(Money::from_cents(rounded as i64)))
 }
 
 /// `real * cash`.
