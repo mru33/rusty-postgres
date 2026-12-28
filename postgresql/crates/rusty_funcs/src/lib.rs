@@ -141,6 +141,7 @@ mod text;
 mod textsearch;
 mod typeinfo;
 mod typeio_binary;
+mod typeio_funcs;
 mod uuid;
 mod wal;
 mod xml;
