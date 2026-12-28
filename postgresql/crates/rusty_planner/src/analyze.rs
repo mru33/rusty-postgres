@@ -28,11 +28,12 @@ use rusty_sql::ast::{
     Ident as SqlIdent, InsertSource as SqlInsertSource, JoinConstraint, JoinKind, ObjectName,
     SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
 };
+use rusty_types::datum::Datum;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
-    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR, OID_MACADDR8,
-    OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
-    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
+    OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -1400,10 +1401,21 @@ fn analyze_from_relation(
             push_rte(rtable, rte, position)?;
             Ok(JoinTree::RangeTblRef(index))
         }
-        FromRelation::Function { call, .. } => Err(PlannerError::Unsupported {
-            feature: "set-returning functions in FROM".to_owned(),
-            position: position(call.span),
-        }),
+        FromRelation::Function {
+            call,
+            with_ordinality,
+            lateral,
+            alias,
+        } => analyze_from_functions(
+            catalog,
+            std::slice::from_ref(call),
+            *with_ordinality,
+            *lateral,
+            alias,
+            rtable,
+            outer,
+            call.span,
+        ),
         FromRelation::TableSample {
             relation, alias, ..
         } => {
@@ -1417,10 +1429,26 @@ fn analyze_from_relation(
             }
             Ok(tree)
         }
-        FromRelation::RowsFrom { functions, .. } => Err(PlannerError::Unsupported {
-            feature: "set-returning functions in FROM".to_owned(),
-            position: functions.first().map_or(None, |call| position(call.span)),
-        }),
+        FromRelation::RowsFrom {
+            functions,
+            with_ordinality,
+            lateral,
+            alias,
+        } => {
+            let span = functions
+                .first()
+                .map_or_else(|| Span::empty(0), |call| call.span);
+            analyze_from_functions(
+                catalog,
+                functions,
+                *with_ordinality,
+                *lateral,
+                alias,
+                rtable,
+                outer,
+                span,
+            )
+        }
         FromRelation::Join { item, alias } => {
             let tree = analyze_from_item(catalog, item, rtable, outer, ctes)?;
             if let Some(alias) = alias {
@@ -1438,6 +1466,407 @@ fn analyze_from_relation(
             }
             Ok(tree)
         }
+    }
+}
+
+/// One evaluated set-returning function call in a `FROM` clause.
+struct FromFunctionResult {
+    /// The function's basename, used as the default column and relation name.
+    name: String,
+    /// The output column type OID.
+    type_oid: u32,
+    /// The values produced, one per output row.
+    values: Vec<Datum>,
+}
+
+/// Analyzes a `FROM` item consisting of one or more set-returning function
+/// calls, evaluating constant calls at planning time and expanding their
+/// array results into a `VALUES`-backed subquery.
+///
+/// # Errors
+///
+/// Returns [`PlannerError::Unsupported`] for `LATERAL` calls and for calls
+/// whose arguments are not constant expressions, and any analysis or function
+/// error for the calls themselves.
+#[allow(clippy::too_many_arguments)]
+fn analyze_from_functions(
+    catalog: &Catalog,
+    functions: &[sql::Expr],
+    with_ordinality: bool,
+    lateral: bool,
+    alias: &Option<Alias>,
+    rtable: &mut Vec<RangeTblEntry>,
+    outer: &[&[RangeTblEntry]],
+    span: Span,
+) -> Result<JoinTree, PlannerError> {
+    if lateral || functions.is_empty() {
+        return Err(PlannerError::Unsupported {
+            feature: "set-returning functions in FROM".to_owned(),
+            position: position(span),
+        });
+    }
+    let mut evaluated = Vec::with_capacity(functions.len());
+    for function in functions {
+        evaluated.push(evaluate_from_function_call(catalog, function, outer)?);
+    }
+    let mut columns: Vec<(String, u32)> = evaluated
+        .iter()
+        .map(|function| (function.name.clone(), function.type_oid))
+        .collect();
+    if with_ordinality {
+        columns.push(("ordinality".to_owned(), OID_INT8));
+    }
+    let row_count = evaluated
+        .iter()
+        .map(|function| function.values.len())
+        .max()
+        .unwrap_or(0);
+    let mut rows = Vec::with_capacity(row_count);
+    for row_index in 0..row_count {
+        let mut row = Vec::with_capacity(columns.len());
+        for function in &evaluated {
+            row.push(
+                function
+                    .values
+                    .get(row_index)
+                    .cloned()
+                    .unwrap_or(Datum::Null),
+            );
+        }
+        if with_ordinality {
+            row.push(Datum::Int8(i64::try_from(row_index + 1).unwrap_or(i64::MAX)));
+        }
+        rows.push(row);
+    }
+    let target_list: Vec<TargetEntry> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| TargetEntry {
+            resno: offset + 1,
+            name: name.clone(),
+            expr: Expr::Var(Var {
+                varno: 1,
+                varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                relation: String::new(),
+                name: name.clone(),
+                var_type: *type_oid,
+                varlevelsup: 0,
+            }),
+        })
+        .collect();
+    let mut value_rows = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut constants = Vec::with_capacity(row.len());
+        for (value, (_, type_oid)) in row.iter().zip(&columns) {
+            constants.push(datum_to_const_expr(value, *type_oid)?);
+        }
+        value_rows.push(constants);
+    }
+    let subquery = SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        values: Some(value_rows),
+        ctes: Vec::new(),
+    };
+    let default_alias = if evaluated.len() == 1 {
+        evaluated[0].name.clone()
+    } else {
+        "rows".to_owned()
+    };
+    let index = rtable.len() + 1;
+    let resolved_columns: Vec<ResolvedColumn> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| ResolvedColumn {
+            name: name.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: *type_oid,
+            not_null: false,
+            hidden_from_star: false,
+        })
+        .collect();
+    let mut rte = RangeTblEntry {
+        rte_index: index,
+        alias: default_alias.clone(),
+        relation_name: default_alias,
+        namespace_name: String::new(),
+        relation_oid: rusty_catalog::Oid::INVALID,
+        relkind: RelKind::Table,
+        columns: resolved_columns,
+        subquery: Some(Box::new(subquery)),
+        cte: None,
+    };
+    if let Some(alias) = alias {
+        apply_alias(&mut rte, alias)?;
+    }
+    sync_subquery_column_names(&mut rte);
+    push_rte(rtable, rte, position(span))?;
+    Ok(JoinTree::RangeTblRef(index))
+}
+
+/// Evaluates one set-returning function call for `FROM` at planning time.
+fn evaluate_from_function_call(
+    catalog: &Catalog,
+    expression: &SqlExpr,
+    outer: &[&[RangeTblEntry]],
+) -> Result<FromFunctionResult, PlannerError> {
+    let unsupported = || PlannerError::Unsupported {
+        feature: "set-returning functions in FROM".to_owned(),
+        position: position(expression.span),
+    };
+    let ExprKind::Function(call) = &expression.kind else {
+        return Err(unsupported());
+    };
+    let expected_name = function_basename(&call.name);
+    let ctx = Ctx::new(catalog, &[], outer);
+    let analyzed = analyze_expr(expression, &ctx, false)?;
+    let Expr::Func {
+        name,
+        args,
+        result_type,
+    } = &analyzed
+    else {
+        return Err(unsupported());
+    };
+    let Some(datum) = eval_constant_expression(&analyzed)? else {
+        return Err(unsupported());
+    };
+    let type_oid = infer_from_function_type(&datum, *result_type, args);
+    let values = match datum {
+        Datum::Array(items) => items,
+        Datum::Null => Vec::new(),
+        other => vec![other],
+    };
+    Ok(FromFunctionResult {
+        name: if name.is_empty() {
+            expected_name
+        } else {
+            name.clone()
+        },
+        type_oid,
+        values,
+    })
+}
+
+/// Infers the element/output type of a set-returning function from its
+/// result, declared return type or argument type.
+fn infer_from_function_type(datum: &Datum, result_type: u32, args: &[Expr]) -> u32 {
+    if let Datum::Array(items) = datum
+        && let Some(element) = items.iter().find(|item| !item.is_null())
+    {
+        return element.type_oid();
+    }
+    if !datum.is_null() && !matches!(datum, Datum::Array(_)) {
+        return datum.type_oid();
+    }
+    if let Some(element) = rusty_types::typeio::array_element_oid(result_type) {
+        return element;
+    }
+    if let Some(arg) = args.first() {
+        if let Some(element) = rusty_types::typeio::array_element_oid(arg.expr_type()) {
+            return element;
+        }
+        if let Expr::Array { element_type, .. } = arg
+            && *element_type != OID_UNKNOWN
+            && *element_type != OID_INVALID
+        {
+            return *element_type;
+        }
+        let arg_type = arg.expr_type();
+        if arg_type != OID_UNKNOWN && arg_type != OID_INVALID && arg_type != rusty_funcs::OID_ANY
+        {
+            return arg_type;
+        }
+    }
+    if result_type != OID_UNKNOWN && result_type != OID_INVALID && result_type != rusty_funcs::OID_ANY
+    {
+        return result_type;
+    }
+    OID_TEXT
+}
+
+/// Evaluates a planner expression that only depends on constants.
+///
+/// Returns `Ok(None)` when the expression contains a column reference,
+/// parameter or other non-constant construct.
+fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> {
+    match expr {
+        Expr::Const(constant) => Ok(Some(constant_to_datum(constant)?)),
+        Expr::Cast { expr, target_type } => {
+            let Some(value) = eval_constant_expression(expr)? else {
+                return Ok(None);
+            };
+            if value.is_null()
+                || *target_type == OID_UNKNOWN
+                || *target_type == OID_INVALID
+                || *target_type == rusty_funcs::OID_ANY
+                || value.type_oid() == *target_type
+            {
+                return Ok(Some(value));
+            }
+            rusty_funcs::cast(&value, *target_type)
+                .map(Some)
+                .map_err(|error| from_function_error(error, None))
+        }
+        Expr::Array {
+            elements,
+            element_type,
+        } => {
+            let mut items = Vec::with_capacity(elements.len());
+            for element in elements {
+                let Some(value) = eval_constant_expression(element)? else {
+                    return Ok(None);
+                };
+                let value = if value.is_null()
+                    || *element_type == OID_UNKNOWN
+                    || *element_type == OID_INVALID
+                    || value.type_oid() == *element_type
+                {
+                    value
+                } else {
+                    rusty_funcs::cast(&value, *element_type)
+                        .map_err(|error| from_function_error(error, None))?
+                };
+                items.push(value);
+            }
+            Ok(Some(Datum::Array(items)))
+        }
+        Expr::Unary { op, expr, .. } => {
+            let Some(value) = eval_constant_expression(expr)? else {
+                return Ok(None);
+            };
+            match op {
+                UnaryKind::Plus => Ok(Some(value)),
+                UnaryKind::Minus => {
+                    if value.is_null() {
+                        return Ok(Some(Datum::Null));
+                    }
+                    let name = match value.type_oid() {
+                        OID_INT2 => "int2um",
+                        OID_INT4 => "int4um",
+                        OID_INT8 => "int8um",
+                        OID_FLOAT4 => "float4um",
+                        OID_FLOAT8 => "float8um",
+                        OID_NUMERIC => "numeric_uminus",
+                        OID_INTERVAL => "interval_um",
+                        _ => "int4um",
+                    };
+                    registry()
+                        .call(name, &[value])
+                        .map(Some)
+                        .map_err(|error| from_function_error(error, None))
+                }
+                UnaryKind::Not => match value {
+                    Datum::Null => Ok(Some(Datum::Null)),
+                    Datum::Bool(flag) => Ok(Some(Datum::Bool(!flag))),
+                    _ => Err(PlannerError::TypeMismatch {
+                        message: "argument of NOT must be type boolean".to_owned(),
+                        position: None,
+                    }),
+                },
+            }
+        }
+        Expr::Func { name, args, .. } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                let Some(value) = eval_constant_expression(arg)? else {
+                    return Ok(None);
+                };
+                values.push(value);
+            }
+            registry()
+                .call(name, &values)
+                .map(Some)
+                .map_err(|error| from_function_error(error, None))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Converts an analyzed literal constant to a runtime datum.
+fn constant_to_datum(constant: &Const) -> Result<Datum, PlannerError> {
+    let base = match &constant.value {
+        ConstValue::Null => Datum::Null,
+        ConstValue::Boolean(value) => Datum::Bool(*value),
+        ConstValue::String(value) => Datum::Text(value.clone()),
+        ConstValue::Number(value) => match constant.const_type {
+            OID_INVALID | OID_UNKNOWN => match value.parse::<i64>() {
+                Ok(integer) => Datum::Int8(integer),
+                Err(_) => Datum::Text(value.clone()),
+            },
+            _ => Datum::Text(value.clone()),
+        },
+    };
+    if base.is_null() || constant.const_type == OID_INVALID || constant.const_type == OID_UNKNOWN {
+        return Ok(base);
+    }
+    if base.type_oid() == constant.const_type {
+        return Ok(base);
+    }
+    rusty_funcs::cast(&base, constant.const_type)
+        .map_err(|error| from_function_error(error, None))
+}
+
+/// Converts an evaluated datum into a `Const` expression of `column_type`.
+fn datum_to_const_expr(value: &Datum, column_type: u32) -> Result<Expr, PlannerError> {
+    if value.is_null() {
+        return Ok(Expr::Const(Const {
+            value: ConstValue::Null,
+            const_type: column_type,
+        }));
+    }
+    let value = if column_type != OID_UNKNOWN
+        && column_type != OID_INVALID
+        && column_type != rusty_funcs::OID_ANY
+        && value.type_oid() != column_type
+        && !matches!(value, Datum::Array(_))
+    {
+        rusty_funcs::cast(value, column_type)
+            .map_err(|error| from_function_error(error, None))?
+    } else {
+        value.clone()
+    };
+    let const_value = match &value {
+        Datum::Null => ConstValue::Null,
+        Datum::Bool(flag) => ConstValue::Boolean(*flag),
+        Datum::Int2(number) => ConstValue::Number(number.to_string()),
+        Datum::Int4(number) => ConstValue::Number(number.to_string()),
+        Datum::Int8(number) => ConstValue::Number(number.to_string()),
+        Datum::Oid(number) => ConstValue::Number(number.to_string()),
+        Datum::Float4(number) => ConstValue::Number(number.to_string()),
+        Datum::Float8(number) => ConstValue::Number(number.to_string()),
+        Datum::Numeric(number) => ConstValue::Number(number.to_string()),
+        Datum::Text(text) => ConstValue::String(text.clone()),
+        other => ConstValue::String(other.to_string()),
+    };
+    Ok(Expr::Const(Const {
+        value: const_value,
+        const_type: column_type,
+    }))
+}
+
+/// Converts a function error into a planner error.
+fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -> PlannerError {
+    let sqlstate = match &error {
+        rusty_funcs::FuncError::UndefinedFunction { .. } => SqlState::UndefinedFunction,
+        rusty_funcs::FuncError::UndefinedCast { .. } => SqlState::DatatypeMismatch,
+        _ => SqlState::FeatureNotSupported,
+    };
+    PlannerError::Message {
+        sqlstate,
+        message: error.to_string(),
+        position,
     }
 }
 
