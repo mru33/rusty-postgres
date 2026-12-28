@@ -1217,6 +1217,7 @@ impl Session {
             .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
         self.txn.user = self.state.effective_user();
         let session = self.engine_session_context();
+        let copy_format = crate::engine::copy_wire_format(copy)?;
         match (&copy.direction, &copy.target) {
             (CopyDirection::From, CopyTarget::Stdin) => {
                 if let Some(data) = &copy.data {
@@ -1225,7 +1226,7 @@ impl Session {
                     return Ok(false);
                 }
                 let columns = engine.copy_columns(copy, &session)?;
-                out.extend(copy_in_response(CopyFormat::Text, &vec![0; columns]));
+                out.extend(copy_in_response(copy_format, &vec![0; columns]));
                 self.copy_in = Some(CopyInState {
                     statement: copy.clone(),
                     data: Vec::new(),
@@ -1235,7 +1236,7 @@ impl Session {
             (CopyDirection::To, CopyTarget::Stdout) => {
                 let columns = engine.copy_columns(copy, &session)?;
                 let (data, count) = engine.copy_to(&mut self.txn, copy, &session)?;
-                out.extend(copy_out_response(CopyFormat::Text, &vec![0; columns]));
+                out.extend(copy_out_response(copy_format, &vec![0; columns]));
                 for chunk in data.chunks(COPY_CHUNK) {
                     out.extend(copy_data(chunk));
                 }

@@ -20709,6 +20709,14 @@ fn copy_option_text(value: Option<&rusty_sql::ast::CopyOptionValue>) -> Option<S
     }
 }
 
+/// Returns the COPY wire format that a COPY statement requests.
+pub(crate) fn copy_wire_format(statement: &CopyStmt) -> Result<rusty_pgwire::CopyFormat, DbError> {
+    Ok(match copy_options(statement)?.format {
+        CopyFormatKind::Binary => rusty_pgwire::CopyFormat::Binary,
+        CopyFormatKind::Text | CopyFormatKind::Csv => rusty_pgwire::CopyFormat::Text,
+    })
+}
+
 fn copy_options(statement: &CopyStmt) -> Result<CopyOptions, DbError> {
     let mut options = CopyOptions {
         format: if statement.binary { CopyFormatKind::Binary } else { CopyFormatKind::Text },

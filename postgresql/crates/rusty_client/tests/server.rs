@@ -326,26 +326,31 @@ fn copy_csv_in_and_out_with_options() {
 }
 
 #[test]
-fn copy_binary_is_rejected_cleanly() {
+fn copy_binary_round_trip() {
     let server = TestServer::start();
     let mut client = server.connect_tcp();
 
     run(&mut client, "CREATE TABLE binary_copy (id int)");
-    let error = client
+    let rows = vec![
+        vec![Some(1i32.to_be_bytes().to_vec())],
+        vec![None],
+    ];
+    client
         .copy_in_binary(
             "COPY binary_copy FROM STDIN WITH (FORMAT binary)",
-            &[vec![Some(1i32.to_be_bytes().to_vec())]],
+            &rows,
         )
-        .expect_err("the server does not accept binary COPY input");
-    assert!(
-        matches!(error, ClientError::Unsupported(_)),
-        "unexpected error: {error:?}"
-    );
+        .expect("the server accepts binary COPY input");
 
-    let error = client
+    let results = run(&mut client, "SELECT id FROM binary_copy ORDER BY id");
+    assert_eq!(results[0].rows.len(), 2);
+    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
+    assert_eq!(text(&results[0], 1, 0), None);
+
+    let output = client
         .copy_out_binary("COPY binary_copy TO STDOUT WITH (FORMAT binary)")
-        .expect_err("the server does not produce binary COPY output");
-    assert_eq!(error.sqlstate(), Some("0A000"));
+        .expect("the server produces binary COPY output");
+    assert_eq!(output.rows, rows);
 
     let results = run(&mut client, "SELECT 1");
     assert_eq!(text(&results[0], 0, 0).as_deref(), Some("1"));
