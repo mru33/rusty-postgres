@@ -108,10 +108,10 @@ use rusty_wal::{
 };
 
 use crate::ddl::{
-    DDL_FILE, DatabaseMeta, DdlState, DomainCheck, ExtensionMeta, FunctionMeta, LanguageMeta,
-    NamespaceMeta, PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TableForeignKeyMeta,
-    TablespaceMeta, TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state,
-    write_ddl_state,
+    DDL_FILE, DatabaseMeta, DdlState, DomainCheck, EventTriggerMeta, ExtensionMeta, FunctionMeta,
+    LanguageMeta, NamespaceMeta, PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta,
+    TableForeignKeyMeta, TablespaceMeta, TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind,
+    ViewMeta, read_ddl_state, write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, sqlstate};
@@ -825,9 +825,9 @@ pub(crate) struct EngineInner {
     /// `(type, language)` pairs accepted by `CREATE TRANSFORM`, kept in
     /// memory because there is no `pg_transform` catalog.
     transforms: BTreeSet<(String, String)>,
-    /// Event trigger names, kept in memory because there is no event trigger
-    /// catalog.
-    event_triggers: BTreeSet<String>,
+    /// Current event trigger recursion depth, used to avoid firing event
+    /// triggers recursively from inside an event trigger function.
+    event_trigger_depth: usize,
     /// Operator names accepted by `CREATE OPERATOR`, kept in memory because
     /// there is no operator catalog.
     operators: BTreeSet<String>,
@@ -1219,7 +1219,7 @@ impl Engine {
             ddl_path,
             ddl,
             transforms: BTreeSet::new(),
-            event_triggers: BTreeSet::new(),
+            event_trigger_depth: 0,
             operators: BTreeSet::new(),
             trigger_depth: 0,
             pending_view_checks: Vec::new(),
@@ -4009,7 +4009,37 @@ impl EngineInner {
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
         self.current_xid = current_xid;
 
-        let result = self.run(
+        let event_tag = event_trigger_command_tag(&statement);
+        if let Some(tag) = &event_tag {
+            if implicit
+                && current_xid.is_normal()
+                && !self.ddl.event_triggers.is_empty()
+                && !self.ddl_transactions.contains_key(&current_xid.as_u32())
+            {
+                let snapshot = self.take_ddl_meta_snapshot();
+                self.ddl_transactions
+                    .insert(current_xid.as_u32(), TxnDdlState::new(snapshot));
+            }
+            if let Err(error) = self.fire_event_triggers(
+                "ddl_command_start",
+                tag,
+                current_xid,
+                &mut context.command_id,
+                batch_size.max(1),
+                access_method,
+                context.backend_pid,
+                &context.user,
+                &context.database,
+            ) {
+                self.track_undo = previous_track_undo;
+                self.end_statement(&mut context, implicit, false);
+                self.current_xid = TransactionId::INVALID;
+                self.current_command_id = 0;
+                return (context, Err(error));
+            }
+        }
+
+        let mut result = self.run(
             &statement,
             &params,
             &snapshot,
@@ -4022,6 +4052,44 @@ impl EngineInner {
             &context.database,
             &mut context.command_id,
         );
+        if let (Some(_), Ok(outcome)) = (&event_tag, &result) {
+            let tag = outcome.tag.clone();
+            let fired = (|| -> Result<(), DbError> {
+                if matches!(
+                    &statement,
+                    Statement::Drop(drop) if drop.object_type != DropObjectType::EventTrigger
+                ) || matches!(
+                    &statement,
+                    Statement::Utility(utility) if utility.kind == "DROP OWNED"
+                ) {
+                    self.fire_event_triggers(
+                        "sql_drop",
+                        &tag,
+                        current_xid,
+                        &mut context.command_id,
+                        batch_size.max(1),
+                        access_method,
+                        context.backend_pid,
+                        &context.user,
+                        &context.database,
+                    )?;
+                }
+                self.fire_event_triggers(
+                    "ddl_command_end",
+                    &tag,
+                    current_xid,
+                    &mut context.command_id,
+                    batch_size.max(1),
+                    access_method,
+                    context.backend_pid,
+                    &context.user,
+                    &context.database,
+                )
+            })();
+            if let Err(error) = fired {
+                result = Err(error);
+            }
+        }
         if result
             .as_ref()
             .err()
@@ -14093,45 +14161,250 @@ impl EngineInner {
         Ok(QueryResult::command("CREATE TRANSFORM"))
     }
 
+    /// Fires every enabled event trigger for `event` whose `WHEN TAG` list
+    /// matches `tag`, in trigger name order.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_event_triggers(
+        &mut self,
+        event: &str,
+        tag: &str,
+        xid: TransactionId,
+        command_counter: &mut u32,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+    ) -> Result<(), DbError> {
+        if self.event_trigger_depth > 0 || self.ddl.event_triggers.is_empty() {
+            return Ok(());
+        }
+        let mut matches: Vec<EventTriggerMeta> = self
+            .ddl
+            .event_triggers
+            .values()
+            .filter(|meta| {
+                meta.enabled
+                    && meta.event.eq_ignore_ascii_case(event)
+                    && (meta.when_tags.is_empty()
+                        || meta
+                            .when_tags
+                            .iter()
+                            .any(|candidate| candidate.eq_ignore_ascii_case(tag)))
+            })
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            return Ok(());
+        }
+        matches.sort_by(|left, right| left.name.cmp(&right.name));
+        self.event_trigger_depth += 1;
+        let mut result = Ok(());
+        for meta in matches {
+            if let Err(error) = self.invoke_event_trigger(
+                &meta,
+                event,
+                tag,
+                xid,
+                command_counter,
+                batch_size,
+                access_method,
+                session_id,
+                user,
+                database,
+            ) {
+                result = Err(error);
+                break;
+            }
+        }
+        self.event_trigger_depth -= 1;
+        result
+    }
+
+    /// Compiles and invokes one event trigger function.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_event_trigger(
+        &mut self,
+        meta: &EventTriggerMeta,
+        event: &str,
+        tag: &str,
+        xid: TransactionId,
+        command_counter: &mut u32,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+    ) -> Result<(), DbError> {
+        if meta.function_oid == EVENT_TRIGGER_NOOP_FUNCTION_OID {
+            return Ok(());
+        }
+        let Some(function_meta) = self.ddl.functions.get(&meta.function_oid).cloned() else {
+            return Err(DbError::new(
+                "42883",
+                format!("function with OID {} does not exist", meta.function_oid),
+            ));
+        };
+        let body = function_meta
+            .body
+            .as_deref()
+            .unwrap_or(&function_meta.entry.source);
+        if function_meta.language.eq_ignore_ascii_case("plpgsql") {
+            let mut function =
+                PlpgsqlFunction::compile(body, &[], oid::OID_EVENT_TRIGGER)
+                    .map_err(plpgsql_to_db)?
+                    .with_max_depth(MAX_PLPGSQL_CALL_DEPTH)
+                    .with_name(function_meta.entry.name.clone())
+                    .with_routine_oid(function_meta.entry.oid.value())
+                    .with_event_trigger_context(event, tag);
+            let mut spi = EngineSpi {
+                inner: self,
+                xid,
+                command_counter,
+                batch_size: batch_size.max(1),
+                access_method: access_method.to_owned(),
+                session_id,
+                user: user.to_owned(),
+                database: database.to_owned(),
+            };
+            function.call(&[], &mut spi).map_err(plpgsql_to_db)?;
+            Ok(())
+        } else if function_meta.language.eq_ignore_ascii_case("sql") {
+            let mut spi = EngineSpi {
+                inner: self,
+                xid,
+                command_counter,
+                batch_size: batch_size.max(1),
+                access_method: access_method.to_owned(),
+                session_id,
+                user: user.to_owned(),
+                database: database.to_owned(),
+            };
+            let plan = SpiPlan::new(body.to_owned(), Vec::new());
+            spi.execute(&plan, &[]).map_err(spi_to_db)?;
+            Ok(())
+        } else {
+            Err(DbError::feature_not_supported(&format!(
+                "event trigger functions in language \"{}\"",
+                function_meta.language
+            )))
+        }
+    }
+
     /// Handles `CREATE EVENT TRIGGER name ON event ...`.
     fn create_event_trigger(
         &mut self,
         create: &rusty_sql::ast::CreateEventTriggerStmt,
     ) -> Result<QueryResult, DbError> {
         let name = create.name.value.to_ascii_lowercase();
-        if self.event_triggers.contains(&name) {
+        if self
+            .ddl
+            .event_triggers
+            .values()
+            .any(|meta| meta.name == name)
+        {
             return Err(DbError::new(
                 "42710",
                 format!("event trigger \"{}\" already exists", create.name.value),
             ));
         }
-        self.event_triggers.insert(name);
+        let event = create.event.value.to_ascii_lowercase();
+        if !is_event_trigger_event(&event) {
+            return Err(DbError::new(
+                "42601",
+                format!("event \"{}\" is not recognized", create.event.value),
+            ));
+        }
+        if create.when_tags.iter().any(|tag| tag.is_empty()) {
+            return Err(DbError::new(
+                "42601",
+                "event trigger WHEN TAG list contains an empty command tag",
+            ));
+        }
+        let function_name = create
+            .function
+            .parts
+            .last()
+            .map(|part| part.value.as_str())
+            .unwrap_or("");
+        let function_oid = match self.function_oid_by_name(&create.function) {
+            Some(oid) => oid,
+            None if is_pg_catalog_noop(&create.function) => EVENT_TRIGGER_NOOP_FUNCTION_OID,
+            None => {
+                return Err(DbError::new(
+                    "42704",
+                    format!("function {function_name}() does not exist"),
+                ));
+            }
+        };
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        self.ddl.event_triggers.insert(
+            oid.value(),
+            EventTriggerMeta {
+                oid: oid.value(),
+                name,
+                event,
+                when_tags: create.when_tags.clone(),
+                function_oid,
+                enabled: true,
+            },
+        );
+        self.persist_ddl()?;
         Ok(QueryResult::command("CREATE EVENT TRIGGER"))
     }
 
-    /// Handles `ALTER EVENT TRIGGER ...` (tag-only parity).
+    /// Handles `ALTER EVENT TRIGGER ...`.
     fn alter_event_trigger(
         &mut self,
         alter: &rusty_sql::ast::AlterEventTriggerStmt,
     ) -> Result<QueryResult, DbError> {
         let name = alter.name.value.to_ascii_lowercase();
-        if !self.event_triggers.contains(&name) {
+        let Some(oid) = self
+            .ddl
+            .event_triggers
+            .values()
+            .find(|meta| meta.name == name)
+            .map(|meta| meta.oid)
+        else {
             return Err(DbError::new(
                 "42704",
                 format!("event trigger \"{}\" does not exist", alter.name.value),
             ));
-        }
-        if let rusty_sql::ast::AlterEventTriggerAction::RenameTo(new_name) = &alter.action {
-            let new_key = new_name.value.to_ascii_lowercase();
-            if new_key != name && self.event_triggers.contains(&new_key) {
-                return Err(DbError::new(
-                    "42710",
-                    format!("event trigger \"{}\" already exists", new_name.value),
-                ));
+        };
+        match &alter.action {
+            rusty_sql::ast::AlterEventTriggerAction::RenameTo(new_name) => {
+                let new_key = new_name.value.to_ascii_lowercase();
+                if new_key != name
+                    && self
+                        .ddl
+                        .event_triggers
+                        .values()
+                        .any(|meta| meta.name == new_key)
+                {
+                    return Err(DbError::new(
+                        "42710",
+                        format!("event trigger \"{}\" already exists", new_name.value),
+                    ));
+                }
+                if let Some(meta) = self.ddl.event_triggers.get_mut(&oid) {
+                    meta.name = new_key;
+                }
             }
-            self.event_triggers.remove(&name);
-            self.event_triggers.insert(new_key);
+            rusty_sql::ast::AlterEventTriggerAction::Disable => {
+                if let Some(meta) = self.ddl.event_triggers.get_mut(&oid) {
+                    meta.enabled = false;
+                }
+            }
+            rusty_sql::ast::AlterEventTriggerAction::Enable
+            | rusty_sql::ast::AlterEventTriggerAction::EnableReplica
+            | rusty_sql::ast::AlterEventTriggerAction::EnableAlways => {
+                if let Some(meta) = self.ddl.event_triggers.get_mut(&oid) {
+                    meta.enabled = true;
+                }
+            }
+            rusty_sql::ast::AlterEventTriggerAction::OwnerTo(_) => {}
         }
+        self.persist_ddl()?;
         Ok(QueryResult::command("ALTER EVENT TRIGGER"))
     }
 
@@ -14620,13 +14893,32 @@ impl EngineInner {
                         .last()
                         .map(|part| part.value.to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !self.event_triggers.remove(&key) && !drop.if_exists {
-                        return Err(DbError::new(
-                            "42704",
-                            format!("event trigger \"{}\" does not exist", name.parts.last().map(|p| p.value.as_str()).unwrap_or_default()),
-                        ));
+                    let oid = self
+                        .ddl
+                        .event_triggers
+                        .values()
+                        .find(|meta| meta.name == key)
+                        .map(|meta| meta.oid);
+                    match oid {
+                        Some(oid) => {
+                            self.ddl.event_triggers.remove(&oid);
+                        }
+                        None if drop.if_exists => {}
+                        None => {
+                            return Err(DbError::new(
+                                "42704",
+                                format!(
+                                    "event trigger \"{}\" does not exist",
+                                    name.parts
+                                        .last()
+                                        .map(|p| p.value.as_str())
+                                        .unwrap_or_default()
+                                ),
+                            ));
+                        }
                     }
                 }
+                self.persist_ddl()?;
                 Ok(QueryResult::command("DROP EVENT TRIGGER"))
             }
             DropObjectType::Operator => {
@@ -25756,6 +26048,18 @@ fn db_to_spi(error: DbError) -> SpiError {
     converted
 }
 
+/// Converts an SPI error into a server error.
+fn spi_to_db(error: rusty_plpgsql::SpiError) -> DbError {
+    let mut converted = DbError::new(static_sqlstate(&error.sqlstate), error.message);
+    if let Some(detail) = error.detail {
+        converted = converted.with_detail(detail);
+    }
+    if let Some(hint) = error.hint {
+        converted = converted.with_hint(hint);
+    }
+    converted
+}
+
 /// Converts a PL/pgSQL error into a server error.
 fn plpgsql_to_db(error: rusty_plpgsql::PlpgsqlError) -> DbError {
     let mut converted = DbError::new(static_sqlstate(&error.sqlstate), error.message);
@@ -26126,6 +26430,181 @@ fn sql_tokens(text: &str) -> Vec<String> {
         }
     }
     tokens
+}
+
+/// Event trigger OID placeholder for the built-in `pg_catalog.noop()`
+/// function used by the utility command surface tests.
+const EVENT_TRIGGER_NOOP_FUNCTION_OID: u32 = u32::MAX;
+
+/// Returns whether `name` is `pg_catalog.noop`.
+fn is_pg_catalog_noop(name: &ObjectName) -> bool {
+    name.parts.len() == 2
+        && name.parts[0].value.eq_ignore_ascii_case("pg_catalog")
+        && name.parts[1].value.eq_ignore_ascii_case("noop")
+}
+
+/// Returns whether `event` is one of the event trigger event names.
+fn is_event_trigger_event(event: &str) -> bool {
+    matches!(
+        event,
+        "ddl_command_start" | "ddl_command_end" | "sql_drop" | "table_rewrite"
+    )
+}
+
+/// Returns the command tag used to match `WHEN TAG IN (...)` for `statement`,
+/// or `None` when the statement is not a DDL command that fires event triggers.
+fn event_trigger_command_tag(statement: &Statement) -> Option<String> {
+    use rusty_sql::ast::TextSearchKind;
+    let tag = match statement {
+        Statement::CreateTable(_) => "CREATE TABLE".to_owned(),
+        Statement::CreateTableAs(_) => "CREATE TABLE AS".to_owned(),
+        Statement::CreateMaterializedView(_) => "CREATE MATERIALIZED VIEW".to_owned(),
+        Statement::RefreshMaterializedView(_) => "REFRESH MATERIALIZED VIEW".to_owned(),
+        Statement::CreateIndex(_) => "CREATE INDEX".to_owned(),
+        Statement::Drop(drop) => {
+            if drop.object_type == DropObjectType::EventTrigger {
+                return None;
+            }
+            drop_command_tag(drop.object_type).to_owned()
+        }
+        Statement::AlterTable(alter) => {
+            let kind = alter.object_kind.to_ascii_uppercase();
+            if kind.is_empty() {
+                "ALTER TABLE".to_owned()
+            } else {
+                format!("ALTER {kind}")
+            }
+        }
+        Statement::Truncate(_) => "TRUNCATE TABLE".to_owned(),
+        Statement::Comment(_) => "COMMENT".to_owned(),
+        Statement::Grant(grant) => {
+            if grant.revoke {
+                "REVOKE".to_owned()
+            } else {
+                "GRANT".to_owned()
+            }
+        }
+        Statement::CreateView(_) => "CREATE VIEW".to_owned(),
+        Statement::CreateSchema(_) => "CREATE SCHEMA".to_owned(),
+        Statement::AlterSchema(_) => "ALTER SCHEMA".to_owned(),
+        Statement::CreateSequence(_) => "CREATE SEQUENCE".to_owned(),
+        Statement::AlterSequence(_) => "ALTER SEQUENCE".to_owned(),
+        Statement::CreateType(_) => "CREATE TYPE".to_owned(),
+        Statement::AlterType(_) => "ALTER TYPE".to_owned(),
+        Statement::CreateDomain(_) => "CREATE DOMAIN".to_owned(),
+        Statement::AlterDomain(_) => "ALTER DOMAIN".to_owned(),
+        Statement::CreateFunction(create) => {
+            if create.is_procedure {
+                "CREATE PROCEDURE".to_owned()
+            } else {
+                "CREATE FUNCTION".to_owned()
+            }
+        }
+        Statement::CreateTrigger(_) => "CREATE TRIGGER".to_owned(),
+        Statement::CreatePolicy(_) => "CREATE POLICY".to_owned(),
+        Statement::AlterPolicy(_) => "ALTER POLICY".to_owned(),
+        Statement::CreateLanguage(_) => "CREATE LANGUAGE".to_owned(),
+        Statement::CreateTablespace(_) => "CREATE TABLESPACE".to_owned(),
+        Statement::AlterTablespace(_) => "ALTER TABLESPACE".to_owned(),
+        Statement::CreateCast(_) => "CREATE CAST".to_owned(),
+        Statement::CreateTransform(_) => "CREATE TRANSFORM".to_owned(),
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE".to_owned(),
+        Statement::CreateOperator(_) => "CREATE OPERATOR".to_owned(),
+        Statement::CreateOperatorClass(_) => "CREATE OPERATOR CLASS".to_owned(),
+        Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY".to_owned(),
+        Statement::CreateConversion(_) => "CREATE CONVERSION".to_owned(),
+        Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD".to_owned(),
+        Statement::CreateExtension(_) => "CREATE EXTENSION".to_owned(),
+        Statement::AlterExtension(_) => "ALTER EXTENSION".to_owned(),
+        Statement::CreateTextSearch(stmt) => match stmt.kind {
+            TextSearchKind::Configuration => "CREATE TEXT SEARCH CONFIGURATION",
+            TextSearchKind::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
+            TextSearchKind::Parser => "CREATE TEXT SEARCH PARSER",
+            TextSearchKind::Template => "CREATE TEXT SEARCH TEMPLATE",
+        }
+        .to_owned(),
+        Statement::AlterTextSearch(stmt) => match stmt.kind {
+            TextSearchKind::Configuration => "ALTER TEXT SEARCH CONFIGURATION",
+            TextSearchKind::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
+            TextSearchKind::Parser => "ALTER TEXT SEARCH PARSER",
+            TextSearchKind::Template => "ALTER TEXT SEARCH TEMPLATE",
+        }
+        .to_owned(),
+        Statement::CreateStatistics(_) => "CREATE STATISTICS".to_owned(),
+        Statement::AlterStatistics(_) => "ALTER STATISTICS".to_owned(),
+        Statement::CreateCollation(_) => "CREATE COLLATION".to_owned(),
+        Statement::AlterCollation(_) => "ALTER COLLATION".to_owned(),
+        Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER".to_owned(),
+        Statement::CreateServer(_) => "CREATE SERVER".to_owned(),
+        Statement::AlterServer(_) => "ALTER SERVER".to_owned(),
+        Statement::CreateUserMapping(_) => "CREATE USER MAPPING".to_owned(),
+        Statement::AlterUserMapping(_) => "ALTER USER MAPPING".to_owned(),
+        Statement::CreateForeignTable(_) => "CREATE FOREIGN TABLE".to_owned(),
+        Statement::ImportForeignSchema(_) => "IMPORT FOREIGN SCHEMA".to_owned(),
+        Statement::CreateDatabase(_) => "CREATE DATABASE".to_owned(),
+        Statement::AlterDatabase(_) => "ALTER DATABASE".to_owned(),
+        Statement::CreateRole(_) => "CREATE ROLE".to_owned(),
+        Statement::AlterRole(_) => "ALTER ROLE".to_owned(),
+        Statement::CreatePublication(_) => "CREATE PUBLICATION".to_owned(),
+        Statement::AlterPublication(_) => "ALTER PUBLICATION".to_owned(),
+        Statement::CreateSubscription(_) => "CREATE SUBSCRIPTION".to_owned(),
+        Statement::AlterSubscription(_) => "ALTER SUBSCRIPTION".to_owned(),
+        Statement::AlterSystem(_) => "ALTER SYSTEM".to_owned(),
+        Statement::SecurityLabel(_) => "SECURITY LABEL".to_owned(),
+        Statement::Utility(utility)
+            if matches!(utility.kind.as_str(), "DROP OWNED" | "REASSIGN OWNED") =>
+        {
+            utility.kind.clone()
+        }
+        Statement::CreateEventTrigger(_) | Statement::AlterEventTrigger(_) => return None,
+        _ => return None,
+    };
+    Some(tag)
+}
+
+/// Returns the command tag of a `DROP` statement.
+fn drop_command_tag(object_type: DropObjectType) -> &'static str {
+    match object_type {
+        DropObjectType::Table => "DROP TABLE",
+        DropObjectType::Index => "DROP INDEX",
+        DropObjectType::View => "DROP VIEW",
+        DropObjectType::MaterializedView => "DROP MATERIALIZED VIEW",
+        DropObjectType::Sequence => "DROP SEQUENCE",
+        DropObjectType::Schema => "DROP SCHEMA",
+        DropObjectType::Database => "DROP DATABASE",
+        DropObjectType::Type => "DROP TYPE",
+        DropObjectType::Function => "DROP FUNCTION",
+        DropObjectType::Publication => "DROP PUBLICATION",
+        DropObjectType::Subscription => "DROP SUBSCRIPTION",
+        DropObjectType::Aggregate => "DROP AGGREGATE",
+        DropObjectType::Statistics => "DROP STATISTICS",
+        DropObjectType::Policy => "DROP POLICY",
+        DropObjectType::Role => "DROP ROLE",
+        DropObjectType::Domain => "DROP DOMAIN",
+        DropObjectType::Cast => "DROP CAST",
+        DropObjectType::Operator => "DROP OPERATOR",
+        DropObjectType::OperatorClass => "DROP OPERATOR CLASS",
+        DropObjectType::OperatorFamily => "DROP OPERATOR FAMILY",
+        DropObjectType::Extension => "DROP EXTENSION",
+        DropObjectType::Server => "DROP SERVER",
+        DropObjectType::UserMapping => "DROP USER MAPPING",
+        DropObjectType::ForeignTable => "DROP FOREIGN TABLE",
+        DropObjectType::AccessMethod => "DROP ACCESS METHOD",
+        DropObjectType::Tablespace => "DROP TABLESPACE",
+        DropObjectType::Trigger => "DROP TRIGGER",
+        DropObjectType::Collation => "DROP COLLATION",
+        DropObjectType::Conversion => "DROP CONVERSION",
+        DropObjectType::Language => "DROP LANGUAGE",
+        DropObjectType::Transform => "DROP TRANSFORM",
+        DropObjectType::EventTrigger => "DROP EVENT TRIGGER",
+        DropObjectType::Rule => "DROP RULE",
+        DropObjectType::TextSearchParser => "DROP TEXT SEARCH PARSER",
+        DropObjectType::TextSearchDictionary => "DROP TEXT SEARCH DICTIONARY",
+        DropObjectType::TextSearchTemplate => "DROP TEXT SEARCH TEMPLATE",
+        DropObjectType::TextSearchConfiguration => "DROP TEXT SEARCH CONFIGURATION",
+        DropObjectType::ForeignDataWrapper => "DROP FOREIGN DATA WRAPPER",
+        DropObjectType::Procedure => "DROP PROCEDURE",
+    }
 }
 
 fn statement_name(statement: &Statement) -> &'static str {
