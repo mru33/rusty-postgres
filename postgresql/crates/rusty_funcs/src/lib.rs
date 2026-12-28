@@ -139,6 +139,8 @@ mod sequence;
 mod session;
 mod sha2;
 mod size;
+mod stat_funcs;
+pub mod stats;
 mod text;
 mod textsearch;
 mod typeinfo;
@@ -159,3 +161,7 @@ pub use hooks::{
 };
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
+pub use stats::{
+    DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,
+    stats_snapshot,
+};
