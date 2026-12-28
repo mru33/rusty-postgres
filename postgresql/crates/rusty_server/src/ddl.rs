@@ -11,8 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use rusty_catalog::{
-    ColumnStatistics, ForeignKeyAction, FunctionEntry, FunctionKind, RelationStatistics,
-    RoleEntry, Volatility,
+    AuthMemberEntry, ColumnStatistics, ForeignKeyAction, FunctionEntry, FunctionKind,
+    RelationStatistics, RoleEntry, Volatility,
 };
 
 use crate::error::{DbError, sqlstate};
@@ -377,6 +377,8 @@ pub(crate) struct DdlState {
     pub databases: BTreeMap<u32, DatabaseMeta>,
     /// Roles created through DDL.
     pub roles: BTreeMap<u32, RoleMeta>,
+    /// Role memberships granted through DDL.
+    pub auth_members: BTreeMap<u32, AuthMemberEntry>,
     /// Tablespaces created through DDL.
     pub tablespaces: BTreeMap<u32, TablespaceMeta>,
     /// Triggers.
@@ -838,6 +840,27 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 };
                 state.roles.insert(oid, RoleMeta { entry, valid_until });
             }
+            b'm' => {
+                let oid = reader.u32()?;
+                let role = reader.u32()?;
+                let member = reader.u32()?;
+                let grantor = reader.u32()?;
+                let admin_option = reader.bool()?;
+                let inherit_option = reader.bool()?;
+                let set_option = reader.bool()?;
+                state.auth_members.insert(
+                    oid,
+                    AuthMemberEntry {
+                        oid: rusty_catalog::Oid::new(oid),
+                        role: rusty_catalog::Oid::new(role),
+                        member: rusty_catalog::Oid::new(member),
+                        grantor: rusty_catalog::Oid::new(grantor),
+                        admin_option,
+                        inherit_option,
+                        set_option,
+                    },
+                );
+            }
             b'B' => {
                 let oid = reader.u32()?;
                 state.tablespaces.insert(
@@ -1199,6 +1222,16 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_i32(&mut body, entry.entry.connection_limit);
         put_opt_str(&mut body, entry.entry.password.as_deref());
         put_opt_str(&mut body, entry.valid_until.as_deref());
+    }
+    for entry in state.auth_members.values() {
+        put_u8(&mut body, b'm');
+        put_u32(&mut body, entry.oid.value());
+        put_u32(&mut body, entry.role.value());
+        put_u32(&mut body, entry.member.value());
+        put_u32(&mut body, entry.grantor.value());
+        put_bool(&mut body, entry.admin_option);
+        put_bool(&mut body, entry.inherit_option);
+        put_bool(&mut body, entry.set_option);
     }
     for entry in state.tablespaces.values() {
         put_u8(&mut body, b'B');
