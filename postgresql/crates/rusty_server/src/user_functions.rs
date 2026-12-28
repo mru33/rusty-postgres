@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 
 use rusty_catalog::{Catalog, FunctionEntry, ObjectAddress, PG_PROC_RELATION, Privilege};
 use rusty_sql::ast::{
-    Alias, ColumnRef, Expr, ExprKind, FromItem, FromRelation, FunctionArg, FunctionCall,
-    GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, Literal, MergeAction,
-    ObjectName, SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
-    WithClause, WindowRef, WindowSpec,
+    Alias, BinaryOp, CaseExpr, ColumnRef, Expr, ExprKind, FromItem, FromRelation, FunctionArg,
+    FunctionCall, GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, Literal,
+    MergeAction, ObjectName, SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement,
+    TypeName, WhenClause, WithClause, WindowRef, WindowSpec,
 };
 use rusty_sql::Span;
 use rusty_types::Datum;
@@ -795,6 +795,9 @@ impl Expander<'_, '_> {
                 meta.language
             )));
         }
+        if meta.entry.strict && !call.args.is_empty() && self.strict_srf_arguments_are_null(call)? {
+            return self.plpgsql_srf_select(meta, &[]);
+        }
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let mut select = parse_sql_function_body(body)?;
         rewrite_current_user(&mut select, &self.effective_user);
@@ -814,7 +817,46 @@ impl Expander<'_, '_> {
         } else {
             apply_srf_column_names(&mut select, &[meta.entry.name.clone()], false)?;
         }
+        if meta.entry.strict
+            && let Some(condition) = strict_not_null_condition(&args, call.span)
+        {
+            apply_strict_filter(&mut select, &condition)?;
+        }
         Ok(select)
+    }
+
+    /// Returns whether a STRICT set-returning function call has a constant
+    /// argument that evaluates to SQL NULL, in which case the body must not
+    /// run and the function produces zero rows.
+    fn strict_srf_arguments_are_null(&self, call: &FunctionCall) -> Result<bool, DbError> {
+        let param_count = self
+            .options
+            .as_ref()
+            .map_or(0, |options| options.params.len());
+        let state = self.options.as_ref().map(|options| {
+            let mut state = SessionState::new(
+                GucMap::with_defaults(),
+                options.user.clone(),
+                options.database.clone(),
+                options.backend_pid,
+                0,
+            );
+            state.params = options.params.clone();
+            state
+        });
+        for argument in &call.args {
+            let expr = argument.expr();
+            if is_syntactic_null(expr) {
+                return Ok(true);
+            }
+            if let Some(state) = &state
+                && is_constant_argument(expr, param_count)
+                && crate::exec::eval_expr(state, expr)?.datum.is_null()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Runs a PL/pgSQL set-returning function with constant arguments and
@@ -843,6 +885,9 @@ impl Expander<'_, '_> {
                     options.backend_pid,
                     "PL/pgSQL set-returning functions with non-constant arguments are not supported",
                 )?;
+                if meta.entry.strict && args.iter().any(Datum::is_null) {
+                    return self.plpgsql_srf_select(meta, &[]);
+                }
                 runner.call_set_function(meta, &args, &effective_user)?
             }
         };
@@ -1014,6 +1059,28 @@ impl Expander<'_, '_> {
         }
     }
 
+    /// Returns whether `expr` is known to be SQL NULL without executing the
+    /// query: a NULL literal, a cast or parentheses around one, or a bound
+    /// parameter whose value is NULL.
+    fn is_known_null_argument(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Null) => true,
+            ExprKind::Cast { expr: inner, .. } | ExprKind::Nested(inner) => {
+                self.is_known_null_argument(inner)
+            }
+            ExprKind::Parameter(index) => {
+                let position = usize::try_from(*index)
+                    .ok()
+                    .and_then(|value| value.checked_sub(1));
+                self.options
+                    .as_ref()
+                    .and_then(|options| position.and_then(|pos| options.params.get(pos)))
+                    .is_some_and(Datum::is_null)
+            }
+            _ => false,
+        }
+    }
+
     fn expand_call(
         &mut self,
         call: &FunctionCall,
@@ -1038,6 +1105,17 @@ impl Expander<'_, '_> {
             .iter()
             .map(|argument| argument.expr().clone())
             .collect();
+        if meta.entry.strict
+            && args
+                .iter()
+                .any(|argument| self.is_known_null_argument(argument))
+        {
+            return Ok(cast_result(
+                ExprKind::Literal(Literal::Null),
+                call.span,
+                meta,
+            ));
+        }
         substitute_parameters(&mut select, meta, &args)?;
         crate::engine::check_table_privileges_for_user(
             self.catalog,
@@ -1053,6 +1131,11 @@ impl Expander<'_, '_> {
                 Ok(ExprKind::Subquery(Box::new(select)))
             }
         })?;
+        let kind = if meta.entry.strict && !args.is_empty() {
+            strict_case(&args, kind, call.span, meta)
+        } else {
+            kind
+        };
         Ok(cast_result(kind, call.span, meta))
     }
 
@@ -1078,6 +1161,10 @@ impl Expander<'_, '_> {
                     options.backend_pid,
                     "PL/pgSQL functions with non-constant arguments are not supported",
                 )?;
+                if meta.entry.strict && args.iter().any(Datum::is_null) {
+                    let kind = ExprKind::Literal(Literal::Null);
+                    return Ok(cast_result(kind, call.span, meta));
+                }
                 let effective_user = effective_user(self.catalog, &self.effective_user, meta);
                 let value = runner.call_function(meta, &args, &effective_user)?;
                 let kind = datum_expr(&value).kind;
@@ -1209,6 +1296,127 @@ fn cast_result(kind: ExprKind, span: Span, meta: &FunctionMeta) -> ExprKind {
             array_dims: Vec::new(),
             span,
         },
+    }
+}
+
+/// Returns whether `expr` is a `NULL` literal, possibly wrapped in casts or
+/// parentheses.
+fn is_syntactic_null(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Null) => true,
+        ExprKind::Cast { expr: inner, .. } | ExprKind::Nested(inner) => is_syntactic_null(inner),
+        _ => false,
+    }
+}
+
+/// Builds a condition that is true when any of `args` is SQL NULL.
+fn any_argument_is_null(args: &[Expr], span: Span) -> Option<Expr> {
+    let mut condition: Option<Expr> = None;
+    for arg in args {
+        let is_null = Expr {
+            kind: ExprKind::IsNull {
+                expr: Box::new(arg.clone()),
+                negated: false,
+            },
+            span,
+        };
+        condition = Some(match condition {
+            None => is_null,
+            Some(existing) => Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Or,
+                    left: Box::new(existing),
+                    right: Box::new(is_null),
+                },
+                span,
+            },
+        });
+    }
+    condition
+}
+
+/// Builds a condition that is true when all of `args` are non-NULL.
+fn strict_not_null_condition(args: &[Expr], span: Span) -> Option<Expr> {
+    let mut condition: Option<Expr> = None;
+    for arg in args {
+        let not_null = Expr {
+            kind: ExprKind::IsNull {
+                expr: Box::new(arg.clone()),
+                negated: true,
+            },
+            span,
+        };
+        condition = Some(match condition {
+            None => not_null,
+            Some(existing) => Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(existing),
+                    right: Box::new(not_null),
+                },
+                span,
+            },
+        });
+    }
+    condition
+}
+
+/// Wraps `body` in `CASE WHEN any argument IS NULL THEN NULL ELSE body END`,
+/// so a STRICT SQL function does not evaluate its body for NULL arguments.
+fn strict_case(args: &[Expr], body: ExprKind, span: Span, meta: &FunctionMeta) -> ExprKind {
+    let Some(condition) = any_argument_is_null(args, span) else {
+        return body;
+    };
+    let null_result = Expr {
+        kind: cast_result(ExprKind::Literal(Literal::Null), span, meta),
+        span,
+    };
+    ExprKind::Case(CaseExpr {
+        operand: None,
+        whens: vec![WhenClause {
+            condition,
+            result: null_result,
+            span,
+        }],
+        else_result: Some(Box::new(Expr { kind: body, span })),
+    })
+}
+
+/// Adds `condition` to the WHERE clause of every simple branch of `select`.
+fn apply_strict_filter(select: &mut SelectStmt, condition: &Expr) -> Result<(), DbError> {
+    let span = select.span;
+    apply_strict_filter_to_body(&mut select.body, condition, span)
+}
+
+fn apply_strict_filter_to_body(
+    body: &mut SelectBody,
+    condition: &Expr,
+    span: Span,
+) -> Result<(), DbError> {
+    match body {
+        SelectBody::Simple(simple) => {
+            let selection = match simple.selection.take() {
+                None => condition.clone(),
+                Some(existing) => Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(existing),
+                        right: Box::new(condition.clone()),
+                    },
+                    span,
+                },
+            };
+            simple.selection = Some(selection);
+            Ok(())
+        }
+        SelectBody::SetOp(operation) => {
+            apply_strict_filter_to_body(&mut operation.left, condition, span)?;
+            apply_strict_filter_to_body(&mut operation.right, condition, span)
+        }
+        SelectBody::Nested(select) => {
+            apply_strict_filter_to_body(&mut select.body, condition, span)
+        }
+        SelectBody::Values { .. } => Ok(()),
     }
 }
 

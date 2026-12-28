@@ -17426,7 +17426,7 @@ impl EngineInner {
                 "IMMUTABLE" => volatility = Volatility::Immutable,
                 "STABLE" => volatility = Volatility::Stable,
                 "VOLATILE" => volatility = Volatility::Volatile,
-                "STRICT" => strict = true,
+                "STRICT" | "RETURNS NULL ON NULL INPUT" => strict = true,
                 "SECURITY" => {
                     security_definer = option
                         .value
