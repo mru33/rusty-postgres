@@ -2429,6 +2429,7 @@ struct HeapStore {
     check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
     domain_constraints: BTreeMap<u32, Vec<DomainConstraint>>,
     generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
+    virtual_generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
     relation_runtime: BTreeMap<u32, RelationRuntime>,
     rls: BTreeMap<u32, RlsRelation>,
     view_checks: Vec<view_dml::ViewCheck>,
@@ -2621,6 +2622,12 @@ impl HeapStore {
                 rows
             }
         };
+        let mut rows = rows;
+        if self.virtual_generated_columns.contains_key(&oid.value()) {
+            for (row, _) in &mut rows {
+                self.compute_virtual_generated_columns(oid, row)?;
+            }
+        }
         let rows = self.filter_rls_rows(oid, rows, command)?;
         self.lock_scanned_rows(oid, rows)
     }
@@ -3216,6 +3223,37 @@ impl HeapStore {
         evaluate_generated_columns(defs, names, row)
     }
 
+    fn compute_virtual_generated_columns(
+        &self,
+        oid: Oid,
+        row: &mut [Datum],
+    ) -> Result<(), DbError> {
+        let Some(defs) = self.virtual_generated_columns.get(&oid.value()) else {
+            return Ok(());
+        };
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .relation_runtime
+            .get(&oid.value())
+            .map(|runtime| runtime.names.as_slice())
+            .unwrap_or(&[]);
+        evaluate_generated_columns(defs, names, row)
+    }
+
+    /// Clears the virtual generated column slots of a row before it is stored.
+    fn clear_virtual_generated_columns(&self, oid: Oid, row: &mut [Datum]) {
+        let Some(defs) = self.virtual_generated_columns.get(&oid.value()) else {
+            return;
+        };
+        for def in defs {
+            if let Some(slot) = row.get_mut(def.position) {
+                *slot = Datum::Null;
+            }
+        }
+    }
+
     fn apply_insert_row(
         &mut self,
         oid: Oid,
@@ -3224,11 +3262,14 @@ impl HeapStore {
     ) -> Result<Vec<Datum>, DbError> {
         let mut row = row.to_vec();
         self.compute_generated_columns(oid, &mut row)?;
+        self.compute_virtual_generated_columns(oid, &mut row)?;
         self.check_rls_with_check(oid, &row, RlsCommand::Insert)?;
         self.check_row_constraints(oid, &row)?;
         self.check_unique(oid, &row, None)?;
         self.check_row_foreign_keys(oid, &row)?;
-        self.storage_insert(oid, method, &row)?;
+        let mut stored = row.clone();
+        self.clear_virtual_generated_columns(oid, &mut stored);
+        self.storage_insert(oid, method, &stored)?;
         Ok(row)
     }
 
@@ -3240,6 +3281,9 @@ impl HeapStore {
         old: &[Datum],
         new: Vec<Datum>,
     ) -> Result<Vec<Datum>, DbError> {
+        let mut old_row = old.to_vec();
+        self.clear_virtual_generated_columns(oid, &mut old_row);
+        let old = old_row.as_slice();
         let row_key = match raw_tid {
             Some(raw) => raw,
             None => match method {
@@ -3259,13 +3303,16 @@ impl HeapStore {
         )?;
         let mut new = new;
         self.compute_generated_columns(oid, &mut new)?;
+        self.compute_virtual_generated_columns(oid, &mut new)?;
         self.check_rls_with_check(oid, &new, RlsCommand::Update)?;
         self.check_row_constraints(oid, &new)?;
         self.check_unique(oid, &new, raw_tid)?;
         self.check_row_foreign_keys(oid, &new)?;
-        self.check_parent_update_restrict(oid, old, &new)?;
-        self.storage_update_at(oid, method, raw_tid, old, &new)?;
-        self.run_parent_update_actions(oid, old, &new)?;
+        let mut stored_new = new.clone();
+        self.clear_virtual_generated_columns(oid, &mut stored_new);
+        self.check_parent_update_restrict(oid, old, &stored_new)?;
+        self.storage_update_at(oid, method, raw_tid, old, &stored_new)?;
+        self.run_parent_update_actions(oid, old, &stored_new)?;
         Ok(new)
     }
 
@@ -3276,6 +3323,9 @@ impl HeapStore {
         raw_tid: Option<u64>,
         row: &[Datum],
     ) -> Result<(), DbError> {
+        let mut old_row = row.to_vec();
+        self.clear_virtual_generated_columns(oid, &mut old_row);
+        let row = old_row.as_slice();
         let row_key = match raw_tid {
             Some(raw) => raw,
             None => match method {
@@ -3312,6 +3362,9 @@ impl HeapStore {
         new: Vec<Datum>,
     ) -> Result<Vec<Datum>, DbError> {
         let oid = self.sink_oid;
+        let mut old_row = old.to_vec();
+        self.clear_virtual_generated_columns(oid, &mut old_row);
+        let old = old_row.as_slice();
         let raw_tid = match method {
             AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, old, true)?),
             AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, old, true)?),
@@ -3323,6 +3376,9 @@ impl HeapStore {
 
     fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
         let oid = self.sink_oid;
+        let mut old_row = row.to_vec();
+        self.clear_virtual_generated_columns(oid, &mut old_row);
+        let row = old_row.as_slice();
         let raw_tid = match method {
             AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, row, true)?),
             AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, row, true)?),
@@ -6378,10 +6434,10 @@ impl EngineInner {
         relation.options = method.catalog_options();
         let mut attributes: Vec<Attribute> = Vec::new();
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
-        let mut generated_requests: Vec<(i16, String, Expr)> = Vec::new();
+        let mut generated_requests: Vec<(i16, String, Expr, bool)> = Vec::new();
         let mut identity_requests: Vec<(i16, String, bool)> = Vec::new();
         let mut serial_requests: Vec<(i16, String)> = Vec::new();
-        let mut like_generated: Vec<(i16, String)> = Vec::new();
+        let mut like_generated: Vec<(i16, String, bool)> = Vec::new();
         let mut like_index_requests: Vec<(String, bool, bool, Vec<String>)> = Vec::new();
         let mut unique_requests: Vec<(String, Vec<rusty_sql::ast::Ident>, bool)> = Vec::new();
         let mut check_requests: Vec<(Option<String>, String, String, Vec<i16>)> = Vec::new();
@@ -6503,13 +6559,15 @@ impl EngineInner {
                     {
                         declared_types.push((attnum, declared));
                     }
-                    if options.generated
-                        && let Some(expression) = self
-                            .ddl
-                            .generated_columns
-                            .get(&(source.oid.value(), source_attribute.attnum))
-                    {
-                        like_generated.push((attnum, expression.clone()));
+                    if options.generated {
+                        let key = (source.oid.value(), source_attribute.attnum);
+                        if let Some(expression) = self.ddl.generated_columns.get(&key) {
+                            like_generated.push((attnum, expression.clone(), false));
+                        } else if let Some(expression) =
+                            self.ddl.virtual_generated_columns.get(&key)
+                        {
+                            like_generated.push((attnum, expression.clone(), true));
+                        }
                     }
                     copied_columns.push((source_attribute.attnum, attnum));
                     attributes.push(copy);
@@ -6673,16 +6731,11 @@ impl EngineInner {
                         | ColumnConstraintKind::Default(_)
                         | ColumnConstraintKind::Collate(_) => {}
                         ColumnConstraintKind::Generated { expr, stored } => {
-                            if !*stored {
-                                return Err(DbError::new(
-                                    sqlstate::FEATURE_NOT_SUPPORTED,
-                                    "generated columns with VIRTUAL are not supported",
-                                ));
-                            }
                             generated_requests.push((
                                 attnum,
                                 column.name.value.clone(),
                                 expr.clone(),
+                                *stored,
                             ));
                         }
                         ColumnConstraintKind::Identity { always } => {
@@ -6706,9 +6759,9 @@ impl EngineInner {
                 .collect();
             let generated_attnums: BTreeSet<i16> = generated_requests
                 .iter()
-                .map(|(attnum, _, _)| *attnum)
+                .map(|(attnum, _, _, _)| *attnum)
                 .collect();
-            for (attnum, column_name, expression) in &generated_requests {
+            for (attnum, column_name, expression, _) in &generated_requests {
                 validate_generated_expression(
                     expression,
                     *attnum,
@@ -6923,16 +6976,26 @@ impl EngineInner {
                     .insert((oid.value(), attribute.attnum), default.clone());
             }
         }
-        for (attnum, _, expression) in &generated_requests {
-            self.ddl.generated_columns.insert(
-                (oid.value(), *attnum),
-                rusty_sql::deparse_expr(expression),
-            );
+        for (attnum, _, expression, stored) in &generated_requests {
+            let key = (oid.value(), *attnum);
+            let expression = rusty_sql::deparse_expr(expression);
+            if *stored {
+                self.ddl.generated_columns.insert(key, expression);
+            } else {
+                self.ddl.virtual_generated_columns.insert(key, expression);
+            }
         }
-        for (attnum, expression) in &like_generated {
-            self.ddl
-                .generated_columns
-                .insert((oid.value(), *attnum), expression.clone());
+        for (attnum, expression, virtual_column) in &like_generated {
+            let key = (oid.value(), *attnum);
+            if *virtual_column {
+                self.ddl
+                    .virtual_generated_columns
+                    .insert(key, expression.clone());
+            } else {
+                self.ddl
+                    .generated_columns
+                    .insert(key, expression.clone());
+            }
         }
         for (explicit, base_name, expression, columns) in check_requests {
             let constraint_name = match explicit {
@@ -7316,14 +7379,7 @@ impl EngineInner {
                 | ColumnConstraintKind::References(_) => {}
                 ColumnConstraintKind::Collate(collation) => validate_collation_name(collation)?,
                 ColumnConstraintKind::Identity { .. } => attribute.not_null = true,
-                ColumnConstraintKind::Generated { stored, .. } => {
-                    if !*stored {
-                        return Err(DbError::new(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "generated columns with VIRTUAL are not supported",
-                        ));
-                    }
-                }
+                ColumnConstraintKind::Generated { .. } => {}
             }
         }
         if let Some(meta) = self.ddl.types.get(&declared_oid)
@@ -7431,6 +7487,18 @@ impl EngineInner {
         generated
     }
 
+    /// Collects the virtual generated column definitions of every relation.
+    fn collect_virtual_generated_columns(&self) -> BTreeMap<u32, Vec<GeneratedColumnDef>> {
+        let mut generated = BTreeMap::new();
+        for relation in self.catalog.relations() {
+            let defs = self.virtual_generated_columns_of(relation);
+            if !defs.is_empty() {
+                generated.insert(relation.oid.value(), defs);
+            }
+        }
+        generated
+    }
+
     /// Builds the generated column definitions of one relation.
     fn generated_columns_of(&self, relation: &Relation) -> Vec<GeneratedColumnDef> {
         let mut defs = Vec::new();
@@ -7451,13 +7519,58 @@ impl EngineInner {
         defs
     }
 
-    /// Computes the generated columns of one row of a relation in place.
+    /// Builds the virtual generated column definitions of one relation.
+    fn virtual_generated_columns_of(&self, relation: &Relation) -> Vec<GeneratedColumnDef> {
+        let mut defs = Vec::new();
+        for (position, attribute) in relation.visible_attributes().enumerate() {
+            if let Some(expression) = self
+                .ddl
+                .virtual_generated_columns
+                .get(&(relation.oid.value(), attribute.attnum))
+            {
+                defs.push(GeneratedColumnDef {
+                    position,
+                    name: attribute.name.clone(),
+                    expression: expression.clone(),
+                    type_oid: attribute.type_oid.value(),
+                });
+            }
+        }
+        defs
+    }
+
+    /// Computes the stored generated columns of one row of a relation in
+    /// place and clears the slots of virtual generated columns before the row
+    /// is written to storage.
     fn compute_generated_columns_row(
         &self,
         relation: &Relation,
         row: &mut [Datum],
     ) -> Result<(), DbError> {
         let defs = self.generated_columns_of(relation);
+        if !defs.is_empty() {
+            let names: Vec<String> = relation
+                .visible_attributes()
+                .map(|attribute| attribute.name.clone())
+                .collect();
+            evaluate_generated_columns(&defs, &names, row)?;
+        }
+        for def in self.virtual_generated_columns_of(relation) {
+            if let Some(slot) = row.get_mut(def.position) {
+                *slot = Datum::Null;
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the virtual generated columns of one row of a relation in
+    /// place.
+    fn compute_virtual_generated_columns_row(
+        &self,
+        relation: &Relation,
+        row: &mut [Datum],
+    ) -> Result<(), DbError> {
+        let defs = self.virtual_generated_columns_of(relation);
         if defs.is_empty() {
             return Ok(());
         }
@@ -9860,8 +9973,7 @@ impl EngineInner {
             .copied()
             .filter(|attribute| {
                 self.ddl
-                    .generated_columns
-                    .contains_key(&(relation.oid.value(), attribute.attnum))
+                    .is_generated_column(relation.oid.value(), attribute.attnum)
             })
             .collect();
         if generated.is_empty() {
@@ -9947,8 +10059,7 @@ impl EngineInner {
             };
             let generated = self
                 .ddl
-                .generated_columns
-                .contains_key(&(relation.oid.value(), attribute.attnum));
+                .is_generated_column(relation.oid.value(), attribute.attnum);
             let always_identity = self
                 .ddl
                 .identity_columns
@@ -11794,17 +11905,11 @@ impl EngineInner {
                             ),
                         ));
                     }
-                    let mut generated_expression: Option<String> = None;
+                    let mut generated_expression: Option<(String, bool)> = None;
                     let mut identity_always: Option<bool> = None;
                     for constraint in &column.constraints {
                         match &constraint.kind {
                             ColumnConstraintKind::Generated { expr, stored } => {
-                                if !*stored {
-                                    return Err(DbError::new(
-                                        sqlstate::FEATURE_NOT_SUPPORTED,
-                                        "generated columns with VIRTUAL are not supported",
-                                    ));
-                                }
                                 let mut columns: Vec<(String, i16)> = relation
                                     .visible_attributes()
                                     .map(|attribute| {
@@ -11815,11 +11920,12 @@ impl EngineInner {
                                 let mut generated_attnums: BTreeSet<i16> = self
                                     .ddl
                                     .generated_columns
-                                    .iter()
-                                    .filter(|((relation_oid, _), _)| {
+                                    .keys()
+                                    .chain(self.ddl.virtual_generated_columns.keys())
+                                    .filter(|(relation_oid, _)| {
                                         *relation_oid == oid.value()
                                     })
-                                    .map(|((_, generated_attnum), _)| *generated_attnum)
+                                    .map(|(_, generated_attnum)| *generated_attnum)
                                     .collect();
                                 generated_attnums.insert(attnum);
                                 validate_generated_expression(
@@ -11830,7 +11936,7 @@ impl EngineInner {
                                     &generated_attnums,
                                 )?;
                                 generated_expression =
-                                    Some(rusty_sql::deparse_expr(expr));
+                                    Some((rusty_sql::deparse_expr(expr), *stored));
                             }
                             ColumnConstraintKind::Identity { always } => {
                                 let default = self.create_owned_column_sequence(
@@ -11928,10 +12034,15 @@ impl EngineInner {
                             .defaults
                             .insert((oid.value(), attnum), default.clone());
                     }
-                    if let Some(expression) = &generated_expression {
-                        self.ddl
-                            .generated_columns
-                            .insert((oid.value(), attnum), expression.clone());
+                    if let Some((expression, stored)) = &generated_expression {
+                        let key = (oid.value(), attnum);
+                        if *stored {
+                            self.ddl.generated_columns.insert(key, expression.clone());
+                        } else {
+                            self.ddl
+                                .virtual_generated_columns
+                                .insert(key, expression.clone());
+                        }
                     }
                     if let Some(always) = identity_always {
                         self.ddl
@@ -13279,7 +13390,7 @@ impl EngineInner {
                             ),
                         ));
                     }
-                    if self.ddl.generated_columns.contains_key(&key) {
+                    if self.ddl.is_generated_column(key.0, key.1) {
                         return Err(DbError::new(
                             "42809",
                             format!(
@@ -13451,7 +13562,7 @@ impl EngineInner {
                         .map_err(|_| DbError::undefined_column(&column.value))?
                         .clone();
                     let key = (oid.value(), attribute.attnum);
-                    if !self.ddl.generated_columns.contains_key(&key) {
+                    if !self.ddl.is_generated_column(key.0, key.1) {
                         return Err(DbError::new(
                             "42809",
                             format!(
@@ -13460,6 +13571,7 @@ impl EngineInner {
                             ),
                         ));
                     }
+                    let stored = self.ddl.generated_columns.contains_key(&key);
                     let columns: Vec<(String, i16)> = relation
                         .visible_attributes()
                         .map(|attribute| (attribute.name.clone(), attribute.attnum))
@@ -13467,9 +13579,10 @@ impl EngineInner {
                     let generated_attnums: BTreeSet<i16> = self
                         .ddl
                         .generated_columns
-                        .iter()
-                        .filter(|((relation_oid, _), _)| *relation_oid == oid.value())
-                        .map(|((_, generated_attnum), _)| *generated_attnum)
+                        .keys()
+                        .chain(self.ddl.virtual_generated_columns.keys())
+                        .filter(|(relation_oid, _)| *relation_oid == oid.value())
+                        .map(|(_, generated_attnum)| *generated_attnum)
                         .collect();
                     validate_generated_expression(
                         expr,
@@ -13478,19 +13591,21 @@ impl EngineInner {
                         &columns,
                         &generated_attnums,
                     )?;
-                    self.ddl.generated_columns.insert(
-                        key,
-                        rusty_sql::deparse_expr(expr),
-                    );
-                    self.rewrite_relation_storage(
-                        oid,
-                        &relation,
-                        &relation,
-                        &BTreeMap::new(),
-                        snapshot,
-                        xid,
-                        command_id,
-                    )?;
+                    let expression = rusty_sql::deparse_expr(expr);
+                    if stored {
+                        self.ddl.generated_columns.insert(key, expression);
+                        self.rewrite_relation_storage(
+                            oid,
+                            &relation,
+                            &relation,
+                            &BTreeMap::new(),
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                    } else {
+                        self.ddl.virtual_generated_columns.insert(key, expression);
+                    }
                 }
                 AlterTableAction::DropExpression {
                     column,
@@ -13506,7 +13621,7 @@ impl EngineInner {
                         .map_err(|_| DbError::undefined_column(&column.value))?
                         .clone();
                     let key = (oid.value(), attribute.attnum);
-                    if !self.ddl.generated_columns.contains_key(&key) {
+                    if !self.ddl.is_generated_column(key.0, key.1) {
                         if *if_exists {
                             continue;
                         }
@@ -13519,6 +13634,7 @@ impl EngineInner {
                         ));
                     }
                     self.ddl.generated_columns.remove(&key);
+                    self.ddl.virtual_generated_columns.remove(&key);
                 }
                 AlterTableAction::AlterConstraint {
                     name,
@@ -13739,6 +13855,9 @@ impl EngineInner {
         self.ddl.declared_types.remove(&(oid.value(), attnum));
         self.ddl.defaults.remove(&(oid.value(), attnum));
         self.ddl.generated_columns.remove(&(oid.value(), attnum));
+        self.ddl
+            .virtual_generated_columns
+            .remove(&(oid.value(), attnum));
         self.ddl.identity_columns.remove(&(oid.value(), attnum));
         self.update_class_row(oid, snapshot, xid, command_id)?;
         if self.relations.contains_key(&oid.value()) {
@@ -14129,6 +14248,9 @@ impl EngineInner {
             .retain(|(relation, _), _| *relation != oid.value());
         self.ddl
             .generated_columns
+            .retain(|(relation, _), _| *relation != oid.value());
+        self.ddl
+            .virtual_generated_columns
             .retain(|(relation, _), _| *relation != oid.value());
         self.ddl
             .identity_columns
@@ -24353,6 +24475,7 @@ impl EngineInner {
         let check_constraints = self.collect_check_constraints();
         let domain_constraints = self.collect_domain_constraints();
         let generated_columns = self.collect_generated_columns();
+        let virtual_generated_columns = self.collect_virtual_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
         let rls = self.build_rls_metadata(user);
@@ -24369,6 +24492,7 @@ impl EngineInner {
             check_constraints,
             domain_constraints,
             generated_columns,
+            virtual_generated_columns,
             relation_runtime,
             rls,
             view_checks,
@@ -24878,6 +25002,21 @@ impl EngineInner {
             .relation_by_oid(relation_oid)
             .map_err(catalog_error)?
             .clone();
+        for (position, _, column_name) in &columns {
+            let is_virtual = relation
+                .visible_attributes()
+                .nth(*position)
+                .is_some_and(|attribute| {
+                    self.ddl
+                        .is_virtual_generated_column(relation_oid.value(), attribute.attnum)
+                });
+            if is_virtual {
+                return Err(DbError::new(
+                    "428C9",
+                    format!("cannot insert a non-DEFAULT value into column \"{column_name}\""),
+                ));
+            }
+        }
         let names: Vec<String> = relation
             .visible_attributes()
             .map(|attribute| attribute.name.clone())
@@ -25223,15 +25362,21 @@ impl EngineInner {
                         }
                     }
                 };
+                let relation = self
+                    .catalog
+                    .relation_by_oid(relation_oid)
+                    .map_err(catalog_error)?
+                    .clone();
                 let rows: Vec<Vec<Datum>> = stored_rows
                     .into_iter()
-                    .map(|values| {
-                        columns
+                    .map(|mut values| -> Result<Vec<Datum>, DbError> {
+                        self.compute_virtual_generated_columns_row(&relation, &mut values)?;
+                        Ok(columns
                             .iter()
                             .map(|(position, _, _)| values[*position].clone())
-                            .collect()
+                            .collect())
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()?;
                 let type_oids: Vec<u32> =
                     columns.iter().map(|(_, oid, _)| *oid).collect();
                 let names: Vec<String> =
