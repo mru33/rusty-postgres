@@ -2084,7 +2084,6 @@ fn create_and_drop_schema_manage_pg_namespace() {
 }
 
 #[test]
-#[test]
 fn drop_schema_restrict_and_cascade() {
     let cluster = Cluster::new();
     let handle = start_server(&cluster);
