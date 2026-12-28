@@ -210,6 +210,7 @@ dependencies = [
  "rusty_pgwire",
  "rusty_planner",
  "rusty_plpgsql",
+ "rusty_regex",
  "rusty_sql",
  "rusty_storage",
  "rusty_tls",

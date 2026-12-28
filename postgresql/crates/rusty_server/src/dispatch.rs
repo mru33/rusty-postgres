@@ -224,7 +224,7 @@ fn describe_select(
 }
 
 /// Evaluates the target list of a constant `SELECT`.
-fn evaluate_select(
+pub(crate) fn evaluate_select(
     state: &SessionState,
     select: &SelectStmt,
 ) -> Result<Vec<(String, Value)>, DbError> {
@@ -298,6 +298,37 @@ pub fn default_column_name(expr: &Expr) -> String {
         ExprKind::CurrentTimestamp(_) => "current_timestamp".to_owned(),
         ExprKind::LocalTime(_) => "localtime".to_owned(),
         ExprKind::LocalTimestamp(_) => "localtimestamp".to_owned(),
+        ExprKind::Case(_) => "case".to_owned(),
+        ExprKind::Coalesce(_) => "coalesce".to_owned(),
+        ExprKind::NullIf { .. } => "nullif".to_owned(),
+        ExprKind::Greatest(_) => "greatest".to_owned(),
+        ExprKind::Least(_) => "least".to_owned(),
+        ExprKind::Exists(_) => "exists".to_owned(),
+        ExprKind::ArraySubquery(_) => "array".to_owned(),
+        ExprKind::Interval(_) => "interval".to_owned(),
+        ExprKind::TypedLiteral(typed) => {
+            let joined = typed.type_name.words.join(" ").to_ascii_lowercase();
+            if joined.contains("with time zone") {
+                if joined.starts_with("time") {
+                    "timetz".to_owned()
+                } else {
+                    "timestamptz".to_owned()
+                }
+            } else if joined.contains("without time zone") {
+                if joined.starts_with("time") {
+                    "time".to_owned()
+                } else {
+                    "timestamp".to_owned()
+                }
+            } else {
+                typed
+                    .type_name
+                    .words
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "?column?".to_owned())
+            }
+        }
         _ => "?column?".to_owned(),
     }
 }

@@ -11,7 +11,13 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use rusty_funcs::{FuncError, Registry};
-use rusty_sql::ast::{BinaryOp, Expr, ExprKind, FunctionArg, Literal, UnaryOp};
+use rusty_regex::{
+    Regex, RegexError, like_match_with_escape, like_to_regex_with_escape,
+    similar_to_regex_with_escape,
+};
+use rusty_sql::ast::{
+    BinaryOp, CaseExpr, Expr, ExprKind, FunctionArg, Literal, SelectStmt, UnaryOp,
+};
 use rusty_types::bitstring::BitString;
 use rusty_types::oid;
 use rusty_types::typeio::TypeIo;
@@ -173,8 +179,59 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
         }
         ExprKind::Cast { expr, type_name } => {
             let value = eval_expr(state, expr)?;
-            cast_value(value, &type_name.words)
+            let modifiers = type_modifiers(state, &type_name.modifiers)?;
+            cast_value(value, &type_name.words, &modifiers)
         }
+        ExprKind::Case(case) => eval_case(state, case),
+        ExprKind::Coalesce(args) => eval_coalesce(state, args),
+        ExprKind::NullIf { left, right } => eval_nullif(state, left, right),
+        ExprKind::Greatest(args) => eval_extremum(state, args, true),
+        ExprKind::Least(args) => eval_extremum(state, args, false),
+        ExprKind::InList {
+            expr,
+            list,
+            negated,
+        } => eval_in_list(state, expr, list, *negated),
+        ExprKind::Between {
+            expr,
+            low,
+            high,
+            negated,
+            symmetric,
+        } => eval_between(state, expr, low, high, *negated, *symmetric),
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            similar,
+            negated,
+        } => eval_like(
+            state,
+            expr,
+            pattern,
+            escape.as_deref(),
+            *case_insensitive,
+            *similar,
+            *negated,
+        ),
+        ExprKind::TypedLiteral(typed) => {
+            let value = Value {
+                datum: Datum::Text(typed.value.clone()),
+                type_oid: oid::OID_TEXT,
+            };
+            let modifiers = type_modifiers(state, &typed.type_name.modifiers)?;
+            cast_value(value, &typed.type_name.words, &modifiers)
+        }
+        ExprKind::Interval(interval) => eval_interval(&interval.value, &interval.fields),
+        ExprKind::Subquery(select) => eval_scalar_subquery(state, select),
+        ExprKind::Exists(select) => eval_exists_subquery(state, select),
+        ExprKind::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => eval_in_subquery(state, expr, subquery, *negated),
+        ExprKind::ArraySubquery(select) => eval_array_subquery(state, select),
         ExprKind::Array(items) => {
             let mut datums = Vec::with_capacity(items.len());
             let mut element_oid = None;
@@ -287,13 +344,13 @@ fn negate_numeric_text(number: &Numeric) -> Result<Value, DbError> {
 fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value, DbError> {
     match op {
         BinaryOp::And | BinaryOp::Or => {
-            let left = expect_bool(&left)?;
-            let right = expect_bool(&right)?;
+            let left = truth(&left)?;
+            let right = truth(&right)?;
             let value = match op {
-                BinaryOp::And => left && right,
-                _ => left || right,
+                BinaryOp::And => tri_and(left, right),
+                _ => tri_or(left, right),
             };
-            Ok(Value::from_datum(Datum::Bool(value)))
+            Ok(tri_bool(value))
         }
         BinaryOp::Eq
         | BinaryOp::NotEq
@@ -366,12 +423,414 @@ fn function_error(error: FuncError) -> DbError {
     DbError::new(error.sqlstate(), error.to_string())
 }
 
-fn expect_bool(value: &Value) -> Result<bool, DbError> {
+/// Reads a value as a SQL boolean, preserving `NULL` as `None`.
+fn truth(value: &Value) -> Result<Option<bool>, DbError> {
     match &value.datum {
-        Datum::Bool(flag) => Ok(*flag),
-        Datum::Null => Ok(false),
+        Datum::Bool(flag) => Ok(Some(*flag)),
+        Datum::Null => Ok(None),
         _ => Err(operator_error("boolean", value)),
     }
+}
+
+/// Wraps a three-valued truth result as a boolean [`Value`].
+fn tri_bool(value: Option<bool>) -> Value {
+    match value {
+        Some(flag) => Value::from_datum(Datum::Bool(flag)),
+        None => Value::null(oid::OID_BOOL),
+    }
+}
+
+/// SQL three-valued `NOT`.
+fn tri_not(value: Option<bool>) -> Option<bool> {
+    value.map(|flag| !flag)
+}
+
+/// SQL three-valued `AND`.
+fn tri_and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// SQL three-valued `OR`.
+fn tri_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Evaluates a `CASE` expression with simple and searched forms.
+fn eval_case(state: &SessionState, case: &CaseExpr) -> Result<Value, DbError> {
+    if let Some(operand) = &case.operand {
+        let operand = eval_expr(state, operand)?;
+        for when in &case.whens {
+            let condition = eval_expr(state, &when.condition)?;
+            if operand.datum.is_null() || condition.datum.is_null() {
+                continue;
+            }
+            if compare_values(&operand.datum, &condition.datum)? == Ordering::Equal {
+                return eval_expr(state, &when.result);
+            }
+        }
+    } else {
+        for when in &case.whens {
+            let condition = eval_expr(state, &when.condition)?;
+            if truth(&condition)? == Some(true) {
+                return eval_expr(state, &when.result);
+            }
+        }
+    }
+    match &case.else_result {
+        Some(result) => eval_expr(state, result),
+        None => Ok(Value::null(oid::OID_TEXT)),
+    }
+}
+
+/// Evaluates `COALESCE(...)`, returning the first non-null argument.
+fn eval_coalesce(state: &SessionState, args: &[Expr]) -> Result<Value, DbError> {
+    let mut last_type = oid::OID_TEXT;
+    for arg in args {
+        let value = eval_expr(state, arg)?;
+        last_type = value.type_oid;
+        if !value.datum.is_null() {
+            return Ok(value);
+        }
+    }
+    Ok(Value::null(last_type))
+}
+
+/// Evaluates `NULLIF(left, right)`.
+fn eval_nullif(state: &SessionState, left: &Expr, right: &Expr) -> Result<Value, DbError> {
+    let left = eval_expr(state, left)?;
+    let right = eval_expr(state, right)?;
+    if left.datum.is_null() || right.datum.is_null() {
+        return Ok(left);
+    }
+    if compare_values(&left.datum, &right.datum)? == Ordering::Equal {
+        Ok(Value::null(left.type_oid))
+    } else {
+        Ok(left)
+    }
+}
+
+/// Evaluates `GREATEST(...)` or `LEAST(...)`, ignoring `NULL` inputs.
+fn eval_extremum(state: &SessionState, args: &[Expr], greatest: bool) -> Result<Value, DbError> {
+    let mut selected: Option<Value> = None;
+    let mut null_type = oid::OID_TEXT;
+    for arg in args {
+        let value = eval_expr(state, arg)?;
+        if value.datum.is_null() {
+            null_type = value.type_oid;
+            continue;
+        }
+        if let Some(current) = &selected {
+            let ordering = compare_values(&value.datum, &current.datum)?;
+            let replace = if greatest {
+                ordering == Ordering::Greater
+            } else {
+                ordering == Ordering::Less
+            };
+            if !replace {
+                continue;
+            }
+        }
+        selected = Some(value);
+    }
+    Ok(selected.unwrap_or_else(|| Value::null(null_type)))
+}
+
+/// Evaluates `expr [NOT] IN (value, ...)` with SQL three-valued logic.
+fn eval_in_list(
+    state: &SessionState,
+    expr: &Expr,
+    list: &[Expr],
+    negated: bool,
+) -> Result<Value, DbError> {
+    let left = eval_expr(state, expr)?;
+    let mut matched = false;
+    let mut has_null = false;
+    for item in list {
+        let right = eval_expr(state, item)?;
+        if left.datum.is_null() || right.datum.is_null() {
+            has_null = true;
+            continue;
+        }
+        if compare_values(&left.datum, &right.datum)? == Ordering::Equal {
+            matched = true;
+        }
+    }
+    let result = if matched {
+        Some(true)
+    } else if has_null {
+        None
+    } else {
+        Some(false)
+    };
+    let result = if negated { tri_not(result) } else { result };
+    Ok(tri_bool(result))
+}
+
+/// Compares two values, returning `None` when either operand is `NULL`.
+fn sql_compare(
+    left: &Value,
+    right: &Value,
+    predicate: impl Fn(Ordering) -> bool,
+) -> Result<Option<bool>, DbError> {
+    if left.datum.is_null() || right.datum.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(predicate(compare_values(&left.datum, &right.datum)?)))
+}
+
+/// Evaluates `expr [NOT] BETWEEN [SYMMETRIC|ASYMMETRIC] low AND high`.
+fn eval_between(
+    state: &SessionState,
+    expr: &Expr,
+    low: &Expr,
+    high: &Expr,
+    negated: bool,
+    symmetric: bool,
+) -> Result<Value, DbError> {
+    let value = eval_expr(state, expr)?;
+    let low = eval_expr(state, low)?;
+    let high = eval_expr(state, high)?;
+    let ge_low = sql_compare(&value, &low, |ordering| ordering != Ordering::Less)?;
+    let le_high = sql_compare(&value, &high, |ordering| ordering != Ordering::Greater)?;
+    let result = if symmetric {
+        let ge_high = sql_compare(&value, &high, |ordering| ordering != Ordering::Less)?;
+        let le_low = sql_compare(&value, &low, |ordering| ordering != Ordering::Greater)?;
+        tri_or(tri_and(ge_low, le_high), tri_and(ge_high, le_low))
+    } else {
+        tri_and(ge_low, le_high)
+    };
+    let result = if negated { tri_not(result) } else { result };
+    Ok(tri_bool(result))
+}
+
+/// Evaluates `LIKE`, `ILIKE` and `SIMILAR TO` with optional `ESCAPE`.
+fn eval_like(
+    state: &SessionState,
+    expr: &Expr,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+    case_insensitive: bool,
+    similar: bool,
+    negated: bool,
+) -> Result<Value, DbError> {
+    let text = eval_expr(state, expr)?;
+    let pattern = eval_expr(state, pattern)?;
+    let escape_char = match escape {
+        Some(escape) => {
+            let value = eval_expr(state, escape)?;
+            match &value.datum {
+                Datum::Null => return Ok(Value::null(oid::OID_BOOL)),
+                Datum::Text(text) => {
+                    let mut characters = text.chars();
+                    match (characters.next(), characters.next()) {
+                        (None, _) => None,
+                        (Some(character), None) => Some(character),
+                        _ => {
+                            return Err(DbError::new(
+                                crate::error::sqlstate::INVALID_PARAMETER_VALUE,
+                                "invalid escape string",
+                            ));
+                        }
+                    }
+                }
+                _ => return Err(operator_error("LIKE", &value)),
+            }
+        }
+        None => Some('\\'),
+    };
+    if text.datum.is_null() || pattern.datum.is_null() {
+        return Ok(Value::null(oid::OID_BOOL));
+    }
+    let Datum::Text(text) = &text.datum else {
+        return Err(operator_error(if similar { "SIMILAR TO" } else { "LIKE" }, &text));
+    };
+    let Datum::Text(pattern) = &pattern.datum else {
+        return Err(operator_error(
+            if similar { "SIMILAR TO" } else { "LIKE" },
+            &pattern,
+        ));
+    };
+    if let Some(escape_char) = escape_char {
+        let mut characters = pattern.chars();
+        while let Some(character) = characters.next() {
+            if character == escape_char && characters.next().is_none() {
+                return Err(DbError::new(
+                    "22025",
+                    if similar {
+                        "SIMILAR TO pattern must not end with escape character"
+                    } else {
+                        "LIKE pattern must not end with escape character"
+                    },
+                ));
+            }
+        }
+    }
+    let matched = if similar {
+        let source =
+            similar_to_regex_with_escape(pattern, escape_char).map_err(pattern_error)?;
+        Regex::new(&source).map_err(regex_compile_error)?.is_match(text)
+    } else if case_insensitive {
+        let source = like_to_regex_with_escape(pattern, escape_char).map_err(pattern_error)?;
+        Regex::new_with_flags(&source, true)
+            .map_err(regex_compile_error)?
+            .is_match(text)
+    } else {
+        like_match_with_escape(pattern, text, escape_char)
+    };
+    let matched = if negated { !matched } else { matched };
+    Ok(Value::from_datum(Datum::Bool(matched)))
+}
+
+/// Converts a pattern-translation error into a server error.
+fn pattern_error(error: RegexError) -> DbError {
+    match error {
+        RegexError::Parse(_) => DbError::new(
+            "22025",
+            "LIKE pattern must not end with escape character",
+        ),
+        other => DbError::new("2201B", other.to_string()),
+    }
+}
+
+/// Converts a regular-expression compilation error into a server error.
+fn regex_compile_error(error: RegexError) -> DbError {
+    DbError::new("2201B", error.to_string())
+}
+
+/// Evaluates an `INTERVAL` literal, applying any trailing field names.
+fn eval_interval(value: &str, fields: &[String]) -> Result<Value, DbError> {
+    let mut candidates = Vec::new();
+    if fields.is_empty() {
+        candidates.push(value.to_owned());
+    } else if fields.len() == 1 {
+        candidates.push(format!("{} {}", value, fields[0]));
+    } else {
+        // `INTERVAL '1 02:03:04' DAY TO SECOND` and similar ranges: attach
+        // the leading field to the first token and keep the time field.
+        let words: Vec<&str> = value.split_whitespace().collect();
+        if words.len() > 1 && words[1].contains(':') {
+            candidates.push(format!("{} {} {}", words[0], fields[0], words[1..].join(" ")));
+        } else if value.contains(':') {
+            candidates.push(value.to_owned());
+        } else {
+            candidates.push(format!("{} {}", value, fields[0]));
+        }
+        candidates.push(format!("{} {}", value, fields.join(" ")));
+    }
+    candidates.push(value.to_owned());
+    let mut last_error = None;
+    for candidate in candidates {
+        match TypeIo::from_text(oid::OID_INTERVAL, &candidate) {
+            Ok(datum) => return Ok(Value::from_datum(datum)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let error = last_error.expect("at least one interval candidate");
+    Err(DbError::new(error.sqlstate(), error.message().to_owned()))
+}
+
+/// Evaluates a constant scalar subquery.
+fn eval_scalar_subquery(state: &SessionState, select: &SelectStmt) -> Result<Value, DbError> {
+    let targets = evaluate_subquery(state, select)?;
+    if targets.len() != 1 {
+        return Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "subquery must return only one column",
+        ));
+    }
+    Ok(targets.into_iter().next().map(|(_, value)| value).unwrap_or_else(|| Value::null(oid::OID_TEXT)))
+}
+
+/// Evaluates a constant `EXISTS (subquery)`.
+fn eval_exists_subquery(state: &SessionState, select: &SelectStmt) -> Result<Value, DbError> {
+    let targets = evaluate_subquery(state, select)?;
+    Ok(Value::from_datum(Datum::Bool(!targets.is_empty())))
+}
+
+/// Evaluates `expr [NOT] IN (subquery)` with SQL three-valued logic.
+fn eval_in_subquery(
+    state: &SessionState,
+    expr: &Expr,
+    select: &SelectStmt,
+    negated: bool,
+) -> Result<Value, DbError> {
+    let left = eval_expr(state, expr)?;
+    let targets = evaluate_subquery(state, select)?;
+    if targets.len() != 1 {
+        return Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "subquery has too many columns",
+        ));
+    }
+    let mut matched = false;
+    let mut has_null = false;
+    for (_, right) in &targets {
+        if left.datum.is_null() || right.datum.is_null() {
+            has_null = true;
+            continue;
+        }
+        if compare_values(&left.datum, &right.datum)? == Ordering::Equal {
+            matched = true;
+        }
+    }
+    let result = if matched {
+        Some(true)
+    } else if has_null {
+        None
+    } else {
+        Some(false)
+    };
+    let result = if negated { tri_not(result) } else { result };
+    Ok(tri_bool(result))
+}
+
+/// Evaluates `ARRAY(SELECT ...)` for a constant subquery.
+fn eval_array_subquery(state: &SessionState, select: &SelectStmt) -> Result<Value, DbError> {
+    let targets = evaluate_subquery(state, select)?;
+    if targets.len() != 1 {
+        return Err(DbError::new(
+            crate::error::sqlstate::SYNTAX_ERROR,
+            "subquery must return only one column",
+        ));
+    }
+    let value = targets.into_iter().next().map(|(_, value)| value);
+    let (datums, element_oid) = match value {
+        Some(value) if !value.datum.is_null() => (vec![value.datum], Some(value.type_oid)),
+        Some(value) => (vec![value.datum], None),
+        None => (Vec::new(), None),
+    };
+    let type_oid = element_oid
+        .and_then(rusty_types::typeio::array_type_oid)
+        .unwrap_or(oid::OID_TEXT_ARRAY);
+    Ok(Value {
+        datum: Datum::Array(datums),
+        type_oid,
+    })
+}
+
+/// Evaluates a constant subquery, rejecting clauses that need a query executor.
+fn evaluate_subquery(
+    state: &SessionState,
+    select: &SelectStmt,
+) -> Result<Vec<(String, Value)>, DbError> {
+    if select.with.is_some() {
+        return Err(DbError::feature_not_supported("WITH in a subquery"));
+    }
+    if select.fetch.is_some() {
+        return Err(DbError::feature_not_supported("FETCH in a subquery"));
+    }
+    if !select.locking.is_empty() {
+        return Err(DbError::feature_not_supported("row locking in a subquery"));
+    }
+    crate::dispatch::evaluate_select(state, select)
 }
 
 /// Promotes an integer datum to `i64`, if it is one.
@@ -824,7 +1283,16 @@ fn undefined_function(name: &str) -> DbError {
     )
 }
 
-fn cast_value(value: Value, words: &[String]) -> Result<Value, DbError> {
+/// Evaluates the parenthesized type modifiers of a cast or typed literal.
+fn type_modifiers(state: &SessionState, modifiers: &[Expr]) -> Result<Vec<String>, DbError> {
+    let mut evaluated = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        evaluated.push(eval_expr(state, modifier)?.datum.to_string());
+    }
+    Ok(evaluated)
+}
+
+fn cast_value(value: Value, words: &[String], modifiers: &[String]) -> Result<Value, DbError> {
     let type_name = words.join(" ");
     let target = match cast_target_oid(words) {
         Some(target) => target,
@@ -849,6 +1317,10 @@ fn cast_value(value: Value, words: &[String]) -> Result<Value, DbError> {
             )
         })?),
         oid::OID_INT8 => Datum::Int8(parse_i64(&value.datum)?),
+        oid::OID_FLOAT4 => rusty_funcs::cast(&value.datum, oid::OID_FLOAT4)
+            .map_err(function_error)?,
+        oid::OID_FLOAT8 => rusty_funcs::cast(&value.datum, oid::OID_FLOAT8)
+            .map_err(function_error)?,
         oid::OID_BOOL => Datum::Bool(parse_bool(&value.datum)?),
         oid::OID_OID => parse_oid(&value.datum)?,
         oid::OID_NUMERIC => match as_numeric(&value.datum) {
@@ -877,6 +1349,15 @@ fn cast_value(value: Value, words: &[String]) -> Result<Value, DbError> {
                 }
             }
         }
+    };
+    let datum = if modifiers.is_empty() || target == oid::OID_TEXT {
+        datum
+    } else {
+        let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+        let typmod = TypeIo::typmod_in(target, &modifier_refs)
+            .map_err(|error| DbError::new(error.sqlstate(), error.message().to_owned()))?;
+        TypeIo::coerce_typmod(target, datum, Some(typmod))
+            .map_err(|error| DbError::new(error.sqlstate(), error.message().to_owned()))?
     };
     Ok(Value::from_datum(datum))
 }
