@@ -4968,7 +4968,7 @@ impl<'a> Parser<'a> {
             {
                 self.expect_word("in")?;
                 self.expect_word("schema")?;
-                return Ok(GrantObjects::Functions(self.parse_name_list()?));
+                return Ok(GrantObjects::AllFunctionsInSchema(self.parse_name_list()?));
             }
             return Err(self.syntax_error());
         }

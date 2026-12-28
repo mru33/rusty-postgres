@@ -1708,6 +1708,14 @@ impl Catalog {
         if self.is_superuser(role) || role == owner {
             return Ok(true);
         }
+        // An empty database ACL is PostgreSQL's default `datacl` (NULL):
+        // PUBLIC may connect and create temporary tables.
+        if object.class == PG_DATABASE_RELATION
+            && acl.is_empty()
+            && matches!(privilege, Privilege::Connect | Privilege::Temporary)
+        {
+            return Ok(true);
+        }
         let roles = self.effective_roles(role);
         if roles.contains(&owner) || acl.has_privilege(PUBLIC, privilege) {
             return Ok(true);

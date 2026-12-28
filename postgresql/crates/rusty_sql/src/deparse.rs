@@ -2818,6 +2818,17 @@ impl Deparser {
                         self.space();
                         self.object_names(names);
                     }
+                    GrantObjects::AllFunctionsInSchema(names) => {
+                        self.kw("ALL");
+                        self.space();
+                        self.kw("FUNCTIONS");
+                        self.space();
+                        self.kw("IN");
+                        self.space();
+                        self.kw("SCHEMA");
+                        self.space();
+                        self.object_names(names);
+                    }
                 }
             }
         }

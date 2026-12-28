@@ -2494,6 +2494,8 @@ pub enum GrantObjects {
     AllTablesInSchema(Vec<ObjectName>),
     /// `ON ALL SEQUENCES IN SCHEMA name, ...`
     AllSequencesInSchema(Vec<ObjectName>),
+    /// `ON ALL FUNCTIONS IN SCHEMA name, ...`
+    AllFunctionsInSchema(Vec<ObjectName>),
 }
 
 /// One role named in a grant.
