@@ -94,7 +94,8 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
             }
             let name = reference.parts[0].value.as_str();
             match name {
-                "current_user" | "session_user" | "user" => Ok(text(state.user.clone())),
+                "current_user" | "user" => Ok(text(state.effective_user())),
+                "session_user" | "system_user" => Ok(text(state.session_user())),
                 "current_database" | "current_catalog" => Ok(text(state.database.clone())),
                 "current_schema" => Ok(text("public".to_owned())),
                 other => Err(DbError::undefined_column(other)),
@@ -1622,9 +1623,13 @@ fn eval_function_inner(state: &SessionState, name: &str, args: &[Value]) -> Resu
             expect_arg_count(name, args, 0)?;
             Ok(text(state.database.clone()))
         }
-        "current_user" | "session_user" | "user" => {
+        "current_user" | "user" => {
             expect_arg_count(name, args, 0)?;
-            Ok(text(state.user.clone()))
+            Ok(text(state.effective_user()))
+        }
+        "session_user" | "system_user" => {
+            expect_arg_count(name, args, 0)?;
+            Ok(text(state.session_user()))
         }
         "current_schema" => {
             expect_arg_count(name, args, 0)?;

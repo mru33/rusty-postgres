@@ -2441,7 +2441,14 @@ impl Session {
             }
         }
         rusty_funcs::set_session_context(Some(self.engine_session_context()));
+        let previous_snapshot = rusty_funcs::set_current_snapshot(
+            self.txn
+                .snapshot
+                .as_ref()
+                .map(rusty_mvcc::Snapshot::to_pg_snapshot),
+        );
         let result = dispatch::execute(&mut self.state, statement, params);
+        rusty_funcs::set_current_snapshot(previous_snapshot);
         rusty_funcs::set_session_context(None);
         if result.is_ok()
             && self.txn.open
@@ -2780,6 +2787,7 @@ impl Session {
         let terminate_shared = Arc::clone(&self.shared);
         SessionContext {
             user: self.state.effective_user(),
+            session_user: self.state.session_user(),
             database: self.state.database.clone(),
             current_schema: first_search_path_schema(search_path),
             backend_pid: pid,

@@ -77,6 +77,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     crate::pg_catalog_intro::register(registry)?;
     wal::register(registry)?;
     session::register(registry)?;
+    crate::snapshot::register(registry)?;
     advisory::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;

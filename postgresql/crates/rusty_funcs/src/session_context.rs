@@ -31,8 +31,10 @@ pub type BackendControl = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 /// Session values visible to built-in functions during one statement.
 #[derive(Clone)]
 pub struct SessionContext {
-    /// Authenticated user name.
+    /// Current effective role name (`current_user`).
     pub user: String,
+    /// Session login role name (`session_user` / `system_user`).
+    pub session_user: String,
     /// Current database name.
     pub database: String,
     /// First schema on the search path.
@@ -62,6 +64,7 @@ impl fmt::Debug for SessionContext {
         formatter
             .debug_struct("SessionContext")
             .field("user", &self.user)
+            .field("session_user", &self.session_user)
             .field("database", &self.database)
             .field("current_schema", &self.current_schema)
             .field("backend_pid", &self.backend_pid)

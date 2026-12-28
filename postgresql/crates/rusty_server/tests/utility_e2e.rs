@@ -1771,8 +1771,8 @@ fn explain_options_format_and_flags() {
 
     // Unsupported format is rejected cleanly.
     let err = client
-        .simple_query("EXPLAIN (FORMAT XML) SELECT * FROM exo")
-        .expect_err("xml format unsupported");
+        .simple_query("EXPLAIN (FORMAT BOGUS) SELECT * FROM exo")
+        .expect_err("unknown format unsupported");
     assert_eq!(err.sqlstate(), Some("0A000"));
 }
 

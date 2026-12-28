@@ -305,8 +305,8 @@ fn explain_format_json_and_text() {
 
     // Unsupported formats still report 0A000.
     let error = client
-        .simple_query("EXPLAIN (FORMAT YAML) SELECT 1")
-        .expect_err("yaml format is unsupported");
+        .simple_query("EXPLAIN (FORMAT BOGUS) SELECT 1")
+        .expect_err("unknown format is unsupported");
     assert_eq!(error.sqlstate(), Some("0A000"));
 
     client.close().expect("clean termination");

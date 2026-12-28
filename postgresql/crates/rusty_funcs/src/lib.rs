@@ -142,6 +142,7 @@ mod registry;
 mod sequence;
 mod session;
 mod session_context;
+mod snapshot;
 mod sha2;
 mod size;
 mod stat_funcs;
@@ -177,6 +178,9 @@ pub use sequence::{SequenceProvider, set_sequence_provider};
 pub use session_context::{
     BackendControl, NotifyProvider, SessionContext, data_directory, is_cancelled, session_context,
     set_cancel_flag, set_data_directory, set_session_context,
+};
+pub use snapshot::{
+    TxidStatusProvider, current_snapshot_text, set_current_snapshot, set_txid_status_provider,
 };
 pub use stats::{
     DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,

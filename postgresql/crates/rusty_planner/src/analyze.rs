@@ -3307,6 +3307,7 @@ fn analyze_expr(
                 let function = match name.as_str() {
                     "current_user" | "user" | "current_role" => Some("current_user"),
                     "session_user" => Some("session_user"),
+                    "system_user" => Some("system_user"),
                     "current_schema" => Some("current_schema"),
                     "current_catalog" | "current_database" => Some("current_database"),
                     _ => None,

@@ -1658,6 +1658,18 @@ impl Drop for SessionContextGuard {
     }
 }
 
+/// Restores the previous thread-local snapshot text after one engine
+/// statement finishes.
+struct CurrentSnapshotGuard {
+    previous: Option<String>,
+}
+
+impl Drop for CurrentSnapshotGuard {
+    fn drop(&mut self) {
+        rusty_funcs::set_current_snapshot(self.previous.take());
+    }
+}
+
 /// Runs the engine thread: it owns the non-`Send` commit log and answers one
 /// request at a time.
 fn engine_loop(requests: Receiver<Request>) {
@@ -4091,7 +4103,7 @@ fn explain_options(stmt: &rusty_sql::ast::ExplainStmt) -> Result<ExplainRuntimeO
             }
             "FORMAT" => {
                 let format = value.unwrap_or_else(|| "TEXT".to_owned());
-                if format != "TEXT" && format != "JSON" {
+                if !matches!(format.as_str(), "TEXT" | "JSON" | "YAML" | "XML") {
                     return Err(DbError::feature_not_supported(&format!(
                         "EXPLAIN FORMAT {format}"
                     )));
@@ -4105,8 +4117,11 @@ fn explain_options(stmt: &rusty_sql::ast::ExplainStmt) -> Result<ExplainRuntimeO
             }
         }
     }
-    // FORMAT TEXT and FORMAT JSON are supported.
-    if options.format != "TEXT" && options.format != "JSON" {
+    // FORMAT TEXT, JSON, YAML and XML are supported.
+    if !matches!(
+        options.format.as_str(),
+        "TEXT" | "JSON" | "YAML" | "XML"
+    ) {
         return Err(DbError::feature_not_supported(&format!(
             "EXPLAIN FORMAT {}",
             options.format
@@ -5675,6 +5690,9 @@ impl EngineInner {
         database: &str,
         command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
+        let _current_snapshot = CurrentSnapshotGuard {
+            previous: rusty_funcs::set_current_snapshot(Some(snapshot.to_pg_snapshot())),
+        };
         self.check_table_privileges(statement, user)?;
         let mut expanded = statement.clone();
         if !self.ddl.functions.is_empty() {
@@ -22729,20 +22747,33 @@ impl EngineInner {
             execution_ms = Some(exec_start.elapsed().as_secs_f64() * 1000.0);
         }
 
-        if options.format == "JSON" {
+        if matches!(options.format.as_str(), "JSON" | "YAML" | "XML") {
             let actuals = options.analyze.then(|| rusty_planner::explain::ExplainActuals {
                 actual_rows: actual_rows.unwrap_or(0),
                 execution_ms: execution_ms.unwrap_or(0.0),
                 planning_ms,
             });
-            let json = rusty_planner::explain::explain_json_with_options(
-                &plan,
-                options.verbose,
-                actuals,
-            );
+            let rendered = match options.format.as_str() {
+                "JSON" => rusty_planner::explain::explain_json_with_options(
+                    &plan,
+                    options.verbose,
+                    actuals,
+                ),
+                "YAML" => rusty_planner::explain::explain_yaml_with_options(
+                    &plan,
+                    options.verbose,
+                    actuals,
+                ),
+                "XML" => rusty_planner::explain::explain_xml_with_options(
+                    &plan,
+                    options.verbose,
+                    actuals,
+                ),
+                _ => unreachable!(),
+            };
             return Ok(QueryResult::new(
                 vec![field_description("QUERY PLAN", oid::OID_TEXT)],
-                vec![vec![Datum::Text(json)]],
+                vec![vec![Datum::Text(rendered)]],
                 "EXPLAIN".to_owned(),
             ));
         }
