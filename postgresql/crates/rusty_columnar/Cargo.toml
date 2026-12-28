@@ -12,3 +12,4 @@ rusty_mvcc = { path = "../rusty_mvcc" }
 rusty_storage = { path = "../rusty_storage" }
 rusty_sys = { path = "../rusty_sys" }
 rusty_types = { path = "../rusty_types" }
+rusty_wal = { path = "../rusty_wal" }

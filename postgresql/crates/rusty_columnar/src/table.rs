@@ -11,6 +11,7 @@ use rusty_mvcc::{
 };
 use rusty_storage::crc32c;
 use rusty_types::Datum;
+use rusty_wal::{Lsn, WalConfig, WalWriter};
 
 use crate::bitmap::DeleteVector;
 use crate::bloom::{BloomFilter, DEFAULT_FALSE_POSITIVE_RATE};
@@ -27,6 +28,7 @@ use crate::predicate::{Key, Predicate};
 use crate::rowmap::{RowIdMap, StableRowId};
 use crate::statistics::TableStatistics;
 use crate::token::{TokenIndex, TokenQuery};
+use crate::wal::{COLUMNAR_RMID, ColumnarRecord, ColumnarSnapshot};
 
 /// A table row: one datum per column.
 pub type Row = Vec<Datum>;
@@ -678,6 +680,7 @@ impl<'a> BulkWriter<'a> {
     /// Flushes and returns the counters.
     pub fn finish(mut self) -> Result<BulkStats, TableError> {
         self.flush()?;
+        self.table.log_wal_snapshot()?;
         Ok(BulkStats {
             rows_written: self.rows_written,
             parts_written: self.parts_written,
@@ -789,7 +792,6 @@ impl RowStore {
 const META_MAGIC: [u8; 8] = *b"RCMETA01";
 
 /// A columnar table backed by relation-file parts and an in-memory row store.
-#[derive(Debug)]
 pub struct ColumnarTable {
     path: PathBuf,
     column_count: usize,
@@ -801,6 +803,19 @@ pub struct ColumnarTable {
     pending_index: BTreeMap<u32, Vec<StableRowId>>,
     codec: Arc<dyn PartCodec>,
     next_part_id: u64,
+    wal: Option<WalWriter>,
+}
+
+impl std::fmt::Debug for ColumnarTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColumnarTable")
+            .field("path", &self.path)
+            .field("column_count", &self.column_count)
+            .field("parts", &self.parts.len())
+            .field("row_store_rows", &self.row_store.live_count())
+            .field("wal", &self.wal.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ColumnarTable {
@@ -829,6 +844,7 @@ impl ColumnarTable {
             pending_index: BTreeMap::new(),
             codec: Arc::new(NoEncryption),
             next_part_id: 1,
+            wal: None,
         })
     }
 
@@ -876,6 +892,7 @@ impl ColumnarTable {
             pending_index: BTreeMap::new(),
             codec,
             next_part_id,
+            wal: None,
         })
     }
 
@@ -895,6 +912,117 @@ impl ColumnarTable {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Starts writing columnar WAL records to the WAL in `dir`.
+    ///
+    /// Every logical mutation logs a full-state snapshot before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TableError::Wal`] when the WAL cannot be created.
+    pub fn enable_wal(&mut self, dir: impl AsRef<Path>) -> Result<(), TableError> {
+        let writer = WalWriter::create(dir, WalConfig::default())?;
+        self.wal = Some(writer);
+        Ok(())
+    }
+
+    /// Stops writing columnar WAL records.
+    pub fn disable_wal(&mut self) {
+        self.wal = None;
+    }
+
+    /// Returns the WAL write position, or `None` when WAL is disabled.
+    #[must_use]
+    pub fn wal_write_lsn(&self) -> Option<Lsn> {
+        self.wal.as_ref().map(WalWriter::write_lsn)
+    }
+
+    fn snapshot_entries(&self) -> Result<Vec<(StableRowId, RowVersion)>, TableError> {
+        let mut entries = self.collect_part_entries()?;
+        for (_, stable, version) in self.row_store.versions() {
+            entries.push((stable, version.clone()));
+        }
+        Ok(entries)
+    }
+
+    /// Logs one full-state snapshot when WAL is enabled.
+    fn log_wal_snapshot(&mut self) -> Result<(), TableError> {
+        if self.wal.is_none() {
+            return Ok(());
+        }
+        let entries = self.snapshot_entries()?;
+        let column_count = u32::try_from(self.column_count)
+            .map_err(|_| TableError::corrupt("column count does not fit u32"))?;
+        let record = ColumnarRecord::Snapshot(ColumnarSnapshot {
+            column_count,
+            next_stable: self.row_id_map.next(),
+            rows: entries,
+        });
+        let payload = record.encode()?;
+        let Some(writer) = self.wal.as_mut() else {
+            return Ok(());
+        };
+        writer.append(0, COLUMNAR_RMID, record.info(), &payload)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Replaces the table's logical contents with a decoded WAL snapshot.
+    ///
+    /// Existing part files are removed, the row-store front is rebuilt with
+    /// the snapshot's versions and stable ids, and the state is persisted as
+    /// a fresh part so the data directory matches the WAL state.
+    pub(crate) fn restore_wal_snapshot(
+        &mut self,
+        snapshot: &ColumnarSnapshot,
+    ) -> Result<(), TableError> {
+        if snapshot.column_count as usize != self.column_count {
+            return Err(TableError::corrupt(format!(
+                "columnar WAL snapshot has {} columns, table has {}",
+                snapshot.column_count, self.column_count
+            )));
+        }
+        for (_, version) in &snapshot.rows {
+            self.validate_row(&version.row)?;
+        }
+        let next_stable = snapshot
+            .rows
+            .iter()
+            .map(|(stable, _)| stable.as_u64().saturating_add(1))
+            .chain(std::iter::once(snapshot.next_stable))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        for part in &self.parts {
+            match std::fs::remove_file(part.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.parts.clear();
+        self.row_store.clear();
+        self.row_id_map.reset(next_stable);
+        for (stable, version) in &snapshot.rows {
+            if self.row_id_map.get(*stable).is_some() {
+                return Err(TableError::corrupt("duplicate stable row id in WAL snapshot"));
+            }
+            let index = u32::try_from(self.row_store.rows.len())
+                .map_err(|_| TableError::corrupt("too many rows in WAL snapshot"))?;
+            let physical = RowId {
+                part: RowId::ROW_STORE,
+                row: index,
+            };
+            self.row_id_map.set(*stable, physical);
+            let inserted = self.row_store.insert(version.clone(), *stable);
+            debug_assert_eq!(inserted, index);
+        }
+        self.persist_row_map()?;
+        if !self.row_store.rows.is_empty() {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     /// Installs the codec used for subsequent part writes.
@@ -1245,6 +1373,7 @@ impl ColumnarTable {
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
         let parts_after = self.parts.len() as u64;
+        self.log_wal_snapshot()?;
         Ok(CompactionStats {
             parts_before,
             parts_after,
@@ -1312,6 +1441,7 @@ impl ColumnarTable {
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = kept.len() as u64;
         let parts_after = self.parts.len() as u64;
+        self.log_wal_snapshot()?;
         Ok(CompactionStats {
             parts_before,
             parts_after,
@@ -1357,6 +1487,7 @@ impl ColumnarTable {
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = entries.len() as u64;
         let parts_after = self.parts.len() as u64;
+        self.log_wal_snapshot()?;
         Ok(CompactionStats {
             parts_before,
             parts_after,
@@ -1411,6 +1542,7 @@ impl ColumnarTable {
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
         let rows_after = self.parts.iter().map(Part::row_count).sum::<u64>()
             + self.row_store.live_count() as u64;
+        self.log_wal_snapshot()?;
         Ok(CompactionStats {
             parts_before,
             parts_after,
@@ -2005,6 +2137,7 @@ impl ColumnarTable {
             .map(|part| part.footer().row_groups.len() as u64)
             .sum();
         stats.bytes_after = self.parts.iter().map(Part::stored_bytes).sum();
+        self.log_wal_snapshot()?;
         Ok(stats)
     }
 
@@ -2035,6 +2168,7 @@ impl ColumnarTable {
         for (stable, row) in events {
             self.record_index_change(IndexOperation::Insert, xid, stable, None, Some(&row))?;
         }
+        self.log_wal_snapshot()?;
         Ok(ids)
     }
 
@@ -2117,6 +2251,7 @@ impl ColumnarTable {
         for (_, stable, row) in &affected {
             self.record_index_change(IndexOperation::Delete, xid, *stable, Some(row), None)?;
         }
+        self.log_wal_snapshot()?;
         Ok(affected.len())
     }
 
@@ -2156,6 +2291,7 @@ impl ColumnarTable {
                 self.record_index_change(IndexOperation::Insert, xid, stable, None, Some(new_row))?;
             }
         }
+        self.log_wal_snapshot()?;
         Ok(updates.len())
     }
 
@@ -2206,6 +2342,7 @@ impl ColumnarTable {
             }
             part.rewrite_footer()?;
         }
+        self.log_wal_snapshot()?;
         Ok(changed)
     }
 
@@ -2249,6 +2386,7 @@ impl ColumnarTable {
                 part.rewrite_footer()?;
             }
         }
+        self.log_wal_snapshot()?;
         Ok(changed)
     }
 }
@@ -2478,7 +2616,9 @@ impl TableAm for ColumnarTable {
 
     fn insert(&mut self, rows: &[Row]) -> Result<Vec<RowId>, TableError> {
         let versions: Vec<RowVersion> = rows.iter().cloned().map(RowVersion::legacy).collect();
-        self.append_row_store(&versions)
+        let ids = self.append_row_store(&versions)?;
+        self.log_wal_snapshot()?;
+        Ok(ids)
     }
 
     fn update(&mut self, updates: &[(RowId, Row)]) -> Result<usize, TableError> {
@@ -2492,6 +2632,7 @@ impl TableAm for ColumnarTable {
             .map(|(_, row)| RowVersion::legacy(row.clone()))
             .collect();
         self.append_row_store(&versions)?;
+        self.log_wal_snapshot()?;
         Ok(updates.len())
     }
 
@@ -2545,6 +2686,7 @@ impl TableAm for ColumnarTable {
             }
             self.parts[index].rewrite_footer()?;
         }
+        self.log_wal_snapshot()?;
         Ok(deleted)
     }
 
@@ -2591,6 +2733,7 @@ impl TableAm for ColumnarTable {
             rewritten = parts_before;
         }
         let bytes_after: u64 = self.parts.iter().map(Part::stored_bytes).sum();
+        self.log_wal_snapshot()?;
         Ok(VacuumStats {
             parts_rewritten: rewritten,
             rows_removed: removed,

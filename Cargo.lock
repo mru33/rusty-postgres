@@ -54,6 +54,7 @@ dependencies = [
  "rusty_storage",
  "rusty_sys",
  "rusty_types",
+ "rusty_wal",
 ]
 
 [[package]]

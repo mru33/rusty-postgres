@@ -1089,15 +1089,9 @@ impl Engine {
                     TableStorage::Heap(Box::new(table))
                 }
                 AccessMethod::Columnar => {
-                    // Columnar storage has no WAL support; recovery is heap-only.
                     let path = columnar_path(&data_dir, oid);
                     let columns = relation.visible_attributes().count();
-                    let table = if path.exists() {
-                        ColumnarTable::open(&path).map_err(columnar_error)?
-                    } else {
-                        ColumnarTable::create(&path, columns, ColumnarOptions::default())
-                            .map_err(columnar_error)?
-                    };
+                    let table = open_columnar_storage(&data_dir, oid, &path, columns)?;
                     TableStorage::Columnar(Box::new(table))
                 }
             };
@@ -6967,19 +6961,14 @@ impl EngineInner {
                     TableStorage::Heap(Box::new(table))
                 }
                 AccessMethod::Columnar => {
-                    // Columnar storage has no WAL support; recovery is heap-only.
                     let path = columnar_path(&self.data_dir, oid.value());
-                    TableStorage::Columnar(Box::new(
-                        ColumnarTable::create(
-                            &path,
-                            attributes
-                                .iter()
-                                .filter(|attribute| !attribute.dropped)
-                                .count(),
-                            ColumnarOptions::default(),
-                        )
-                        .map_err(columnar_error)?,
-                    ))
+                    let columns = attributes
+                        .iter()
+                        .filter(|attribute| !attribute.dropped)
+                        .count();
+                    let table =
+                        create_columnar_storage(&self.data_dir, oid.value(), &path, columns)?;
+                    TableStorage::Columnar(Box::new(table))
                 }
             };
             self.relations.insert(oid.value(), storage);
@@ -10456,6 +10445,7 @@ impl EngineInner {
                     }
                 }
             }
+            let _ = fs::remove_dir_all(relation_wal_path(&self.data_dir, *oid));
         }
         self.rebuild_catalog(
             |relation| !oids.contains(&relation.oid.value()),
@@ -10683,8 +10673,8 @@ impl EngineInner {
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
                 let _ = fs::remove_dir_all(&path);
-                let table = ColumnarTable::create(&path, column_count, ColumnarOptions::default())
-                    .map_err(columnar_error)?;
+                let table =
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, column_count)?;
                 self.relations
                     .insert(oid.value(), TableStorage::Columnar(Box::new(table)));
             }
@@ -13891,8 +13881,7 @@ impl EngineInner {
                 let path = columnar_path(&self.data_dir, oid.value());
                 let column_count = updated_relation.visible_attributes().count();
                 let mut table =
-                    ColumnarTable::create(&path, column_count, ColumnarOptions::default())
-                        .map_err(columnar_error)?;
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, column_count)?;
                 for row in &existing_rows {
                     table
                         .insert_mvcc(xid, command_id, std::slice::from_ref(row))
@@ -13990,8 +13979,7 @@ impl EngineInner {
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
                 let mut table =
-                    ColumnarTable::create(&path, new_visible.len(), ColumnarOptions::default())
-                        .map_err(columnar_error)?;
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, new_visible.len())?;
                 for row in &new_rows {
                     table
                         .insert_mvcc(xid, command_id, std::slice::from_ref(row))
@@ -14153,13 +14141,13 @@ impl EngineInner {
                     for suffix in [".fsm", ".vm", ".toast"] {
                         let _ = fs::remove_file(format!("{}{suffix}", path.display()));
                     }
-                    let _ = fs::remove_dir_all(relation_wal_path(&self.data_dir, oid.value()));
                 }
                 TableStorage::Columnar(_) => {
                     let _ = fs::remove_dir_all(columnar_path(&self.data_dir, oid.value()));
                 }
             }
         }
+        let _ = fs::remove_dir_all(relation_wal_path(&self.data_dir, oid.value()));
         let _ = self.catalog.drop_relation(oid);
         self.persist_relations()?;
         self.persist_ddl()?;
@@ -20442,10 +20430,9 @@ impl EngineInner {
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
-                TableStorage::Columnar(Box::new(
-                    ColumnarTable::create(&path, columns.len(), ColumnarOptions::default())
-                        .map_err(columnar_error)?,
-                ))
+                let table =
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, columns.len())?;
+                TableStorage::Columnar(Box::new(table))
             }
         };
         self.relations.insert(oid.value(), storage);
@@ -20565,10 +20552,9 @@ impl EngineInner {
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
-                TableStorage::Columnar(Box::new(
-                    ColumnarTable::create(&path, columns.len(), ColumnarOptions::default())
-                        .map_err(columnar_error)?,
-                ))
+                let table =
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, columns.len())?;
+                TableStorage::Columnar(Box::new(table))
             }
         };
         self.relations.insert(oid.value(), storage);
@@ -20768,10 +20754,9 @@ impl EngineInner {
             }
             AccessMethod::Columnar => {
                 let path = columnar_path(&self.data_dir, oid.value());
-                TableStorage::Columnar(Box::new(
-                    ColumnarTable::create(&path, columns, ColumnarOptions::default())
-                        .map_err(columnar_error)?,
-                ))
+                let table =
+                    create_columnar_storage(&self.data_dir, oid.value(), &path, columns)?;
+                TableStorage::Columnar(Box::new(table))
             }
         };
         self.relations.insert(oid.value(), storage);
@@ -27936,7 +27921,8 @@ fn relation_path(data_dir: &Path, oid: u32) -> PathBuf {
     data_dir.join("base").join(oid.to_string())
 }
 
-/// Per-relation WAL directory for a user heap: `PGDATA/pg_wal/<oid>`.
+/// Per-relation WAL directory for a user heap or columnar relation:
+/// `PGDATA/pg_wal/<oid>`.
 ///
 /// System relations use OIDs below 16384 (`rusty_catalog`), so user WAL
 /// directories never collide with them.
@@ -27954,6 +27940,16 @@ fn reset_relation_wal(data_dir: &Path, oid: u32) -> Result<(), DbError> {
     }
 }
 
+/// Returns whether a relation's WAL directory contains segment 0.
+fn relation_wal_has_files(data_dir: &Path, oid: u32) -> bool {
+    let wal_dir = relation_wal_path(data_dir, oid);
+    let Ok(naming) = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE) else {
+        return false;
+    };
+    wal_dir.join(naming.file_name(0)).exists()
+        || wal_dir.join(naming.sealed_file_name(0)).exists()
+}
+
 /// Replays a heap relation's WAL from LSN zero into `table`.
 ///
 /// Every heap tuple record is dispatched to [`HeapRedo`] and every
@@ -27961,10 +27957,7 @@ fn reset_relation_wal(data_dir: &Path, oid: u32) -> Result<(), DbError> {
 /// managers are ignored. A missing or empty WAL directory is a no-op.
 fn replay_heap_wal(data_dir: &Path, oid: u32, table: &Arc<HeapTable>) -> Result<(), DbError> {
     let wal_dir = relation_wal_path(data_dir, oid);
-    let naming = SegmentNaming::new(TimelineId::FIRST, DEFAULT_SEGMENT_SIZE).map_err(wal_error)?;
-    let has_wal = wal_dir.join(naming.file_name(0)).exists()
-        || wal_dir.join(naming.sealed_file_name(0)).exists();
-    if !has_wal {
+    if !relation_wal_has_files(data_dir, oid) {
         return Ok(());
     }
     let mut heap_redo = HeapRedo::new(Arc::clone(table));
@@ -27992,6 +27985,77 @@ fn enable_heap_wal(data_dir: &Path, oid: u32, table: &HeapTable) -> Result<(), D
     table
         .enable_wal(relation_wal_path(data_dir, oid))
         .map_err(heap_error)
+}
+
+/// Replaces a columnar relation's WAL with a fresh empty log and starts
+/// writing full-state snapshots to it.
+fn enable_columnar_wal(
+    data_dir: &Path,
+    oid: u32,
+    table: &mut ColumnarTable,
+) -> Result<(), DbError> {
+    reset_relation_wal(data_dir, oid)?;
+    table
+        .enable_wal(relation_wal_path(data_dir, oid))
+        .map_err(columnar_error)
+}
+
+/// Opens or creates a columnar relation, replays its WAL and starts a fresh
+/// WAL writer.
+///
+/// A missing or corrupt table directory is recreated before replay, which
+/// recovers a relation whose columnar directory was lost. On a normal restart
+/// the last snapshot is replayed idempotently over the existing contents.
+fn open_columnar_storage(
+    data_dir: &Path,
+    oid: u32,
+    path: &Path,
+    columns: usize,
+) -> Result<ColumnarTable, DbError> {
+    let mut table = if path.exists() {
+        match ColumnarTable::open(path) {
+            Ok(table) => table,
+            Err(error) => {
+                if relation_wal_has_files(data_dir, oid) {
+                    match fs::remove_dir_all(path) {
+                        Ok(()) => {}
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(remove_error) => return Err(io_error(path, &remove_error)),
+                    }
+                    ColumnarTable::create(path, columns, ColumnarOptions::default())
+                        .map_err(columnar_error)?
+                } else {
+                    return Err(columnar_error(error));
+                }
+            }
+        }
+    } else {
+        ColumnarTable::create(path, columns, ColumnarOptions::default()).map_err(columnar_error)?
+    };
+    rusty_columnar::replay_columnar_wal(&relation_wal_path(data_dir, oid), &mut table)
+        .map_err(columnar_error)?;
+    enable_columnar_wal(data_dir, oid, &mut table)?;
+    Ok(table)
+}
+
+/// Creates fresh columnar storage for a user relation and starts a fresh WAL
+/// on it, discarding any WAL from the relation's previous contents.
+fn create_columnar_storage(
+    data_dir: &Path,
+    oid: u32,
+    path: &Path,
+    columns: usize,
+) -> Result<ColumnarTable, DbError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(path, &error)),
+    }
+    let mut table = ColumnarTable::create(path, columns, ColumnarOptions::default())
+        .map_err(columnar_error)?;
+    enable_columnar_wal(data_dir, oid, &mut table)?;
+    Ok(table)
 }
 
 /// Opens or creates a user heap relation and enables WAL on it.
@@ -31455,16 +31519,21 @@ fn ensure_storage<'a>(
                 TableStorage::Heap(Box::new(open_heap_storage(data_dir, oid, &path)?))
             }
             AccessMethod::Columnar => {
-                // Columnar storage has no WAL support; recovery is heap-only.
                 let path = columnar_path(data_dir, oid);
-                TableStorage::Columnar(Box::new(if path.exists() {
-                    ColumnarTable::open(&path).map_err(columnar_error)?
-                } else {
+                if !path.exists() {
                     return Err(DbError::new(
                         sqlstate::INTERNAL_ERROR,
                         format!("columnar relation {oid} has no storage directory"),
                     ));
-                }))
+                }
+                let mut table = ColumnarTable::open(&path).map_err(columnar_error)?;
+                rusty_columnar::replay_columnar_wal(
+                    &relation_wal_path(data_dir, oid),
+                    &mut table,
+                )
+                .map_err(columnar_error)?;
+                enable_columnar_wal(data_dir, oid, &mut table)?;
+                TableStorage::Columnar(Box::new(table))
             }
         };
         entry.insert(storage);

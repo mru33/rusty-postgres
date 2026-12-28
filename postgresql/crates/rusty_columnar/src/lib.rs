@@ -37,6 +37,7 @@ mod rowmap;
 mod statistics;
 mod stats_view;
 mod token;
+pub mod wal;
 
 pub mod aggregate;
 pub mod bitpack;
@@ -80,6 +81,7 @@ pub use table::{
     TableScan, TransactionStatusSource, VacuumStats,
 };
 pub use token::{TokenIndex, TokenQuery, tokenize};
+pub use wal::{COLUMNAR_RMID, ColumnarRecord, ColumnarRedo, ColumnarSnapshot, replay_columnar_wal};
 pub use worker::{CompactionWorker, WorkerStats};
 
 /// Largest number of values a decoder will materialize for one call.
