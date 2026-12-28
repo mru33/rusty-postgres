@@ -5,9 +5,11 @@
 //! are generated from the live catalog and DDL state at scan time.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rusty_catalog::{
-    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, Oid, RelKind, Relation, RelationOptions,
+    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, Oid, PG_CATALOG_NAMESPACE,
+    PG_PROC_RELATION, RelKind, Relation, RelationOptions,
 };
 use rusty_types::Datum;
 use rusty_types::catalog::RegType;
@@ -294,9 +296,81 @@ fn is_generated_catalog_relation(oid: Oid) -> bool {
         || crate::engine::is_information_schema_relation(oid)
 }
 
+/// Builds the rows of `pg_proc`: every built-in function from the registry
+/// followed by every user-defined function in the catalog.
+fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
+    static BUILTINS: OnceLock<rusty_funcs::Registry> = OnceLock::new();
+    let builtins = BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap);
+    let mut rows = Vec::with_capacity(builtins.len() + catalog.functions().count());
+
+    for def in builtins.iter() {
+        let kind = match def.kind {
+            rusty_funcs::FunctionKind::Scalar => "f",
+            rusty_funcs::FunctionKind::Aggregate => "a",
+            rusty_funcs::FunctionKind::Window => "w",
+        };
+        let volatility = match def.volatility {
+            rusty_funcs::Volatility::Immutable => "i",
+            rusty_funcs::Volatility::Stable => "s",
+            rusty_funcs::Volatility::Volatile => "v",
+        };
+        let arg_types = def
+            .args
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        rows.push(vec![
+            Datum::Oid(def.oid),
+            Datum::Text(def.name.to_owned()),
+            Datum::Oid(PG_CATALOG_NAMESPACE.value()),
+            Datum::Oid(BOOTSTRAP_SUPERUSER.value()),
+            Datum::Oid(def.ret),
+            Datum::Text(arg_types),
+            Datum::Text(def.name.to_owned()),
+            Datum::Text(kind.to_owned()),
+            Datum::Text(volatility.to_owned()),
+            Datum::Bool(def.strict),
+            Datum::Null,
+        ]);
+    }
+
+    let mut user_functions: Vec<_> = catalog.functions().collect();
+    user_functions.sort_by_key(|entry| entry.oid.value());
+    for entry in user_functions {
+        let arg_types = entry
+            .arg_types
+            .iter()
+            .map(|oid| oid.value().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let acl = if entry.acl.is_empty() {
+            Datum::Null
+        } else {
+            Datum::Text(entry.acl.to_text())
+        };
+        rows.push(vec![
+            Datum::Oid(entry.oid.value()),
+            Datum::Text(entry.name.clone()),
+            Datum::Oid(entry.namespace.value()),
+            Datum::Oid(entry.owner.value()),
+            Datum::Oid(entry.return_type.value()),
+            Datum::Text(arg_types),
+            Datum::Text(entry.source.clone()),
+            Datum::Text(entry.kind.code().to_string()),
+            Datum::Text(entry.volatility.code().to_string()),
+            Datum::Bool(entry.strict),
+            acl,
+        ]);
+    }
+
+    rows
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
 pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<Datum>>> {
     let mut out = BTreeMap::new();
+    out.insert(PG_PROC_RELATION.value(), pg_proc_rows(catalog));
 
     let mut relations: Vec<&Relation> = catalog.relations().collect();
     relations.sort_by(|left, right| {
