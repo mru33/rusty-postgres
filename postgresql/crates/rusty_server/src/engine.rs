@@ -644,8 +644,85 @@ pub(crate) struct EngineInner {
     trigger_depth: usize,
     /// Autovacuum watermarks, keyed by relation OID.
     autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
+    /// Bounded cache of plans for repeated read statements.
+    plan_cache: RefCell<PlanCache>,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
+}
+
+/// Maximum number of plans kept in the engine plan cache.
+const PLAN_CACHE_MAX_ENTRIES: usize = 64;
+
+/// The key identifying one cached plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanCacheKey {
+    /// Debug serialization of the statement AST.
+    statement: String,
+    /// Backend pid of the session, which selects its temporary namespace.
+    session_id: i32,
+    /// Effective catalog search path when the plan was built.
+    search_path: String,
+}
+
+/// A bounded cache of plans for repeated read statements.
+struct PlanCache {
+    entries: Vec<(PlanCacheKey, Plan)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl PlanCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Looks up `key`, moving a hit to the most-recently-used position.
+    fn get(&mut self, key: &PlanCacheKey) -> Option<Plan> {
+        let position = self.entries.iter().position(|(entry, _)| entry == key)?;
+        self.hits += 1;
+        let entry = self.entries.remove(position);
+        let plan = entry.1.clone();
+        self.entries.push(entry);
+        Some(plan)
+    }
+
+    /// Inserts or replaces one entry, evicting the least recently used one.
+    fn insert(&mut self, key: PlanCacheKey, plan: Plan) {
+        if let Some(position) = self.entries.iter().position(|(entry, _)| *entry == key) {
+            self.entries.remove(position);
+        } else if self.entries.len() >= PLAN_CACHE_MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, plan));
+    }
+
+    fn record_miss(&mut self) {
+        self.misses += 1;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Whether the plan for `statement` may be cached across executions.
+fn plan_cacheable(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(select) => {
+            !statement_has_data_modifying_ctes(statement)
+                && !matches!(&select.body, SelectBody::Simple(simple) if simple.into.is_some())
+        }
+        _ => false,
+    }
 }
 
 /// A constraint normalized for the `information_schema` views.
@@ -937,6 +1014,7 @@ impl Engine {
             operators: BTreeSet::new(),
             trigger_depth: 0,
             autovacuum_marks: BTreeMap::new(),
+            plan_cache: RefCell::new(PlanCache::new()),
             _wal: wal,
             _buffers: buffers,
         };
@@ -1273,6 +1351,7 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let (mut context, result) = match inner.as_mut() {
                     Some(inner) => {
+                        inner.invalidate_plan_cache();
                         let result = if failed {
                             inner.abort(&context).map(|()| "ROLLBACK".to_owned())
                         } else {
@@ -1288,6 +1367,7 @@ fn engine_loop(requests: Receiver<Request>) {
             Request::Rollback { context, reply } => {
                 let (mut context, result) = match inner.as_mut() {
                     Some(inner) => {
+                        inner.invalidate_plan_cache();
                         let result = inner.abort(&context);
                         (context, result)
                     }
@@ -1346,9 +1426,12 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
+                        inner.invalidate_plan_cache();
                         inner.apply_session_catalog(&session);
                         let _guard = SessionContextGuard;
-                        inner.copy_from_context(context, &statement, &data)
+                        let outcome = inner.copy_from_context(context, &statement, &data);
+                        inner.invalidate_plan_cache();
+                        outcome
                     }
                     None => (context, Err(engine_gone())),
                 };
@@ -1401,21 +1484,36 @@ fn engine_loop(requests: Receiver<Request>) {
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
-                    Some(inner) => inner.reindex_context(context, target.as_deref()),
+                    Some(inner) => {
+                        inner.invalidate_plan_cache();
+                        let outcome = inner.reindex_context(context, target.as_deref());
+                        inner.invalidate_plan_cache();
+                        outcome
+                    }
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
             }
             Request::AutoVacuum { config, reply } => {
                 let result = match inner.as_mut() {
-                    Some(inner) => inner.autovacuum_cycle(&config),
+                    Some(inner) => {
+                        inner.invalidate_plan_cache();
+                        let result = inner.autovacuum_cycle(&config);
+                        inner.invalidate_plan_cache();
+                        result
+                    }
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
             }
             Request::DropTemporary { session_id, reply } => {
                 let result = match inner.as_mut() {
-                    Some(inner) => inner.drop_temporary(session_id),
+                    Some(inner) => {
+                        inner.invalidate_plan_cache();
+                        let result = inner.drop_temporary(session_id);
+                        inner.invalidate_plan_cache();
+                        result
+                    }
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
@@ -3420,6 +3518,10 @@ impl EngineInner {
         access_method: &str,
     ) -> (TxnContext, Result<QueryResult, DbError>) {
         self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
+        let mut cacheable = plan_cacheable(&statement);
+        if !cacheable {
+            self.invalidate_plan_cache();
+        }
         match &statement {
             Statement::PrepareTransaction(stmt) => {
                 let result = self.prepare_transaction(&mut context, &stmt.gid);
@@ -3449,6 +3551,12 @@ impl EngineInner {
             }
             self.current_xid = TransactionId::INVALID;
             return (context, Err(error));
+        }
+        if cacheable && !plan_cacheable(&statement) {
+            cacheable = false;
+        }
+        if !cacheable {
+            self.invalidate_plan_cache();
         }
         if let Err(error) = self.check_table_privileges(&statement, &context.user) {
             if !context.explicit {
@@ -3503,6 +3611,9 @@ impl EngineInner {
         }
 
         self.end_statement(&mut context, implicit, result.is_ok());
+        if !cacheable {
+            self.invalidate_plan_cache();
+        }
         self.current_xid = TransactionId::INVALID;
         (context, result)
     }
@@ -7682,8 +7793,47 @@ impl EngineInner {
         Ok(())
     }
 
+    /// Drops every cached plan.
+    fn invalidate_plan_cache(&self) {
+        self.plan_cache.borrow_mut().clear();
+    }
+
+    /// Number of plans currently in the plan cache.
+    #[cfg(test)]
+    fn plan_cache_len(&self) -> usize {
+        self.plan_cache.borrow().len()
+    }
+
+    /// Number of plan cache hits since the engine opened.
+    #[cfg(test)]
+    fn plan_cache_hits(&self) -> u64 {
+        self.plan_cache.borrow().hits
+    }
+
+    /// Number of plan cache misses since the engine opened.
+    #[cfg(test)]
+    fn plan_cache_misses(&self) -> u64 {
+        self.plan_cache.borrow().misses
+    }
+
     /// Plans a statement with the session's indexes visible to the planner.
     fn plan(&self, statement: &Statement, session_id: i32) -> Result<Plan, DbError> {
+        let cache_key = if plan_cacheable(statement) {
+            Some(PlanCacheKey {
+                statement: format!("{statement:?}"),
+                session_id,
+                search_path: self.catalog.search_path().join(","),
+            })
+        } else {
+            None
+        };
+        if let Some(key) = &cache_key {
+            let cached = self.plan_cache.borrow_mut().get(key);
+            if let Some(plan) = cached {
+                return Ok(plan);
+            }
+            self.plan_cache.borrow_mut().record_miss();
+        }
         let expanded = self.expand_statement_views(statement)?;
         let mut rewritten = self.rewrite_introspection_statement(&expanded);
         crate::srf_target::rewrite_statement(&mut rewritten)?;
@@ -7704,9 +7854,13 @@ impl EngineInner {
         }
         apply_type_metadata_to_catalog(&mut catalog, &self.ddl);
         let query = analyze(&catalog, statement).map_err(planner_error)?;
-        Planner::with_indexes(&catalog, &registry)
+        let plan = Planner::with_indexes(&catalog, &registry)
             .plan(&query)
-            .map_err(planner_error)
+            .map_err(planner_error)?;
+        if let Some(key) = cache_key {
+            self.plan_cache.borrow_mut().insert(key, plan.clone());
+        }
+        Ok(plan)
     }
 
     fn rewrite_introspection_statement(&self, statement: &Statement) -> Statement {
@@ -27467,5 +27621,130 @@ impl SubscriptionOptions {
             parsed.slot_name = String::new();
         }
         Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+    use crate::stats::StatsShared;
+    use rusty_initdb::{AuthMethod, Options, initialize};
+    use rusty_txn::{PreparedTransactions, SharedTransactions};
+    use std::io::Cursor;
+
+    fn open_engine(name: &str) -> (EngineInner, PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty_plan_cache_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let mut options = Options::with_pgdata(&directory);
+        options.username = Some("postgres".to_owned());
+        options.auth_local = AuthMethod::Trust;
+        options.auth_host = AuthMethod::Trust;
+        options.no_locale = true;
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        initialize(&options, &mut input, &mut out, &mut err).expect("initdb creates the cluster");
+        let transactions = Arc::new(SharedTransactions::new(PreparedTransactions::in_memory()));
+        let stats = StatsShared::new();
+        let mut inner =
+            Engine::open_inner(directory.clone(), transactions, stats).expect("engine opens");
+        inner
+            .catalog
+            .set_search_path(&["public"])
+            .expect("default search path");
+        inner.session_search_path = vec!["public".to_owned()];
+        (inner, directory)
+    }
+
+    fn parse(sql: &str) -> Statement {
+        rusty_sql::parse_sql(sql).expect("parses").remove(0)
+    }
+
+    #[test]
+    fn repeated_select_plans_are_cached_and_different_ones_miss() {
+        let (inner, directory) = open_engine("hits");
+        let first = parse("SELECT 1");
+        let second = parse("SELECT 2");
+
+        let _ = inner.plan(&first, 1).expect("first plan");
+        assert_eq!(inner.plan_cache_misses(), 1);
+        assert_eq!(inner.plan_cache_hits(), 0);
+        assert_eq!(inner.plan_cache_len(), 1);
+
+        let _ = inner.plan(&first, 1).expect("cached plan");
+        assert_eq!(inner.plan_cache_misses(), 1);
+        assert_eq!(inner.plan_cache_hits(), 1);
+        assert_eq!(inner.plan_cache_len(), 1);
+
+        let _ = inner.plan(&second, 1).expect("different plan");
+        assert_eq!(inner.plan_cache_misses(), 2);
+        assert_eq!(inner.plan_cache_hits(), 1);
+        assert_eq!(inner.plan_cache_len(), 2);
+
+        // The cache key includes the session id.
+        let _ = inner.plan(&first, 2).expect("other session plan");
+        assert_eq!(inner.plan_cache_misses(), 3);
+        assert_eq!(inner.plan_cache_hits(), 1);
+        assert_eq!(inner.plan_cache_len(), 3);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn mutating_statement_clears_plan_cache() {
+        let (mut inner, directory) = open_engine("invalidate");
+        let mut context = TxnContext::default();
+        context.user = "postgres".to_owned();
+        context.database = "postgres".to_owned();
+        context.backend_pid = 1;
+
+        let select = parse("SELECT 1");
+        let (context, result) =
+            inner.run_context(context, parse("CREATE TABLE cache_t (id int)"), Vec::new(), 64, "heap");
+        assert!(result.is_ok(), "create table succeeds: {result:?}");
+        assert_eq!(inner.plan_cache_len(), 0);
+
+        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap");
+        assert!(result.is_ok(), "select succeeds: {result:?}");
+        assert_eq!(inner.plan_cache_len(), 1);
+        assert_eq!(inner.plan_cache_hits(), 0);
+
+        let (context, result) = inner.run_context(context, select.clone(), Vec::new(), 64, "heap");
+        assert!(result.is_ok(), "select succeeds: {result:?}");
+        assert_eq!(inner.plan_cache_len(), 1);
+        assert_eq!(inner.plan_cache_hits(), 1);
+
+        let (context, result) = inner.run_context(
+            context,
+            parse("ALTER TABLE cache_t ADD COLUMN v text"),
+            Vec::new(),
+            64,
+            "heap",
+        );
+        assert!(result.is_ok(), "alter table succeeds: {result:?}");
+        assert_eq!(inner.plan_cache_len(), 0);
+
+        let (_context, result) = inner.run_context(context, select, Vec::new(), 64, "heap");
+        assert!(result.is_ok(), "select succeeds: {result:?}");
+        assert_eq!(inner.plan_cache_len(), 1);
+        assert_eq!(inner.plan_cache_hits(), 1);
+        assert_eq!(inner.plan_cache_misses(), 2);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entries_at_capacity() {
+        let (inner, directory) = open_engine("capacity");
+        for index in 0..=PLAN_CACHE_MAX_ENTRIES {
+            let statement = parse(&format!("SELECT {index}"));
+            let _ = inner.plan(&statement, 1).expect("plan");
+        }
+        assert_eq!(inner.plan_cache_len(), PLAN_CACHE_MAX_ENTRIES);
+        let _ = fs::remove_dir_all(directory);
     }
 }
