@@ -10310,12 +10310,16 @@ impl EngineInner {
             .catalog
             .namespace_by_oid(namespace)
             .map_or_else(|_| "public".to_owned(), |entry| entry.name.clone());
+        let is_system = self
+            .catalog
+            .relation_by_oid(relation_oid)
+            .is_ok_and(|relation| relation.is_system());
         self.stats.register_relation(
             index_oid.value(),
             &name,
             &schema_name,
             true,
-            false,
+            is_system,
             Some(relation_oid.value()),
         );
         self.persist_relations()?;
@@ -12875,12 +12879,16 @@ impl EngineInner {
                                         |_| "public".to_owned(),
                                         |entry| entry.name.clone(),
                                     );
+                                let is_system = self
+                                    .catalog
+                                    .relation_by_oid(oid)
+                                    .is_ok_and(|relation| relation.is_system());
                                 self.stats.register_relation(
                                     index_oid.value(),
                                     &new.value,
                                     &schema,
                                     true,
-                                    false,
+                                    is_system,
                                     Some(oid.value()),
                                 );
                             }
@@ -13671,12 +13679,16 @@ impl EngineInner {
                         .catalog
                         .namespace_by_oid(entry.namespace)
                         .map_or_else(|_| "public".to_owned(), |ns| ns.name.clone());
+                    let is_system = self
+                        .catalog
+                        .relation_by_oid(entry.relation)
+                        .is_ok_and(|relation| relation.is_system());
                     self.stats.register_relation(
                         index_oid,
                         &entry.name,
                         &schema,
                         true,
-                        false,
+                        is_system,
                         Some(entry.relation.value()),
                     );
                 }
@@ -32210,12 +32222,15 @@ fn register_catalog(stats: &StatsHandle, catalog: &Catalog) {
         let schema = catalog
             .namespace_by_oid(index.namespace)
             .map_or("pg_catalog", |namespace| namespace.name.as_str());
+        let is_system = catalog
+            .relation_by_oid(index.relation)
+            .map_or(true, |relation| relation.is_system());
         stats.register_relation(
             index.oid.value(),
             &index.name,
             schema,
             true,
-            true,
+            is_system,
             Some(index.relation.value()),
         );
     }
