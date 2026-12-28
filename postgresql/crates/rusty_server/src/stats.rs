@@ -27,6 +27,7 @@ use rusty_types::catalog::Xid;
 use rusty_types::datetime::TimestampTz;
 use rusty_types::datum::Datum;
 use rusty_types::network::Inet;
+use rusty_types::numeric::Numeric;
 use rusty_types::oid;
 
 /// Shared statistics handle.
@@ -870,9 +871,32 @@ impl StatsShared {
             BuiltinKind::Activity => activity_rows(&data),
             BuiltinKind::Locks => lock_rows(&data),
             BuiltinKind::Database => database_rows(&data),
-            BuiltinKind::AllTables => table_rows(&data, false),
-            BuiltinKind::UserTables => table_rows(&data, true),
-            BuiltinKind::AllIndexes => index_rows(&data),
+            BuiltinKind::AllTables => table_rows(&data, RelationScope::All),
+            BuiltinKind::UserTables => table_rows(&data, RelationScope::User),
+            BuiltinKind::SysTables => table_rows(&data, RelationScope::System),
+            BuiltinKind::AllIndexes => index_rows(&data, RelationScope::All),
+            BuiltinKind::UserIndexes => index_rows(&data, RelationScope::User),
+            BuiltinKind::SysIndexes => index_rows(&data, RelationScope::System),
+            BuiltinKind::StatioAllTables => statio_table_rows(&data, RelationScope::All),
+            BuiltinKind::StatioUserTables => statio_table_rows(&data, RelationScope::User),
+            BuiltinKind::StatioSysTables => statio_table_rows(&data, RelationScope::System),
+            BuiltinKind::XactAllTables => xact_table_rows(&data, RelationScope::All),
+            BuiltinKind::XactUserTables => xact_table_rows(&data, RelationScope::User),
+            BuiltinKind::XactSysTables => xact_table_rows(&data, RelationScope::System),
+            BuiltinKind::Archiver => archiver_rows(),
+            BuiltinKind::Bgwriter => bgwriter_rows(),
+            BuiltinKind::Checkpointer => checkpointer_rows(),
+            BuiltinKind::Wal => wal_rows(),
+            BuiltinKind::DatabaseConflicts => database_conflict_rows(&data),
+            BuiltinKind::Io => Vec::new(),
+            BuiltinKind::ProgressAnalyze => Vec::new(),
+            BuiltinKind::ProgressCreateIndex => Vec::new(),
+            BuiltinKind::ProgressBasebackup => Vec::new(),
+            BuiltinKind::ProgressCopy => Vec::new(),
+            BuiltinKind::WalReceiver => Vec::new(),
+            BuiltinKind::ReplicationSlots => Vec::new(),
+            BuiltinKind::Subscription => Vec::new(),
+            BuiltinKind::SubscriptionStats => Vec::new(),
             BuiltinKind::Sequences => Vec::new(),
             BuiltinKind::Replication => Vec::new(),
             BuiltinKind::Ssl => ssl_rows(&data),
@@ -985,13 +1009,54 @@ pub(crate) enum BuiltinKind {
     Database,
     AllTables,
     UserTables,
+    SysTables,
     AllIndexes,
+    UserIndexes,
+    SysIndexes,
+    StatioAllTables,
+    StatioUserTables,
+    StatioSysTables,
+    XactAllTables,
+    XactUserTables,
+    XactSysTables,
+    Archiver,
+    Bgwriter,
+    Checkpointer,
+    Wal,
+    DatabaseConflicts,
+    Io,
+    ProgressAnalyze,
+    ProgressCreateIndex,
+    ProgressBasebackup,
+    ProgressCopy,
+    WalReceiver,
+    ReplicationSlots,
+    Subscription,
+    SubscriptionStats,
     Sequences,
     Replication,
     Ssl,
     ProgressVacuum,
     Statements,
     Functions,
+}
+
+/// Which relations a table or index statistics relation includes.
+#[derive(Clone, Copy)]
+enum RelationScope {
+    All,
+    User,
+    System,
+}
+
+impl RelationScope {
+    fn matches(self, is_system: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::User => !is_system,
+            Self::System => is_system,
+        }
+    }
 }
 
 const fn column(name: &'static str, type_oid: u32) -> BuiltinColumn {
@@ -1212,6 +1277,229 @@ const FUNCTION_COLUMNS: &[BuiltinColumn] = &[
     column("self_time", oid::OID_FLOAT8),
 ];
 
+const STATIO_TABLE_COLUMNS: &[BuiltinColumn] = &[
+    column("relid", oid::OID_OID),
+    column("schemaname", oid::OID_NAME),
+    column("relname", oid::OID_NAME),
+    column("heap_blks_read", oid::OID_INT8),
+    column("heap_blks_hit", oid::OID_INT8),
+    column("idx_blks_read", oid::OID_INT8),
+    column("idx_blks_hit", oid::OID_INT8),
+    column("toast_blks_read", oid::OID_INT8),
+    column("toast_blks_hit", oid::OID_INT8),
+    column("tidx_blks_read", oid::OID_INT8),
+    column("tidx_blks_hit", oid::OID_INT8),
+];
+
+const XACT_TABLE_COLUMNS: &[BuiltinColumn] = &[
+    column("relid", oid::OID_OID),
+    column("schemaname", oid::OID_NAME),
+    column("relname", oid::OID_NAME),
+    column("seq_scan", oid::OID_INT8),
+    column("seq_tup_read", oid::OID_INT8),
+    column("idx_scan", oid::OID_INT8),
+    column("idx_tup_fetch", oid::OID_INT8),
+    column("n_tup_ins", oid::OID_INT8),
+    column("n_tup_upd", oid::OID_INT8),
+    column("n_tup_del", oid::OID_INT8),
+    column("n_tup_hot_upd", oid::OID_INT8),
+    column("n_tup_newpage_upd", oid::OID_INT8),
+];
+
+const ARCHIVER_COLUMNS: &[BuiltinColumn] = &[
+    column("archived_count", oid::OID_INT8),
+    column("last_archived_wal", oid::OID_TEXT),
+    column("last_archived_time", oid::OID_TIMESTAMPTZ),
+    column("failed_count", oid::OID_INT8),
+    column("last_failed_wal", oid::OID_TEXT),
+    column("last_failed_time", oid::OID_TIMESTAMPTZ),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const BGWRITER_COLUMNS: &[BuiltinColumn] = &[
+    column("checkpoints_timed", oid::OID_INT8),
+    column("checkpoints_req", oid::OID_INT8),
+    column("checkpoint_write_time", oid::OID_FLOAT8),
+    column("checkpoint_sync_time", oid::OID_FLOAT8),
+    column("buffers_checkpoint", oid::OID_INT8),
+    column("buffers_clean", oid::OID_INT8),
+    column("maxwritten_clean", oid::OID_INT8),
+    column("buffers_backend", oid::OID_INT8),
+    column("buffers_backend_fsync", oid::OID_INT8),
+    column("buffers_alloc", oid::OID_INT8),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const CHECKPOINTER_COLUMNS: &[BuiltinColumn] = &[
+    column("num_timed", oid::OID_INT8),
+    column("num_requested", oid::OID_INT8),
+    column("restartpoints_timed", oid::OID_INT8),
+    column("restartpoints_req", oid::OID_INT8),
+    column("restartpoints_done", oid::OID_INT8),
+    column("write_time", oid::OID_FLOAT8),
+    column("sync_time", oid::OID_FLOAT8),
+    column("buffers_written", oid::OID_INT8),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const WAL_COLUMNS: &[BuiltinColumn] = &[
+    column("wal_records", oid::OID_INT8),
+    column("wal_fpi", oid::OID_INT8),
+    column("wal_bytes", oid::OID_NUMERIC),
+    column("wal_buffers_full", oid::OID_INT8),
+    column("wal_write", oid::OID_INT8),
+    column("wal_sync", oid::OID_INT8),
+    column("wal_write_time", oid::OID_FLOAT8),
+    column("wal_sync_time", oid::OID_FLOAT8),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const DATABASE_CONFLICTS_COLUMNS: &[BuiltinColumn] = &[
+    column("datid", oid::OID_OID),
+    column("datname", oid::OID_NAME),
+    column("confl_tablespace", oid::OID_INT8),
+    column("confl_lock", oid::OID_INT8),
+    column("confl_snapshot", oid::OID_INT8),
+    column("confl_bufferpin", oid::OID_INT8),
+    column("confl_deadlock", oid::OID_INT8),
+    column("confl_active_logicalslot", oid::OID_INT8),
+];
+
+const IO_COLUMNS: &[BuiltinColumn] = &[
+    column("backend_type", oid::OID_TEXT),
+    column("object", oid::OID_TEXT),
+    column("context", oid::OID_TEXT),
+    column("reads", oid::OID_INT8),
+    column("read_time", oid::OID_FLOAT8),
+    column("writes", oid::OID_INT8),
+    column("write_time", oid::OID_FLOAT8),
+    column("writebacks", oid::OID_INT8),
+    column("writeback_time", oid::OID_FLOAT8),
+    column("extends", oid::OID_INT8),
+    column("extend_time", oid::OID_FLOAT8),
+    column("op_bytes", oid::OID_INT8),
+    column("hits", oid::OID_INT8),
+    column("evictions", oid::OID_INT8),
+    column("reuses", oid::OID_INT8),
+    column("fsyncs", oid::OID_INT8),
+    column("fsync_time", oid::OID_FLOAT8),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const PROGRESS_ANALYZE_COLUMNS: &[BuiltinColumn] = &[
+    column("pid", oid::OID_INT4),
+    column("datid", oid::OID_OID),
+    column("relid", oid::OID_OID),
+    column("phase", oid::OID_TEXT),
+    column("sample_blks_total", oid::OID_INT8),
+    column("sample_blks_scanned", oid::OID_INT8),
+    column("ext_stats_total", oid::OID_INT8),
+    column("ext_stats_computed", oid::OID_INT8),
+    column("child_tables_total", oid::OID_INT8),
+    column("child_tables_done", oid::OID_INT8),
+    column("current_child_table_relid", oid::OID_OID),
+];
+
+const PROGRESS_CREATE_INDEX_COLUMNS: &[BuiltinColumn] = &[
+    column("relid", oid::OID_OID),
+    column("index_relid", oid::OID_OID),
+    column("command", oid::OID_TEXT),
+    column("phase", oid::OID_TEXT),
+    column("lockers_total", oid::OID_INT8),
+    column("lockers_done", oid::OID_INT8),
+    column("current_locker_pid", oid::OID_INT8),
+    column("blocks_total", oid::OID_INT8),
+    column("blocks_done", oid::OID_INT8),
+    column("tuples_total", oid::OID_INT8),
+    column("tuples_done", oid::OID_INT8),
+    column("partitions_total", oid::OID_INT8),
+    column("partitions_done", oid::OID_INT8),
+];
+
+const PROGRESS_BASEBACKUP_COLUMNS: &[BuiltinColumn] = &[
+    column("pid", oid::OID_INT4),
+    column("phase", oid::OID_TEXT),
+    column("backup_total", oid::OID_INT8),
+    column("backup_streamed", oid::OID_INT8),
+    column("tablespaces_total", oid::OID_INT8),
+    column("tablespaces_streamed", oid::OID_INT8),
+];
+
+const PROGRESS_COPY_COLUMNS: &[BuiltinColumn] = &[
+    column("pid", oid::OID_INT4),
+    column("datid", oid::OID_OID),
+    column("relid", oid::OID_OID),
+    column("command", oid::OID_TEXT),
+    column("type", oid::OID_TEXT),
+    column("bytes_processed", oid::OID_INT8),
+    column("tuples_processed", oid::OID_INT8),
+    column("tuples_excluded", oid::OID_INT8),
+];
+
+const WAL_RECEIVER_COLUMNS: &[BuiltinColumn] = &[
+    column("pid", oid::OID_INT4),
+    column("status", oid::OID_TEXT),
+    column("receive_start_lsn", oid::OID_PG_LSN),
+    column("receive_start_tli", oid::OID_INT4),
+    column("written_lsn", oid::OID_PG_LSN),
+    column("flushed_lsn", oid::OID_PG_LSN),
+    column("received_tli", oid::OID_INT4),
+    column("last_msg_send_time", oid::OID_TIMESTAMPTZ),
+    column("last_msg_receipt_time", oid::OID_TIMESTAMPTZ),
+    column("latest_end_lsn", oid::OID_PG_LSN),
+    column("latest_end_time", oid::OID_TIMESTAMPTZ),
+    column("slot_name", oid::OID_TEXT),
+    column("sender_host", oid::OID_TEXT),
+    column("sender_port", oid::OID_INT4),
+    column("conninfo", oid::OID_TEXT),
+];
+
+const REPLICATION_SLOTS_COLUMNS: &[BuiltinColumn] = &[
+    column("slot_name", oid::OID_TEXT),
+    column("spill_txns", oid::OID_INT8),
+    column("spill_count", oid::OID_INT8),
+    column("spill_bytes", oid::OID_INT8),
+    column("stream_txns", oid::OID_INT8),
+    column("stream_count", oid::OID_INT8),
+    column("stream_bytes", oid::OID_INT8),
+    column("total_txns", oid::OID_INT8),
+    column("total_bytes", oid::OID_INT8),
+    column("stats_reset", oid::OID_TIMESTAMPTZ),
+];
+
+const SUBSCRIPTION_COLUMNS: &[BuiltinColumn] = &[
+    column("subid", oid::OID_OID),
+    column("subname", oid::OID_TEXT),
+    column("pid", oid::OID_INT4),
+    column("relid", oid::OID_OID),
+    column("received_lsn", oid::OID_PG_LSN),
+    column("last_msg_send_time", oid::OID_TIMESTAMPTZ),
+    column("last_msg_receipt_time", oid::OID_TIMESTAMPTZ),
+    column("latest_end_lsn", oid::OID_PG_LSN),
+    column("latest_end_time", oid::OID_TIMESTAMPTZ),
+];
+
+const SUBSCRIPTION_STATS_COLUMNS: &[BuiltinColumn] = &[
+    column("subid", oid::OID_OID),
+    column("subname", oid::OID_TEXT),
+    column("apply_error_count", oid::OID_INT8),
+    column("sync_error_count", oid::OID_INT8),
+    column("confl_insert_exists", oid::OID_INT8),
+    column("confl_update_origin_differs", oid::OID_INT8),
+    column("confl_update_exists", oid::OID_INT8),
+    column("confl_update_missing", oid::OID_INT8),
+    column("confl_delete_origin_differs", oid::OID_INT8),
+    column("confl_delete_exists", oid::OID_INT8),
+    column("confl_delete_missing", oid::OID_INT8),
+    column("confl_multixact_members", oid::OID_INT8),
+    column("confl_tuple_delete_origin_differs", oid::OID_INT8),
+    column("confl_tuple_delete_exists", oid::OID_INT8),
+    column("confl_tuple_delete_missing", oid::OID_INT8),
+    column("confl_transaction_origin_differs", oid::OID_INT8),
+    column("confl_transaction_missing", oid::OID_INT8),
+    column("confl_transaction_id", oid::OID_INT8),
+];
+
 /// Every built-in statistics relation installed into the catalog.
 pub(crate) const BUILTIN_RELATIONS: &[BuiltinRelation] = &[
     BuiltinRelation {
@@ -1285,6 +1573,144 @@ pub(crate) const BUILTIN_RELATIONS: &[BuiltinRelation] = &[
         name: "pg_stat_user_functions",
         columns: FUNCTION_COLUMNS,
         kind: BuiltinKind::Functions,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 13,
+        name: "pg_stat_sys_tables",
+        columns: TABLE_COLUMNS,
+        kind: BuiltinKind::SysTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 14,
+        name: "pg_stat_sys_indexes",
+        columns: INDEX_COLUMNS,
+        kind: BuiltinKind::SysIndexes,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 15,
+        name: "pg_stat_user_indexes",
+        columns: INDEX_COLUMNS,
+        kind: BuiltinKind::UserIndexes,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 16,
+        name: "pg_statio_all_tables",
+        columns: STATIO_TABLE_COLUMNS,
+        kind: BuiltinKind::StatioAllTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 17,
+        name: "pg_statio_user_tables",
+        columns: STATIO_TABLE_COLUMNS,
+        kind: BuiltinKind::StatioUserTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 18,
+        name: "pg_statio_sys_tables",
+        columns: STATIO_TABLE_COLUMNS,
+        kind: BuiltinKind::StatioSysTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 19,
+        name: "pg_stat_xact_all_tables",
+        columns: XACT_TABLE_COLUMNS,
+        kind: BuiltinKind::XactAllTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 20,
+        name: "pg_stat_xact_user_tables",
+        columns: XACT_TABLE_COLUMNS,
+        kind: BuiltinKind::XactUserTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 21,
+        name: "pg_stat_xact_sys_tables",
+        columns: XACT_TABLE_COLUMNS,
+        kind: BuiltinKind::XactSysTables,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 22,
+        name: "pg_stat_archiver",
+        columns: ARCHIVER_COLUMNS,
+        kind: BuiltinKind::Archiver,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 23,
+        name: "pg_stat_bgwriter",
+        columns: BGWRITER_COLUMNS,
+        kind: BuiltinKind::Bgwriter,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 24,
+        name: "pg_stat_checkpointer",
+        columns: CHECKPOINTER_COLUMNS,
+        kind: BuiltinKind::Checkpointer,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 25,
+        name: "pg_stat_wal",
+        columns: WAL_COLUMNS,
+        kind: BuiltinKind::Wal,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 26,
+        name: "pg_stat_database_conflicts",
+        columns: DATABASE_CONFLICTS_COLUMNS,
+        kind: BuiltinKind::DatabaseConflicts,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 27,
+        name: "pg_stat_io",
+        columns: IO_COLUMNS,
+        kind: BuiltinKind::Io,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 28,
+        name: "pg_stat_progress_analyze",
+        columns: PROGRESS_ANALYZE_COLUMNS,
+        kind: BuiltinKind::ProgressAnalyze,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 29,
+        name: "pg_stat_progress_create_index",
+        columns: PROGRESS_CREATE_INDEX_COLUMNS,
+        kind: BuiltinKind::ProgressCreateIndex,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 30,
+        name: "pg_stat_progress_basebackup",
+        columns: PROGRESS_BASEBACKUP_COLUMNS,
+        kind: BuiltinKind::ProgressBasebackup,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 31,
+        name: "pg_stat_progress_copy",
+        columns: PROGRESS_COPY_COLUMNS,
+        kind: BuiltinKind::ProgressCopy,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 32,
+        name: "pg_stat_wal_receiver",
+        columns: WAL_RECEIVER_COLUMNS,
+        kind: BuiltinKind::WalReceiver,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 33,
+        name: "pg_stat_replication_slots",
+        columns: REPLICATION_SLOTS_COLUMNS,
+        kind: BuiltinKind::ReplicationSlots,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 34,
+        name: "pg_stat_subscription",
+        columns: SUBSCRIPTION_COLUMNS,
+        kind: BuiltinKind::Subscription,
+    },
+    BuiltinRelation {
+        oid: BUILTIN_OID_BASE + 35,
+        name: "pg_stat_subscription_stats",
+        columns: SUBSCRIPTION_STATS_COLUMNS,
+        kind: BuiltinKind::SubscriptionStats,
     },
 ];
 
@@ -1453,11 +1879,11 @@ fn database_rows(data: &StatsData) -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn table_rows(data: &StatsData, user_only: bool) -> Vec<Vec<Datum>> {
+fn table_rows(data: &StatsData, scope: RelationScope) -> Vec<Vec<Datum>> {
     data.relations
         .iter()
         .filter(|(_, relation)| !relation.is_index)
-        .filter(|(_, relation)| !user_only || !relation.is_system)
+        .filter(|(_, relation)| scope.matches(relation.is_system))
         .map(|(oid, relation)| {
             let counters = data.tables.get(oid).cloned().unwrap_or_default();
             let modifications = counters.n_tup_ins + counters.n_tup_upd + counters.n_tup_del;
@@ -1497,22 +1923,149 @@ fn table_rows(data: &StatsData, user_only: bool) -> Vec<Vec<Datum>> {
         .collect()
 }
 
-fn index_rows(data: &StatsData) -> Vec<Vec<Datum>> {
+fn index_rows(data: &StatsData, scope: RelationScope) -> Vec<Vec<Datum>> {
     data.relations
         .iter()
         .filter(|(_, relation)| relation.is_index)
+        .filter(|(_, relation)| scope.matches(relation.is_system))
         .map(|(oid, relation)| {
             let counters = data.indexes.get(oid).cloned().unwrap_or_default();
+            let table_name = relation
+                .table
+                .and_then(|table_oid| data.relations.get(&table_oid))
+                .map_or_else(String::new, |table| table.name.clone());
             vec![
-                Datum::Oid(0),
+                Datum::Oid(relation.table.unwrap_or(0)),
                 Datum::Oid(*oid),
                 Datum::Text(relation.schema.clone()),
-                Datum::Text(String::new()),
+                Datum::Text(table_name),
                 Datum::Text(relation.name.clone()),
                 Datum::Int8(counters.idx_scan as i64),
                 timestamp_datum(counters.last_idx_scan),
                 Datum::Int8(counters.idx_tup_read as i64),
                 Datum::Int8(counters.idx_tup_fetch as i64),
+            ]
+        })
+        .collect()
+}
+
+fn statio_table_rows(data: &StatsData, scope: RelationScope) -> Vec<Vec<Datum>> {
+    data.relations
+        .iter()
+        .filter(|(_, relation)| !relation.is_index)
+        .filter(|(_, relation)| scope.matches(relation.is_system))
+        .map(|(oid, relation)| {
+            let counters = data.tables.get(oid).cloned().unwrap_or_default();
+            vec![
+                Datum::Oid(*oid),
+                Datum::Text(relation.schema.clone()),
+                Datum::Text(relation.name.clone()),
+                Datum::Int8(counters.blocks_read as i64),
+                Datum::Int8(counters.blocks_hit as i64),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+            ]
+        })
+        .collect()
+}
+
+fn xact_table_rows(data: &StatsData, scope: RelationScope) -> Vec<Vec<Datum>> {
+    data.relations
+        .iter()
+        .filter(|(_, relation)| !relation.is_index)
+        .filter(|(_, relation)| scope.matches(relation.is_system))
+        .map(|(oid, relation)| {
+            vec![
+                Datum::Oid(*oid),
+                Datum::Text(relation.schema.clone()),
+                Datum::Text(relation.name.clone()),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+            ]
+        })
+        .collect()
+}
+
+fn archiver_rows() -> Vec<Vec<Datum>> {
+    vec![vec![
+        Datum::Int8(0),
+        Datum::Null,
+        Datum::Null,
+        Datum::Int8(0),
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+    ]]
+}
+
+fn bgwriter_rows() -> Vec<Vec<Datum>> {
+    vec![vec![
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Float8(0.0),
+        Datum::Float8(0.0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Null,
+    ]]
+}
+
+fn checkpointer_rows() -> Vec<Vec<Datum>> {
+    vec![vec![
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Float8(0.0),
+        Datum::Float8(0.0),
+        Datum::Int8(0),
+        Datum::Null,
+    ]]
+}
+
+fn wal_rows() -> Vec<Vec<Datum>> {
+    vec![vec![
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Numeric(Numeric::from_i64(0)),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Int8(0),
+        Datum::Float8(0.0),
+        Datum::Float8(0.0),
+        Datum::Null,
+    ]]
+}
+
+fn database_conflict_rows(data: &StatsData) -> Vec<Vec<Datum>> {
+    data.databases
+        .iter()
+        .map(|(oid, entry)| {
+            vec![
+                Datum::Oid(*oid),
+                Datum::Text(entry.name.clone()),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
+                Datum::Int8(0),
             ]
         })
         .collect()
