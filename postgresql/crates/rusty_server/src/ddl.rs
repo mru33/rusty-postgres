@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 2;
+const DDL_VERSION: u32 = 3;
 
 /// The kind of a user-defined type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +278,8 @@ pub(crate) struct TriggerMeta {
     pub when: Option<String>,
     /// String arguments passed to the trigger function.
     pub args: Vec<String>,
+    /// Whether the trigger is enabled (`tgenabled` is `'O'` rather than `'D'`).
+    pub enabled: bool,
 }
 
 /// Metadata of a row-level security policy.
@@ -863,6 +865,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         for_each_row: reader.bool()?,
                         when: reader.opt_string()?,
                         args: reader.str_vec()?,
+                        enabled: reader.bool()?,
                     },
                 );
             }
@@ -1216,6 +1219,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_bool(&mut body, entry.for_each_row);
         put_opt_str(&mut body, entry.when.as_deref());
         put_str_vec(&mut body, &entry.args);
+        put_bool(&mut body, entry.enabled);
     }
     for entry in state.policies.values() {
         put_u8(&mut body, b'P');

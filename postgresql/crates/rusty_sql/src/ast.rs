@@ -1681,6 +1681,13 @@ pub enum AlterTableAction {
     },
     /// `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE ROW LEVEL SECURITY`
     RowSecurity(RowSecurityAction),
+    /// `ENABLE`/`DISABLE TRIGGER name|ALL|USER`
+    EnableTrigger {
+        /// The trigger(s) affected.
+        target: TriggerTarget,
+        /// Whether triggers are enabled (`ENABLE`) or disabled (`DISABLE`).
+        enable: bool,
+    },
 }
 
 /// A `TRUNCATE` statement.
@@ -2488,6 +2495,17 @@ pub enum RoleSpec {
     SessionUser,
     /// A named role.
     Name(Ident),
+}
+
+/// The target of `ALTER TABLE ... ENABLE/DISABLE TRIGGER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerTarget {
+    /// A single trigger by name.
+    Name(Ident),
+    /// `ALL`: every trigger on the table.
+    All,
+    /// `USER`: every user-created trigger on the table.
+    User,
 }
 
 /// An `ALTER TABLE ... ENABLE/FORCE/DISABLE ROW LEVEL SECURITY` action.
