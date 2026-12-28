@@ -642,6 +642,9 @@ pub(crate) struct EngineInner {
     operators: BTreeSet<String>,
     /// Current trigger recursion depth.
     trigger_depth: usize,
+    /// View `WITH CHECK OPTION` predicates attached to the statement currently
+    /// being executed through an auto-updatable view.
+    pending_view_checks: Vec<view_dml::ViewCheck>,
     /// Autovacuum watermarks, keyed by relation OID.
     autovacuum_marks: BTreeMap<u32, AutoVacuumMarks>,
     /// Bounded cache of plans for repeated read statements.
@@ -1013,6 +1016,7 @@ impl Engine {
             event_triggers: BTreeSet::new(),
             operators: BTreeSet::new(),
             trigger_depth: 0,
+            pending_view_checks: Vec::new(),
             autovacuum_marks: BTreeMap::new(),
             plan_cache: RefCell::new(PlanCache::new()),
             _wal: wal,
@@ -2035,6 +2039,7 @@ struct HeapStore {
     generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
     relation_runtime: BTreeMap<u32, RelationRuntime>,
     rls: BTreeMap<u32, RlsRelation>,
+    view_checks: Vec<view_dml::ViewCheck>,
     foreign_keys: Vec<ForeignKeyDef>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
@@ -2776,6 +2781,33 @@ impl HeapStore {
         if let Some(domains) = self.domain_constraints.get(&relation.value()) {
             for domain in domains {
                 domain.validate(values)?;
+            }
+        }
+        if self
+            .view_checks
+            .iter()
+            .any(|check| check.relation_oid == relation.value())
+        {
+            let names = self
+                .relation_runtime
+                .get(&relation.value())
+                .map(|runtime| runtime.names.as_slice())
+                .unwrap_or(&[]);
+            for check in self
+                .view_checks
+                .iter()
+                .filter(|check| check.relation_oid == relation.value())
+            {
+                let value = eval_row_expr(&check.expression, names, values)?;
+                if !matches!(value, Datum::Bool(true)) {
+                    return Err(DbError::new(
+                        "44000",
+                        format!(
+                            "new row violates check option for view \"{}\"",
+                            check.view_name
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
@@ -16704,6 +16736,10 @@ impl EngineInner {
                 materialized: false,
                 populated: true,
                 dependencies,
+                check_option: create.check_option.map(|option| match option {
+                    rusty_sql::ast::CheckOption::Local => "LOCAL".to_owned(),
+                    rusty_sql::ast::CheckOption::Cascaded => "CASCADED".to_owned(),
+                }),
             },
         );
         self.persist_relations()?;
@@ -16960,6 +16996,7 @@ impl EngineInner {
                 materialized: true,
                 populated,
                 dependencies,
+                check_option: None,
             },
         );
         self.persist_relations()?;
@@ -19040,19 +19077,24 @@ impl EngineInner {
         )? {
             return match outcome {
                 view_dml::ViewDmlOutcome::Executed(result) => Ok(result),
-                view_dml::ViewDmlOutcome::Rewritten(rewritten) => self.modify(
-                    &rewritten,
-                    params,
-                    snapshot,
-                    xid,
-                    command_id,
-                    batch_size,
-                    session_id,
-                    access_method,
-                    user,
-                    database,
-                    command_counter,
-                ),
+                view_dml::ViewDmlOutcome::Rewritten(rewritten, checks) => {
+                    let previous = std::mem::replace(&mut self.pending_view_checks, checks);
+                    let result = self.modify(
+                        &rewritten,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        session_id,
+                        access_method,
+                        user,
+                        database,
+                        command_counter,
+                    );
+                    self.pending_view_checks = previous;
+                    result
+                }
             };
         }
         self.reject_system_modification(statement)?;
@@ -20672,6 +20714,7 @@ impl EngineInner {
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
         let rls = self.build_rls_metadata(user);
+        let view_checks = self.pending_view_checks.clone();
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
@@ -20686,6 +20729,7 @@ impl EngineInner {
             generated_columns,
             relation_runtime,
             rls,
+            view_checks,
             foreign_keys,
             sequence_rows,
             virtual_rows,
@@ -21957,6 +22001,8 @@ fn exec_from_db(error: DbError) -> ExecError {
         ExecError::Plan(format!("rls_violation:{}", error.message))
     } else if error.code == "23502" {
         ExecError::Plan(format!("not_null_violation:{}", error.message))
+    } else if error.code == "44000" {
+        ExecError::Plan(format!("check_option_violation:{}", error.message))
     } else {
         ExecError::Plan(error.message)
     }
@@ -21993,6 +22039,9 @@ fn exec_error(error: ExecError) -> DbError {
         }
         if let Some(detail) = message.strip_prefix("not_null_violation:") {
             return DbError::new("23502", detail.to_owned());
+        }
+        if let Some(detail) = message.strip_prefix("check_option_violation:") {
+            return DbError::new("44000", detail.to_owned());
         }
     }
     DbError::new(error.sqlstate(), error.to_string())

@@ -4702,7 +4702,7 @@ impl<'a> Parser<'a> {
         self.expect_keyword(Keyword::As)?;
         let query = Box::new(self.parse_select_stmt()?);
         let check_option = if self.eat_keyword(Keyword::With) {
-            let option = if self.eat_keyword(Keyword::Cascade) {
+            let option = if self.eat_word("cascaded") || self.eat_keyword(Keyword::Cascade) {
                 CheckOption::Cascaded
             } else if self.eat_keyword(Keyword::Local) {
                 CheckOption::Local
