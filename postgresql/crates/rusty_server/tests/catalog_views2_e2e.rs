@@ -119,10 +119,24 @@ fn operator_view_is_populated_from_builtin_registry() {
     assert_eq!(text(&results[0], 0, 0).as_deref(), Some("||"));
 
     let results = run(&mut client, "SELECT count(*) FROM pg_opclass");
-    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+    let opclass_count: i64 = text(&results[0], 0, 0)
+        .expect("count value")
+        .parse()
+        .expect("count is an integer");
+    assert!(
+        opclass_count > 0,
+        "expected opclasses in pg_opclass, got {opclass_count}"
+    );
 
     let results = run(&mut client, "SELECT count(*) FROM pg_cast");
-    assert_eq!(text(&results[0], 0, 0).as_deref(), Some("0"));
+    let cast_count: i64 = text(&results[0], 0, 0)
+        .expect("count value")
+        .parse()
+        .expect("count is an integer");
+    assert!(
+        cast_count > 0,
+        "expected casts in pg_cast, got {cast_count}"
+    );
 
     client.close().expect("clean termination");
     handle.shutdown();

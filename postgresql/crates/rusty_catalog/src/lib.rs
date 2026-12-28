@@ -121,6 +121,6 @@ pub use system::{
     ACCESS_METHODS, AUX_CATALOGS, AccessMethod, AuxCatalog, AuxRow, CatalogRow, SYSTEM_INDEXES,
     SYSTEM_RELATIONS, SystemColumn, SystemIndex, SystemRelation, access_method_name,
     access_method_oid, aux_catalog, datum_oid, encode_index_key, oid_datum, system_index,
-    system_index_by_oid, system_relation, system_relation_width,
+    system_index_by_oid, system_relation, system_relation_width, type_length,
 };
 pub use type_entry::{TypeCategory, TypeEntry};

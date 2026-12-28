@@ -138,6 +138,10 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("attnotnull", BOOL, true),
             col("attisdropped", BOOL, true),
             col("attacl", Oid::new(1034), false),
+            col("attlen", INT2, true),
+            col("atthasdef", BOOL, true),
+            col("attidentity", CHAR, true),
+            col("attgenerated", CHAR, true),
         ],
     },
     SystemRelation {
@@ -155,6 +159,13 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("provolatile", CHAR, true),
             col("proisstrict", BOOL, true),
             col("proacl", Oid::new(1034), false),
+            col("prosecdef", BOOL, true),
+            col("proleakproof", BOOL, true),
+            col("proretset", BOOL, true),
+            col("procost", FLOAT4, true),
+            col("prorows", FLOAT4, true),
+            col("proconfig", TEXT_ARRAY, false),
+            col("proparallel", CHAR, true),
         ],
     },
     SystemRelation {
@@ -855,6 +866,27 @@ pub fn system_relation_width(oid: Oid) -> Option<usize> {
     system_relation(oid).map(|entry| entry.columns.len())
 }
 
+/// Returns the on-disk length in bytes of a value of `type_oid`
+/// (`pg_attribute.attlen`), or `-1` for variable-length types.
+pub fn type_length(type_oid: Oid) -> i16 {
+    use rusty_types::oid::*;
+    match type_oid.value() {
+        OID_BOOL | OID_CHAR => 1,
+        OID_INT2 => 2,
+        OID_INT4 | OID_OID | OID_DATE | OID_FLOAT4 | OID_XID | OID_CID | OID_REGPROC
+        | OID_REGPROCEDURE | OID_REGOPER | OID_REGOPERATOR | OID_REGCLASS
+        | OID_REGTYPE | OID_REGCONFIG | OID_REGDICTIONARY | OID_REGNAMESPACE
+        | OID_REGROLE => 4,
+        OID_TID => 6,
+        OID_INT8 | OID_FLOAT8 | OID_MONEY | OID_TIME | OID_TIMESTAMP | OID_TIMESTAMPTZ
+        | OID_PG_LSN | OID_XID8 => 8,
+        OID_TIMETZ => 12,
+        OID_INTERVAL | OID_UUID => 16,
+        OID_NAME => 64,
+        _ => -1,
+    }
+}
+
 /// Encodes an OID as the `int4` datum used in catalog rows and index keys.
 pub fn oid_datum(oid: Oid) -> Datum {
     Datum::Int4(i32::from_ne_bytes(oid.value().to_ne_bytes()))
@@ -1184,6 +1216,46 @@ fn opt_text(
         .ok_or_else(|| field_error(relation, field, get(values, index)))
 }
 
+fn opt_bool_or(
+    values: &[Datum],
+    index: usize,
+    relation: Oid,
+    field: &str,
+    default: bool,
+) -> Result<bool, CatalogError> {
+    match values.get(index) {
+        None | Some(Datum::Null) => Ok(default),
+        Some(_) => req_bool(values, index, relation, field),
+    }
+}
+
+fn opt_i16_or(
+    values: &[Datum],
+    index: usize,
+    relation: Oid,
+    field: &str,
+    default: i16,
+) -> Result<i16, CatalogError> {
+    match values.get(index) {
+        None | Some(Datum::Null) => Ok(default),
+        Some(_) => req_i16(values, index, relation, field),
+    }
+}
+
+fn opt_float4_or(
+    values: &[Datum],
+    index: usize,
+    relation: Oid,
+    field: &str,
+    default: f32,
+) -> Result<f32, CatalogError> {
+    match values.get(index) {
+        None | Some(Datum::Null) => Ok(default),
+        Some(Datum::Float4(value)) => Ok(*value),
+        Some(other) => Err(field_error(relation, field, other)),
+    }
+}
+
 fn req_acl(
     values: &[Datum],
     index: usize,
@@ -1389,6 +1461,10 @@ impl CatalogRow {
                 Datum::Bool(attribute.not_null),
                 Datum::Bool(attribute.dropped),
                 acl_datum(&attribute.acl),
+                Datum::Int2(type_length(attribute.type_oid)),
+                Datum::Bool(attribute.default_expr.is_some()),
+                Datum::Text(String::new()),
+                Datum::Text(String::new()),
             ],
             Self::Type(entry) => vec![
                 oid_datum(entry.oid),
@@ -1412,6 +1488,13 @@ impl CatalogRow {
                 char_datum(entry.volatility.code()),
                 Datum::Bool(entry.strict),
                 acl_datum(&entry.acl),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Float4(100.0),
+                Datum::Float4(0.0),
+                Datum::Null,
+                Datum::Text("u".to_owned()),
             ],
             Self::Database(entry) => vec![
                 oid_datum(entry.oid),
@@ -1541,6 +1624,36 @@ impl CatalogRow {
                     row.resize(width, Datum::Null);
                     padded = row;
                     padded.as_slice()
+                } else if relation == PG_PROC_RELATION && values.len() >= 11 {
+                    // pg_proc rows written before the PostgreSQL-compatible
+                    // routine columns were added have 11 columns (or 14 when
+                    // the old prolang/proargnames/proargmodes aliases were
+                    // stored after them).
+                    let mut row = if values.len() <= 14 {
+                        values[..11].to_vec()
+                    } else {
+                        values.to_vec()
+                    };
+                    row.resize(width, Datum::Null);
+                    padded = row;
+                    padded.as_slice()
+                } else if relation == PG_ATTRIBUTE_RELATION && values.len() >= 8 {
+                    // pg_attribute rows written before attlen/atthasdef/
+                    // attidentity/attgenerated were added have 8 columns, or
+                    // 9 when the old atthasdef alias was stored last.
+                    let row = if values.len() == 9 && matches!(values[8], Datum::Bool(_)) {
+                        let mut row = values[..8].to_vec();
+                        row.push(Datum::Null);
+                        row.push(values[8].clone());
+                        row.resize(width, Datum::Null);
+                        row
+                    } else {
+                        let mut row = values.to_vec();
+                        row.resize(width, Datum::Null);
+                        row
+                    };
+                    padded = row;
+                    padded.as_slice()
                 } else {
                     return Err(CatalogError::Corrupt(format!(
                         "{}: row has {} columns, expected {width}",
@@ -1633,6 +1746,10 @@ impl CatalogRow {
                 let not_null = req_bool(values, 5, relation, "attnotnull")?;
                 let dropped = req_bool(values, 6, relation, "attisdropped")?;
                 let acl = req_acl(values, 7, relation, "attacl")?;
+                let _attlen = opt_i16_or(values, 8, relation, "attlen", type_length(type_oid))?;
+                let _atthasdef = opt_bool_or(values, 9, relation, "atthasdef", false)?;
+                let _attidentity = opt_text(values, 10, relation, "attidentity")?;
+                let _attgenerated = opt_text(values, 11, relation, "attgenerated")?;
                 let mut attribute = Attribute::new(name, type_oid, attnum)?;
                 attribute.typmod = typmod;
                 attribute.not_null = not_null;
@@ -1691,6 +1808,13 @@ impl CatalogRow {
                 })?;
                 let strict = req_bool(values, 9, relation, "proisstrict")?;
                 let acl = req_acl(values, 10, relation, "proacl")?;
+                let _prosecdef = opt_bool_or(values, 11, relation, "prosecdef", false)?;
+                let _proleakproof = opt_bool_or(values, 12, relation, "proleakproof", false)?;
+                let _proretset = opt_bool_or(values, 13, relation, "proretset", false)?;
+                let _procost = opt_float4_or(values, 14, relation, "procost", 100.0)?;
+                let _prorows = opt_float4_or(values, 15, relation, "prorows", 0.0)?;
+                let _proconfig = values.get(16);
+                let _proparallel = opt_text(values, 17, relation, "proparallel")?;
                 let mut entry = FunctionEntry::new(
                     oid,
                     name,
