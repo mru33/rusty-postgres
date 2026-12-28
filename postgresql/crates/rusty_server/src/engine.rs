@@ -75,17 +75,18 @@ use rusty_sql::ast::{
     AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
-    AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind, ColumnDef,
-    CommentStmt, CopyStmt, CreateAggregateStmt, CreateCastStmt, CreateDatabaseStmt,
-    CreateDomainStmt, CreateFunctionStmt, SecurityLabelStmt,
+    Alias, AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind,
+    ColumnDef, ColumnRef, CommentStmt, CommonTableExpr, CopyStmt, CreateAggregateStmt, CreateCastStmt,
+    CreateDatabaseStmt, CreateDomainStmt, CreateFunctionStmt, SecurityLabelStmt,
     CreateIndexStmt, CreateLanguageStmt, CreateMaterializedViewStmt, CreatePolicyStmt,
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
     CreateTransformStmt, CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
-    ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, IndexColumn,
+    ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, Ident, IndexColumn,
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
-    PublicationTarget, RawOption, RoleOption, SelectBody, SelectStmt, SequenceOptionKind,
-    Statement, TruncateStmt, LockStmt, TypeName, VacuumStmt,
+    PublicationTarget, RawOption, RoleOption, SelectBody, SelectItem, SelectItemKind, SelectStmt,
+    SequenceOptionKind, SimpleSelect, Statement, TruncateStmt, LockStmt, TypeName, VacuumStmt,
+    WithClause,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -3579,6 +3580,15 @@ impl EngineInner {
             }
             _ => {}
         }
+        if let Some(with) = statement_with_clause(statement) {
+            for cte in &with.ctes {
+                if is_data_modifying_statement(&cte.query) {
+                    collect_statement_relations_impl(&cte.query, &mut read_names, true);
+                    collect_dml_target_relations(&cte.query, &mut read_names);
+                    collect_dml_target_relations(&cte.query, &mut write_names);
+                }
+            }
+        }
         let resolve = |names: Vec<ObjectName>| -> Result<Vec<Oid>, DbError> {
             let mut oids: Vec<Oid> = Vec::new();
             for name in names {
@@ -3919,6 +3929,21 @@ impl EngineInner {
                 access_method,
                 user,
             );
+        }
+        if statement_has_data_modifying_ctes(&expanded) {
+            expanded = self.execute_data_modifying_ctes(
+                &expanded,
+                params,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                access_method,
+                session_id,
+                user,
+                database,
+                command_counter,
+            )?;
         }
         let statement = &expanded;
         match statement {
@@ -17555,6 +17580,272 @@ impl EngineInner {
         Ok(QueryResult::new(fields, values, tag))
     }
 
+    /// Executes the data-modifying CTEs of `statement` and rewrites each into
+    /// an ordinary `SELECT` CTE over its `RETURNING` rows.
+    ///
+    /// All statements run with the same snapshot and command id as the main
+    /// query, so the main query sees the table state from before the
+    /// statement, matching PostgreSQL's data-modifying CTE visibility rules.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_data_modifying_ctes(
+        &mut self,
+        statement: &Statement,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<Statement, DbError> {
+        let Some(with) = statement_with_clause(statement).cloned() else {
+            return Ok(statement.clone());
+        };
+        for (index, cte) in with.ctes.iter().enumerate() {
+            if !is_data_modifying_statement(&cte.query) {
+                continue;
+            }
+            let has_returning = dml_returning(&cte.query).is_some_and(|items| !items.is_empty());
+            if has_returning {
+                continue;
+            }
+            let mut referenced = Vec::new();
+            collect_statement_relations_impl(statement, &mut referenced, false);
+            for later in with.ctes.iter().skip(index + 1) {
+                collect_statement_relations(&later.query, &mut referenced);
+            }
+            if referenced
+                .iter()
+                .any(|name| object_name_is_unqualified(name, &cte.name.value))
+            {
+                return Err(DbError::new(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "WITH query \"{}\" does not have a RETURNING clause",
+                        cte.name.value
+                    ),
+                ));
+            }
+        }
+
+        let mut rewritten = statement.clone();
+        let mut prior: Vec<CommonTableExpr> = Vec::new();
+        for index in 0..with.ctes.len() {
+            let current = with.ctes[index].clone();
+            if !is_data_modifying_statement(&current.query) {
+                prior.push(current);
+                continue;
+            }
+            let mut dml_statement = (*current.query).clone();
+            attach_prior_ctes(&mut dml_statement, &prior, with.recursive);
+            let result = self.run(
+                &dml_statement,
+                params,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                access_method,
+                session_id,
+                user,
+                database,
+                command_counter,
+            )?;
+            let replacement = self.cte_select_statement(&result);
+            if let Some(with_mut) = statement_with_clause_mut(&mut rewritten)
+                && let Some(cte_mut) = with_mut.ctes.get_mut(index)
+            {
+                cte_mut.query = Box::new(replacement);
+                if cte_mut.columns.is_empty() {
+                    cte_mut.columns = result
+                        .fields
+                        .iter()
+                        .map(|field| Ident {
+                            value: field.name.clone(),
+                            quoted: false,
+                            span: rusty_sql::Span::default(),
+                        })
+                        .collect();
+                }
+                prior.push(cte_mut.clone());
+            }
+        }
+        Ok(rewritten)
+    }
+
+    /// Builds a `SELECT` returning the rows of a data-modifying CTE result.
+    fn cte_select_statement(&self, result: &QueryResult) -> Statement {
+        let span = rusty_sql::Span::default();
+        if result.fields.is_empty() {
+            let target = SelectItem {
+                kind: SelectItemKind::Expr(cast_expr(
+                    Expr {
+                        kind: ExprKind::Literal(Literal::Null),
+                        span,
+                    },
+                    "integer",
+                )),
+                alias: Some(Ident {
+                    value: "_no_returning".to_owned(),
+                    quoted: false,
+                    span,
+                }),
+                span,
+            };
+            return Statement::Select(empty_cte_select(vec![target], span));
+        }
+        let field_types: Vec<u32> = result
+            .fields
+            .iter()
+            .map(|field| u32::try_from(field.type_oid).unwrap_or(oid::OID_TEXT))
+            .collect();
+        if result.rows.is_empty() {
+            let targets = result
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| SelectItem {
+                    kind: SelectItemKind::Expr(self.cte_datum_expr(
+                        &Datum::Null,
+                        field_types[index],
+                    )),
+                    alias: Some(Ident {
+                        value: field.name.clone(),
+                        quoted: false,
+                        span,
+                    }),
+                    span,
+                })
+                .collect();
+            return Statement::Select(empty_cte_select(targets, span));
+        }
+        let rows = result
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(index, value)| self.cte_datum_expr(value, field_types[index]))
+                    .collect()
+            })
+            .collect();
+        let alias_name = "_dml_cte_rows".to_owned();
+        let columns = (0..result.fields.len())
+            .map(|index| Ident {
+                value: format!("c{}", index + 1),
+                quoted: false,
+                span,
+            })
+            .collect();
+        let targets = result
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| SelectItem {
+                kind: SelectItemKind::Expr(Expr {
+                    kind: ExprKind::ColumnRef(ColumnRef {
+                        parts: vec![
+                            Ident {
+                                value: alias_name.clone(),
+                                quoted: false,
+                                span,
+                            },
+                            Ident {
+                                value: format!("c{}", index + 1),
+                                quoted: false,
+                                span,
+                            },
+                        ],
+                    }),
+                    span,
+                }),
+                alias: Some(Ident {
+                    value: field.name.clone(),
+                    quoted: false,
+                    span,
+                }),
+                span,
+            })
+            .collect();
+        let values = SelectStmt {
+            with: None,
+            body: SelectBody::Values { rows, span },
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            fetch: None,
+            locking: Vec::new(),
+            span,
+        };
+        Statement::Select(SelectStmt {
+            with: None,
+            body: SelectBody::Simple(Box::new(SimpleSelect {
+                distinct: None,
+                targets,
+                into: None,
+                from: vec![FromItem {
+                    relation: FromRelation::Subquery {
+                        query: Box::new(values),
+                        lateral: false,
+                        alias: Some(Alias {
+                            name: Ident {
+                                value: alias_name,
+                                quoted: false,
+                                span,
+                            },
+                            columns,
+                            span,
+                        }),
+                    },
+                    joins: Vec::new(),
+                    span,
+                }],
+                selection: None,
+                group_by: Vec::new(),
+                having: None,
+                window: Vec::new(),
+                span,
+            })),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            fetch: None,
+            locking: Vec::new(),
+            span,
+        })
+    }
+
+    /// Builds an expression that reproduces a returned datum at its type.
+    fn cte_datum_expr(&self, value: &Datum, type_oid: u32) -> Expr {
+        let span = rusty_sql::Span::default();
+        if let Datum::Array(items) = value {
+            let elements = items
+                .iter()
+                .map(|item| self.cte_datum_expr(item, 0))
+                .collect();
+            return Expr {
+                kind: ExprKind::Array(elements),
+                span,
+            };
+        }
+        let base = Expr {
+            kind: datum_expr(value).kind,
+            span,
+        };
+        let type_name = self.catalog.type_name(Oid::new(type_oid));
+        if type_name
+            .as_deref()
+            .is_some_and(|name| name.ends_with("[]"))
+        {
+            return base;
+        }
+        let name = type_name.unwrap_or_else(|| "text".to_owned());
+        cast_expr(base, &name)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn explain(
         &mut self,
@@ -20622,6 +20913,7 @@ fn static_sqlstate(code: &str) -> &'static str {
 
 fn is_write(statement: &Statement) -> bool {
     match statement {
+        Statement::Select(_) => statement_has_data_modifying_ctes(statement),
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => true,
         Statement::Select(select) => matches!(
             &select.body,
@@ -22714,7 +23006,9 @@ fn encode_row_id(id: RowId) -> u64 {
 /// The strongest relation lock a statement needs.
 fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
     match statement {
-        Statement::Select(select) => Some(if select.locking.is_empty() {
+        Statement::Select(select) => Some(if statement_has_data_modifying_ctes(statement) {
+            TxnLockMode::RowExclusive
+        } else if select.locking.is_empty() {
             TxnLockMode::AccessShare
         } else {
             TxnLockMode::RowShare
@@ -22790,6 +23084,298 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
             }
         }),
         _ => None,
+    }
+}
+
+/// Returns whether `statement` is an `INSERT`, `UPDATE`, `DELETE` or `MERGE`.
+fn is_data_modifying_statement(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+    )
+}
+
+/// Returns the leading `WITH` clause of a query or data-modifying statement.
+fn statement_with_clause(statement: &Statement) -> Option<&WithClause> {
+    match statement {
+        Statement::Select(select) => select.with.as_ref(),
+        Statement::Insert(insert) => insert.with.as_ref(),
+        Statement::Update(update) => update.with.as_ref(),
+        Statement::Delete(delete) => delete.with.as_ref(),
+        Statement::Merge(merge) => merge.with.as_ref(),
+        _ => None,
+    }
+}
+
+/// Returns the leading `WITH` clause of a query or data-modifying statement.
+fn statement_with_clause_mut(statement: &mut Statement) -> Option<&mut WithClause> {
+    match statement {
+        Statement::Select(select) => select.with.as_mut(),
+        Statement::Insert(insert) => insert.with.as_mut(),
+        Statement::Update(update) => update.with.as_mut(),
+        Statement::Delete(delete) => delete.with.as_mut(),
+        Statement::Merge(merge) => merge.with.as_mut(),
+        _ => None,
+    }
+}
+
+/// Attaches a leading `WITH` clause to a query or data-modifying statement.
+fn set_statement_with_clause(statement: &mut Statement, with: WithClause) {
+    match statement {
+        Statement::Select(select) => select.with = Some(with),
+        Statement::Insert(insert) => insert.with = Some(with),
+        Statement::Update(update) => update.with = Some(with),
+        Statement::Delete(delete) => delete.with = Some(with),
+        Statement::Merge(merge) => merge.with = Some(with),
+        _ => {}
+    }
+}
+
+/// Returns whether any CTE body of `statement` is data-modifying.
+fn statement_has_data_modifying_ctes(statement: &Statement) -> bool {
+    statement_with_clause(statement).is_some_and(|with| {
+        with.ctes
+            .iter()
+            .any(|cte| is_data_modifying_statement(&cte.query))
+    })
+}
+
+/// Returns the `RETURNING` items of a data-modifying statement.
+fn dml_returning(statement: &Statement) -> Option<&[SelectItem]> {
+    match statement {
+        Statement::Insert(insert) => Some(&insert.returning),
+        Statement::Update(update) => Some(&update.returning),
+        Statement::Delete(delete) => Some(&delete.returning),
+        Statement::Merge(merge) => Some(&merge.returning),
+        _ => None,
+    }
+}
+
+/// Prepends the already processed CTEs to a data-modifying CTE statement so it
+/// can reference them in its own body.
+fn attach_prior_ctes(statement: &mut Statement, prior: &[CommonTableExpr], recursive: bool) {
+    if prior.is_empty() {
+        return;
+    }
+    if let Some(with) = statement_with_clause_mut(statement) {
+        let existing: BTreeSet<String> = with
+            .ctes
+            .iter()
+            .map(|cte| cte.name.value.clone())
+            .collect();
+        let mut combined: Vec<CommonTableExpr> = prior
+            .iter()
+            .filter(|cte| !existing.contains(&cte.name.value))
+            .cloned()
+            .collect();
+        combined.append(&mut with.ctes);
+        with.ctes = combined;
+        with.recursive = with.recursive || recursive;
+    } else {
+        set_statement_with_clause(
+            statement,
+            WithClause {
+                recursive,
+                ctes: prior.to_vec(),
+                span: rusty_sql::Span::default(),
+            },
+        );
+    }
+}
+
+/// Returns whether `name` is an unqualified reference to `ident`.
+fn object_name_is_unqualified(name: &ObjectName, ident: &str) -> bool {
+    name.parts.len() == 1 && name.parts[0].value == ident
+}
+
+/// Builds a cast expression to the named type.
+fn cast_expr(expr: Expr, type_name: &str) -> Expr {
+    let span = rusty_sql::Span::default();
+    Expr {
+        kind: ExprKind::Cast {
+            expr: Box::new(expr),
+            type_name: TypeName {
+                words: type_name
+                    .split_whitespace()
+                    .map(|word| word.to_ascii_lowercase())
+                    .collect(),
+                modifiers: Vec::new(),
+                array_dims: Vec::new(),
+                span,
+            },
+        },
+        span,
+    }
+}
+
+/// Builds a zero-row `SELECT` with the given typed target list.
+fn empty_cte_select(targets: Vec<SelectItem>, span: rusty_sql::Span) -> SelectStmt {
+    SelectStmt {
+        with: None,
+        body: SelectBody::Simple(Box::new(SimpleSelect {
+            distinct: None,
+            targets,
+            into: None,
+            from: Vec::new(),
+            selection: Some(Expr {
+                kind: ExprKind::Literal(Literal::Boolean(false)),
+                span,
+            }),
+            group_by: Vec::new(),
+            having: None,
+            window: Vec::new(),
+            span,
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        fetch: None,
+        locking: Vec::new(),
+        span,
+    }
+}
+
+/// Collects relation names referenced anywhere in `statement`.
+fn collect_statement_relations(statement: &Statement, out: &mut Vec<ObjectName>) {
+    collect_statement_relations_impl(statement, out, true);
+}
+
+/// Collects relation names referenced in `statement`.
+///
+/// When `include_with` is false the statement's own leading `WITH` clause is
+/// skipped, which is used to inspect only the main query of a statement.
+fn collect_statement_relations_impl(
+    statement: &Statement,
+    out: &mut Vec<ObjectName>,
+    include_with: bool,
+) {
+    let collect_with = |with: &Option<WithClause>, out: &mut Vec<ObjectName>| {
+        if include_with && let Some(with) = with {
+            for cte in &with.ctes {
+                collect_statement_relations_impl(&cte.query, out, true);
+            }
+        }
+    };
+    match statement {
+        Statement::Select(select) => {
+            collect_with(&select.with, out);
+            collect_body_relations(&select.body, out);
+        }
+        Statement::Insert(insert) => {
+            collect_with(&insert.with, out);
+            match &insert.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for expr in row {
+                            collect_expr_relations(expr, out);
+                        }
+                    }
+                }
+                InsertSource::Select(select) => {
+                    for cte in select.with.iter().flat_map(|with| &with.ctes) {
+                        collect_statement_relations_impl(&cte.query, out, true);
+                    }
+                    collect_body_relations(&select.body, out);
+                }
+                InsertSource::DefaultValues => {}
+            }
+            if let Some(conflict) = &insert.on_conflict {
+                if let Some(expr) = &conflict.target_where {
+                    collect_expr_relations(expr, out);
+                }
+                if let rusty_sql::ast::ConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } = &conflict.action
+                {
+                    for assignment in assignments {
+                        collect_expr_relations(&assignment.value, out);
+                    }
+                    if let Some(expr) = where_clause {
+                        collect_expr_relations(expr, out);
+                    }
+                }
+            }
+            for item in &insert.returning {
+                if let SelectItemKind::Expr(expr) = &item.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
+        Statement::Update(update) => {
+            collect_with(&update.with, out);
+            collect_from_items(&update.from, out);
+            for assignment in &update.assignments {
+                collect_expr_relations(&assignment.value, out);
+            }
+            if let Some(selection) = &update.selection {
+                collect_expr_relations(selection, out);
+            }
+            for item in &update.returning {
+                if let SelectItemKind::Expr(expr) = &item.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
+        Statement::Delete(delete) => {
+            collect_with(&delete.with, out);
+            collect_from_items(&delete.using, out);
+            if let Some(selection) = &delete.selection {
+                collect_expr_relations(selection, out);
+            }
+            for item in &delete.returning {
+                if let SelectItemKind::Expr(expr) = &item.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
+        Statement::Merge(merge) => {
+            collect_with(&merge.with, out);
+            collect_from_relation(&merge.source, out);
+            collect_expr_relations(&merge.on, out);
+            for when in &merge.whens {
+                if let Some(condition) = &when.condition {
+                    collect_expr_relations(condition, out);
+                }
+                match &when.action {
+                    rusty_sql::ast::MergeAction::Update { assignments } => {
+                        for assignment in assignments {
+                            collect_expr_relations(&assignment.value, out);
+                        }
+                    }
+                    rusty_sql::ast::MergeAction::Insert { values, .. } => {
+                        for value in values {
+                            collect_expr_relations(value, out);
+                        }
+                    }
+                    rusty_sql::ast::MergeAction::Delete
+                    | rusty_sql::ast::MergeAction::DoNothing => {}
+                }
+            }
+            for item in &merge.returning {
+                if let SelectItemKind::Expr(expr) = &item.kind {
+                    collect_expr_relations(expr, out);
+                }
+            }
+        }
+        Statement::Explain(explain) => {
+            collect_statement_relations_impl(&explain.statement, out, true);
+        }
+        _ => {}
+    }
+}
+
+/// Collects target tables written by a data-modifying statement.
+fn collect_dml_target_relations(statement: &Statement, out: &mut Vec<ObjectName>) {
+    match statement {
+        Statement::Insert(insert) => out.push(insert.table.clone()),
+        Statement::Update(update) => out.push(update.table.clone()),
+        Statement::Delete(delete) => out.push(delete.table.clone()),
+        Statement::Merge(merge) => out.push(merge.target.clone()),
+        _ => {}
     }
 }
 
@@ -22923,7 +23509,16 @@ fn collect_statement_privileges(
     out: &mut Vec<(ObjectName, CatalogPrivilege)>,
 ) {
     match statement {
-        Statement::Select(select) => collect_select_privileges(select, out),
+        Statement::Select(select) => {
+            collect_select_privileges(select, out);
+            if let Some(with) = &select.with {
+                for cte in &with.ctes {
+                    if is_data_modifying_statement(&cte.query) {
+                        collect_statement_privileges(&cte.query, out);
+                    }
+                }
+            }
+        }
         Statement::Insert(insert) => {
             out.push((insert.table.clone(), CatalogPrivilege::Insert));
             collect_with_privileges(&insert.with, out);
