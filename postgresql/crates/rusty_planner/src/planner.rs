@@ -696,9 +696,10 @@ impl<'a> Planner<'a> {
     ///
     /// Predicates are pushed into the subquery only when it is a plain
     /// `SELECT` (no set operation, grouping, `HAVING`, `DISTINCT`, `LIMIT` or
-    /// `OFFSET`), none of its target expressions is an aggregate, and the
-    /// predicate is a simple comparison/`IS NULL` on one of its output
-    /// columns. Otherwise the predicate is evaluated above the subquery.
+    /// `OFFSET`), none of its target expressions is an aggregate or window
+    /// function, and the predicate is a simple comparison/`IS NULL` on one of
+    /// its output columns. Otherwise the predicate is evaluated above the
+    /// subquery.
     fn subquery_scan(&self, rte: &RangeTblEntry, filters: Vec<Expr>) -> Result<Plan, PlannerError> {
         let subquery = rte
             .subquery
@@ -3292,6 +3293,7 @@ fn pushdown_into_subquery(
         && !subquery.distinct
         && subquery.limit.is_none()
         && subquery.offset.is_none()
+        && collect_window_functions(&subquery).is_empty()
         && subquery
             .target_list
             .iter()
