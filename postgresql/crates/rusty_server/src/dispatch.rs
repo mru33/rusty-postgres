@@ -306,6 +306,11 @@ pub fn default_column_name(expr: &Expr) -> String {
         ExprKind::Exists(_) => "exists".to_owned(),
         ExprKind::ArraySubquery(_) => "array".to_owned(),
         ExprKind::Interval(_) => "interval".to_owned(),
+        ExprKind::JsonFunction(function) => match function.kind {
+            rusty_sql::ast::JsonFunctionKind::Exists => "json_exists".to_owned(),
+            rusty_sql::ast::JsonFunctionKind::Value => "json_value".to_owned(),
+            rusty_sql::ast::JsonFunctionKind::Query => "json_query".to_owned(),
+        },
         ExprKind::TypedLiteral(typed) => {
             let joined = typed.type_name.words.join(" ").to_ascii_lowercase();
             if joined.contains("with time zone") {

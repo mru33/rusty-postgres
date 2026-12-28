@@ -21,7 +21,10 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use rusty_catalog::{Catalog, CatalogError, Oid, PartitionKey, RelKind, Relation};
-use rusty_funcs::Registry;
+use rusty_funcs::{
+    JsonBehaviorKind, JsonFuncKind, Registry, ResolvedJsonOutcome, eval_json_function,
+    resolve_json_outcome,
+};
 use rusty_sql::Span;
 use rusty_sql::ast::{
     self as sql, Alias, ColumnRef, Expr as SqlExpr, ExprKind, FromItem, FromRelation, FunctionArg,
@@ -43,7 +46,7 @@ use crate::query::{
     CreateDomainQuery, CreateIndexColumn, CreateIndexQuery, CreateSchemaQuery, CreateSequenceQuery,
     CreateTableQuery, CreateTypeQuery, CreateViewQuery, DeleteQuery, DropObjectKind,
     DropObjectQuery, DropTarget, Expr, InsertQuery, InsertSource, JoinNode, JoinTree, JoinType,
-    MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan,
+    JsonBehaviorExpr, MergeActionPlan, MergeQuery, MergeWhenPlan, OnConflictAction, OnConflictPlan,
     OnConflictTarget, OpKind, Param, Query, RangeTblEntry, ResolvedColumn, SelectQuery,
     SortGroupClause, TargetEntry, TruncateQuery, TruncateTarget, UnaryKind, UpdateQuery, Var,
     WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameMode, WindowFuncExpr,
@@ -158,6 +161,7 @@ fn expression_output_name(expr: &Expr) -> String {
     match expr {
         Expr::Var(var) => var.name.clone(),
         Expr::Func { name, .. } => name.clone(),
+        Expr::JsonFunction { kind, .. } => kind.sql_name().to_owned(),
         Expr::Aggregate(aggregate) => aggregate.name.clone(),
         Expr::Cast { expr, .. } => expression_output_name(expr),
         Expr::ScalarSubquery(query) => query
@@ -807,6 +811,24 @@ fn contains_subquery(expr: &Expr) -> bool {
         }
         Expr::WindowFunc(window) => window.expressions().into_iter().any(contains_subquery),
         Expr::Grouping { args, .. } => args.iter().any(contains_subquery),
+        Expr::JsonFunction {
+            context,
+            path,
+            on_empty,
+            on_error,
+            ..
+        } => {
+            contains_subquery(context)
+                || contains_subquery(path)
+                || on_empty
+                    .as_ref()
+                    .and_then(|behavior| behavior.expr.as_deref())
+                    .is_some_and(contains_subquery)
+                || on_error
+                    .as_ref()
+                    .and_then(|behavior| behavior.expr.as_deref())
+                    .is_some_and(contains_subquery)
+        }
         Expr::Var(_) | Expr::Const(_) | Expr::Param(_) | Expr::Default => false,
     }
 }
@@ -1791,7 +1813,70 @@ fn eval_constant_expression(expr: &Expr) -> Result<Option<Datum>, PlannerError> 
                 .map(Some)
                 .map_err(|error| from_function_error(error, None))
         }
+        Expr::JsonFunction {
+            kind,
+            context,
+            path,
+            on_empty,
+            on_error,
+            result_type,
+        } => {
+            let Some(context_value) = eval_constant_expression(context)? else {
+                return Ok(None);
+            };
+            let Some(path_value) = eval_constant_expression(path)? else {
+                return Ok(None);
+            };
+            let outcome = eval_json_function(*kind, &context_value, &path_value, *result_type)
+                .map_err(|error| from_function_error(error, None))?;
+            let empty_behavior = on_empty
+                .as_ref()
+                .map_or(JsonBehaviorKind::Null, |behavior| behavior.kind);
+            let default_error = match kind {
+                JsonFuncKind::Exists => JsonBehaviorKind::False,
+                JsonFuncKind::Value | JsonFuncKind::Query => JsonBehaviorKind::Null,
+            };
+            let error_behavior = on_error
+                .as_ref()
+                .map_or(default_error, |behavior| behavior.kind);
+            match resolve_json_outcome(outcome, empty_behavior, error_behavior, *result_type)
+                .map_err(|error| from_function_error(error, None))?
+            {
+                ResolvedJsonOutcome::Value(value) => Ok(Some(value)),
+                ResolvedJsonOutcome::DefaultEmpty => {
+                    eval_json_default(on_empty.as_ref(), *result_type)
+                }
+                ResolvedJsonOutcome::DefaultError => {
+                    eval_json_default(on_error.as_ref(), *result_type)
+                }
+            }
+        }
         _ => Ok(None),
+    }
+}
+
+/// Evaluates the `DEFAULT` expression of a JSON behavior at plan time.
+fn eval_json_default(
+    behavior: Option<&JsonBehaviorExpr>,
+    result_type: u32,
+) -> Result<Option<Datum>, PlannerError> {
+    let Some(default) = behavior.and_then(|behavior| behavior.expr.as_deref()) else {
+        return Ok(Some(Datum::Null));
+    };
+    let Some(value) = eval_constant_expression(default)? else {
+        return Ok(None);
+    };
+    if value.is_null()
+        || value.type_oid() == result_type
+        || result_type == OID_UNKNOWN
+        || result_type == OID_INVALID
+        || result_type == rusty_funcs::OID_ANY
+    {
+        Ok(Some(value))
+    } else {
+        rusty_funcs::cast(&value, result_type)
+            .map(Some)
+            .map_err(|error| from_function_error(error, None))
     }
 }
 
@@ -2767,10 +2852,7 @@ fn analyze_expr(
                 result_type: OID_INT4,
             })
         }
-        ExprKind::JsonFunction(_) => Err(PlannerError::Unsupported {
-            feature: "JSON functions".to_owned(),
-            position: position(expr.span),
-        }),
+        ExprKind::JsonFunction(function) => analyze_json_function(function, ctx, allow_aggregates),
         ExprKind::JsonTable(_) => Err(PlannerError::Unsupported {
             feature: "JSON_TABLE".to_owned(),
             position: position(expr.span),
@@ -3158,6 +3240,78 @@ fn registry_function_type(name: &str, args: &[Expr]) -> Option<u32> {
         })
         .collect();
     registry().lookup(name, &arg_types).ok().map(|def| def.ret)
+}
+
+/// Analyzes a SQL/JSON query function expression.
+fn analyze_json_function(
+    function: &sql::JsonFunction,
+    ctx: &Ctx<'_>,
+    allow_aggregates: bool,
+) -> Result<Expr, PlannerError> {
+    let kind = match function.kind {
+        sql::JsonFunctionKind::Exists => JsonFuncKind::Exists,
+        sql::JsonFunctionKind::Value => JsonFuncKind::Value,
+        sql::JsonFunctionKind::Query => JsonFuncKind::Query,
+    };
+    let context = analyze_expr(&function.context, ctx, allow_aggregates)?;
+    let path = analyze_expr(&function.path, ctx, allow_aggregates)?;
+    let result_type = match kind {
+        JsonFuncKind::Exists => OID_BOOL,
+        JsonFuncKind::Value | JsonFuncKind::Query => match &function.returning {
+            Some(type_name) => resolve_type_name(type_name)?,
+            None => kind.default_returning(),
+        },
+    };
+    let on_empty = function
+        .on_empty
+        .as_ref()
+        .map(|behavior| analyze_json_behavior(behavior, ctx, allow_aggregates, result_type))
+        .transpose()?;
+    let on_error = function
+        .on_error
+        .as_ref()
+        .map(|behavior| analyze_json_behavior(behavior, ctx, allow_aggregates, result_type))
+        .transpose()?;
+    Ok(Expr::JsonFunction {
+        kind,
+        context: Box::new(context),
+        path: Box::new(path),
+        on_empty,
+        on_error,
+        result_type,
+    })
+}
+
+/// Analyzes one `ON EMPTY`/`ON ERROR` behavior.
+fn analyze_json_behavior(
+    behavior: &sql::JsonBehavior,
+    ctx: &Ctx<'_>,
+    allow_aggregates: bool,
+    result_type: u32,
+) -> Result<JsonBehaviorExpr, PlannerError> {
+    let kind = match behavior.kind {
+        sql::JsonBehaviorKind::Error => JsonBehaviorKind::Error,
+        sql::JsonBehaviorKind::Null => JsonBehaviorKind::Null,
+        sql::JsonBehaviorKind::Default => JsonBehaviorKind::Default,
+        sql::JsonBehaviorKind::Empty => JsonBehaviorKind::Empty,
+        sql::JsonBehaviorKind::EmptyArray => JsonBehaviorKind::EmptyArray,
+        sql::JsonBehaviorKind::EmptyObject => JsonBehaviorKind::EmptyObject,
+        sql::JsonBehaviorKind::True => JsonBehaviorKind::True,
+        sql::JsonBehaviorKind::False => JsonBehaviorKind::False,
+        sql::JsonBehaviorKind::Unknown => JsonBehaviorKind::Unknown,
+    };
+    let expr = match &behavior.expr {
+        Some(expr) => {
+            let analyzed = analyze_expr(expr, ctx, allow_aggregates)?;
+            let coerced = match coerce_to(analyzed.clone(), result_type, position(expr.span)) {
+                Ok(coerced) => coerced,
+                Err(_) => crate::types::coerce_explicit(analyzed, result_type),
+            };
+            Some(Box::new(coerced))
+        }
+        None => None,
+    };
+    Ok(JsonBehaviorExpr { kind, expr })
 }
 
 fn analyze_function(

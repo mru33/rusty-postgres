@@ -345,6 +345,21 @@ fn infer_expr(expr: &mut Expr, context: &Context<'_>) {
                 infer_expr(argument, context);
             }
         }
+        Expr::JsonFunction {
+            context: json_context,
+            path,
+            on_empty,
+            on_error,
+            ..
+        } => {
+            infer_expr(json_context, context);
+            infer_expr(path, context);
+            for behavior in [on_empty, on_error].into_iter().flatten() {
+                if let Some(expr) = &mut behavior.expr {
+                    infer_expr(expr, context);
+                }
+            }
+        }
         Expr::Var(_) | Expr::Const(_) | Expr::Default => {}
     }
 }

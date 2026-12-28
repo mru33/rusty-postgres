@@ -3371,6 +3371,7 @@ fn expr_label(expr: &Expr) -> String {
     match expr {
         Expr::Var(var) => var.name.clone(),
         Expr::Func { name, .. } => name.clone(),
+        Expr::JsonFunction { kind, .. } => kind.sql_name().to_owned(),
         Expr::Aggregate(aggregate) => aggregate.name.clone(),
         Expr::Cast { expr, .. } => expr_label(expr),
         _ => "?column?".to_owned(),

@@ -10,10 +10,11 @@ use rusty_types::network::{Cidr, Inet, MacAddr, MacAddr8};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_BIT, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8,
-    OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_REGCLASS,
-    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
-    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT,
+    OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_JSONPATH,
+    OID_MACADDR, OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN,
+    OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE,
+    OID_REGOPER, OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE,
+    OID_TEXT,
     OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID,
     OID_VARBIT, OID_XID8, OID_XML,
 };
@@ -85,6 +86,7 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_TIMESTAMPTZ => to_timestamptz(value),
         OID_INTERVAL => to_interval(value),
         OID_JSON | OID_JSONB => to_json(value, target_oid),
+        OID_JSONPATH => to_jsonpath(value),
         OID_BYTEA => to_bytea(value),
         OID_TEXT_ARRAY => to_text_array(value),
         target if rusty_types::typeio::array_element_oid(target).is_some() => {
@@ -526,6 +528,17 @@ fn to_json(value: &Datum, target: u32) -> Result<Datum, FuncError> {
     }
     let jsonb = rusty_types::jsonb::Jsonb::parse(&source_text).map_err(|_| invalid_json(value))?;
     Ok(Datum::Jsonb(jsonb.to_string()))
+}
+
+/// Converts a value to `jsonpath`.
+fn to_jsonpath(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::JsonPath(path) => Ok(Datum::JsonPath(path.clone())),
+        Datum::Text(text) => rusty_types::jsonpath::JsonPath::parse(text)
+            .map(Datum::JsonPath)
+            .map_err(|error| FuncError::InvalidArgument(error.to_string())),
+        other => Err(undefined_cast(other, OID_JSONPATH)),
+    }
 }
 
 /// Builds PostgreSQL's invalid-JSON-input error.
