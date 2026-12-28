@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusty_types::datetime::{Date, Time, Timestamp, TimestampTz};
 use rusty_types::datum::Datum;
+use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
     OID_DATE, OID_FLOAT8, OID_INT4, OID_INT4_ARRAY, OID_INTERVAL, OID_NUMERIC, OID_TEXT,
     OID_TIMESTAMP, OID_TIMESTAMPTZ,
@@ -83,6 +84,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         true,
         to_char_numeric,
+    )?;
+    scalar(
+        registry,
+        "to_number",
+        &[OID_TEXT, OID_TEXT],
+        OID_NUMERIC,
+        true,
+        to_number,
     )?;
     scalar(
         registry,
@@ -447,6 +456,324 @@ fn to_char_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = numeric_as_f64(args.first().unwrap_or(&Datum::Null))?;
     let pattern = text_arg(args, 1)?;
     Ok(Datum::Text(format_numeric(value, pattern)))
+}
+
+/// One token of a `to_number` template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumberTemplateToken {
+    /// `9` or `0`: a digit position.
+    Digit,
+    /// `D`/`d` or `.`: a decimal point.
+    Decimal,
+    /// `G`/`g` or `,`: a group separator.
+    Group,
+    /// `L`/`l`: a currency symbol.
+    Currency,
+    /// `S`/`s`: a leading or trailing sign.
+    Sign,
+    /// `SG`/`sg`: a leading or trailing sign (either sign).
+    SignAny,
+    /// `MI`/`mi`: a trailing minus sign.
+    MinusPost,
+    /// `PL`/`pl`: a trailing plus sign.
+    PlusPost,
+    /// `PR`/`pr`: angle-bracket negative notation.
+    Brackets,
+    /// Any other literal character.
+    Literal(char),
+}
+
+/// Checks whether `chars[index..]` starts with `pattern`, ignoring ASCII case.
+fn starts_with_ignore_ascii_case(chars: &[char], index: usize, pattern: &str) -> bool {
+    let mut position = index;
+    for expected in pattern.chars() {
+        match chars.get(position) {
+            Some(actual) if actual.eq_ignore_ascii_case(&expected) => position += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Splits a `to_number` template into tokens.
+fn tokenize_number_template(template: &str) -> Result<Vec<NumberTemplateToken>, FuncError> {
+    let chars: Vec<char> = template.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if starts_with_ignore_ascii_case(&chars, index, "FM") {
+            index += 2;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&chars, index, "MI") {
+            tokens.push(NumberTemplateToken::MinusPost);
+            index += 2;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&chars, index, "PL") {
+            tokens.push(NumberTemplateToken::PlusPost);
+            index += 2;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&chars, index, "PR") {
+            tokens.push(NumberTemplateToken::Brackets);
+            index += 2;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&chars, index, "SG") {
+            tokens.push(NumberTemplateToken::SignAny);
+            index += 2;
+            continue;
+        }
+        if starts_with_ignore_ascii_case(&chars, index, "TH") {
+            // PostgreSQL skips the input characters matching a TH suffix.
+            index += 2;
+            continue;
+        }
+        let character = chars[index];
+        if character == '"' {
+            // A double-quoted string is literal text in PostgreSQL templates.
+            index += 1;
+            while index < chars.len() && chars[index] != '"' {
+                tokens.push(NumberTemplateToken::Literal(chars[index]));
+                index += 1;
+            }
+            if index < chars.len() {
+                index += 1;
+            }
+            continue;
+        }
+        let token = match character {
+            '9' | '0' => NumberTemplateToken::Digit,
+            'D' | 'd' | '.' => NumberTemplateToken::Decimal,
+            'G' | 'g' | ',' => NumberTemplateToken::Group,
+            'L' | 'l' => NumberTemplateToken::Currency,
+            'S' | 's' => NumberTemplateToken::Sign,
+            _ => NumberTemplateToken::Literal(character),
+        };
+        tokens.push(token);
+        index += 1;
+    }
+    if tokens
+        .iter()
+        .filter(|token| **token == NumberTemplateToken::Decimal)
+        .count()
+        > 1
+    {
+        return Err(FuncError::InvalidArgument(
+            "multiple decimal points".to_owned(),
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Builds PostgreSQL's invalid input syntax error for `numeric`.
+fn invalid_numeric_input(input: &str) -> FuncError {
+    FuncError::InvalidTextRepresentation(format!(
+        "invalid input syntax for type numeric: \"{input}\""
+    ))
+}
+
+/// Mutable state while matching input against a `to_number` template.
+struct NumberTemplateState {
+    /// Input characters.
+    chars: Vec<char>,
+    /// Current input position.
+    position: usize,
+    /// Whether a negative sign was read.
+    negative: bool,
+    /// Integer digits read so far.
+    integer: String,
+    /// Fractional digits read so far.
+    fraction: String,
+    /// Whether the decimal point has been read.
+    decimal_seen: bool,
+    /// Whether at least one digit was read.
+    saw_digit: bool,
+    /// Whether the first digit position has been processed.
+    first_digit_seen: bool,
+}
+
+impl NumberTemplateState {
+    /// Creates parser state for `input`.
+    fn new(input: &str) -> Self {
+        let chars: Vec<char> = input.chars().collect();
+        let mut state = Self {
+            chars,
+            position: 0,
+            negative: false,
+            integer: String::new(),
+            fraction: String::new(),
+            decimal_seen: false,
+            saw_digit: false,
+            first_digit_seen: false,
+        };
+        state.skip_whitespace();
+        state
+    }
+
+    /// Returns the current input character.
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.position).copied()
+    }
+
+    /// Skips ASCII whitespace at the current position.
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.position += 1;
+        }
+    }
+
+    /// Consumes an optional leading or trailing sign.
+    fn consume_sign(&mut self, allow_brackets: bool) {
+        if let Some(character) = self.peek() {
+            match character {
+                '-' => {
+                    self.negative = true;
+                    self.position += 1;
+                }
+                '+' => {
+                    self.position += 1;
+                }
+                '<' | '(' if allow_brackets => {
+                    self.negative = true;
+                    self.position += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads one digit for a `9`/`0` template position.
+    fn read_digit(&mut self, allow_brackets: bool) {
+        if !self.first_digit_seen {
+            self.first_digit_seen = true;
+            self.consume_sign(allow_brackets);
+        }
+        if let Some(character) = self.peek() {
+            if let Some(digit) = character.to_digit(10) {
+                if self.decimal_seen {
+                    self.fraction.push(char::from_digit(digit, 10).unwrap_or('0'));
+                } else {
+                    self.integer.push(char::from_digit(digit, 10).unwrap_or('0'));
+                }
+                self.saw_digit = true;
+                self.position += 1;
+            }
+        }
+    }
+
+    /// Builds the numeric text represented by the parsed digits.
+    fn numeric_text(&self) -> String {
+        let mut text = String::new();
+        if self.negative {
+            text.push('-');
+        }
+        if self.integer.is_empty() {
+            text.push('0');
+        } else {
+            text.push_str(&self.integer);
+        }
+        if !self.fraction.is_empty() {
+            text.push('.');
+            text.push_str(&self.fraction);
+        }
+        text
+    }
+}
+
+/// Parses `input` against a tokenized `to_number` template.
+fn parse_number_template(
+    input: &str,
+    tokens: &[NumberTemplateToken],
+) -> Result<Numeric, FuncError> {
+    let has_brackets = tokens.contains(&NumberTemplateToken::Brackets);
+    let has_group = tokens.contains(&NumberTemplateToken::Group);
+    let mut state = NumberTemplateState::new(input);
+    for token in tokens {
+        match *token {
+            NumberTemplateToken::Digit => state.read_digit(has_brackets),
+            NumberTemplateToken::Decimal => {
+                if !state.decimal_seen
+                    && let Some(character) = state.peek()
+                    && (character == '.'
+                        || (character == ',' && !has_group))
+                {
+                    state.decimal_seen = true;
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::Group => {
+                if state.peek() == Some(',') {
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::Currency => {
+                if state
+                    .peek()
+                    .is_some_and(|character| !matches!(character, '0'..='9' | '.' | ',' | '+' | '-'))
+                {
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::Sign | NumberTemplateToken::SignAny => {
+                state.consume_sign(has_brackets);
+                state.first_digit_seen = true;
+            }
+            NumberTemplateToken::MinusPost => {
+                if state.peek() == Some('-') {
+                    state.negative = true;
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::PlusPost => {
+                if state.peek() == Some('+') {
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::Brackets => {
+                if matches!(state.peek(), Some('>' | ')')) {
+                    state.position += 1;
+                }
+            }
+            NumberTemplateToken::Literal(character) => {
+                if matches!(character, '-' | '+') {
+                    state.consume_sign(has_brackets);
+                    state.first_digit_seen = true;
+                } else if state.peek() == Some(character) {
+                    state.position += 1;
+                }
+            }
+        }
+    }
+    if has_brackets && matches!(state.peek(), Some('>' | ')')) {
+        state.position += 1;
+    }
+    state.skip_whitespace();
+    if state.position < state.chars.len() || !state.saw_digit {
+        return Err(invalid_numeric_input(input));
+    }
+    let number = state.numeric_text();
+    Numeric::parse(&number).map_err(|_| invalid_numeric_input(input))
+}
+
+/// `to_number(text, template)`: parses a number using a PostgreSQL numeric
+/// template.
+///
+/// Supports digit positions (`9`, `0`), decimal points (`.`/`D`/`d`),
+/// group separators (`,`/`G`/`g`), sign patterns (`-`/`+`/`S`/`SG`/`MI`/`PL`/
+/// `PR`), currency markers (`L`), `FM` fill mode and double-quoted literal
+/// text. An empty template returns `NULL`, matching PostgreSQL. Mismatched
+/// input reports SQLSTATE `22P02`.
+fn to_number(args: &[Datum]) -> Result<Datum, FuncError> {
+    let input = text_arg(args, 0)?;
+    let template = text_arg(args, 1)?;
+    if template.is_empty() {
+        return Ok(Datum::Null);
+    }
+    let tokens = tokenize_number_template(template)?;
+    let value = parse_number_template(input, &tokens)?;
+    Ok(Datum::Numeric(value))
 }
 
 /// Month names used by `to_char` and `to_date`.

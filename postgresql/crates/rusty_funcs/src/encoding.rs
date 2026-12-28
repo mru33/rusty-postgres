@@ -3,14 +3,14 @@
 use std::cmp::Ordering;
 
 use rusty_encoding::{
-    CollationRegistry, Encoding, NormalizationForm, char_length as encoded_char_length,
+    CollationRegistry, Encoding, NormalizationForm, case_fold, char_length as encoded_char_length,
     convert_from_utf8, convert_to_utf8, initcap as fold_initcap,
     is_normalized as encoding_is_normalized, like_escape, lower as fold_lower,
     normalize as encoding_normalize, octet_length as encoded_octet_length,
     to_ascii as encode_to_ascii, upper as fold_upper,
 };
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_INT8, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_BYTEA, OID_INT4, OID_INT8, OID_NAME, OID_TEXT};
 
 use crate::codec;
 use crate::error::FuncError;
@@ -57,6 +57,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT4,
         true,
         pg_char_to_encoding,
+    )?;
+    scalar(
+        registry,
+        "pg_client_encoding",
+        &[],
+        OID_NAME,
+        true,
+        pg_client_encoding,
+    )?;
+    scalar(
+        registry,
+        "pg_encoding_max_length",
+        &[OID_INT4],
+        OID_INT4,
+        true,
+        pg_encoding_max_length,
     )?;
     scalar(registry, "octet_length", text, OID_INT4, true, octet_length)?;
     scalar(registry, "bit_length", text, OID_INT4, true, bit_length)?;
@@ -192,6 +208,24 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     scalar(registry, "lower", text, OID_TEXT, true, lower)?;
     scalar(registry, "upper", text, OID_TEXT, true, upper)?;
     scalar(registry, "initcap", text, OID_TEXT, true, initcap)?;
+    scalar(registry, "casefold", text, OID_TEXT, true, casefold)?;
+    scalar(registry, "unicode_version", &[], OID_TEXT, true, unicode_version)?;
+    scalar(
+        registry,
+        "icu_unicode_version",
+        &[],
+        OID_TEXT,
+        true,
+        icu_unicode_version,
+    )?;
+    scalar(
+        registry,
+        "unicode_assigned",
+        text,
+        OID_BOOL,
+        true,
+        unicode_assigned,
+    )?;
     scalar(registry, "md5", text, OID_TEXT, true, md5)?;
     scalar(registry, "sha224", &[OID_BYTEA], OID_BYTEA, true, sha224)?;
     scalar(registry, "sha256", &[OID_BYTEA], OID_BYTEA, true, sha256)?;
@@ -233,6 +267,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         convert,
     )?;
 
+    scalar(
+        registry,
+        "pg_collation_for",
+        &[crate::registry::OID_ANY],
+        OID_TEXT,
+        false,
+        pg_collation_for,
+    )?;
     for (name, function) in [
         (
             "text_eq_collate",
@@ -480,6 +522,15 @@ fn normalization_form(args: &[Datum], index: usize) -> Result<NormalizationForm,
     }
 }
 
+/// `pg_collation_for(any)`: the collation of the argument.
+///
+/// The registry has no per-expression collation metadata; this server's
+/// default collation is named `default`, matching
+/// [`rusty_encoding::DefaultCollation`].
+fn pg_collation_for(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("default".to_owned()))
+}
+
 /// `normalize(text)`.
 fn normalize(args: &[Datum]) -> Result<Datum, FuncError> {
     let text = text_arg(args, 0)?;
@@ -579,6 +630,29 @@ fn crc32c(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = crc32_with_polynomial(bytea_arg(args, 0)?, 0x82f6_3b78);
     Ok(Datum::Int8(i64::from(value)))
 }
+
+/// Maximum bytes per character for each PostgreSQL encoding number.
+const ENCODING_MAX_LENGTH: [i32; 42] = [
+    1, // SQL_ASCII
+    3, // EUC_JP
+    3, // EUC_CN
+    3, // EUC_KR
+    4, // EUC_TW
+    3, // EUC_JIS_2004
+    4, // UTF8
+    4, // MULE_INTERNAL
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // LATIN1 .. LATIN10
+    1, 1, 1, 1, 1, 1, 1, 1, // WIN1256 .. ISO_8859_5
+    1, 1, 1, 1, // ISO_8859_6 .. WIN1250
+    1, 1, 1, 1, 1, // WIN1253 .. KOI8U
+    2, // SJIS
+    2, // BIG5
+    2, // GBK
+    3, // UHC
+    4, // GB18030
+    3, // JOHAB
+    2, // SHIFT_JIS_2004
+];
 
 /// Official PostgreSQL encoding names indexed by encoding number.
 const ENCODING_NAMES: [&str; 42] = [
@@ -701,6 +775,85 @@ fn pg_encoding_to_char(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `pg_char_to_encoding(encoding text)`.
 fn pg_char_to_encoding(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Int4(char_to_encoding(text_arg(args, 0)?)))
+}
+
+/// `pg_client_encoding()`: the client encoding name.
+///
+/// This server always uses UTF-8, so the result is `UTF8`; the return type is
+/// `name`, matching PostgreSQL.
+fn pg_client_encoding(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("UTF8".to_owned()))
+}
+
+/// `pg_encoding_max_length(encoding int4)`.
+///
+/// Returns the maximum bytes per character for a valid PostgreSQL encoding
+/// number, or `NULL` for an invalid encoding, matching PostgreSQL.
+fn pg_encoding_max_length(args: &[Datum]) -> Result<Datum, FuncError> {
+    let code = int_arg(args, 0)?;
+    let length = usize::try_from(code)
+        .ok()
+        .and_then(|index| ENCODING_MAX_LENGTH.get(index))
+        .copied();
+    Ok(length.map_or(Datum::Null, Datum::Int4))
+}
+
+/// `casefold(text)`: full Unicode case folding.
+fn casefold(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(case_fold(text_arg(args, 0)?)))
+}
+
+/// `unicode_version()`: Unicode version used by this build.
+///
+/// Matches the Unicode version PostgreSQL 18 reports.
+fn unicode_version(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("16.0".to_owned()))
+}
+
+/// `icu_unicode_version()`.
+///
+/// This build does not link ICU, so PostgreSQL's behavior is to return `NULL`.
+fn icu_unicode_version(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `unicode_assigned(text)`: whether every character is an assigned Unicode
+/// code point.
+///
+/// Rust's standard library does not expose the general category property.
+/// Assigned characters are approximated with the available `char` predicates
+/// plus the common combining-mark, format, variation-selector and private-use
+/// ranges; unassigned holes such as U+0378 are reported as unassigned.
+fn unicode_assigned(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    Ok(Datum::Bool(text.chars().all(is_assigned_char)))
+}
+
+/// Approximation of "Unicode general category is not `Cn`".
+fn is_assigned_char(character: char) -> bool {
+    if character.is_alphanumeric()
+        || character.is_whitespace()
+        || character.is_control()
+        || character.is_ascii_punctuation()
+    {
+        return true;
+    }
+    matches!(
+        character as u32,
+        0x0300..=0x036f // Combining Diacritical Marks
+            | 0x1ab0..=0x1aff // Combining Diacritical Marks Extended
+            | 0x1dc0..=0x1dff // Combining Diacritical Marks Supplement
+            | 0x2000..=0x2bff // punctuation, currency symbols, arrows, math symbols
+            | 0x3000..=0x303f // CJK punctuation
+            | 0xe000..=0xf8ff // private use area
+            | 0xfe00..=0xfe0f // variation selectors
+            | 0xfe20..=0xfe2f // combining half marks
+            | 0xfe30..=0xfe4f // CJK compatibility forms
+            | 0xfeff
+            | 0xff00..=0xffef // halfwidth and fullwidth forms
+            | 0xf0000..=0xffffd // supplementary private use areas
+            | 0x100000..=0x10fffd
+    )
 }
 
 /// `to_ascii(text)`: approximate the database encoding (UTF-8) conversion.

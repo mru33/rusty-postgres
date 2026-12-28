@@ -6,13 +6,48 @@
 
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT8, OID_INET, OID_INT4, OID_NAME, OID_NAME_ARRAY, OID_TEXT, OID_XID8,
+    OID_BOOL, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_NAME, OID_NAME_ARRAY,
+    OID_OID, OID_REGCLASS, OID_REGCLASS_ARRAY, OID_TEXT, OID_VOID, OID_XID8,
 };
 
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility};
+use crate::introspect::catalog_introspect;
 use crate::oid_names::OID_TEXT_ARRAY;
-use crate::registry::Registry;
+use crate::registry::{OID_ANY, Registry};
+use crate::typeinfo::resolve_relation_name;
+
+/// Relation argument signatures accepted by relation-oriented helpers.
+const RELATION_SIGNATURES: [&[u32]; 5] = [
+    &[OID_REGCLASS],
+    &[OID_OID],
+    &[OID_INT4],
+    &[OID_INT8],
+    &[OID_TEXT],
+];
+
+/// `(relation, include_triggers)` signatures.
+const RELATION_BOOL_SIGNATURES: [&[u32]; 5] = [
+    &[OID_REGCLASS, OID_BOOL],
+    &[OID_OID, OID_BOOL],
+    &[OID_INT4, OID_BOOL],
+    &[OID_INT8, OID_BOOL],
+    &[OID_TEXT, OID_BOOL],
+];
+
+/// `(relation, attnum, include_triggers)` signatures.
+const RELATION_ATT_BOOL_SIGNATURES: [&[u32]; 10] = [
+    &[OID_REGCLASS, OID_INT2, OID_BOOL],
+    &[OID_REGCLASS, OID_INT4, OID_BOOL],
+    &[OID_OID, OID_INT2, OID_BOOL],
+    &[OID_OID, OID_INT4, OID_BOOL],
+    &[OID_INT4, OID_INT2, OID_BOOL],
+    &[OID_INT4, OID_INT4, OID_BOOL],
+    &[OID_INT8, OID_INT2, OID_BOOL],
+    &[OID_INT8, OID_INT4, OID_BOOL],
+    &[OID_TEXT, OID_INT2, OID_BOOL],
+    &[OID_TEXT, OID_INT4, OID_BOOL],
+];
 
 /// Registers session and system information functions.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
@@ -182,6 +217,176 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     registry.register_builtin("pg_is_in_backup", &[], OID_BOOL, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_is_in_backup))?;
     registry.register_builtin("pg_postmaster_start_time", &[], OID_TEXT, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_postmaster_start_time))?;
     registry.register_builtin("pg_conf_load_time", &[], OID_TEXT, FunctionKind::Scalar, Volatility::Stable, true, Implementation::Scalar(pg_conf_load_time))?;
+
+    // Session query/username helpers.
+    registry.register_builtin(
+        "current_query",
+        &[],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        false,
+        Implementation::Scalar(current_query),
+    )?;
+    registry.register_builtin(
+        "getpgusername",
+        &[],
+        OID_NAME,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(getpgusername),
+    )?;
+
+    // Notification and configuration-control stubs.
+    registry.register_builtin(
+        "pg_notify",
+        &[OID_TEXT, OID_TEXT],
+        OID_VOID,
+        FunctionKind::Scalar,
+        Volatility::Volatile,
+        false,
+        Implementation::Scalar(pg_notify),
+    )?;
+    for (name, function) in [
+        ("pg_reload_conf", pg_reload_conf as crate::function::ScalarFn),
+        ("pg_rotate_logfile", pg_rotate_logfile),
+        ("pg_is_wal_replay_paused", pg_is_wal_replay_paused),
+    ] {
+        registry.register_builtin(
+            name,
+            &[],
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(function),
+        )?;
+    }
+
+    // Row security and relation/column updatability.
+    for args in [
+        &[OID_TEXT][..],
+        &[OID_OID],
+        &[OID_INT4],
+        &[OID_INT8],
+        &[OID_REGCLASS],
+    ] {
+        registry.register_builtin(
+            "row_security_active",
+            args,
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(row_security_active),
+        )?;
+    }
+    for args in RELATION_BOOL_SIGNATURES {
+        registry.register_builtin(
+            "pg_relation_is_updatable",
+            args,
+            OID_INT4,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(pg_relation_is_updatable),
+        )?;
+    }
+    for args in RELATION_ATT_BOOL_SIGNATURES {
+        registry.register_builtin(
+            "pg_column_is_updatable",
+            args,
+            OID_BOOL,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(pg_column_is_updatable),
+        )?;
+    }
+
+    // Partition helpers.
+    for args in RELATION_SIGNATURES {
+        registry.register_builtin(
+            "pg_partition_root",
+            args,
+            OID_REGCLASS,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(pg_partition_root),
+        )?;
+        registry.register_builtin(
+            "pg_partition_ancestors",
+            args,
+            OID_REGCLASS_ARRAY,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(pg_partition_ancestors),
+        )?;
+    }
+
+    // Sequence/relation/default helpers without catalog or storage access.
+    for args in RELATION_SIGNATURES {
+        registry.register_builtin(
+            "pg_sequence_last_value",
+            args,
+            OID_INT8,
+            FunctionKind::Scalar,
+            Volatility::Volatile,
+            true,
+            Implementation::Scalar(missing_value),
+        )?;
+    }
+    for args in [
+        &[OID_OID, OID_OID][..],
+        &[OID_INT4, OID_INT4],
+        &[OID_OID, OID_INT4],
+        &[OID_INT4, OID_OID],
+    ] {
+        registry.register_builtin(
+            "pg_filenode_relation",
+            args,
+            OID_REGCLASS,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(missing_value),
+        )?;
+    }
+    for args in [
+        &[OID_OID, OID_INT4][..],
+        &[OID_INT4, OID_INT4],
+    ] {
+        registry.register_builtin(
+            "pg_get_function_arg_default",
+            args,
+            OID_TEXT,
+            FunctionKind::Scalar,
+            Volatility::Stable,
+            true,
+            Implementation::Scalar(missing_value),
+        )?;
+    }
+    registry.register_builtin(
+        "pg_column_compression",
+        &[OID_ANY],
+        OID_TEXT,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(missing_value),
+    )?;
+    registry.register_builtin(
+        "pg_column_toast_chunk_id",
+        &[OID_ANY],
+        OID_OID,
+        FunctionKind::Scalar,
+        Volatility::Stable,
+        true,
+        Implementation::Scalar(missing_value),
+    )?;
     Ok(())
 }
 
@@ -365,4 +570,130 @@ fn pg_postmaster_start_time(_: &[Datum]) -> Result<Datum, FuncError> {
 
 fn pg_conf_load_time(_: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Text("2026-01-01 00:00:00+00".to_owned()))
+}
+
+/// Extracts a relation reference, resolving well-known relation names and
+/// numeric OIDs.
+fn relation_oid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(Datum::RegClass(value)) => Ok(value.0),
+        Some(Datum::RegType(value)) => Ok(value.0),
+        Some(Datum::RegRole(value)) => Ok(value.0),
+        Some(Datum::RegNamespace(value)) => Ok(value.0),
+        Some(Datum::RegProc(value)) => Ok(value.0),
+        Some(Datum::Int4(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Int8(value)) => u32::try_from(*value).map_err(|_| FuncError::Overflow),
+        Some(Datum::Text(value)) => Ok(resolve_relation_name(value).unwrap_or(0)),
+        other => Err(wrong_type("regclass", other)),
+    }
+}
+
+/// Extracts an integer attribute number.
+fn int2_like_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int2(value)) => Ok(i32::from(*value)),
+        Some(Datum::Int4(value)) => Ok(*value),
+        Some(Datum::Int8(value)) => i32::try_from(*value).map_err(|_| FuncError::Overflow),
+        other => Err(wrong_type("smallint", other)),
+    }
+}
+
+/// Returns whether `oid` is known to be a view from the installed catalog
+/// introspection snapshot.
+fn relation_is_view(oid: u32) -> bool {
+    catalog_introspect().is_some_and(|data| data.viewdefs.contains_key(&oid))
+}
+
+/// A constant `void`/`NULL` result used by stub functions.
+fn missing_value(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `current_query()`: the text of the current query.
+///
+/// The registry has no active portal, so this returns the empty string.
+fn current_query(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text(String::new()))
+}
+
+/// `getpgusername()`: the current user name.
+fn getpgusername(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Text("postgres".to_owned()))
+}
+
+/// `pg_notify(channel, payload)`: asynchronous notifications are statement-level
+/// in PostgreSQL; this scalar stub accepts the arguments and returns `void`.
+fn pg_notify(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Null)
+}
+
+/// `pg_reload_conf()`: signal the postmaster to reload configuration.
+fn pg_reload_conf(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(true))
+}
+
+/// `pg_rotate_logfile()`: no logging collector is running.
+fn pg_rotate_logfile(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_is_wal_replay_paused()`: WAL replay is not paused.
+fn pg_is_wal_replay_paused(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `row_security_active(relation)`: row-level security is not active.
+fn row_security_active(_: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(false))
+}
+
+/// `pg_relation_is_updatable(relation, include_triggers)`.
+///
+/// The event bitmask is 4 (INSERT) | 8 (UPDATE) | 16 (DELETE) = 28 for an
+/// ordinary table. Relations known to be views through the catalog snapshot
+/// are not updatable (0), as are the invalid OID 0.
+fn pg_relation_is_updatable(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    match args.get(1) {
+        Some(Datum::Bool(_)) => {}
+        other => return Err(wrong_type("boolean", other)),
+    }
+    if oid == 0 || relation_is_view(oid) {
+        Ok(Datum::Int4(0))
+    } else {
+        Ok(Datum::Int4(28))
+    }
+}
+
+/// `pg_column_is_updatable(relation, attnum, include_triggers)`.
+///
+/// Positive columns of ordinary tables are updatable; system columns
+/// (`attnum <= 0`), invalid relations and views are not.
+fn pg_column_is_updatable(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    let attnum = int2_like_arg(args, 1)?;
+    match args.get(2) {
+        Some(Datum::Bool(_)) => {}
+        other => return Err(wrong_type("boolean", other)),
+    }
+    let updatable = oid != 0 && attnum > 0 && !relation_is_view(oid);
+    Ok(Datum::Bool(updatable))
+}
+
+/// `pg_partition_root(relation)`: the top-most parent of a partition tree.
+///
+/// The registry has no partition catalog, so the input relation is treated as
+/// its own root and returned unchanged.
+fn pg_partition_root(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Oid(relation_oid_arg(args, 0)?))
+}
+
+/// `pg_partition_ancestors(relation)`: ancestors including the relation itself.
+///
+/// Returned as a `regclass[]` array (this crate's set-returning convention);
+/// without partition catalog state it contains only the input relation.
+fn pg_partition_ancestors(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = relation_oid_arg(args, 0)?;
+    Ok(Datum::Array(vec![Datum::Oid(oid)]))
 }
