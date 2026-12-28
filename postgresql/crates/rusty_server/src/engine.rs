@@ -114,7 +114,7 @@ use crate::ddl::{
     write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
-use crate::error::{DbError, sqlstate};
+use crate::error::{DbError, LockWait, sqlstate};
 use crate::guc::{GucMap, GucSource};
 use crate::state::SessionState;
 use crate::stats::{self, StatsHandle};
@@ -806,6 +806,10 @@ pub(crate) struct EngineInner {
     ddl_undo_suppressed: bool,
     /// Command id of the statement currently executing.
     current_command_id: u32,
+    /// Row-level lock requested by the current `SELECT ... FOR ...` statement.
+    current_row_lock: Option<RowLockSpec>,
+    /// Savepoint level used for locks taken by the current statement.
+    current_lock_level: u32,
     /// Row-level undo history for savepoint rollbacks.
     undo: Rc<RefCell<UndoLog>>,
     /// Whether the statement currently executing should record undo entries.
@@ -1209,6 +1213,8 @@ impl Engine {
             ddl_transactions: BTreeMap::new(),
             ddl_undo_suppressed: false,
             current_command_id: 0,
+            current_row_lock: None,
+            current_lock_level: 0,
             undo: Rc::new(RefCell::new(UndoLog::default())),
             track_undo: false,
             current_xid: TransactionId::INVALID,
@@ -2184,6 +2190,7 @@ impl DomainConstraint {
 /// Runtime description of one relation used by foreign key enforcement.
 #[derive(Clone, Debug)]
 struct RelationRuntime {
+    name: String,
     method: AccessMethod,
     attnums: Vec<i16>,
     names: Vec<String>,
@@ -2352,6 +2359,13 @@ struct RlsRelation {
     current_user: String,
 }
 
+/// The row lock taken for each row of a `SELECT ... FOR ...` statement.
+#[derive(Clone, Copy, Debug)]
+struct RowLockSpec {
+    mode: TxnLockMode,
+    wait: WaitPolicy,
+}
+
 /// Heap or columnar relations and the MVCC view of one statement, shared by
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
@@ -2379,6 +2393,10 @@ struct HeapStore {
     dirty: BTreeSet<u32>,
     undo: Rc<RefCell<UndoLog>>,
     track_undo: bool,
+    transactions: Arc<SharedTransactions>,
+    row_lock: Option<RowLockSpec>,
+    lock_level: u32,
+    pending_row_lock: Option<DbError>,
     inserted: u64,
     updated: u64,
     deleted: u64,
@@ -2393,6 +2411,81 @@ struct Counts {
 }
 
 impl HeapStore {
+    /// Returns the relation name used in row lock error messages.
+    fn relation_display_name(&self, oid: Oid) -> String {
+        self.relation_runtime
+            .get(&oid.value())
+            .map(|runtime| runtime.name.clone())
+            .unwrap_or_else(|| oid.value().to_string())
+    }
+
+    /// Acquires a row lock for the current transaction.
+    ///
+    /// Returns `Ok(true)` when the lock was acquired or already held, `Ok(false)`
+    /// when the row was skipped by `SKIP LOCKED`, and a [`DbError`] carrying a
+    /// [`LockWait`] when the session must wait for another transaction.
+    fn acquire_row_lock(
+        &mut self,
+        oid: Oid,
+        raw_row: u64,
+        spec: RowLockSpec,
+    ) -> Result<bool, DbError> {
+        let owner = LockOwner::transaction(self.backend_pid, self.xid.as_u32());
+        let request = LockRequest::new(
+            owner,
+            LockTag::row(DATABASE_OID, oid.value(), raw_row),
+            spec.mode,
+        )
+        .with_level(self.lock_level);
+        let probe = if spec.wait == WaitPolicy::Block {
+            WaitPolicy::NoWait
+        } else {
+            spec.wait
+        };
+        match self
+            .transactions
+            .locks
+            .acquire(request, probe, None, None)
+        {
+            Ok(()) => Ok(true),
+            Err(rusty_txn::TxnError::Skipped) => Ok(false),
+            Err(rusty_txn::TxnError::LockNotAvailable { .. }) => {
+                let relation = self.relation_display_name(oid);
+                let message =
+                    format!("could not obtain lock on row in relation \"{relation}\"");
+                let mut error = DbError::new("55P03", message);
+                if spec.wait == WaitPolicy::Block {
+                    error.wait = Some(LockWait {
+                        request,
+                        policy: WaitPolicy::Block,
+                    });
+                }
+                self.pending_row_lock = Some(error.clone());
+                Err(error)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Locks scanned rows for a `SELECT ... FOR ...` statement, dropping rows
+    /// skipped by `SKIP LOCKED`.
+    fn lock_scanned_rows(
+        &mut self,
+        oid: Oid,
+        rows: Vec<(Vec<Datum>, u64)>,
+    ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
+        let Some(spec) = self.row_lock else {
+            return Ok(rows);
+        };
+        let mut kept = Vec::with_capacity(rows.len());
+        for (row, raw_row) in rows {
+            if self.acquire_row_lock(oid, raw_row, spec)? {
+                kept.push((row, raw_row));
+            }
+        }
+        Ok(kept)
+    }
+
     /// Scans a relation through the heap or the columnar MVCC path.
     fn scan_rows(
         &mut self,
@@ -2476,7 +2569,8 @@ impl HeapStore {
                 rows
             }
         };
-        self.filter_rls_rows(oid, rows, command)
+        let rows = self.filter_rls_rows(oid, rows, command)?;
+        self.lock_scanned_rows(oid, rows)
     }
 
     /// Filters scanned rows through the relation's row-level security
@@ -2916,6 +3010,16 @@ impl HeapStore {
                         .map_err(heap_error)?
                 };
                 let new_tid = encode_heap_tid(new_tid);
+                let history_tid = encode_heap_tid(old_version);
+                // A HOT update moves the snapshot-visible old version to a
+                // new line pointer; lock it under the same owner as the
+                // original tuple so concurrent scans conflict.
+                let lock_spec = RowLockSpec {
+                    mode: TxnLockMode::Update,
+                    wait: WaitPolicy::Block,
+                };
+                self.acquire_row_lock(oid, history_tid, lock_spec)?;
+                self.acquire_row_lock(oid, new_tid, lock_spec)?;
                 if self.track_undo && xid.is_normal() {
                     self.undo.borrow_mut().record(
                         xid.as_u32(),
@@ -3084,6 +3188,23 @@ impl HeapStore {
         old: &[Datum],
         new: Vec<Datum>,
     ) -> Result<Vec<Datum>, DbError> {
+        let row_key = match raw_tid {
+            Some(raw) => raw,
+            None => match method {
+                AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, old, false)?),
+                AccessMethod::Columnar => {
+                    encode_row_id(self.find_columnar_row_id_in(oid, old, false)?)
+                }
+            },
+        };
+        self.acquire_row_lock(
+            oid,
+            row_key,
+            RowLockSpec {
+                mode: TxnLockMode::Update,
+                wait: WaitPolicy::Block,
+            },
+        )?;
         let mut new = new;
         self.compute_generated_columns(oid, &mut new)?;
         self.check_rls_with_check(oid, &new, RlsCommand::Update)?;
@@ -3103,6 +3224,23 @@ impl HeapStore {
         raw_tid: Option<u64>,
         row: &[Datum],
     ) -> Result<(), DbError> {
+        let row_key = match raw_tid {
+            Some(raw) => raw,
+            None => match method {
+                AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, row, false)?),
+                AccessMethod::Columnar => {
+                    encode_row_id(self.find_columnar_row_id_in(oid, row, false)?)
+                }
+            },
+        };
+        self.acquire_row_lock(
+            oid,
+            row_key,
+            RowLockSpec {
+                mode: TxnLockMode::Update,
+                wait: WaitPolicy::Block,
+            },
+        )?;
         self.check_parent_delete_restrict(oid, row)?;
         self.storage_delete_at(oid, method, raw_tid, row)?;
         self.run_parent_delete_actions(oid, row)
@@ -3994,6 +4132,7 @@ impl EngineInner {
             }
         };
         self.current_xid = context.xid.unwrap_or(TransactionId::INVALID);
+        self.current_lock_level = context.level();
         let previous_track_undo = self.track_undo;
         self.track_undo = context.explicit && !context.savepoints.is_empty();
         if let Err(error) = self.acquire_statement_locks(&statement, &mut context) {
@@ -4001,9 +4140,11 @@ impl EngineInner {
             // can wait and retry the statement; any other error ends it.
             self.track_undo = previous_track_undo;
             if error.wait.is_none() {
-                self.end_statement(&mut context, implicit, false);
+                let end_implicit = implicit || !context.explicit;
+                self.end_statement(&mut context, end_implicit, false);
             }
             self.current_xid = TransactionId::INVALID;
+            self.current_lock_level = 0;
             return (context, Err(error));
         }
         let current_xid = context.xid.unwrap_or(TransactionId::INVALID);
@@ -4031,11 +4172,18 @@ impl EngineInner {
         }
 
         self.track_undo = previous_track_undo;
-        self.end_statement(&mut context, implicit, result.is_ok());
+        if result.as_ref().err().is_some_and(|error| error.wait.is_some()) {
+            // Keep the transaction (including its xid and any row locks the
+            // session acquires while waiting) open for the retry.
+        } else {
+            let end_implicit = implicit || !context.explicit;
+            self.end_statement(&mut context, end_implicit, result.is_ok());
+        }
         if !cacheable {
             self.invalidate_plan_cache();
         }
         self.current_xid = TransactionId::INVALID;
+        self.current_lock_level = 0;
         self.current_command_id = 0;
         (context, result)
     }
@@ -7193,6 +7341,7 @@ impl EngineInner {
             runtime.insert(
                 relation.oid.value(),
                 RelationRuntime {
+                    name: relation.name.clone(),
                     method: AccessMethod::from_name(&relation.options.access_method),
                     attnums: visible
                         .iter()
@@ -21428,7 +21577,12 @@ impl EngineInner {
     ) -> Result<QueryResult, DbError> {
         let statement = self.rewrite_sequence_statement(statement, session_id)?;
         let plan = self.plan(&statement, session_id)?;
-        let (batches, _) = self.execute_plan(
+        let row_lock = match &statement {
+            Statement::Select(select) => select_row_lock_spec(select),
+            _ => None,
+        };
+        let previous_row_lock = std::mem::replace(&mut self.current_row_lock, row_lock);
+        let execution = self.execute_plan(
             &plan,
             params,
             snapshot,
@@ -21438,7 +21592,9 @@ impl EngineInner {
             None,
             session_id,
             user,
-        )?;
+        );
+        self.current_row_lock = previous_row_lock;
+        let (batches, _) = execution?;
         let fields = plan
             .schema()
             .iter()
@@ -23530,6 +23686,10 @@ impl EngineInner {
             dirty: BTreeSet::new(),
             undo: Rc::clone(&self.undo),
             track_undo: self.track_undo,
+            transactions: Arc::clone(&self.transactions),
+            row_lock: self.current_row_lock,
+            lock_level: self.current_lock_level,
+            pending_row_lock: None,
             inserted: 0,
             updated: 0,
             deleted: 0,
@@ -23625,10 +23785,14 @@ impl EngineInner {
             updated: heap.updated,
             deleted: heap.deleted,
         };
+        let pending_row_lock = heap.pending_row_lock;
         for oid in heap.dirty {
             if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
                 table.flush().map_err(columnar_error)?;
             }
+        }
+        if let Some(error) = pending_row_lock {
+            return Err(error);
         }
         Ok((result?, counts))
     }
@@ -25863,12 +26027,15 @@ fn static_sqlstate(code: &str) -> &'static str {
 
 fn is_write(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_) => statement_has_data_modifying_ctes(statement),
+        Statement::Select(select) => {
+            statement_has_data_modifying_ctes(statement)
+                || !select.locking.is_empty()
+                || matches!(
+                    &select.body,
+                    SelectBody::Simple(simple) if simple.into.is_some()
+                )
+        }
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => true,
-        Statement::Select(select) => matches!(
-            &select.body,
-            SelectBody::Simple(simple) if simple.into.is_some()
-        ),
         Statement::Explain(explain) => explain.analyze && is_write(explain.statement.as_ref()),
         Statement::CreateTable(_)
         | Statement::CreateTableAs(_)
@@ -28148,6 +28315,24 @@ fn encode_heap_tid(tid: Tid) -> u64 {
 /// Encodes a columnar row identifier as the executor's opaque 64-bit value.
 fn encode_row_id(id: RowId) -> u64 {
     (id.part << 32) | u64::from(id.row)
+}
+
+/// Translates the first `FOR UPDATE`/`FOR SHARE` clause of a `SELECT` into a
+/// row lock specification.
+fn select_row_lock_spec(select: &SelectStmt) -> Option<RowLockSpec> {
+    let clause = select.locking.first()?;
+    let mode = match clause.strength {
+        rusty_sql::ast::LockStrength::Update => TxnLockMode::Update,
+        rusty_sql::ast::LockStrength::NoKeyUpdate => TxnLockMode::NoKeyUpdate,
+        rusty_sql::ast::LockStrength::Share => TxnLockMode::Share,
+        rusty_sql::ast::LockStrength::KeyShare => TxnLockMode::KeyShare,
+    };
+    let wait = match clause.wait {
+        rusty_sql::ast::LockWait::Default => WaitPolicy::Block,
+        rusty_sql::ast::LockWait::NoWait => WaitPolicy::NoWait,
+        rusty_sql::ast::LockWait::SkipLocked => WaitPolicy::SkipLocked,
+    };
+    Some(RowLockSpec { mode, wait })
 }
 
 /// The strongest relation lock a statement needs.
