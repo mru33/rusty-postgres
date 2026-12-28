@@ -12,7 +12,7 @@ use rusty_catalog::{
     PG_PROC_RELATION, RelKind, Relation, RelationOptions,
 };
 use rusty_types::Datum;
-use rusty_types::catalog::RegType;
+use rusty_types::catalog::{RegProc, RegType};
 use rusty_types::oid;
 
 use crate::ddl::DdlState;
@@ -28,6 +28,7 @@ const PG_SEQUENCES_OID: u32 = 13_406;
 const PG_OPERATOR_OID: u32 = 13_407;
 const PG_OPCLASS_OID: u32 = 13_408;
 const PG_CAST_OID: u32 = 13_409;
+const PG_POLICIES_OID: u32 = 13_410;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -135,6 +136,11 @@ const PG_SEQUENCES_COLUMNS: &[ViewColumn] = &[
 const PG_OPERATOR_COLUMNS: &[ViewColumn] = &[
     column("oid", oid::OID_OID),
     column("oprname", oid::OID_NAME),
+    column("oprnamespace", oid::OID_OID),
+    column("oprowner", oid::OID_OID),
+    column("oprkind", oid::OID_CHAR),
+    column("oprcanmerge", oid::OID_BOOL),
+    column("oprcanhash", oid::OID_BOOL),
     column("oprleft", oid::OID_OID),
     column("oprright", oid::OID_OID),
     column("oprresult", oid::OID_OID),
@@ -164,6 +170,27 @@ const PG_CAST_COLUMNS: &[ViewColumn] = &[
     column("castfunc", oid::OID_OID),
     column("castcontext", oid::OID_CHAR),
     column("castmethod", oid::OID_CHAR),
+];
+
+const PG_POLICIES_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("tablename", oid::OID_NAME),
+    column("policyname", oid::OID_NAME),
+    column("permissive", oid::OID_TEXT),
+    column("roles", oid::OID_NAME_ARRAY),
+    column("cmd", oid::OID_TEXT),
+    column("qual", oid::OID_TEXT),
+    column("with_check", oid::OID_TEXT),
+];
+
+/// PostgreSQL 18's complete set of operator names, used to pick operator
+/// function definitions out of the built-in registry.
+const PG18_OPERATOR_NAMES: &[&str] = &[
+    "!!", "!~", "!~*", "!~~", "!~~*", "#", "##", "#-", "#>", "#>>", "%", "&", "&&", "&<",
+    "&<|", "&>", "*", "*<", "*<=", "*<>", "*=", "*>", "*>=", "+", "-", "->", "->>", "-|-", "/",
+    "<", "<->", "<<", "<<=", "<<|", "<=", "<>", "<@", "<^", "=", ">", ">=", ">>", ">>=", ">^",
+    "?", "?#", "?&", "?-", "?-|", "?|", "?||", "@", "@-@", "@>", "@?", "@@", "@@@", "^", "^@", "|",
+    "|&>", "|/", "|>>", "||", "||/", "~", "~*", "~<=~", "~<~", "~=", "~>=~", "~>~", "~~", "~~*",
 ];
 
 const VIEW_RELATIONS: &[ViewRelation] = &[
@@ -216,6 +243,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_CAST_OID,
         name: "pg_cast",
         columns: PG_CAST_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_POLICIES_OID,
+        name: "pg_policies",
+        columns: PG_POLICIES_COLUMNS,
     },
 ];
 
@@ -365,6 +397,102 @@ fn pg_proc_rows(catalog: &Catalog) -> Vec<Vec<Datum>> {
     }
 
     rows
+}
+
+/// Builds the rows of `pg_operator` from the built-in function registry.
+fn pg_operator_rows() -> Vec<Vec<Datum>> {
+    static BUILTINS: OnceLock<rusty_funcs::Registry> = OnceLock::new();
+    let builtins = BUILTINS.get_or_init(rusty_funcs::Registry::bootstrap);
+    let mut seen = BTreeSet::new();
+    let mut entries: Vec<(String, u32, u32, u32, Vec<Datum>)> = Vec::new();
+
+    for def in builtins.iter() {
+        if !PG18_OPERATOR_NAMES.contains(&def.name) {
+            continue;
+        }
+        let left = def.args.first().copied().unwrap_or(0);
+        let right = def.args.get(1).copied().unwrap_or(0);
+        if !seen.insert((def.name, left, right)) {
+            continue;
+        }
+        let row = vec![
+            Datum::Oid(def.oid),
+            Datum::Text(def.name.to_owned()),
+            Datum::Oid(PG_CATALOG_NAMESPACE.value()),
+            Datum::Oid(BOOTSTRAP_SUPERUSER.value()),
+            Datum::Text("b".to_owned()),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Oid(left),
+            Datum::Oid(right),
+            Datum::Oid(def.ret),
+            Datum::Oid(0),
+            Datum::Oid(0),
+            Datum::RegProc(RegProc(def.oid)),
+            Datum::RegProc(RegProc(0)),
+            Datum::RegProc(RegProc(0)),
+        ];
+        entries.push((def.name.to_owned(), left, right, def.oid, row));
+    }
+
+    entries.sort_by(|left, right| {
+        (&left.0, left.1, left.2, left.3).cmp(&(&right.0, right.1, right.2, right.3))
+    });
+    entries.into_iter().map(|entry| entry.4).collect()
+}
+
+/// Builds the rows of `pg_policies` from the catalog's row-level security
+/// policies.
+fn pg_policies_rows(catalog: &Catalog, ddl: &DdlState) -> Vec<Vec<Datum>> {
+    let mut entries: Vec<(String, String, String, Vec<Datum>)> = Vec::new();
+    for policy in ddl.policies.values() {
+        let Ok(relation) = catalog.relation_by_oid(Oid::new(policy.relation)) else {
+            continue;
+        };
+        let Some(schema) = schema_name(catalog, relation) else {
+            continue;
+        };
+        let roles = if policy.roles.is_empty() {
+            vec![Datum::Text("public".to_owned())]
+        } else {
+            policy
+                .roles
+                .iter()
+                .map(|role| Datum::Text(role.clone()))
+                .collect()
+        };
+        let permissive = if policy.permissive {
+            "PERMISSIVE"
+        } else {
+            "RESTRICTIVE"
+        };
+        let qual = policy
+            .qual
+            .as_ref()
+            .map_or(Datum::Null, |qual| Datum::Text(qual.clone()));
+        let with_check = policy
+            .with_check
+            .as_ref()
+            .map_or(Datum::Null, |check| Datum::Text(check.clone()));
+        let row = vec![
+            Datum::Text(schema.clone()),
+            Datum::Text(relation.name.clone()),
+            Datum::Text(policy.name.clone()),
+            Datum::Text(permissive.to_owned()),
+            Datum::Array(roles),
+            Datum::Text(policy.command.to_ascii_uppercase()),
+            qual,
+            with_check,
+        ];
+        entries.push((
+            schema,
+            relation.name.clone(),
+            policy.name.clone(),
+            row,
+        ));
+    }
+    entries.sort_by(|left, right| (&left.0, &left.1, &left.2).cmp(&(&right.0, &right.1, &right.2)));
+    entries.into_iter().map(|entry| entry.3).collect()
 }
 
 /// Generates the rows of every virtual `pg_catalog` view.
@@ -592,8 +720,9 @@ pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<D
         sequence_rows.into_iter().map(|(_, _, row)| row).collect(),
     );
 
-    out.insert(PG_OPERATOR_OID, Vec::new());
+    out.insert(PG_OPERATOR_OID, pg_operator_rows());
     out.insert(PG_OPCLASS_OID, Vec::new());
     out.insert(PG_CAST_OID, Vec::new());
+    out.insert(PG_POLICIES_OID, pg_policies_rows(catalog, ddl));
     out
 }
