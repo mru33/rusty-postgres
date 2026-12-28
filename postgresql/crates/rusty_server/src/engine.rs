@@ -119,9 +119,9 @@ const DATABASE_OID: u32 = 1;
 const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version of the relation metadata layout.
 ///
-/// Version 2 adds inheritance and partition records; version 1 files are
-/// still read for compatibility.
-const RELATIONS_VERSION: u32 = 2;
+/// Version 2 adds inheritance and partition records; version 3 adds the
+/// row-security flags; older files are still read for compatibility.
+const RELATIONS_VERSION: u32 = 3;
 
 /// Maximum number of live rows read per relation when `ANALYZE` builds
 /// statistics. Larger relations are sampled from the first rows up to this cap.
@@ -1183,8 +1183,10 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
-                        rusty_funcs::set_session_context(Some(session));
+                        rusty_funcs::set_session_context(Some(session.clone()));
                         let _guard = SessionContextGuard;
+                        let mut context = context;
+                        context.user = session.user;
                         inner.run_context(context, statement, params, batch_size, &access_method)
                     }
                     None => (context, Err(engine_gone())),
@@ -1620,6 +1622,39 @@ fn reference_action(action: Option<rusty_sql::ast::ReferenceAction>) -> ForeignK
     }
 }
 
+/// The command whose row-level security policies apply to a scan or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RlsCommand {
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl RlsCommand {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// Row-level security state of one relation for the current statement.
+#[derive(Clone, Debug)]
+struct RlsRelation {
+    /// Relation name used in violation messages.
+    name: String,
+    /// Visible column names in storage order.
+    columns: Vec<String>,
+    /// Policies of the relation that apply to the current role.
+    policies: Vec<PolicyMeta>,
+    /// Effective role name used when evaluating policy expressions.
+    current_user: String,
+}
+
 /// Heap or columnar relations and the MVCC view of one statement, shared by
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
@@ -1631,6 +1666,7 @@ struct HeapStore {
     check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
     generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
     relation_runtime: BTreeMap<u32, RelationRuntime>,
+    rls: BTreeMap<u32, RlsRelation>,
     foreign_keys: Vec<ForeignKeyDef>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
@@ -1663,9 +1699,10 @@ impl HeapStore {
         method: AccessMethod,
         column_count: usize,
         batch_size: usize,
+        command: RlsCommand,
     ) -> Result<Vec<Vec<Datum>>, DbError> {
         Ok(self
-            .scan_rows_with_tids(oid, method, column_count, batch_size)?
+            .scan_rows_with_tids(oid, method, column_count, batch_size, command)?
             .into_iter()
             .map(|(row, _)| row)
             .collect())
@@ -1678,6 +1715,7 @@ impl HeapStore {
         method: AccessMethod,
         column_count: usize,
         batch_size: usize,
+        command: RlsCommand,
     ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
         if let Some(relation) = stats::builtin_relation(oid.value()) {
             let rows = self.stats.rows_for(relation.kind);
@@ -1689,7 +1727,7 @@ impl HeapStore {
         if let Some(rows) = self.virtual_rows.get(&oid.value()) {
             return Ok(rows.iter().cloned().map(|row| (row, 0)).collect());
         }
-        match method {
+        let rows = match method {
             AccessMethod::Heap => {
                 let (tuples, blocks) = {
                     let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
@@ -1706,10 +1744,10 @@ impl HeapStore {
                     .record_table_scan(oid.value(), tuples.len() as u64, blocks.max(1));
                 self.stats
                     .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
-                Ok(tuples
+                tuples
                     .into_iter()
                     .map(|tuple| (tuple.values, encode_heap_tid(tuple.tid)))
-                    .collect())
+                    .collect()
             }
             AccessMethod::Columnar => {
                 let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
@@ -1734,9 +1772,70 @@ impl HeapStore {
                 );
                 self.stats
                     .acquire_relation_lock(self.backend_pid, oid.value(), "AccessShareLock");
-                Ok(rows)
+                rows
+            }
+        };
+        self.filter_rls_rows(oid, rows, command)
+    }
+
+    /// Filters scanned rows through the relation's row-level security
+    /// `USING` policies for `command`.
+    fn filter_rls_rows(
+        &self,
+        oid: Oid,
+        rows: Vec<(Vec<Datum>, u64)>,
+        command: RlsCommand,
+    ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
+        let Some(rls) = self.rls.get(&oid.value()) else {
+            return Ok(rows);
+        };
+        let mut visible = Vec::with_capacity(rows.len());
+        for (row, tid) in rows {
+            if rls_row_visible(rls, &row, command)? {
+                visible.push((row, tid));
             }
         }
+        Ok(visible)
+    }
+
+    /// Validates a new or updated row against the relation's row-level
+    /// security `WITH CHECK` policies.
+    fn check_rls_with_check(
+        &self,
+        oid: Oid,
+        row: &[Datum],
+        command: RlsCommand,
+    ) -> Result<(), DbError> {
+        let Some(rls) = self.rls.get(&oid.value()) else {
+            return Ok(());
+        };
+        let mut permissive = false;
+        let mut any_permissive = false;
+        for policy in &rls.policies {
+            if !policy_matches_command(policy, command) {
+                continue;
+            }
+            if !policy.permissive {
+                continue;
+            }
+            any_permissive = true;
+            if rls_policy_with_check(rls, policy, row)? {
+                permissive = true;
+                break;
+            }
+        }
+        if !any_permissive || !permissive {
+            return Err(rls_violation(&rls.name));
+        }
+        for policy in &rls.policies {
+            if !policy_matches_command(policy, command) || policy.permissive {
+                continue;
+            }
+            if !rls_policy_with_check(rls, policy, row)? {
+                return Err(rls_violation(&rls.name));
+            }
+        }
+        Ok(())
     }
 
     /// Returns a snapshot that sees this transaction's changes from the
@@ -2255,6 +2354,7 @@ impl HeapStore {
     ) -> Result<Vec<Datum>, DbError> {
         let mut row = row.to_vec();
         self.compute_generated_columns(oid, &mut row)?;
+        self.check_rls_with_check(oid, &row, RlsCommand::Insert)?;
         self.check_row_constraints(oid, &row)?;
         self.check_unique(oid, &row, None)?;
         self.check_row_foreign_keys(oid, &row)?;
@@ -2272,6 +2372,7 @@ impl HeapStore {
     ) -> Result<Vec<Datum>, DbError> {
         let mut new = new;
         self.compute_generated_columns(oid, &mut new)?;
+        self.check_rls_with_check(oid, &new, RlsCommand::Update)?;
         self.check_row_constraints(oid, &new)?;
         self.check_unique(oid, &new, raw_tid)?;
         self.check_row_foreign_keys(oid, &new)?;
@@ -2559,6 +2660,7 @@ struct HeapProvider {
     mapping: Vec<Option<usize>>,
     defaults: Vec<Option<Datum>>,
     method: AccessMethod,
+    command: RlsCommand,
 }
 
 impl TableProvider for HeapProvider {
@@ -2569,7 +2671,13 @@ impl TableProvider for HeapProvider {
     fn scan(&self, batch_size: usize) -> Result<Box<dyn TableCursor>, ExecError> {
         let mut store = self.store.borrow_mut();
         let scanned = store
-            .scan_rows_with_tids(self.oid, self.method, self.schema.len(), batch_size)
+            .scan_rows_with_tids(
+                self.oid,
+                self.method,
+                self.schema.len(),
+                batch_size,
+                self.command,
+            )
             .map_err(exec_from_db)?;
         let rows = scanned
             .iter()
@@ -2588,7 +2696,13 @@ impl TableProvider for HeapProvider {
     fn fetch(&self, tids: &[ExecTid]) -> Result<Vec<Option<Vec<Datum>>>, ExecError> {
         let mut store = self.store.borrow_mut();
         let rows = store
-            .scan_rows_with_tids(self.oid, self.method, self.schema.len(), 1024)
+            .scan_rows_with_tids(
+                self.oid,
+                self.method,
+                self.schema.len(),
+                1024,
+                self.command,
+            )
             .map_err(exec_from_db)?;
         let by_tid: BTreeMap<u64, Vec<Datum>> =
             rows.into_iter().map(|(row, tid)| (tid, row)).collect();
@@ -3465,6 +3579,7 @@ impl EngineInner {
             batch_size,
             session_id,
             database,
+            user,
         )?;
         let statement = &expanded;
         match statement {
@@ -3491,7 +3606,9 @@ impl EngineInner {
             }
             Statement::CreateCollation(_) => Ok(QueryResult::command("CREATE COLLATION")),
             Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
-            Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
+            Statement::Select(_) => {
+                self.select(statement, params, snapshot, xid, batch_size, session_id, user)
+            }
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 self.modify(
                     statement,
@@ -3655,6 +3772,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                user,
             ),
             Statement::Utility(utility) if utility.kind == "REFRESH" => {
                 // Fallback for non-materialized refresh forms parsed as utility.
@@ -8470,6 +8588,8 @@ impl EngineInner {
                 ("relnatts", Datum::Int2(relnatts)),
                 ("relacl", acl_datum(&relation.acl)),
                 ("relispartition", Datum::Bool(relation.is_partition())),
+                ("relrowsecurity", Datum::Bool(relation.row_security)),
+                ("relforcerowsecurity", Datum::Bool(relation.force_row_security)),
                 (
                     "relpartbound",
                     relation
@@ -9486,6 +9606,24 @@ impl EngineInner {
                     self.catalog
                         .replace_relation(updated)
                         .map_err(catalog_error)?;
+                }
+                AlterTableAction::RowSecurity(action) => {
+                    if expected.is_some() {
+                        return Err(DbError::feature_not_supported(
+                            "ALTER VIEW row security",
+                        ));
+                    }
+                    let mut updated = relation.clone();
+                    if let Some(enable) = action.enable {
+                        updated.row_security = enable;
+                    }
+                    if let Some(force) = action.force {
+                        updated.force_row_security = force;
+                    }
+                    self.catalog
+                        .replace_relation(updated)
+                        .map_err(catalog_error)?;
+                    self.update_class_row(oid, snapshot, xid, command_id)?;
                 }
                 AlterTableAction::AddConstraint(constraint) => match &constraint.kind {
                     rusty_sql::ast::TableConstraintKind::Check(expression) => {
@@ -14636,6 +14774,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                user,
             )?
         } else {
             Vec::new()
@@ -14793,6 +14932,7 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                user,
             )?;
             self.insert_rows_into_storage(oid, &rows, xid, command_id)?;
         }
@@ -14808,6 +14948,7 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        user: &str,
     ) -> Result<Vec<Vec<Datum>>, DbError> {
         let query = self.rewrite_sequence_statement(&Statement::Select(query.clone()), session_id)?;
         let plan = self.plan(&query, session_id)?;
@@ -14820,6 +14961,7 @@ impl EngineInner {
             batch_size.max(1),
             None,
             session_id,
+            user,
         )?;
         Ok(batch_rows(&batches))
     }
@@ -14856,6 +14998,7 @@ impl EngineInner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_materialized_view(
         &mut self,
         stmt: &rusty_sql::ast::RefreshMaterializedViewStmt,
@@ -14864,6 +15007,7 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        user: &str,
     ) -> Result<QueryResult, DbError> {
         if stmt.concurrently && matches!(stmt.with_data, Some(false)) {
             return Err(DbError::new(
@@ -14901,8 +15045,15 @@ impl EngineInner {
                     "stored view definition is not a SELECT",
                 ));
             };
-            let rows =
-                self.query_rows(&query, snapshot, xid, command_id, batch_size, session_id)?;
+            let rows = self.query_rows(
+                &query,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+                user,
+            )?;
             self.insert_rows_into_storage(relation.oid, &rows, xid, command_id)?;
         }
         self.rebuild_indexes_for_relation(relation.oid, snapshot, xid)?;
@@ -16367,6 +16518,7 @@ impl EngineInner {
 
     // -- SELECT -------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select(
         &mut self,
         statement: &Statement,
@@ -16375,6 +16527,7 @@ impl EngineInner {
         xid: TransactionId,
         batch_size: usize,
         session_id: i32,
+        user: &str,
     ) -> Result<QueryResult, DbError> {
         let statement = self.rewrite_sequence_statement(statement, session_id)?;
         let plan = self.plan(&statement, session_id)?;
@@ -16387,6 +16540,7 @@ impl EngineInner {
             batch_size,
             None,
             session_id,
+            user,
         )?;
         let fields = plan
             .schema()
@@ -16432,6 +16586,7 @@ impl EngineInner {
                         batch_size,
                         None,
                         session_id,
+                        user,
                     )?;
                     actual_rows = Some(batch_rows(&batches).len());
                 }
@@ -16465,6 +16620,7 @@ impl EngineInner {
                         batch_size,
                         None,
                         session_id,
+                        user,
                     )?;
                     let rows = batch_rows(&batches).len();
                     let affected = counts.inserted + counts.updated + counts.deleted;
@@ -16592,6 +16748,7 @@ impl EngineInner {
             batch_size,
             Some(relation_oid),
             session_id,
+            user,
         )?;
         let tag = match &plan {
             Plan::Insert(_) => format!("INSERT 0 {}", counts.inserted),
@@ -16680,6 +16837,7 @@ impl EngineInner {
             batch_size,
             Some(relation_oid),
             session_id,
+            user,
             Some(Rc::clone(&capture)),
         )?;
         let captured = std::mem::take(&mut capture.borrow_mut().ops);
@@ -16784,6 +16942,7 @@ impl EngineInner {
             xid,
             command_id,
             session_id,
+            user,
         )?;
         if !after_triggers.is_empty() {
             for (action, stored) in actions.iter().zip(stored_rows.iter()) {
@@ -16992,13 +17151,20 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
         backend_pid: i32,
+        user: &str,
     ) -> Result<(Vec<Vec<Datum>>, Counts), DbError> {
         if actions.is_empty() {
             return Ok((Vec::new(), Counts::default()));
         }
         let method = self.relation_method(relation_oid)?;
-        let mut heap =
-            self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), backend_pid);
+        let mut heap = self.take_heap_store(
+            snapshot,
+            xid,
+            command_id,
+            Some(relation_oid),
+            backend_pid,
+            user,
+        );
         let mut stored_rows = Vec::with_capacity(actions.len());
         let mut failure: Option<DbError> = None;
         for action in actions {
@@ -17191,10 +17357,71 @@ impl EngineInner {
         batch_size: usize,
         sink_oid: Option<Oid>,
         backend_pid: i32,
+        user: &str,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
         self.execute_plan_impl(
-            plan, params, snapshot, xid, command_id, batch_size, sink_oid, backend_pid, None,
+            plan, params, snapshot, xid, command_id, batch_size, sink_oid, backend_pid, user,
+            None,
         )
+    }
+
+    /// Builds the row-level security state of every relation the current
+    /// user cannot bypass, using the policies that apply to the user's roles.
+    fn build_rls_metadata(&self, user: &str) -> BTreeMap<u32, RlsRelation> {
+        let mut out = BTreeMap::new();
+        let role = self.catalog.role(user).ok();
+        if role.is_some_and(|entry| entry.superuser || entry.bypass_rls)
+            || (role.is_none() && user.eq_ignore_ascii_case("postgres"))
+        {
+            return out;
+        }
+        let current_oid = role.map(|entry| entry.oid).unwrap_or(Oid::INVALID);
+        let effective_roles = if current_oid == Oid::INVALID {
+            BTreeSet::new()
+        } else {
+            self.catalog.effective_roles(current_oid)
+        };
+        let mut role_names: BTreeSet<String> = effective_roles
+            .iter()
+            .filter_map(|oid| {
+                self.catalog
+                    .role_by_oid(*oid)
+                    .ok()
+                    .map(|entry| entry.name.clone())
+            })
+            .collect();
+        role_names.insert(user.to_owned());
+        for relation in self.catalog.relations() {
+            if !relation.row_security || relation.is_system() {
+                continue;
+            }
+            if relation.owner == current_oid && !relation.force_row_security {
+                continue;
+            }
+            let policies = self
+                .ddl
+                .policies
+                .values()
+                .filter(|policy| {
+                    policy.relation == relation.oid.value()
+                        && policy_applies_to_roles(policy, &role_names)
+                })
+                .cloned()
+                .collect();
+            out.insert(
+                relation.oid.value(),
+                RlsRelation {
+                    name: relation.name.clone(),
+                    columns: relation
+                        .visible_attributes()
+                        .map(|attribute| attribute.name.clone())
+                        .collect(),
+                    policies,
+                    current_user: user.to_owned(),
+                },
+            );
+        }
+        out
     }
 
     /// Moves the engine's live storage into a [`HeapStore`] for executor use.
@@ -17205,6 +17432,7 @@ impl EngineInner {
         command_id: CommandId,
         sink_oid: Option<Oid>,
         backend_pid: i32,
+        user: &str,
     ) -> HeapStore {
         let sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>> = self
             .ddl
@@ -17227,6 +17455,7 @@ impl EngineInner {
         let generated_columns = self.collect_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
+        let rls = self.build_rls_metadata(user);
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
@@ -17239,6 +17468,7 @@ impl EngineInner {
             check_constraints,
             generated_columns,
             relation_runtime,
+            rls,
             foreign_keys,
             sequence_rows,
             virtual_rows,
@@ -17267,6 +17497,7 @@ impl EngineInner {
         batch_size: usize,
         sink_oid: Option<Oid>,
         backend_pid: i32,
+        user: &str,
         capture: Option<Rc<RefCell<CaptureLog>>>,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
         let store = Rc::new(RefCell::new(self.take_heap_store(
@@ -17275,6 +17506,7 @@ impl EngineInner {
             command_id,
             sink_oid,
             backend_pid,
+            user,
         )));
         let plan = rewrite_index_only(plan.clone());
         let runtime = Arc::new(Mutex::new(SequenceRuntime {
@@ -17748,6 +17980,8 @@ impl EngineInner {
             payload.push(relation.relkind.code() as u8);
             put_str(&mut payload, &relation.options.access_method);
             put_str(&mut payload, &relation.name);
+            payload.push(u8::from(relation.row_security));
+            payload.push(u8::from(relation.force_row_security));
             for attribute in &relation.columns {
                 payload.push(b'A');
                 put_u32(&mut payload, relation.oid.value());
@@ -17950,6 +18184,7 @@ fn run_executor(
     executor.set_params(params.to_vec());
     let mut oids = BTreeSet::new();
     collect_relation_oids(plan, &mut oids);
+    let scan_commands = rls_scan_commands(plan);
     for oid in oids {
         let relation_oid = Oid::new(oid);
         let schema = relation_schema(catalog, relation_oid)?;
@@ -17964,6 +18199,10 @@ fn run_executor(
                 mapping,
                 defaults,
                 method: relation_access_method(catalog, relation_oid)?,
+                command: scan_commands
+                    .get(&oid)
+                    .copied()
+                    .unwrap_or(RlsCommand::Select),
             },
         );
     }
@@ -18019,6 +18258,50 @@ fn collect_relation_oids(plan: &Plan, out: &mut BTreeSet<u32>) {
     }
 }
 
+/// Maps scanned relation OIDs to the row-level security command that reads
+/// them. The target relation of an UPDATE or DELETE uses that command's
+/// policies; every other scan uses SELECT policies.
+fn rls_scan_commands(plan: &Plan) -> BTreeMap<u32, RlsCommand> {
+    let mut commands = BTreeMap::new();
+    collect_rls_scan_commands(plan, RlsCommand::Select, &mut commands);
+    commands
+}
+
+fn collect_rls_scan_commands(
+    plan: &Plan,
+    command: RlsCommand,
+    out: &mut BTreeMap<u32, RlsCommand>,
+) {
+    match plan {
+        Plan::SeqScan(scan) => {
+            out.insert(scan.relation_oid.value(), command);
+        }
+        Plan::IndexScan(scan) => {
+            out.insert(scan.relation_oid.value(), command);
+        }
+        Plan::IndexOnlyScan(scan) => {
+            out.insert(scan.relation_oid.value(), command);
+        }
+        Plan::BitmapHeapScan(scan) => {
+            out.insert(scan.relation_oid.value(), command);
+        }
+        Plan::Update(node) => {
+            collect_rls_scan_commands(&node.input, RlsCommand::Select, out);
+            out.insert(node.relation_oid.value(), RlsCommand::Update);
+            return;
+        }
+        Plan::Delete(node) => {
+            collect_rls_scan_commands(&node.input, RlsCommand::Select, out);
+            out.insert(node.relation_oid.value(), RlsCommand::Delete);
+            return;
+        }
+        _ => {}
+    }
+    for child in plan.children() {
+        collect_rls_scan_commands(child, command, out);
+    }
+}
+
 /// Returns a relation's visible columns in storage order.
 fn relation_schema(catalog: &Catalog, relation_oid: Oid) -> Result<Vec<PlanColumn>, DbError> {
     let relation = catalog
@@ -18071,6 +18354,8 @@ fn exec_from_db(error: DbError) -> ExecError {
         ExecError::Plan(format!("check_violation:{}", error.message))
     } else if error.code == "23503" {
         ExecError::Plan(format!("foreign_key_violation:{}", error.message))
+    } else if error.code == "42501" {
+        ExecError::Plan(format!("rls_violation:{}", error.message))
     } else {
         ExecError::Plan(error.message)
     }
@@ -18101,6 +18386,9 @@ fn exec_error(error: ExecError) -> DbError {
         }
         if let Some(detail) = message.strip_prefix("foreign_key_violation:") {
             return DbError::new("23503", detail.to_owned());
+        }
+        if let Some(detail) = message.strip_prefix("rls_violation:") {
+            return DbError::new("42501", detail.to_owned());
         }
     }
     DbError::new(error.sqlstate(), error.to_string())
@@ -20321,8 +20609,125 @@ fn expr_uses_sequence_function(expr: &Expr) -> bool {
     }
 }
 
+/// Returns whether `policy` applies to `command`.
+fn policy_matches_command(policy: &PolicyMeta, command: RlsCommand) -> bool {
+    policy.command.eq_ignore_ascii_case("ALL")
+        || policy.command.eq_ignore_ascii_case(command.as_str())
+}
+
+/// Returns whether a policy applies to the current role's effective roles.
+fn policy_applies_to_roles(policy: &PolicyMeta, role_names: &BTreeSet<String>) -> bool {
+    if policy.roles.is_empty() {
+        return true;
+    }
+    policy.roles.iter().any(|role| {
+        role.eq_ignore_ascii_case("public")
+            || role_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(role))
+    })
+}
+
+/// The `42501` error reported when a new row violates row-level security.
+fn rls_violation(relation_name: &str) -> DbError {
+    DbError::new(
+        "42501",
+        format!(
+            "new row violates row-level security policy for table \"{relation_name}\""
+        ),
+    )
+}
+
+/// Evaluates a row-level security predicate, treating NULL and non-boolean
+/// values as not matching.
+fn eval_rls_predicate(
+    expression: &str,
+    rls: &RlsRelation,
+    row: &[Datum],
+) -> Result<bool, DbError> {
+    let mut values = row.to_vec();
+    if values.len() < rls.columns.len() {
+        values.resize(rls.columns.len(), Datum::Null);
+    }
+    let value = eval_row_expr_as(expression, &rls.columns, &values, &rls.current_user)?;
+    Ok(matches!(value, Datum::Bool(true)))
+}
+
+/// Evaluates a policy's `USING` expression against one row.
+fn rls_policy_using(rls: &RlsRelation, policy: &PolicyMeta, row: &[Datum]) -> Result<bool, DbError> {
+    match policy.qual.as_deref() {
+        Some(expression) => eval_rls_predicate(expression, rls, row),
+        None => Ok(true),
+    }
+}
+
+/// Evaluates a policy's effective `WITH CHECK` expression against one row.
+///
+/// `ALL` and `UPDATE` policies fall back to their `USING` expression when no
+/// `WITH CHECK` expression was declared.
+fn rls_policy_with_check(
+    rls: &RlsRelation,
+    policy: &PolicyMeta,
+    row: &[Datum],
+) -> Result<bool, DbError> {
+    let expression = policy.with_check.as_deref().or_else(|| {
+        if policy.command.eq_ignore_ascii_case("INSERT") {
+            None
+        } else {
+            policy.qual.as_deref()
+        }
+    });
+    match expression {
+        Some(expression) => eval_rls_predicate(expression, rls, row),
+        None => Ok(true),
+    }
+}
+
+/// Returns whether `row` is visible for `command` under the relation's
+/// permissive and restrictive policies.
+fn rls_row_visible(
+    rls: &RlsRelation,
+    row: &[Datum],
+    command: RlsCommand,
+) -> Result<bool, DbError> {
+    let mut has_permissive = false;
+    let mut permissive_match = false;
+    for policy in &rls.policies {
+        if !policy.permissive || !policy_matches_command(policy, command) {
+            continue;
+        }
+        has_permissive = true;
+        if rls_policy_using(rls, policy, row)? {
+            permissive_match = true;
+            break;
+        }
+    }
+    if !has_permissive || !permissive_match {
+        return Ok(false);
+    }
+    for policy in &rls.policies {
+        if policy.permissive || !policy_matches_command(policy, command) {
+            continue;
+        }
+        if !rls_policy_using(rls, policy, row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Evaluates one SQL expression over a stored row.
 fn eval_row_expr(text: &str, names: &[String], values: &[Datum]) -> Result<Datum, DbError> {
+    eval_row_expr_as(text, names, values, "postgres")
+}
+
+/// Evaluates one SQL expression over a stored row under `user`.
+fn eval_row_expr_as(
+    text: &str,
+    names: &[String],
+    values: &[Datum],
+    user: &str,
+) -> Result<Datum, DbError> {
     let statements = rusty_sql::parse_sql(&format!("SELECT {text}")).map_err(|error| {
         DbError::new(
             sqlstate::SYNTAX_ERROR,
@@ -20357,7 +20762,7 @@ fn eval_row_expr(text: &str, names: &[String], values: &[Datum]) -> Result<Datum
     substitute_row_columns(&mut rewritten, names, values);
     let state = SessionState::new(
         GucMap::with_defaults(),
-        "postgres".to_owned(),
+        user.to_owned(),
         "postgres".to_owned(),
         0,
         0,
@@ -21230,6 +21635,8 @@ fn merge_stored_relation(catalog: &mut Catalog, stored: &Relation) -> Result<(),
     merged.name = stored.name.clone();
     merged.namespace = stored.namespace;
     merged.owner = stored.owner;
+    merged.row_security = stored.row_security;
+    merged.force_row_security = stored.force_row_security;
     catalog.replace_relation(merged).map_err(catalog_error)?;
     Ok(())
 }
@@ -21308,7 +21715,7 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
         return Err(corrupt_relations(path, "magic does not match"));
     }
     let version = u32::from_le_bytes(body[8..12].try_into().expect("four-byte slice"));
-    if version != 1 && version != RELATIONS_VERSION {
+    if version == 0 || version > RELATIONS_VERSION {
         return Err(corrupt_relations(
             path,
             &format!("unsupported version {version}"),
@@ -21339,6 +21746,10 @@ fn read_relations_file(path: &Path) -> Result<(Vec<Relation>, Vec<IndexEntry>), 
                 )
                 .map_err(catalog_error)?;
                 relation.options.access_method = access_method;
+                if version >= 3 {
+                    relation.row_security = reader.u8()? != 0;
+                    relation.force_row_security = reader.u8()? != 0;
+                }
                 relations.insert(oid, relation);
             }
             b'A' => {

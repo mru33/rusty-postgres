@@ -2057,6 +2057,7 @@ impl Session {
         access_method: &str,
     ) -> Result<QueryResult, DbError> {
         let session = self.engine_session_context();
+        self.txn.user = session.user.clone();
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 let error = DbError::new("57014", "canceling statement due to user request");
@@ -2089,7 +2090,7 @@ impl Session {
     fn engine_session_context(&self) -> SessionContext {
         let search_path = self.state.gucs.get("search_path").unwrap_or("");
         SessionContext {
-            user: self.state.user.clone(),
+            user: self.state.effective_user(),
             database: self.state.database.clone(),
             current_schema: first_search_path_schema(search_path),
             backend_pid: self.state.backend_pid,
