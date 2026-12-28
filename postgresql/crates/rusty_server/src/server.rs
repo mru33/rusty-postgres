@@ -40,6 +40,16 @@ use crate::stats::{StatsHandle, StatsShared};
 /// How often the accept loops check for shutdown while idle.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Signals and key data registered for one live backend.
+struct BackendEntry {
+    /// Secret key presented in `CancelRequest` packets.
+    secret_key: i32,
+    /// Set to abort the statement currently running in the backend.
+    cancel: Arc<AtomicBool>,
+    /// Set to terminate the backend's connection.
+    terminate: Arc<AtomicBool>,
+}
+
 /// Shared state visible to every connection.
 pub(crate) struct ServerState {
     /// Server-wide configuration (each session clones its GUC map).
@@ -66,8 +76,8 @@ pub(crate) struct ServerState {
     next_backend: AtomicI32,
     /// Server-wide statistics shared by sessions and the engine.
     stats: StatsHandle,
-    /// Active backend cancel keys: pid -> (secret_key, cancel flag).
-    cancel_registry: Mutex<BTreeMap<i32, (i32, Arc<AtomicBool>)>>,
+    /// Active backend control entries, keyed by process id.
+    cancel_registry: Mutex<BTreeMap<i32, BackendEntry>>,
     /// LISTEN/NOTIFY listener routing shared by every session.
     notifications: Arc<NotificationHub>,
 }
@@ -162,12 +172,25 @@ impl ServerState {
         (pid, generate_secret(pid))
     }
 
-    /// Registers an active backend's cancel key and flag.
-    pub(crate) fn register_cancel(&self, pid: i32, secret_key: i32, flag: Arc<AtomicBool>) {
+    /// Registers an active backend's cancel key and signal flags.
+    pub(crate) fn register_cancel(
+        &self,
+        pid: i32,
+        secret_key: i32,
+        cancel: Arc<AtomicBool>,
+        terminate: Arc<AtomicBool>,
+    ) {
         self.cancel_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(pid, (secret_key, flag));
+            .insert(
+                pid,
+                BackendEntry {
+                    secret_key,
+                    cancel,
+                    terminate,
+                },
+            );
     }
 
     /// Removes an active backend from the cancel registry.
@@ -187,11 +210,48 @@ impl ServerState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get(&pid) {
-            Some((expected_secret, flag)) if *expected_secret == secret_key => {
-                flag.store(true, Ordering::SeqCst);
+            Some(entry) if entry.secret_key == secret_key => {
+                entry.cancel.store(true, Ordering::SeqCst);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Cancels the statement running in `pid`, like `pg_cancel_backend(pid)`.
+    ///
+    /// Returns `true` when an active backend with that process id was found.
+    pub(crate) fn cancel_backend(&self, pid: i32) -> bool {
+        let guard = self
+            .cancel_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(&pid) {
+            Some(entry) => {
+                entry.cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Terminates the backend `pid`, like `pg_terminate_backend(pid)`.
+    ///
+    /// Sets both the cancel and terminate flags so a running statement stops
+    /// promptly and the session loop closes the connection. Returns `true`
+    /// when an active backend with that process id was found.
+    pub(crate) fn terminate_backend(&self, pid: i32) -> bool {
+        let guard = self
+            .cancel_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(&pid) {
+            Some(entry) => {
+                entry.terminate.store(true, Ordering::SeqCst);
+                entry.cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
         }
     }
 }

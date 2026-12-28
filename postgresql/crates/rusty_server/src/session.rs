@@ -465,13 +465,20 @@ pub fn run<Stream: Connection + 'static>(
     .unwrap_or_default();
     let transactions = shared.transactions();
     let cancel = transactions.register_backend(backend_pid);
-    shared.register_cancel(backend_pid, secret_key, Arc::clone(&cancel));
+    let terminate = Arc::new(AtomicBool::new(false));
+    shared.register_cancel(
+        backend_pid,
+        secret_key,
+        Arc::clone(&cancel),
+        Arc::clone(&terminate),
+    );
     let _cancel_guard = CancelRegistryGuard {
         shared: Arc::clone(&shared),
         pid: backend_pid,
     };
     let mut session = Session {
         engine: shared.engine(),
+        shared: Arc::clone(&shared),
         stats,
         txn: TxnContext {
             isolation,
@@ -482,6 +489,7 @@ pub fn run<Stream: Connection + 'static>(
         },
         transactions,
         cancel,
+        terminate,
         statement_started: Instant::now(),
         state,
         copy_in: None,
@@ -540,8 +548,20 @@ pub fn run<Stream: Connection + 'static>(
             }
         };
 
+        if session.termination_requested() {
+            let error = Session::termination_error();
+            let _ = transport.write_all(&error_response(&error.to_fields()));
+            let _ = transport.flush();
+            break;
+        }
         let mut out = Vec::new();
         let terminate = session.handle(message, &mut out);
+        if session.termination_requested() {
+            let error = Session::termination_error();
+            let _ = transport.write_all(&error_response(&error.to_fields()));
+            let _ = transport.flush();
+            break;
+        }
         transport.write_all(&out)?;
         transport.flush()?;
         if terminate {
@@ -964,10 +984,12 @@ struct CursorState {
 struct Session {
     state: SessionState,
     engine: Option<Arc<Engine>>,
+    shared: Arc<ServerState>,
     stats: StatsHandle,
     txn: TxnContext,
     transactions: Arc<SharedTransactions>,
     cancel: Arc<AtomicBool>,
+    terminate: Arc<AtomicBool>,
     statement_started: Instant,
     copy_in: Option<CopyInState>,
     prepared: BTreeMap<String, PreparedStatement>,
@@ -1067,8 +1089,20 @@ impl Session {
         self.cancel.swap(false, Ordering::SeqCst)
     }
 
+    fn termination_requested(&self) -> bool {
+        self.terminate.load(Ordering::SeqCst)
+    }
+
     fn cancel_error() -> DbError {
         DbError::new("57014", "canceling statement due to user request")
+    }
+
+    fn termination_error() -> DbError {
+        DbError::new(
+            sqlstate::ADMIN_SHUTDOWN,
+            "terminating connection due to administrator command",
+        )
+        .fatal()
     }
 
     fn statement_timeout_error() -> DbError {
@@ -2599,6 +2633,8 @@ impl Session {
         let search_path = self.state.gucs.get("search_path").unwrap_or("");
         let pid = self.state.backend_pid;
         let pending = Arc::clone(&self.pending_notifications);
+        let cancel_shared = Arc::clone(&self.shared);
+        let terminate_shared = Arc::clone(&self.shared);
         SessionContext {
             user: self.state.effective_user(),
             database: self.state.database.clone(),
@@ -2627,6 +2663,8 @@ impl Session {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             cancel: Some(Arc::clone(&self.cancel)),
+            cancel_backend: Some(Arc::new(move |pid| cancel_shared.cancel_backend(pid))),
+            terminate_backend: Some(Arc::new(move |pid| terminate_shared.terminate_backend(pid))),
         }
     }
 

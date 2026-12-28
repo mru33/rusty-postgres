@@ -23,6 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// buffering) rather than a process-wide hook.
 pub type NotifyProvider = Arc<dyn Fn(String, String) + Send + Sync>;
 
+/// Signals a backend by process id, returning whether it was found.
+///
+/// Used by `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`.
+pub type BackendControl = Arc<dyn Fn(i32) -> bool + Send + Sync>;
+
 /// Session values visible to built-in functions during one statement.
 #[derive(Clone)]
 pub struct SessionContext {
@@ -46,6 +51,10 @@ pub struct SessionContext {
     /// Cancellation flag shared with the session, set by `CancelRequest` or
     /// the `statement_timeout` watchdog.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Callback that cancels another backend by process id.
+    pub cancel_backend: Option<BackendControl>,
+    /// Callback that terminates another backend by process id.
+    pub terminate_backend: Option<BackendControl>,
 }
 
 impl fmt::Debug for SessionContext {
@@ -61,6 +70,8 @@ impl fmt::Debug for SessionContext {
             .field("notify", &self.notify.is_some())
             .field("data_directory", &self.data_directory)
             .field("cancel", &self.cancel.is_some())
+            .field("cancel_backend", &self.cancel_backend.is_some())
+            .field("terminate_backend", &self.terminate_backend.is_some())
             .finish()
     }
 }
