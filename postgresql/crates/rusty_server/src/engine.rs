@@ -74,9 +74,10 @@ use rusty_plpgsql::{
     TriggerContext, TriggerLevel, TriggerOp, TriggerResult, TriggerWhen,
 };
 use rusty_sql::ast::{
-    AlterDatabaseAction, AlterDatabaseStmt, AlterDomainAction, AlterDomainStmt,
-    AlterExtensionAction, AlterExtensionStmt, AlterPolicyStmt, AlterPublicationAction,
-    AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
+    AlterDatabaseAction, AlterDatabaseStmt, AlterDefaultPrivilegesStmt, AlterDomainAction,
+    AlterDomainStmt, AlterExtensionAction, AlterExtensionStmt, AlterPolicyStmt,
+    AlterPublicationAction, AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction,
+    AlterSchemaStmt, DefaultPrivilegeObjectType,
     AlterSequenceStmt, AlterSubscriptionAction, AlterSubscriptionStmt, AlterTableAction,
     Alias, AlterTableStmt, AlterTypeAction, AlterTypeStmt, AnalyzeStmt, ColumnConstraintKind,
     ColumnDef, ColumnRef, CommentStmt, CommonTableExpr, CopyStmt, CreateAggregateStmt, CreateCastStmt,
@@ -108,10 +109,10 @@ use rusty_wal::{
 };
 
 use crate::ddl::{
-    DDL_FILE, DatabaseMeta, DdlState, DomainCheck, EventTriggerMeta, ExtensionMeta, FunctionMeta,
-    LanguageMeta, NamespaceMeta, PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta,
-    TableForeignKeyMeta, TablespaceMeta, TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind,
-    ViewMeta, read_ddl_state, write_ddl_state,
+    DDL_FILE, DatabaseMeta, DdlState, DefaultPrivilegeKind, DefaultPrivilegeMeta, DomainCheck,
+    EventTriggerMeta, ExtensionMeta, FunctionMeta, LanguageMeta, NamespaceMeta, PolicyMeta,
+    RoleMeta, SequenceMeta, TableCheckMeta, TableForeignKeyMeta, TablespaceMeta, TriggerMeta,
+    TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state, write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, LockWait, sqlstate};
@@ -5975,6 +5976,9 @@ impl EngineInner {
             }
             Statement::CreateRole(create) => self.create_role(create, xid, command_id),
             Statement::Grant(grant) => self.grant_revoke(grant, snapshot, xid, command_id, &user),
+            Statement::AlterDefaultPrivileges(alter) => {
+                self.alter_default_privileges(alter, &user)
+            }
             Statement::AlterRole(alter) => self.alter_role(alter, snapshot, xid, command_id),
             Statement::CreateTrigger(create) => self.create_trigger(create, xid, command_id, &user),
             Statement::CreatePolicy(create) => self.create_policy(create, xid, command_id),
@@ -6881,8 +6885,10 @@ impl EngineInner {
             relation.partition_key = Some(parse_partition_key(partition_by, &attributes)?);
         }
         relation.parents = parents.clone();
-
+        self.apply_relation_default_privileges(&mut relation);
+        let relation_acl = relation.acl.clone();
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        self.record_relation_acl(oid, &relation_acl);
         if xid.is_normal() {
             self.pending_relations.insert(
                 oid.value(),
@@ -14837,6 +14843,12 @@ impl EngineInner {
             .with_volatility(Volatility::Immutable);
         let mut entry = entry;
         entry.acl = default_function_acl(owner);
+        self.apply_default_privileges(
+            &mut entry.acl,
+            owner,
+            namespace,
+            DefaultPrivilegeKind::Functions,
+        );
         self.catalog
             .add_function(entry.clone())
             .map_err(catalog_error)?;
@@ -17451,10 +17463,19 @@ impl EngineInner {
         };
         entry.volatility = volatility;
         entry.strict = strict;
-        entry.acl = existing
-            .as_ref()
-            .map(|existing| existing.acl.clone())
-            .unwrap_or_else(|| default_function_acl(entry.owner));
+        entry.acl = match &existing {
+            Some(existing) => existing.acl.clone(),
+            None => {
+                let mut acl = default_function_acl(entry.owner);
+                self.apply_default_privileges(
+                    &mut acl,
+                    entry.owner,
+                    namespace,
+                    DefaultPrivilegeKind::Functions,
+                );
+                acl
+            }
+        };
         let meta = FunctionMeta {
             entry: entry.clone(),
             language,
@@ -18579,6 +18600,219 @@ impl EngineInner {
         self.ddl.roles.insert(oid.value(), meta);
         self.persist_ddl()?;
         Ok(QueryResult::command("CREATE ROLE"))
+    }
+
+    /// Resolves a role specification for `ALTER DEFAULT PRIVILEGES`.
+    fn resolve_default_privilege_role(
+        &self,
+        spec: &RoleSpec,
+        current_role: Oid,
+    ) -> Result<Oid, DbError> {
+        match spec {
+            RoleSpec::Public => Err(DbError::new(
+                sqlstate::UNDEFINED_OBJECT,
+                "role \"public\" does not exist",
+            )),
+            RoleSpec::CurrentUser | RoleSpec::SessionUser => Ok(current_role),
+            RoleSpec::Name(name) => {
+                if name.value.is_empty() {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "role \"\" does not exist",
+                    ));
+                }
+                self.catalog.role(&name.value).map(|role| role.oid).map_err(|_| {
+                    DbError::new(
+                        sqlstate::UNDEFINED_OBJECT,
+                        format!("role \"{}\" does not exist", name.value),
+                    )
+                })
+            }
+        }
+    }
+
+    /// Implements `ALTER DEFAULT PRIVILEGES`.
+    fn alter_default_privileges(
+        &mut self,
+        stmt: &AlterDefaultPrivilegesStmt,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        let kind = match stmt.object_type {
+            DefaultPrivilegeObjectType::Tables => DefaultPrivilegeKind::Tables,
+            DefaultPrivilegeObjectType::Sequences => DefaultPrivilegeKind::Sequences,
+            DefaultPrivilegeObjectType::Functions => DefaultPrivilegeKind::Functions,
+            DefaultPrivilegeObjectType::Types => {
+                return Err(DbError::feature_not_supported(
+                    "ALTER DEFAULT PRIVILEGES ON TYPES",
+                ));
+            }
+            DefaultPrivilegeObjectType::Schemas => {
+                return Err(DbError::feature_not_supported(
+                    "ALTER DEFAULT PRIVILEGES ON SCHEMAS",
+                ));
+            }
+        };
+        let current_role = self.owner_oid(user);
+        let mut for_roles = Vec::new();
+        if stmt.for_roles.is_empty() {
+            for_roles.push(current_role);
+        } else {
+            for spec in &stmt.for_roles {
+                let oid = self.resolve_default_privilege_role(spec, current_role)?;
+                if !for_roles.contains(&oid) {
+                    for_roles.push(oid);
+                }
+            }
+        }
+        let mut schemas = Vec::new();
+        if stmt.schemas.is_empty() {
+            schemas.push(0u32);
+        } else {
+            for name in &stmt.schemas {
+                let oid = self.resolve_grant_schema_oid(name)?;
+                if !schemas.contains(&oid.value()) {
+                    schemas.push(oid.value());
+                }
+            }
+        }
+        if stmt.privileges.is_empty() {
+            return Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "ALTER DEFAULT PRIVILEGES requires a privilege",
+            ));
+        }
+        let mut privileges = Vec::with_capacity(stmt.privileges.len());
+        for spec in &stmt.privileges {
+            if !spec.columns.is_empty() {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("invalid privilege type {} for column privileges", spec.name),
+                ));
+            }
+            let resolved = match kind {
+                DefaultPrivilegeKind::Tables => catalog_privileges(&spec.name, false)?,
+                DefaultPrivilegeKind::Sequences => catalog_privileges(&spec.name, true)?,
+                DefaultPrivilegeKind::Functions => function_privileges(&spec.name)?,
+            };
+            privileges.push(resolved);
+        }
+        if stmt.grantees.is_empty() {
+            return Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "ALTER DEFAULT PRIVILEGES requires a grantee",
+            ));
+        }
+        let mut grantees = Vec::with_capacity(stmt.grantees.len());
+        for spec in &stmt.grantees {
+            let oid = match spec {
+                RoleSpec::Public => ACL_PUBLIC,
+                RoleSpec::CurrentUser | RoleSpec::SessionUser => current_role,
+                RoleSpec::Name(name) => {
+                    if name.value.is_empty() {
+                        return Err(DbError::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            "role \"\" does not exist",
+                        ));
+                    }
+                    self.catalog.role(&name.value).map(|role| role.oid).map_err(|_| {
+                        DbError::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            format!("role \"{}\" does not exist", name.value),
+                        )
+                    })?
+                }
+            };
+            if !grantees.contains(&oid) {
+                grantees.push(oid);
+            }
+        }
+        for for_role in for_roles {
+            for schema in &schemas {
+                for grantee in &grantees {
+                    for privileges in &privileges {
+                        if privileges.is_empty() {
+                            continue;
+                        }
+                        self.ddl.default_privileges.push(DefaultPrivilegeMeta {
+                            for_role: for_role.value(),
+                            schema: *schema,
+                            object_type: kind,
+                            revoke: stmt.revoke,
+                            grant_option: stmt.grant_option,
+                            grantee: grantee.value(),
+                            privileges: privileges.letters(),
+                        });
+                    }
+                }
+            }
+        }
+        self.persist_ddl()?;
+        Ok(QueryResult::command("ALTER DEFAULT PRIVILEGES"))
+    }
+
+    /// Applies stored default privileges for objects of `kind` created by
+    /// `owner` in `namespace`.
+    fn apply_default_privileges(
+        &self,
+        acl: &mut Acl,
+        owner: Oid,
+        namespace: Oid,
+        kind: DefaultPrivilegeKind,
+    ) {
+        for entry in &self.ddl.default_privileges {
+            if entry.for_role != owner.value() || entry.object_type != kind {
+                continue;
+            }
+            if entry.schema != 0 && entry.schema != namespace.value() {
+                continue;
+            }
+            let Ok(privileges) = CatalogPrivileges::parse_letters(&entry.privileges) else {
+                continue;
+            };
+            if privileges.is_empty() {
+                continue;
+            }
+            let grantee = Oid::new(entry.grantee);
+            if entry.revoke {
+                if entry.grant_option {
+                    acl.revoke_grant_option(grantee, privileges);
+                } else {
+                    acl.revoke(grantee, privileges);
+                }
+            } else if entry.grant_option {
+                acl.grant_with_option(owner, grantee, privileges, privileges);
+            } else {
+                acl.grant(owner, grantee, privileges);
+            }
+        }
+    }
+
+    /// Applies stored default privileges to a newly created relation's ACL.
+    fn apply_relation_default_privileges(&self, relation: &mut Relation) {
+        let kind = match relation.relkind {
+            RelKind::Sequence => DefaultPrivilegeKind::Sequences,
+            RelKind::Table
+            | RelKind::PartitionedTable
+            | RelKind::View
+            | RelKind::MaterializedView
+            | RelKind::ForeignTable => DefaultPrivilegeKind::Tables,
+            _ => return,
+        };
+        self.apply_default_privileges(
+            &mut relation.acl,
+            relation.owner,
+            relation.namespace,
+            kind,
+        );
+    }
+
+    /// Records a newly created relation's ACL in DDL state when non-empty.
+    fn record_relation_acl(&mut self, oid: Oid, acl: &Acl) {
+        if acl.is_empty() {
+            self.ddl.acls.remove(&oid.value());
+        } else {
+            self.ddl.acls.insert(oid.value(), acl.to_text());
+        }
     }
 
     /// Executes `GRANT`/`REVOKE` for table and sequence privileges.
@@ -20042,7 +20276,10 @@ impl EngineInner {
                     .map_err(catalog_error)?;
                     relation.columns.push(attribute);
                 }
+                self.apply_relation_default_privileges(&mut relation);
+                let relation_acl = relation.acl.clone();
                 self.catalog.add_relation(relation).map_err(catalog_error)?;
+                self.record_relation_acl(oid, &relation_acl);
                 if xid.is_normal() {
                     self.pending_relations.insert(
                 oid.value(),
@@ -20184,7 +20421,10 @@ impl EngineInner {
                 .map_err(catalog_error)?,
             );
         }
+        self.apply_relation_default_privileges(&mut relation);
+        let relation_acl = relation.acl.clone();
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        self.record_relation_acl(oid, &relation_acl);
         if xid.is_normal() {
             self.pending_relations.insert(
                 oid.value(),
@@ -20304,7 +20544,10 @@ impl EngineInner {
                 .map_err(catalog_error)?,
             );
         }
+        self.apply_relation_default_privileges(&mut relation);
+        let relation_acl = relation.acl.clone();
         self.catalog.add_relation(relation).map_err(catalog_error)?;
+        self.record_relation_acl(oid, &relation_acl);
         if xid.is_normal() {
             self.pending_relations.insert(
                 oid.value(),
@@ -20872,9 +21115,12 @@ impl EngineInner {
                 .map_err(catalog_error)?,
             );
         }
+        self.apply_relation_default_privileges(&mut relation);
+        let relation_acl = relation.acl.clone();
         self.catalog
             .add_relation(relation)
             .map_err(catalog_error)?;
+        self.record_relation_acl(oid, &relation_acl);
         if xid.is_normal() {
             self.pending_relations.insert(
                 oid.value(),
@@ -26587,6 +26833,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::CreateDatabase(_)
         | Statement::CreateRole(_)
         | Statement::Grant(_)
+        | Statement::AlterDefaultPrivileges(_)
         | Statement::CreateTrigger(_)
         | Statement::CreatePolicy(_)
         | Statement::AlterTable(_)
@@ -26842,6 +27089,7 @@ fn event_trigger_command_tag(statement: &Statement) -> Option<String> {
                 "GRANT".to_owned()
             }
         }
+        Statement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES".to_owned(),
         Statement::CreateView(_) => "CREATE VIEW".to_owned(),
         Statement::CreateSchema(_) => "CREATE SCHEMA".to_owned(),
         Statement::AlterSchema(_) => "ALTER SCHEMA".to_owned(),
@@ -27026,6 +27274,7 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::CreateDatabase(_) => "CREATE DATABASE",
         Statement::CreateRole(_) => "CREATE ROLE",
         Statement::Grant(_) => "GRANT",
+        Statement::AlterDefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::CreatePolicy(_) => "CREATE POLICY",
         Statement::CreateStatistics(_) => "CREATE STATISTICS",
@@ -29025,6 +29274,7 @@ fn statement_lock_mode(statement: &Statement) -> Option<TxnLockMode> {
         | Statement::AlterDomain(_)
         | Statement::AlterDatabase(_)
         | Statement::AlterRole(_)
+        | Statement::AlterDefaultPrivileges(_)
         | Statement::AlterPolicy(_)
         | Statement::Truncate(_)
         | Statement::CreateSchema(_)

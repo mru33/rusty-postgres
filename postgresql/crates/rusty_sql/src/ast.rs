@@ -156,6 +156,8 @@ pub enum Statement {
     CreateRole(CreateRoleStmt),
     /// A `GRANT` or `REVOKE`.
     Grant(GrantStmt),
+    /// An `ALTER DEFAULT PRIVILEGES`.
+    AlterDefaultPrivileges(AlterDefaultPrivilegesStmt),
     /// A `CREATE DOMAIN`.
     CreateDomain(CreateDomainStmt),
     /// A `CREATE TYPE ... AS ENUM`.
@@ -310,6 +312,7 @@ impl Statement {
             Self::CreateSchema(stmt) => stmt.span,
             Self::CreateRole(stmt) => stmt.span,
             Self::Grant(stmt) => stmt.span,
+            Self::AlterDefaultPrivileges(stmt) => stmt.span,
             Self::CreateDomain(stmt) => stmt.span,
             Self::CreateType(stmt) => stmt.span,
             Self::CreateFunction(stmt) => stmt.span,
@@ -2452,6 +2455,44 @@ pub struct GrantStmt {
     pub cascade: bool,
     /// Source span.
     pub span: Span,
+}
+
+/// An `ALTER DEFAULT PRIVILEGES` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterDefaultPrivilegesStmt {
+    /// Roles whose newly created objects are affected; empty means the
+    /// current user.
+    pub for_roles: Vec<RoleSpec>,
+    /// Schemas whose newly created objects are affected; empty means every
+    /// schema.
+    pub schemas: Vec<ObjectName>,
+    /// Whether this is a `REVOKE`.
+    pub revoke: bool,
+    /// `WITH GRANT OPTION` on a grant, or `GRANT OPTION FOR` on a revoke.
+    pub grant_option: bool,
+    /// The privileges; `ALL` appears as a single `ALL` entry.
+    pub privileges: Vec<GrantPrivilege>,
+    /// The kind of object the defaults apply to.
+    pub object_type: DefaultPrivilegeObjectType,
+    /// Roles receiving or losing the default privileges.
+    pub grantees: Vec<RoleSpec>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// The kind of object an [`AlterDefaultPrivilegesStmt`] applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultPrivilegeObjectType {
+    /// `ON TABLES`
+    Tables,
+    /// `ON SEQUENCES`
+    Sequences,
+    /// `ON FUNCTIONS`
+    Functions,
+    /// `ON TYPES`
+    Types,
+    /// `ON SCHEMAS`
+    Schemas,
 }
 
 /// What a [`GrantStmt`] applies to.

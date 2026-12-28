@@ -834,6 +834,9 @@ impl<'a> Parser<'a> {
                 Some("domain") => Ok(Statement::AlterDomain(self.parse_alter_domain(start)?)),
                 Some("role") => Ok(Statement::AlterRole(self.parse_alter_role(start)?)),
                 Some("group") => Ok(Statement::Utility(self.parse_utility("ALTER GROUP")?)),
+                Some("default") if self.word_at(2).as_deref() == Some("privileges") => Ok(
+                    Statement::AlterDefaultPrivileges(self.parse_alter_default_privileges(start)?),
+                ),
                 Some("default") => Ok(Statement::Utility(
                     self.parse_utility("ALTER DEFAULT PRIVILEGES")?,
                 )),
@@ -5353,6 +5356,93 @@ impl<'a> Parser<'a> {
             inherit_option,
             set_option,
             cascade,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_alter_default_privileges(
+        &mut self,
+        start: usize,
+    ) -> Result<AlterDefaultPrivilegesStmt, ParseError> {
+        self.expect_word("alter")?;
+        self.expect_word("default")?;
+        self.expect_word("privileges")?;
+        let mut for_roles = Vec::new();
+        if self.eat_word("for") {
+            if !self.eat_word("role") && !self.eat_word("user") {
+                return Err(self.syntax_error());
+            }
+            for_roles = self.parse_role_spec_list()?;
+        }
+        let mut schemas = Vec::new();
+        if self.eat_word("in") {
+            self.expect_word("schema")?;
+            schemas = self.parse_name_list()?;
+        }
+        let revoke = if self.eat_word("revoke") {
+            true
+        } else {
+            self.expect_word("grant")?;
+            false
+        };
+        let mut grant_option = false;
+        if revoke && self.check_word("grant") && self.word_at(1).as_deref() == Some("option") {
+            self.advance();
+            self.advance();
+            self.expect_keyword(Keyword::For)?;
+            grant_option = true;
+        }
+        let mut privileges = Vec::new();
+        loop {
+            let name = self.parse_word_ident()?.value.to_ascii_uppercase();
+            if name == "ALL" {
+                let _ = self.eat_word("privileges");
+            }
+            privileges.push(GrantPrivilege {
+                name,
+                columns: Vec::new(),
+            });
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect_keyword(Keyword::On)?;
+        let object_type = if self.eat_word("tables") {
+            DefaultPrivilegeObjectType::Tables
+        } else if self.eat_word("sequences") {
+            DefaultPrivilegeObjectType::Sequences
+        } else if self.eat_word("functions") || self.eat_word("routines") {
+            DefaultPrivilegeObjectType::Functions
+        } else if self.eat_word("types") {
+            DefaultPrivilegeObjectType::Types
+        } else if self.eat_word("schemas") {
+            DefaultPrivilegeObjectType::Schemas
+        } else {
+            return Err(self.syntax_error());
+        };
+        if revoke {
+            self.expect_keyword(Keyword::From)?;
+        } else {
+            self.expect_keyword(Keyword::To)?;
+        }
+        let grantees = self.parse_role_spec_list()?;
+        if revoke {
+            // `CASCADE`/`RESTRICT` are accepted but not tracked: default
+            // privileges affect future objects only.
+            let _ = self.eat_word("cascade") || self.eat_word("restrict");
+        } else if self.eat_word("with") {
+            self.expect_word("grant")?;
+            self.expect_word("option")?;
+            grant_option = true;
+        }
+        Ok(AlterDefaultPrivilegesStmt {
+            for_roles,
+            schemas,
+            revoke,
+            grant_option,
+            privileges,
+            object_type,
+            grantees,
             span: self.span_from(start),
         })
     }

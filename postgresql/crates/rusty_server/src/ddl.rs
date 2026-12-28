@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 9;
+const DDL_VERSION: u32 = 10;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -405,6 +405,55 @@ pub(crate) struct EventTriggerMeta {
     pub enabled: bool,
 }
 
+/// The kind of object an `ALTER DEFAULT PRIVILEGES` entry applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultPrivilegeKind {
+    /// `ON TABLES` (tables, views and materialized views).
+    Tables,
+    /// `ON SEQUENCES`.
+    Sequences,
+    /// `ON FUNCTIONS` (functions, procedures and aggregates).
+    Functions,
+}
+
+impl DefaultPrivilegeKind {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Tables => 0,
+            Self::Sequences => 1,
+            Self::Functions => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<Self, DbError> {
+        match code {
+            0 => Ok(Self::Tables),
+            1 => Ok(Self::Sequences),
+            2 => Ok(Self::Functions),
+            other => Err(corrupt(&format!("unknown default privilege kind {other}"))),
+        }
+    }
+}
+
+/// One stored `ALTER DEFAULT PRIVILEGES` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultPrivilegeMeta {
+    /// Role whose newly created objects are affected.
+    pub for_role: u32,
+    /// Schema OID, or zero for all schemas.
+    pub schema: u32,
+    /// The kind of object the entry applies to.
+    pub object_type: DefaultPrivilegeKind,
+    /// Whether this is a `REVOKE`.
+    pub revoke: bool,
+    /// Whether `GRANT OPTION FOR` or `WITH GRANT OPTION` was written.
+    pub grant_option: bool,
+    /// Role receiving or losing the privilege, or zero for `PUBLIC`.
+    pub grantee: u32,
+    /// Rendered ACL privilege letters.
+    pub privileges: String,
+}
+
 /// All engine-managed DDL metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DdlState {
@@ -460,6 +509,9 @@ pub(crate) struct DdlState {
     pub function_acls: BTreeMap<u32, String>,
     /// Rendered database ACL (`aclitem[]` text) per database OID.
     pub database_acls: BTreeMap<u32, String>,
+    /// Default privileges set by `ALTER DEFAULT PRIVILEGES`, in application
+    /// order.
+    pub default_privileges: Vec<DefaultPrivilegeMeta>,
     /// Object comments keyed by `(classoid, objoid, objsubid)`.
     pub comments: BTreeMap<(u32, u32, i32), String>,
     /// Planner statistics collected by `ANALYZE` per relation OID.
@@ -1130,6 +1182,24 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let acl = reader.string()?;
                 state.database_acls.insert(oid, acl);
             }
+            b'p' => {
+                let for_role = reader.u32()?;
+                let schema = reader.u32()?;
+                let object_type = DefaultPrivilegeKind::from_code(reader.u8()?)?;
+                let revoke = reader.bool()?;
+                let grant_option = reader.bool()?;
+                let grantee = reader.u32()?;
+                let privileges = reader.string()?;
+                state.default_privileges.push(DefaultPrivilegeMeta {
+                    for_role,
+                    schema,
+                    object_type,
+                    revoke,
+                    grant_option,
+                    grantee,
+                    privileges,
+                });
+            }
             b'C' => {
                 let classoid = reader.u32()?;
                 let objoid = reader.u32()?;
@@ -1520,6 +1590,16 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u8(&mut body, b'j');
         put_u32(&mut body, *oid);
         put_str(&mut body, acl);
+    }
+    for entry in &state.default_privileges {
+        put_u8(&mut body, b'p');
+        put_u32(&mut body, entry.for_role);
+        put_u32(&mut body, entry.schema);
+        put_u8(&mut body, entry.object_type.code());
+        put_bool(&mut body, entry.revoke);
+        put_bool(&mut body, entry.grant_option);
+        put_u32(&mut body, entry.grantee);
+        put_str(&mut body, &entry.privileges);
     }
     for ((classoid, objoid, objsubid), comment) in &state.comments {
         put_u8(&mut body, b'C');
