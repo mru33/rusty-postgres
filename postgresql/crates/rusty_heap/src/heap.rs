@@ -3178,7 +3178,7 @@ mod tests {
                 &[Datum::Array(vec![Datum::Int4(1)])],
             )
             .unwrap_err();
-        assert!(matches!(err, HeapError::UnsupportedType(0)), "{err}");
+        assert!(matches!(err, HeapError::UnsupportedType(1007)), "{err}");
     }
 
     #[test]

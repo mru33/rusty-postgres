@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn arrays_are_rejected_as_unsupported() {
         let err = encode_tuple(&header(), &[Datum::Array(vec![Datum::Int4(1)])]).unwrap_err();
-        assert!(matches!(err, HeapError::UnsupportedType(0)), "{err}");
+        assert!(matches!(err, HeapError::UnsupportedType(1007)), "{err}");
     }
 
     #[test]
@@ -1444,7 +1444,7 @@ mod tests {
         assert_eq!(attribute_size(&Datum::Text("abc".into())).unwrap(), 3);
         assert!(matches!(
             attribute_size(&Datum::Array(vec![Datum::Int4(1)])),
-            Err(HeapError::UnsupportedType(0))
+            Err(HeapError::UnsupportedType(1007))
         ));
     }
 
