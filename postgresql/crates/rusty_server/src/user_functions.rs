@@ -1467,6 +1467,7 @@ where
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::FieldAccess { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner) => walk_expr_mut(inner, visit)?,

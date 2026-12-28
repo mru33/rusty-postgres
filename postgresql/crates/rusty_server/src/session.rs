@@ -2783,6 +2783,7 @@ fn expr_has_subquery(expr: &rusty_sql::ast::Expr) -> bool {
         ExprKind::Unary { expr, .. }
         | ExprKind::IsNull { expr, .. }
         | ExprKind::IsBool { expr, .. }
+        | ExprKind::IsJson { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Subscript { expr, .. }
         | ExprKind::FieldAccess { expr, .. }
@@ -2861,6 +2862,7 @@ fn expr_has_window(expr: &rusty_sql::ast::Expr) -> bool {
         ExprKind::Unary { expr, .. }
         | ExprKind::IsNull { expr, .. }
         | ExprKind::IsBool { expr, .. }
+        | ExprKind::IsJson { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Subscript { expr, .. }
         | ExprKind::FieldAccess { expr, .. }

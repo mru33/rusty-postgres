@@ -3809,6 +3809,17 @@ pub enum ExprKind {
         /// Whether `NOT` was written.
         negated: bool,
     },
+    /// `expr IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR] [WITH|WITHOUT UNIQUE KEYS]`
+    IsJson {
+        /// The tested expression.
+        expr: Box<Expr>,
+        /// Whether `NOT` was written.
+        negated: bool,
+        /// The optional top-level JSON type keyword.
+        item_type: Option<JsonItemType>,
+        /// Whether `WITH UNIQUE KEYS` was written.
+        unique_keys: bool,
+    },
     /// `expr [NOT] BETWEEN [SYMMETRIC|ASYMMETRIC] low AND high`
     Between {
         /// The tested expression.
@@ -3932,6 +3943,19 @@ pub enum ExprKind {
     Default,
     /// An error placeholder produced during parser recovery.
     Error,
+}
+
+/// The top-level JSON type of an `expr IS JSON` predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonItemType {
+    /// `IS JSON VALUE`
+    Value,
+    /// `IS JSON ARRAY`
+    Array,
+    /// `IS JSON OBJECT`
+    Object,
+    /// `IS JSON SCALAR`
+    Scalar,
 }
 
 /// An `INTERVAL` literal, for example `INTERVAL '1 day'` or

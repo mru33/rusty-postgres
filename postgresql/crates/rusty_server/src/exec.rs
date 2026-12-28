@@ -140,6 +140,48 @@ pub fn eval_expr(state: &SessionState, expr: &Expr) -> Result<Value, DbError> {
                 matches
             })))
         }
+        ExprKind::IsJson {
+            expr,
+            negated,
+            item_type,
+            unique_keys,
+        } => {
+            let evaluated = eval_expr(state, expr)?;
+            if !matches!(
+                evaluated.type_oid,
+                oid::OID_TEXT | oid::OID_JSON | oid::OID_JSONB | oid::OID_BYTEA
+            ) {
+                return Err(DbError::new(
+                    crate::error::sqlstate::DATATYPE_MISMATCH,
+                    format!(
+                        "cannot use type {} in IS JSON predicate",
+                        rusty_funcs::type_name(evaluated.type_oid)
+                    ),
+                ));
+            }
+            let item_type = match item_type {
+                None | Some(rusty_sql::ast::JsonItemType::Value) => "value",
+                Some(rusty_sql::ast::JsonItemType::Array) => "array",
+                Some(rusty_sql::ast::JsonItemType::Object) => "object",
+                Some(rusty_sql::ast::JsonItemType::Scalar) => "scalar",
+            };
+            let datum = registry()
+                .call(
+                    "pg_is_json",
+                    &[
+                        evaluated.datum,
+                        Datum::Text(item_type.to_owned()),
+                        Datum::Bool(*unique_keys),
+                    ],
+                )
+                .map_err(function_error)?;
+            let datum = match datum {
+                Datum::Null => Datum::Null,
+                Datum::Bool(flag) => Datum::Bool(flag != *negated),
+                other => other,
+            };
+            Ok(Value::from_datum(datum))
+        }
         ExprKind::IsDistinctFrom {
             left,
             right,

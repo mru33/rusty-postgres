@@ -14,6 +14,29 @@ use std::str::FromStr;
 /// Maximum nesting depth accepted by the parser.
 pub const MAX_DEPTH: usize = 256;
 
+/// The top-level JSON type tested by an `IS JSON` predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonItemType {
+    /// Any JSON value (`IS JSON` or `IS JSON VALUE`).
+    Value,
+    /// A JSON array (`IS JSON ARRAY`).
+    Array,
+    /// A JSON object (`IS JSON OBJECT`).
+    Object,
+    /// A JSON scalar (`IS JSON SCALAR`).
+    Scalar,
+}
+
+/// Tests whether `input` is valid JSON of `item_type` and, when `unique_keys`
+/// is `true`, whether every object at every nesting level has unique keys.
+#[must_use]
+pub fn is_valid_json(input: &str, item_type: JsonItemType, unique_keys: bool) -> bool {
+    let Ok(value) = JsonValue::parse(input) else {
+        return false;
+    };
+    value.matches_item_type(item_type) && (!unique_keys || value.has_unique_keys())
+}
+
 /// An error produced by JSON parsing or JSON operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonError {
@@ -121,6 +144,37 @@ impl JsonValue {
         match self {
             Self::String(text) => Some(text),
             _ => None,
+        }
+    }
+
+    /// Returns `true` when this value matches the requested top-level JSON
+    /// type.
+    #[must_use]
+    pub fn matches_item_type(&self, item_type: JsonItemType) -> bool {
+        match item_type {
+            JsonItemType::Value => true,
+            JsonItemType::Array => matches!(self, Self::Array(_)),
+            JsonItemType::Object => matches!(self, Self::Object(_)),
+            JsonItemType::Scalar => matches!(
+                self,
+                Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_)
+            ),
+        }
+    }
+
+    /// Returns `true` when every object in this value, including its nested
+    /// values and array elements, has unique keys.
+    #[must_use]
+    pub fn has_unique_keys(&self) -> bool {
+        match self {
+            Self::Object(entries) => {
+                let mut seen = std::collections::HashSet::with_capacity(entries.len());
+                entries
+                    .iter()
+                    .all(|(key, value)| seen.insert(key.as_str()) && value.has_unique_keys())
+            }
+            Self::Array(items) => items.iter().all(Self::has_unique_keys),
+            _ => true,
         }
     }
 }

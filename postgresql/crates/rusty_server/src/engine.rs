@@ -7604,7 +7604,7 @@ impl EngineInner {
             ExprKind::Cast { expr: inner, .. } => {
                 self.rewrite_introspection_expr(inner);
             }
-            ExprKind::IsNull { expr: inner, .. } => {
+            ExprKind::IsNull { expr: inner, .. } | ExprKind::IsJson { expr: inner, .. } => {
                 self.rewrite_introspection_expr(inner);
             }
             ExprKind::Nested(inner) => {
@@ -17283,6 +17283,7 @@ impl EngineInner {
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::IsNull { expr: inner, .. }
             | ExprKind::IsBool { expr: inner, .. }
+            | ExprKind::IsJson { expr: inner, .. }
             | ExprKind::FieldAccess { expr: inner, .. }
             | ExprKind::Collate { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. }
@@ -21667,6 +21668,7 @@ fn validate_generated_expression(
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::FieldAccess { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
@@ -22673,6 +22675,7 @@ fn expr_uses_sequence_function(expr: &Expr) -> bool {
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::FieldAccess { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
@@ -23062,6 +23065,7 @@ fn substitute_trigger_when_columns(
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner)
@@ -23151,6 +23155,7 @@ fn substitute_row_columns(expr: &mut Expr, names: &[String], values: &[Datum]) {
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::IsJson { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner)

@@ -2708,6 +2708,58 @@ fn analyze_expr(
                 negated: *negated,
             })
         }
+        ExprKind::IsJson {
+            expr: inner,
+            negated,
+            item_type,
+            unique_keys,
+        } => {
+            let analyzed = analyze_expr(inner, ctx, allow_aggregates)?;
+            let arg_type = analyzed.expr_type();
+            if !matches!(
+                arg_type,
+                OID_UNKNOWN | OID_TEXT | OID_JSON | OID_JSONB | OID_BYTEA
+            ) {
+                return Err(PlannerError::TypeMismatch {
+                    message: format!(
+                        "cannot use type {} in IS JSON predicate",
+                        type_name(arg_type)
+                    ),
+                    position: position(inner.span),
+                });
+            }
+            let analyzed = if arg_type == OID_UNKNOWN {
+                coerce_to(analyzed, OID_TEXT, position(inner.span))?
+            } else {
+                analyzed
+            };
+            let item_type = match item_type {
+                None | Some(sql::JsonItemType::Value) => "value",
+                Some(sql::JsonItemType::Array) => "array",
+                Some(sql::JsonItemType::Object) => "object",
+                Some(sql::JsonItemType::Scalar) => "scalar",
+            };
+            let call = Expr::Func {
+                name: "pg_is_json".to_owned(),
+                args: vec![
+                    analyzed,
+                    Expr::Const(Const {
+                        value: ConstValue::String(item_type.to_owned()),
+                        const_type: OID_TEXT,
+                    }),
+                    Expr::Const(Const {
+                        value: ConstValue::Boolean(*unique_keys),
+                        const_type: OID_BOOL,
+                    }),
+                ],
+                result_type: OID_BOOL,
+            };
+            Ok(if *negated {
+                Expr::Not(Box::new(call))
+            } else {
+                call
+            })
+        }
         ExprKind::IsDistinctFrom {
             left,
             right,
