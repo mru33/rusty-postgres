@@ -698,6 +698,10 @@ enum Request {
         statement: Statement,
         reply: SyncSender<bool>,
     },
+    RoleExists {
+        name: String,
+        reply: SyncSender<Result<bool, DbError>>,
+    },
     CopyColumns {
         statement: CopyStmt,
         session: SessionContext,
@@ -1572,6 +1576,16 @@ impl Engine {
     /// # Errors
     ///
     /// Returns a [`DbError`] when the engine thread is gone.
+    /// Returns whether a role with this name exists in the catalog.
+    pub(crate) fn role_exists(&self, name: &str) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::RoleExists {
+            name: name.to_owned(),
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
+    }
+
     pub(crate) fn uses_user_function(&self, statement: &Statement) -> Result<bool, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::UsesUserFunction {
@@ -1650,6 +1664,13 @@ fn engine_loop(requests: Receiver<Request>) {
     let mut inner: Option<EngineInner> = None;
     while let Ok(request) = requests.recv() {
         match request {
+            Request::RoleExists { name, reply } => {
+                let result = match inner.as_ref() {
+                    Some(inner) => Ok(inner.catalog.role(&name).is_ok()),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
+            }
             Request::Open {
                 data_dir,
                 transactions,

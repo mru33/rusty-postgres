@@ -741,7 +741,7 @@ impl<'a> Parser<'a> {
         if self.check_word("reindex") || self.check_keyword(Keyword::Reindex) {
             return Ok(Statement::Reindex(self.parse_reindex()?));
         }
-        if self.check_word("abort") {
+        if self.check_word("abort") || self.check_word("start") {
             return Ok(Statement::Transaction(self.parse_transaction()?));
         }
         if matches!(

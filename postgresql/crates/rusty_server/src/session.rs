@@ -2418,9 +2418,54 @@ impl Session {
                 return result;
             }
         }
+        if let Statement::Set(set) = statement {
+            let name = dispatch::object_name_text(&set.name).to_ascii_lowercase();
+            if matches!(name.as_str(), "role" | "session_authorization")
+                && let Some(engine) = self.engine.clone()
+                && let rusty_sql::ast::SetValue::Values(values) = &set.value
+                && let Some(first) = values.first()
+                && let rusty_sql::ast::ExprKind::ColumnRef(reference) = &first.kind
+                && reference.parts.len() == 1
+            {
+                let role = &reference.parts[0].value;
+                if !matches!(
+                    role.to_ascii_lowercase().as_str(),
+                    "none" | "default" | "null"
+                ) && !engine.role_exists(role)?
+                {
+                    return Err(DbError::new(
+                        "42704",
+                        format!("role \"{role}\" does not exist"),
+                    ));
+                }
+            }
+        }
         rusty_funcs::set_session_context(Some(self.engine_session_context()));
         let result = dispatch::execute(&mut self.state, statement, params);
         rusty_funcs::set_session_context(None);
+        if result.is_ok()
+            && self.txn.open
+            && let Statement::Set(set) = statement
+        {
+            let name = dispatch::object_name_text(&set.name);
+            match GucMap::canonical_name(&name) {
+                Some("transaction_read_only") => {
+                    self.txn.read_only =
+                        self.state.gucs.get("transaction_read_only") == Some("on");
+                }
+                Some("transaction_isolation") => {
+                    if let Some(value) = self.state.gucs.get("transaction_isolation") {
+                        self.txn.isolation =
+                            IsolationLevel::parse(value).unwrap_or(self.txn.isolation);
+                    }
+                }
+                Some("transaction_deferrable") => {
+                    self.txn.deferrable =
+                        self.state.gucs.get("transaction_deferrable") == Some("on");
+                }
+                _ => {}
+            }
+        }
         if let Statement::Set(set) = statement
             && set.local
             && matches!(self.state.tx_status, rusty_pgwire::TransactionStatus::Idle)
