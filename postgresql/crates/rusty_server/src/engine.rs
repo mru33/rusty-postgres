@@ -90,7 +90,7 @@ use rusty_sql::ast::{
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectItem, SelectItemKind, SelectStmt,
     SequenceOptionKind, SetValue, SimpleSelect, Statement, StorageParameter, TruncateStmt,
-    LockStmt, TypeName, VacuumStmt, WithClause,
+    LockStmt, TriggerFireMode, TypeName, VacuumStmt, WithClause,
 };
 use rusty_storage::BufferPool;
 use rusty_txn::{
@@ -5868,7 +5868,7 @@ impl EngineInner {
             }
             Statement::CreateCast(create) => self.create_cast(create),
             Statement::CreateTransform(create) => self.create_transform(create),
-            Statement::CreateEventTrigger(create) => self.create_event_trigger(create),
+            Statement::CreateEventTrigger(create) => self.create_event_trigger(create, &user),
             Statement::AlterEventTrigger(alter) => self.alter_event_trigger(alter),
             Statement::CreateOperator(create) => self.create_operator(create),
             Statement::CreateOperatorClass(_) => Ok(QueryResult::command("CREATE OPERATOR CLASS")),
@@ -12491,7 +12491,7 @@ impl EngineInner {
                         .map_err(catalog_error)?;
                     self.update_class_row(oid, snapshot, xid, command_id)?;
                 }
-                AlterTableAction::EnableTrigger { target, enable } => {
+                AlterTableAction::EnableTrigger { target, mode } => {
                     let mut targets = Vec::new();
                     match target {
                         rusty_sql::ast::TriggerTarget::Name(name) => {
@@ -12530,10 +12530,10 @@ impl EngineInner {
                         let Some(mut meta) = self.ddl.triggers.get(&trigger_oid).cloned() else {
                             continue;
                         };
-                        if meta.enabled == *enable {
+                        if meta.fire_mode == *mode {
                             continue;
                         }
-                        meta.enabled = *enable;
+                        meta.fire_mode = *mode;
                         self.delete_system_row_by_oid(
                             PG_TRIGGER_RELATION,
                             trigger_oid,
@@ -14614,6 +14614,7 @@ impl EngineInner {
     fn create_event_trigger(
         &mut self,
         create: &rusty_sql::ast::CreateEventTriggerStmt,
+        user: &str,
     ) -> Result<QueryResult, DbError> {
         let name = create.name.value.to_ascii_lowercase();
         if self
@@ -14657,6 +14658,7 @@ impl EngineInner {
             }
         };
         let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let owner = self.owner_oid(user).value();
         self.ddl.event_triggers.insert(
             oid.value(),
             EventTriggerMeta {
@@ -14665,6 +14667,7 @@ impl EngineInner {
                 event,
                 when_tags: create.when_tags.clone(),
                 function_oid,
+                owner,
                 enabled: true,
             },
         );
@@ -19896,7 +19899,7 @@ impl EngineInner {
             for_each_row: create.for_each_row,
             when: create.when.as_ref().map(rusty_sql::deparse_expr),
             args: create.args.clone(),
-            enabled: true,
+            fire_mode: TriggerFireMode::Origin,
         };
         self.insert_trigger_row(&meta, xid, command_id)?;
         self.ddl.triggers.insert(oid.value(), meta);
@@ -19929,7 +19932,7 @@ impl EngineInner {
                 ),
                 (
                     "tgenabled",
-                    Datum::Text(if meta.enabled { "O" } else { "D" }.to_owned()),
+                    Datum::Text(meta.fire_mode.code().to_string()),
                 ),
                 ("tgisinternal", Datum::Bool(false)),
                 ("tgconstraint", Datum::Oid(0)),
@@ -22836,11 +22839,13 @@ impl EngineInner {
         ))
     }
 
-    /// Returns whether a relation has an enabled trigger for `event`.
+    /// Returns whether a relation has a trigger that fires for `event` in the
+    /// current `session_replication_role`.
     fn has_triggers(&self, relation_oid: u32, event: &str) -> bool {
+        let replication_role = session_replication_role();
         self.ddl.triggers.values().any(|trigger| {
             trigger.relation == relation_oid
-                && trigger.enabled
+                && trigger_fires_in_role(trigger.fire_mode, &replication_role)
                 && trigger_matches_event(&trigger.events, event)
                 && (trigger.timing.eq_ignore_ascii_case("BEFORE")
                     || trigger.timing.eq_ignore_ascii_case("AFTER"))
@@ -22855,13 +22860,14 @@ impl EngineInner {
         timing: &str,
         event: &str,
     ) -> Vec<TriggerMeta> {
+        let replication_role = session_replication_role();
         let mut triggers: Vec<TriggerMeta> = self
             .ddl
             .triggers
             .values()
             .filter(|trigger| {
                 trigger.relation == relation_oid
-                    && trigger.enabled
+                    && trigger_fires_in_role(trigger.fire_mode, &replication_role)
                     && trigger.for_each_row
                     && trigger.timing.eq_ignore_ascii_case(timing)
                     && trigger_matches_event(&trigger.events, event)
@@ -22880,13 +22886,14 @@ impl EngineInner {
         timing: &str,
         event: &str,
     ) -> Vec<TriggerMeta> {
+        let replication_role = session_replication_role();
         let mut triggers: Vec<TriggerMeta> = self
             .ddl
             .triggers
             .values()
             .filter(|trigger| {
                 trigger.relation == relation_oid
-                    && trigger.enabled
+                    && trigger_fires_in_role(trigger.fire_mode, &replication_role)
                     && !trigger.for_each_row
                     && trigger.timing.eq_ignore_ascii_case(timing)
                     && trigger_matches_event(&trigger.events, event)
@@ -23349,6 +23356,15 @@ impl EngineInner {
             )));
         }
         let mut function = PlpgsqlFunction::compile_trigger(body).map_err(plpgsql_to_db)?;
+        let effective_user =
+            crate::user_functions::effective_user(&self.catalog, user, meta);
+        let previous_context = rusty_funcs::session_context();
+        if let Some(mut session_context) = previous_context.clone()
+            && session_context.user != effective_user
+        {
+            session_context.user.clone_from(&effective_user);
+            rusty_funcs::set_session_context(Some(session_context));
+        }
         let mut spi = EngineSpi {
             inner: self,
             xid,
@@ -23356,12 +23372,12 @@ impl EngineInner {
             batch_size: batch_size.max(1),
             access_method: access_method.to_owned(),
             session_id,
-            user: user.to_owned(),
+            user: effective_user,
             database: database.to_owned(),
         };
-        function
-            .call_trigger(context, &mut spi)
-            .map_err(plpgsql_to_db)
+        let result = function.call_trigger(context, &mut spi);
+        rusty_funcs::set_session_context(previous_context);
+        result.map_err(plpgsql_to_db)
     }
 
     /// Applies the row modifications selected after BEFORE triggers and
@@ -26403,6 +26419,27 @@ fn trigger_matches_event(events: &str, event: &str) -> bool {
     events
         .split("OR")
         .any(|candidate| candidate.trim().eq_ignore_ascii_case(event))
+}
+
+/// Returns the session's `session_replication_role`, defaulting to `origin`.
+fn session_replication_role() -> String {
+    rusty_funcs::session_context()
+        .and_then(|context| {
+            context
+                .setting("session_replication_role")
+                .map(str::to_ascii_lowercase)
+        })
+        .unwrap_or_else(|| "origin".to_owned())
+}
+
+/// Returns whether a trigger with `mode` fires under `replication_role`.
+fn trigger_fires_in_role(mode: TriggerFireMode, replication_role: &str) -> bool {
+    match mode {
+        TriggerFireMode::Disabled => false,
+        TriggerFireMode::Origin => matches!(replication_role, "origin" | "local"),
+        TriggerFireMode::Replica => replication_role == "replica",
+        TriggerFireMode::Always => true,
+    }
 }
 
 /// Builds trigger `NEW`/`OLD` fields from a relation row.

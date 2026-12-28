@@ -34,6 +34,7 @@ const PG_POLICIES_OID: u32 = 13_410;
 const PG_STATS_OID: u32 = 13_411;
 const PG_PREPARED_XACTS_OID: u32 = 13_412;
 const PG_AVAILABLE_EXTENSIONS_OID: u32 = 13_413;
+const PG_EVENT_TRIGGER_OID: u32 = 13_414;
 
 /// One column of a virtual catalog view.
 struct ViewColumn {
@@ -220,6 +221,16 @@ const PG_AVAILABLE_EXTENSIONS_COLUMNS: &[ViewColumn] = &[
     column("comment", oid::OID_TEXT),
 ];
 
+const PG_EVENT_TRIGGER_COLUMNS: &[ViewColumn] = &[
+    column("oid", oid::OID_OID),
+    column("evtname", oid::OID_NAME),
+    column("evtevent", oid::OID_NAME),
+    column("evtowner", oid::OID_OID),
+    column("evtfoid", oid::OID_OID),
+    column("evtenabled", oid::OID_CHAR),
+    column("evttags", oid::OID_TEXT_ARRAY),
+];
+
 /// PostgreSQL 18's complete set of operator names, used to pick operator
 /// function definitions out of the built-in registry.
 const PG18_OPERATOR_NAMES: &[&str] = &[
@@ -300,6 +311,11 @@ const VIEW_RELATIONS: &[ViewRelation] = &[
         oid: PG_AVAILABLE_EXTENSIONS_OID,
         name: "pg_available_extensions",
         columns: PG_AVAILABLE_EXTENSIONS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_EVENT_TRIGGER_OID,
+        name: "pg_event_trigger",
+        columns: PG_EVENT_TRIGGER_COLUMNS,
     },
 ];
 
@@ -753,6 +769,38 @@ fn pg_available_extensions_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
         .collect()
 }
 
+/// Builds the rows of `pg_event_trigger` from the event trigger metadata.
+fn pg_event_trigger_rows(ddl: &DdlState) -> Vec<Vec<Datum>> {
+    let mut entries: Vec<_> = ddl.event_triggers.values().collect();
+    entries.sort_by(|left, right| {
+        (left.oid, left.name.as_str()).cmp(&(right.oid, right.name.as_str()))
+    });
+    entries
+        .into_iter()
+        .map(|meta| {
+            let tags = if meta.when_tags.is_empty() {
+                Datum::Null
+            } else {
+                Datum::Array(
+                    meta.when_tags
+                        .iter()
+                        .map(|tag| Datum::Text(tag.clone()))
+                        .collect(),
+                )
+            };
+            vec![
+                Datum::Oid(meta.oid),
+                Datum::Text(meta.name.clone()),
+                Datum::Text(meta.event.clone()),
+                Datum::Oid(meta.owner),
+                Datum::Oid(meta.function_oid),
+                Datum::Text(if meta.enabled { "O" } else { "D" }.to_owned()),
+                tags,
+            ]
+        })
+        .collect()
+}
+
 /// Generates the rows of every virtual `pg_catalog` view.
 pub(crate) fn rows(
     catalog: &Catalog,
@@ -993,5 +1041,6 @@ pub(crate) fn rows(
         PG_AVAILABLE_EXTENSIONS_OID,
         pg_available_extensions_rows(ddl),
     );
+    out.insert(PG_EVENT_TRIGGER_OID, pg_event_trigger_rows(ddl));
     out
 }

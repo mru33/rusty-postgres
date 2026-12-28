@@ -150,9 +150,10 @@ impl EngineInner {
             ));
         }
         if event == "MERGE" {
+            let replication_role = session_replication_role();
             let has_instead_of = self.ddl.triggers.values().any(|trigger| {
                 trigger.relation == relation.oid.value()
-                    && trigger.enabled
+                    && trigger_fires_in_role(trigger.fire_mode, &replication_role)
                     && trigger.for_each_row
                     && trigger.timing.eq_ignore_ascii_case("INSTEAD OF")
             });

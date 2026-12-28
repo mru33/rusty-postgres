@@ -1698,12 +1698,13 @@ pub enum AlterTableAction {
     },
     /// `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE ROW LEVEL SECURITY`
     RowSecurity(RowSecurityAction),
-    /// `ENABLE`/`DISABLE TRIGGER name|ALL|USER`
+    /// `ENABLE`/`DISABLE TRIGGER name|ALL|USER`, optionally with
+    /// `REPLICA` or `ALWAYS`.
     EnableTrigger {
         /// The trigger(s) affected.
         target: TriggerTarget,
-        /// Whether triggers are enabled (`ENABLE`) or disabled (`DISABLE`).
-        enable: bool,
+        /// How the affected triggers fire under `session_replication_role`.
+        mode: TriggerFireMode,
     },
 }
 
@@ -2563,6 +2564,48 @@ pub enum TriggerTarget {
     All,
     /// `USER`: every user-created trigger on the table.
     User,
+}
+
+/// How a trigger fires under `session_replication_role`, matching the
+/// `pg_trigger.tgenabled` codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerFireMode {
+    /// `ENABLE TRIGGER`: fires when `session_replication_role` is `origin` or
+    /// `local` (`tgenabled = 'O'`).
+    Origin,
+    /// `DISABLE TRIGGER`: never fires (`tgenabled = 'D'`).
+    Disabled,
+    /// `ENABLE REPLICA TRIGGER`: fires when `session_replication_role` is
+    /// `replica` (`tgenabled = 'R'`).
+    Replica,
+    /// `ENABLE ALWAYS TRIGGER`: fires in every replication role
+    /// (`tgenabled = 'A'`).
+    Always,
+}
+
+impl TriggerFireMode {
+    /// Returns the `pg_trigger.tgenabled` code for this mode.
+    #[must_use]
+    pub const fn code(self) -> char {
+        match self {
+            Self::Origin => 'O',
+            Self::Disabled => 'D',
+            Self::Replica => 'R',
+            Self::Always => 'A',
+        }
+    }
+
+    /// Parses a `pg_trigger.tgenabled` code.
+    #[must_use]
+    pub const fn from_code(code: char) -> Option<Self> {
+        match code {
+            'O' => Some(Self::Origin),
+            'D' => Some(Self::Disabled),
+            'R' => Some(Self::Replica),
+            'A' => Some(Self::Always),
+            _ => None,
+        }
+    }
 }
 
 /// An `ALTER TABLE ... ENABLE/FORCE/DISABLE ROW LEVEL SECURITY` action.
