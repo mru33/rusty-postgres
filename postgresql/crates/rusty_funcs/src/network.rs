@@ -349,6 +349,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     scalar(
         registry,
+        "macaddr_cmp",
+        &[OID_MACADDR, OID_MACADDR],
+        OID_INT4,
+        true,
+        crate::compare::cmp,
+    )?;
+    scalar(
+        registry,
         "macaddr",
         &[OID_MACADDR8],
         OID_MACADDR,
@@ -434,6 +442,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_MACADDR8,
         true,
         macaddr8_set7bit,
+    )?;
+    scalar(
+        registry,
+        "macaddr8_cmp",
+        &[OID_MACADDR8, OID_MACADDR8],
+        OID_INT4,
+        true,
+        crate::compare::cmp,
     )?;
     scalar(
         registry,

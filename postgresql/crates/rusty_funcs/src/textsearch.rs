@@ -12,12 +12,49 @@ use rusty_types::tsquery::{
 };
 use rusty_types::tsvector::{TsLexeme, TsVector, Weight};
 
+use crate::compare::{cmp, eq, ge, gt, le, lt, ne, register_predicates};
 use crate::error::FuncError;
 use crate::oid_names::OID_TEXT_ARRAY;
 use crate::registry::{Registry, scalar};
 
 /// Registers text-search functions and operators.
 pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
+    let tsvector_pair: &'static [u32] = &[OID_TSVECTOR, OID_TSVECTOR];
+    register_predicates(
+        registry,
+        tsvector_pair,
+        &[
+            ("tsvector_eq", eq),
+            ("tsvector_ne", ne),
+            ("tsvector_lt", lt),
+            ("tsvector_le", le),
+            ("tsvector_gt", gt),
+            ("tsvector_ge", ge),
+        ],
+    )?;
+    scalar(registry, "tsvector_cmp", tsvector_pair, OID_INT4, true, cmp)?;
+    scalar(
+        registry,
+        "tsvector_concat",
+        tsvector_pair,
+        OID_TSVECTOR,
+        true,
+        vector_concat,
+    )?;
+    let tsquery_pair: &'static [u32] = &[OID_TSQUERY, OID_TSQUERY];
+    register_predicates(
+        registry,
+        tsquery_pair,
+        &[
+            ("tsquery_eq", eq),
+            ("tsquery_ne", ne),
+            ("tsquery_lt", lt),
+            ("tsquery_le", le),
+            ("tsquery_gt", gt),
+            ("tsquery_ge", ge),
+        ],
+    )?;
+    scalar(registry, "tsquery_cmp", tsquery_pair, OID_INT4, true, cmp)?;
     scalar(
         registry,
         "to_tsvector",

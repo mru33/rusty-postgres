@@ -9,10 +9,11 @@ use rusty_types::money::Money;
 use rusty_types::network::{Cidr, Inet, MacAddr, MacAddr8};
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
-    OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR, OID_MACADDR8, OID_MONEY,
-    OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP, OID_TIMESTAMPTZ,
-    OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XID8, OID_XML,
+    OID_BIT, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_CHAR, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8,
+    OID_INET, OID_INT2, OID_INT4, OID_INT8, OID_INTERVAL, OID_JSON, OID_JSONB, OID_MACADDR,
+    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_TEXT, OID_TIME,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
+    OID_XID8, OID_XML,
 };
 use rusty_types::tsquery::TsQuery;
 use rusty_types::tsvector::TsVector;
@@ -54,6 +55,8 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
     match target_oid {
         OID_TEXT => to_text(value),
         OID_NAME => to_name(value),
+        OID_BPCHAR => to_bpchar(value),
+        OID_CHAR => to_char_value(value),
         OID_OID => to_oid(value),
         OID_BOOL => to_bool(value),
         OID_INT2 => to_integer(value, OID_INT2, i128::from(i16::MIN), i128::from(i16::MAX)),
@@ -133,6 +136,29 @@ fn to_name(value: &Datum) -> Result<Datum, FuncError> {
         end -= 1;
     }
     Ok(Datum::Text(text[..end].to_owned()))
+}
+
+/// Renders a value as `bpchar` (represented by [`Datum::Text`]).
+fn to_bpchar(value: &Datum) -> Result<Datum, FuncError> {
+    match value {
+        Datum::Text(text) => Ok(Datum::Text(text.clone())),
+        other => Ok(Datum::Text(other.to_string())),
+    }
+}
+
+/// Renders a value as `"char"` (a one-byte value represented by
+/// [`Datum::Text`]).
+fn to_char_value(value: &Datum) -> Result<Datum, FuncError> {
+    let text = match value {
+        Datum::Text(text) => text.clone(),
+        other => other.to_string(),
+    };
+    Ok(Datum::Text(
+        text.chars()
+            .next()
+            .map(|character| character.to_string())
+            .unwrap_or_default(),
+    ))
 }
 
 /// Parses or converts a value to `oid` (an unsigned 32-bit object identifier).
