@@ -116,6 +116,7 @@ mod compare;
 mod datetime;
 mod encoding;
 mod error;
+mod file_funcs;
 mod function;
 mod geometry;
 mod hash;
@@ -171,7 +172,9 @@ pub use json_query::{
 pub use oid_names::{OID_JSONB_ARRAY, OID_TEXT_ARRAY, type_name};
 pub use registry::{FIRST_BUILTIN_FUNCTION_OID, OID_ANY, Registry};
 pub use sequence::{SequenceProvider, set_sequence_provider};
-pub use session_context::{SessionContext, session_context, set_session_context};
+pub use session_context::{
+    SessionContext, data_directory, session_context, set_data_directory, set_session_context,
+};
 pub use stats::{
     DatabaseStat, RelationStat, SessionStat, StatsProvider, StatsSnapshot, set_stats_provider,
     stats_snapshot,

@@ -26,6 +26,9 @@ pub struct SessionContext {
     pub backend_pid: i32,
     /// Run-time parameters as `(name, value)` pairs.
     pub settings: Vec<(String, String)>,
+    /// Cluster data directory, used by server-side file functions to resolve
+    /// relative paths.
+    pub data_directory: Option<String>,
 }
 
 impl SessionContext {
@@ -71,6 +74,8 @@ impl SessionContext {
 thread_local! {
     /// Per-thread session snapshot used by the built-in session functions.
     static SESSION_CONTEXT: RefCell<Option<SessionContext>> = const { RefCell::new(None) };
+    /// Per-thread cluster data directory used by server-side file functions.
+    static DATA_DIRECTORY: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Installs the session context for the current thread.
@@ -83,4 +88,24 @@ pub fn set_session_context(context: Option<SessionContext>) {
 /// Returns the session context installed on the current thread.
 pub fn session_context() -> Option<SessionContext> {
     SESSION_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+/// Installs the cluster data directory for the current thread.
+///
+/// Server-side file functions resolve relative paths against this directory.
+/// The engine and session threads install it before evaluating statements.
+pub fn set_data_directory(directory: Option<String>) {
+    DATA_DIRECTORY.with(|slot| *slot.borrow_mut() = directory);
+}
+
+/// Returns the cluster data directory visible on the current thread.
+///
+/// The thread-local set by [`set_data_directory`] takes precedence; otherwise
+/// the data directory carried by the installed [`SessionContext`] is used.
+pub fn data_directory() -> Option<String> {
+    let installed = DATA_DIRECTORY.with(|slot| slot.borrow().clone());
+    match installed {
+        Some(directory) => Some(directory),
+        None => session_context().and_then(|context| context.data_directory),
+    }
 }

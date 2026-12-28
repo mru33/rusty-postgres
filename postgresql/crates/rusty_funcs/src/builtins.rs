@@ -12,6 +12,7 @@ use crate::compare;
 use crate::datetime;
 use crate::encoding;
 use crate::error::FuncError;
+use crate::file_funcs;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
 use crate::geometry;
 use crate::hash;
@@ -46,6 +47,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     arithmetic::register(registry)?;
     text::register(registry)?;
     encoding::register(registry)?;
+    file_funcs::register(registry)?;
     pattern::register(registry)?;
     compare::register(registry)?;
     datetime::register(registry)?;

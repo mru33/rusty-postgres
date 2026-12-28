@@ -1798,6 +1798,17 @@ impl Session {
 
     fn execute_statement(&mut self, statement: &Statement, params: &[Datum]) -> Result<QueryResult, DbError> {
         set_catalog_introspect_dir(self.engine.as_deref().map(Engine::data_dir));
+        rusty_funcs::set_data_directory(
+            self.engine
+                .as_deref()
+                .map(|engine| engine.data_dir().to_string_lossy().into_owned())
+                .or_else(|| {
+                    self.state
+                        .data_dir
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                }),
+        );
         self.state.params = params.to_vec();
         if self.state.failed() && !dispatch::is_transaction_end(statement) {
             return Err(DbError::new(
@@ -2142,6 +2153,11 @@ impl Session {
                 .settings()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
+            data_directory: self
+                .state
+                .data_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         }
     }
 
