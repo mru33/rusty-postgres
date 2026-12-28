@@ -102,6 +102,8 @@ pub fn execute(state: &mut SessionState, statement: &Statement, params: &[rusty_
         Statement::CreateOperatorFamily(_) => Ok(QueryResult::command("CREATE OPERATOR FAMILY")),
         Statement::CreateConversion(_) => Ok(QueryResult::command("CREATE CONVERSION")),
         Statement::CreateAccessMethod(_) => Ok(QueryResult::command("CREATE ACCESS METHOD")),
+        Statement::CreateExtension(_) => Ok(QueryResult::command("CREATE EXTENSION")),
+        Statement::AlterExtension(_) => Ok(QueryResult::command("ALTER EXTENSION")),
         Statement::CreateForeignDataWrapper(_) => Ok(QueryResult::command("CREATE FOREIGN DATA WRAPPER")),
         Statement::CreateServer(_) => Ok(QueryResult::command("CREATE SERVER")),
         Statement::AlterServer(_) => Ok(QueryResult::command("ALTER SERVER")),
@@ -160,6 +162,8 @@ pub fn describe(
         | Statement::CreateOperatorFamily(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateExtension(_)
+        | Statement::AlterExtension(_)
         | Statement::CreateForeignDataWrapper(_)
         | Statement::CreateServer(_)
         | Statement::AlterServer(_)
@@ -472,6 +476,8 @@ fn statement_kind(statement: &Statement) -> &'static str {
         Statement::CreateOperatorFamily(_) => "CREATE OPERATOR FAMILY",
         Statement::CreateConversion(_) => "CREATE CONVERSION",
         Statement::CreateAccessMethod(_) => "CREATE ACCESS METHOD",
+        Statement::CreateExtension(_) => "CREATE EXTENSION",
+        Statement::AlterExtension(_) => "ALTER EXTENSION",
         Statement::CreateForeignDataWrapper(_) => "CREATE FOREIGN DATA WRAPPER",
         Statement::CreateServer(_) => "CREATE SERVER",
         Statement::AlterServer(_) => "ALTER SERVER",

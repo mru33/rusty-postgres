@@ -3169,3 +3169,23 @@ fn operator_class_family_commands_return_command_tags() {
     handle.shutdown();
     handle.wait();
 }
+
+#[test]
+fn extension_commands_return_command_tags() {
+    let cluster = Cluster::new();
+    let handle = start_server(&cluster);
+    let mut client = connect(&handle);
+
+    let results = run(&mut client, "CREATE EXTENSION IF NOT EXISTS plpgsql");
+    assert_eq!(results[0].command_tag.as_deref(), Some("CREATE EXTENSION"));
+
+    let results = run(&mut client, "ALTER EXTENSION plpgsql SET SCHEMA public");
+    assert_eq!(results[0].command_tag.as_deref(), Some("ALTER EXTENSION"));
+
+    let results = run(&mut client, "DROP EXTENSION IF EXISTS plpgsql");
+    assert_eq!(results[0].command_tag.as_deref(), Some("DROP EXTENSION"));
+
+    client.close().expect("clean termination");
+    handle.shutdown();
+    handle.wait();
+}
