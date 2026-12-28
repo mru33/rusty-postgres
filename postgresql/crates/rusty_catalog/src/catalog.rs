@@ -34,6 +34,7 @@ use crate::oid::{
 };
 use crate::relation::{Attribute, PartitionBound, PartitionKey, RelKind, Relation};
 use crate::role::{AuthMemberEntry, RoleEntry, RoleMembershipOptions};
+use crate::statistics::RelationStatistics;
 use crate::system::{AuxRow, datum_oid, encode_index_key, system_index};
 use crate::type_entry::TypeEntry;
 
@@ -68,6 +69,7 @@ pub struct Catalog {
     auth_member_keys: HashMap<(Oid, Oid), Oid>,
     aux: BTreeMap<(Oid, Vec<u8>), AuxRow>,
     dependencies: Vec<Dependency>,
+    relation_statistics: BTreeMap<Oid, RelationStatistics>,
     oid_allocator: OidAllocator,
     search_path: Vec<String>,
 }
@@ -94,6 +96,7 @@ impl Catalog {
             auth_member_keys: HashMap::new(),
             aux: BTreeMap::new(),
             dependencies: Vec::new(),
+            relation_statistics: BTreeMap::new(),
             oid_allocator: OidAllocator::new(),
             search_path: DEFAULT_SEARCH_PATH
                 .iter()
@@ -607,7 +610,24 @@ impl Catalog {
         self.aux.retain(|(catalog, _), row| {
             !(*catalog == PG_ATTRDEF_RELATION && row.values.get(1).and_then(datum_oid) == Some(oid))
         });
+        self.relation_statistics.remove(&oid);
         Ok(())
+    }
+
+    /// Returns the collected statistics for `oid`, if `ANALYZE` has run on it.
+    #[must_use]
+    pub fn relation_statistics(&self, oid: Oid) -> Option<&RelationStatistics> {
+        self.relation_statistics.get(&oid)
+    }
+
+    /// Stores fresh statistics for `oid`, replacing any previous entry.
+    pub fn set_relation_statistics(&mut self, oid: Oid, statistics: RelationStatistics) {
+        self.relation_statistics.insert(oid, statistics);
+    }
+
+    /// Removes the collected statistics for `oid`.
+    pub fn clear_relation_statistics(&mut self, oid: Oid) {
+        self.relation_statistics.remove(&oid);
     }
 
     /// Removes a namespace and the relations, types and functions it contains.

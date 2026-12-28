@@ -65,6 +65,7 @@ pub mod oid;
 pub mod redo;
 pub mod relation;
 pub mod role;
+pub mod statistics;
 pub mod store;
 pub mod system;
 pub mod type_entry;
@@ -112,6 +113,7 @@ pub use relation::{
     PartitionStrategy, Persistence, RelKind, Relation, RelationOptions,
 };
 pub use role::{AuthMemberEntry, RoleEntry, RoleMembershipOptions};
+pub use statistics::{ColumnStatistics, MAX_COMMON_VALUES, RelationStatistics};
 pub use store::{
     CatalogCheckpoint, CatalogSnapshotHandle, CatalogStore, CatalogTransaction, DdlKind, DdlPayload,
 };

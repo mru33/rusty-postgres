@@ -46,8 +46,8 @@ use rusty_catalog::{
     PG_PUBLICATION_RELATION, PG_REWRITE_RELATION, PG_STATISTIC_RELATION,
     PG_SUBSCRIPTION_REL_RELATION, PG_SUBSCRIPTION_RELATION, PG_TABLESPACE_RELATION,
     PG_TRIGGER_RELATION, PG_TYPE_RELATION, Privilege as CatalogPrivilege, Privileges as CatalogPrivileges,
-    RelKind, Relation, RelationOptions, RoleEntry, TypeCategory, TypeEntry, Volatility,
-    PUBLIC as ACL_PUBLIC,
+    RelKind, Relation, RelationOptions, RelationStatistics, RoleEntry, TypeCategory, TypeEntry,
+    Volatility, PUBLIC as ACL_PUBLIC,
 };
 use rusty_columnar::{
     ColumnarTable, MvccScan, RowId, ScanRequest, TableAm, TableOptions as ColumnarOptions,
@@ -122,6 +122,10 @@ const RELATIONS_MAGIC: &[u8; 8] = b"RUSTYREL";
 /// Version 2 adds inheritance and partition records; version 1 files are
 /// still read for compatibility.
 const RELATIONS_VERSION: u32 = 2;
+
+/// Maximum number of live rows read per relation when `ANALYZE` builds
+/// statistics. Larger relations are sampled from the first rows up to this cap.
+const ANALYZE_SAMPLE_ROWS: usize = 30_000;
 
 /// Per-session transaction state.
 #[derive(Clone, Debug, Default)]
@@ -7630,6 +7634,11 @@ impl EngineInner {
                 }
             }
 
+            self.catalog.clear_relation_statistics(*oid);
+            if self.ddl.relation_statistics.remove(&oid.value()).is_some() {
+                ddl_changed = true;
+            }
+
             if restart_identity {
                 let owned_sequence_oids: Vec<u32> = self
                     .ddl
@@ -7666,21 +7675,54 @@ impl EngineInner {
         xid: TransactionId,
     ) -> Result<QueryResult, DbError> {
         let oids = self.target_relation_oids(&analyze.tables)?;
+        let mut analyzed = false;
         for oid in oids {
-            let method = self.relation_method(oid)?;
-            let storage = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
-            match storage {
-                TableStorage::Heap(table) => {
-                    table
-                        .analyze(snapshot, &self.clog, xid)
-                        .map_err(heap_error)?;
-                }
-                TableStorage::Columnar(table) => {
-                    table.analyze().map_err(columnar_error)?;
-                }
+            let relation = self
+                .catalog
+                .relation_by_oid(oid)
+                .map_err(catalog_error)?
+                .clone();
+            if relation.is_system() {
+                continue;
             }
+            self.analyze_relation_statistics(oid, snapshot, xid)?;
+            analyzed = true;
+        }
+        if analyzed {
+            self.persist_ddl()?;
         }
         Ok(QueryResult::command("ANALYZE"))
+    }
+
+    /// Scans the visible rows of one relation and stores fresh planner
+    /// statistics in the catalog and the durable DDL metadata.
+    fn analyze_relation_statistics(
+        &mut self,
+        oid: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<(), DbError> {
+        let relation = self
+            .catalog
+            .relation_by_oid(oid)
+            .map_err(catalog_error)?
+            .clone();
+        let attnums: Vec<i16> = relation
+            .visible_attributes()
+            .map(|attribute| attribute.attnum)
+            .collect();
+        let rows = self.relation_rows_for_index(oid, snapshot, xid)?;
+        let row_count = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        let sample: Vec<&[Datum]> = rows
+            .iter()
+            .take(ANALYZE_SAMPLE_ROWS)
+            .map(|(values, _, _)| values.as_slice())
+            .collect();
+        let statistics = RelationStatistics::from_sample(&attnums, &sample, row_count);
+        self.catalog
+            .set_relation_statistics(oid, statistics.clone());
+        self.ddl.relation_statistics.insert(oid.value(), statistics);
+        Ok(())
     }
 
     fn cluster(&mut self, cluster: &rusty_sql::ast::ClusterStmt) -> Result<QueryResult, DbError> {
@@ -7744,6 +7786,7 @@ impl EngineInner {
             .first()
             .map(|raw| TransactionId::from_u32(*raw))
             .unwrap_or(self.next_xid);
+        let mut analyzed = false;
         for oid in oids {
             let relation = self
                 .catalog
@@ -7794,6 +7837,13 @@ impl EngineInner {
                     }
                 }
             }
+            if vacuum.analyze {
+                self.analyze_relation_statistics(oid, snapshot, xid)?;
+                analyzed = true;
+            }
+        }
+        if analyzed {
+            self.persist_ddl()?;
         }
         Ok(QueryResult::command("VACUUM"))
     }
@@ -9717,6 +9767,7 @@ impl EngineInner {
         self.ddl.foreign_keys.retain(|_, foreign_key| {
             foreign_key.relation != oid.value() && foreign_key.referenced_relation != oid.value()
         });
+        self.ddl.relation_statistics.remove(&oid.value());
         if let Some(storage) = self.relations.remove(&oid.value()) {
             match storage {
                 TableStorage::Heap(_) => {
@@ -20620,6 +20671,9 @@ fn apply_ddl_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) -> Resul
         catalog
             .replace_role(meta.entry.clone())
             .map_err(catalog_error)?;
+    }
+    for (oid, statistics) in &ddl.relation_statistics {
+        catalog.set_relation_statistics(Oid::new(*oid), statistics.clone());
     }
     apply_rel_acls_to_catalog(catalog, ddl);
     Ok(())

@@ -18,10 +18,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusty_catalog::Catalog;
+use rusty_catalog::{Catalog, ColumnStatistics};
 use rusty_types::oid::{OID_BOOL, OID_INT4};
 
-use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectivity, selectivity};
+use crate::cost::{
+    Cost, CostModel, RelationStats, estimate_groups, join_selectivity_with_stats, selectivity,
+    selectivity_with_stats,
+};
 use crate::error::PlannerError;
 use crate::index::{IndexDescriptor, IndexRegistry, PathKey};
 use crate::plan::{
@@ -269,11 +272,11 @@ impl<'a> Planner<'a> {
         }
 
         if parts.has_outer {
-            let base = self.plan_direct_tree(jointree, &scans);
+            let base = self.plan_direct_tree(jointree, &scans, rtable);
             return Ok(apply_filters(base, parts.top_filters, &self.model));
         }
 
-        let base = self.plan_inner_joins(&scans, &parts.join_predicates);
+        let base = self.plan_inner_joins(&scans, &parts.join_predicates, rtable);
         Ok(apply_filters(base, parts.top_filters, &self.model))
     }
 
@@ -355,7 +358,7 @@ impl<'a> Planner<'a> {
                 .get(&rte.rte_index)
                 .cloned()
                 .unwrap_or_default();
-            let plan = self.best_scan(rte, filters, needed, required_sort)?;
+            let plan = self.best_scan(rte, filters, needed, required_sort, rtable)?;
             scans.insert(rte.rte_index, plan);
         }
         Ok(scans)
@@ -369,6 +372,7 @@ impl<'a> Planner<'a> {
         filters: Vec<Expr>,
         needed: Option<&std::collections::BTreeSet<(usize, i16)>>,
         required_sort: Option<&[SortGroupClause]>,
+        rtable: &[RangeTblEntry],
     ) -> Result<Plan, PlannerError> {
         if rte.cte.is_some() {
             return self.cte_scan(rte, filters);
@@ -387,7 +391,9 @@ impl<'a> Planner<'a> {
             .map(|column| PlanColumn::new(&column.name, column.type_oid))
             .collect();
         let seq_filter = combine_conjuncts(filters.clone());
-        let seq_select = seq_filter.as_ref().map_or(1.0, selectivity);
+        let seq_select = seq_filter
+            .as_ref()
+            .map_or(1.0, |expr| self.selectivity_for(expr, rtable));
         let mut seq_cost = self.model.seq_scan(relation_stats, seq_select);
         if !self.model.enable_seqscan {
             seq_cost.total += DISABLE_PATH_COST;
@@ -459,7 +465,15 @@ impl<'a> Planner<'a> {
                     continue;
                 }
             }
-            let matched = match_index(&resolved, rte.rte_index, &filters).or_else(|| {
+            let condition_selectivity =
+                |expr: &Expr| self.selectivity_for(expr, rtable);
+            let matched = match_index(
+                &resolved,
+                rte.rte_index,
+                &filters,
+                &condition_selectivity,
+            )
+            .or_else(|| {
                 required_sort
                     .and_then(|sort| match_order_only(&resolved, rte.rte_index, &rte.alias, sort))
             });
@@ -473,7 +487,9 @@ impl<'a> Planner<'a> {
                 .map(|(_, expr)| expr.clone())
                 .collect();
             let residual = combine_conjuncts(remaining);
-            let residual_select = residual.as_ref().map_or(1.0, selectivity);
+            let residual_select = residual
+                .as_ref()
+                .map_or(1.0, |expr| self.selectivity_for(expr, rtable));
             let index_pages = index.page_estimate(relation_stats.pages);
             let index_tuples = index.tuple_estimate(relation_stats.tuples);
             let index_rows = index_tuples * matched.selectivity;
@@ -915,7 +931,10 @@ impl<'a> Planner<'a> {
 
     fn relation_stats(&self, rte: &RangeTblEntry) -> RelationStats {
         match self.catalog.relation_by_oid(rte.relation_oid) {
-            Ok(relation) => RelationStats::placeholder(relation),
+            Ok(relation) => match self.catalog.relation_statistics(rte.relation_oid) {
+                Some(statistics) => RelationStats::from_statistics(relation, statistics),
+                None => RelationStats::placeholder(relation),
+            },
             Err(_) => RelationStats::new(
                 crate::cost::DEFAULT_TABLE_PAGES,
                 crate::cost::DEFAULT_TABLE_TUPLES,
@@ -924,11 +943,48 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Returns the column statistics for a variable of the current query, if
+    /// `ANALYZE` has collected any.
+    fn column_statistics<'s>(
+        &'s self,
+        rtable: &[RangeTblEntry],
+        var: &Var,
+    ) -> Option<&'s ColumnStatistics> {
+        if var.varlevelsup != 0 {
+            return None;
+        }
+        let rte = rtable.iter().find(|rte| rte.rte_index == var.varno)?;
+        self.catalog
+            .relation_statistics(rte.relation_oid)?
+            .column(var.varattno)
+    }
+
+    /// Estimates filter selectivity using collected column statistics when
+    /// available, falling back to the default selectivity constants.
+    fn selectivity_for(&self, expr: &Expr, rtable: &[RangeTblEntry]) -> f64 {
+        let lookup = |var: &Var| self.column_statistics(rtable, var);
+        selectivity_with_stats(expr, &lookup)
+    }
+
+    /// Estimates join selectivity using collected distinct counts when both
+    /// equality operands are analyzed columns.
+    fn join_selectivity_for(
+        &self,
+        quals: &[Expr],
+        left_rows: f64,
+        right_rows: f64,
+        rtable: &[RangeTblEntry],
+    ) -> f64 {
+        let lookup = |var: &Var| self.column_statistics(rtable, var);
+        join_selectivity_with_stats(quals, left_rows, right_rows, &lookup)
+    }
+
     /// Builds the join tree for a query whose joins are all inner or cross.
     fn plan_inner_joins(
         &self,
         scans: &BTreeMap<usize, Plan>,
         predicates: &[JoinPredicate],
+        rtable: &[RangeTblEntry],
     ) -> Plan {
         let relations: Vec<Relation> = scans
             .iter()
@@ -950,17 +1006,18 @@ impl<'a> Planner<'a> {
             return relations[0].plan.clone();
         }
         let tree = if relations.len() <= 8 {
-            self.dynamic_programming_join(&relations, predicates)
+            self.dynamic_programming_join(&relations, predicates, rtable)
         } else {
-            self.greedy_join(&relations, predicates)
+            self.greedy_join(&relations, predicates, rtable)
         };
-        self.build_join_plan(&tree, scans, predicates)
+        self.build_join_plan(&tree, scans, predicates, rtable)
     }
 
     fn dynamic_programming_join(
         &self,
         relations: &[Relation],
         predicates: &[JoinPredicate],
+        rtable: &[RangeTblEntry],
     ) -> JoinTreePlan {
         let count = relations.len();
         let full = (1usize << count) - 1;
@@ -991,8 +1048,9 @@ impl<'a> Planner<'a> {
                         let available = available_predicates(predicates, &left_rtes, &right_rtes);
                         for left in &best[left_mask] {
                             for right in &best[right_mask] {
-                                candidates
-                                    .push(self.join_candidate(left, right, predicates, &available));
+                                candidates.push(self.join_candidate(
+                                    left, right, predicates, &available, rtable,
+                                ));
                             }
                         }
                     }
@@ -1016,7 +1074,12 @@ impl<'a> Planner<'a> {
             )
     }
 
-    fn greedy_join(&self, relations: &[Relation], predicates: &[JoinPredicate]) -> JoinTreePlan {
+    fn greedy_join(
+        &self,
+        relations: &[Relation],
+        predicates: &[JoinPredicate],
+        rtable: &[RangeTblEntry],
+    ) -> JoinTreePlan {
         let start = relations
             .iter()
             .enumerate()
@@ -1057,7 +1120,8 @@ impl<'a> Planner<'a> {
                     pathkeys: relation.plan.pathkeys(),
                     tree: JoinTreePlan::Leaf(relation.rte_index),
                 };
-                let candidate = self.join_candidate(&left, &right, predicates, &available);
+                let candidate =
+                    self.join_candidate(&left, &right, predicates, &available, rtable);
                 if best
                     .as_ref()
                     .is_none_or(|(_, current)| is_better(&candidate, Some(current)))
@@ -1084,12 +1148,13 @@ impl<'a> Planner<'a> {
         right: &DpEntry,
         predicates: &[JoinPredicate],
         available: &[usize],
+        rtable: &[RangeTblEntry],
     ) -> DpEntry {
         let exprs: Vec<Expr> = available
             .iter()
             .map(|index| predicates[*index].expr.clone())
             .collect();
-        let select = join_selectivity(&exprs, left.rows, right.rows);
+        let select = self.join_selectivity_for(&exprs, left.rows, right.rows, rtable);
         let mut rows = left.rows * right.rows * select;
         if left.rows > 0.0 && right.rows > 0.0 {
             rows = rows.max(1.0);
@@ -1207,6 +1272,7 @@ impl<'a> Planner<'a> {
         tree: &JoinTreePlan,
         scans: &BTreeMap<usize, Plan>,
         predicates: &[JoinPredicate],
+        rtable: &[RangeTblEntry],
     ) -> Plan {
         match tree {
             JoinTreePlan::Leaf(index) => scans.get(index).cloned().unwrap_or_else(|| {
@@ -1226,8 +1292,8 @@ impl<'a> Planner<'a> {
                 rows,
                 cost,
             } => {
-                let left_plan = self.build_join_plan(left, scans, predicates);
-                let right_plan = self.build_join_plan(right, scans, predicates);
+                let left_plan = self.build_join_plan(left, scans, predicates, rtable);
+                let right_plan = self.build_join_plan(right, scans, predicates, rtable);
                 let schema = concat_schema(left_plan.schema(), right_plan.schema());
                 let width = schema_width(&schema);
                 let stats = NodeStats::new(*cost, *rows, width.max(1));
@@ -1254,7 +1320,12 @@ impl<'a> Planner<'a> {
                                 join_filter.push(expr);
                             }
                         }
-                        let select = join_selectivity(&exprs, left_plan.rows(), right_plan.rows());
+                        let select = self.join_selectivity_for(
+                            &exprs,
+                            left_plan.rows(),
+                            right_plan.rows(),
+                            rtable,
+                        );
                         let (build, probe) = if *build_left {
                             (left_plan, right_plan)
                         } else {
@@ -1314,7 +1385,12 @@ impl<'a> Planner<'a> {
                             } else {
                                 self.plan_sort(right_plan, &required)
                             };
-                        let select = join_selectivity(&exprs, left_plan.rows(), right_plan.rows());
+                        let select = self.join_selectivity_for(
+                            &exprs,
+                            left_plan.rows(),
+                            right_plan.rows(),
+                            rtable,
+                        );
                         let cost = self.model.merge_join(
                             left_plan.cost(),
                             right_plan.cost(),
@@ -1356,7 +1432,12 @@ impl<'a> Planner<'a> {
 
     /// Builds a join plan preserving the syntactic join order, used when the
     /// query contains outer joins.
-    fn plan_direct_tree(&self, tree: &JoinTree, scans: &BTreeMap<usize, Plan>) -> Plan {
+    fn plan_direct_tree(
+        &self,
+        tree: &JoinTree,
+        scans: &BTreeMap<usize, Plan>,
+        rtable: &[RangeTblEntry],
+    ) -> Plan {
         match tree {
             JoinTree::Empty => Plan::Result(ResultPlan {
                 one_row: true,
@@ -1375,11 +1456,12 @@ impl<'a> Planner<'a> {
                 })
             }),
             JoinTree::Join(node) => {
-                let left = self.plan_direct_tree(&node.left, scans);
-                let right = self.plan_direct_tree(&node.right, scans);
+                let left = self.plan_direct_tree(&node.left, scans, rtable);
+                let right = self.plan_direct_tree(&node.right, scans, rtable);
                 let schema = concat_schema(left.schema(), right.schema());
                 let width = schema_width(&schema).max(1);
-                let select = join_selectivity(&node.quals, left.rows(), right.rows());
+                let select =
+                    self.join_selectivity_for(&node.quals, left.rows(), right.rows(), rtable);
                 let mut rows = left.rows() * right.rows() * select;
                 if left.rows() > 0.0 && right.rows() > 0.0 {
                     rows = rows.max(1.0);
@@ -2836,11 +2918,23 @@ struct IndexMatch {
 /// condition; matching stops at the first column without a condition.
 /// Expression columns are matched structurally against analyzed expressions,
 /// so the same coercion rules have already been applied to both sides.
-fn match_index(index: &ResolvedIndex, rte_index: usize, filters: &[Expr]) -> Option<IndexMatch> {
+fn match_index<F>(
+    index: &ResolvedIndex,
+    rte_index: usize,
+    filters: &[Expr],
+    condition_selectivity: &F,
+) -> Option<IndexMatch>
+where
+    F: Fn(&Expr) -> f64,
+{
     let mut used = Vec::new();
     let mut conditions = Vec::new();
     let mut selectivity = 1.0;
     let mut equality_prefix = 0;
+    let matched_selectivity = |expr: &Expr| match expr {
+        Expr::Op { .. } | Expr::InList { .. } => condition_selectivity(expr),
+        _ => crate::cost::DEFAULT_EQ_SEL,
+    };
 
     for column in &index.columns {
         if let Some(found) =
@@ -2848,21 +2942,21 @@ fn match_index(index: &ResolvedIndex, rte_index: usize, filters: &[Expr]) -> Opt
         {
             used.push(found);
             conditions.push(filters[found].clone());
-            selectivity *= crate::cost::DEFAULT_EQ_SEL;
+            selectivity *= matched_selectivity(&filters[found]);
             equality_prefix += 1;
             continue;
         }
         if let Some(found) = find_exact_match(filters, &used, column) {
             used.push(found);
             conditions.push(filters[found].clone());
-            selectivity *= crate::cost::DEFAULT_EQ_SEL;
+            selectivity *= matched_selectivity(&filters[found]);
             equality_prefix += 1;
             continue;
         }
-        if let Some((found, count)) = find_in_list(filters, &used, rte_index, column) {
+        if let Some((found, _)) = find_in_list(filters, &used, rte_index, column) {
             used.push(found);
             conditions.push(filters[found].clone());
-            selectivity *= (count as f64 * crate::cost::DEFAULT_EQ_SEL).min(1.0);
+            selectivity *= matched_selectivity(&filters[found]);
             equality_prefix += 1;
             continue;
         }
@@ -2871,7 +2965,7 @@ fn match_index(index: &ResolvedIndex, rte_index: usize, filters: &[Expr]) -> Opt
         {
             used.push(found);
             conditions.push(filters[found].clone());
-            selectivity *= crate::cost::DEFAULT_INEQ_SEL;
+            selectivity *= matched_selectivity(&filters[found]);
             break;
         }
         break;
