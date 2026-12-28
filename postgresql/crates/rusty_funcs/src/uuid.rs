@@ -2,7 +2,7 @@
 
 use rusty_types::datetime::TimestampTz;
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_TEXT, OID_TIMESTAMPTZ, OID_UUID};
+use rusty_types::oid::{OID_BOOL, OID_INT2, OID_INT4, OID_TIMESTAMPTZ, OID_UUID};
 use rusty_types::uuid::Uuid;
 
 use crate::error::FuncError;
@@ -61,14 +61,6 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_INT2,
         true,
         uuid_extract_version,
-    )?;
-    scalar(
-        registry,
-        "uuid_send",
-        &[OID_UUID],
-        OID_TEXT,
-        true,
-        uuid_send,
     )?;
     scalar(
         registry,
@@ -203,11 +195,6 @@ fn uuid_extract_version(args: &[Datum]) -> Result<Datum, FuncError> {
         return Ok(Datum::Null);
     }
     Ok(Datum::Int2(i16::from(bytes[6] >> 4)))
-}
-
-/// `uuid_send(uuid)`: the canonical text form.
-fn uuid_send(args: &[Datum]) -> Result<Datum, FuncError> {
-    Ok(Datum::Text(uuid_arg(args, 0)?.to_string()))
 }
 
 /// `uuid_cmp(a, b)`.
