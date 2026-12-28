@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use rusty_catalog::{ForeignKeyAction, FunctionEntry, FunctionKind, RoleEntry, Volatility};
+use rusty_catalog::{
+    ColumnStatistics, ForeignKeyAction, FunctionEntry, FunctionKind, RelationStatistics,
+    RoleEntry, Volatility,
+};
 
 use crate::error::{DbError, sqlstate};
 
@@ -352,7 +355,7 @@ pub(crate) struct TableForeignKeyMeta {
 }
 
 /// All engine-managed DDL metadata.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DdlState {
     /// Namespaces created through DDL.
     pub namespaces: BTreeMap<u32, NamespaceMeta>,
@@ -395,6 +398,8 @@ pub(crate) struct DdlState {
     pub column_acls: BTreeMap<(u32, i16), String>,
     /// Object comments keyed by `(classoid, objoid, objsubid)`.
     pub comments: BTreeMap<(u32, u32, i32), String>,
+    /// Planner statistics collected by `ANALYZE` per relation OID.
+    pub relation_statistics: BTreeMap<u32, RelationStatistics>,
 }
 
 fn corrupt(reason: &str) -> DbError {
@@ -413,6 +418,10 @@ fn put_bool(buffer: &mut Vec<u8>, value: bool) {
 }
 
 fn put_u32(buffer: &mut Vec<u8>, value: u32) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buffer: &mut Vec<u8>, value: u64) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -490,6 +499,14 @@ impl<'a> Reader<'a> {
             .try_into()
             .map_err(|_| corrupt("truncated u32"))?;
         Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Result<u64, DbError> {
+        let bytes: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| corrupt("truncated u64"))?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
     fn i16(&mut self) -> Result<i16, DbError> {
@@ -971,6 +988,43 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     },
                 );
             }
+            b'M' => {
+                let oid = reader.u32()?;
+                let row_count = reader.u64()?;
+                let column_count = reader.u32()? as usize;
+                let mut columns = BTreeMap::new();
+                for _ in 0..column_count {
+                    let attnum = reader.i16()?;
+                    let null_fraction = f64::from_bits(reader.u64()?);
+                    let distinct_count = f64::from_bits(reader.u64()?);
+                    let min = reader.opt_string()?;
+                    let max = reader.opt_string()?;
+                    let mcv_count = reader.u32()? as usize;
+                    let mut common_values = Vec::with_capacity(mcv_count);
+                    for _ in 0..mcv_count {
+                        let value = reader.string()?;
+                        let frequency = f64::from_bits(reader.u64()?);
+                        common_values.push((value, frequency));
+                    }
+                    columns.insert(
+                        attnum,
+                        ColumnStatistics {
+                            null_fraction,
+                            distinct_count,
+                            min,
+                            max,
+                            common_values,
+                        },
+                    );
+                }
+                state.relation_statistics.insert(
+                    oid,
+                    RelationStatistics {
+                        row_count,
+                        columns,
+                    },
+                );
+            }
             other => {
                 return Err(corrupt(&format!("unknown record tag {other}")));
             }
@@ -1236,6 +1290,24 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         }
         put_u8(&mut body, foreign_key.on_delete.code() as u8);
         put_u8(&mut body, foreign_key.on_update.code() as u8);
+    }
+    for (oid, statistics) in &state.relation_statistics {
+        put_u8(&mut body, b'M');
+        put_u32(&mut body, *oid);
+        put_u64(&mut body, statistics.row_count);
+        put_u32(&mut body, statistics.columns.len() as u32);
+        for (attnum, column) in &statistics.columns {
+            put_i16(&mut body, *attnum);
+            put_u64(&mut body, column.null_fraction.to_bits());
+            put_u64(&mut body, column.distinct_count.to_bits());
+            put_opt_str(&mut body, column.min.as_deref());
+            put_opt_str(&mut body, column.max.as_deref());
+            put_u32(&mut body, column.common_values.len() as u32);
+            for (value, frequency) in &column.common_values {
+                put_str(&mut body, value);
+                put_u64(&mut body, frequency.to_bits());
+            }
+        }
     }
     let checksum = rusty_storage::crc32c(&body);
     put_u32(&mut body, checksum);

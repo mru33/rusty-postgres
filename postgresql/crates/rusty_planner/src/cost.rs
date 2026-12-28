@@ -33,9 +33,9 @@
 //! each equality pair. Without an equality the join selectivity is
 //! [`DEFAULT_INEQ_SEL`], and a cross product is `1.0`.
 
-use rusty_catalog::Relation;
+use rusty_catalog::{ColumnStatistics, Relation, RelationStatistics};
 
-use crate::query::{BoolOp, ConstValue, Expr, OpKind};
+use crate::query::{BoolOp, ConstValue, Expr, OpKind, Var};
 
 /// Default number of pages attributed to a table without statistics.
 pub const DEFAULT_TABLE_PAGES: f64 = 10.0;
@@ -175,6 +175,18 @@ impl RelationStats {
             tuples,
             width,
         }
+    }
+
+    /// Derives relation statistics from `ANALYZE` output.
+    ///
+    /// The tuple count is the collected row count and the page count is
+    /// `ceil(row_count * tuple_width / BLOCK_SIZE)`, at least one page.
+    #[must_use]
+    pub fn from_statistics(relation: &Relation, statistics: &RelationStatistics) -> Self {
+        let width = tuple_width(relation);
+        let tuples = statistics.row_count as f64;
+        let pages = ((tuples * f64::from(width)) / BLOCK_SIZE).ceil().max(1.0);
+        Self::new(pages, tuples, width)
     }
 }
 
@@ -852,6 +864,19 @@ pub fn clamp_selectivity(selectivity: f64) -> f64 {
 /// Estimates the selectivity of a filter expression.
 #[must_use]
 pub fn selectivity(expr: &Expr) -> f64 {
+    selectivity_with_stats(expr, &no_column_statistics)
+}
+
+/// Estimates the selectivity of a filter expression using column statistics.
+///
+/// `lookup` maps a range-table/attribute reference to that column's
+/// statistics. When no statistics are returned for a column the corresponding
+/// default constant is used, so the result matches [`selectivity`].
+#[must_use]
+pub fn selectivity_with_stats<'a, F>(expr: &Expr, lookup: &F) -> f64
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
     let result = match expr {
         Expr::WindowFunc(_) => 1.0,
         Expr::Grouping { .. } => DEFAULT_UNKNOWN_SEL,
@@ -864,34 +889,76 @@ pub fn selectivity(expr: &Expr) -> f64 {
         Expr::Op {
             op, left, right, ..
         } => match op {
-            OpKind::Eq => {
-                if matches!(**left, Expr::Const(_)) || matches!(**right, Expr::Const(_)) {
-                    DEFAULT_EQ_SEL
-                } else {
-                    DEFAULT_INEQ_SEL
+            OpKind::Eq => match comparison_with_stats(left, right, lookup) {
+                Some((stats, value, _)) => equality_from_stats(stats, &value),
+                None => {
+                    if matches!(**left, Expr::Const(_)) || matches!(**right, Expr::Const(_)) {
+                        DEFAULT_EQ_SEL
+                    } else {
+                        DEFAULT_INEQ_SEL
+                    }
+                }
+            },
+            OpKind::NotEq => match comparison_with_stats(left, right, lookup) {
+                Some((stats, value, _)) => {
+                    let equality = equality_from_stats(stats, &value);
+                    (1.0 - stats.null_fraction - equality).max(0.0)
+                }
+                None => {
+                    1.0 - if matches!(**left, Expr::Const(_)) || matches!(**right, Expr::Const(_))
+                    {
+                        DEFAULT_EQ_SEL
+                    } else {
+                        DEFAULT_INEQ_SEL
+                    }
+                }
+            },
+            OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq => {
+                match comparison_with_stats(left, right, lookup) {
+                    Some((stats, value, var_on_left)) => {
+                        let oriented = if var_on_left {
+                            *op
+                        } else {
+                            flip_operator(*op)
+                        };
+                        range_from_stats(stats, oriented, &value).unwrap_or_else(|| {
+                            DEFAULT_INEQ_SEL * (1.0 - stats.null_fraction).max(0.0)
+                        })
+                    }
+                    None => DEFAULT_INEQ_SEL,
                 }
             }
-            OpKind::NotEq => {
-                1.0 - if matches!(**left, Expr::Const(_)) || matches!(**right, Expr::Const(_)) {
-                    DEFAULT_EQ_SEL
-                } else {
-                    DEFAULT_INEQ_SEL
-                }
-            }
-            OpKind::Lt | OpKind::LtEq | OpKind::Gt | OpKind::GtEq => DEFAULT_INEQ_SEL,
             OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div | OpKind::Mod | OpKind::Exp => {
                 DEFAULT_FUNCTION_SEL
             }
         },
         Expr::Bool { op, args } => match op {
-            BoolOp::And => args.iter().map(selectivity).product(),
+            BoolOp::And => args
+                .iter()
+                .map(|arg| selectivity_with_stats(arg, lookup))
+                .product(),
             BoolOp::Or => {
-                let complement: f64 = args.iter().map(|arg| 1.0 - selectivity(arg)).product();
+                let complement: f64 = args
+                    .iter()
+                    .map(|arg| 1.0 - selectivity_with_stats(arg, lookup))
+                    .product();
                 1.0 - complement
             }
         },
-        Expr::Not(inner) => 1.0 - selectivity(inner),
-        Expr::IsNull { .. } => DEFAULT_NULL_SEL,
+        Expr::Not(inner) => 1.0 - selectivity_with_stats(inner, lookup),
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => match column_stats_for_expr(inner, lookup) {
+            Some(stats) => {
+                if *negated {
+                    1.0 - stats.null_fraction
+                } else {
+                    stats.null_fraction
+                }
+            }
+            None => DEFAULT_NULL_SEL,
+        },
         Expr::IsBool { value, .. } => match value {
             Some(true) => 0.5,
             Some(false) => 0.5,
@@ -899,9 +966,24 @@ pub fn selectivity(expr: &Expr) -> f64 {
         },
         Expr::IsDistinctFrom { .. } => 0.5,
         Expr::Between { .. } => DEFAULT_INEQ_SEL,
-        Expr::InList { list, .. } => (list.len() as f64 * DEFAULT_EQ_SEL).min(1.0),
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => match column_stats_for_expr(inner, lookup) {
+            Some(stats) => {
+                let total = list
+                    .iter()
+                    .filter_map(constant_text)
+                    .map(|value| equality_from_stats(stats, &value))
+                    .sum::<f64>()
+                    .min(1.0);
+                if *negated { 1.0 - total } else { total }
+            }
+            None => (list.len() as f64 * DEFAULT_EQ_SEL).min(1.0),
+        },
         Expr::Like { .. } => DEFAULT_MATCH_SEL,
-        Expr::Cast { expr, .. } => selectivity(expr),
+        Expr::Cast { expr, .. } => selectivity_with_stats(expr, lookup),
         Expr::Func { .. } | Expr::Aggregate(_) | Expr::JsonFunction { .. } => DEFAULT_FUNCTION_SEL,
         Expr::Case { .. }
         | Expr::Coalesce { .. }
@@ -928,6 +1010,26 @@ pub fn selectivity(expr: &Expr) -> f64 {
 /// condition is a cross product (`1.0`).
 #[must_use]
 pub fn join_selectivity(quals: &[Expr], left_rows: f64, right_rows: f64) -> f64 {
+    join_selectivity_with_stats(quals, left_rows, right_rows, &no_column_statistics)
+}
+
+/// Estimates the selectivity of a join condition using column statistics.
+///
+/// For cross-side equalities where both operands are columns with a known
+/// distinct count, the PostgreSQL formula `1 / max(ndistinct_left,
+/// ndistinct_right)` is used. Otherwise the fallback is
+/// `1 / max(left_rows, right_rows)` for equalities and [`DEFAULT_INEQ_SEL`]
+/// for other conditions.
+#[must_use]
+pub fn join_selectivity_with_stats<'a, F>(
+    quals: &[Expr],
+    left_rows: f64,
+    right_rows: f64,
+    lookup: &F,
+) -> f64
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
     if quals.is_empty() {
         return 1.0;
     }
@@ -941,11 +1043,163 @@ pub fn join_selectivity(quals: &[Expr], left_rows: f64, right_rows: f64) -> f64 
                 left: expr_left,
                 right: expr_right,
                 ..
-            } if is_cross_equality(expr_left, expr_right) => 1.0 / left.max(right),
+            } if is_cross_equality(expr_left, expr_right) => {
+                let left_stats = column_stats_for_expr(expr_left, lookup);
+                let right_stats = column_stats_for_expr(expr_right, lookup);
+                match (left_stats, right_stats) {
+                    (Some(left_stats), Some(right_stats))
+                        if left_stats.distinct_count > 0.0 && right_stats.distinct_count > 0.0 =>
+                    {
+                        let ndistinct = left_stats
+                            .distinct_count
+                            .max(right_stats.distinct_count)
+                            .max(1.0);
+                        1.0 / ndistinct
+                    }
+                    _ => 1.0 / left.max(right),
+                }
+            }
             _ => DEFAULT_INEQ_SEL,
         };
     }
     clamp_selectivity(result)
+}
+
+fn no_column_statistics<'a>(_var: &Var) -> Option<&'a ColumnStatistics> {
+    None
+}
+
+/// Strips casts around an expression.
+fn strip_casts(mut expr: &Expr) -> &Expr {
+    while let Expr::Cast { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Returns a constant's text form, matching `Datum`'s text rendering.
+fn constant_text(expr: &Expr) -> Option<String> {
+    match strip_casts(expr) {
+        Expr::Const(constant) => match &constant.value {
+            ConstValue::String(value) | ConstValue::Number(value) => Some(value.clone()),
+            ConstValue::Boolean(value) => Some(if *value { "t" } else { "f" }.to_owned()),
+            ConstValue::Null => None,
+        },
+        _ => None,
+    }
+}
+
+fn column_stats_for_expr<'a, F>(expr: &Expr, lookup: &F) -> Option<&'a ColumnStatistics>
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
+    match strip_casts(expr) {
+        Expr::Var(var) if var.varlevelsup == 0 => lookup(var),
+        _ => None,
+    }
+}
+
+fn comparison_with_stats<'a, F>(
+    left: &Expr,
+    right: &Expr,
+    lookup: &F,
+) -> Option<(&'a ColumnStatistics, String, bool)>
+where
+    F: Fn(&Var) -> Option<&'a ColumnStatistics>,
+{
+    if let (Some(stats), Some(value)) = (
+        column_stats_for_expr(left, lookup),
+        constant_text(right),
+    ) {
+        return Some((stats, value, true));
+    }
+    if let (Some(value), Some(stats)) = (
+        constant_text(left),
+        column_stats_for_expr(right, lookup),
+    ) {
+        return Some((stats, value, false));
+    }
+    None
+}
+
+fn equality_from_stats(stats: &ColumnStatistics, value: &str) -> f64 {
+    if let Some((_, frequency)) = stats
+        .common_values
+        .iter()
+        .find(|(candidate, _)| candidate == value)
+    {
+        return frequency.clamp(0.0, 1.0);
+    }
+    let mcv_total: f64 = stats.common_values.iter().map(|(_, freq)| *freq).sum();
+    let remaining = (1.0 - stats.null_fraction - mcv_total).max(0.0);
+    let remaining_distinct =
+        (stats.distinct_count - stats.common_values.len() as f64).max(1.0);
+    remaining / remaining_distinct
+}
+
+const fn flip_operator(op: OpKind) -> OpKind {
+    match op {
+        OpKind::Lt => OpKind::Gt,
+        OpKind::LtEq => OpKind::GtEq,
+        OpKind::Gt => OpKind::Lt,
+        OpKind::GtEq => OpKind::LtEq,
+        other => other,
+    }
+}
+
+fn range_from_stats(
+    stats: &ColumnStatistics,
+    op: OpKind,
+    value: &str,
+) -> Option<f64> {
+    let min = stats.min.as_deref()?.parse::<f64>().ok()?;
+    let max = stats.max.as_deref()?.parse::<f64>().ok()?;
+    let value = value.parse::<f64>().ok()?;
+    if !min.is_finite() || !max.is_finite() || !value.is_finite() {
+        return None;
+    }
+    let non_null = (1.0 - stats.null_fraction).max(0.0);
+    let fraction = if (max - min).abs() < f64::EPSILON {
+        match op {
+            OpKind::Lt => {
+                if value > min {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            OpKind::LtEq => {
+                if value >= min {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            OpKind::Gt => {
+                if value < min {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            OpKind::GtEq => {
+                if value <= min {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    } else {
+        match op {
+            OpKind::Lt | OpKind::LtEq => (value - min) / (max - min),
+            OpKind::Gt | OpKind::GtEq => (max - value) / (max - min),
+            _ => 0.0,
+        }
+        .clamp(0.0, 1.0)
+    };
+    Some(fraction * non_null)
 }
 
 /// Returns `true` when an equality compares expressions from different sides.
