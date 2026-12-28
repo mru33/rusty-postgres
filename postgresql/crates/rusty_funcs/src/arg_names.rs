@@ -1,0 +1,39 @@
+//! Parameter names of built-in functions, used for named-argument notation.
+//!
+//! The names mirror the argument names shown in the PostgreSQL function
+//! reference. `None` means the function has no fixed, documented parameter list
+//! (for example variadic functions such as `json_build_object`).
+
+/// Returns the parameter names of a built-in function in positional order.
+#[must_use]
+pub fn function_arg_names(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "lpad" | "rpad" => Some(&["string", "length", "fill"]),
+        "substr" => Some(&["string", "from", "count"]),
+        "substring" => Some(&["string", "from", "for"]),
+        "replace" => Some(&["string", "from", "to"]),
+        "translate" => Some(&["string", "from", "to"]),
+        "split_part" => Some(&["string", "delimiter", "n"]),
+        "strpos" => Some(&["string", "substring"]),
+        "position" => Some(&["substring", "string"]),
+        "trim" | "btrim" | "ltrim" | "rtrim" => Some(&["string", "characters"]),
+        "left" | "right" => Some(&["string", "n"]),
+        "repeat" => Some(&["string", "number"]),
+        "starts_with" => Some(&["string", "prefix"]),
+        "reverse" | "lower" | "upper" | "initcap" | "length" | "char_length"
+        | "character_length" | "octet_length" | "md5" | "ascii" => Some(&["string"]),
+        "regexp_replace" => Some(&["string", "pattern", "replacement", "flags"]),
+        "regexp_match" => Some(&["string", "pattern", "flags"]),
+        "regexp_matches" => Some(&["string", "pattern", "flags"]),
+        "regexp_count" => Some(&["string", "pattern", "start", "flags"]),
+        "round" | "trunc" => Some(&["v", "s"]),
+        "power" | "pow" => Some(&["a", "b"]),
+        "mod" => Some(&["y", "x"]),
+        "abs" | "sqrt" | "ceil" | "ceiling" | "floor" | "sign" | "cbrt" | "exp" | "ln"
+        | "degrees" | "radians" => Some(&["x"]),
+        "date_part" | "date_trunc" => Some(&["field", "source"]),
+        "to_char" => Some(&["timestamp", "text"]),
+        "to_date" | "to_timestamp" => Some(&["text", "format"]),
+        _ => None,
+    }
+}

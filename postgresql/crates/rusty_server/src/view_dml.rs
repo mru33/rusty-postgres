@@ -18,7 +18,7 @@ use crate::dispatch::{QueryResult, field_description};
 use crate::error::DbError;
 use rusty_sql::ast::{
     Alias, AnyAllRight, BinaryOp, ColumnRef, ConflictAction, ConflictTarget, ConflictTargetItem,
-    DeleteStmt, FromItem, FromRelation, FunctionArg, Ident, InsertStmt, Literal, MergeAction,
+    DeleteStmt, FromItem, FromRelation, Ident, InsertStmt, Literal, MergeAction,
     MergeStmt, OnConflict, SelectItem, SelectItemKind, SimpleSelect, UpdateStmt,
 };
 use rusty_sql::Span;
@@ -1793,8 +1793,7 @@ fn transform_column_refs(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         }
         ExprKind::Function(call) => {
             for arg in &mut call.args {
-                let FunctionArg::Expr(argument) = arg;
-                transform_column_refs(argument, f);
+                transform_column_refs(arg.expr_mut(), f);
             }
             if let Some(filter) = &mut call.filter {
                 transform_column_refs(filter, f);
@@ -2062,10 +2061,10 @@ fn expr_contains_aggregate_or_window(expr: &Expr) -> bool {
             if is_aggregate_name(&name) {
                 return true;
             }
-            call.args.iter().any(|arg| {
-                let FunctionArg::Expr(argument) = arg;
-                expr_contains_aggregate_or_window(argument)
-            }) || call.filter.as_deref().is_some_and(expr_contains_aggregate_or_window)
+            call.args
+                .iter()
+                .any(|arg| expr_contains_aggregate_or_window(arg.expr()))
+                || call.filter.as_deref().is_some_and(expr_contains_aggregate_or_window)
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }

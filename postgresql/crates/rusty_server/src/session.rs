@@ -3332,7 +3332,7 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
 
 /// Returns `true` when `expr` contains a subquery expression.
 fn expr_has_subquery(expr: &rusty_sql::ast::Expr) -> bool {
-    use rusty_sql::ast::{AnyAllRight, ExprKind, FunctionArg};
+    use rusty_sql::ast::{AnyAllRight, ExprKind};
 
     match &expr.kind {
         ExprKind::Subquery(_)
@@ -3340,9 +3340,8 @@ fn expr_has_subquery(expr: &rusty_sql::ast::Expr) -> bool {
         | ExprKind::InSubquery { .. }
         | ExprKind::ArraySubquery(_) => true,
         ExprKind::Function(call) => {
-            call.args.iter().any(|arg| match arg {
-                FunctionArg::Expr(argument) => expr_has_subquery(argument),
-            }) || call.filter.as_deref().is_some_and(expr_has_subquery)
+            call.args.iter().any(|arg| expr_has_subquery(arg.expr()))
+                || call.filter.as_deref().is_some_and(expr_has_subquery)
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::IsNull { expr, .. }
@@ -3413,14 +3412,12 @@ fn expr_has_subquery(expr: &rusty_sql::ast::Expr) -> bool {
 
 /// Returns `true` when `expr` contains a function call with an `OVER` clause.
 fn expr_has_window(expr: &rusty_sql::ast::Expr) -> bool {
-    use rusty_sql::ast::{AnyAllRight, ExprKind, FunctionArg};
+    use rusty_sql::ast::{AnyAllRight, ExprKind};
 
     match &expr.kind {
         ExprKind::Function(call) => {
             call.over.is_some()
-                || call.args.iter().any(|arg| match arg {
-                    FunctionArg::Expr(argument) => expr_has_window(argument),
-                })
+                || call.args.iter().any(|arg| expr_has_window(arg.expr()))
                 || call.filter.as_deref().is_some_and(expr_has_window)
         }
         ExprKind::Unary { expr, .. }

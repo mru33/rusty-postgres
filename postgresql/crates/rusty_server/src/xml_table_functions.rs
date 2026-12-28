@@ -166,14 +166,7 @@ impl Context<'_> {
             ));
         }
 
-        let args: Vec<&Expr> = call
-            .args
-            .iter()
-            .map(|arg| {
-                let FunctionArg::Expr(expr) = arg;
-                expr
-            })
-            .collect();
+        let args: Vec<&Expr> = call.args.iter().map(FunctionArg::expr).collect();
         let expected = if base == "database" { 3 } else { 4 };
         if args.len() != expected {
             return Ok(None);

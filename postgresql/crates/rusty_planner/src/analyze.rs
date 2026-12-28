@@ -28,8 +28,9 @@ use rusty_funcs::{
 use rusty_sql::Span;
 use rusty_sql::ast::{
     self as sql, Alias, ColumnRef, Expr as SqlExpr, ExprKind, FromItem, FromRelation, FunctionArg,
-    Ident as SqlIdent, InsertSource as SqlInsertSource, JoinConstraint, JoinKind, ObjectName,
-    SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
+    FunctionArgError, Ident as SqlIdent, InsertSource as SqlInsertSource, JoinConstraint,
+    JoinKind, ObjectName, SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement,
+    TypeName, resolve_function_arguments,
 };
 use rusty_types::datum::Datum;
 use rusty_types::json::JsonValue;
@@ -1713,8 +1714,7 @@ fn analyze_from_functions(
         let ctx = Ctx::new(catalog, &[], &levels);
         let mut evaluated = Vec::with_capacity(call.args.len());
         for arg in &call.args {
-            let FunctionArg::Expr(arg_expr) = arg;
-            let analyzed = analyze_expr(arg_expr, &ctx, false)?;
+            let analyzed = analyze_expr(arg.expr(), &ctx, false)?;
             let Some(datum) = eval_constant_expression(&analyzed)? else {
                 return Err(PlannerError::Unsupported {
                     feature: "multi-argument unnest with non-constant arguments".to_owned(),
@@ -4677,6 +4677,59 @@ fn analyze_json_behavior(
     Ok(JsonBehaviorExpr { kind, expr })
 }
 
+/// Converts named arguments of a built-in function to positional order.
+///
+/// Returns the call unchanged when it has no named arguments.
+fn resolve_builtin_named_arguments(
+    call: &sql::FunctionCall,
+    name: &str,
+) -> Result<Option<sql::FunctionCall>, PlannerError> {
+    if !call
+        .args
+        .iter()
+        .any(|arg| matches!(arg, FunctionArg::Named { .. }))
+    {
+        return Ok(None);
+    }
+    let position = position(call.span);
+    let Some(parameter_names) = rusty_funcs::function_arg_names(name) else {
+        return Err(PlannerError::Message {
+            sqlstate: SqlState::UndefinedFunction,
+            message: format!("function {name}(...) does not exist"),
+            position,
+        });
+    };
+    match resolve_function_arguments(&call.args, parameter_names) {
+        Ok(Some(args)) => Ok(Some(sql::FunctionCall {
+            args,
+            ..call.clone()
+        })),
+        Ok(None) => Ok(None),
+        Err(FunctionArgError::DuplicateName(name)) => Err(PlannerError::Message {
+            sqlstate: SqlState::SyntaxError,
+            message: format!("argument name \"{name}\" used more than once"),
+            position,
+        }),
+        Err(FunctionArgError::PositionalAfterNamed) => Err(PlannerError::Message {
+            sqlstate: SqlState::SyntaxError,
+            message: "positional argument cannot follow named argument".to_owned(),
+            position,
+        }),
+        Err(FunctionArgError::UnknownName(argument)) => Err(PlannerError::Message {
+            sqlstate: SqlState::UndefinedFunction,
+            message: format!("function {name}({argument} => ...) does not exist"),
+            position,
+        }),
+        Err(FunctionArgError::TooManyArguments | FunctionArgError::MissingArgument(_)) => {
+            Err(PlannerError::Message {
+                sqlstate: SqlState::UndefinedFunction,
+                message: format!("function {name}(...) does not exist"),
+                position,
+            })
+        }
+    }
+}
+
 fn analyze_function(
     call: &sql::FunctionCall,
     ctx: &Ctx<'_>,
@@ -4684,6 +4737,8 @@ fn analyze_function(
 ) -> Result<Expr, PlannerError> {
     let name = function_basename(&call.name);
     let position = position(call.span);
+    let resolved_call = resolve_builtin_named_arguments(call, &name)?;
+    let call = resolved_call.as_ref().unwrap_or(call);
 
     if !call.within_group.is_empty() && is_ordered_set_aggregate(&name) {
         if call.over.is_some() {
@@ -4708,9 +4763,8 @@ fn analyze_function(
         }
         let mut types = Vec::new();
         for arg in &call.args {
-            let FunctionArg::Expr(arg) = arg;
             types.push(type_name(
-                analyze_expr(arg, ctx, allow_aggregates)?.expr_type(),
+                analyze_expr(arg.expr(), ctx, allow_aggregates)?.expr_type(),
             ));
         }
         for item in &call.within_group {
@@ -4739,9 +4793,7 @@ fn analyze_function(
         }
         let mut args = Vec::new();
         for arg in &call.args {
-            match arg {
-                FunctionArg::Expr(arg) => args.push(analyze_expr(arg, ctx, false)?),
-            }
+            args.push(analyze_expr(arg.expr(), ctx, false)?);
         }
         return Ok(Expr::Grouping {
             args,
@@ -4768,11 +4820,7 @@ fn analyze_function(
         let mut args = Vec::new();
         if !call.star {
             for arg in &call.args {
-                match arg {
-                    FunctionArg::Expr(arg) => {
-                        args.push(analyze_expr(arg, &arg_ctx, false)?);
-                    }
-                }
+                args.push(analyze_expr(arg.expr(), &arg_ctx, false)?);
             }
         }
         let order_by = if call.order_by.is_empty() {
@@ -4886,7 +4934,7 @@ fn analyze_function(
         && call.filter.is_none()
         && call.args.len() == 1
     {
-        let FunctionArg::Expr(arg) = &call.args[0];
+        let arg = call.args[0].expr();
         if let Some((level, rte)) = whole_row_of_sql_expr(ctx, arg)? {
             let mut args = Vec::with_capacity(rte.columns.len() * 2);
             for column in &rte.columns {
@@ -4912,9 +4960,7 @@ fn analyze_function(
     // Scalar functions.
     let mut args = Vec::new();
     for arg in &call.args {
-        match arg {
-            FunctionArg::Expr(arg) => args.push(analyze_expr(arg, ctx, allow_aggregates)?),
-        }
+        args.push(analyze_expr(arg.expr(), ctx, allow_aggregates)?);
     }
     if call.star {
         return Err(PlannerError::Syntax {
@@ -5005,8 +5051,7 @@ fn analyze_ordered_set_aggregate(
     }
     let mut direct_args = Vec::new();
     for arg in &call.args {
-        let FunctionArg::Expr(expr) = arg;
-        direct_args.push(analyze_expr(expr, &arg_ctx, false)?);
+        direct_args.push(analyze_expr(arg.expr(), &arg_ctx, false)?);
     }
     let within_type = within_group
         .first()
@@ -5082,8 +5127,7 @@ fn ordered_set_missing_within_group(
     }
     let mut types = Vec::new();
     for arg in &call.args {
-        let FunctionArg::Expr(expr) = arg;
-        let analyzed = analyze_expr(expr, ctx, false)?;
+        let analyzed = analyze_expr(arg.expr(), ctx, false)?;
         types.push(type_name(analyzed.expr_type()));
     }
     Err(PlannerError::Message {
@@ -5133,9 +5177,7 @@ fn analyze_window_function(
     let arguments = no_window.in_clause(Clause::WindowArg);
     let mut args = Vec::new();
     for arg in &call.args {
-        match arg {
-            FunctionArg::Expr(expr) => args.push(analyze_expr(expr, &arguments, true)?),
-        }
+        args.push(analyze_expr(arg.expr(), &arguments, true)?);
     }
     let filter = match &call.filter {
         Some(filter) => {

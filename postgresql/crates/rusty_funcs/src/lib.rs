@@ -105,6 +105,7 @@
 
 mod advisory;
 mod aggregate;
+mod arg_names;
 mod arithmetic;
 mod array;
 mod bitstring;
@@ -157,6 +158,7 @@ mod wal;
 mod xml;
 
 pub use aggregate::{AggregateKind, AggregateState};
+pub use arg_names::function_arg_names;
 pub use cast::{cast, cast_with_typmod};
 pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
