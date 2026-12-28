@@ -67,6 +67,35 @@ pub(crate) fn divide(
     Numeric::new(quotient, rscale).map_err(|error| FuncError::InvalidArgument(error.to_string()))
 }
 
+/// Divides `dividend` by `divisor`, truncating toward zero to an integer.
+///
+/// This matches PostgreSQL's `numeric_div_trunc`, which calls `div_var` with
+/// zero result scale and no rounding.
+///
+/// # Errors
+///
+/// Returns [`FuncError::DivisionByZero`] when `divisor` is zero and
+/// [`FuncError::Overflow`] when the intermediate value does not fit.
+pub(crate) fn divide_trunc(dividend: &Numeric, divisor: &Numeric) -> Result<Numeric, FuncError> {
+    if divisor.is_zero() {
+        return Err(FuncError::DivisionByZero);
+    }
+    let shift = i32::from(divisor.scale()) - i32::from(dividend.scale());
+    let mut numerator = dividend.coefficient();
+    let mut denominator = divisor.coefficient();
+    if shift >= 0 {
+        numerator = numerator
+            .checked_mul(pow10(shift as u32)?)
+            .ok_or(FuncError::Overflow)?;
+    } else {
+        denominator = denominator
+            .checked_mul(pow10((-shift) as u32)?)
+            .ok_or(FuncError::Overflow)?;
+    }
+    let quotient = numerator / denominator;
+    Numeric::new(quotient, 0).map_err(|error| FuncError::InvalidArgument(error.to_string()))
+}
+
 /// Computes `dividend % divisor` with PostgreSQL's truncated semantics (the
 /// result has the sign of the dividend).
 ///

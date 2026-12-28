@@ -5,7 +5,8 @@ use rusty_types::datum::Datum;
 use rusty_types::money::Money;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT4, OID_MONEY, OID_NUMERIC, OID_TEXT,
+    OID_BOOL, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_MONEY, OID_NUMERIC,
+    OID_TEXT,
 };
 
 use crate::error::FuncError;
@@ -74,6 +75,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             money_div_float,
         )?;
     }
+    scalar(
+        registry,
+        "int2_mul_cash",
+        &[OID_INT2, OID_MONEY],
+        OID_MONEY,
+        true,
+        int2_mul_money,
+    )?;
+    scalar(
+        registry,
+        "int4_mul_cash",
+        &[OID_INT4, OID_MONEY],
+        OID_MONEY,
+        true,
+        int4_mul_money,
+    )?;
+    scalar(
+        registry,
+        "int8_mul_cash",
+        &[OID_INT8, OID_MONEY],
+        OID_MONEY,
+        true,
+        int8_mul_money,
+    )?;
     scalar(
         registry,
         "cash_mul_flt4",
@@ -158,11 +183,27 @@ fn money_arg(args: &[Datum], index: usize) -> Result<Money, FuncError> {
     }
 }
 
+/// Extracts an `int2` argument.
+fn int2_arg(args: &[Datum], index: usize) -> Result<i16, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int2(value)) => Ok(*value),
+        other => Err(wrong_type("smallint", other)),
+    }
+}
+
 /// Extracts an `int4` argument.
 fn int_arg(args: &[Datum], index: usize) -> Result<i32, FuncError> {
     match args.get(index) {
         Some(Datum::Int4(value)) => Ok(*value),
         other => Err(wrong_type("integer", other)),
+    }
+}
+
+/// Extracts an `int8` argument.
+fn int8_arg(args: &[Datum], index: usize) -> Result<i64, FuncError> {
+    match args.get(index) {
+        Some(Datum::Int8(value)) => Ok(*value),
+        other => Err(wrong_type("bigint", other)),
     }
 }
 
@@ -229,6 +270,33 @@ fn money_sub(args: &[Datum]) -> Result<Datum, FuncError> {
 fn money_mul_int(args: &[Datum]) -> Result<Datum, FuncError> {
     money_arg(args, 0)?
         .checked_mul(i64::from(int_arg(args, 1)?))
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `int2 * cash`.
+fn int2_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = i64::from(int2_arg(args, 0)?);
+    money_arg(args, 1)?
+        .checked_mul(factor)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `int4 * cash`.
+fn int4_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = i64::from(int_arg(args, 0)?);
+    money_arg(args, 1)?
+        .checked_mul(factor)
+        .map(Datum::Money)
+        .map_err(money_error)
+}
+
+/// `int8 * cash`.
+fn int8_mul_money(args: &[Datum]) -> Result<Datum, FuncError> {
+    let factor = int8_arg(args, 0)?;
+    money_arg(args, 1)?
+        .checked_mul(factor)
         .map(Datum::Money)
         .map_err(money_error)
 }

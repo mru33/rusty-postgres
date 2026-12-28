@@ -848,7 +848,7 @@ fn abs_int8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `abs(numeric)` and `@ numeric`.
-fn abs_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn abs_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Numeric(numeric_arg(args, 0)?.abs()))
 }
 
@@ -1111,7 +1111,7 @@ fn sqrt_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `sqrt(numeric)`.
-fn sqrt_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn sqrt_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = numeric_arg(args, 0)?;
     match value.sqrt() {
         Ok(result) => Ok(Datum::Numeric(result)),
@@ -1158,7 +1158,7 @@ fn exp_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `exp(numeric)`.
-fn exp_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn exp_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = numeric_arg(args, 0)?;
     match value.sign() {
         NumericSign::NaN => return Ok(Datum::Numeric(Numeric::nan())),
@@ -1195,7 +1195,7 @@ fn ln_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `ln(numeric)`.
-fn ln_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn ln_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = numeric_arg(args, 0)?;
     match value.sign() {
         NumericSign::NaN => return Ok(Datum::Numeric(Numeric::nan())),
@@ -1243,7 +1243,7 @@ fn log_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
 
 /// `log(numeric, numeric)`, the logarithm of the second argument to the
 /// base given by the first.
-fn log_numeric_base(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn log_numeric_base(args: &[Datum]) -> Result<Datum, FuncError> {
     let base = numeric_arg(args, 0)?;
     let value = numeric_arg(args, 1)?;
     numeric_log_value(&base, &value).map(Datum::Numeric)
@@ -1262,7 +1262,7 @@ fn power_float8(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// `power(numeric, numeric)` and `pow(numeric, numeric)`.
-fn power_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
+pub(crate) fn power_numeric(args: &[Datum]) -> Result<Datum, FuncError> {
     let base = numeric_arg(args, 0)?;
     let exponent = numeric_arg(args, 1)?;
     numeric_power_value(&base, &exponent).map(Datum::Numeric)
