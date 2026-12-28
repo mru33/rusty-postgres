@@ -1567,18 +1567,6 @@ fn make_timestamptz_zone(args: &[Datum]) -> Result<Datum, FuncError> {
 }
 
 /// Returns the current instant as microseconds since the PostgreSQL epoch.
-fn current_timestamp_micros() -> Result<i64, FuncError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| FuncError::InvalidArgument("system time is before 1970".into()))?;
-    let seconds = i64::try_from(now.as_secs()).map_err(|_| FuncError::Overflow)?;
-    seconds
-        .checked_mul(MICROS_PER_SECOND)
-        .and_then(|value| value.checked_add(i64::from(now.subsec_micros())))
-        .and_then(|value| value.checked_sub(UNIX_TO_POSTGRES_SECONDS * MICROS_PER_SECOND))
-        .ok_or(FuncError::Overflow)
-}
-
 /// Builds the current timestamp with time zone.
 fn current_timestamptz() -> Result<Datum, FuncError> {
     Ok(Datum::TimestampTz(TimestampTz::from_micros(
