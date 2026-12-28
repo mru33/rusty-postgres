@@ -53,6 +53,13 @@ impl RowIdMap {
         }
     }
 
+    /// Clears every mapping and sets the next identifier to hand out.
+    pub(crate) fn reset(&mut self, next: u64) {
+        self.entries.clear();
+        self.reverse.clear();
+        self.next = next.max(1);
+    }
+
     /// Number of mapped rows.
     #[must_use]
     pub fn len(&self) -> usize {

@@ -6,6 +6,7 @@ use std::io;
 use rusty_crypto::CryptoError;
 use rusty_mvcc::MvccError;
 use rusty_storage::StorageError;
+use rusty_wal::WalError;
 
 /// Errors produced while encoding or, more commonly, decoding compressed data.
 ///
@@ -59,6 +60,8 @@ pub enum TableError {
     Crypto(CryptoError),
     /// The part was encrypted with a different key id.
     WrongKey(u32),
+    /// The WAL subsystem reported an error.
+    Wal(WalError),
     /// A filesystem operation failed.
     Io(io::Error),
     /// On-disk metadata is inconsistent or damaged.
@@ -93,6 +96,7 @@ impl fmt::Display for TableError {
             Self::WrongKey(key_id) => {
                 write!(f, "part was encrypted with a different key id ({key_id})")
             }
+            Self::Wal(err) => write!(f, "WAL error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Corrupt(message) => write!(f, "corrupt columnar data: {message}"),
             Self::InvalidRow(message) => write!(f, "invalid row: {message}"),
@@ -109,6 +113,7 @@ impl std::error::Error for TableError {
             Self::Storage(err) => Some(err),
             Self::Mvcc(err) => Some(err),
             Self::Crypto(err) => Some(err),
+            Self::Wal(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -142,5 +147,11 @@ impl From<CryptoError> for TableError {
 impl From<io::Error> for TableError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<WalError> for TableError {
+    fn from(err: WalError) -> Self {
+        Self::Wal(err)
     }
 }
