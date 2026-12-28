@@ -12,10 +12,10 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use rusty_funcs::{AggregateKind, Registry, cast};
-use rusty_planner::plan::PlanColumn;
+use rusty_planner::plan::{PlanColumn, WindowAggPlan};
 use rusty_planner::query::{
     AggregateExpr, AnyAllQuantifier, BoolOp, Const, ConstValue, Expr, OpKind, SubPlanKind,
-    UnaryKind, Var,
+    UnaryKind, Var, WindowFuncExpr,
 };
 use rusty_planner::types::OID_RECORD;
 use rusty_types::datum::Datum;
@@ -78,6 +78,40 @@ impl Layout {
                 }
             })
             .collect();
+        Self { slots }
+    }
+
+    /// Builds the layout of a window aggregate's output.
+    ///
+    /// The input columns keep their addresses and keys. Each window function
+    /// appends a column keyed by the [`Expr::WindowFunc`] call it computes, so
+    /// expressions in the surrounding query can resolve to that output column.
+    pub fn from_window_agg(input: &Self, node: &WindowAggPlan) -> Self {
+        let mut slots = input.slots.clone();
+        let input_width = input.slots.len();
+        for (index, function) in node.functions.iter().enumerate() {
+            let column = node.schema.get(input_width + index);
+            let name = column.map_or_else(|| function.name.clone(), |column| column.name.clone());
+            let type_oid = column.map_or(function.result_type, |column| column.type_oid);
+            let expr = Expr::WindowFunc(WindowFuncExpr {
+                name: function.name.clone(),
+                args: function.args.clone(),
+                distinct: false,
+                star: function.star,
+                filter: None,
+                partition_by: node.partition_by.clone(),
+                order_by: node.order_by.clone(),
+                frame: function.frame.clone(),
+                result_type: function.result_type,
+            });
+            let attnum = i16::try_from(input_width + index + 1).unwrap_or(i16::MAX);
+            slots.push(Slot {
+                name,
+                type_oid,
+                var: Some((1, attnum)),
+                key: Some(expr),
+            });
+        }
         Self { slots }
     }
 

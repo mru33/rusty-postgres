@@ -2598,7 +2598,7 @@ fn needs_engine(statement: &Statement) -> bool {
 }
 
 fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
-    use rusty_sql::ast::SelectBody;
+    use rusty_sql::ast::{SelectBody, SelectItemKind};
 
     if crate::engine::select_uses_sequence_function(select) {
         return true;
@@ -2613,8 +2613,72 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
                 || !simple.group_by.is_empty()
                 || simple.having.is_some()
                 || simple.distinct.is_some()
+                || simple.targets.iter().any(|item| match &item.kind {
+                    SelectItemKind::Expr(expr) => expr_has_window(expr),
+                    SelectItemKind::Wildcard { .. } => false,
+                })
         }
         _ => true,
+    }
+}
+
+/// Returns `true` when `expr` contains a function call with an `OVER` clause.
+fn expr_has_window(expr: &rusty_sql::ast::Expr) -> bool {
+    use rusty_sql::ast::{AnyAllRight, ExprKind, FunctionArg};
+
+    match &expr.kind {
+        ExprKind::Function(call) => {
+            call.over.is_some()
+                || call.args.iter().any(|arg| match arg {
+                    FunctionArg::Expr(argument) => expr_has_window(argument),
+                })
+                || call.filter.as_deref().is_some_and(expr_has_window)
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsNull { expr, .. }
+        | ExprKind::IsBool { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Subscript { expr, .. }
+        | ExprKind::FieldAccess { expr, .. }
+        | ExprKind::Collate { expr, .. }
+        | ExprKind::Nested(expr) => expr_has_window(expr),
+        ExprKind::Binary { left, right, .. } | ExprKind::IsDistinctFrom { left, right, .. } => {
+            expr_has_window(left) || expr_has_window(right)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_has_window(expr) || expr_has_window(low) || expr_has_window(high),
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_window(expr) || list.iter().any(expr_has_window)
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_window(expr)
+                || expr_has_window(pattern)
+                || escape.as_deref().is_some_and(expr_has_window)
+        }
+        ExprKind::Case(case) => {
+            case.operand.as_deref().is_some_and(expr_has_window)
+                || case.whens.iter().any(|branch| {
+                    expr_has_window(&branch.condition) || expr_has_window(&branch.result)
+                })
+                || case.else_result.as_deref().is_some_and(expr_has_window)
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Grouping(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => items.iter().any(expr_has_window),
+        ExprKind::AnyAll(any_all) => {
+            expr_has_window(&any_all.left)
+                || matches!(&any_all.right, AnyAllRight::Array(array) if expr_has_window(array))
+        }
+        _ => false,
     }
 }
 

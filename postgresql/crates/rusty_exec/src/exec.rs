@@ -1088,7 +1088,10 @@ impl Compiler<'_> {
             )),
             Plan::Result(_) => Ok(Layout::empty()),
             Plan::Values(node) => Ok(Layout::from_columns(&node.schema)),
-            Plan::WindowAgg(node) => Ok(Layout::from_scan(1, &node.schema)),
+            Plan::WindowAgg(node) => {
+                let input = self.layout_of(&node.input)?;
+                Ok(Layout::from_window_agg(&input, node))
+            }
             Plan::CreateTable(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Insert(node) => Ok(Layout::from_columns(&node.columns)),
             Plan::Update(node) => self.layout_of(&node.input),
