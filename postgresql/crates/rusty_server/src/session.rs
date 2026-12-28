@@ -2531,6 +2531,8 @@ fn needs_engine(statement: &Statement) -> bool {
         | Statement::CreateOperatorFamily(_)
         | Statement::CreateConversion(_)
         | Statement::CreateAccessMethod(_)
+        | Statement::CreateExtension(_)
+        | Statement::AlterExtension(_)
         | Statement::CreateForeignDataWrapper(_)
         | Statement::CreateServer(_)
         | Statement::AlterServer(_)
