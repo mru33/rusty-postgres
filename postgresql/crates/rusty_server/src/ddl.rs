@@ -311,6 +311,23 @@ pub(crate) struct LanguageMeta {
     pub validator: u32,
 }
 
+/// Metadata of a table `CHECK` constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableCheckMeta {
+    /// Constraint OID.
+    pub oid: u32,
+    /// Constraint name.
+    pub name: String,
+    /// Namespace OID.
+    pub namespace: u32,
+    /// Relation the constraint belongs to.
+    pub relation: u32,
+    /// Constrained attribute numbers.
+    pub columns: Vec<i16>,
+    /// Raw SQL check expression.
+    pub expression: String,
+}
+
 /// All engine-managed DDL metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DdlState {
@@ -336,6 +353,8 @@ pub(crate) struct DdlState {
     pub policies: BTreeMap<u32, PolicyMeta>,
     /// Languages created through DDL.
     pub languages: BTreeMap<u32, LanguageMeta>,
+    /// Table `CHECK` constraints.
+    pub table_checks: BTreeMap<u32, TableCheckMeta>,
     /// Declared user type per `(relation OID, attnum)`.
     pub declared_types: BTreeMap<(u32, i16), u32>,
     /// Column default text per `(relation OID, attnum)`.
@@ -848,6 +867,29 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let comment = reader.string()?;
                 state.comments.insert((classoid, objoid, objsubid), comment);
             }
+            b'Q' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                let namespace = reader.u32()?;
+                let relation = reader.u32()?;
+                let column_count = reader.u32()? as usize;
+                let mut columns = Vec::with_capacity(column_count);
+                for _ in 0..column_count {
+                    columns.push(reader.i16()?);
+                }
+                let expression = reader.string()?;
+                state.table_checks.insert(
+                    oid,
+                    TableCheckMeta {
+                        oid,
+                        name,
+                        namespace,
+                        relation,
+                        columns,
+                        expression,
+                    },
+                );
+            }
             other => {
                 return Err(corrupt(&format!("unknown record tag {other}")));
             }
@@ -1071,6 +1113,18 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u32(&mut body, *objoid);
         put_i32(&mut body, *objsubid);
         put_str(&mut body, comment);
+    }
+    for check in state.table_checks.values() {
+        put_u8(&mut body, b'Q');
+        put_u32(&mut body, check.oid);
+        put_str(&mut body, &check.name);
+        put_u32(&mut body, check.namespace);
+        put_u32(&mut body, check.relation);
+        put_u32(&mut body, check.columns.len() as u32);
+        for column in &check.columns {
+            put_i16(&mut body, *column);
+        }
+        put_str(&mut body, &check.expression);
     }
     let checksum = rusty_storage::crc32c(&body);
     put_u32(&mut body, checksum);
