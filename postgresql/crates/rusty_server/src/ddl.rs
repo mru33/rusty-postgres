@@ -22,7 +22,7 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 5;
+const DDL_VERSION: u32 = 6;
 /// Oldest DDL metadata layout that can still be read.
 const DDL_MIN_VERSION: u32 = 3;
 
@@ -155,6 +155,8 @@ pub(crate) struct ViewMeta {
     pub populated: bool,
     /// Relations the view definition depends on.
     pub dependencies: Vec<u32>,
+    /// `WITH CHECK OPTION` setting: `Some("LOCAL")`, `Some("CASCADED")` or `None`.
+    pub check_option: Option<String>,
 }
 
 /// State of a sequence.
@@ -789,14 +791,24 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             }
             b'V' => {
                 let oid = reader.u32()?;
+                let query = reader.string()?;
+                let materialized = reader.bool()?;
+                let populated = reader.bool()?;
+                let dependencies = reader.u32_vec()?;
+                let check_option = if version >= 6 {
+                    reader.opt_string()?
+                } else {
+                    None
+                };
                 state.views.insert(
                     oid,
                     ViewMeta {
                         oid,
-                        query: reader.string()?,
-                        materialized: reader.bool()?,
-                        populated: reader.bool()?,
-                        dependencies: reader.u32_vec()?,
+                        query,
+                        materialized,
+                        populated,
+                        dependencies,
+                        check_option,
                     },
                 );
             }
@@ -1242,6 +1254,7 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_bool(&mut body, entry.materialized);
         put_bool(&mut body, entry.populated);
         put_u32_vec(&mut body, &entry.dependencies);
+        put_opt_str(&mut body, entry.check_option.as_deref());
     }
     for entry in state.sequences.values() {
         put_u8(&mut body, b'S');

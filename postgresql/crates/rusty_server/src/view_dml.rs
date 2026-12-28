@@ -17,37 +17,88 @@ use crate::ddl::{TriggerMeta, ViewMeta};
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::DbError;
 use rusty_sql::ast::{
-    Alias, AnyAllRight, BinaryOp, ColumnRef, DeleteStmt, FromItem, FromRelation, FunctionArg,
-    Ident, InsertStmt, Literal, SelectItem, SelectItemKind, SimpleSelect, UpdateStmt,
+    Alias, AnyAllRight, BinaryOp, ColumnRef, ConflictAction, ConflictTarget, ConflictTargetItem,
+    DeleteStmt, FromItem, FromRelation, FunctionArg, Ident, InsertStmt, Literal, MergeAction,
+    MergeStmt, OnConflict, SelectItem, SelectItemKind, SimpleSelect, UpdateStmt,
 };
 use rusty_sql::Span;
 
 /// Result of handling a DML statement aimed at a view.
 pub(super) enum ViewDmlOutcome {
-    /// The statement was rewritten to target the base relation.
-    Rewritten(Statement),
+    /// The statement was rewritten to target the base relation, together with
+    /// the `WITH CHECK OPTION` predicates to enforce on new rows.
+    Rewritten(Statement, Vec<ViewCheck>),
     /// The statement was handled by `INSTEAD OF` triggers.
     Executed(QueryResult),
 }
 
-/// Column mapping of one automatically updatable view.
-struct ViewDmlInfo {
-    /// The view relation.
+/// A view `WITH CHECK OPTION` predicate to validate against modified rows.
+#[derive(Clone, Debug)]
+pub(super) struct ViewCheck {
+    /// OID of the base relation the predicate applies to.
+    pub relation_oid: u32,
+    /// Name of the view that defines the check option.
+    pub view_name: String,
+    /// SQL predicate over the base relation's columns.
+    pub expression: String,
+}
+
+/// One level of an auto-updatable view chain.
+struct ViewDmlLevel {
+    /// The view relation at this level.
     view: Relation,
-    /// The single base relation of the view.
-    base: Relation,
+    /// The immediate base relation, which may itself be a view.
+    base_relation: Relation,
     /// Visible column names of the view, in output order.
     view_columns: Vec<String>,
-    /// For each view column, the base column it selects, if it is a plain
-    /// column reference.
+    /// For each view column, the immediate base column it selects, if it is a
+    /// plain column reference.
     base_column_map: Vec<Option<String>>,
     /// For each view column, the target expression when it is not a plain
+    /// column reference, in terms of the immediate base relation.
+    expression_map: Vec<Option<Expr>>,
+    /// The view's own `WHERE` predicate, in terms of the immediate base
+    /// relation.
+    view_where: Option<Expr>,
+    /// Names used to qualify the immediate base relation inside the view
+    /// definition.
+    base_qualifiers: Vec<String>,
+    /// `WITH CHECK OPTION` of the view (`LOCAL`/`CASCADED`).
+    check_option: Option<String>,
+}
+
+/// Mapping of one view column to the final base table.
+#[derive(Clone)]
+struct ResolvedColumn {
+    /// The final base column, when the view column is a plain column reference
+    /// all the way down the chain.
+    base_column: Option<String>,
+    /// The expression over the final base table otherwise.
+    expression: Option<Expr>,
+}
+
+/// Column mapping of one automatically updatable view chain.
+struct ViewDmlInfo {
+    /// The top view relation.
+    view: Relation,
+    /// The final base table of the chain.
+    base: Relation,
+    /// Visible column names of the top view, in output order.
+    view_columns: Vec<String>,
+    /// For each top view column, the base column it selects, if it is a plain
+    /// column reference all the way down the chain.
+    base_column_map: Vec<Option<String>>,
+    /// For each top view column, the target expression when it is not a plain
     /// column reference.
     expression_map: Vec<Option<Expr>>,
-    /// The view's own `WHERE` predicate, in terms of the base relation.
+    /// Combined `WHERE` predicates of every view in the chain, in terms of the
+    /// final base relation.
     view_where: Option<Expr>,
-    /// Names used to qualify the base relation inside the view definition.
+    /// Names used to qualify the final base relation inside the combined
+    /// predicate.
     base_qualifiers: Vec<String>,
+    /// Check option predicates to enforce on inserted/updated rows.
+    check_predicates: Vec<ViewCheck>,
 }
 
 impl EngineInner {
@@ -73,6 +124,7 @@ impl EngineInner {
             Statement::Insert(insert) => (&insert.table, "INSERT"),
             Statement::Update(update) => (&update.table, "UPDATE"),
             Statement::Delete(delete) => (&delete.table, "DELETE"),
+            Statement::Merge(merge) => (&merge.target, "MERGE"),
             _ => return Ok(None),
         };
         let relation = match self.resolve_relation(table) {
@@ -97,73 +149,97 @@ impl EngineInner {
                 format!("cannot change materialized view \"{}\"", relation.name),
             ));
         }
-        let triggers = self.matching_row_triggers(relation.oid.value(), "INSTEAD OF", event);
-        if !triggers.is_empty() {
-            let result = match statement {
-                Statement::Insert(insert) => self.execute_instead_of_insert(
-                    insert,
-                    &relation,
-                    &triggers,
-                    params,
-                    snapshot,
-                    xid,
-                    command_id,
-                    batch_size,
-                    session_id,
-                    access_method,
-                    user,
-                    database,
-                    command_counter,
-                )?,
-                Statement::Update(update) => self.execute_instead_of_update(
-                    update,
-                    &relation,
-                    &triggers,
-                    params,
-                    snapshot,
-                    xid,
-                    command_id,
-                    batch_size,
-                    session_id,
-                    access_method,
-                    user,
-                    database,
-                    command_counter,
-                )?,
-                Statement::Delete(delete) => self.execute_instead_of_delete(
-                    delete,
-                    &relation,
-                    &triggers,
-                    params,
-                    snapshot,
-                    xid,
-                    command_id,
-                    batch_size,
-                    session_id,
-                    access_method,
-                    user,
-                    database,
-                    command_counter,
-                )?,
-                _ => unreachable!("only DML reaches view handling"),
-            };
-            return Ok(Some(ViewDmlOutcome::Executed(result)));
+        if event == "MERGE" {
+            let has_instead_of = self.ddl.triggers.values().any(|trigger| {
+                trigger.relation == relation.oid.value()
+                    && trigger.enabled
+                    && trigger.for_each_row
+                    && trigger.timing.eq_ignore_ascii_case("INSTEAD OF")
+            });
+            if has_instead_of {
+                return Err(DbError::new(
+                    "0A000",
+                    format!(
+                        "MERGE is not supported on view \"{}\" with INSTEAD OF triggers",
+                        relation.name
+                    ),
+                ));
+            }
+        } else {
+            let triggers = self.matching_row_triggers(relation.oid.value(), "INSTEAD OF", event);
+            if !triggers.is_empty() {
+                let result = match statement {
+                    Statement::Insert(insert) => self.execute_instead_of_insert(
+                        insert,
+                        &relation,
+                        &triggers,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        session_id,
+                        access_method,
+                        user,
+                        database,
+                        command_counter,
+                    )?,
+                    Statement::Update(update) => self.execute_instead_of_update(
+                        update,
+                        &relation,
+                        &triggers,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        session_id,
+                        access_method,
+                        user,
+                        database,
+                        command_counter,
+                    )?,
+                    Statement::Delete(delete) => self.execute_instead_of_delete(
+                        delete,
+                        &relation,
+                        &triggers,
+                        params,
+                        snapshot,
+                        xid,
+                        command_id,
+                        batch_size,
+                        session_id,
+                        access_method,
+                        user,
+                        database,
+                        command_counter,
+                    )?,
+                    _ => unreachable!("only DML reaches view handling"),
+                };
+                return Ok(Some(ViewDmlOutcome::Executed(result)));
+            }
         }
         let Some(info) = self.analyze_view_dml(&relation, &meta)? else {
             return Err(non_updatable_view_error(&relation.name, event));
         };
         let rewritten = self.rewrite_auto_view_dml(statement, &info)?;
-        Ok(Some(ViewDmlOutcome::Rewritten(rewritten)))
+        let checks = if matches!(
+            statement,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Merge(_)
+        ) {
+            info.check_predicates.clone()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(ViewDmlOutcome::Rewritten(rewritten, checks)))
     }
 
-    /// Parses a view definition and derives its base table and column
-    /// mapping, or returns `None` when the view is not automatically
-    /// updatable.
-    fn analyze_view_dml(
+    /// Parses one view definition into a chain level.
+    fn parse_view_dml_level(
         &self,
         view: &Relation,
         meta: &ViewMeta,
-    ) -> Result<Option<ViewDmlInfo>, DbError> {
+    ) -> Result<Option<ViewDmlLevel>, DbError> {
         let statements = rusty_sql::parse_sql(&meta.query).map_err(|error| {
             DbError::new(
                 sqlstate::INTERNAL_ERROR,
@@ -209,7 +285,10 @@ impl EngineInner {
             Ok(base) => base.clone(),
             Err(_) => return Ok(None),
         };
-        if !matches!(base.relkind, RelKind::Table | RelKind::PartitionedTable) {
+        if !matches!(
+            base.relkind,
+            RelKind::Table | RelKind::PartitionedTable | RelKind::View
+        ) {
             return Ok(None);
         }
         let base_columns: Vec<String> = base
@@ -265,14 +344,190 @@ impl EngineInner {
             Some(alias) => vec![alias.name.value.clone()],
             None => vec![base.name.clone()],
         };
-        Ok(Some(ViewDmlInfo {
+        Ok(Some(ViewDmlLevel {
             view: view.clone(),
-            base,
+            base_relation: base,
             view_columns,
             base_column_map,
             expression_map,
             view_where: simple.selection.clone(),
             base_qualifiers,
+            check_option: meta.check_option.clone(),
+        }))
+    }
+
+    /// Parses a view chain and derives its final base table and column
+    /// mapping, or returns `None` when some view is not automatically
+    /// updatable.
+    fn analyze_view_dml(
+        &self,
+        view: &Relation,
+        meta: &ViewMeta,
+    ) -> Result<Option<ViewDmlInfo>, DbError> {
+        let mut levels = Vec::new();
+        let mut current_view = view.clone();
+        let mut current_meta = meta.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            if levels.len() >= 100 {
+                return Err(DbError::new(
+                    "55000",
+                    "view nesting depth limit exceeded",
+                ));
+            }
+            if !seen.insert(current_view.oid.value()) {
+                return Err(DbError::new(
+                    "42P17",
+                    "infinite recursion detected in view definition",
+                ));
+            }
+            let Some(level) = self.parse_view_dml_level(&current_view, &current_meta)? else {
+                return Ok(None);
+            };
+            let base_relation = level.base_relation.clone();
+            levels.push(level);
+            if matches!(
+                base_relation.relkind,
+                RelKind::Table | RelKind::PartitionedTable
+            ) {
+                break;
+            }
+            if base_relation.relkind != RelKind::View {
+                return Ok(None);
+            }
+            let Some(base_meta) = self.ddl.views.get(&base_relation.oid.value()).cloned() else {
+                return Ok(None);
+            };
+            if base_meta.materialized {
+                return Ok(None);
+            }
+            current_view = base_relation;
+            current_meta = base_meta;
+        }
+        let base = levels
+            .last()
+            .expect("a view chain has at least one level")
+            .base_relation
+            .clone();
+        let final_columns: Vec<String> = base
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        let final_resolved: Vec<ResolvedColumn> = final_columns
+            .iter()
+            .map(|column| ResolvedColumn {
+                base_column: Some(column.clone()),
+                expression: None,
+            })
+            .collect();
+        let mut resolved: Vec<Vec<ResolvedColumn>> = vec![Vec::new(); levels.len()];
+        let mut where_finals: Vec<Option<Expr>> = vec![None; levels.len()];
+        for index in (0..levels.len()).rev() {
+            let level = &levels[index];
+            let (source_columns, source_resolved_owned) = if index + 1 == levels.len() {
+                (final_columns.clone(), final_resolved.clone())
+            } else {
+                (
+                    levels[index + 1].view_columns.clone(),
+                    resolved[index + 1].clone(),
+                )
+            };
+            let source_columns = source_columns.as_slice();
+            let source_resolved = source_resolved_owned.as_slice();
+            let mut columns = Vec::with_capacity(level.view_columns.len());
+            for column_index in 0..level.view_columns.len() {
+                if let Some(base_column) = level
+                    .base_column_map
+                    .get(column_index)
+                    .and_then(|mapping| mapping.clone())
+                {
+                    if let Some(position) = source_columns
+                        .iter()
+                        .position(|candidate| *candidate == base_column)
+                    {
+                        columns.push(source_resolved[position].clone());
+                    } else {
+                        columns.push(ResolvedColumn {
+                            base_column: None,
+                            expression: None,
+                        });
+                    }
+                } else if let Some(expression) = level
+                    .expression_map
+                    .get(column_index)
+                    .and_then(|expression| expression.clone())
+                {
+                    let mut mapped = expression;
+                    rewrite_expr_to_base(
+                        &mut mapped,
+                        source_columns,
+                        source_resolved,
+                        &level.base_qualifiers,
+                        &base.name,
+                    );
+                    columns.push(ResolvedColumn {
+                        base_column: None,
+                        expression: Some(mapped),
+                    });
+                } else {
+                    columns.push(ResolvedColumn {
+                        base_column: None,
+                        expression: None,
+                    });
+                }
+            }
+            resolved[index] = columns;
+            if let Some(selection) = &level.view_where {
+                let mut mapped = selection.clone();
+                rewrite_expr_to_base(
+                    &mut mapped,
+                    source_columns,
+                    source_resolved,
+                    &level.base_qualifiers,
+                    &base.name,
+                );
+                where_finals[index] = Some(mapped);
+            }
+        }
+        let top = &levels[0];
+        let top_resolved = &resolved[0];
+        let base_column_map: Vec<Option<String>> = top_resolved
+            .iter()
+            .map(|column| column.base_column.clone())
+            .collect();
+        let expression_map: Vec<Option<Expr>> = top_resolved
+            .iter()
+            .map(|column| column.expression.clone())
+            .collect();
+        let mut view_where: Option<Expr> = None;
+        for selection in &where_finals {
+            view_where = combine_where(view_where, selection.clone());
+        }
+        let mut check_predicates = Vec::new();
+        let mut cascade = false;
+        for (index, level) in levels.iter().enumerate() {
+            if (cascade || level.check_option.is_some())
+                && let Some(selection) = &where_finals[index]
+            {
+                check_predicates.push(ViewCheck {
+                    relation_oid: base.oid.value(),
+                    view_name: level.view.name.clone(),
+                    expression: rusty_sql::deparse_expr(selection),
+                });
+            }
+            if level.check_option.as_deref() == Some("CASCADED") {
+                cascade = true;
+            }
+        }
+        Ok(Some(ViewDmlInfo {
+            view: top.view.clone(),
+            base: base.clone(),
+            view_columns: top.view_columns.clone(),
+            base_column_map,
+            expression_map,
+            view_where,
+            base_qualifiers: vec![base.name.clone()],
+            check_predicates,
         }))
     }
 
@@ -752,6 +1007,9 @@ impl EngineInner {
             Statement::Delete(delete) => {
                 Ok(Statement::Delete(self.rewrite_auto_delete(delete, info)?))
             }
+            Statement::Merge(merge) => {
+                Ok(Statement::Merge(self.rewrite_auto_merge(merge, info)?))
+            }
             _ => Err(DbError::new(
                 sqlstate::INTERNAL_ERROR,
                 "unexpected statement for view DML rewrite",
@@ -792,6 +1050,14 @@ impl EngineInner {
         out.columns = columns;
         let view_qualifiers = dml_source_qualifiers(&info.view, insert.alias.as_ref());
         let target_qualifier = target_qualifier(&info.base, insert.alias.as_ref());
+        if let Some(on_conflict) = &insert.on_conflict {
+            out.on_conflict = Some(rewrite_on_conflict(
+                on_conflict,
+                info,
+                &view_qualifiers,
+                &target_qualifier,
+            )?);
+        }
         out.returning = rewrite_returning_items(
             &out.returning,
             info,
@@ -895,6 +1161,133 @@ impl EngineInner {
         });
         out.selection = combine_where(view_where, user_where);
         out.table = self.relation_object_name(&info.base);
+        out.returning = rewrite_returning_items(
+            &out.returning,
+            info,
+            &view_qualifiers,
+            &target_qualifier,
+        )?;
+        Ok(out)
+    }
+
+    fn rewrite_auto_merge(
+        &self,
+        merge: &MergeStmt,
+        info: &ViewDmlInfo,
+    ) -> Result<MergeStmt, DbError> {
+        let mut out = merge.clone();
+        let view_qualifiers = dml_source_qualifiers(&info.view, merge.target_alias.as_ref());
+        let target_qualifier = target_qualifier(&info.base, merge.target_alias.as_ref());
+        rewrite_target_expr_columns(
+            &mut out.on,
+            &info.base_column_map,
+            &info.view_columns,
+            &view_qualifiers,
+            &target_qualifier,
+            false,
+        );
+        let view_where = info.view_where.clone().map(|mut selection| {
+            rewrite_expr_columns(
+                &mut selection,
+                None,
+                &info.view_columns,
+                &info.base_qualifiers,
+                &target_qualifier,
+            );
+            selection
+        });
+        if let Some(selection) = combine_where(view_where, Some(out.on.clone())) {
+            out.on = selection;
+        }
+        for when in &mut out.whens {
+            if let Some(condition) = &mut when.condition {
+                rewrite_target_expr_columns(
+                    condition,
+                    &info.base_column_map,
+                    &info.view_columns,
+                    &view_qualifiers,
+                    &target_qualifier,
+                    false,
+                );
+            }
+            match &mut when.action {
+                MergeAction::Update { assignments } => {
+                    for assignment in assignments {
+                        let column = assignment
+                            .target
+                            .last()
+                            .map(|ident| ident.value.clone())
+                            .unwrap_or_default();
+                        let Some(index) = info
+                            .view_columns
+                            .iter()
+                            .position(|candidate| *candidate == column)
+                        else {
+                            return Err(DbError::undefined_column(&column));
+                        };
+                        let Some(base) = info.base_column_map[index].as_ref() else {
+                            return Err(cannot_update_column_error(&info.view.name, &column));
+                        };
+                        assignment.target = vec![make_ident(base)];
+                        rewrite_target_expr_columns(
+                            &mut assignment.value,
+                            &info.base_column_map,
+                            &info.view_columns,
+                            &view_qualifiers,
+                            &target_qualifier,
+                            false,
+                        );
+                    }
+                }
+                MergeAction::Insert {
+                    columns, values, ..
+                } => {
+                    if columns.is_empty() {
+                        let mut mapped = Vec::with_capacity(info.view_columns.len());
+                        for (index, view_column) in info.view_columns.iter().enumerate() {
+                            let Some(base) = info.base_column_map[index].as_ref() else {
+                                return Err(cannot_insert_column_error(
+                                    &info.view.name,
+                                    view_column,
+                                ));
+                            };
+                            mapped.push(make_ident(base));
+                        }
+                        *columns = mapped;
+                    } else {
+                        for column in columns.iter_mut() {
+                            let Some(index) = info
+                                .view_columns
+                                .iter()
+                                .position(|candidate| *candidate == column.value)
+                            else {
+                                return Err(DbError::undefined_column(&column.value));
+                            };
+                            let Some(base) = info.base_column_map[index].as_ref() else {
+                                return Err(cannot_insert_column_error(
+                                    &info.view.name,
+                                    &column.value,
+                                ));
+                            };
+                            column.value = base.clone();
+                            column.quoted = false;
+                        }
+                    }
+                    for value in values.iter_mut() {
+                        rewrite_target_expr_columns(
+                            value,
+                            &info.base_column_map,
+                            &info.view_columns,
+                            &view_qualifiers,
+                            &target_qualifier,
+                            false,
+                        );
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+        out.target = self.relation_object_name(&info.base);
         out.returning = rewrite_returning_items(
             &out.returning,
             info,
@@ -1026,6 +1419,128 @@ fn rewrite_returning_items(
     Ok(out)
 }
 
+/// Rewrites an `ON CONFLICT` clause of an `INSERT` through a view so that
+/// its conflict target and `DO UPDATE` expressions refer to base columns.
+fn rewrite_on_conflict(
+    conflict: &OnConflict,
+    info: &ViewDmlInfo,
+    view_qualifiers: &[String],
+    target_qualifier: &str,
+) -> Result<OnConflict, DbError> {
+    let mut out = conflict.clone();
+    if let Some(target) = &conflict.target {
+        out.target = Some(match target {
+            ConflictTarget::Columns(columns) => {
+                let mut mapped = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let Some(index) = info
+                        .view_columns
+                        .iter()
+                        .position(|candidate| *candidate == column.value)
+                    else {
+                        return Err(DbError::undefined_column(&column.value));
+                    };
+                    let Some(base) = info.base_column_map[index].as_ref() else {
+                        return Err(cannot_conflict_column_error(&info.view.name, &column.value));
+                    };
+                    mapped.push(make_ident(base));
+                }
+                ConflictTarget::Columns(mapped)
+            }
+            ConflictTarget::Expressions(items) => {
+                let mut mapped = Vec::with_capacity(items.len());
+                for item in items {
+                    if let ExprKind::ColumnRef(reference) = &item.expr.kind {
+                        let name = reference
+                            .parts
+                            .last()
+                            .map(|ident| ident.value.clone())
+                            .unwrap_or_default();
+                        if let Some(index) = info
+                            .view_columns
+                            .iter()
+                            .position(|candidate| *candidate == name)
+                            && info.base_column_map[index].is_none()
+                        {
+                            return Err(cannot_conflict_column_error(&info.view.name, &name));
+                        }
+                    }
+                    let mut expr = item.expr.clone();
+                    rewrite_target_expr_columns(
+                        &mut expr,
+                        &info.base_column_map,
+                        &info.view_columns,
+                        view_qualifiers,
+                        target_qualifier,
+                        false,
+                    );
+                    mapped.push(ConflictTargetItem {
+                        expr,
+                        opclass: item.opclass.clone(),
+                    });
+                }
+                ConflictTarget::Expressions(mapped)
+            }
+            ConflictTarget::Constraint(name) => ConflictTarget::Constraint(name.clone()),
+        });
+    }
+    if let Some(target_where) = &mut out.target_where {
+        rewrite_target_expr_columns(
+            target_where,
+            &info.base_column_map,
+            &info.view_columns,
+            view_qualifiers,
+            target_qualifier,
+            false,
+        );
+    }
+    match &mut out.action {
+        ConflictAction::DoNothing => {}
+        ConflictAction::DoUpdate {
+            assignments,
+            where_clause,
+        } => {
+            for assignment in assignments.iter_mut() {
+                let column = assignment
+                    .target
+                    .last()
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_default();
+                let Some(index) = info
+                    .view_columns
+                    .iter()
+                    .position(|candidate| *candidate == column)
+                else {
+                    return Err(DbError::undefined_column(&column));
+                };
+                let Some(base) = info.base_column_map[index].as_ref() else {
+                    return Err(cannot_update_column_error(&info.view.name, &column));
+                };
+                assignment.target = vec![make_ident(base)];
+                rewrite_target_expr_columns(
+                    &mut assignment.value,
+                    &info.base_column_map,
+                    &info.view_columns,
+                    view_qualifiers,
+                    target_qualifier,
+                    true,
+                );
+            }
+            if let Some(where_clause) = where_clause {
+                rewrite_target_expr_columns(
+                    where_clause,
+                    &info.base_column_map,
+                    &info.view_columns,
+                    view_qualifiers,
+                    target_qualifier,
+                    true,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Expression that reproduces view column `index` over the base relation.
 fn view_column_source_expr(
     info: &ViewDmlInfo,
@@ -1039,7 +1554,7 @@ fn view_column_source_expr(
     {
         return Ok(Expr {
             kind: ExprKind::ColumnRef(ColumnRef {
-                parts: vec![make_ident(&base)],
+                parts: vec![make_ident(target_qualifier), make_ident(&base)],
             }),
             span: Span::default(),
         });
@@ -1069,35 +1584,142 @@ fn rewrite_expr_columns(
     source_qualifiers: &[String],
     target_qualifier: &str,
 ) {
-    match &mut expr.kind {
-        ExprKind::ColumnRef(reference) => {
-            if reference.parts.is_empty() {
-                return;
+    transform_column_refs(expr, &mut |expr| {
+        let ExprKind::ColumnRef(reference) = &mut expr.kind else {
+            return;
+        };
+        if reference.parts.is_empty() {
+            return;
+        }
+        let len = reference.parts.len();
+        if len >= 2
+            && source_qualifiers
+                .iter()
+                .any(|qualifier| *qualifier == reference.parts[len - 2].value)
+        {
+            reference.parts[len - 2].value = target_qualifier.to_owned();
+            reference.parts[len - 2].quoted = false;
+        }
+        if let Some(mapping) = mapping {
+            let last = reference
+                .parts
+                .last()
+                .map(|ident| ident.value.clone())
+                .unwrap_or_default();
+            if let Some(index) = view_columns.iter().position(|column| *column == last)
+                && let Some(Some(base)) = mapping.get(index)
+            {
+                let last = reference.parts.last_mut().expect("checked non-empty");
+                last.value = base.clone();
+                last.quoted = false;
             }
-            let len = reference.parts.len();
-            if len >= 2
-                && source_qualifiers
-                    .iter()
-                    .any(|qualifier| *qualifier == reference.parts[len - 2].value)
+        }
+    });
+}
+
+/// Rewrites an expression over `source_columns` into final base table terms.
+fn rewrite_expr_to_base(
+    expr: &mut Expr,
+    source_columns: &[String],
+    source_resolved: &[ResolvedColumn],
+    source_qualifiers: &[String],
+    base_qualifier: &str,
+) {
+    transform_column_refs(expr, &mut |expr| {
+        let ExprKind::ColumnRef(reference) = &expr.kind else {
+            return;
+        };
+        if reference.parts.is_empty() {
+            return;
+        }
+        let len = reference.parts.len();
+        if len >= 2
+            && !source_qualifiers
+                .iter()
+                .any(|qualifier| *qualifier == reference.parts[len - 2].value)
+        {
+            return;
+        }
+        let name = reference
+            .parts
+            .last()
+            .map(|ident| ident.value.clone())
+            .unwrap_or_default();
+        let Some(position) = source_columns
+            .iter()
+            .position(|candidate| *candidate == name)
+        else {
+            return;
+        };
+        let resolved = &source_resolved[position];
+        if let Some(base_column) = &resolved.base_column {
+            *expr = Expr {
+                kind: ExprKind::ColumnRef(ColumnRef {
+                    parts: vec![make_ident(base_qualifier), make_ident(base_column)],
+                }),
+                span: expr.span,
+            };
+        } else if let Some(expression) = &resolved.expression {
+            *expr = expression.clone();
+        }
+    });
+}
+
+/// Rewrites target-view column references in expressions while leaving
+/// references qualified with other relations (such as a MERGE source) intact.
+fn rewrite_target_expr_columns(
+    expr: &mut Expr,
+    mapping: &[Option<String>],
+    view_columns: &[String],
+    view_qualifiers: &[String],
+    target_qualifier: &str,
+    map_excluded: bool,
+) {
+    transform_column_refs(expr, &mut |expr| {
+        let ExprKind::ColumnRef(reference) = &mut expr.kind else {
+            return;
+        };
+        if reference.parts.is_empty() {
+            return;
+        }
+        let len = reference.parts.len();
+        let map_column = if len == 1 {
+            true
+        } else {
+            let qualifier = reference.parts[len - 2].value.clone();
+            if view_qualifiers
+                .iter()
+                .any(|candidate| *candidate == qualifier)
             {
                 reference.parts[len - 2].value = target_qualifier.to_owned();
                 reference.parts[len - 2].quoted = false;
+                true
+            } else {
+                map_excluded && qualifier.eq_ignore_ascii_case("excluded")
             }
-            if let Some(mapping) = mapping {
-                let last = reference
-                    .parts
-                    .last()
-                    .map(|ident| ident.value.clone())
-                    .unwrap_or_default();
-                if let Some(index) = view_columns.iter().position(|column| *column == last)
-                    && let Some(Some(base)) = mapping.get(index)
-                {
-                    let last = reference.parts.last_mut().expect("checked non-empty");
-                    last.value = base.clone();
-                    last.quoted = false;
-                }
-            }
+        };
+        if !map_column {
+            return;
         }
+        let last = reference
+            .parts
+            .last()
+            .map(|ident| ident.value.clone())
+            .unwrap_or_default();
+        if let Some(index) = view_columns.iter().position(|column| *column == last)
+            && let Some(Some(base)) = mapping.get(index)
+        {
+            let last = reference.parts.last_mut().expect("checked non-empty");
+            last.value = base.clone();
+            last.quoted = false;
+        }
+    });
+}
+
+/// Applies `f` to every column reference in `expr`.
+fn transform_column_refs(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+    match &mut expr.kind {
+        ExprKind::ColumnRef(_) => f(expr),
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::IsNull { expr: inner, .. }
         | ExprKind::IsBool { expr: inner, .. }
@@ -1105,64 +1727,26 @@ fn rewrite_expr_columns(
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Collate { expr: inner, .. }
         | ExprKind::Nested(inner)
-        | ExprKind::FieldAccess { expr: inner, .. } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-        }
+        | ExprKind::FieldAccess { expr: inner, .. } => transform_column_refs(inner, f),
         ExprKind::Subscript {
             expr: inner,
             lower,
             upper,
             ..
         } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(inner, f);
             if let Some(lower) = lower {
-                rewrite_expr_columns(
-                    lower,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(lower, f);
             }
             if let Some(upper) = upper {
-                rewrite_expr_columns(
-                    upper,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(upper, f);
             }
         }
         ExprKind::Binary { left, right, .. }
         | ExprKind::IsDistinctFrom { left, right, .. }
         | ExprKind::NullIf { left, right } => {
-            rewrite_expr_columns(
-                left,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                right,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(left, f);
+            transform_column_refs(right, f);
         }
         ExprKind::Between {
             expr: inner,
@@ -1170,142 +1754,50 @@ fn rewrite_expr_columns(
             high,
             ..
         } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                low,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                high,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(inner, f);
+            transform_column_refs(low, f);
+            transform_column_refs(high, f);
         }
         ExprKind::InList {
             expr: inner, list, ..
         } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(inner, f);
             for item in list {
-                rewrite_expr_columns(
-                    item,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(item, f);
             }
         }
-        ExprKind::InSubquery { expr: inner, .. } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-        }
+        ExprKind::InSubquery { expr: inner, .. } => transform_column_refs(inner, f),
         ExprKind::Like {
             expr: inner,
             pattern,
             escape,
             ..
         } => {
-            rewrite_expr_columns(
-                inner,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                pattern,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(inner, f);
+            transform_column_refs(pattern, f);
             if let Some(escape) = escape {
-                rewrite_expr_columns(
-                    escape,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(escape, f);
             }
         }
         ExprKind::Case(case) => {
             if let Some(operand) = &mut case.operand {
-                rewrite_expr_columns(
-                    operand,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(operand, f);
             }
             for when in &mut case.whens {
-                rewrite_expr_columns(
-                    &mut when.condition,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
-                rewrite_expr_columns(
-                    &mut when.result,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(&mut when.condition, f);
+                transform_column_refs(&mut when.result, f);
             }
             if let Some(otherwise) = &mut case.else_result {
-                rewrite_expr_columns(
-                    otherwise,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(otherwise, f);
             }
         }
         ExprKind::Function(call) => {
             for arg in &mut call.args {
                 let FunctionArg::Expr(argument) = arg;
-                rewrite_expr_columns(
-                    argument,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(argument, f);
             }
             if let Some(filter) = &mut call.filter {
-                rewrite_expr_columns(
-                    filter,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(filter, f);
             }
         }
         ExprKind::Coalesce(items)
@@ -1315,80 +1807,31 @@ fn rewrite_expr_columns(
         | ExprKind::Array(items)
         | ExprKind::Row(items) => {
             for item in items {
-                rewrite_expr_columns(
-                    item,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(item, f);
             }
         }
         ExprKind::AnyAll(anyall) => {
-            rewrite_expr_columns(
-                &mut anyall.left,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(&mut anyall.left, f);
             if let AnyAllRight::Array(expression) = &mut anyall.right {
-                rewrite_expr_columns(
-                    expression,
-                    mapping,
-                    view_columns,
-                    source_qualifiers,
-                    target_qualifier,
-                );
+                transform_column_refs(expression, f);
             }
         }
         ExprKind::JsonFunction(function) => {
-            rewrite_expr_columns(
-                &mut function.context,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                &mut function.path,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(&mut function.context, f);
+            transform_column_refs(&mut function.path, f);
         }
         ExprKind::JsonTable(table) => {
-            rewrite_expr_columns(
-                &mut table.context,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
-            rewrite_expr_columns(
-                &mut table.path,
-                mapping,
-                view_columns,
-                source_qualifiers,
-                target_qualifier,
-            );
+            transform_column_refs(&mut table.context, f);
+            transform_column_refs(&mut table.path, f);
             for column in &mut table.columns {
                 if let Some(path) = &mut column.path {
-                    rewrite_expr_columns(
-                        path,
-                        mapping,
-                        view_columns,
-                        source_qualifiers,
-                        target_qualifier,
-                    );
+                    transform_column_refs(path, f);
                 }
             }
         }
         _ => {}
     }
 }
-
 /// Combines the view's `WHERE` predicate with the user's `WHERE` predicate.
 fn combine_where(view_where: Option<Expr>, user_where: Option<Expr>) -> Option<Expr> {
     match (view_where, user_where) {
@@ -1452,6 +1895,15 @@ fn cannot_update_column_error(view: &str, column: &str) -> DbError {
     .with_detail("View columns that are not columns of their base relation are not updatable.")
 }
 
+/// Error for using a non-updatable view column as an `ON CONFLICT` target.
+fn cannot_conflict_column_error(view: &str, column: &str) -> DbError {
+    DbError::new(
+        "55000",
+        format!("cannot use column \"{column}\" of view \"{view}\" in ON CONFLICT"),
+    )
+    .with_detail("View columns that are not columns of their base relation are not updatable.")
+}
+
 /// PostgreSQL-style error for DML on a view that cannot be updated.
 fn non_updatable_view_error(view: &str, event: &str) -> DbError {
     let (message, hint) = match event {
@@ -1466,6 +1918,10 @@ fn non_updatable_view_error(view: &str, event: &str) -> DbError {
         "DELETE" => (
             format!("cannot delete from view \"{view}\""),
             "To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.",
+        ),
+        "MERGE" => (
+            format!("cannot merge into view \"{view}\""),
+            "To enable merging into the view, provide an INSTEAD OF trigger or an unconditional ON MERGE DO INSTEAD rule.",
         ),
         _ => (format!("cannot modify view \"{view}\""), ""),
     };
