@@ -2734,7 +2734,8 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
     }
     match &select.body {
         SelectBody::Simple(simple) => {
-            !simple.from.is_empty()
+            simple.into.is_some()
+                || !simple.from.is_empty()
                 || simple.selection.is_some()
                 || !simple.group_by.is_empty()
                 || simple.having.is_some()

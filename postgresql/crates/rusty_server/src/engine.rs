@@ -1220,7 +1220,7 @@ fn engine_loop(requests: Receiver<Request>) {
                     Some(inner) => {
                         inner.apply_session_catalog(&session);
                         let _guard = SessionContextGuard;
-                        inner.copy_columns(&statement)
+                        inner.copy_columns(&statement, session.backend_pid)
                     }
                     None => Err(engine_gone()),
                 };
@@ -3916,6 +3916,39 @@ impl EngineInner {
             database,
             user,
         )?;
+        if let Statement::Select(select) = &expanded
+            && let SelectBody::Simple(simple) = &select.body
+            && let Some(into) = &simple.into
+        {
+            let mut query = select.clone();
+            if let SelectBody::Simple(simple) = &mut query.body {
+                simple.into = None;
+            }
+            let create = CreateTableAsStmt {
+                name: into.table.clone(),
+                if_not_exists: false,
+                temporary: into.temporary,
+                columns: Vec::new(),
+                using: None,
+                storage_parameters: Vec::new(),
+                tablespace: None,
+                query: Box::new(query),
+                execute: None,
+                on_commit: None,
+                with_data: Some(true),
+                span: into.span,
+            };
+            return self.create_table_as(
+                &create,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+                access_method,
+                user,
+            );
+        }
         let statement = &expanded;
         match statement {
             Statement::CreateTable(create) => {
@@ -11344,6 +11377,7 @@ impl EngineInner {
             is_procedure: false,
             returns_set: false,
             returns_table: Vec::new(),
+            arg_defaults: Vec::new(),
         };
         self.insert_function_row(&meta, xid, command_id)?;
         self.ddl.functions.insert(oid.value(), meta);
@@ -13801,6 +13835,8 @@ impl EngineInner {
         let mut arg_types = Vec::new();
         let mut arg_names = Vec::new();
         let mut arg_modes = Vec::new();
+        let mut arg_defaults = Vec::new();
+        let mut saw_default = false;
         for parameter in &create.args {
             let (_, exec_oid) = self.resolve_declared_type(&parameter.type_name.words)?;
             arg_names.push(
@@ -13818,6 +13854,19 @@ impl EngineInner {
             });
             if parameter.mode != FunctionParamMode::Out {
                 arg_types.push(Oid::new(exec_oid));
+                let default = parameter
+                    .default
+                    .as_ref()
+                    .map(rusty_sql::deparse_expr);
+                if default.is_some() {
+                    saw_default = true;
+                } else if saw_default {
+                    return Err(DbError::new(
+                        "42P13",
+                        "input parameters after one with a default value must also have defaults",
+                    ));
+                }
+                arg_defaults.push(default);
             }
         }
         let mut returns_table = Vec::new();
@@ -13893,6 +13942,7 @@ impl EngineInner {
             is_procedure: create.is_procedure,
             returns_set,
             returns_table,
+            arg_defaults,
         };
         if existing.is_some() {
             self.catalog
@@ -18940,7 +18990,14 @@ impl EngineInner {
         Ok(())
     }
 
-    fn copy_columns(&self, statement: &CopyStmt) -> Result<usize, DbError> {
+    fn copy_columns(&self, statement: &CopyStmt, session_id: i32) -> Result<usize, DbError> {
+        if let Some(query) = &statement.query {
+            let plan = self.plan(&Statement::Select((**query).clone()), session_id)?;
+            return Ok(plan.schema().len());
+        }
+        if statement.table.is_none() {
+            return Err(DbError::feature_not_supported("COPY of a statement"));
+        }
         let (_, columns, _) = self.copy_shape(statement)?;
         Ok(columns.len())
     }
@@ -19007,7 +19064,7 @@ impl EngineInner {
             }
             return (context, Err(error));
         }
-        let (implicit, _, snapshot) = match self.begin_statement(&mut context, false) {
+        let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, false) {
             Ok(prepared) => prepared,
             Err(error) => {
                 if !context.explicit {
@@ -19017,7 +19074,14 @@ impl EngineInner {
             }
         };
         let xid = context.xid.unwrap_or(TransactionId::INVALID);
-        let result = self.copy_rows_out(statement, &snapshot, xid);
+        let result = self.copy_rows_out(
+            statement,
+            &snapshot,
+            xid,
+            command_id,
+            context.backend_pid,
+            &context.user,
+        );
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
     }
@@ -19113,48 +19177,84 @@ impl EngineInner {
         statement: &CopyStmt,
         snapshot: &Snapshot,
         xid: TransactionId,
+        command_id: CommandId,
+        session_id: i32,
+        user: &str,
     ) -> Result<(Vec<u8>, u64), DbError> {
         let options = copy_options(statement)?;
-        let (relation_oid, columns, _) = self.copy_shape(statement)?;
-        let method = self.relation_method(relation_oid)?;
-        let stored_rows: Vec<Vec<Datum>> = {
-            let table = ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
-            match table {
-                TableStorage::Heap(table) => table
-                    .scan(snapshot, &self.clog, xid)
-                    .map_err(heap_error)?
-                    .into_iter()
-                    .map(|tuple| tuple.values)
-                    .collect(),
-                TableStorage::Columnar(table) => {
-                    let request = ScanRequest::all(table.column_count());
-                    let context = MvccScan::new(snapshot, &self.clog, xid);
-                    let mut scan = table
-                        .scan_mvcc(&request, &context)
-                        .map_err(columnar_error)?;
-                    let mut rows = Vec::new();
-                    while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
-                        rows.extend(batch.rows);
+        let (rows, names, type_oids): (Vec<Vec<Datum>>, Vec<String>, Vec<u32>) =
+            if let Some(query) = &statement.query {
+                let query_statement = Statement::Select((**query).clone());
+                let query =
+                    self.rewrite_sequence_statement(&query_statement, session_id)?;
+                let plan = self.plan(&query, session_id)?;
+                let schema = plan.schema();
+                let names: Vec<String> =
+                    schema.iter().map(|column| column.name.clone()).collect();
+                let type_oids: Vec<u32> =
+                    schema.iter().map(|column| column.type_oid).collect();
+                let (batches, _) = self.execute_plan(
+                    &plan,
+                    &[],
+                    snapshot,
+                    xid,
+                    command_id,
+                    1024,
+                    None,
+                    session_id,
+                    user,
+                )?;
+                (batch_rows(&batches), names, type_oids)
+            } else if statement.table.is_some() {
+                let (relation_oid, columns, _) = self.copy_shape(statement)?;
+                let method = self.relation_method(relation_oid)?;
+                let stored_rows: Vec<Vec<Datum>> = {
+                    let table =
+                        ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
+                    match table {
+                        TableStorage::Heap(table) => table
+                            .scan(snapshot, &self.clog, xid)
+                            .map_err(heap_error)?
+                            .into_iter()
+                            .map(|tuple| tuple.values)
+                            .collect(),
+                        TableStorage::Columnar(table) => {
+                            let request = ScanRequest::all(table.column_count());
+                            let context = MvccScan::new(snapshot, &self.clog, xid);
+                            let mut scan = table
+                                .scan_mvcc(&request, &context)
+                                .map_err(columnar_error)?;
+                            let mut rows = Vec::new();
+                            while let Some(batch) =
+                                scan.next_batch().map_err(columnar_error)?
+                            {
+                                rows.extend(batch.rows);
+                            }
+                            rows
+                        }
                     }
-                    rows
-                }
-            }
-        };
-        let rows: Vec<Vec<Datum>> = stored_rows
-            .into_iter()
-            .map(|values| {
-                columns
-                    .iter()
-                    .map(|(position, _, _)| values[*position].clone())
-                    .collect()
-            })
-            .collect();
+                };
+                let rows: Vec<Vec<Datum>> = stored_rows
+                    .into_iter()
+                    .map(|values| {
+                        columns
+                            .iter()
+                            .map(|(position, _, _)| values[*position].clone())
+                            .collect()
+                    })
+                    .collect();
+                let type_oids: Vec<u32> =
+                    columns.iter().map(|(_, oid, _)| *oid).collect();
+                let names: Vec<String> =
+                    columns.into_iter().map(|(_, _, name)| name).collect();
+                (rows, names, type_oids)
+            } else {
+                return Err(DbError::feature_not_supported("COPY of a statement"));
+            };
         let count = rows.len() as u64;
-        let type_oids: Vec<u32> = columns.iter().map(|(_, oid, _)| *oid).collect();
         if options.format == CopyFormatKind::Binary {
             return Ok((format_binary_records(&rows, &type_oids), count));
         }
-        let names: Vec<String> = columns.into_iter().map(|(_, _, name)| name).collect();
         Ok((format_copy_records(&rows, options, &names), count))
     }
 
@@ -20356,6 +20456,10 @@ fn static_sqlstate(code: &str) -> &'static str {
 fn is_write(statement: &Statement) -> bool {
     match statement {
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => true,
+        Statement::Select(select) => matches!(
+            &select.body,
+            SelectBody::Simple(simple) if simple.into.is_some()
+        ),
         Statement::Explain(explain) => explain.analyze && is_write(explain.statement.as_ref()),
         Statement::CreateTable(_)
         | Statement::CreateTableAs(_)
