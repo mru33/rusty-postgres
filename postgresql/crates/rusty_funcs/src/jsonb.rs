@@ -6,10 +6,12 @@
 //! whole result set as one array, because the registry has no row-returning
 //! protocol.
 
+use std::cmp::Ordering;
+
 use rusty_types::datum::Datum;
 use rusty_types::json::{JsonError, JsonValue};
 use rusty_types::jsonb::{Jsonb, parse_path, to_jsonb as datum_to_jsonb};
-use rusty_types::oid::{OID_BOOL, OID_INT4, OID_JSON, OID_JSONB, OID_TEXT};
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_JSON, OID_JSON_ARRAY, OID_JSONB, OID_TEXT};
 
 use crate::aggregate::AggregateKind;
 use crate::error::FuncError;
@@ -203,6 +205,254 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         OID_TEXT,
         true,
         pretty,
+    )?;
+    scalar(
+        registry,
+        "json_object_field",
+        &[OID_JSON, OID_TEXT],
+        OID_JSON,
+        true,
+        json_object_field,
+    )?;
+    scalar(
+        registry,
+        "json_object_field_text",
+        &[OID_JSON, OID_TEXT],
+        OID_TEXT,
+        true,
+        json_object_field_text,
+    )?;
+    scalar(
+        registry,
+        "json_array_element",
+        &[OID_JSON, OID_INT4],
+        OID_JSON,
+        true,
+        json_array_element,
+    )?;
+    scalar(
+        registry,
+        "json_array_element_text",
+        &[OID_JSON, OID_INT4],
+        OID_TEXT,
+        true,
+        json_array_element_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object_field",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB,
+        true,
+        arrow_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_object_field_text",
+        &[OID_JSONB, OID_TEXT],
+        OID_TEXT,
+        true,
+        arrow_text_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_array_element",
+        &[OID_JSONB, OID_INT4],
+        OID_JSONB,
+        true,
+        arrow_index,
+    )?;
+    scalar(
+        registry,
+        "jsonb_array_element_text",
+        &[OID_JSONB, OID_INT4],
+        OID_TEXT,
+        true,
+        arrow_index_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_contains",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        contains,
+    )?;
+    scalar(
+        registry,
+        "jsonb_contained",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        contained_by,
+    )?;
+    scalar(
+        registry,
+        "jsonb_exists",
+        &[OID_JSONB, OID_TEXT],
+        OID_BOOL,
+        true,
+        exists,
+    )?;
+    scalar(
+        registry,
+        "jsonb_exists_any",
+        &[OID_JSONB, OID_TEXT_ARRAY],
+        OID_BOOL,
+        true,
+        exists_any,
+    )?;
+    scalar(
+        registry,
+        "jsonb_exists_all",
+        &[OID_JSONB, OID_TEXT_ARRAY],
+        OID_BOOL,
+        true,
+        exists_all,
+    )?;
+    scalar(
+        registry,
+        "jsonb_eq",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_eq,
+    )?;
+    scalar(
+        registry,
+        "jsonb_ne",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_ne,
+    )?;
+    scalar(
+        registry,
+        "jsonb_lt",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_lt,
+    )?;
+    scalar(
+        registry,
+        "jsonb_le",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_le,
+    )?;
+    scalar(
+        registry,
+        "jsonb_gt",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_gt,
+    )?;
+    scalar(
+        registry,
+        "jsonb_ge",
+        &[OID_JSONB, OID_JSONB],
+        OID_BOOL,
+        true,
+        jsonb_ge,
+    )?;
+    scalar(
+        registry,
+        "jsonb_cmp",
+        &[OID_JSONB, OID_JSONB],
+        OID_INT4,
+        true,
+        jsonb_cmp,
+    )?;
+    scalar(
+        registry,
+        "jsonb_hash",
+        &[OID_JSONB],
+        OID_INT4,
+        true,
+        jsonb_hash,
+    )?;
+    scalar(
+        registry,
+        "jsonb_delete",
+        &[OID_JSONB, OID_TEXT],
+        OID_JSONB,
+        true,
+        delete_key,
+    )?;
+    scalar(
+        registry,
+        "jsonb_delete",
+        &[OID_JSONB, OID_INT4],
+        OID_JSONB,
+        true,
+        delete_index,
+    )?;
+    scalar(
+        registry,
+        "jsonb_delete",
+        &[OID_JSONB, OID_TEXT_ARRAY],
+        OID_JSONB,
+        true,
+        delete_keys,
+    )?;
+    scalar(
+        registry,
+        "json_each",
+        &[OID_JSON],
+        OID_JSON_ARRAY,
+        true,
+        json_each,
+    )?;
+    scalar(
+        registry,
+        "json_each_text",
+        &[OID_JSON],
+        OID_JSON_ARRAY,
+        true,
+        json_each_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_each_text",
+        &[OID_JSONB],
+        OID_JSONB_ARRAY,
+        true,
+        jsonb_each_text,
+    )?;
+    scalar(
+        registry,
+        "json_array_elements",
+        &[OID_JSON],
+        OID_JSON_ARRAY,
+        true,
+        json_array_elements,
+    )?;
+    scalar(
+        registry,
+        "json_array_elements_text",
+        &[OID_JSON],
+        OID_TEXT_ARRAY,
+        true,
+        json_array_elements_text,
+    )?;
+    scalar(
+        registry,
+        "jsonb_array_elements_text",
+        &[OID_JSONB],
+        OID_TEXT_ARRAY,
+        true,
+        jsonb_array_elements_text,
+    )?;
+    scalar(
+        registry,
+        "array_to_json",
+        &[OID_ANY],
+        OID_JSON,
+        true,
+        array_to_json,
     )?;
     scalar(registry, "to_jsonb", &[OID_ANY], OID_JSONB, false, to_jsonb)?;
     scalar(
@@ -671,6 +921,79 @@ fn json_kind(value: &Jsonb) -> &'static str {
     }
 }
 
+/// The JSON type name PostgreSQL reports for a plain JSON value, collapsing
+/// scalars to `scalar`.
+fn json_value_kind(value: &JsonValue) -> &'static str {
+    match value {
+        JsonValue::Object(_) => "object",
+        JsonValue::Array(_) => "array",
+        _ => "scalar",
+    }
+}
+
+/// Looks up an object field in a parsed `json` value.
+fn json_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(entries) => entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .map(|(_, item)| item),
+        _ => None,
+    }
+}
+
+/// Looks up an array element in a parsed `json` value, honoring negative
+/// indexes.
+fn json_element<'a>(value: &'a JsonValue, index: i32) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Array(items) => {
+            let position = resolve_index(&index.to_string(), items.len())?;
+            items.get(position)
+        }
+        _ => None,
+    }
+}
+
+/// `json_object_field(json, text)`.
+fn json_object_field(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let key = text_arg(args, 1)?;
+    Ok(match json_field(&value, key) {
+        Some(found) => json_datum(found.clone()),
+        None => Datum::Null,
+    })
+}
+
+/// `json_object_field_text(json, text)`.
+fn json_object_field_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let key = text_arg(args, 1)?;
+    Ok(match json_field(&value, key) {
+        Some(found) => extracted_text(found),
+        None => Datum::Null,
+    })
+}
+
+/// `json_array_element(json, integer)`.
+fn json_array_element(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let index = int_arg(args, 1)?;
+    Ok(match json_element(&value, index) {
+        Some(found) => json_datum(found.clone()),
+        None => Datum::Null,
+    })
+}
+
+/// `json_array_element_text(json, integer)`.
+fn json_array_element_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let index = int_arg(args, 1)?;
+    Ok(match json_element(&value, index) {
+        Some(found) => extracted_text(found),
+        None => Datum::Null,
+    })
+}
+
 /// `jsonb -> text`.
 fn arrow_text(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = jsonb_arg(args, 0)?;
@@ -779,6 +1102,89 @@ fn delete_path(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(jsonb_datum(value.delete_path(&path_refs(&path))))
 }
 
+/// `jsonb_delete(jsonb, text[])`: removes every matching key from an object,
+/// or every matching string element from an array.
+fn delete_keys(args: &[Datum]) -> Result<Datum, FuncError> {
+    let mut value = jsonb_arg(args, 0)?;
+    let keys = text_array_arg(args, 1)?;
+    if matches!(value.as_value(), JsonValue::Array(_)) {
+        if let JsonValue::Array(items) = value.clone().into_value() {
+            let kept = items
+                .into_iter()
+                .filter(|item| match item {
+                    JsonValue::String(text) => !keys.iter().any(|key| key == text),
+                    _ => true,
+                })
+                .collect();
+            return rebuild_jsonb(JsonValue::Array(kept));
+        }
+    }
+    for key in &keys {
+        value = value.delete_key(key);
+    }
+    Ok(jsonb_datum(value))
+}
+
+/// Compares two jsonb arguments with PostgreSQL's jsonb ordering.
+fn jsonb_ordering(args: &[Datum]) -> Result<Ordering, FuncError> {
+    let left = jsonb_arg(args, 0)?;
+    let right = jsonb_arg(args, 1)?;
+    Ok(left.cmp(&right))
+}
+
+/// `jsonb_eq(jsonb, jsonb)`.
+fn jsonb_eq(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? == Ordering::Equal))
+}
+
+/// `jsonb_ne(jsonb, jsonb)`.
+fn jsonb_ne(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? != Ordering::Equal))
+}
+
+/// `jsonb_lt(jsonb, jsonb)`.
+fn jsonb_lt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? == Ordering::Less))
+}
+
+/// `jsonb_le(jsonb, jsonb)`.
+fn jsonb_le(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? != Ordering::Greater))
+}
+
+/// `jsonb_gt(jsonb, jsonb)`.
+fn jsonb_gt(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? == Ordering::Greater))
+}
+
+/// `jsonb_ge(jsonb, jsonb)`.
+fn jsonb_ge(args: &[Datum]) -> Result<Datum, FuncError> {
+    Ok(Datum::Bool(jsonb_ordering(args)? != Ordering::Less))
+}
+
+/// `jsonb_cmp(jsonb, jsonb)`.
+fn jsonb_cmp(args: &[Datum]) -> Result<Datum, FuncError> {
+    let result = match jsonb_ordering(args)? {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    Ok(Datum::Int4(result))
+}
+
+/// `jsonb_hash(jsonb)`: a deterministic 32-bit hash of the canonical jsonb
+/// text.
+fn jsonb_hash(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.to_string().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded = ((hash >> 32) as u32) ^ (hash as u32);
+    Ok(Datum::Int4(folded as i32))
+}
+
 /// `jsonb_typeof(jsonb)`.
 fn typeof_jsonb(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = jsonb_arg(args, 0)?;
@@ -852,6 +1258,118 @@ fn array_elements(args: &[Datum]) -> Result<Datum, FuncError> {
             })
             .collect::<Result<Vec<_>, _>>()?,
     ))
+}
+
+/// `json_each(json)`, flattened into a `json[]` of `[key, value]` pairs.
+fn json_each(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let kind = json_value_kind(&value);
+    let JsonValue::Object(entries) = value else {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot deconstruct a {kind}"
+        )));
+    };
+    let rows = entries
+        .into_iter()
+        .map(|(key, item)| {
+            let pair = JsonValue::Array(vec![JsonValue::String(key), item]);
+            Datum::Json(pair.to_string())
+        })
+        .collect();
+    Ok(Datum::Array(rows))
+}
+
+/// `json_each_text(json)`, flattened into a `json[]` of `[key, text]` pairs.
+fn json_each_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let kind = json_value_kind(&value);
+    let JsonValue::Object(entries) = value else {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot deconstruct a {kind}"
+        )));
+    };
+    let rows = entries
+        .into_iter()
+        .map(|(key, item)| {
+            let text = match extracted_text(&item) {
+                Datum::Text(text) => JsonValue::String(text),
+                _ => JsonValue::Null,
+            };
+            let pair = JsonValue::Array(vec![JsonValue::String(key), text]);
+            Datum::Json(pair.to_string())
+        })
+        .collect();
+    Ok(Datum::Array(rows))
+}
+
+/// `jsonb_each_text(jsonb)`, flattened into a `jsonb[]` of `[key, text]`
+/// pairs.
+fn jsonb_each_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    if value.type_of() != "object" {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot deconstruct a {}",
+            json_kind(&value)
+        )));
+    }
+    let mut rows = Vec::new();
+    for (key, _) in value.each() {
+        let text = match value.get_text(key) {
+            Some(text) => JsonValue::String(text),
+            None => JsonValue::Null,
+        };
+        let pair = JsonValue::Array(vec![JsonValue::String(key.to_owned()), text]);
+        let pair = Jsonb::from_value(pair).map_err(|_| invalid_json(key))?;
+        rows.push(Datum::Jsonb(pair.to_string()));
+    }
+    Ok(Datum::Array(rows))
+}
+
+/// `json_array_elements(json)`, flattened into a `json[]`.
+fn json_array_elements(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let kind = json_value_kind(&value);
+    let JsonValue::Array(items) = value else {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot extract elements from a {kind}"
+        )));
+    };
+    Ok(Datum::Array(items.into_iter().map(json_datum).collect()))
+}
+
+/// `json_array_elements_text(json)`, flattened into a `text[]`.
+fn json_array_elements_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = json_arg(args, 0)?;
+    let kind = json_value_kind(&value);
+    let JsonValue::Array(items) = value else {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot extract elements from a {kind}"
+        )));
+    };
+    Ok(Datum::Array(
+        items.iter().map(extracted_text).collect::<Vec<_>>(),
+    ))
+}
+
+/// `jsonb_array_elements_text(jsonb)`, flattened into a `text[]`.
+fn jsonb_array_elements_text(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = jsonb_arg(args, 0)?;
+    if value.type_of() != "array" {
+        return Err(FuncError::InvalidArgument(format!(
+            "cannot extract elements from a {}",
+            json_kind(&value)
+        )));
+    }
+    let mut rows = Vec::new();
+    for (index, _) in value.array_elements().into_iter().enumerate() {
+        let index = i64::try_from(index).map_err(|_| FuncError::Overflow)?;
+        rows.push(
+            value
+                .get_index_text(index)
+                .map_or(Datum::Null, Datum::Text),
+        );
+    }
+    Ok(Datum::Array(rows))
 }
 
 /// `jsonb_strip_nulls(jsonb)`.
@@ -1137,6 +1655,24 @@ fn to_json(args: &[Datum]) -> Result<Datum, FuncError> {
     let value = args.first().unwrap_or(&Datum::Null);
     let json = datum_to_jsonb(value).map_err(|_| invalid_json(&value.to_string()))?;
     Ok(Datum::Json(json.as_value().to_string()))
+}
+
+/// `array_to_json(anyarray)`.
+fn array_to_json(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(
+                    datum_to_jsonb(item)
+                        .map_err(|_| invalid_json(&item.to_string()))?
+                        .into_value(),
+                );
+            }
+            Ok(json_datum(JsonValue::Array(values)))
+        }
+        other => Err(wrong_type("anyarray", other)),
+    }
 }
 
 /// `json_typeof(json)`.
