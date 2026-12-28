@@ -1,0 +1,86 @@
+//! Session context for session-dependent built-in functions.
+//!
+//! The function registry has no access to the server's session state, so the
+//! embedding server installs a snapshot through [`set_session_context`] while
+//! it evaluates a statement. Functions such as `current_user`,
+//! `current_database`, `current_schema`, `pg_backend_pid` and
+//! `current_setting` read the snapshot when one is installed and otherwise
+//! fall back to their static placeholders.
+//!
+//! The snapshot is thread-local because the server's engine thread processes
+//! one request at a time, while every session thread has its own state and
+//! evaluates constant `SELECT` statements directly.
+
+use std::cell::RefCell;
+
+/// Session values visible to built-in functions during one statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionContext {
+    /// Authenticated user name.
+    pub user: String,
+    /// Current database name.
+    pub database: String,
+    /// First schema on the search path.
+    pub current_schema: String,
+    /// Backend process id advertised in `BackendKeyData`.
+    pub backend_pid: i32,
+    /// Run-time parameters as `(name, value)` pairs.
+    pub settings: Vec<(String, String)>,
+}
+
+impl SessionContext {
+    /// Looks up a run-time parameter by name.
+    ///
+    /// Matching is case-insensitive, accepts spaces as `_` separators, and
+    /// recognizes PostgreSQL's multi-word aliases such as `time zone`.
+    #[must_use]
+    pub fn setting(&self, name: &str) -> Option<&str> {
+        let normalized = name.trim().to_ascii_lowercase().replace(' ', "_");
+        let canonical = match normalized.as_str() {
+            "time_zone" => "timezone",
+            "date_style" => "datestyle",
+            "client_encoding" => "client_encoding",
+            "server_encoding" => "server_encoding",
+            "standard_conforming_strings" => "standard_conforming_strings",
+            "search_path" => "search_path",
+            "application_name" => "application_name",
+            "integer_datetimes" => "integer_datetimes",
+            "interval_style" => "intervalstyle",
+            "transaction_isolation" => "transaction_isolation",
+            "tx_isolation" => "transaction_isolation",
+            "default_transaction_isolation" => "default_transaction_isolation",
+            "session_authorization" => "session_authorization",
+            "unix_socket_directories" => "unix_socket_directories",
+            "data_directory" => "data_directory",
+            "listen_addresses" => "listen_addresses",
+            other => other,
+        };
+        self.settings
+            .iter()
+            .find(|(key, _)| key == canonical)
+            .map(|(_, value)| value.as_str())
+            .or_else(|| {
+                self.settings
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(&normalized))
+                    .map(|(_, value)| value.as_str())
+            })
+    }
+}
+
+thread_local! {
+    /// Per-thread session snapshot used by the built-in session functions.
+    static SESSION_CONTEXT: RefCell<Option<SessionContext>> = const { RefCell::new(None) };
+}
+
+/// Installs the session context for the current thread.
+///
+/// Passing `None` clears the context and restores the static fallbacks.
+pub fn set_session_context(context: Option<SessionContext>) {
+    SESSION_CONTEXT.with(|slot| *slot.borrow_mut() = context);
+}
+
+/// Returns the session context installed on the current thread.
+pub(crate) fn session_context() -> Option<SessionContext> {
+    SESSION_CONTEXT.with(|slot| slot.borrow().clone())
+}

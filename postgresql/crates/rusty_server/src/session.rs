@@ -39,6 +39,7 @@ use rusty_pgwire::{
     negotiate_protocol_version, no_data, parameter_description, parameter_status, parse_complete,
     portal_suspended, read_frontend_message, read_startup, ready_for_query, row_description,
 };
+use rusty_funcs::SessionContext;
 use rusty_sql::ast::Statement;
 use rusty_sql::{ParseError, parse_sql};
 use rusty_txn::{IsolationLevel, LockOwner, SharedTransactions};
@@ -2038,13 +2039,21 @@ impl Session {
         batch_size: usize,
         access_method: &str,
     ) -> Result<QueryResult, DbError> {
+        let session = self.engine_session_context();
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 let error = DbError::new("57014", "canceling statement due to user request");
                 self.abort_after_lock_failure(engine);
                 return Err(error);
             }
-            match engine.execute(&mut self.txn, statement, params, batch_size, access_method) {
+            match engine.execute(
+                &mut self.txn,
+                statement,
+                params,
+                batch_size,
+                access_method,
+                &session,
+            ) {
                 Ok(result) => return Ok(result),
                 Err(error) => {
                     let Some(wait) = error.wait.clone() else {
@@ -2056,6 +2065,23 @@ impl Session {
                     }
                 }
             }
+        }
+    }
+
+    /// Builds the session snapshot handed to the engine for one statement.
+    fn engine_session_context(&self) -> SessionContext {
+        let search_path = self.state.gucs.get("search_path").unwrap_or("");
+        SessionContext {
+            user: self.state.user.clone(),
+            database: self.state.database.clone(),
+            current_schema: first_search_path_schema(search_path),
+            backend_pid: self.state.backend_pid,
+            settings: self
+                .state
+                .gucs
+                .settings()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
         }
     }
 
@@ -2386,6 +2412,28 @@ impl Session {
             self.state.backend_pid, display
         );
     }
+}
+
+/// Returns the first concrete schema on a `search_path` value.
+///
+/// The `$user` placeholder and empty entries are skipped, and an empty path
+/// defaults to `public`.
+fn first_search_path_schema(search_path: &str) -> String {
+    for raw in search_path.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        } else {
+            trimmed.to_owned()
+        };
+        if !unquoted.is_empty() && unquoted != "$user" {
+            return unquoted;
+        }
+    }
+    "public".to_owned()
 }
 
 fn resolve_bind_param_oid(
