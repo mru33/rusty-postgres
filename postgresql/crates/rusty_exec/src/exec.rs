@@ -270,6 +270,11 @@ impl Executor {
         self.sinks.insert(oid.value(), Rc::new(RefCell::new(sink)));
     }
 
+    /// Registers an already shared modification target for a relation OID.
+    pub fn register_shared_sink(&mut self, oid: Oid, sink: Rc<RefCell<dyn TableSink>>) {
+        self.sinks.insert(oid.value(), sink);
+    }
+
     /// Registers an index provider for an index OID.
     pub fn register_index(&mut self, oid: Oid, index: impl IndexProvider + 'static) {
         self.indexes

@@ -66,7 +66,10 @@ use rusty_mvcc::{Clog, CommandId, HeapTupleHeader, Snapshot, TransactionId, Tran
 use rusty_planner::plan::{Plan, PlanColumn, Project};
 use rusty_planner::query::TargetEntry;
 use rusty_planner::{IndexRegistry, Planner, PlannerError, analyze, explain};
-use rusty_plpgsql::{PlpgsqlFunction, Spi, SpiError, SpiPlan, SpiResult};
+use rusty_plpgsql::{
+    PlpgsqlFunction, Spi, SpiError, SpiPlan, SpiResult, TriggerContext, TriggerLevel, TriggerOp,
+    TriggerResult, TriggerWhen,
+};
 use rusty_sql::ast::{
     AlterDatabaseAction, AlterDatabaseStmt, AlterPolicyStmt, AlterPublicationAction,
     AlterPublicationStmt, AlterRoleAction, AlterRoleStmt, AlterSchemaAction, AlterSchemaStmt,
@@ -544,6 +547,8 @@ struct EngineInner {
     /// Operator names accepted by `CREATE OPERATOR`, kept in memory because
     /// there is no operator catalog.
     operators: BTreeSet<String>,
+    /// Current trigger recursion depth.
+    trigger_depth: usize,
     _wal: Option<WalWriter>,
     _buffers: BufferPool,
 }
@@ -805,6 +810,7 @@ impl Engine {
             transforms: BTreeSet::new(),
             event_triggers: BTreeSet::new(),
             operators: BTreeSet::new(),
+            trigger_depth: 0,
             _wal: wal,
             _buffers: buffers,
         };
@@ -2627,6 +2633,102 @@ struct HeapSink {
     method: AccessMethod,
 }
 
+/// One row modification produced by a DML plan, captured before triggers run.
+#[derive(Clone, Debug)]
+enum CapturedOp {
+    Insert {
+        row: Vec<Datum>,
+    },
+    Update {
+        tid: Option<u64>,
+        old: Vec<Datum>,
+        new: Vec<Datum>,
+    },
+    Delete {
+        tid: Option<u64>,
+        old: Vec<Datum>,
+    },
+}
+
+/// A row modification to apply after BEFORE triggers have approved it.
+enum AppliedRow {
+    Insert(Vec<Datum>),
+    Update {
+        tid: Option<u64>,
+        old: Vec<Datum>,
+        new: Vec<Datum>,
+    },
+    Delete { tid: Option<u64>, old: Vec<Datum> },
+}
+
+/// Maximum nesting depth of trigger invocations.
+const MAX_TRIGGER_DEPTH: usize = 64;
+
+/// Row modifications captured from a DML plan.
+#[derive(Default)]
+struct CaptureLog {
+    ops: Vec<CapturedOp>,
+}
+
+/// A [`TableSink`] that records modifications instead of applying them.
+struct CaptureSink {
+    schema: Vec<PlanColumn>,
+    log: Rc<RefCell<CaptureLog>>,
+}
+
+impl TableSink for CaptureSink {
+    fn schema(&self) -> Vec<PlanColumn> {
+        self.schema.clone()
+    }
+
+    fn insert(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<Vec<Datum>>, ExecError> {
+        let mut log = self.log.borrow_mut();
+        for row in rows {
+            log.ops.push(CapturedOp::Insert { row: row.clone() });
+        }
+        Ok(rows.to_vec())
+    }
+
+    fn update(&mut self, old: &[Datum], new: Vec<Datum>) -> Result<Vec<Datum>, ExecError> {
+        self.log.borrow_mut().ops.push(CapturedOp::Update {
+            tid: None,
+            old: old.to_vec(),
+            new: new.clone(),
+        });
+        Ok(new)
+    }
+
+    fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        self.log.borrow_mut().ops.push(CapturedOp::Delete {
+            tid: None,
+            old: row.to_vec(),
+        });
+        Ok(row.to_vec())
+    }
+
+    fn update_at(
+        &mut self,
+        tid: ExecTid,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<Vec<Datum>, ExecError> {
+        self.log.borrow_mut().ops.push(CapturedOp::Update {
+            tid: Some(tid.raw()),
+            old: old.to_vec(),
+            new: new.clone(),
+        });
+        Ok(new)
+    }
+
+    fn delete_at(&mut self, tid: ExecTid, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
+        self.log.borrow_mut().ops.push(CapturedOp::Delete {
+            tid: Some(tid.raw()),
+            old: row.to_vec(),
+        });
+        Ok(row.to_vec())
+    }
+}
+
 /// A [`IndexProvider`] backed by a server index.
 struct ServerIndexProvider {
     store: Rc<RefCell<HeapStore>>,
@@ -3349,7 +3451,19 @@ impl EngineInner {
             Statement::AlterCollation(_) => Ok(QueryResult::command("ALTER COLLATION")),
             Statement::Select(_) => self.select(statement, params, snapshot, xid, batch_size, session_id),
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
-                self.modify(statement, params, snapshot, xid, command_id, batch_size, session_id)
+                self.modify(
+                    statement,
+                    params,
+                    snapshot,
+                    xid,
+                    command_id,
+                    batch_size,
+                    session_id,
+                    access_method,
+                    user,
+                    database,
+                    command_counter,
+                )
             }
             Statement::Explain(explain) => self.explain(
                 explain,
@@ -3359,6 +3473,10 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
+                user,
+                database,
+                command_counter,
             ),
             Statement::CreatePublication(create) => {
                 self.create_publication(create, snapshot, xid, command_id, &user)
@@ -3580,6 +3698,10 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         let InsertSource::Values(rows) = &insert.source else {
             return Err(DbError::feature_not_supported(
@@ -3654,6 +3776,10 @@ impl EngineInner {
                 command_id,
                 batch_size,
                 session_id,
+                access_method,
+                user,
+                database,
+                command_counter,
             )?;
             inserted += result
                 .tag
@@ -15682,6 +15808,7 @@ impl EngineInner {
         Ok(QueryResult::new(fields, values, tag))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn explain(
         &mut self,
         explain_stmt: &rusty_sql::ast::ExplainStmt,
@@ -15691,6 +15818,10 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         let options = explain_options(explain_stmt)?;
         let plan_start = std::time::Instant::now();
@@ -15726,6 +15857,10 @@ impl EngineInner {
                         command_id,
                         batch_size,
                         session_id,
+                        access_method,
+                        user,
+                        database,
+                        command_counter,
                     )?;
                     actual_rows = Some(parse_command_rows(&result.tag));
                 }
@@ -15772,6 +15907,7 @@ impl EngineInner {
 
     // -- INSERT / UPDATE / DELETE -------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn modify(
         &mut self,
         statement: &Statement,
@@ -15781,6 +15917,10 @@ impl EngineInner {
         command_id: CommandId,
         batch_size: usize,
         session_id: i32,
+        access_method: &str,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
         self.check_identity_insert(statement)?;
@@ -15798,7 +15938,17 @@ impl EngineInner {
         {
             let relation = relation.clone();
             return self.insert_partitioned(
-                insert, &relation, snapshot, xid, command_id, batch_size, session_id,
+                insert,
+                &relation,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+                access_method,
+                user,
+                database,
+                command_counter,
             );
         }
         let plan = self.plan(&statement, session_id)?;
@@ -15822,6 +15972,27 @@ impl EngineInner {
                 format!("permission denied for table {}", relation.name),
             ));
         }
+        let trigger_event = match &plan {
+            Plan::Insert(_) => Some("INSERT"),
+            Plan::Update(_) => Some("UPDATE"),
+            Plan::Delete(_) => Some("DELETE"),
+            _ => None,
+        };
+        if trigger_event.is_some_and(|event| self.has_row_triggers(relation_oid.value(), event)) {
+            return self.modify_with_row_triggers(
+                &plan,
+                params,
+                snapshot,
+                xid,
+                command_id,
+                batch_size,
+                session_id,
+                access_method,
+                user,
+                database,
+                command_counter,
+            );
+        }
         let (batches, counts) = self.execute_plan(
             &plan,
             params,
@@ -15844,6 +16015,453 @@ impl EngineInner {
             batch_rows(&batches),
             tag,
         ))
+    }
+
+    /// Returns whether a relation has a row-level trigger for `event`.
+    fn has_row_triggers(&self, relation_oid: u32, event: &str) -> bool {
+        self.ddl.triggers.values().any(|trigger| {
+            trigger.relation == relation_oid
+                && trigger.for_each_row
+                && trigger_matches_event(&trigger.events, event)
+                && (trigger.timing.eq_ignore_ascii_case("BEFORE")
+                    || trigger.timing.eq_ignore_ascii_case("AFTER"))
+        })
+    }
+
+    /// Returns the row triggers of `relation_oid` firing at `timing` for
+    /// `event`, ordered by trigger name.
+    fn matching_row_triggers(
+        &self,
+        relation_oid: u32,
+        timing: &str,
+        event: &str,
+    ) -> Vec<TriggerMeta> {
+        let mut triggers: Vec<TriggerMeta> = self
+            .ddl
+            .triggers
+            .values()
+            .filter(|trigger| {
+                trigger.relation == relation_oid
+                    && trigger.for_each_row
+                    && trigger.timing.eq_ignore_ascii_case(timing)
+                    && trigger_matches_event(&trigger.events, event)
+            })
+            .cloned()
+            .collect();
+        triggers.sort_by(|left, right| left.name.cmp(&right.name));
+        triggers
+    }
+
+    /// Executes one DML statement when row-level triggers are attached to its
+    /// target relation.
+    #[allow(clippy::too_many_arguments)]
+    fn modify_with_row_triggers(
+        &mut self,
+        plan: &Plan,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        session_id: i32,
+        access_method: &str,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<QueryResult, DbError> {
+        let (relation_oid, returning, event, op) = match plan {
+            Plan::Insert(node) => (node.relation_oid, &node.returning, "INSERT", TriggerOp::Insert),
+            Plan::Update(node) => (node.relation_oid, &node.returning, "UPDATE", TriggerOp::Update),
+            Plan::Delete(node) => (node.relation_oid, &node.returning, "DELETE", TriggerOp::Delete),
+            _ => {
+                return Err(DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    "modification did not produce a data-modifying plan",
+                ));
+            }
+        };
+        let capture = Rc::new(RefCell::new(CaptureLog::default()));
+        self.execute_plan_impl(
+            plan,
+            params,
+            snapshot,
+            xid,
+            command_id,
+            batch_size,
+            Some(relation_oid),
+            session_id,
+            Some(Rc::clone(&capture)),
+        )?;
+        let captured = std::mem::take(&mut capture.borrow_mut().ops);
+        let relation = self
+            .catalog
+            .relation_by_oid(relation_oid)
+            .map_err(catalog_error)?
+            .clone();
+        let names: Vec<String> = relation
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        let table_schema = self
+            .catalog
+            .namespace_by_oid(relation.namespace)
+            .map(|namespace| namespace.name.clone())
+            .unwrap_or_else(|_| "public".to_owned());
+        let before_triggers = self.matching_row_triggers(relation_oid.value(), "BEFORE", event);
+        let after_triggers = self.matching_row_triggers(relation_oid.value(), "AFTER", event);
+        let mut actions = Vec::new();
+        for operation in captured {
+            match operation {
+                CapturedOp::Insert { row } => {
+                    let Some(new_row) = self.fire_row_triggers(
+                        &relation,
+                        &names,
+                        &table_schema,
+                        &before_triggers,
+                        TriggerWhen::Before,
+                        op,
+                        None,
+                        Some(&row),
+                        xid,
+                        batch_size,
+                        access_method,
+                        session_id,
+                        user,
+                        database,
+                        command_counter,
+                    )?
+                    else {
+                        continue;
+                    };
+                    actions.push(AppliedRow::Insert(new_row));
+                }
+                CapturedOp::Update { tid, old, new } => {
+                    let Some(new_row) = self.fire_row_triggers(
+                        &relation,
+                        &names,
+                        &table_schema,
+                        &before_triggers,
+                        TriggerWhen::Before,
+                        op,
+                        Some(&old),
+                        Some(&new),
+                        xid,
+                        batch_size,
+                        access_method,
+                        session_id,
+                        user,
+                        database,
+                        command_counter,
+                    )?
+                    else {
+                        continue;
+                    };
+                    actions.push(AppliedRow::Update {
+                        tid,
+                        old,
+                        new: new_row,
+                    });
+                }
+                CapturedOp::Delete { tid, old } => {
+                    let outcome = self.fire_row_triggers(
+                        &relation,
+                        &names,
+                        &table_schema,
+                        &before_triggers,
+                        TriggerWhen::Before,
+                        op,
+                        Some(&old),
+                        None,
+                        xid,
+                        batch_size,
+                        access_method,
+                        session_id,
+                        user,
+                        database,
+                        command_counter,
+                    )?;
+                    if outcome.is_none() {
+                        continue;
+                    }
+                    actions.push(AppliedRow::Delete { tid, old });
+                }
+            }
+        }
+        let (stored_rows, counts) = self.apply_trigger_actions(
+            relation_oid,
+            &actions,
+            snapshot,
+            xid,
+            command_id,
+            session_id,
+        )?;
+        if !after_triggers.is_empty() {
+            for (action, stored) in actions.iter().zip(stored_rows.iter()) {
+                let (old, new) = match action {
+                    AppliedRow::Insert(_) => (None, Some(stored.as_slice())),
+                    AppliedRow::Update { old, .. } => {
+                        (Some(old.as_slice()), Some(stored.as_slice()))
+                    }
+                    AppliedRow::Delete { old, .. } => (Some(old.as_slice()), None),
+                };
+                self.fire_row_triggers(
+                    &relation,
+                    &names,
+                    &table_schema,
+                    &after_triggers,
+                    TriggerWhen::After,
+                    op,
+                    old,
+                    new,
+                    xid,
+                    batch_size,
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?;
+            }
+        }
+        let mut rows = Vec::new();
+        if !returning.is_empty() {
+            for (action, stored) in actions.iter().zip(stored_rows.iter()) {
+                let values = match action {
+                    AppliedRow::Delete { old, .. } => old,
+                    _ => stored,
+                };
+                let mut out = Vec::with_capacity(returning.len());
+                for entry in returning {
+                    if let rusty_planner::query::Expr::Var(var) = &entry.expr {
+                        let value = names
+                            .iter()
+                            .position(|name| *name == var.name)
+                            .and_then(|index| values.get(index).cloned())
+                            .unwrap_or(Datum::Null);
+                        out.push(value);
+                    } else {
+                        let expression = rusty_planner::explain::render_expr(&entry.expr);
+                        out.push(eval_row_expr(&expression, &names, values)?);
+                    }
+                }
+                rows.push(out);
+            }
+        }
+        let tag = match plan {
+            Plan::Insert(_) => format!("INSERT 0 {}", counts.inserted),
+            Plan::Update(_) => format!("UPDATE {}", counts.updated),
+            Plan::Delete(_) => format!("DELETE {}", counts.deleted),
+            _ => String::new(),
+        };
+        Ok(QueryResult::new(returning_fields(returning), rows, tag))
+    }
+
+    /// Runs all triggers of one row-level timing against one row.
+    ///
+    /// Returns the possibly modified `NEW` row, or `None` when a BEFORE
+    /// trigger returned `NULL` and the row must be skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn fire_row_triggers(
+        &mut self,
+        relation: &Relation,
+        names: &[String],
+        table_schema: &str,
+        triggers: &[TriggerMeta],
+        when: TriggerWhen,
+        op: TriggerOp,
+        old: Option<&[Datum]>,
+        new: Option<&[Datum]>,
+        xid: TransactionId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<Option<Vec<Datum>>, DbError> {
+        if triggers.is_empty() {
+            return Ok(new.map(<[Datum]>::to_vec));
+        }
+        if self.trigger_depth >= MAX_TRIGGER_DEPTH {
+            return Err(DbError::new("54001", "too many trigger levels"));
+        }
+        self.trigger_depth += 1;
+        let column_types: Vec<u32> = relation
+            .visible_attributes()
+            .map(|attribute| attribute.type_oid.value())
+            .collect();
+        let mut current_new = new.map(<[Datum]>::to_vec);
+        let result = (|| -> Result<Option<Vec<Datum>>, DbError> {
+            for trigger in triggers {
+                let Some(meta) = self.ddl.functions.get(&trigger.function_oid).cloned() else {
+                    return Err(DbError::new(
+                        "42883",
+                        format!("function for trigger \"{}\" does not exist", trigger.name),
+                    ));
+                };
+                let mut context = TriggerContext::new(
+                    trigger.name.clone(),
+                    when,
+                    TriggerLevel::Row,
+                    op,
+                    relation.oid.value(),
+                    relation.name.clone(),
+                    table_schema.to_owned(),
+                );
+                if !trigger.args.is_empty() {
+                    context = context.with_argv(trigger.args.clone());
+                }
+                if let Some(values) = old {
+                    context = context.with_old(trigger_row_fields(names, values));
+                }
+                if let Some(values) = current_new.as_deref() {
+                    context = context.with_new(trigger_row_fields(names, values));
+                }
+                let outcome = self.invoke_trigger(
+                    &meta,
+                    &context,
+                    xid,
+                    batch_size,
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?;
+                if when == TriggerWhen::Before {
+                    match outcome.row {
+                        None => return Ok(None),
+                        Some(fields) => {
+                            let fallback = current_new.as_deref().unwrap_or(&[]);
+                            let mut updated = apply_trigger_fields(names, &fields, fallback);
+                            for (value, column_type) in updated.iter_mut().zip(column_types.iter()) {
+                                if !value.is_null()
+                                    && *column_type != oid::OID_INVALID
+                                    && value.type_oid() != *column_type
+                                {
+                                    *value = cast(value, *column_type)
+                                        .map_err(|error| exec_error(ExecError::Function(error)))?;
+                                }
+                            }
+                            current_new = Some(updated);
+                        }
+                    }
+                }
+            }
+            Ok(current_new)
+        })();
+        self.trigger_depth -= 1;
+        result
+    }
+
+    /// Compiles and invokes one trigger function.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_trigger(
+        &mut self,
+        meta: &FunctionMeta,
+        context: &TriggerContext,
+        xid: TransactionId,
+        batch_size: usize,
+        access_method: &str,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
+    ) -> Result<TriggerResult, DbError> {
+        let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
+        if !meta.language.eq_ignore_ascii_case("plpgsql") {
+            return Err(DbError::feature_not_supported(&format!(
+                "trigger functions in language \"{}\"",
+                meta.language
+            )));
+        }
+        let mut function = PlpgsqlFunction::compile_trigger(body).map_err(plpgsql_to_db)?;
+        let mut spi = EngineSpi {
+            inner: self,
+            xid,
+            command_counter,
+            batch_size: batch_size.max(1),
+            access_method: access_method.to_owned(),
+            session_id,
+            user: user.to_owned(),
+            database: database.to_owned(),
+        };
+        function
+            .call_trigger(context, &mut spi)
+            .map_err(plpgsql_to_db)
+    }
+
+    /// Applies the row modifications selected after BEFORE triggers and
+    /// returns the stored rows in the same order.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_trigger_actions(
+        &mut self,
+        relation_oid: Oid,
+        actions: &[AppliedRow],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        backend_pid: i32,
+    ) -> Result<(Vec<Vec<Datum>>, Counts), DbError> {
+        if actions.is_empty() {
+            return Ok((Vec::new(), Counts::default()));
+        }
+        let method = self.relation_method(relation_oid)?;
+        let mut heap =
+            self.take_heap_store(snapshot, xid, command_id, Some(relation_oid), backend_pid);
+        let mut stored_rows = Vec::with_capacity(actions.len());
+        let mut failure: Option<DbError> = None;
+        for action in actions {
+            if failure.is_some() {
+                break;
+            }
+            match action {
+                AppliedRow::Insert(row) => {
+                    match heap.apply_insert_row(relation_oid, method, row) {
+                        Ok(stored) => {
+                            heap.inserted += 1;
+                            stored_rows.push(stored);
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                AppliedRow::Update { tid, old, new } => {
+                    match heap.apply_update_at(relation_oid, method, *tid, old, new.clone()) {
+                        Ok(stored) => {
+                            heap.updated += 1;
+                            stored_rows.push(stored);
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                AppliedRow::Delete { tid, old } => {
+                    match heap.apply_delete_at(relation_oid, method, *tid, old) {
+                        Ok(()) => {
+                            heap.deleted += 1;
+                            stored_rows.push(old.clone());
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+            }
+        }
+        let counts = Counts {
+            inserted: heap.inserted,
+            updated: heap.updated,
+            deleted: heap.deleted,
+        };
+        self.relations = heap.relations;
+        self.indexes = heap.indexes;
+        self.clog = heap.clog;
+        for oid in heap.dirty {
+            if let Some(TableStorage::Columnar(table)) = self.relations.get_mut(&oid) {
+                table.flush().map_err(columnar_error)?;
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok((stored_rows, counts))
     }
 
     fn information_schema_rows(&self) -> BTreeMap<u32, Vec<Vec<Datum>>> {
@@ -15984,6 +16602,20 @@ impl EngineInner {
         sink_oid: Option<Oid>,
         backend_pid: i32,
     ) -> Result<(Vec<Batch>, Counts), DbError> {
+        self.execute_plan_impl(
+            plan, params, snapshot, xid, command_id, batch_size, sink_oid, backend_pid, None,
+        )
+    }
+
+    /// Moves the engine's live storage into a [`HeapStore`] for executor use.
+    fn take_heap_store(
+        &mut self,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        sink_oid: Option<Oid>,
+        backend_pid: i32,
+    ) -> HeapStore {
         let sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>> = self
             .ddl
             .sequences
@@ -16008,7 +16640,7 @@ impl EngineInner {
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
-        let store = Rc::new(RefCell::new(HeapStore {
+        HeapStore {
             data_dir: self.data_dir.clone(),
             stats: std::sync::Arc::clone(&self.stats),
             backend_pid,
@@ -16031,7 +16663,29 @@ impl EngineInner {
             inserted: 0,
             updated: 0,
             deleted: 0,
-        }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_plan_impl(
+        &mut self,
+        plan: &Plan,
+        params: &[rusty_types::Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        batch_size: usize,
+        sink_oid: Option<Oid>,
+        backend_pid: i32,
+        capture: Option<Rc<RefCell<CaptureLog>>>,
+    ) -> Result<(Vec<Batch>, Counts), DbError> {
+        let store = Rc::new(RefCell::new(self.take_heap_store(
+            snapshot,
+            xid,
+            command_id,
+            sink_oid,
+            backend_pid,
+        )));
         let plan = rewrite_index_only(plan.clone());
         let runtime = Arc::new(Mutex::new(SequenceRuntime {
             sequences: self.ddl.sequences.clone(),
@@ -16060,6 +16714,7 @@ impl EngineInner {
             batch_size,
             sink_oid,
             params,
+            capture,
         );
         rusty_funcs::set_sequence_provider(None);
         let (sequences, sessions, dirty) = {
@@ -16696,6 +17351,7 @@ fn run_executor(
     batch_size: usize,
     sink_oid: Option<Oid>,
     params: &[rusty_types::Datum],
+    capture: Option<Rc<RefCell<CaptureLog>>>,
 ) -> Result<Vec<Batch>, DbError> {
     let snapshot = store.borrow().snapshot.clone();
     let mut executor = Executor::with_config(
@@ -16723,14 +17379,20 @@ fn run_executor(
     }
     if let Some(sink_oid) = sink_oid {
         let schema = relation_schema(catalog, sink_oid)?;
-        executor.register_sink(
-            sink_oid,
-            HeapSink {
-                store: Rc::clone(&store),
-                schema,
-                method: relation_access_method(catalog, sink_oid)?,
-            },
-        );
+        if let Some(log) = capture {
+            let sink: Rc<RefCell<dyn TableSink>> =
+                Rc::new(RefCell::new(CaptureSink { schema, log }));
+            executor.register_shared_sink(sink_oid, sink);
+        } else {
+            executor.register_sink(
+                sink_oid,
+                HeapSink {
+                    store: Rc::clone(&store),
+                    schema,
+                    method: relation_access_method(catalog, sink_oid)?,
+                },
+            );
+        }
     }
     let index_oids: Vec<u32> = store.borrow().indexes.keys().copied().collect();
     for oid in index_oids {
@@ -17201,6 +17863,47 @@ fn escape_copy_csv(value: &str, delimiter: u8) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// Returns whether a trigger's event list includes `event`.
+fn trigger_matches_event(events: &str, event: &str) -> bool {
+    events
+        .split("OR")
+        .any(|candidate| candidate.trim().eq_ignore_ascii_case(event))
+}
+
+/// Builds trigger `NEW`/`OLD` fields from a relation row.
+fn trigger_row_fields(names: &[String], values: &[Datum]) -> Vec<(String, Datum)> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            (
+                name.clone(),
+                values.get(index).cloned().unwrap_or(Datum::Null),
+            )
+        })
+        .collect()
+}
+
+/// Maps the row returned by a BEFORE trigger back into relation column order.
+fn apply_trigger_fields(
+    names: &[String],
+    fields: &[(String, Datum)],
+    fallback: &[Datum],
+) -> Vec<Datum> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .or_else(|| fields.get(index))
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| fallback.get(index).cloned().unwrap_or(Datum::Null))
+        })
+        .collect()
 }
 
 fn returning_fields(
@@ -18274,6 +18977,8 @@ fn builtin_type_oid(words: &[String]) -> Option<u32> {
         "bit" => Some(oid::OID_BIT),
         "varbit" | "bit varying" => Some(oid::OID_VARBIT),
         "oid" => Some(oid::OID_OID),
+        "trigger" => Some(oid::OID_TRIGGER),
+        "event_trigger" => Some(oid::OID_EVENT_TRIGGER),
         _ => None,
     }
 }

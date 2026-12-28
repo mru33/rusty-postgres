@@ -64,6 +64,12 @@ pub const OID_REGCLASS: u32 = 2205;
 /// `void`.
 pub const OID_VOID: u32 = 2278;
 
+/// `trigger`.
+pub const OID_TRIGGER: u32 = 2279;
+
+/// `event_trigger`.
+pub const OID_EVENT_TRIGGER: u32 = 3838;
+
 /// `regtype`.
 pub const OID_REGTYPE: u32 = 2206;
 
