@@ -487,6 +487,7 @@ enum Request {
     },
     Describe {
         statement: Statement,
+        session: SessionContext,
         reply: SyncSender<Result<Option<Vec<rusty_pgwire::FieldDescription>>, DbError>>,
     },
     UsesUserFunction {
@@ -495,17 +496,20 @@ enum Request {
     },
     CopyColumns {
         statement: CopyStmt,
+        session: SessionContext,
         reply: SyncSender<Result<usize, DbError>>,
     },
     CopyFrom {
         context: TxnContext,
         statement: CopyStmt,
         data: Vec<u8>,
+        session: SessionContext,
         reply: SyncSender<(TxnContext, Result<u64, DbError>)>,
     },
     CopyTo {
         context: TxnContext,
         statement: CopyStmt,
+        session: SessionContext,
         reply: CopyToReply,
     },
     Execute {
@@ -528,6 +532,33 @@ enum Request {
     },
 }
 
+/// Action taken for a temporary table at the end of its transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnCommitAction {
+    /// Keep the table and its rows (the default).
+    PreserveRows,
+    /// Delete all rows of the table.
+    DeleteRows,
+    /// Drop the table.
+    Drop,
+}
+
+impl OnCommitAction {
+    /// Parses an AST `ON COMMIT` action.
+    fn parse(value: Option<&str>) -> Result<Self, DbError> {
+        match value.map(|action| action.trim().to_ascii_uppercase()) {
+            None => Ok(Self::PreserveRows),
+            Some(action) if action == "PRESERVE ROWS" => Ok(Self::PreserveRows),
+            Some(action) if action == "DELETE ROWS" => Ok(Self::DeleteRows),
+            Some(action) if action == "DROP" => Ok(Self::Drop),
+            Some(action) => Err(DbError::new(
+                "42601",
+                format!("unrecognized ON COMMIT action \"{action}\""),
+            )),
+        }
+    }
+}
+
 pub(crate) struct EngineInner {
     data_dir: PathBuf,
     stats: StatsHandle,
@@ -540,6 +571,14 @@ pub(crate) struct EngineInner {
     active: BTreeSet<u32>,
     temporary: BTreeMap<i32, BTreeSet<u32>>,
     temp_namespaces: BTreeMap<i32, String>,
+    /// Pending `ON COMMIT` action of each temporary table, keyed by relation OID.
+    temp_on_commit: BTreeMap<u32, OnCommitAction>,
+    /// Transaction that created each temporary table, so rolling it back removes
+    /// the table like PostgreSQL's transactional DDL.
+    temp_create_xids: BTreeMap<u32, u32>,
+    /// The search_path entries from the current session, without the implicit
+    /// `pg_temp` prefix, used to choose where new unqualified objects go.
+    session_search_path: Vec<String>,
     /// Per-session sequence values for `currval` and `lastval`.
     sequence_sessions: BTreeMap<i32, SequenceSessionState>,
     next_xid_path: PathBuf,
@@ -797,6 +836,7 @@ impl Engine {
         }
         let wal = WalWriter::create(data_dir.join("pg_wal"), WalConfig::default()).ok();
         let buffers = BufferPool::new(128);
+        let initial_search_path: Vec<String> = catalog.search_path().to_vec();
 
         let mut inner = EngineInner {
             data_dir,
@@ -810,6 +850,9 @@ impl Engine {
             active: BTreeSet::new(),
             temporary: BTreeMap::new(),
             temp_namespaces: BTreeMap::new(),
+            temp_on_commit: BTreeMap::new(),
+            temp_create_xids: BTreeMap::new(),
+            session_search_path: initial_search_path,
             sequence_sessions: BTreeMap::new(),
             next_xid_path,
             relations_path,
@@ -930,10 +973,15 @@ impl Engine {
     /// # Errors
     ///
     /// Returns a [`DbError`] when the relation or a named column does not exist.
-    pub(crate) fn copy_columns(&self, statement: &CopyStmt) -> Result<usize, DbError> {
+    pub(crate) fn copy_columns(
+        &self,
+        statement: &CopyStmt,
+        session: &SessionContext,
+    ) -> Result<usize, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::CopyColumns {
             statement: statement.clone(),
+            session: session.clone(),
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| engine_gone())?
@@ -950,12 +998,14 @@ impl Engine {
         context: &mut TxnContext,
         statement: &CopyStmt,
         data: &[u8],
+        session: &SessionContext,
     ) -> Result<u64, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::CopyFrom {
             context: context.clone(),
             statement: statement.clone(),
             data: data.to_vec(),
+            session: session.clone(),
             reply: reply_tx,
         })?;
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
@@ -973,11 +1023,13 @@ impl Engine {
         &self,
         context: &mut TxnContext,
         statement: &CopyStmt,
+        session: &SessionContext,
     ) -> Result<(Vec<u8>, u64), DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::CopyTo {
             context: context.clone(),
             statement: statement.clone(),
+            session: session.clone(),
             reply: reply_tx,
         })?;
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
@@ -1029,10 +1081,12 @@ impl Engine {
     pub(crate) fn describe(
         &self,
         statement: &Statement,
+        session: &SessionContext,
     ) -> Result<Option<Vec<rusty_pgwire::FieldDescription>>, DbError> {
         let (reply_tx, reply_rx) = sync_channel(0);
         self.send(Request::Describe {
             statement: statement.clone(),
+            session: session.clone(),
             reply: reply_tx,
         })?;
         reply_rx.recv().map_err(|_| engine_gone())?
@@ -1068,12 +1122,14 @@ impl Engine {
     }
 }
 
-/// Clears the thread-local session context installed for one engine request.
+/// Clears the thread-local session context and relation resolver installed for
+/// one engine request.
 struct SessionContextGuard;
 
 impl Drop for SessionContextGuard {
     fn drop(&mut self) {
         rusty_funcs::set_session_context(None);
+        rusty_funcs::set_relation_oid_resolver(None);
     }
 }
 
@@ -1128,9 +1184,17 @@ fn engine_loop(requests: Receiver<Request>) {
                 context.clear();
                 let _ = reply.send((context, result));
             }
-            Request::Describe { statement, reply } => {
-                let result = match inner.as_ref() {
-                    Some(inner) => describe_statement(inner, &statement),
+            Request::Describe {
+                statement,
+                session,
+                reply,
+            } => {
+                let result = match inner.as_mut() {
+                    Some(inner) => {
+                        inner.apply_session_catalog(&session);
+                        let _guard = SessionContextGuard;
+                        describe_statement(inner, &statement)
+                    }
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
@@ -1146,9 +1210,17 @@ fn engine_loop(requests: Receiver<Request>) {
                 };
                 let _ = reply.send(result);
             }
-            Request::CopyColumns { statement, reply } => {
-                let result = match inner.as_ref() {
-                    Some(inner) => inner.copy_columns(&statement),
+            Request::CopyColumns {
+                statement,
+                session,
+                reply,
+            } => {
+                let result = match inner.as_mut() {
+                    Some(inner) => {
+                        inner.apply_session_catalog(&session);
+                        let _guard = SessionContextGuard;
+                        inner.copy_columns(&statement)
+                    }
                     None => Err(engine_gone()),
                 };
                 let _ = reply.send(result);
@@ -1157,10 +1229,15 @@ fn engine_loop(requests: Receiver<Request>) {
                 context,
                 statement,
                 data,
+                session,
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
-                    Some(inner) => inner.copy_from_context(context, &statement, &data),
+                    Some(inner) => {
+                        inner.apply_session_catalog(&session);
+                        let _guard = SessionContextGuard;
+                        inner.copy_from_context(context, &statement, &data)
+                    }
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
@@ -1168,10 +1245,15 @@ fn engine_loop(requests: Receiver<Request>) {
             Request::CopyTo {
                 context,
                 statement,
+                session,
                 reply,
             } => {
                 let outcome = match inner.as_mut() {
-                    Some(inner) => inner.copy_to_context(context, &statement),
+                    Some(inner) => {
+                        inner.apply_session_catalog(&session);
+                        let _guard = SessionContextGuard;
+                        inner.copy_to_context(context, &statement)
+                    }
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
@@ -1187,6 +1269,7 @@ fn engine_loop(requests: Receiver<Request>) {
             } => {
                 let outcome = match inner.as_mut() {
                     Some(inner) => {
+                        inner.apply_session_catalog(&session);
                         rusty_funcs::set_session_context(Some(session.clone()));
                         let _guard = SessionContextGuard;
                         let mut context = context;
@@ -3564,6 +3647,11 @@ impl EngineInner {
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
         }
+        self.apply_on_commit_actions(context.backend_pid)?;
+        if let Some(xid) = context.xid {
+            self.temp_create_xids
+                .retain(|_, created| *created != xid.as_u32());
+        }
         Ok(())
     }
 
@@ -3585,7 +3673,146 @@ impl EngineInner {
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
         }
+        self.rollback_temporary_creations(context.xid)?;
         Ok(())
+    }
+
+    /// Applies pending `ON COMMIT` actions for a session's temporary tables.
+    fn apply_on_commit_actions(&mut self, session_id: i32) -> Result<(), DbError> {
+        let actions: Vec<(u32, OnCommitAction)> = self
+            .temporary
+            .get(&session_id)
+            .map(|oids| {
+                oids.iter()
+                    .filter_map(|oid| {
+                        self.temp_on_commit
+                            .get(oid)
+                            .copied()
+                            .map(|action| (*oid, action))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let needs_xid = actions
+            .iter()
+            .any(|(_, action)| *action == OnCommitAction::Drop);
+        let xid = if needs_xid {
+            Some(self.assign_xid()?)
+        } else {
+            None
+        };
+        let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
+        let mut ddl_changed = false;
+        for (raw_oid, action) in actions {
+            match action {
+                OnCommitAction::PreserveRows => {
+                    self.temp_on_commit.remove(&raw_oid);
+                }
+                OnCommitAction::DeleteRows => {
+                    if self.clear_relation_data(Oid::new(raw_oid), false)? {
+                        ddl_changed = true;
+                    }
+                }
+                OnCommitAction::Drop => {
+                    self.temp_on_commit.remove(&raw_oid);
+                    self.temp_create_xids.remove(&raw_oid);
+                    self.drop_relation_oid(
+                        Oid::new(raw_oid),
+                        &snapshot,
+                        xid.expect("assigned for DROP"),
+                        CommandId::MAX,
+                    )?;
+                    if let Some(oids) = self.temporary.get_mut(&session_id) {
+                        oids.remove(&raw_oid);
+                    }
+                }
+            }
+        }
+        if ddl_changed {
+            self.persist_ddl()?;
+        }
+        if let Some(xid) = xid {
+            self.clog
+                .set_status(xid, TransactionStatus::Committed)
+                .map_err(mvcc_error)?;
+            self.active.remove(&xid.as_u32());
+            self.clog.checkpoint().map_err(mvcc_error)?;
+            write_next_xid(&self.next_xid_path, self.next_xid)?;
+        }
+        Ok(())
+    }
+
+    /// Removes temporary tables created by an aborted transaction, matching
+    /// PostgreSQL's transactional creation of temporary tables.
+    fn rollback_temporary_creations(&mut self, xid: Option<TransactionId>) -> Result<(), DbError> {
+        let Some(xid) = xid else {
+            return Ok(());
+        };
+        let created: Vec<u32> = self
+            .temp_create_xids
+            .iter()
+            .filter(|(_, created)| **created == xid.as_u32())
+            .map(|(oid, _)| *oid)
+            .collect();
+        if created.is_empty() {
+            return Ok(());
+        }
+        let fresh_xid = self.assign_xid()?;
+        let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
+        for raw_oid in created {
+            self.temp_create_xids.remove(&raw_oid);
+            self.temp_on_commit.remove(&raw_oid);
+            self.drop_relation_oid(
+                Oid::new(raw_oid),
+                &snapshot,
+                fresh_xid,
+                CommandId::MAX,
+            )?;
+            for oids in self.temporary.values_mut() {
+                oids.remove(&raw_oid);
+            }
+        }
+        self.clog
+            .set_status(fresh_xid, TransactionStatus::Committed)
+            .map_err(mvcc_error)?;
+        self.active.remove(&fresh_xid.as_u32());
+        self.clog.checkpoint().map_err(mvcc_error)?;
+        write_next_xid(&self.next_xid_path, self.next_xid)?;
+        Ok(())
+    }
+
+    /// Applies a session's `search_path` GUC and temporary namespace to the
+    /// catalog, and installs the `regclass` relation resolver.
+    fn apply_session_catalog(&mut self, session: &SessionContext) {
+        let temp_namespace = self.temp_namespaces.get(&session.backend_pid).cloned();
+        let raw = session
+            .setting("search_path")
+            .unwrap_or("\"$user\", public");
+        let mut entries = parse_search_path_guc(raw, &session.user, temp_namespace.as_deref());
+        // Keep only schemas that exist, like PostgreSQL's lookup path.
+        entries.retain(|entry| self.catalog.namespace(entry).is_ok());
+        let mut effective = Vec::with_capacity(entries.len() + 1);
+        if let Some(namespace) = &temp_namespace {
+            effective.push(namespace.clone());
+        }
+        for entry in &entries {
+            if temp_namespace.as_deref() != Some(entry.as_str()) {
+                effective.push(entry.clone());
+            }
+        }
+        let path: Vec<&str> = effective.iter().map(String::as_str).collect();
+        let _ = self.catalog.set_search_path(&path);
+        self.session_search_path = entries
+            .into_iter()
+            .filter(|entry| temp_namespace.as_deref() != Some(entry.as_str()))
+            .collect();
+        let catalog = self.catalog.clone();
+        rusty_funcs::set_relation_oid_resolver(Some(Arc::new(move |name: &str| {
+            relation_oid_in_catalog(&catalog, name)
+        })));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4117,6 +4344,13 @@ impl EngineInner {
                 ));
             }
         };
+        if create.on_commit.is_some() && !create.temporary {
+            return Err(DbError::new(
+                "42P16",
+                "ON COMMIT can only be used on temporary tables",
+            ));
+        }
+        let on_commit = OnCommitAction::parse(create.on_commit.as_deref())?;
         let owner = self.owner_oid(user);
         let namespace = if create.temporary {
             let namespace_name = format!("pg_temp_{session_id}");
@@ -4811,6 +5045,12 @@ impl EngineInner {
                 .entry(session_id)
                 .or_default()
                 .insert(oid.value());
+            if on_commit != OnCommitAction::PreserveRows {
+                self.temp_on_commit.insert(oid.value(), on_commit);
+            }
+            if xid != TransactionId::INVALID {
+                self.temp_create_xids.insert(oid.value(), xid.as_u32());
+            }
         }
         for (index_name, columns, primary) in unique_requests {
             let snapshot = self.snapshot(command_id);
@@ -7601,16 +7841,7 @@ impl EngineInner {
     }
 
     fn relation_oid(&self, name: &ObjectName) -> Result<Oid, DbError> {
-        let namespace = self.resolve_namespace(name)?;
-        let relation = name
-            .parts
-            .last()
-            .map(|part| part.value.clone())
-            .unwrap_or_default();
-        self.catalog
-            .relation_in(namespace, &relation)
-            .map(|relation| relation.oid)
-            .map_err(|_| DbError::new("42P01", format!("relation \"{relation}\" does not exist")))
+        self.resolve_relation(name).map(|relation| relation.oid)
     }
 
     fn create_index(
@@ -7875,6 +8106,10 @@ impl EngineInner {
             return Ok(());
         };
         self.temp_namespaces.remove(&session_id);
+        for oid in &oids {
+            self.temp_on_commit.remove(oid);
+            self.temp_create_xids.remove(oid);
+        }
         let xid = self.assign_xid()?;
         let snapshot = Snapshot::new(self.next_xid, self.next_xid, Vec::new(), CommandId::MAX);
         let mut excluded_indexes = BTreeSet::new();
@@ -8103,75 +8338,8 @@ impl EngineInner {
         let mut ddl_changed = false;
 
         for oid in &targets {
-            let relation = self
-                .catalog
-                .relation_by_oid(*oid)
-                .map_err(catalog_error)?
-                .clone();
-            let method = AccessMethod::from_name(&relation.options.access_method);
-            let column_count = relation.visible_attributes().count();
-            self.relations.remove(&oid.value());
-            match method {
-                AccessMethod::Heap => {
-                    let path = relation_path(&self.data_dir, oid.value());
-                    let _ = fs::remove_file(&path);
-                    for suffix in [".fsm", ".vm", ".toast"] {
-                        let _ = fs::remove_file(format!("{}{suffix}", path.display()));
-                    }
-                    let table = HeapTable::create(&path).map_err(heap_error)?;
-                    self.relations
-                        .insert(oid.value(), TableStorage::Heap(Box::new(table)));
-                }
-                AccessMethod::Columnar => {
-                    let path = columnar_path(&self.data_dir, oid.value());
-                    let _ = fs::remove_dir_all(&path);
-                    let table =
-                        ColumnarTable::create(&path, column_count, ColumnarOptions::default())
-                            .map_err(columnar_error)?;
-                    self.relations
-                        .insert(oid.value(), TableStorage::Columnar(Box::new(table)));
-                }
-            }
-            let index_oids: Vec<u32> = self
-                .indexes
-                .values()
-                .filter(|index| index.entry.relation == *oid)
-                .map(|index| index.entry.oid.value())
-                .collect();
-            for index_oid in index_oids {
-                if let Some(index) = self.indexes.get_mut(&index_oid) {
-                    index.rows.clear();
-                    let path = index_path(&self.data_dir, index_oid);
-                    let btree =
-                        BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
-                    index.btree = btree;
-                }
-            }
-
-            self.catalog.clear_relation_statistics(*oid);
-            if self.ddl.relation_statistics.remove(&oid.value()).is_some() {
+            if self.clear_relation_data(*oid, restart_identity)? {
                 ddl_changed = true;
-            }
-
-            if restart_identity {
-                let owned_sequence_oids: Vec<u32> = self
-                    .ddl
-                    .sequences
-                    .values()
-                    .filter(|sequence| {
-                        sequence
-                            .owned_by
-                            .is_some_and(|(rel_oid, _)| rel_oid == oid.value())
-                    })
-                    .map(|sequence| sequence.oid)
-                    .collect();
-                for seq_oid in owned_sequence_oids {
-                    if let Some(sequence) = self.ddl.sequences.get_mut(&seq_oid) {
-                        sequence.last_value = sequence.start;
-                        sequence.is_called = false;
-                        ddl_changed = true;
-                    }
-                }
             }
         }
 
@@ -8180,6 +8348,77 @@ impl EngineInner {
         }
 
         Ok(QueryResult::command("TRUNCATE TABLE"))
+    }
+
+    /// Removes every row and index entry of `oid`, leaving its table
+    /// definition intact. Returns whether durable DDL metadata changed.
+    fn clear_relation_data(&mut self, oid: Oid, restart_identity: bool) -> Result<bool, DbError> {
+        let Ok(relation) = self.catalog.relation_by_oid(oid) else {
+            return Ok(false);
+        };
+        let relation = relation.clone();
+        let method = AccessMethod::from_name(&relation.options.access_method);
+        let column_count = relation.visible_attributes().count();
+        self.relations.remove(&oid.value());
+        match method {
+            AccessMethod::Heap => {
+                let path = relation_path(&self.data_dir, oid.value());
+                let _ = fs::remove_file(&path);
+                for suffix in [".fsm", ".vm", ".toast"] {
+                    let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+                }
+                let table = HeapTable::create(&path).map_err(heap_error)?;
+                self.relations
+                    .insert(oid.value(), TableStorage::Heap(Box::new(table)));
+            }
+            AccessMethod::Columnar => {
+                let path = columnar_path(&self.data_dir, oid.value());
+                let _ = fs::remove_dir_all(&path);
+                let table = ColumnarTable::create(&path, column_count, ColumnarOptions::default())
+                    .map_err(columnar_error)?;
+                self.relations
+                    .insert(oid.value(), TableStorage::Columnar(Box::new(table)));
+            }
+        }
+        let index_oids: Vec<u32> = self
+            .indexes
+            .values()
+            .filter(|index| index.entry.relation == oid)
+            .map(|index| index.entry.oid.value())
+            .collect();
+        for index_oid in index_oids {
+            if let Some(index) = self.indexes.get_mut(&index_oid) {
+                index.rows.clear();
+                let path = index_path(&self.data_dir, index_oid);
+                let btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
+                index.btree = btree;
+            }
+        }
+
+        self.catalog.clear_relation_statistics(oid);
+        let mut ddl_changed = self.ddl.relation_statistics.remove(&oid.value()).is_some();
+
+        if restart_identity {
+            let owned_sequence_oids: Vec<u32> = self
+                .ddl
+                .sequences
+                .values()
+                .filter(|sequence| {
+                    sequence
+                        .owned_by
+                        .is_some_and(|(rel_oid, _)| rel_oid == oid.value())
+                })
+                .map(|sequence| sequence.oid)
+                .collect();
+            for seq_oid in owned_sequence_oids {
+                if let Some(sequence) = self.ddl.sequences.get_mut(&seq_oid) {
+                    sequence.last_value = sequence.start;
+                    sequence.is_called = false;
+                    ddl_changed = true;
+                }
+            }
+        }
+        Ok(ddl_changed)
     }
 
     fn analyze(
@@ -10477,6 +10716,11 @@ impl EngineInner {
     ) -> Result<(), DbError> {
         if self.catalog.relation_by_oid(oid).is_err() {
             return Ok(());
+        }
+        self.temp_on_commit.remove(&oid.value());
+        self.temp_create_xids.remove(&oid.value());
+        for oids in self.temporary.values_mut() {
+            oids.remove(&oid.value());
         }
         let constraint_oids: Vec<Oid> = self
             .catalog
@@ -15218,6 +15462,13 @@ impl EngineInner {
                 ));
             }
         };
+        if create.on_commit.is_some() && !create.temporary {
+            return Err(DbError::new(
+                "42P16",
+                "ON COMMIT can only be used on temporary tables",
+            ));
+        }
+        let on_commit = OnCommitAction::parse(create.on_commit.as_deref())?;
         let owner = self.owner_oid(user);
         let namespace = if create.temporary {
             let namespace_name = format!("pg_temp_{session_id}");
@@ -15313,6 +15564,12 @@ impl EngineInner {
                 .entry(session_id)
                 .or_default()
                 .insert(oid.value());
+            if on_commit != OnCommitAction::PreserveRows {
+                self.temp_on_commit.insert(oid.value(), on_commit);
+            }
+            if xid != TransactionId::INVALID {
+                self.temp_create_xids.insert(oid.value(), xid.as_u32());
+            }
         }
         let inserted = rows.len();
         self.insert_rows_into_storage(oid, &rows, xid, command_id)?;
@@ -16993,7 +17250,17 @@ impl EngineInner {
 
     fn resolve_namespace(&self, name: &ObjectName) -> Result<Oid, DbError> {
         let namespace = match name.parts.len() {
-            1 => "public".to_owned(),
+            1 => {
+                for entry in &self.session_search_path {
+                    if let Ok(namespace) = self.catalog.namespace(entry) {
+                        return Ok(namespace.oid);
+                    }
+                }
+                return Err(DbError::new(
+                    "3F000",
+                    "no schema has been selected to create in",
+                ));
+            }
             2 => name.parts[0].value.clone(),
             _ => {
                 return Err(DbError::new(
@@ -18644,16 +18911,7 @@ impl EngineInner {
             .table
             .as_ref()
             .ok_or_else(|| DbError::feature_not_supported("COPY of a query"))?;
-        let namespace = self.resolve_namespace(table)?;
-        let name = table
-            .parts
-            .last()
-            .map(|part| part.value.clone())
-            .unwrap_or_default();
-        let relation = self
-            .catalog
-            .relation_in(namespace, &name)
-            .map_err(|_| DbError::new("42P01", format!("relation \"{name}\" does not exist")))?;
+        let relation = self.resolve_relation(table)?;
         let visible: Vec<&Attribute> = relation.visible_attributes().collect();
         let selected: Vec<&Attribute> = if statement.columns.is_empty() {
             visible.clone()
@@ -20938,6 +21196,12 @@ fn eval_constant_expr(text: &str) -> Result<Datum, DbError> {
             format!("invalid expression \"{text}\""),
         ));
     };
+    if expr_uses_sequence_function(expr) {
+        return Err(DbError::new(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            format!("sequence function is not a constant expression: \"{text}\""),
+        ));
+    }
     let state = SessionState::new(
         GucMap::with_defaults(),
         "postgres".to_owned(),
@@ -20993,6 +21257,93 @@ fn sequence_oid_literal(oid: u32, span: rusty_sql::Span) -> ExprKind {
             array_dims: Vec::new(),
             span,
         },
+    }
+}
+
+/// Splits a `search_path` GUC value on commas outside double quotes.
+fn split_search_path(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '"' {
+            if quoted {
+                current.push('"');
+                if characters.peek() == Some(&'"') {
+                    current.push(characters.next().unwrap_or('"'));
+                } else {
+                    quoted = false;
+                }
+            } else {
+                quoted = true;
+                current.push('"');
+            }
+        } else if character == ',' && !quoted {
+            let part = current.trim().to_owned();
+            if !part.is_empty() {
+                parts.push(part);
+            }
+            current.clear();
+        } else {
+            current.push(character);
+        }
+    }
+    let part = current.trim().to_owned();
+    if !part.is_empty() {
+        parts.push(part);
+    }
+    parts
+}
+
+/// Parses a `search_path` GUC value into catalog identifier entries.
+///
+/// The `$user` placeholder expands to `user`, `pg_temp` maps to the session's
+/// temporary namespace, and entries that are not valid identifiers are
+/// ignored. Nonexistent schemas are kept and skipped during resolution.
+fn parse_search_path_guc(value: &str, user: &str, temp_namespace: Option<&str>) -> Vec<String> {
+    let mut entries = Vec::new();
+    for raw in split_search_path(value) {
+        let unquoted =
+            if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+                raw[1..raw.len() - 1].replace("\"\"", "\"")
+            } else {
+                raw.clone()
+            };
+        if unquoted == "$user" {
+            entries.push(rusty_catalog::quote_ident(user));
+        } else if unquoted == "pg_temp" {
+            if let Some(namespace) = temp_namespace {
+                entries.push(namespace.to_owned());
+            }
+        } else if rusty_catalog::Ident::parse(&raw).is_ok() {
+            entries.push(raw);
+        }
+    }
+    entries
+}
+
+/// Resolves a relation name against a catalog using its current search path.
+fn relation_oid_in_catalog(catalog: &Catalog, name: &str) -> Option<u32> {
+    let object = parse_sequence_name(name);
+    match object.parts.as_slice() {
+        [relation] => {
+            let relation_name = rusty_catalog::quote_ident(&relation.value);
+            catalog
+                .relation(&relation_name)
+                .ok()
+                .map(|relation| relation.oid.value())
+        }
+        [namespace, relation] => {
+            let namespace_name = rusty_catalog::quote_ident(&namespace.value);
+            let relation_name = rusty_catalog::quote_ident(&relation.value);
+            let namespace = catalog.namespace(&namespace_name).ok()?;
+            catalog
+                .relation_in(namespace.oid, &relation_name)
+                .ok()
+                .map(|relation| relation.oid.value())
+        }
+        _ => None,
     }
 }
 

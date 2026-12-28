@@ -423,9 +423,11 @@ fn resolve_object_name(name: &str, table: &[(&str, u32)]) -> Option<u32> {
     numeric_oid(name)
 }
 
-/// Resolves a relation name from the built-in catalog table or a numeric OID.
+/// Resolves a relation name through the installed catalog resolver, the
+/// built-in catalog table or a numeric OID.
 pub(crate) fn resolve_relation_name(name: &str) -> Option<u32> {
-    resolve_object_name(name, RELATION_NAMES)
+    crate::hooks::lookup_relation_oid(name)
+        .or_else(|| resolve_object_name(name, RELATION_NAMES))
 }
 
 /// Resolves a namespace name from the well-known table or a numeric OID.
@@ -451,7 +453,7 @@ fn reg_datum(oid: Option<u32>) -> Datum {
 /// `to_regclass(text)`.
 fn to_regclass(args: &[Datum]) -> Result<Datum, FuncError> {
     let name = text_arg(args, 0)?;
-    Ok(reg_datum(resolve_object_name(name, RELATION_NAMES)))
+    Ok(reg_datum(resolve_relation_name(name)))
 }
 
 /// `to_regnamespace(text)`.

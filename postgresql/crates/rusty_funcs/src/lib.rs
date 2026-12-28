@@ -160,8 +160,8 @@ pub use error::FuncError;
 pub use function::{FunctionDef, FunctionKind, Implementation, ScalarFn, Volatility, WindowKind};
 pub use introspect::{CatalogIntrospectData, catalog_introspect, set_catalog_introspect, set_catalog_introspect_provider};
 pub use hooks::{
-    DomainTypeResolver, EnumTypeResolver, cast_to_domain, set_domain_type_resolver,
-    set_enum_type_resolver,
+    DomainTypeResolver, EnumTypeResolver, RelationOidResolver, cast_to_domain,
+    set_domain_type_resolver, set_enum_type_resolver, set_relation_oid_resolver,
 };
 pub use json_query::{
     JsonBehaviorKind, JsonFuncKind, JsonFuncOutcome, ResolvedJsonOutcome, eval_json_function,

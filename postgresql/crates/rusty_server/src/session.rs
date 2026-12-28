@@ -1215,14 +1215,15 @@ impl Session {
             .engine
             .clone()
             .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
+        let session = self.engine_session_context();
         match (&copy.direction, &copy.target) {
             (CopyDirection::From, CopyTarget::Stdin) => {
                 if let Some(data) = &copy.data {
-                    let count = engine.copy_from(&mut self.txn, copy, data.as_bytes())?;
+                    let count = engine.copy_from(&mut self.txn, copy, data.as_bytes(), &session)?;
                     out.extend(command_complete(&format!("COPY {count}")));
                     return Ok(false);
                 }
-                let columns = engine.copy_columns(copy)?;
+                let columns = engine.copy_columns(copy, &session)?;
                 out.extend(copy_in_response(CopyFormat::Text, &vec![0; columns]));
                 self.copy_in = Some(CopyInState {
                     statement: copy.clone(),
@@ -1231,8 +1232,8 @@ impl Session {
                 Ok(true)
             }
             (CopyDirection::To, CopyTarget::Stdout) => {
-                let columns = engine.copy_columns(copy)?;
-                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                let columns = engine.copy_columns(copy, &session)?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy, &session)?;
                 out.extend(copy_out_response(CopyFormat::Text, &vec![0; columns]));
                 for chunk in data.chunks(COPY_CHUNK) {
                     out.extend(copy_data(chunk));
@@ -1249,13 +1250,13 @@ impl Session {
                         format!("could not open file \"{path}\" for reading: {error}"),
                     )
                 })?;
-                let count = engine.copy_from(&mut self.txn, copy, &data)?;
+                let count = engine.copy_from(&mut self.txn, copy, &data, &session)?;
                 out.extend(command_complete(&format!("COPY {count}")));
                 Ok(false)
             }
             (CopyDirection::To, CopyTarget::File(path)) => {
                 self.require_file_copy_permission()?;
-                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy, &session)?;
                 std::fs::write(path, &data).map_err(|error| {
                     DbError::new(
                         "58P01",
@@ -1289,13 +1290,13 @@ impl Session {
                     };
                     return Err(DbError::new("58P01", message));
                 }
-                let count = engine.copy_from(&mut self.txn, copy, &output.stdout)?;
+                let count = engine.copy_from(&mut self.txn, copy, &output.stdout, &session)?;
                 out.extend(command_complete(&format!("COPY {count}")));
                 Ok(false)
             }
             (CopyDirection::To, CopyTarget::Program(command)) => {
                 self.require_copy_program_enabled()?;
-                let (data, count) = engine.copy_to(&mut self.txn, copy)?;
+                let (data, count) = engine.copy_to(&mut self.txn, copy, &session)?;
                 let mut child = std::process::Command::new("sh")
                     .arg("-c")
                     .arg(command)
@@ -1431,7 +1432,10 @@ impl Session {
                     return false;
                 };
                 let result = match &self.engine {
-                    Some(engine) => engine.copy_from(&mut self.txn, &copy.statement, &copy.data),
+                    Some(engine) => {
+                        let session = self.engine_session_context();
+                        engine.copy_from(&mut self.txn, &copy.statement, &copy.data, &session)
+                    }
                     None => Err(DbError::feature_not_supported(
                         "COPY without a data directory",
                     )),
@@ -1514,10 +1518,11 @@ impl Session {
                     None => false,
                 };
                 if route_to_engine {
+                    let session = self.engine_session_context();
                     self.engine
                         .as_ref()
                         .expect("engine checked above")
-                        .describe(statement)?
+                        .describe(statement, &session)?
                 } else {
                     dispatch::describe(&self.state, statement)?
                 }
@@ -2664,11 +2669,57 @@ fn needs_engine(statement: &Statement) -> bool {
         }
         Statement::Select(select) => {
             select_needs_engine(select)
+                || select_uses_regclass(select)
                 || crate::xml_table_functions::statement_uses_function(statement)
                 || crate::srf_target::statement_has_target_srf(statement)
         }
         _ => false,
     }
+}
+
+/// Whether a constant SELECT needs the engine because it contains a
+/// `regclass` cast or `to_regclass` call that must resolve live relations.
+fn select_uses_regclass(select: &rusty_sql::ast::SelectStmt) -> bool {
+    use rusty_sql::ast::{ExprKind, Statement};
+
+    let mut probe = Statement::Select(select.clone());
+    let mut found = false;
+    let _ = crate::user_functions::walk_statement_mut(&mut probe, &mut |expr| {
+        match &expr.kind {
+            ExprKind::Cast { type_name, .. } => {
+                if type_name
+                    .words
+                    .last()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("regclass"))
+                {
+                    found = true;
+                }
+            }
+            ExprKind::TypedLiteral(typed) => {
+                if typed
+                    .type_name
+                    .words
+                    .last()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("regclass"))
+                {
+                    found = true;
+                }
+            }
+            ExprKind::Function(call) => {
+                if call
+                    .name
+                    .parts
+                    .last()
+                    .is_some_and(|part| part.value.eq_ignore_ascii_case("to_regclass"))
+                {
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    found
 }
 
 fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
