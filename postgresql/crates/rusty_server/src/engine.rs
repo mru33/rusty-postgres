@@ -1944,36 +1944,7 @@ impl HeapStore {
         row: &[Datum],
         command: RlsCommand,
     ) -> Result<(), DbError> {
-        let Some(rls) = self.rls.get(&oid.value()) else {
-            return Ok(());
-        };
-        let mut permissive = false;
-        let mut any_permissive = false;
-        for policy in &rls.policies {
-            if !policy_matches_command(policy, command) {
-                continue;
-            }
-            if !policy.permissive {
-                continue;
-            }
-            any_permissive = true;
-            if rls_policy_with_check(rls, policy, row)? {
-                permissive = true;
-                break;
-            }
-        }
-        if !any_permissive || !permissive {
-            return Err(rls_violation(&rls.name));
-        }
-        for policy in &rls.policies {
-            if !policy_matches_command(policy, command) || policy.permissive {
-                continue;
-            }
-            if !rls_policy_with_check(rls, policy, row)? {
-                return Err(rls_violation(&rls.name));
-            }
-        }
-        Ok(())
+        check_rls_with_check_row(&self.rls, oid, row, command)
     }
 
     /// Returns a snapshot that sees this transaction's changes from the
@@ -19036,7 +19007,7 @@ impl EngineInner {
             }
             return (context, Err(error));
         }
-        let (implicit, command_id, _) = match self.begin_statement(&mut context, true) {
+        let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, true) {
             Ok(prepared) => prepared,
             Err(error) => {
                 if !context.explicit {
@@ -19046,7 +19017,20 @@ impl EngineInner {
             }
         };
         let xid = context.xid.unwrap_or(TransactionId::INVALID);
-        let result = self.copy_rows_in(statement, data, xid, command_id);
+        let session_id = context.backend_pid;
+        let user = context.user.clone();
+        let database = context.database.clone();
+        let result = self.copy_rows_in(
+            statement,
+            data,
+            &snapshot,
+            xid,
+            command_id,
+            session_id,
+            &user,
+            &database,
+            &mut context.command_id,
+        );
         self.end_statement(&mut context, implicit, result.is_ok());
         (context, result)
     }
@@ -19086,16 +19070,70 @@ impl EngineInner {
         (context, result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_rows_in(
         &mut self,
         statement: &CopyStmt,
         data: &[u8],
+        snapshot: &Snapshot,
         xid: TransactionId,
         command_id: CommandId,
+        session_id: i32,
+        user: &str,
+        database: &str,
+        command_counter: &mut u32,
     ) -> Result<u64, DbError> {
         let options = copy_options(statement)?;
         let (relation_oid, columns, visible_count) = self.copy_shape(statement)?;
         let method = self.relation_method(relation_oid)?;
+        let access_method = match method {
+            AccessMethod::Heap => "heap",
+            AccessMethod::Columnar => "rustycolumnar",
+        };
+        let batch_size = 1024usize;
+        let relation = self
+            .catalog
+            .relation_by_oid(relation_oid)
+            .map_err(catalog_error)?
+            .clone();
+        let names: Vec<String> = relation
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        let table_schema = self
+            .catalog
+            .namespace_by_oid(relation.namespace)
+            .map(|namespace| namespace.name.clone())
+            .unwrap_or_else(|_| "public".to_owned());
+        let before_row_triggers =
+            self.matching_row_triggers(relation_oid.value(), "BEFORE", "INSERT");
+        let after_row_triggers =
+            self.matching_row_triggers(relation_oid.value(), "AFTER", "INSERT");
+        let before_statement_triggers =
+            self.matching_statement_triggers(relation_oid.value(), "BEFORE", "INSERT");
+        let after_statement_triggers =
+            self.matching_statement_triggers(relation_oid.value(), "AFTER", "INSERT");
+        self.fire_statement_triggers(
+            &relation,
+            &table_schema,
+            &before_statement_triggers,
+            TriggerWhen::Before,
+            TriggerOp::Insert,
+            xid,
+            batch_size,
+            access_method,
+            session_id,
+            user,
+            database,
+            command_counter,
+        )?;
+        let rls = self.build_rls_metadata(user);
+        let relation_runtime = self.collect_relation_runtime();
+        let foreign_keys = self.collect_foreign_keys(&relation_runtime);
+        let mut own_snapshot = snapshot.clone();
+        own_snapshot.set_curcid(CommandId::from_u32(
+            command_id.as_u32().saturating_add(1),
+        ));
         let mut inserted = 0u64;
         let mut copy_row_ids = BTreeSet::new();
         let rows: Vec<Vec<Datum>> = if options.format == CopyFormatKind::Binary {
@@ -19129,15 +19167,42 @@ impl EngineInner {
                 .collect::<Result<_, DbError>>()?
         };
         for mut full in rows {
-            let relation = self
-                .catalog
-                .relation_by_oid(relation_oid)
-                .map_err(catalog_error)?
-                .clone();
             self.compute_generated_columns_row(&relation, &mut full)?;
+            if !before_row_triggers.is_empty() {
+                let Some(modified) = self.fire_row_triggers(
+                    &relation,
+                    &names,
+                    &table_schema,
+                    &before_row_triggers,
+                    TriggerWhen::Before,
+                    TriggerOp::Insert,
+                    None,
+                    Some(&full),
+                    xid,
+                    batch_size,
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?
+                else {
+                    continue;
+                };
+                full = modified;
+                self.compute_generated_columns_row(&relation, &mut full)?;
+            }
+            check_rls_with_check_row(&rls, relation_oid, &full, RlsCommand::Insert)?;
             self.check_row_check_constraints(relation_oid, &full)?;
             self.check_row_domain_constraints(relation_oid, &full)?;
             self.check_unique_direct(relation_oid, &full, None)?;
+            self.check_copy_row_foreign_keys(
+                &foreign_keys,
+                relation_oid,
+                &full,
+                &own_snapshot,
+                xid,
+            )?;
             let mut raw_tid = {
                 let table =
                     ensure_storage(&mut self.relations, &self.data_dir, relation_oid, method)?;
@@ -19168,8 +19233,110 @@ impl EngineInner {
             }
             self.index_add_direct(relation_oid, &full, raw_tid, xid)?;
             inserted += 1;
+            if !after_row_triggers.is_empty() {
+                self.fire_row_triggers(
+                    &relation,
+                    &names,
+                    &table_schema,
+                    &after_row_triggers,
+                    TriggerWhen::After,
+                    TriggerOp::Insert,
+                    None,
+                    Some(&full),
+                    xid,
+                    batch_size,
+                    access_method,
+                    session_id,
+                    user,
+                    database,
+                    command_counter,
+                )?;
+            }
         }
+        self.fire_statement_triggers(
+            &relation,
+            &table_schema,
+            &after_statement_triggers,
+            TriggerWhen::After,
+            TriggerOp::Insert,
+            xid,
+            batch_size,
+            access_method,
+            session_id,
+            user,
+            database,
+            command_counter,
+        )?;
         Ok(inserted)
+    }
+
+    /// Validates one COPY row against the foreign keys of `relation`.
+    fn check_copy_row_foreign_keys(
+        &mut self,
+        foreign_keys: &[ForeignKeyDef],
+        relation: Oid,
+        row: &[Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<(), DbError> {
+        for foreign_key in foreign_keys
+            .iter()
+            .filter(|foreign_key| foreign_key.child_oid == relation.value())
+        {
+            let Some(key) = extract_key(row, &foreign_key.child_columns) else {
+                continue;
+            };
+            let mut exists = self.copy_parent_row_exists(foreign_key, &key, snapshot, xid)?;
+            if !exists && foreign_key.parent_oid == relation.value() {
+                exists = extract_key(row, &foreign_key.parent_columns).as_deref()
+                    == Some(key.as_slice());
+            }
+            if !exists {
+                return Err(foreign_key_child_violation(
+                    &foreign_key.child_name,
+                    &foreign_key.name,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans `foreign_key`'s parent relation for a matching referenced key.
+    fn copy_parent_row_exists(
+        &mut self,
+        foreign_key: &ForeignKeyDef,
+        key: &[Datum],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<bool, DbError> {
+        let parent_oid = Oid::new(foreign_key.parent_oid);
+        let method = self.relation_method(parent_oid)?;
+        let rows: Vec<Vec<Datum>> = {
+            let table = ensure_storage(&mut self.relations, &self.data_dir, parent_oid, method)?;
+            match table {
+                TableStorage::Heap(table) => table
+                    .scan(snapshot, &self.clog, xid)
+                    .map_err(heap_error)?
+                    .into_iter()
+                    .map(|tuple| tuple.values)
+                    .collect(),
+                TableStorage::Columnar(table) => {
+                    let request = ScanRequest::all(table.column_count());
+                    let context = MvccScan::new(snapshot, &self.clog, xid);
+                    let mut scan = table
+                        .scan_mvcc(&request, &context)
+                        .map_err(columnar_error)?;
+                    let mut rows = Vec::new();
+                    while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
+                        rows.extend(batch.rows);
+                    }
+                    rows
+                }
+            }
+        };
+        Ok(rows
+            .iter()
+            .any(|row| key_matches(row, &foreign_key.parent_columns, key)))
     }
 
     fn copy_rows_out(
@@ -22151,6 +22318,46 @@ fn rls_policy_with_check(
         Some(expression) => eval_rls_predicate(expression, rls, row),
         None => Ok(true),
     }
+}
+
+/// Validates a new or updated row against the relation's `WITH CHECK`
+/// policies from a prebuilt RLS metadata map.
+fn check_rls_with_check_row(
+    metadata: &BTreeMap<u32, RlsRelation>,
+    oid: Oid,
+    row: &[Datum],
+    command: RlsCommand,
+) -> Result<(), DbError> {
+    let Some(rls) = metadata.get(&oid.value()) else {
+        return Ok(());
+    };
+    let mut permissive = false;
+    let mut any_permissive = false;
+    for policy in &rls.policies {
+        if !policy_matches_command(policy, command) {
+            continue;
+        }
+        if !policy.permissive {
+            continue;
+        }
+        any_permissive = true;
+        if rls_policy_with_check(rls, policy, row)? {
+            permissive = true;
+            break;
+        }
+    }
+    if !any_permissive || !permissive {
+        return Err(rls_violation(&rls.name));
+    }
+    for policy in &rls.policies {
+        if !policy_matches_command(policy, command) || policy.permissive {
+            continue;
+        }
+        if !rls_policy_with_check(rls, policy, row)? {
+            return Err(rls_violation(&rls.name));
+        }
+    }
+    Ok(())
 }
 
 /// Returns whether `row` is visible for `command` under the relation's
