@@ -7992,7 +7992,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_word("validate") {
                 self.expect_keyword(Keyword::Constraint)?;
+                let if_exists = self.parse_if_exists()?;
                 AlterTableAction::ValidateConstraint {
+                    if_exists,
                     name: self.parse_ident()?,
                 }
             } else if self.eat_word("owner") {
