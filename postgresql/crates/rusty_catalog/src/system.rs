@@ -174,6 +174,8 @@ pub const SYSTEM_RELATIONS: &[SystemRelation] = &[
             col("relpartbound", TEXT, false),
             col("relrowsecurity", BOOL, true),
             col("relforcerowsecurity", BOOL, true),
+            col("relpages", INT4, true),
+            col("reltuples", FLOAT4, true),
         ],
     },
     SystemRelation {
@@ -1367,6 +1369,8 @@ impl CatalogRow {
                         .map_or(Datum::Null, |bound| text_datum(bound.render_display())),
                     Datum::Bool(relation.row_security),
                     Datum::Bool(relation.force_row_security),
+                    Datum::Int4(relation.relpages),
+                    Datum::Float4(relation.reltuples),
                 ]
             }
             Self::Attribute {
@@ -1516,13 +1520,23 @@ impl CatalogRow {
         values: &[Datum],
         access_methods: &BTreeMap<Oid, String>,
     ) -> Result<Self, CatalogError> {
+        let padded;
         let values = match system_relation_width(relation) {
             Some(width) if values.len() < width => {
-                return Err(CatalogError::Corrupt(format!(
-                    "{}: row has {} columns, expected {width}",
-                    relation_name(relation),
-                    values.len()
-                )));
+                // pg_class rows written before relpages/reltuples were added
+                // have 15 columns; pad them so the trailing fields default.
+                if relation == PG_CLASS_RELATION && values.len() >= 15 {
+                    let mut row = values.to_vec();
+                    row.resize(width, Datum::Null);
+                    padded = row;
+                    padded.as_slice()
+                } else {
+                    return Err(CatalogError::Corrupt(format!(
+                        "{}: row has {} columns, expected {width}",
+                        relation_name(relation),
+                        values.len()
+                    )));
+                }
             }
             Some(width) if values.len() > width => &values[..width],
             _ => values,
@@ -1588,6 +1602,15 @@ impl CatalogRow {
                 let _ = values.get(12);
                 entry.row_security = req_bool(values, 13, relation, "relrowsecurity")?;
                 entry.force_row_security = req_bool(values, 14, relation, "relforcerowsecurity")?;
+                entry.relpages = match values.get(15) {
+                    None | Some(Datum::Null) => 0,
+                    Some(_) => req_i32(values, 15, relation, "relpages")?,
+                };
+                entry.reltuples = match values.get(16) {
+                    None | Some(Datum::Null) => -1.0,
+                    Some(Datum::Float4(value)) => *value,
+                    Some(_) => return Err(field_error(relation, "reltuples", get(values, 16))),
+                };
                 Ok(Self::Relation(entry))
             }
             PG_ATTRIBUTE_RELATION => {
