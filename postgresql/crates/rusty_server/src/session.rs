@@ -22,11 +22,12 @@
 //! It is unpredictable to a remote client but is *not* a cryptographic
 //! generator and will be replaced when real authentication lands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusty_tls::{ServerConfig, TlsAcceptor};
@@ -36,8 +37,9 @@ use rusty_pgwire::{
     StartupRequest, StatementTarget, TransactionStatus, authentication_ok, backend_key_data,
     bind_complete, close_complete, command_complete, copy_both_response,
     copy_in_response, copy_out_response, data_row, empty_query_response, error_response,
-    negotiate_protocol_version, no_data, parameter_description, parameter_status, parse_complete,
-    portal_suspended, read_frontend_message, read_startup, ready_for_query, row_description,
+    negotiate_protocol_version, no_data, notification_response, parameter_description,
+    parameter_status, parse_complete, portal_suspended, read_frontend_message, read_startup,
+    ready_for_query, row_description,
 };
 use rusty_funcs::SessionContext;
 use rusty_sql::ast::Statement;
@@ -51,6 +53,7 @@ use crate::dispatch::{self, QueryResult};
 use crate::engine::{Engine, TxnContext, set_catalog_introspect_dir};
 use crate::error::{DbError, sqlstate};
 use crate::guc::{GucError, GucMap, GucSource};
+use crate::notifications::{Notification, NotificationHub};
 use crate::server::ServerState;
 use crate::state::SessionState;
 use crate::stats::{StatsHandle, fingerprint};
@@ -67,8 +70,191 @@ pub struct ConnectionInfo {
 }
 
 /// A byte stream that can be moved to a connection thread.
-pub(crate) trait Connection: Read + Write + Send {}
-impl<T: Read + Write + Send> Connection for T {}
+pub(crate) trait Connection: Read + Write + Send {
+    /// Returns a second write handle to the same stream when the transport
+    /// supports it. This lets the asynchronous notification writer send frames
+    /// while the session thread is blocked reading.
+    fn try_clone_writer(&self) -> Option<Box<dyn Write + Send>>;
+}
+
+/// A plaintext TCP connection whose write half can be cloned.
+pub(crate) struct TcpConnection(std::net::TcpStream);
+
+impl TcpConnection {
+    /// Wraps an accepted TCP stream.
+    pub(crate) fn new(stream: std::net::TcpStream) -> Self {
+        Self(stream)
+    }
+}
+
+impl Read for TcpConnection {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for TcpConnection {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Connection for TcpConnection {
+    fn try_clone_writer(&self) -> Option<Box<dyn Write + Send>> {
+        self.0
+            .try_clone()
+            .ok()
+            .map(|stream| Box::new(stream) as Box<dyn Write + Send>)
+    }
+}
+
+/// A plaintext Unix-domain connection whose write half can be cloned.
+#[cfg(unix)]
+pub(crate) struct UnixConnection(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl UnixConnection {
+    /// Wraps an accepted Unix-domain stream.
+    pub(crate) fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        Self(stream)
+    }
+}
+
+#[cfg(unix)]
+impl Read for UnixConnection {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+#[cfg(unix)]
+impl Write for UnixConnection {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Connection for UnixConnection {
+    fn try_clone_writer(&self) -> Option<Box<dyn Write + Send>> {
+        self.0
+            .try_clone()
+            .ok()
+            .map(|stream| Box::new(stream) as Box<dyn Write + Send>)
+    }
+}
+
+/// Wraps a transport whose write half cannot be cloned, such as TLS.
+struct NoCloneConnection<T>(T);
+
+impl<T: Read> Read for NoCloneConnection<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl<T: Write> Write for NoCloneConnection<T> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<T: Read + Write + Send> Connection for NoCloneConnection<T> {
+    fn try_clone_writer(&self) -> Option<Box<dyn Write + Send>> {
+        None
+    }
+}
+
+/// A write handle shared by the session thread and the notification thread.
+#[derive(Clone)]
+struct SharedWriter {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl SharedWriter {
+    fn new(writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(writer)),
+        }
+    }
+
+    fn write_all(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.write_all(bytes)
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.flush()
+    }
+
+    fn write_and_flush(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.write_all(bytes)?;
+        guard.flush()
+    }
+}
+
+/// Session-side reader plus the shared writer used for protocol responses.
+///
+/// When the stream's write half can be cloned, every write (from both the
+/// session thread and the notification writer thread) goes through the mutex
+/// so protocol frames never interleave.
+struct Transport {
+    reader: Box<dyn Connection>,
+    writer: Option<SharedWriter>,
+}
+
+impl Transport {
+    fn new(reader: Box<dyn Connection>) -> Self {
+        let writer = reader.try_clone_writer().map(SharedWriter::new);
+        Self { reader, writer }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &self.writer {
+            Some(writer) => writer.write_all(bytes),
+            None => self.reader.write_all(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &self.writer {
+            Some(writer) => writer.flush(),
+            None => self.reader.flush(),
+        }
+    }
+
+    fn notification_writer(&self) -> Option<SharedWriter> {
+        self.writer.clone()
+    }
+}
+
+/// Writes queued notifications from the session's channel until it closes.
+fn notification_writer_loop(receiver: Receiver<Notification>, writer: SharedWriter) {
+    while let Ok(notification) = receiver.recv() {
+        let frame = notification_response(
+            notification.pid,
+            &notification.channel,
+            &notification.payload,
+        );
+        if writer.write_and_flush(&frame).is_err() {
+            break;
+        }
+    }
+}
 
 /// TLS peer information captured during the handshake.
 #[derive(Clone, Debug, Default)]
@@ -86,7 +272,7 @@ type StartupOutcome = Option<(Box<dyn Connection>, Vec<(String, String)>, bool, 
 ///
 /// Returns an I/O error when the socket itself fails. Protocol and SQL errors
 /// are reported to the client and are not returned here.
-pub fn run<Stream: Read + Write + Send + 'static>(
+pub fn run<Stream: Connection + 'static>(
     stream: Stream,
     info: ConnectionInfo,
     shared: Arc<ServerState>,
@@ -246,6 +432,21 @@ pub fn run<Stream: Read + Write + Send + 'static>(
     transport.write_all(&out)?;
     transport.flush()?;
 
+    // From here on all writes go through the shared writer so the
+    // notification thread can deliver messages while this session is idle.
+    let mut transport = Transport::new(transport);
+    let mut notification_tx: Option<Sender<Notification>> = None;
+    let notification_thread = match transport.notification_writer() {
+        Some(writer) => {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            notification_tx = Some(sender);
+            Some(std::thread::spawn(move || {
+                notification_writer_loop(receiver, writer);
+            }))
+        }
+        None => None,
+    };
+
     let isolation = IsolationLevel::parse(
         state
             .gucs
@@ -282,15 +483,19 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         cursors: BTreeMap::new(),
         replication: replication_mode,
         replication_streaming: false,
+        notifications: shared.notifications(),
+        pending_notifications: Arc::new(Mutex::new(Vec::new())),
+        listening_channels: BTreeSet::new(),
+        notify_tx: notification_tx,
     };
 
     loop {
-        let message = match read_frontend_message(&mut transport) {
+        let message = match read_frontend_message(&mut transport.reader) {
             Ok(message) => message,
             Err(PgWireError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
                 let protocol = DbError::protocol_violation(error.to_string());
                 let _ = transport.write_all(&error_response(&protocol.to_fields()));
-                skip_to_sync(&mut transport);
+                skip_to_sync(&mut transport.reader);
                 let _ = transport.write_all(&ready_for_query(session.state.tx_status));
                 let _ = transport.flush();
                 continue;
@@ -313,7 +518,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
             Err(PgWireError::Protocol(reason)) => {
                 let error = DbError::protocol_violation(reason);
                 let _ = transport.write_all(&error_response(&error.to_fields()));
-                skip_to_sync(&mut transport);
+                skip_to_sync(&mut transport.reader);
                 let _ = transport.write_all(&ready_for_query(session.state.tx_status));
                 let _ = transport.flush();
                 continue;
@@ -335,6 +540,7 @@ pub fn run<Stream: Read + Write + Send + 'static>(
         }
     }
 
+    session.notifications.unlisten_all(session.state.backend_pid);
     // An open transaction is rolled back when the connection ends.
     if let Some(engine) = session.engine.clone() {
         let _ = engine.rollback(&mut session.txn);
@@ -349,6 +555,10 @@ pub fn run<Stream: Read + Write + Send + 'static>(
             "[rusty_server] disconnect pid={} user={}",
             session.state.backend_pid, session.state.user
         );
+    }
+    drop(session);
+    if let Some(handle) = notification_thread {
+        let _ = handle.join();
     }
     Ok(())
 }
@@ -404,7 +614,7 @@ fn startup_phase(
                                 authenticated: stream.peer_authenticated(),
                                 common_name: stream.peer_common_name().map(str::to_owned),
                             };
-                            transport = Box::new(stream);
+                            transport = Box::new(NoCloneConnection(stream));
                             tls = true;
                         }
                         Err(error) => {
@@ -679,9 +889,92 @@ struct Session {
     cursors: BTreeMap<String, CursorState>,
     replication: bool,
     replication_streaming: bool,
+    /// Server-wide LISTEN/NOTIFY router.
+    notifications: Arc<NotificationHub>,
+    /// Notifications produced by this session, awaiting commit.
+    pending_notifications: Arc<Mutex<Vec<Notification>>>,
+    /// Channels this session is listening on (for `pg_listening_channels()`).
+    listening_channels: BTreeSet<String>,
+    /// Queue to the per-connection notification writer thread, absent when
+    /// the transport cannot be cloned (TLS).
+    notify_tx: Option<Sender<Notification>>,
 }
 
 impl Session {
+    fn pending_notification_count(&self) -> usize {
+        self.pending_notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn truncate_pending_notifications(&self, len: usize) {
+        self.pending_notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncate(len);
+    }
+
+    fn clear_pending_notifications(&self) {
+        self.pending_notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Publishes queued notifications now (used at commit and for autocommit).
+    fn flush_notifications(&self) {
+        let pending: Vec<Notification> = {
+            let mut guard = self
+                .pending_notifications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for notification in pending {
+            self.notifications.notify(
+                &notification.channel,
+                &notification.payload,
+                &self.state.database,
+                notification.pid,
+            );
+        }
+    }
+
+    /// Decides whether notifications produced by one completed statement are
+    /// kept, published or discarded according to transaction state.
+    fn finish_notifications(
+        &mut self,
+        statement: &Statement,
+        result: &Result<QueryResult, DbError>,
+        pending_before: usize,
+    ) {
+        use rusty_sql::ast::TransactionKind;
+        let transaction_kind = match statement {
+            Statement::Transaction(transaction) => Some(transaction.kind),
+            _ => None,
+        };
+        match result {
+            Err(_) => {
+                if matches!(transaction_kind, Some(TransactionKind::Commit)) {
+                    self.clear_pending_notifications();
+                } else {
+                    self.truncate_pending_notifications(pending_before);
+                }
+            }
+            Ok(query_result) => {
+                let rolled_back = matches!(transaction_kind, Some(TransactionKind::Rollback))
+                    || (matches!(transaction_kind, Some(TransactionKind::Commit))
+                        && query_result.tag == "ROLLBACK");
+                if rolled_back {
+                    self.clear_pending_notifications();
+                } else if matches!(self.state.tx_status, TransactionStatus::Idle) {
+                    self.flush_notifications();
+                }
+            }
+        }
+    }
+
     fn take_cancel(&self) -> bool {
         self.cancel.swap(false, Ordering::SeqCst)
     }
@@ -1796,7 +2089,22 @@ impl Session {
 
     // -- shared ------------------------------------------------------------
 
-    fn execute_statement(&mut self, statement: &Statement, params: &[Datum]) -> Result<QueryResult, DbError> {
+    fn execute_statement(
+        &mut self,
+        statement: &Statement,
+        params: &[Datum],
+    ) -> Result<QueryResult, DbError> {
+        let pending_before = self.pending_notification_count();
+        let result = self.execute_statement_inner(statement, params);
+        self.finish_notifications(statement, &result, pending_before);
+        result
+    }
+
+    fn execute_statement_inner(
+        &mut self,
+        statement: &Statement,
+        params: &[Datum],
+    ) -> Result<QueryResult, DbError> {
         set_catalog_introspect_dir(self.engine.as_deref().map(Engine::data_dir));
         self.state.params = params.to_vec();
         if self.state.failed() && !dispatch::is_transaction_end(statement) {
@@ -1862,7 +2170,9 @@ impl Session {
                 return result;
             }
         }
+        rusty_funcs::set_session_context(Some(self.engine_session_context()));
         let result = dispatch::execute(&mut self.state, statement, params);
+        rusty_funcs::set_session_context(None);
         if let Statement::Set(set) = statement
             && set.local
             && matches!(self.state.tx_status, rusty_pgwire::TransactionStatus::Idle)
@@ -1915,24 +2225,64 @@ impl Session {
         Ok(QueryResult::command("DISCARD"))
     }
 
+    fn channel_name(channel: &rusty_sql::ast::Ident) -> String {
+        if channel.quoted {
+            channel.value.clone()
+        } else {
+            channel.value.to_ascii_lowercase()
+        }
+    }
+
     fn execute_listen(
         &mut self,
-        _listen: &rusty_sql::ast::ListenStmt,
+        listen: &rusty_sql::ast::ListenStmt,
     ) -> Result<QueryResult, DbError> {
+        let channel = Self::channel_name(&listen.channel);
+        self.listening_channels.insert(channel.clone());
+        if let Some(sender) = self.notify_tx.clone() {
+            self.notifications.listen(
+                self.state.backend_pid,
+                &self.state.database,
+                &channel,
+                sender,
+            );
+        }
         Ok(QueryResult::command("LISTEN"))
     }
 
     fn execute_unlisten(
         &mut self,
-        _unlisten: &rusty_sql::ast::UnlistenStmt,
+        unlisten: &rusty_sql::ast::UnlistenStmt,
     ) -> Result<QueryResult, DbError> {
+        use rusty_sql::ast::UnlistenTarget;
+        match &unlisten.target {
+            UnlistenTarget::All => {
+                self.listening_channels.clear();
+                self.notifications.unlisten_all(self.state.backend_pid);
+            }
+            UnlistenTarget::Channel(channel) => {
+                let channel = Self::channel_name(channel);
+                self.listening_channels.remove(&channel);
+                self.notifications.unlisten(self.state.backend_pid, &channel);
+            }
+        }
         Ok(QueryResult::command("UNLISTEN"))
     }
 
     fn execute_notify(
         &mut self,
-        _notify: &rusty_sql::ast::NotifyStmt,
+        notify: &rusty_sql::ast::NotifyStmt,
     ) -> Result<QueryResult, DbError> {
+        let channel = Self::channel_name(&notify.channel);
+        let payload = notify.payload.clone().unwrap_or_default();
+        self.pending_notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Notification {
+                pid: self.state.backend_pid,
+                channel,
+                payload,
+            });
         Ok(QueryResult::command("NOTIFY"))
     }
 
@@ -2131,17 +2481,30 @@ impl Session {
     /// Builds the session snapshot handed to the engine for one statement.
     fn engine_session_context(&self) -> SessionContext {
         let search_path = self.state.gucs.get("search_path").unwrap_or("");
+        let pid = self.state.backend_pid;
+        let pending = Arc::clone(&self.pending_notifications);
         SessionContext {
             user: self.state.effective_user(),
             database: self.state.database.clone(),
             current_schema: first_search_path_schema(search_path),
-            backend_pid: self.state.backend_pid,
+            backend_pid: pid,
             settings: self
                 .state
                 .gucs
                 .settings()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
+            listening_channels: self.listening_channels.iter().cloned().collect(),
+            notify: Some(Arc::new(move |channel, payload| {
+                pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Notification {
+                        pid,
+                        channel,
+                        payload,
+                    });
+            })),
         }
     }
 

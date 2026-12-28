@@ -16,7 +16,7 @@
 //! shutdown is not implemented yet.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -33,6 +33,7 @@ use rusty_txn::{PreparedTransactions, SharedTransactions};
 use crate::auth::{self, AuthConfig};
 use crate::config::Config;
 use crate::engine::Engine;
+use crate::notifications::NotificationHub;
 use crate::session::{self, ConnectionInfo};
 use crate::stats::{StatsHandle, StatsShared};
 
@@ -67,6 +68,8 @@ pub(crate) struct ServerState {
     stats: StatsHandle,
     /// Active backend cancel keys: pid -> (secret_key, cancel flag).
     cancel_registry: Mutex<BTreeMap<i32, (i32, Arc<AtomicBool>)>>,
+    /// LISTEN/NOTIFY listener routing shared by every session.
+    notifications: Arc<NotificationHub>,
 }
 
 impl ServerState {
@@ -97,7 +100,13 @@ impl ServerState {
             next_backend: AtomicI32::new(0),
             stats,
             cancel_registry: Mutex::new(BTreeMap::new()),
+            notifications: Arc::new(NotificationHub::new()),
         }
+    }
+
+    /// Returns the server's LISTEN/NOTIFY router.
+    pub(crate) fn notifications(&self) -> Arc<NotificationHub> {
+        Arc::clone(&self.notifications)
     }
 
     /// Returns the server-wide statistics handle.
@@ -685,7 +694,7 @@ fn accept_tcp(listener: TcpListener, state: Arc<ServerState>) {
                     local: false,
                     address: Some(address.ip()),
                 };
-                spawn_connection(stream, info, Arc::clone(&state));
+                spawn_connection(session::TcpConnection::new(stream), info, Arc::clone(&state));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -715,7 +724,7 @@ fn accept_unix(listener: std::os::unix::net::UnixListener, state: Arc<ServerStat
                     local: true,
                     address: None,
                 };
-                spawn_connection(stream, info, Arc::clone(&state));
+                spawn_connection(session::UnixConnection::new(stream), info, Arc::clone(&state));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL_INTERVAL);
@@ -762,7 +771,7 @@ fn bind_unix(
 /// Starts a detached thread running one connection.
 fn spawn_connection<Stream>(stream: Stream, info: ConnectionInfo, state: Arc<ServerState>)
 where
-    Stream: Read + Write + Send + 'static,
+    Stream: session::Connection + 'static,
 {
     thread::spawn(move || {
         if let Err(error) = session::run(stream, info, state) {
