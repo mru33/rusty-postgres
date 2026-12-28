@@ -46,6 +46,22 @@ pub enum WindowKind {
     Rank,
     /// `dense_rank() OVER (...)`.
     DenseRank,
+    /// `percent_rank() OVER (...)`.
+    PercentRank,
+    /// `cume_dist() OVER (...)`.
+    CumeDist,
+    /// `ntile(buckets) OVER (...)`.
+    Ntile,
+    /// `lag(value [, offset [, default]]) OVER (...)`.
+    Lag,
+    /// `lead(value [, offset [, default]]) OVER (...)`.
+    Lead,
+    /// `first_value(value) OVER (...)`.
+    FirstValue,
+    /// `last_value(value) OVER (...)`.
+    LastValue,
+    /// `nth_value(value, n) OVER (...)`.
+    NthValue,
 }
 
 /// The executable body of a registered function.

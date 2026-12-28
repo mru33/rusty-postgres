@@ -1,7 +1,10 @@
 //! Text-search functions over [`TsVector`] and [`TsQuery`].
 
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_FLOAT4, OID_INT4, OID_TEXT, OID_TSQUERY, OID_TSVECTOR};
+use rusty_types::json::JsonValue;
+use rusty_types::oid::{
+    OID_BOOL, OID_FLOAT4, OID_INT4, OID_JSON, OID_JSONB, OID_TEXT, OID_TSQUERY, OID_TSVECTOR,
+};
 use rusty_types::tsquery::{
     TsQuery, TsQueryLexeme, phraseto_tsquery as phrase_query, plainto_tsquery as plain_query,
     simple_words, to_tsquery as parse_query,
@@ -225,6 +228,98 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         ts_delete,
     )?;
+    scalar(
+        registry,
+        "querytree",
+        &[OID_TSQUERY],
+        OID_TEXT,
+        true,
+        querytree,
+    )?;
+    scalar(
+        registry,
+        "tsq_mcontains",
+        &[OID_TSQUERY, OID_TSQUERY],
+        OID_BOOL,
+        true,
+        tsq_mcontains,
+    )?;
+    scalar(
+        registry,
+        "tsq_mcontained",
+        &[OID_TSQUERY, OID_TSQUERY],
+        OID_BOOL,
+        true,
+        tsq_mcontained,
+    )?;
+    scalar(
+        registry,
+        "ts_rewrite",
+        &[OID_TSQUERY, OID_TSQUERY, OID_TSQUERY],
+        OID_TSQUERY,
+        true,
+        ts_rewrite,
+    )?;
+    for (name, args, function) in [
+        (
+            "json_to_tsvector",
+            &[OID_JSON][..],
+            json_to_tsvector_default as crate::function::ScalarFn,
+        ),
+        (
+            "json_to_tsvector",
+            &[OID_TEXT, OID_JSON],
+            json_to_tsvector_config,
+        ),
+        (
+            "json_to_tsvector",
+            &[OID_JSON, OID_TEXT_ARRAY],
+            json_to_tsvector_filter,
+        ),
+        (
+            "json_to_tsvector",
+            &[OID_JSON, OID_JSONB],
+            json_to_tsvector_filter,
+        ),
+        (
+            "json_to_tsvector",
+            &[OID_TEXT, OID_JSON, OID_TEXT_ARRAY],
+            json_to_tsvector_config_filter,
+        ),
+        (
+            "json_to_tsvector",
+            &[OID_TEXT, OID_JSON, OID_JSONB],
+            json_to_tsvector_config_filter,
+        ),
+        ("jsonb_to_tsvector", &[OID_JSONB], json_to_tsvector_default),
+        (
+            "jsonb_to_tsvector",
+            &[OID_TEXT, OID_JSONB],
+            json_to_tsvector_config,
+        ),
+        (
+            "jsonb_to_tsvector",
+            &[OID_JSONB, OID_TEXT_ARRAY],
+            json_to_tsvector_filter,
+        ),
+        (
+            "jsonb_to_tsvector",
+            &[OID_JSONB, OID_JSONB],
+            json_to_tsvector_filter,
+        ),
+        (
+            "jsonb_to_tsvector",
+            &[OID_TEXT, OID_JSONB, OID_TEXT_ARRAY],
+            json_to_tsvector_config_filter,
+        ),
+        (
+            "jsonb_to_tsvector",
+            &[OID_TEXT, OID_JSONB, OID_JSONB],
+            json_to_tsvector_config_filter,
+        ),
+    ] {
+        scalar(registry, name, args, OID_TSVECTOR, true, function)?;
+    }
     Ok(())
 }
 
@@ -674,4 +769,434 @@ fn ts_delete(args: &[Datum]) -> Result<Datum, FuncError> {
 /// `ts_rank_cd(tsvector, tsquery)`: recognized but not implemented.
 fn ts_rank_cd(_: &[Datum]) -> Result<Datum, FuncError> {
     Err(FuncError::Unsupported("ts_rank_cd is not supported".into()))
+}
+
+/// Removes negated terms from a query, like PostgreSQL's `clean_NOT`.
+///
+/// A removed term makes an `OR` disappear entirely, while `AND` and phrase
+/// nodes keep their surviving operand.
+fn indexable_query(query: &TsQuery) -> Option<TsQuery> {
+    match query {
+        TsQuery::Empty => Some(TsQuery::Empty),
+        TsQuery::Lexeme(lexeme) => Some(TsQuery::Lexeme(lexeme.clone())),
+        TsQuery::Not(_) => None,
+        TsQuery::And(left, right) => match (indexable_query(left), indexable_query(right)) {
+            (None, None) => None,
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (Some(left), Some(right)) => Some(TsQuery::And(Box::new(left), Box::new(right))),
+        },
+        TsQuery::Or(left, right) => Some(TsQuery::Or(
+            Box::new(indexable_query(left)?),
+            Box::new(indexable_query(right)?),
+        )),
+        TsQuery::Phrase {
+            distance,
+            left,
+            right,
+        } => match (indexable_query(left), indexable_query(right)) {
+            (None, None) => None,
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (Some(left), Some(right)) => Some(TsQuery::Phrase {
+                distance: *distance,
+                left: Box::new(left),
+                right: Box::new(right),
+            }),
+        },
+    }
+}
+
+/// `querytree(tsquery)`: the indexable portion of a query.
+///
+/// PostgreSQL returns the empty string for an empty query and `T` when no
+/// positive term remains.
+fn querytree(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    if query.is_empty() {
+        return Ok(Datum::Text(String::new()));
+    }
+    match indexable_query(query) {
+        Some(clean) => Ok(Datum::Text(clean.to_string())),
+        None => Ok(Datum::Text("T".to_owned())),
+    }
+}
+
+/// Collects the distinct lexeme words of a query into `output`.
+fn collect_query_words(query: &TsQuery, output: &mut std::collections::BTreeSet<String>) {
+    match query {
+        TsQuery::Empty => {}
+        TsQuery::Lexeme(lexeme) => {
+            output.insert(lexeme.word.clone());
+        }
+        TsQuery::And(left, right) | TsQuery::Or(left, right) => {
+            collect_query_words(left, output);
+            collect_query_words(right, output);
+        }
+        TsQuery::Not(operand) => collect_query_words(operand, output),
+        TsQuery::Phrase { left, right, .. } => {
+            collect_query_words(left, output);
+            collect_query_words(right, output);
+        }
+    }
+}
+
+/// `tsq_mcontains(query, ex)`: whether all lexeme words of `ex` occur in
+/// `query`.
+fn tsq_mcontains(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    let ex = tsquery_arg(args, 1)?;
+    let mut query_words = std::collections::BTreeSet::new();
+    let mut ex_words = std::collections::BTreeSet::new();
+    collect_query_words(query, &mut query_words);
+    collect_query_words(ex, &mut ex_words);
+    Ok(Datum::Bool(
+        ex_words.iter().all(|word| query_words.contains(word)),
+    ))
+}
+
+/// `tsq_mcontained(query, ex)`: whether all lexeme words of `query` occur in
+/// `ex`.
+fn tsq_mcontained(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    let ex = tsquery_arg(args, 1)?;
+    let mut query_words = std::collections::BTreeSet::new();
+    let mut ex_words = std::collections::BTreeSet::new();
+    collect_query_words(query, &mut query_words);
+    collect_query_words(ex, &mut ex_words);
+    Ok(Datum::Bool(
+        query_words.iter().all(|word| ex_words.contains(word)),
+    ))
+}
+
+/// Compares two query trees for equality, ignoring lexeme weights and prefix
+/// flags, matching PostgreSQL's `QTNEq`.
+fn queries_equal(left: &TsQuery, right: &TsQuery) -> bool {
+    match (left, right) {
+        (TsQuery::Empty, TsQuery::Empty) => true,
+        (TsQuery::Lexeme(a), TsQuery::Lexeme(b)) => a.word == b.word,
+        (TsQuery::And(a, b), TsQuery::And(c, d)) | (TsQuery::Or(a, b), TsQuery::Or(c, d)) => {
+            queries_equal(a, c) && queries_equal(b, d)
+        }
+        (TsQuery::Not(a), TsQuery::Not(b)) => queries_equal(a, b),
+        (
+            TsQuery::Phrase {
+                distance: a,
+                left: b,
+                right: c,
+            },
+            TsQuery::Phrase {
+                distance: x,
+                left: y,
+                right: z,
+            },
+        ) => a == x && queries_equal(b, y) && queries_equal(c, z),
+        _ => false,
+    }
+}
+
+/// Flattens nested `AND` or `OR` nodes of the same kind into `output`.
+fn flatten_query<'a>(query: &'a TsQuery, is_and: bool, output: &mut Vec<&'a TsQuery>) {
+    match query {
+        TsQuery::And(left, right) if is_and => {
+            flatten_query(left, is_and, output);
+            flatten_query(right, is_and, output);
+        }
+        TsQuery::Or(left, right) if !is_and => {
+            flatten_query(left, is_and, output);
+            flatten_query(right, is_and, output);
+        }
+        other => output.push(other),
+    }
+}
+
+/// Combines flattened operands with `AND` or `OR`, returning `None` when
+/// there are no operands.
+fn combine_query_parts(parts: Vec<TsQuery>, is_and: bool) -> Option<TsQuery> {
+    let mut iter = parts.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |left, right| {
+        if is_and {
+            TsQuery::And(Box::new(left), Box::new(right))
+        } else {
+            TsQuery::Or(Box::new(left), Box::new(right))
+        }
+    }))
+}
+
+/// Rewrites one query tree node, returning `None` when the node is deleted.
+fn rewrite_query_node(node: &TsQuery, target: &TsQuery, substitute: &TsQuery) -> Option<TsQuery> {
+    if queries_equal(node, target) {
+        return if substitute.is_empty() {
+            None
+        } else {
+            Some(substitute.clone())
+        };
+    }
+    match node {
+        TsQuery::Empty => Some(TsQuery::Empty),
+        TsQuery::Lexeme(_) => Some(node.clone()),
+        TsQuery::Not(operand) => rewrite_query_node(operand, target, substitute)
+            .map(|inner| TsQuery::Not(Box::new(inner))),
+        TsQuery::Phrase {
+            distance,
+            left,
+            right,
+        } => {
+            let new_left = rewrite_query_node(left, target, substitute);
+            let new_right = rewrite_query_node(right, target, substitute);
+            match (new_left, new_right) {
+                (None, None) => None,
+                (Some(left), None) => Some(left),
+                (None, Some(right)) => Some(right),
+                (Some(left), Some(right)) => Some(TsQuery::Phrase {
+                    distance: *distance,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }),
+            }
+        }
+        TsQuery::And(left, right) => {
+            rewrite_binary_query(node, left, right, true, target, substitute)
+        }
+        TsQuery::Or(left, right) => {
+            rewrite_binary_query(node, left, right, false, target, substitute)
+        }
+    }
+}
+
+/// Rewrites an `AND`/`OR` node, supporting replacement of a subset of its
+/// flattened operands.
+fn rewrite_binary_query(
+    node: &TsQuery,
+    left: &TsQuery,
+    right: &TsQuery,
+    is_and: bool,
+    target: &TsQuery,
+    substitute: &TsQuery,
+) -> Option<TsQuery> {
+    let target_is_same_op = if is_and {
+        matches!(target, TsQuery::And(_, _))
+    } else {
+        matches!(target, TsQuery::Or(_, _))
+    };
+    if target_is_same_op {
+        let mut node_parts = Vec::new();
+        let mut target_parts = Vec::new();
+        flatten_query(node, is_and, &mut node_parts);
+        flatten_query(target, is_and, &mut target_parts);
+        if target_parts.len() <= node_parts.len() {
+            let mut matched = vec![false; node_parts.len()];
+            let all_match = target_parts.iter().all(|wanted| {
+                let found = node_parts
+                    .iter()
+                    .enumerate()
+                    .position(|(index, candidate)| {
+                        !matched[index] && queries_equal(candidate, wanted)
+                    });
+                if let Some(index) = found {
+                    matched[index] = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if all_match {
+                let mut parts = Vec::new();
+                for (index, part) in node_parts.iter().enumerate() {
+                    if matched[index] {
+                        continue;
+                    }
+                    if let Some(rewritten) = rewrite_query_node(part, target, substitute) {
+                        parts.push(rewritten);
+                    }
+                }
+                if !substitute.is_empty() {
+                    parts.push(substitute.clone());
+                }
+                return combine_query_parts(parts, is_and);
+            }
+        }
+    }
+    let new_left = rewrite_query_node(left, target, substitute);
+    let new_right = rewrite_query_node(right, target, substitute);
+    match (new_left, new_right) {
+        (None, None) => None,
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (Some(left), Some(right)) => Some(if is_and {
+            TsQuery::And(Box::new(left), Box::new(right))
+        } else {
+            TsQuery::Or(Box::new(left), Box::new(right))
+        }),
+    }
+}
+
+/// `ts_rewrite(query, target, substitute)`.
+fn ts_rewrite(args: &[Datum]) -> Result<Datum, FuncError> {
+    let query = tsquery_arg(args, 0)?;
+    let target = tsquery_arg(args, 1)?;
+    let substitute = tsquery_arg(args, 2)?;
+    if query.is_empty() || target.is_empty() {
+        return Ok(Datum::TsQuery(query.clone()));
+    }
+    let rewritten = rewrite_query_node(query, target, substitute).unwrap_or(TsQuery::Empty);
+    Ok(Datum::TsQuery(rewritten))
+}
+
+/// Categories selected by a `json_to_tsvector` filter.
+#[derive(Clone, Copy)]
+struct JsonFilter {
+    string: bool,
+    numeric: bool,
+    boolean: bool,
+    key: bool,
+}
+
+impl JsonFilter {
+    /// Filter including every JSON token category.
+    const ALL: Self = Self {
+        string: true,
+        numeric: true,
+        boolean: true,
+        key: true,
+    };
+
+    /// Parses a filter from a `text[]` or JSON array of strings.
+    fn parse(value: &Datum) -> Result<Self, FuncError> {
+        let mut filter = Self {
+            string: false,
+            numeric: false,
+            boolean: false,
+            key: false,
+        };
+        match value {
+            Datum::Array(items) => {
+                for item in items {
+                    match item {
+                        Datum::Text(token) => filter.apply_token(token)?,
+                        other => return Err(wrong_type("text", Some(other))),
+                    }
+                }
+            }
+            Datum::Json(text) | Datum::Jsonb(text) => {
+                let parsed = JsonValue::parse(text)
+                    .map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+                let JsonValue::Array(items) = parsed else {
+                    return Err(FuncError::InvalidArgument(
+                        "filter must be a JSON array of strings".into(),
+                    ));
+                };
+                for item in items {
+                    match item {
+                        JsonValue::String(token) => filter.apply_token(&token)?,
+                        _ => {
+                            return Err(FuncError::InvalidArgument(
+                                "filter must be a JSON array of strings".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            other => return Err(wrong_type("text[]", Some(other))),
+        }
+        Ok(filter)
+    }
+
+    /// Applies one filter keyword.
+    fn apply_token(&mut self, token: &str) -> Result<(), FuncError> {
+        match token.to_ascii_lowercase().as_str() {
+            "string" => self.string = true,
+            "numeric" => self.numeric = true,
+            "boolean" => self.boolean = true,
+            "key" => self.key = true,
+            "all" => *self = Self::ALL,
+            _ => {
+                return Err(FuncError::InvalidArgument(format!(
+                    "unrecognized value in filter: \"{token}\""
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Collects the tokenizable words of a JSON value according to `filter`.
+fn collect_json_words(value: &JsonValue, filter: JsonFilter, words: &mut Vec<String>) {
+    match value {
+        JsonValue::Null => {}
+        JsonValue::Bool(flag) => {
+            if filter.boolean {
+                words.extend(simple_words(if *flag { "true" } else { "false" }, &[]));
+            }
+        }
+        JsonValue::Number(number) => {
+            if filter.numeric {
+                words.extend(simple_words(number, &[]));
+            }
+        }
+        JsonValue::String(text) => {
+            if filter.string {
+                words.extend(simple_words(text, &[]));
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_json_words(item, filter, words);
+            }
+        }
+        JsonValue::Object(entries) => {
+            for (key, item) in entries {
+                if filter.key {
+                    words.extend(simple_words(key, &[]));
+                }
+                collect_json_words(item, filter, words);
+            }
+        }
+    }
+}
+
+/// Shared implementation of the `json_to_tsvector`/`jsonb_to_tsvector`
+/// overloads.
+fn json_to_tsvector_value(value: &Datum, filter: JsonFilter) -> Result<Datum, FuncError> {
+    let text = match value {
+        Datum::Json(text) | Datum::Jsonb(text) => text,
+        other => return Err(wrong_type("json", Some(other))),
+    };
+    let parsed =
+        JsonValue::parse(text).map_err(|error| FuncError::InvalidArgument(error.to_string()))?;
+    let mut words = Vec::new();
+    collect_json_words(&parsed, filter, &mut words);
+    Ok(Datum::TsVector(build_vector(&words)?))
+}
+
+/// `json_to_tsvector(document)` and `jsonb_to_tsvector(document)`.
+fn json_to_tsvector_default(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().ok_or_else(|| wrong_type("json", None))?;
+    json_to_tsvector_value(value, JsonFilter::ALL)
+}
+
+/// `json_to_tsvector(config, document)` and `jsonb_to_tsvector(config,
+/// document)`.
+fn json_to_tsvector_config(args: &[Datum]) -> Result<Datum, FuncError> {
+    text_arg(args, 0)?;
+    let value = args.get(1).ok_or_else(|| wrong_type("json", None))?;
+    json_to_tsvector_value(value, JsonFilter::ALL)
+}
+
+/// `json_to_tsvector(document, filter)` and `jsonb_to_tsvector(document,
+/// filter)`.
+fn json_to_tsvector_filter(args: &[Datum]) -> Result<Datum, FuncError> {
+    let value = args.first().ok_or_else(|| wrong_type("json", None))?;
+    let filter = args.get(1).ok_or_else(|| wrong_type("text[]", None))?;
+    json_to_tsvector_value(value, JsonFilter::parse(filter)?)
+}
+
+/// `json_to_tsvector(config, document, filter)` and
+/// `jsonb_to_tsvector(config, document, filter)`.
+fn json_to_tsvector_config_filter(args: &[Datum]) -> Result<Datum, FuncError> {
+    text_arg(args, 0)?;
+    let value = args.get(1).ok_or_else(|| wrong_type("json", None))?;
+    let filter = args.get(2).ok_or_else(|| wrong_type("text[]", None))?;
+    json_to_tsvector_value(value, JsonFilter::parse(filter)?)
 }

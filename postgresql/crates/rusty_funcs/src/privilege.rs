@@ -508,6 +508,26 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         column_privilege,
     )?;
+
+    const GENERIC_PRIVILEGE_SIGNATURES: [&[u32]; 6] = [
+        &[OID_TEXT, OID_TEXT],
+        &[OID_OID, OID_TEXT],
+        &[OID_TEXT, OID_TEXT, OID_TEXT],
+        &[OID_TEXT, OID_OID, OID_TEXT],
+        &[OID_OID, OID_TEXT, OID_TEXT],
+        &[OID_OID, OID_OID, OID_TEXT],
+    ];
+    for name in [
+        "has_foreign_data_wrapper_privilege",
+        "has_largeobject_privilege",
+        "has_parameter_privilege",
+        "has_server_privilege",
+        "has_tablespace_privilege",
+    ] {
+        for args in GENERIC_PRIVILEGE_SIGNATURES {
+            scalar(registry, name, args, OID_BOOL, true, generic_privilege)?;
+        }
+    }
     Ok(())
 }
 

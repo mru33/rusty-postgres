@@ -207,6 +207,22 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             function,
         )?;
     }
+    scalar(
+        registry,
+        "array_larger",
+        &[OID_ANY, OID_ANY],
+        OID_ANY,
+        true,
+        array_larger,
+    )?;
+    scalar(
+        registry,
+        "array_smaller",
+        &[OID_ANY, OID_ANY],
+        OID_ANY,
+        true,
+        array_smaller,
+    )?;
     scalar(registry, "unnest", &[OID_ANY], OID_ANY, true, unnest)?;
     scalar(
         registry,
@@ -744,6 +760,34 @@ array_compare!(array_lt, std::cmp::Ordering::is_lt);
 array_compare!(array_le, std::cmp::Ordering::is_le);
 array_compare!(array_gt, std::cmp::Ordering::is_gt);
 array_compare!(array_ge, std::cmp::Ordering::is_ge);
+
+/// Extracts an array argument as an owned datum.
+fn array_datum(args: &[Datum], index: usize) -> Result<Datum, FuncError> {
+    array_arg(args, index)?;
+    Ok(args[index].clone())
+}
+
+/// `array_larger(anyarray, anyarray)`: the lexicographically larger array.
+fn array_larger(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = array_datum(args, 0)?;
+    let right = array_datum(args, 1)?;
+    if compare_values(&left, &right)? == Ordering::Greater {
+        Ok(left)
+    } else {
+        Ok(right)
+    }
+}
+
+/// `array_smaller(anyarray, anyarray)`: the lexicographically smaller array.
+fn array_smaller(args: &[Datum]) -> Result<Datum, FuncError> {
+    let left = array_datum(args, 0)?;
+    let right = array_datum(args, 1)?;
+    if compare_values(&left, &right)? == Ordering::Less {
+        Ok(left)
+    } else {
+        Ok(right)
+    }
+}
 
 /// `unnest(array)`: returns the whole array as one value.
 ///

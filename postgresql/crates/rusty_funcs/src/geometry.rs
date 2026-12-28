@@ -150,6 +150,16 @@ fn register_constructors(registry: &mut Registry) -> Result<(), FuncError> {
     reg!(registry, "diagonal", [OID_BOX], OID_LSEG, box_diagonal);
     reg!(registry, "#", [OID_PATH], OID_INT4, path_npoints);
     reg!(registry, "#", [OID_POLYGON], OID_INT4, polygon_npoints);
+    reg!(registry, "npoints", [OID_BOX], OID_INT4, box_npoints);
+    reg!(registry, "npoints", [OID_PATH], OID_INT4, path_npoints);
+    reg!(
+        registry,
+        "npoints",
+        [OID_POLYGON],
+        OID_INT4,
+        polygon_npoints
+    );
+    reg!(registry, "npoints", [OID_CIRCLE], OID_INT4, circle_npoints);
     reg!(registry, "@-@", [OID_LSEG], OID_FLOAT8, lseg_length);
     reg!(registry, "@-@", [OID_PATH], OID_FLOAT8, path_length);
     reg!(registry, "isopen", [OID_PATH], OID_BOOL, path_isopen);
@@ -1136,6 +1146,18 @@ fn path_npoints(args: &[Datum]) -> Result<Datum, FuncError> {
 
 fn polygon_npoints(args: &[Datum]) -> Result<Datum, FuncError> {
     Ok(Datum::Int4(polygon_arg(args, 0)?.npoints() as i32))
+}
+
+/// `npoints(box)`: a box is represented by its two opposite corners.
+fn box_npoints(args: &[Datum]) -> Result<Datum, FuncError> {
+    box_arg(args, 0)?;
+    Ok(Datum::Int4(2))
+}
+
+/// `npoints(circle)`: a circle is represented by its center point.
+fn circle_npoints(args: &[Datum]) -> Result<Datum, FuncError> {
+    circle_arg(args, 0)?;
+    Ok(Datum::Int4(1))
 }
 
 fn lseg_length(args: &[Datum]) -> Result<Datum, FuncError> {
