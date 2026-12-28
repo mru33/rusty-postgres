@@ -2600,6 +2600,9 @@ fn needs_engine(statement: &Statement) -> bool {
 fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
     use rusty_sql::ast::SelectBody;
 
+    if crate::engine::select_uses_sequence_function(select) {
+        return true;
+    }
     if !select.order_by.is_empty() || select.limit.is_some() || select.offset.is_some() {
         return true;
     }

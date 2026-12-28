@@ -66,6 +66,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     session::register(registry)?;
     aggregate::register(registry)?;
     register_windows(registry)?;
+    crate::sequence::register(registry)?;
     Ok(())
 }
 

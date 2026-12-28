@@ -133,6 +133,7 @@ mod pg_catalog_intro;
 mod privilege;
 mod range;
 mod registry;
+mod sequence;
 mod session;
 mod sha2;
 mod size;
