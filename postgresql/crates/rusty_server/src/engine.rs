@@ -17278,6 +17278,91 @@ impl EngineInner {
             .collect())
     }
 
+    /// Qualifies unqualified relation references in a stored view query so
+    /// the view definition stays valid regardless of the search path used
+    /// when it is later re-created (for example during `pg_dump` restore,
+    /// which sets `search_path = ''`).
+    fn qualify_view_query(&self, select: &mut SelectStmt) {
+        let mut ctes = BTreeSet::new();
+        self.qualify_view_select(select, &mut ctes);
+    }
+
+    fn qualify_view_select(&self, select: &mut SelectStmt, ctes: &mut BTreeSet<String>) {
+        if let Some(with) = &mut select.with {
+            for cte in &with.ctes {
+                ctes.insert(cte.name.value.to_ascii_lowercase());
+            }
+            for cte in &mut with.ctes {
+                if let Statement::Select(inner) = cte.query.as_mut() {
+                    self.qualify_view_select(inner, ctes);
+                }
+            }
+        }
+        self.qualify_view_body(&mut select.body, ctes);
+    }
+
+    fn qualify_view_body(&self, body: &mut SelectBody, ctes: &BTreeSet<String>) {
+        match body {
+            SelectBody::Simple(simple) => {
+                for item in &mut simple.from {
+                    self.qualify_view_from_item(item, ctes);
+                }
+            }
+            SelectBody::SetOp(operation) => {
+                self.qualify_view_body(&mut operation.left, ctes);
+                self.qualify_view_body(&mut operation.right, ctes);
+            }
+            SelectBody::Nested(inner) => {
+                let mut inner_ctes = ctes.clone();
+                self.qualify_view_select(inner, &mut inner_ctes);
+            }
+            SelectBody::Values { .. } => {}
+        }
+    }
+
+    fn qualify_view_from_item(&self, item: &mut FromItem, ctes: &BTreeSet<String>) {
+        self.qualify_view_relation(&mut item.relation, ctes);
+        for join in &mut item.joins {
+            self.qualify_view_relation(&mut join.relation, ctes);
+        }
+    }
+
+    fn qualify_view_relation(&self, relation: &mut FromRelation, ctes: &BTreeSet<String>) {
+        match relation {
+            FromRelation::Table { name, .. } => {
+                if name.parts.len() != 1 {
+                    return;
+                }
+                let base = name.parts[0].value.to_ascii_lowercase();
+                if ctes.contains(&base) {
+                    return;
+                }
+                let Ok(target) = self.resolve_relation(name) else {
+                    return;
+                };
+                let Ok(namespace) = self.catalog.namespace_by_oid(target.namespace) else {
+                    return;
+                };
+                let table = name.parts.remove(0);
+                name.parts.push(Ident {
+                    value: namespace.name.clone(),
+                    quoted: true,
+                    span: table.span,
+                });
+                name.parts.push(table);
+            }
+            FromRelation::Subquery { query, .. } => {
+                let mut inner_ctes = ctes.clone();
+                self.qualify_view_select(query, &mut inner_ctes);
+            }
+            FromRelation::TableSample { relation, .. } => {
+                self.qualify_view_relation(relation, ctes);
+            }
+            FromRelation::Join { item, .. } => self.qualify_view_from_item(item, ctes),
+            FromRelation::Function { .. } | FromRelation::RowsFrom { .. } => {}
+        }
+    }
+
     fn create_view(
         &mut self,
         create: &CreateViewStmt,
@@ -17304,7 +17389,9 @@ impl EngineInner {
             }
         }
         let columns = self.view_columns(&create.query, &create.columns, session_id)?;
-        let query_text = rusty_sql::deparse_statement(&Statement::Select((*create.query).clone()));
+        let mut qualified_query = (*create.query).clone();
+        self.qualify_view_query(&mut qualified_query);
+        let query_text = rusty_sql::deparse_statement(&Statement::Select(qualified_query));
         let mut referenced = Vec::new();
         collect_select_relations(&create.query, &mut referenced);
         let mut dependencies = Vec::new();
@@ -17594,7 +17681,9 @@ impl EngineInner {
             ));
         }
         let columns = self.view_columns(&create.query, &create.columns, session_id)?;
-        let query_text = rusty_sql::deparse_statement(&Statement::Select((*create.query).clone()));
+        let mut qualified_query = (*create.query).clone();
+        self.qualify_view_query(&mut qualified_query);
+        let query_text = rusty_sql::deparse_statement(&Statement::Select(qualified_query));
         let mut referenced = Vec::new();
         collect_select_relations(&create.query, &mut referenced);
         let mut dependencies = Vec::new();
