@@ -38,7 +38,7 @@ use std::thread;
 
 use rusty_catalog::{
     Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry,
-    ENCODING_UTF8, FunctionEntry, FunctionKind, IndexEntry, Namespace, Oid, PG_ATTRDEF_RELATION,
+    ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind, IndexEntry, Namespace, Oid, PG_ATTRDEF_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_DATABASE_RELATION,
     PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION,
     PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION, PG_PARTITIONED_TABLE_RELATION, PG_POLICY_RELATION,
@@ -94,8 +94,9 @@ use rusty_wal::{WalConfig, WalWriter};
 
 use crate::ddl::{
     DDL_FILE, DatabaseMeta, DdlState, DomainCheck, FunctionMeta, LanguageMeta, NamespaceMeta,
-    PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TablespaceMeta, TriggerMeta,
-    TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state, write_ddl_state,
+    PolicyMeta, RoleMeta, SequenceMeta, TableCheckMeta, TableForeignKeyMeta, TablespaceMeta,
+    TriggerMeta, TypeAttribute, TypeMeta, UserTypeKind, ViewMeta, read_ddl_state,
+    write_ddl_state,
 };
 use crate::dispatch::{QueryResult, field_description};
 use crate::error::{DbError, sqlstate};
@@ -697,6 +698,31 @@ impl Engine {
             .map_err(catalog_error)?
             .with_columns(check.columns.clone())
             .with_expression(check.expression.clone());
+            catalog.add_constraint(entry).map_err(catalog_error)?;
+        }
+        for foreign_key in ddl.foreign_keys.values() {
+            let constraint_oid = Oid::new(foreign_key.oid);
+            if catalog.constraint_by_oid(constraint_oid).is_ok()
+                || catalog.relation_by_oid(Oid::new(foreign_key.relation)).is_err()
+                || catalog
+                    .relation_by_oid(Oid::new(foreign_key.referenced_relation))
+                    .is_err()
+            {
+                continue;
+            }
+            let entry = rusty_catalog::ConstraintEntry::new(
+                constraint_oid,
+                &foreign_key.name,
+                Oid::new(foreign_key.namespace),
+                Oid::new(foreign_key.relation),
+                rusty_catalog::ConstraintKind::ForeignKey,
+            )
+            .map_err(catalog_error)?
+            .with_columns(foreign_key.columns.clone())
+            .with_referenced_relation(Oid::new(foreign_key.referenced_relation))
+            .with_referenced_columns(foreign_key.referenced_columns.clone())
+            .with_on_delete(foreign_key.on_delete)
+            .with_on_update(foreign_key.on_update);
             catalog.add_constraint(entry).map_err(catalog_error)?;
         }
         apply_rel_acls_to_catalog(&mut catalog, &ddl);
@@ -1346,6 +1372,143 @@ impl CheckConstraint {
     }
 }
 
+/// Runtime description of one relation used by foreign key enforcement.
+#[derive(Clone, Debug)]
+struct RelationRuntime {
+    method: AccessMethod,
+    attnums: Vec<i16>,
+    type_oids: Vec<u32>,
+    defaults: Vec<Option<String>>,
+}
+
+impl RelationRuntime {
+    fn position(&self, attnum: i16) -> Option<usize> {
+        self.attnums
+            .iter()
+            .position(|candidate| *candidate == attnum)
+    }
+}
+
+/// A foreign key constraint prepared for row-level enforcement.
+#[derive(Clone, Debug)]
+struct ForeignKeyDef {
+    name: String,
+    child_oid: u32,
+    child_name: String,
+    child_columns: Vec<usize>,
+    child_types: Vec<u32>,
+    child_defaults: Vec<Option<String>>,
+    parent_oid: u32,
+    parent_name: String,
+    parent_columns: Vec<usize>,
+    on_delete: ForeignKeyAction,
+    on_update: ForeignKeyAction,
+}
+
+fn foreign_key_child_violation(relation: &str, name: &str) -> DbError {
+    DbError::new(
+        "23503",
+        format!("insert or update on table \"{relation}\" violates foreign key constraint \"{name}\""),
+    )
+}
+
+fn foreign_key_parent_violation(parent: &str, name: &str, child: &str) -> DbError {
+    DbError::new(
+        "23503",
+        format!(
+            "update or delete on table \"{parent}\" violates foreign key constraint \"{name}\" on table \"{child}\""
+        ),
+    )
+}
+
+fn extract_key(row: &[Datum], positions: &[usize]) -> Option<Vec<Datum>> {
+    let mut key = Vec::with_capacity(positions.len());
+    for position in positions {
+        let value = row.get(*position)?;
+        if value.is_null() {
+            return None;
+        }
+        key.push(value.clone());
+    }
+    Some(key)
+}
+
+fn extract_values(row: &[Datum], positions: &[usize]) -> Vec<Datum> {
+    positions
+        .iter()
+        .map(|position| row.get(*position).cloned().unwrap_or(Datum::Null))
+        .collect()
+}
+
+fn key_matches(row: &[Datum], positions: &[usize], key: &[Datum]) -> bool {
+    positions.len() == key.len()
+        && positions
+            .iter()
+            .zip(key)
+            .all(|(position, value)| row.get(*position) == Some(value))
+}
+
+fn foreign_key_default(foreign_key: &ForeignKeyDef, index: usize) -> Result<Datum, DbError> {
+    let Some(expression) = foreign_key
+        .child_defaults
+        .get(index)
+        .and_then(|default| default.as_deref())
+    else {
+        return Ok(Datum::Null);
+    };
+    let value = eval_constant_expr(expression)?;
+    if value.is_null() {
+        return Ok(value);
+    }
+    let type_oid = foreign_key
+        .child_types
+        .get(index)
+        .copied()
+        .unwrap_or(oid::OID_TEXT);
+    if value.type_oid() == type_oid {
+        return Ok(value);
+    }
+    cast(&value, type_oid).map_err(|error| DbError::new(error.sqlstate(), error.to_string()))
+}
+
+fn same_column_set(left: &[i16], right: &[i16]) -> bool {
+    if left.is_empty() || left.len() != right.len() {
+        return false;
+    }
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right && !left.contains(&0)
+}
+
+fn visible_positions(relation: &Relation, columns: &[i16]) -> Result<Vec<usize>, DbError> {
+    columns
+        .iter()
+        .map(|attnum| {
+            relation
+                .visible_attributes()
+                .position(|attribute| attribute.attnum == *attnum)
+                .ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        format!("column {attnum} of relation \"{}\" is missing", relation.name),
+                    )
+                })
+        })
+        .collect()
+}
+
+fn reference_action(action: Option<rusty_sql::ast::ReferenceAction>) -> ForeignKeyAction {
+    match action {
+        Some(rusty_sql::ast::ReferenceAction::Cascade) => ForeignKeyAction::Cascade,
+        Some(rusty_sql::ast::ReferenceAction::Restrict) => ForeignKeyAction::Restrict,
+        Some(rusty_sql::ast::ReferenceAction::NoAction) | None => ForeignKeyAction::NoAction,
+        Some(rusty_sql::ast::ReferenceAction::SetNull) => ForeignKeyAction::SetNull,
+        Some(rusty_sql::ast::ReferenceAction::SetDefault) => ForeignKeyAction::SetDefault,
+    }
+}
+
 /// Heap or columnar relations and the MVCC view of one statement, shared by
 /// the executor's scan providers and modification sinks.
 struct HeapStore {
@@ -1355,6 +1518,8 @@ struct HeapStore {
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
+    relation_runtime: BTreeMap<u32, RelationRuntime>,
+    foreign_keys: Vec<ForeignKeyDef>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     virtual_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
     clog: Clog,
@@ -1362,8 +1527,8 @@ struct HeapStore {
     xid: TransactionId,
     command_id: CommandId,
     sink_oid: Oid,
-    consumed: BTreeSet<Tid>,
-    consumed_row_ids: BTreeSet<RowId>,
+    consumed: BTreeSet<(u32, Tid)>,
+    consumed_row_ids: BTreeSet<(u32, RowId)>,
     dirty: BTreeSet<u32>,
     inserted: u64,
     updated: u64,
@@ -1462,12 +1627,345 @@ impl HeapStore {
         }
     }
 
-    fn insert_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
-        let oid = self.sink_oid;
+    /// Returns a snapshot that sees this transaction's changes from the
+    /// current command, used for foreign key lookups and actions.
+    fn own_snapshot(&self) -> Snapshot {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.set_curcid(CommandId::from_u32(
+            self.command_id.as_u32().saturating_add(1),
+        ));
+        snapshot
+    }
+
+    fn runtime_for(&self, oid: Oid) -> Result<RelationRuntime, DbError> {
+        self.relation_runtime
+            .get(&oid.value())
+            .cloned()
+            .ok_or_else(|| {
+                DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    format!("relation OID {} is not open", oid.value()),
+                )
+            })
+    }
+
+    /// Scans all rows visible to `snapshot`, keeping raw tuple / row ids.
+    fn scan_relation_rows_with_tids(
+        &mut self,
+        oid: Oid,
+        snapshot: &Snapshot,
+    ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
+        let runtime = self.runtime_for(oid)?;
+        match runtime.method {
+            AccessMethod::Heap => {
+                let table = ensure_storage(
+                    &mut self.relations,
+                    &self.data_dir,
+                    oid,
+                    AccessMethod::Heap,
+                )?;
+                let TableStorage::Heap(table) = table else {
+                    return Err(wrong_storage());
+                };
+                Ok(table
+                    .scan(snapshot, &self.clog, self.xid)
+                    .map_err(heap_error)?
+                    .into_iter()
+                    .map(|tuple| (tuple.values, encode_heap_tid(tuple.tid)))
+                    .collect())
+            }
+            AccessMethod::Columnar => {
+                let table = ensure_storage(
+                    &mut self.relations,
+                    &self.data_dir,
+                    oid,
+                    AccessMethod::Columnar,
+                )?;
+                let TableStorage::Columnar(table) = table else {
+                    return Err(wrong_storage());
+                };
+                let request = ScanRequest::all(table.column_count());
+                let context = MvccScan::new(snapshot, &self.clog, self.xid);
+                let mut scan = table
+                    .scan_mvcc(&request, &context)
+                    .map_err(columnar_error)?;
+                let mut rows = Vec::new();
+                while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
+                    for (row, id) in batch.rows.into_iter().zip(batch.row_ids) {
+                        rows.push((row, encode_row_id(id)));
+                    }
+                }
+                Ok(rows)
+            }
+        }
+    }
+
+    fn parent_row_exists(
+        &mut self,
+        foreign_key: &ForeignKeyDef,
+        key: &[Datum],
+    ) -> Result<bool, DbError> {
+        let snapshot = self.own_snapshot();
+        let rows =
+            self.scan_relation_rows_with_tids(Oid::new(foreign_key.parent_oid), &snapshot)?;
+        Ok(rows
+            .iter()
+            .any(|(row, _)| key_matches(row, &foreign_key.parent_columns, key)))
+    }
+
+    fn check_row_foreign_keys(&mut self, relation: Oid, row: &[Datum]) -> Result<(), DbError> {
+        let definitions: Vec<ForeignKeyDef> = self
+            .foreign_keys
+            .iter()
+            .filter(|foreign_key| foreign_key.child_oid == relation.value())
+            .cloned()
+            .collect();
+        for foreign_key in definitions {
+            let Some(key) = extract_key(row, &foreign_key.child_columns) else {
+                continue;
+            };
+            let mut exists = self.parent_row_exists(&foreign_key, &key)?;
+            if !exists && foreign_key.parent_oid == relation.value() {
+                exists = extract_key(row, &foreign_key.parent_columns).as_deref()
+                    == Some(key.as_slice());
+            }
+            if !exists {
+                return Err(foreign_key_child_violation(
+                    &foreign_key.child_name,
+                    &foreign_key.name,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn matching_referencing_rows(
+        &mut self,
+        foreign_key: &ForeignKeyDef,
+        parent_key: &[Datum],
+    ) -> Result<Vec<(Vec<Datum>, u64)>, DbError> {
+        let snapshot = self.own_snapshot();
+        let rows =
+            self.scan_relation_rows_with_tids(Oid::new(foreign_key.child_oid), &snapshot)?;
+        Ok(rows
+            .into_iter()
+            .filter(|(row, _)| {
+                extract_key(row, &foreign_key.child_columns).as_deref() == Some(parent_key)
+            })
+            .collect())
+    }
+
+    fn check_parent_delete_restrict(
+        &mut self,
+        relation: Oid,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        let definitions: Vec<ForeignKeyDef> = self
+            .foreign_keys
+            .iter()
+            .filter(|foreign_key| {
+                foreign_key.parent_oid == relation.value()
+                    && matches!(
+                        foreign_key.on_delete,
+                        ForeignKeyAction::NoAction | ForeignKeyAction::Restrict
+                    )
+            })
+            .cloned()
+            .collect();
+        for foreign_key in definitions {
+            let Some(key) = extract_key(row, &foreign_key.parent_columns) else {
+                continue;
+            };
+            if !self
+                .matching_referencing_rows(&foreign_key, &key)?
+                .is_empty()
+            {
+                return Err(foreign_key_parent_violation(
+                    &foreign_key.parent_name,
+                    &foreign_key.name,
+                    &foreign_key.child_name,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_parent_update_restrict(
+        &mut self,
+        relation: Oid,
+        old: &[Datum],
+        new: &[Datum],
+    ) -> Result<(), DbError> {
+        let definitions: Vec<ForeignKeyDef> = self
+            .foreign_keys
+            .iter()
+            .filter(|foreign_key| {
+                foreign_key.parent_oid == relation.value()
+                    && matches!(
+                        foreign_key.on_update,
+                        ForeignKeyAction::NoAction | ForeignKeyAction::Restrict
+                    )
+            })
+            .cloned()
+            .collect();
+        for foreign_key in definitions {
+            let Some(old_key) = extract_key(old, &foreign_key.parent_columns) else {
+                continue;
+            };
+            let new_values = extract_values(new, &foreign_key.parent_columns);
+            if old_key == new_values {
+                continue;
+            }
+            if !self
+                .matching_referencing_rows(&foreign_key, &old_key)?
+                .is_empty()
+            {
+                return Err(foreign_key_parent_violation(
+                    &foreign_key.parent_name,
+                    &foreign_key.name,
+                    &foreign_key.child_name,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_parent_update_actions(
+        &mut self,
+        relation: Oid,
+        old: &[Datum],
+        new: &[Datum],
+    ) -> Result<(), DbError> {
+        let definitions: Vec<ForeignKeyDef> = self
+            .foreign_keys
+            .iter()
+            .filter(|foreign_key| {
+                foreign_key.parent_oid == relation.value()
+                    && matches!(
+                        foreign_key.on_update,
+                        ForeignKeyAction::Cascade
+                            | ForeignKeyAction::SetNull
+                            | ForeignKeyAction::SetDefault
+                    )
+            })
+            .cloned()
+            .collect();
+        for foreign_key in definitions {
+            let Some(old_key) = extract_key(old, &foreign_key.parent_columns) else {
+                continue;
+            };
+            let new_values = extract_values(new, &foreign_key.parent_columns);
+            if old_key == new_values {
+                continue;
+            }
+            let children = self.matching_referencing_rows(&foreign_key, &old_key)?;
+            for (row, raw_tid) in children {
+                let mut updated = row.clone();
+                match foreign_key.on_update {
+                    ForeignKeyAction::Cascade => {
+                        for (index, position) in foreign_key.child_columns.iter().enumerate() {
+                            updated[*position] = new_values
+                                .get(index)
+                                .cloned()
+                                .unwrap_or(Datum::Null);
+                        }
+                    }
+                    ForeignKeyAction::SetNull => {
+                        for position in &foreign_key.child_columns {
+                            updated[*position] = Datum::Null;
+                        }
+                    }
+                    ForeignKeyAction::SetDefault => {
+                        for (index, position) in foreign_key.child_columns.iter().enumerate() {
+                            updated[*position] = foreign_key_default(&foreign_key, index)?;
+                        }
+                    }
+                    ForeignKeyAction::NoAction | ForeignKeyAction::Restrict => {}
+                }
+                self.apply_update_at(
+                    Oid::new(foreign_key.child_oid),
+                    self.runtime_for(Oid::new(foreign_key.child_oid))?.method,
+                    Some(raw_tid),
+                    &row,
+                    updated,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_parent_delete_actions(
+        &mut self,
+        relation: Oid,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        let definitions: Vec<ForeignKeyDef> = self
+            .foreign_keys
+            .iter()
+            .filter(|foreign_key| {
+                foreign_key.parent_oid == relation.value()
+                    && matches!(
+                        foreign_key.on_delete,
+                        ForeignKeyAction::Cascade
+                            | ForeignKeyAction::SetNull
+                            | ForeignKeyAction::SetDefault
+                    )
+            })
+            .cloned()
+            .collect();
+        for foreign_key in definitions {
+            let Some(old_key) = extract_key(row, &foreign_key.parent_columns) else {
+                continue;
+            };
+            let children = self.matching_referencing_rows(&foreign_key, &old_key)?;
+            for (child_row, raw_tid) in children {
+                let child_oid = Oid::new(foreign_key.child_oid);
+                let method = self.runtime_for(child_oid)?.method;
+                match foreign_key.on_delete {
+                    ForeignKeyAction::Cascade => {
+                        self.apply_delete_at(child_oid, method, Some(raw_tid), &child_row)?;
+                    }
+                    ForeignKeyAction::SetNull => {
+                        let mut updated = child_row.clone();
+                        for position in &foreign_key.child_columns {
+                            updated[*position] = Datum::Null;
+                        }
+                        self.apply_update_at(
+                            child_oid,
+                            method,
+                            Some(raw_tid),
+                            &child_row,
+                            updated,
+                        )?;
+                    }
+                    ForeignKeyAction::SetDefault => {
+                        let mut updated = child_row.clone();
+                        for (index, position) in foreign_key.child_columns.iter().enumerate() {
+                            updated[*position] = foreign_key_default(&foreign_key, index)?;
+                        }
+                        self.apply_update_at(
+                            child_oid,
+                            method,
+                            Some(raw_tid),
+                            &child_row,
+                            updated,
+                        )?;
+                    }
+                    ForeignKeyAction::NoAction | ForeignKeyAction::Restrict => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn storage_insert(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
         let xid = self.xid;
         let command_id = self.command_id;
-        self.check_row_constraints(oid, row)?;
-        self.check_unique(oid, row, None)?;
         let mut raw_tid = {
             let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
             match table {
@@ -1490,7 +1988,6 @@ impl HeapStore {
             raw_tid = encode_row_id(self.flush_and_locate_columnar(oid, row)?);
         }
         self.index_add(oid, row, raw_tid, xid)?;
-        self.inserted += 1;
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 1, 0, 0);
         self.stats
@@ -1498,67 +1995,94 @@ impl HeapStore {
         Ok(())
     }
 
-    fn update_row(
+    fn storage_update_at(
         &mut self,
+        oid: Oid,
         method: AccessMethod,
+        raw_tid: Option<u64>,
         old: &[Datum],
-        new: Vec<Datum>,
-    ) -> Result<(), DbError> {
-        let oid = self.sink_oid;
+        new: &[Datum],
+    ) -> Result<u64, DbError> {
         let xid = self.xid;
         let command_id = self.command_id;
-        self.check_row_constraints(oid, &new)?;
-        let (old_tid, mut new_tid) = match method {
+        match method {
             AccessMethod::Heap => {
-                let tid = self.find_heap_tid(old)?;
-                self.check_unique(oid, &new, Some(encode_heap_tid(tid)))?;
-                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
-                let TableStorage::Heap(table) = table else {
-                    return Err(wrong_storage());
+                let tid = match raw_tid {
+                    Some(raw) => Tid::new((raw >> 16) as u32, (raw & 0xffff) as u16),
+                    None => self.find_heap_tid_in(oid, old, true)?,
                 };
-                let new_tid = table
-                    .update(tid, xid, command_id, &new)
-                    .map_err(heap_error)?;
-                (encode_heap_tid(tid), encode_heap_tid(new_tid))
+                let old_tid = encode_heap_tid(tid);
+                let new_tid = {
+                    let table =
+                        ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Heap(table) = table else {
+                        return Err(wrong_storage());
+                    };
+                    table
+                        .update(tid, xid, command_id, new)
+                        .map_err(heap_error)?
+                };
+                let new_tid = encode_heap_tid(new_tid);
+                self.index_remove(oid, old, old_tid)?;
+                self.index_add(oid, new, new_tid, xid)?;
+                self.dirty.insert(oid.value());
+                self.stats.record_modification(oid.value(), 0, 1, 0);
+                self.stats
+                    .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+                Ok(new_tid)
             }
             AccessMethod::Columnar => {
-                let row_id = self.find_columnar_row_id(old)?;
-                self.check_unique(oid, &new, Some(encode_row_id(row_id)))?;
-                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
-                let TableStorage::Columnar(table) = table else {
-                    return Err(wrong_storage());
+                let row_id = match raw_tid {
+                    Some(raw) => RowId {
+                        part: raw >> 32,
+                        row: raw as u32,
+                    },
+                    None => self.find_columnar_row_id_in(oid, old, true)?,
                 };
-                table
-                    .delete_mvcc(xid, command_id, &[row_id])
-                    .map_err(columnar_error)?;
-                let rows = [new.clone()];
-                table
-                    .insert_mvcc(xid, command_id, &rows)
-                    .map_err(columnar_error)?;
-                (encode_row_id(row_id), u64::MAX)
+                let old_tid = encode_row_id(row_id);
+                {
+                    let table =
+                        ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                    let TableStorage::Columnar(table) = table else {
+                        return Err(wrong_storage());
+                    };
+                    table
+                        .delete_mvcc(xid, command_id, &[row_id])
+                        .map_err(columnar_error)?;
+                    let rows = [new.to_vec()];
+                    table
+                        .insert_mvcc(xid, command_id, &rows)
+                        .map_err(columnar_error)?;
+                }
+                let new_tid = encode_row_id(self.flush_and_locate_columnar(oid, new)?);
+                self.index_remove(oid, old, old_tid)?;
+                self.index_add(oid, new, new_tid, xid)?;
+                self.dirty.insert(oid.value());
+                self.stats.record_modification(oid.value(), 0, 1, 0);
+                self.stats
+                    .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+                Ok(new_tid)
             }
-        };
-        if method == AccessMethod::Columnar {
-            new_tid = encode_row_id(self.flush_and_locate_columnar(oid, &new)?);
         }
-        self.index_remove(oid, old, old_tid)?;
-        self.index_add(oid, &new, new_tid, xid)?;
-        self.updated += 1;
-        self.dirty.insert(oid.value());
-        self.stats.record_modification(oid.value(), 0, 1, 0);
-        self.stats
-            .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
-        Ok(())
     }
 
-    fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
-        let oid = self.sink_oid;
+    fn storage_delete_at(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        raw_tid: Option<u64>,
+        row: &[Datum],
+    ) -> Result<u64, DbError> {
         let xid = self.xid;
         let command_id = self.command_id;
         let raw_tid = match method {
             AccessMethod::Heap => {
-                let tid = self.find_heap_tid(row)?;
-                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let tid = match raw_tid {
+                    Some(raw) => Tid::new((raw >> 16) as u32, (raw & 0xffff) as u16),
+                    None => self.find_heap_tid_in(oid, row, true)?,
+                };
+                let table =
+                    ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
                 let TableStorage::Heap(table) = table else {
                     return Err(wrong_storage());
                 };
@@ -1566,8 +2090,15 @@ impl HeapStore {
                 encode_heap_tid(tid)
             }
             AccessMethod::Columnar => {
-                let row_id = self.find_columnar_row_id(row)?;
-                let table = ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
+                let row_id = match raw_tid {
+                    Some(raw) => RowId {
+                        part: raw >> 32,
+                        row: raw as u32,
+                    },
+                    None => self.find_columnar_row_id_in(oid, row, true)?,
+                };
+                let table =
+                    ensure_storage(&mut self.relations, &self.data_dir, oid, method)?;
                 let TableStorage::Columnar(table) = table else {
                     return Err(wrong_storage());
                 };
@@ -1578,11 +2109,85 @@ impl HeapStore {
             }
         };
         self.index_remove(oid, row, raw_tid)?;
-        self.deleted += 1;
         self.dirty.insert(oid.value());
         self.stats.record_modification(oid.value(), 0, 0, 1);
         self.stats
             .acquire_relation_lock(self.backend_pid, oid.value(), "RowExclusiveLock");
+        Ok(raw_tid)
+    }
+
+    fn apply_insert_row(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        self.check_row_constraints(oid, row)?;
+        self.check_unique(oid, row, None)?;
+        self.check_row_foreign_keys(oid, row)?;
+        self.storage_insert(oid, method, row)
+    }
+
+    fn apply_update_at(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        raw_tid: Option<u64>,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<(), DbError> {
+        self.check_row_constraints(oid, &new)?;
+        self.check_unique(oid, &new, raw_tid)?;
+        self.check_row_foreign_keys(oid, &new)?;
+        self.check_parent_update_restrict(oid, old, &new)?;
+        self.storage_update_at(oid, method, raw_tid, old, &new)?;
+        self.run_parent_update_actions(oid, old, &new)?;
+        Ok(())
+    }
+
+    fn apply_delete_at(
+        &mut self,
+        oid: Oid,
+        method: AccessMethod,
+        raw_tid: Option<u64>,
+        row: &[Datum],
+    ) -> Result<(), DbError> {
+        self.check_parent_delete_restrict(oid, row)?;
+        self.storage_delete_at(oid, method, raw_tid, row)?;
+        self.run_parent_delete_actions(oid, row)
+    }
+
+    fn insert_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        self.apply_insert_row(oid, method, row)?;
+        self.inserted += 1;
+        Ok(())
+    }
+
+    fn update_row(
+        &mut self,
+        method: AccessMethod,
+        old: &[Datum],
+        new: Vec<Datum>,
+    ) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        let raw_tid = match method {
+            AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, old, true)?),
+            AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, old, true)?),
+        };
+        self.apply_update_at(oid, method, Some(raw_tid), old, new)?;
+        self.updated += 1;
+        Ok(())
+    }
+
+    fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
+        let oid = self.sink_oid;
+        let raw_tid = match method {
+            AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, row, true)?),
+            AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, row, true)?),
+        };
+        self.apply_delete_at(oid, method, Some(raw_tid), row)?;
+        self.deleted += 1;
         Ok(())
     }
 
@@ -1695,11 +2300,13 @@ impl HeapStore {
         };
         let found = candidates
             .into_iter()
-            .find(|(candidate, id)| candidate == row && !self.consumed_row_ids.contains(id))
+            .find(|(candidate, id)| {
+                candidate == row && !self.consumed_row_ids.contains(&(oid.value(), *id))
+            })
             .map(|(_, id)| id);
         match found {
             Some(id) => {
-                self.consumed_row_ids.insert(id);
+                self.consumed_row_ids.insert((oid.value(), id));
                 Ok(id)
             }
             None => Err(missing_row()),
@@ -1708,12 +2315,17 @@ impl HeapStore {
 
     /// Finds the heap tuple a modification refers to, skipping rows already
     /// consumed by the same statement.
-    fn find_heap_tid(&mut self, row: &[Datum]) -> Result<Tid, DbError> {
+    fn find_heap_tid_in(
+        &mut self,
+        relation_oid: Oid,
+        row: &[Datum],
+        consume: bool,
+    ) -> Result<Tid, DbError> {
         let tuples = {
             let table = ensure_storage(
                 &mut self.relations,
                 &self.data_dir,
-                self.sink_oid,
+                relation_oid,
                 AccessMethod::Heap,
             )?;
             let TableStorage::Heap(table) = table else {
@@ -1725,21 +2337,31 @@ impl HeapStore {
         };
         tuples
             .into_iter()
-            .find(|tuple| tuple.values == row && !self.consumed.contains(&tuple.tid))
+            .find(|tuple| {
+                tuple.values == row
+                    && (!consume || !self.consumed.contains(&(relation_oid.value(), tuple.tid)))
+            })
             .map(|tuple| {
-                self.consumed.insert(tuple.tid);
+                if consume {
+                    self.consumed.insert((relation_oid.value(), tuple.tid));
+                }
                 tuple.tid
             })
             .ok_or_else(missing_row)
     }
 
     /// Finds the columnar row identifier for a visible row.
-    fn find_columnar_row_id(&mut self, row: &[Datum]) -> Result<RowId, DbError> {
+    fn find_columnar_row_id_in(
+        &mut self,
+        relation_oid: Oid,
+        row: &[Datum],
+        consume: bool,
+    ) -> Result<RowId, DbError> {
         let found = {
             let table = ensure_storage(
                 &mut self.relations,
                 &self.data_dir,
-                self.sink_oid,
+                relation_oid,
                 AccessMethod::Columnar,
             )?;
             let TableStorage::Columnar(table) = table else {
@@ -1753,7 +2375,10 @@ impl HeapStore {
             let mut found = None;
             while let Some(batch) = scan.next_batch().map_err(columnar_error)? {
                 for (candidate, id) in batch.rows.iter().zip(&batch.row_ids) {
-                    if candidate == row && !self.consumed_row_ids.contains(id) {
+                    if candidate == row
+                        && (!consume
+                            || !self.consumed_row_ids.contains(&(relation_oid.value(), *id)))
+                    {
                         found = Some(*id);
                         break;
                     }
@@ -1766,7 +2391,9 @@ impl HeapStore {
         };
         match found {
             Some(id) => {
-                self.consumed_row_ids.insert(id);
+                if consume {
+                    self.consumed_row_ids.insert((relation_oid.value(), id));
+                }
                 Ok(id)
             }
             None => Err(missing_row()),
@@ -2043,37 +2670,13 @@ impl TableSink for HeapSink {
             return self.update(old, new);
         }
         let mut store = self.store.borrow_mut();
-        let heap_tid = decode_heap_tid(tid);
         let oid = store.sink_oid;
-        let xid = store.xid;
-        let command_id = store.command_id;
+        let stored = new.clone();
         store
-            .check_row_constraints(oid, &new)
-            .map_err(exec_from_db)?;
-        store
-            .check_unique(oid, &new, Some(tid.raw()))
-            .map_err(exec_from_db)?;
-        let new_tid = {
-            let data_dir = store.data_dir.clone();
-            let table = ensure_storage(&mut store.relations, &data_dir, oid, self.method)
-                .map_err(exec_from_db)?;
-            let TableStorage::Heap(table) = table else {
-                return Err(exec_from_db(wrong_storage()));
-            };
-            table
-                .update(heap_tid, xid, command_id, &new)
-                .map_err(|error| exec_from_db(heap_error(error)))?
-        };
-        store
-            .index_remove(oid, old, tid.raw())
-            .map_err(exec_from_db)?;
-        store
-            .index_add(oid, &new, encode_heap_tid(new_tid), xid)
+            .apply_update_at(oid, self.method, Some(tid.raw()), old, new)
             .map_err(exec_from_db)?;
         store.updated += 1;
-        store.dirty.insert(oid.value());
-        store.stats.record_modification(oid.value(), 0, 1, 0);
-        Ok(new)
+        Ok(stored)
     }
 
     fn delete_at(&mut self, tid: ExecTid, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
@@ -2081,27 +2684,11 @@ impl TableSink for HeapSink {
             return self.delete(row);
         }
         let mut store = self.store.borrow_mut();
-        let heap_tid = decode_heap_tid(tid);
         let oid = store.sink_oid;
-        let xid = store.xid;
-        let command_id = store.command_id;
-        {
-            let data_dir = store.data_dir.clone();
-            let table = ensure_storage(&mut store.relations, &data_dir, oid, self.method)
-                .map_err(exec_from_db)?;
-            let TableStorage::Heap(table) = table else {
-                return Err(exec_from_db(wrong_storage()));
-            };
-            table
-                .delete(heap_tid, xid, command_id)
-                .map_err(|error| exec_from_db(heap_error(error)))?;
-        }
         store
-            .index_remove(oid, row, tid.raw())
+            .apply_delete_at(oid, self.method, Some(tid.raw()), row)
             .map_err(exec_from_db)?;
         store.deleted += 1;
-        store.dirty.insert(oid.value());
-        store.stats.record_modification(oid.value(), 0, 0, 1);
         Ok(row.to_vec())
     }
 }
@@ -3123,6 +3710,12 @@ impl EngineInner {
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
         let mut unique_requests: Vec<(String, Vec<rusty_sql::ast::Ident>, bool)> = Vec::new();
         let mut check_requests: Vec<(Option<String>, String, String, Vec<i16>)> = Vec::new();
+        let mut foreign_key_requests: Vec<(
+            Option<String>,
+            String,
+            Vec<rusty_sql::ast::Ident>,
+            rusty_sql::ast::Reference,
+        )> = Vec::new();
 
         if let Some((parent, _)) = &partition_parent {
             if !create.columns.is_empty() {
@@ -3230,6 +3823,14 @@ impl EngineInner {
                                 vec![attnum],
                             ));
                         }
+                        ColumnConstraintKind::References(reference) => {
+                            foreign_key_requests.push((
+                                constraint.name.as_ref().map(|name| name.value.clone()),
+                                format!("{name}_{}_fkey", column.name.value),
+                                vec![column.name.clone()],
+                                reference.clone(),
+                            ));
+                        }
                         ColumnConstraintKind::NotNull
                         | ColumnConstraintKind::Null
                         | ColumnConstraintKind::Default(_) => {}
@@ -3294,10 +3895,53 @@ impl EngineInner {
                         Vec::new(),
                     ));
                 }
-                rusty_sql::ast::TableConstraintKind::ForeignKey { .. } => {
-                    return Err(DbError::feature_not_supported("table constraints"));
+                rusty_sql::ast::TableConstraintKind::ForeignKey {
+                    columns,
+                    references,
+                } => {
+                    let base_name = format!(
+                        "{name}_{}_fkey",
+                        columns
+                            .iter()
+                            .map(|column| column.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join("_")
+                    );
+                    foreign_key_requests.push((
+                        constraint.name.as_ref().map(|name| name.value.clone()),
+                        base_name,
+                        columns.clone(),
+                        references.clone(),
+                    ));
                 }
                 _ => {}
+            }
+        }
+
+        for (explicit, base_name, columns, reference) in &foreign_key_requests {
+            let mut local_columns = Vec::with_capacity(columns.len());
+            for column in columns {
+                let attribute = attributes
+                    .iter()
+                    .find(|attribute| !attribute.dropped && attribute.name == column.value)
+                    .ok_or_else(|| DbError::undefined_column(&column.value))?;
+                local_columns.push(attribute.attnum);
+            }
+            let probe_name = explicit.clone().unwrap_or_else(|| base_name.clone());
+            let is_self = reference
+                .table
+                .parts
+                .last()
+                .is_some_and(|part| part.value == name);
+            match self.resolve_foreign_key_target_with_attributes(
+                &attributes,
+                &local_columns,
+                reference,
+                &probe_name,
+            ) {
+                Ok(_) => {}
+                Err(error) if is_self && error.code == "42P01" => {}
+                Err(error) => return Err(error),
             }
         }
 
@@ -3465,6 +4109,55 @@ impl EngineInner {
                 index.entry.primary = true;
             }
         }
+        let has_foreign_keys = !foreign_key_requests.is_empty();
+        for (explicit, base_name, columns, reference) in foreign_key_requests {
+            let constraint_name = match explicit {
+                Some(explicit) => {
+                    if self
+                        .catalog
+                        .constraints_on(oid)
+                        .any(|constraint| constraint.name == explicit)
+                    {
+                        return Err(constraint_exists(&explicit, &name));
+                    }
+                    explicit
+                }
+                None => self.choose_constraint_name(oid, &base_name),
+            };
+            let current = self
+                .catalog
+                .relation_by_oid(oid)
+                .map_err(catalog_error)?
+                .clone();
+            let mut local_columns = Vec::with_capacity(columns.len());
+            for column in &columns {
+                let attribute = current
+                    .attribute(&column.value)
+                    .map_err(|_| DbError::undefined_column(&column.value))?;
+                local_columns.push(attribute.attnum);
+            }
+            let (referenced_oid, referenced_columns) = self.resolve_foreign_key_target(
+                oid,
+                &local_columns,
+                &reference,
+                &constraint_name,
+            )?;
+            self.add_foreign_key_constraint(
+                oid,
+                namespace,
+                &constraint_name,
+                local_columns,
+                referenced_oid,
+                referenced_columns,
+                reference_action(reference.on_delete),
+                reference_action(reference.on_update),
+                xid,
+                command_id,
+            )?;
+        }
+        if has_foreign_keys {
+            self.persist_ddl()?;
+        }
         Ok(QueryResult::command("CREATE TABLE"))
     }
 
@@ -3569,6 +4262,7 @@ impl EngineInner {
                         ColumnConstraintKind::PrimaryKey
                             | ColumnConstraintKind::Unique
                             | ColumnConstraintKind::Check(_)
+                            | ColumnConstraintKind::References(_)
                     ) {
                         return Err(DbError::feature_not_supported(&format!(
                             "column constraint {}",
@@ -3619,6 +4313,122 @@ impl EngineInner {
             }
         }
         checks_by_relation
+    }
+
+    /// Collects the method, column layout and defaults of every relation for
+    /// foreign key enforcement during DML.
+    fn collect_relation_runtime(&self) -> BTreeMap<u32, RelationRuntime> {
+        let mut runtime = BTreeMap::new();
+        for relation in self.catalog.relations() {
+            if relation.is_system() {
+                continue;
+            }
+            let visible: Vec<&Attribute> = relation.visible_attributes().collect();
+            runtime.insert(
+                relation.oid.value(),
+                RelationRuntime {
+                    method: AccessMethod::from_name(&relation.options.access_method),
+                    attnums: visible
+                        .iter()
+                        .map(|attribute| attribute.attnum)
+                        .collect(),
+                    type_oids: visible
+                        .iter()
+                        .map(|attribute| attribute.type_oid.value())
+                        .collect(),
+                    defaults: visible
+                        .iter()
+                        .map(|attribute| {
+                            attribute.default_expr.clone().or_else(|| {
+                                self.ddl
+                                    .defaults
+                                    .get(&(relation.oid.value(), attribute.attnum))
+                                    .cloned()
+                            })
+                        })
+                        .collect(),
+                },
+            );
+        }
+        runtime
+    }
+
+    /// Builds the runtime foreign key definitions from the catalog.
+    fn collect_foreign_keys(
+        &self,
+        runtime: &BTreeMap<u32, RelationRuntime>,
+    ) -> Vec<ForeignKeyDef> {
+        let mut result = Vec::new();
+        for constraint in self.catalog.constraints() {
+            if constraint.kind != rusty_catalog::ConstraintKind::ForeignKey {
+                continue;
+            }
+            let child_oid = constraint.relation;
+            let parent_oid = constraint.referenced_relation;
+            let (Some(child_runtime), Some(parent_runtime)) = (
+                runtime.get(&child_oid.value()),
+                runtime.get(&parent_oid.value()),
+            ) else {
+                continue;
+            };
+            let Some(child_columns) = constraint
+                .columns
+                .iter()
+                .map(|attnum| child_runtime.position(*attnum))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let Some(parent_columns) = constraint
+                .referenced_columns
+                .iter()
+                .map(|attnum| parent_runtime.position(*attnum))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if child_columns.is_empty() || child_columns.len() != parent_columns.len() {
+                continue;
+            }
+            let child_name = self
+                .catalog
+                .relation_by_oid(child_oid)
+                .map(|relation| relation.name.clone())
+                .unwrap_or_default();
+            let parent_name = self
+                .catalog
+                .relation_by_oid(parent_oid)
+                .map(|relation| relation.name.clone())
+                .unwrap_or_default();
+            let child_types = child_columns
+                .iter()
+                .map(|position| {
+                    child_runtime
+                        .type_oids
+                        .get(*position)
+                        .copied()
+                        .unwrap_or(oid::OID_TEXT)
+                })
+                .collect();
+            let child_defaults = child_columns
+                .iter()
+                .map(|position| child_runtime.defaults.get(*position).cloned().flatten())
+                .collect();
+            result.push(ForeignKeyDef {
+                name: constraint.name.clone(),
+                child_oid: child_oid.value(),
+                child_name,
+                child_columns,
+                child_types,
+                child_defaults,
+                parent_oid: parent_oid.value(),
+                parent_name,
+                parent_columns,
+                on_delete: constraint.on_delete,
+                on_update: constraint.on_update,
+            });
+        }
+        result
     }
 
     /// Chooses a non-conflicting default constraint name for a relation.
@@ -3714,6 +4524,306 @@ impl EngineInner {
         Ok(oid)
     }
 
+    /// Resolves and validates the referenced table, columns, uniqueness and
+    /// types of a foreign key.
+    fn resolve_foreign_key_target(
+        &self,
+        child_oid: Oid,
+        local_columns: &[i16],
+        reference: &rusty_sql::ast::Reference,
+        constraint_name: &str,
+    ) -> Result<(Oid, Vec<i16>), DbError> {
+        let child = self
+            .catalog
+            .relation_by_oid(child_oid)
+            .map_err(catalog_error)?
+            .clone();
+        let child_attributes: Vec<Attribute> = child.columns.clone();
+        self.resolve_foreign_key_target_with_attributes(
+            &child_attributes,
+            local_columns,
+            reference,
+            constraint_name,
+        )
+    }
+
+    /// Resolves and validates the referenced table for a foreign key whose
+    /// referencing columns are described by `child_attributes`.
+    fn resolve_foreign_key_target_with_attributes(
+        &self,
+        child_attributes: &[Attribute],
+        local_columns: &[i16],
+        reference: &rusty_sql::ast::Reference,
+        constraint_name: &str,
+    ) -> Result<(Oid, Vec<i16>), DbError> {
+        let parent = self.resolve_relation(&reference.table)?.clone();
+        if !matches!(parent.relkind, RelKind::Table | RelKind::PartitionedTable) {
+            return Err(DbError::new(
+                "42809",
+                format!("\"{}\" is not a table", parent.name),
+            ));
+        }
+        let parent_columns: Vec<i16> = if reference.columns.is_empty() {
+            let Some(columns) = self.primary_key_columns(&parent) else {
+                return Err(DbError::new(
+                    "42830",
+                    format!(
+                        "there is no primary key for referenced table \"{}\"",
+                        parent.name
+                    ),
+                ));
+            };
+            columns
+        } else {
+            let mut columns = Vec::with_capacity(reference.columns.len());
+            for column in &reference.columns {
+                let attribute = parent
+                    .attribute(&column.value)
+                    .map_err(|_| DbError::undefined_column(&column.value))?;
+                columns.push(attribute.attnum);
+            }
+            columns
+        };
+        if parent_columns.len() != local_columns.len() {
+            return Err(DbError::new(
+                "42830",
+                "number of referencing and referenced columns for foreign key disagree",
+            ));
+        }
+        if !self.has_unique_key(&parent, &parent_columns) {
+            return Err(DbError::new(
+                "42830",
+                format!(
+                    "there is no unique constraint matching given keys for referenced table \"{}\"",
+                    parent.name
+                ),
+            ));
+        }
+        for (local, referenced) in local_columns.iter().zip(&parent_columns) {
+            let child_attribute = child_attributes
+                .iter()
+                .find(|attribute| attribute.attnum == *local)
+                .ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        format!("referencing column {local} is missing"),
+                    )
+                })?;
+            let parent_attribute = parent
+                .attribute_by_number(*referenced)
+                .map_err(catalog_error)?;
+            if child_attribute.type_oid != parent_attribute.type_oid {
+                let child_type = self
+                    .catalog
+                    .type_by_oid(child_attribute.type_oid)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|_| format!("oid {}", child_attribute.type_oid.value()));
+                let parent_type = self
+                    .catalog
+                    .type_by_oid(parent_attribute.type_oid)
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|_| format!("oid {}", parent_attribute.type_oid.value()));
+                return Err(DbError::new(
+                    "42804",
+                    format!("foreign key constraint \"{constraint_name}\" cannot be implemented"),
+                )
+                .with_detail(format!(
+                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {child_type} and {parent_type}.",
+                    child_attribute.name, parent_attribute.name
+                )));
+            }
+        }
+        Ok((parent.oid, parent_columns))
+    }
+
+    /// Finds the primary key columns of a relation from its indexes or
+    /// constraints.
+    fn primary_key_columns(&self, relation: &Relation) -> Option<Vec<i16>> {
+        if let Some(columns) = self
+            .indexes
+            .values()
+            .find(|index| index.entry.relation == relation.oid && index.entry.primary)
+            .map(|index| index.entry.columns.clone())
+            && !columns.is_empty()
+        {
+            return Some(columns);
+        }
+        if let Some(columns) = self
+            .catalog
+            .indexes_on(relation.oid)
+            .find(|index| index.primary && !index.columns.is_empty())
+            .map(|index| index.columns.clone())
+        {
+            return Some(columns);
+        }
+        if let Some(columns) = self
+            .catalog
+            .constraints_on(relation.oid)
+            .find(|constraint| {
+                constraint.kind == rusty_catalog::ConstraintKind::PrimaryKey
+                    && !constraint.columns.is_empty()
+            })
+            .map(|constraint| constraint.columns.clone())
+        {
+            return Some(columns);
+        }
+        let pkey_name = format!("{}_pkey", relation.name);
+        self.indexes
+            .values()
+            .find(|index| index.entry.relation == relation.oid && index.entry.name == pkey_name)
+            .map(|index| index.entry.columns.clone())
+    }
+
+    /// Returns whether a relation has a unique constraint or unique index over
+    /// exactly `columns`.
+    fn has_unique_key(&self, relation: &Relation, columns: &[i16]) -> bool {
+        self.catalog.indexes_on(relation.oid).any(|index| {
+            index.unique
+                && index.predicate.is_none()
+                && index.expressions.is_empty()
+                && same_column_set(&index.columns, columns)
+        }) || self.indexes.values().any(|index| {
+            index.entry.relation == relation.oid
+                && index.entry.unique
+                && index.entry.predicate.is_none()
+                && index.entry.expressions.is_empty()
+                && same_column_set(&index.entry.columns, columns)
+        }) || self.catalog.constraints_on(relation.oid).any(|constraint| {
+            matches!(
+                constraint.kind,
+                rusty_catalog::ConstraintKind::PrimaryKey
+                    | rusty_catalog::ConstraintKind::Unique
+            ) && same_column_set(&constraint.columns, columns)
+        })
+    }
+
+    /// Validates all existing rows of a table against a foreign key before
+    /// the constraint is added by `ALTER TABLE`.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_foreign_key_existing(
+        &mut self,
+        child_oid: Oid,
+        child_columns: &[i16],
+        parent_oid: Oid,
+        parent_columns: &[i16],
+        constraint_name: &str,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+    ) -> Result<(), DbError> {
+        let child_relation = self
+            .catalog
+            .relation_by_oid(child_oid)
+            .map_err(catalog_error)?
+            .clone();
+        let parent_relation = self
+            .catalog
+            .relation_by_oid(parent_oid)
+            .map_err(catalog_error)?
+            .clone();
+        let child_positions = visible_positions(&child_relation, child_columns)?;
+        let parent_positions = visible_positions(&parent_relation, parent_columns)?;
+        let parent_rows = self.relation_rows_for_index(parent_oid, snapshot, xid)?;
+        let child_rows = self.relation_rows_for_index(child_oid, snapshot, xid)?;
+        for (values, _, _) in child_rows {
+            let Some(key) = extract_key(&values, &child_positions) else {
+                continue;
+            };
+            if !parent_rows
+                .iter()
+                .any(|(parent_values, _, _)| key_matches(parent_values, &parent_positions, &key))
+            {
+                return Err(foreign_key_child_violation(
+                    &child_relation.name,
+                    constraint_name,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a `FOREIGN KEY` constraint to the catalog, the `pg_constraint`
+    /// heap and the persisted DDL state.
+    #[allow(clippy::too_many_arguments)]
+    fn add_foreign_key_constraint(
+        &mut self,
+        relation_oid: Oid,
+        namespace: Oid,
+        name: &str,
+        columns: Vec<i16>,
+        referenced_relation: Oid,
+        referenced_columns: Vec<i16>,
+        on_delete: ForeignKeyAction,
+        on_update: ForeignKeyAction,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<Oid, DbError> {
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let entry = rusty_catalog::ConstraintEntry::new(
+            oid,
+            name,
+            namespace,
+            relation_oid,
+            rusty_catalog::ConstraintKind::ForeignKey,
+        )
+        .map_err(catalog_error)?
+        .with_columns(columns.clone())
+        .with_referenced_relation(referenced_relation)
+        .with_referenced_columns(referenced_columns.clone())
+        .with_on_delete(on_delete)
+        .with_on_update(on_update);
+        self.catalog
+            .add_constraint(entry.clone())
+            .map_err(catalog_error)?;
+        self.ddl.foreign_keys.insert(
+            oid.value(),
+            TableForeignKeyMeta {
+                oid: oid.value(),
+                name: entry.name.clone(),
+                namespace: namespace.value(),
+                relation: relation_oid.value(),
+                columns: columns.clone(),
+                referenced_relation: referenced_relation.value(),
+                referenced_columns: referenced_columns.clone(),
+                on_delete,
+                on_update,
+            },
+        );
+        let conkey = Datum::Text(
+            columns
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let confkey = Datum::Text(
+            referenced_columns
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        self.insert_system_row(
+            rusty_catalog::PG_CONSTRAINT_RELATION,
+            &[
+                ("oid", Datum::Oid(entry.oid.value())),
+                ("conname", Datum::Text(entry.name.clone())),
+                ("connamespace", Datum::Oid(entry.namespace.value())),
+                ("conrelid", Datum::Oid(entry.relation.value())),
+                ("contype", Datum::Text("f".to_owned())),
+                ("conkey", conkey),
+                ("consrc", Datum::Null),
+                ("conindid", Datum::Oid(Oid::INVALID.value())),
+                ("confrelid", Datum::Oid(referenced_relation.value())),
+                ("confkey", confkey),
+                ("confdeltype", Datum::Text(on_delete.code().to_string())),
+                ("confupdtype", Datum::Text(on_update.code().to_string())),
+            ],
+            xid,
+            command_id,
+        )?;
+        Ok(oid)
+    }
+
     /// Removes a constraint from the catalog, its `pg_constraint` row and any
     /// backing unique index.
     fn drop_constraint_entry(
@@ -3728,6 +4838,7 @@ impl EngineInner {
             .drop_constraint(constraint_oid)
             .map_err(catalog_error)?;
         self.ddl.table_checks.remove(&constraint_oid.value());
+        self.ddl.foreign_keys.remove(&constraint_oid.value());
         self.remove_constraint_rows(constraint_oid, snapshot, xid, command_id)?;
         if let Some(entry) = entry {
             if entry.kind.has_index() {
@@ -5652,6 +6763,10 @@ impl EngineInner {
         self.ddl
             .table_checks
             .retain(|_, check| !oids.contains(&check.relation));
+        self.ddl.foreign_keys.retain(|_, foreign_key| {
+            !oids.contains(&foreign_key.relation)
+                && !oids.contains(&foreign_key.referenced_relation)
+        });
         self.clog
             .set_status(xid, TransactionStatus::Committed)
             .map_err(mvcc_error)?;
@@ -7343,6 +8458,71 @@ impl EngineInner {
                             command_id,
                         )?;
                     }
+                        rusty_sql::ast::TableConstraintKind::ForeignKey {
+                            columns,
+                            references,
+                        } => {
+                            let base_name = format!(
+                                "{}_{}_fkey",
+                                relation.name,
+                                columns
+                                    .iter()
+                                    .map(|column| column.value.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("_")
+                            );
+                            let constraint_name = match &constraint.name {
+                                Some(explicit) => {
+                                    if self
+                                        .catalog
+                                        .constraints_on(oid)
+                                        .any(|existing| existing.name == explicit.value)
+                                    {
+                                        return Err(constraint_exists(
+                                            &explicit.value,
+                                            &relation.name,
+                                        ));
+                                    }
+                                    explicit.value.clone()
+                                }
+                                None => self.choose_constraint_name(oid, &base_name),
+                            };
+                            let mut local_columns = Vec::with_capacity(columns.len());
+                            for column in columns {
+                                let attribute = relation.attribute(&column.value).map_err(|_| {
+                                    DbError::undefined_column(&column.value)
+                                })?;
+                                local_columns.push(attribute.attnum);
+                            }
+                            let (referenced_oid, referenced_columns) = self
+                                .resolve_foreign_key_target(
+                                    oid,
+                                    &local_columns,
+                                    references,
+                                    &constraint_name,
+                                )?;
+                            self.validate_foreign_key_existing(
+                                oid,
+                                &local_columns,
+                                referenced_oid,
+                                &referenced_columns,
+                                &constraint_name,
+                                snapshot,
+                                xid,
+                            )?;
+                            self.add_foreign_key_constraint(
+                                oid,
+                                relation.namespace,
+                                &constraint_name,
+                                local_columns,
+                                referenced_oid,
+                                referenced_columns,
+                                reference_action(references.on_delete),
+                                reference_action(references.on_update),
+                                xid,
+                                command_id,
+                            )?;
+                        }
                     _ => {
                         return Err(DbError::feature_not_supported(&format!(
                             "ALTER {kind} action {action:?}"
@@ -7816,6 +8996,9 @@ impl EngineInner {
         self.ddl
             .table_checks
             .retain(|_, check| check.relation != oid.value());
+        self.ddl.foreign_keys.retain(|_, foreign_key| {
+            foreign_key.relation != oid.value() && foreign_key.referenced_relation != oid.value()
+        });
         if let Some(storage) = self.relations.remove(&oid.value()) {
             match storage {
                 TableStorage::Heap(_) => {
@@ -7902,6 +9085,45 @@ impl EngineInner {
             for view_oid in dependent_views {
                 if self.catalog.relation_by_oid(Oid::new(view_oid)).is_ok() {
                     self.drop_relation_oid(Oid::new(view_oid), snapshot, xid, command_id)?;
+                }
+            }
+        }
+        let referencing_constraints: Vec<(Oid, String, String)> = self
+            .catalog
+            .constraints()
+            .filter(|constraint| {
+                constraint.kind == rusty_catalog::ConstraintKind::ForeignKey
+                    && constraint.referenced_relation == oid
+                    && constraint.relation != oid
+            })
+            .map(|constraint| {
+                let table_name = self
+                    .catalog
+                    .relation_by_oid(constraint.relation)
+                    .map(|referencing| referencing.name.clone())
+                    .unwrap_or_else(|_| format!("OID {}", constraint.relation.value()));
+                (constraint.oid, constraint.name.clone(), table_name)
+            })
+            .collect();
+        if !referencing_constraints.is_empty() && !cascade {
+            let (_, constraint_name, table_name) = &referencing_constraints[0];
+            return Err(DbError::new(
+                "2BP01",
+                format!(
+                    "cannot drop {label} {} because other objects depend on it",
+                    relation.name
+                ),
+            )
+            .with_detail(format!(
+                "constraint {constraint_name} on table {table_name} depends on {label} {}",
+                relation.name
+            ))
+            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        }
+        if cascade {
+            for (constraint_oid, _, _) in referencing_constraints {
+                if self.catalog.constraint_by_oid(constraint_oid).is_ok() {
+                    self.drop_constraint_entry(constraint_oid, snapshot, xid, command_id)?;
                 }
             }
         }
@@ -14101,6 +15323,8 @@ impl EngineInner {
             .collect();
         let virtual_rows = self.information_schema_rows();
         let check_constraints = self.collect_check_constraints();
+        let relation_runtime = self.collect_relation_runtime();
+        let foreign_keys = self.collect_foreign_keys(&relation_runtime);
         let relations = std::mem::take(&mut self.relations);
         let indexes = std::mem::take(&mut self.indexes);
         let clog = std::mem::replace(&mut self.clog, Clog::in_memory());
@@ -14111,6 +15335,8 @@ impl EngineInner {
             relations,
             indexes,
             check_constraints,
+            relation_runtime,
+            foreign_keys,
             sequence_rows,
             virtual_rows,
             clog,
@@ -14904,6 +16130,8 @@ fn exec_from_db(error: DbError) -> ExecError {
         ExecError::Plan(format!("unique_violation:{}", error.message))
     } else if error.code == "23514" {
         ExecError::Plan(format!("check_violation:{}", error.message))
+    } else if error.code == "23503" {
+        ExecError::Plan(format!("foreign_key_violation:{}", error.message))
     } else {
         ExecError::Plan(error.message)
     }
@@ -14931,6 +16159,9 @@ fn exec_error(error: ExecError) -> DbError {
         }
         if let Some(detail) = message.strip_prefix("check_violation:") {
             return DbError::new("23514", detail.to_owned());
+        }
+        if let Some(detail) = message.strip_prefix("foreign_key_violation:") {
+            return DbError::new("23503", detail.to_owned());
         }
     }
     DbError::new(error.sqlstate(), error.to_string())
@@ -16636,11 +17867,6 @@ fn datum_expr(value: &Datum) -> Expr {
 /// Encodes a heap tuple identifier as the executor's opaque 64-bit value.
 fn encode_heap_tid(tid: Tid) -> u64 {
     (u64::from(tid.block()) << 16) | u64::from(tid.offset())
-}
-
-/// Decodes an executor tuple id into a heap tuple identifier.
-fn decode_heap_tid(tid: ExecTid) -> Tid {
-    Tid::new((tid.raw() >> 16) as u32, (tid.raw() & 0xffff) as u16)
 }
 
 /// Encodes a columnar row identifier as the executor's opaque 64-bit value.

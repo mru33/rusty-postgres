@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use rusty_catalog::{FunctionEntry, FunctionKind, RoleEntry, Volatility};
+use rusty_catalog::{ForeignKeyAction, FunctionEntry, FunctionKind, RoleEntry, Volatility};
 
 use crate::error::{DbError, sqlstate};
 
@@ -328,6 +328,29 @@ pub(crate) struct TableCheckMeta {
     pub expression: String,
 }
 
+/// Metadata of a table `FOREIGN KEY` constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableForeignKeyMeta {
+    /// Constraint OID.
+    pub oid: u32,
+    /// Constraint name.
+    pub name: String,
+    /// Namespace OID.
+    pub namespace: u32,
+    /// Referencing (child) relation OID.
+    pub relation: u32,
+    /// Referencing attribute numbers.
+    pub columns: Vec<i16>,
+    /// Referenced (parent) relation OID.
+    pub referenced_relation: u32,
+    /// Referenced attribute numbers.
+    pub referenced_columns: Vec<i16>,
+    /// Action taken when referenced rows are deleted.
+    pub on_delete: ForeignKeyAction,
+    /// Action taken when referenced keys are updated.
+    pub on_update: ForeignKeyAction,
+}
+
 /// All engine-managed DDL metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DdlState {
@@ -355,6 +378,8 @@ pub(crate) struct DdlState {
     pub languages: BTreeMap<u32, LanguageMeta>,
     /// Table `CHECK` constraints.
     pub table_checks: BTreeMap<u32, TableCheckMeta>,
+    /// Table `FOREIGN KEY` constraints.
+    pub foreign_keys: BTreeMap<u32, TableForeignKeyMeta>,
     /// Declared user type per `(relation OID, attnum)`.
     pub declared_types: BTreeMap<(u32, i16), u32>,
     /// Column default text per `(relation OID, attnum)`.
@@ -890,6 +915,45 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                     },
                 );
             }
+            b'Z' => {
+                let oid = reader.u32()?;
+                let name = reader.string()?;
+                let namespace = reader.u32()?;
+                let relation = reader.u32()?;
+                let column_count = reader.u32()? as usize;
+                let mut columns = Vec::with_capacity(column_count);
+                for _ in 0..column_count {
+                    columns.push(reader.i16()?);
+                }
+                let referenced_relation = reader.u32()?;
+                let referenced_count = reader.u32()? as usize;
+                let mut referenced_columns = Vec::with_capacity(referenced_count);
+                for _ in 0..referenced_count {
+                    referenced_columns.push(reader.i16()?);
+                }
+                let on_delete_code = char::from(reader.u8()?);
+                let on_delete = ForeignKeyAction::from_code(on_delete_code).ok_or_else(|| {
+                    corrupt(&format!("unknown foreign key action {on_delete_code:?}"))
+                })?;
+                let on_update_code = char::from(reader.u8()?);
+                let on_update = ForeignKeyAction::from_code(on_update_code).ok_or_else(|| {
+                    corrupt(&format!("unknown foreign key action {on_update_code:?}"))
+                })?;
+                state.foreign_keys.insert(
+                    oid,
+                    TableForeignKeyMeta {
+                        oid,
+                        name,
+                        namespace,
+                        relation,
+                        columns,
+                        referenced_relation,
+                        referenced_columns,
+                        on_delete,
+                        on_update,
+                    },
+                );
+            }
             other => {
                 return Err(corrupt(&format!("unknown record tag {other}")));
             }
@@ -1125,6 +1189,24 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
             put_i16(&mut body, *column);
         }
         put_str(&mut body, &check.expression);
+    }
+    for foreign_key in state.foreign_keys.values() {
+        put_u8(&mut body, b'Z');
+        put_u32(&mut body, foreign_key.oid);
+        put_str(&mut body, &foreign_key.name);
+        put_u32(&mut body, foreign_key.namespace);
+        put_u32(&mut body, foreign_key.relation);
+        put_u32(&mut body, foreign_key.columns.len() as u32);
+        for column in &foreign_key.columns {
+            put_i16(&mut body, *column);
+        }
+        put_u32(&mut body, foreign_key.referenced_relation);
+        put_u32(&mut body, foreign_key.referenced_columns.len() as u32);
+        for column in &foreign_key.referenced_columns {
+            put_i16(&mut body, *column);
+        }
+        put_u8(&mut body, foreign_key.on_delete.code() as u8);
+        put_u8(&mut body, foreign_key.on_update.code() as u8);
     }
     let checksum = rusty_storage::crc32c(&body);
     put_u32(&mut body, checksum);
