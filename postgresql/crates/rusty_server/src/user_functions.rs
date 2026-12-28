@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use rusty_catalog::{Catalog, FunctionEntry, ObjectAddress, PG_PROC_RELATION, Privilege};
 use rusty_sql::ast::{
     Alias, ColumnRef, Expr, ExprKind, FromItem, FromRelation, FunctionArg, FunctionCall,
-    GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, MergeAction, ObjectName,
-    SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName, WithClause,
-    WindowRef, WindowSpec,
+    GroupByItem, GroupByItemKind, Ident, InsertSource, JoinConstraint, Literal, MergeAction,
+    ObjectName, SelectBody, SelectItem, SelectItemKind, SelectStmt, Statement, TypeName,
+    WithClause, WindowRef, WindowSpec,
 };
 use rusty_sql::Span;
 use rusty_types::Datum;
@@ -33,14 +33,20 @@ const OID_RECORD: u32 = 2249;
 
 /// Executes a PL/pgSQL function on behalf of the statement expander.
 pub(crate) trait PlpgsqlRunner {
-    /// Runs `meta` with the already evaluated `args` and returns its value.
-    fn call_function(&mut self, meta: &FunctionMeta, args: &[Datum]) -> Result<Datum, DbError>;
-    /// Runs the set-returning `meta` with the already evaluated `args` and
-    /// returns the rows emitted by `RETURN NEXT` and `RETURN QUERY`.
+    /// Runs `meta` as `user` with the already evaluated `args` and returns its value.
+    fn call_function(
+        &mut self,
+        meta: &FunctionMeta,
+        args: &[Datum],
+        user: &str,
+    ) -> Result<Datum, DbError>;
+    /// Runs the set-returning `meta` as `user` with the already evaluated
+    /// `args` and returns the rows emitted by `RETURN NEXT` and `RETURN QUERY`.
     fn call_set_function(
         &mut self,
         meta: &FunctionMeta,
         args: &[Datum],
+        user: &str,
     ) -> Result<Vec<Vec<Datum>>, DbError>;
 }
 
@@ -80,7 +86,7 @@ pub(crate) fn expand_statement<'a>(
     let mut expander = Expander {
         functions,
         catalog,
-        user,
+        effective_user: user.to_owned(),
         options,
     };
     expander.rewrite_statement_srfs(statement, 0)?;
@@ -125,7 +131,7 @@ pub(crate) fn statement_uses_function(
     let expander = Expander {
         functions,
         catalog,
-        user: "",
+        effective_user: String::new(),
         options: None,
     };
     let mut found = false;
@@ -151,8 +157,24 @@ pub(crate) fn statement_uses_function(
 struct Expander<'a, 'r> {
     functions: &'a BTreeMap<u32, FunctionMeta>,
     catalog: &'a Catalog,
-    user: &'a str,
+    /// Role whose privileges apply while expanding the current function body.
+    effective_user: String,
     options: Option<ExpandOptions<'r>>,
+}
+
+/// Returns the role whose privileges apply while running `meta`, starting
+/// from `current_user`.
+pub(crate) fn effective_user(
+    catalog: &Catalog,
+    current_user: &str,
+    meta: &FunctionMeta,
+) -> String {
+    if meta.security_definer {
+        if let Ok(role) = catalog.role_by_oid(meta.entry.owner) {
+            return role.name.clone();
+        }
+    }
+    current_user.to_owned()
 }
 
 /// Returns the names of the input parameters of `meta`, aligned with
@@ -264,6 +286,24 @@ fn instantiate_call(
 }
 
 impl Expander<'_, '_> {
+    /// Returns the effective role for calling `meta` from the current context.
+    fn callee_user(&self, meta: &FunctionMeta) -> String {
+        effective_user(self.catalog, &self.effective_user, meta)
+    }
+
+    /// Runs `f` with `user` installed as the effective role, restoring the
+    /// previous role afterwards even on error.
+    fn with_effective_user<R>(
+        &mut self,
+        user: String,
+        f: impl FnOnce(&mut Self) -> Result<R, DbError>,
+    ) -> Result<R, DbError> {
+        let previous = std::mem::replace(&mut self.effective_user, user);
+        let result = f(self);
+        self.effective_user = previous;
+        result
+    }
+
     fn expand_node(&mut self, expr: &mut Expr, depth: usize) -> Result<(), DbError> {
         let ExprKind::Function(call) = &expr.kind else {
             return Ok(());
@@ -271,7 +311,7 @@ impl Expander<'_, '_> {
         let Some((meta, call)) = self.resolve_call(call)? else {
             return Ok(());
         };
-        check_function_privilege(self.catalog, self.user, &meta.entry)?;
+        check_function_privilege(self.catalog, &self.effective_user, &meta.entry)?;
         if depth >= MAX_FUNCTION_DEPTH {
             return Err(DbError::new("54001", "stack depth limit exceeded"));
         }
@@ -650,7 +690,7 @@ impl Expander<'_, '_> {
                 let Some((meta, func_call)) = user_srf else {
                     return self.rewrite_expr_srfs(call, depth);
                 };
-                check_function_privilege(self.catalog, self.user, &meta.entry)?;
+                check_function_privilege(self.catalog, &self.effective_user, &meta.entry)?;
                 if meta.language.eq_ignore_ascii_case("plpgsql") && self.options.is_none() {
                     // Leave PL/pgSQL set-returning functions untouched until the
                     // pass that has a runtime for them.
@@ -664,7 +704,18 @@ impl Expander<'_, '_> {
                 if depth >= MAX_FUNCTION_DEPTH {
                     return Err(DbError::new("54001", "stack depth limit exceeded"));
                 }
-                let query = self.expand_from_srf(&meta, &func_call)?;
+                let callee_user = self.callee_user(&meta);
+                let mut query = self.with_effective_user(callee_user, |this| {
+                    let query = this.expand_from_srf(&meta, &func_call)?;
+                    if meta.language.eq_ignore_ascii_case("sql") {
+                        crate::engine::check_table_privileges_for_user(
+                            this.catalog,
+                            &Statement::Select(query.clone()),
+                            &this.effective_user,
+                        )?;
+                    }
+                    Ok(query)
+                })?;
                 let span = call.span;
                 let original_lateral = *lateral;
                 let existing_alias = alias.clone();
@@ -681,14 +732,16 @@ impl Expander<'_, '_> {
                     columns: Vec::new(),
                     span,
                 });
+                let callee_user = self.callee_user(&meta);
+                self.with_effective_user(callee_user, |this| {
+                    this.rewrite_select_srfs(&mut query, depth + 1)?;
+                    walk_select_mut(&mut query, &mut |node| this.expand_node(node, depth + 1))
+                })?;
                 *relation = FromRelation::Subquery {
                     query: Box::new(query),
                     lateral: original_lateral || uses_outer,
                     alias: Some(effective_alias),
                 };
-                if let FromRelation::Subquery { query, .. } = relation {
-                    self.rewrite_select_srfs(query, depth + 1)?;
-                }
                 Ok(())
             }
             FromRelation::TableSample {
@@ -744,6 +797,7 @@ impl Expander<'_, '_> {
         }
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let mut select = parse_sql_function_body(body)?;
+        rewrite_current_user(&mut select, &self.effective_user);
         let args: Vec<Expr> = call
             .args
             .iter()
@@ -775,6 +829,7 @@ impl Expander<'_, '_> {
                 "PL/pgSQL set-returning functions in FROM",
             ));
         };
+        let effective_user = effective_user(self.catalog, &self.effective_user, meta);
         let rows = match &mut options.plpgsql {
             PlpgsqlAction::Describe => {
                 return self.plpgsql_srf_select(meta, &[]);
@@ -788,7 +843,7 @@ impl Expander<'_, '_> {
                     options.backend_pid,
                     "PL/pgSQL set-returning functions with non-constant arguments are not supported",
                 )?;
-                runner.call_set_function(meta, &args)?
+                runner.call_set_function(meta, &args, &effective_user)?
             }
         };
         self.plpgsql_srf_select(meta, &rows)
@@ -976,19 +1031,28 @@ impl Expander<'_, '_> {
         }
         let body = meta.body.as_deref().unwrap_or(&meta.entry.source);
         let mut select = parse_sql_function_body(body)?;
+        let callee_user = self.callee_user(meta);
+        rewrite_current_user(&mut select, &callee_user);
         let args: Vec<Expr> = call
             .args
             .iter()
             .map(|argument| argument.expr().clone())
             .collect();
         substitute_parameters(&mut select, meta, &args)?;
-        let kind = if let Some(mut expression) = simple_select_expression(&select) {
-            self.expand_expression(&mut expression, depth + 1)?;
-            expression.kind
-        } else {
-            expand_select(&mut select, self, depth + 1)?;
-            ExprKind::Subquery(Box::new(select))
-        };
+        crate::engine::check_table_privileges_for_user(
+            self.catalog,
+            &Statement::Select(select.clone()),
+            &callee_user,
+        )?;
+        let kind = self.with_effective_user(callee_user, |this| {
+            if let Some(mut expression) = simple_select_expression(&select) {
+                this.expand_expression(&mut expression, depth + 1)?;
+                Ok(expression.kind)
+            } else {
+                expand_select(&mut select, this, depth + 1)?;
+                Ok(ExprKind::Subquery(Box::new(select)))
+            }
+        })?;
         Ok(cast_result(kind, call.span, meta))
     }
 
@@ -1014,7 +1078,8 @@ impl Expander<'_, '_> {
                     options.backend_pid,
                     "PL/pgSQL functions with non-constant arguments are not supported",
                 )?;
-                let value = runner.call_function(meta, &args)?;
+                let effective_user = effective_user(self.catalog, &self.effective_user, meta);
+                let value = runner.call_function(meta, &args, &effective_user)?;
                 let kind = datum_expr(&value).kind;
                 Ok(cast_result(kind, call.span, meta))
             }
@@ -1169,6 +1234,32 @@ fn parse_default_expression(sql: &str) -> Result<Expr, DbError> {
         sqlstate::INTERNAL_ERROR,
         "invalid stored function default expression",
     ))
+}
+
+/// Replaces references to the current role in an inlined SQL function body
+/// with `role`, so `current_user` reflects the function's effective role even
+/// though the body executes inside the caller's statement.
+fn rewrite_current_user(select: &mut SelectStmt, role: &str) {
+    let _ = walk_select_mut(select, &mut |expr| {
+        let replace = match &expr.kind {
+            ExprKind::ColumnRef(reference) => {
+                reference.parts.len() == 1
+                    && !reference.parts[0].quoted
+                    && matches!(reference.parts[0].value.as_str(), "current_user" | "user")
+            }
+            ExprKind::Function(call) => {
+                call.name.parts.len() == 1
+                    && !call.name.parts[0].quoted
+                    && call.args.is_empty()
+                    && matches!(call.name.parts[0].value.as_str(), "current_user" | "user")
+            }
+            _ => false,
+        };
+        if replace {
+            expr.kind = ExprKind::Literal(Literal::String(role.to_owned()));
+        }
+        Ok(())
+    });
 }
 
 fn parse_sql_function_body(body: &str) -> Result<SelectStmt, DbError> {
