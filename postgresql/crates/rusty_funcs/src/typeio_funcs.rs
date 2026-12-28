@@ -24,7 +24,8 @@ use rusty_types::typeio::{TypeIo, TypeIoError};
 
 use crate::error::FuncError;
 use crate::function::ScalarFn;
-use crate::registry::{Registry, scalar};
+use crate::hooks::{cast_to_domain, enum_from_label, lookup_domain, resolve_domain};
+use crate::registry::{OID_ANY, Registry, scalar};
 
 /// One type's text input and output function pair.
 struct TypeIoEntry {
@@ -670,7 +671,255 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
             entry.output_fn,
         )?;
     }
+    // Polymorphic type input and output functions. PostgreSQL declares the
+    // input functions as taking cstring and the output functions as taking
+    // anyarray/anyrange/anymultirange/anyenum; here cstring is text and the
+    // polymorphic pseudo-types are matched with OID_ANY.
+    scalar(
+        registry,
+        "array_in",
+        &[OID_TEXT, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        array_in,
+    )?;
+    scalar(registry, "array_out", &[OID_ANY], OID_TEXT, true, array_out)?;
+    scalar(
+        registry,
+        "enum_in",
+        &[OID_TEXT, OID_OID],
+        OID_ANY,
+        true,
+        enum_in,
+    )?;
+    scalar(registry, "enum_out", &[OID_ANY], OID_TEXT, true, enum_out)?;
+    scalar(
+        registry,
+        "domain_in",
+        &[OID_TEXT, OID_OID, OID_INT4],
+        OID_ANY,
+        false,
+        domain_in,
+    )?;
+    scalar(
+        registry,
+        "range_in",
+        &[OID_TEXT, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        range_in,
+    )?;
+    scalar(
+        registry,
+        "range_out",
+        &[OID_ANY],
+        OID_TEXT,
+        true,
+        range_out,
+    )?;
+    scalar(
+        registry,
+        "multirange_in",
+        &[OID_TEXT, OID_OID, OID_INT4],
+        OID_ANY,
+        true,
+        multirange_in,
+    )?;
+    scalar(
+        registry,
+        "multirange_out",
+        &[OID_ANY],
+        OID_TEXT,
+        true,
+        multirange_out,
+    )?;
     Ok(())
+}
+
+/// Extracts a text argument.
+fn text_arg(args: &[Datum], index: usize) -> Result<&str, FuncError> {
+    match args.get(index) {
+        Some(Datum::Text(value)) => Ok(value.as_str()),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected text, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument(
+            "missing text argument".into(),
+        )),
+    }
+}
+
+/// Extracts an OID argument.
+fn oid_arg(args: &[Datum], index: usize) -> Result<u32, FuncError> {
+    match args.get(index) {
+        Some(Datum::Oid(value)) => Ok(*value),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected oid, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing oid argument".into())),
+    }
+}
+
+/// Extracts an optional typmod argument; NULL and negative values mean none.
+fn typmod_arg(args: &[Datum], index: usize) -> Option<i32> {
+    match args.get(index) {
+        Some(Datum::Int4(value)) if *value >= 0 => Some(*value),
+        _ => None,
+    }
+}
+
+/// `array_in(text, oid, int4)`: parses an array literal whose elements have
+/// the given element type OID.
+fn array_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let element_oid = oid_arg(args, 1)?;
+    let typmod = typmod_arg(args, 2);
+    let parsed = rusty_types::array::parse(text)
+        .map_err(|error| FuncError::InvalidTextRepresentation(error.to_string()))?;
+    parsed
+        .to_datum_with(|element| match typmod {
+            Some(typmod) => match TypeIo::from_text_typmod(element_oid, element, Some(typmod)) {
+                Err(error) if error.sqlstate() == "0A000" => {
+                    TypeIo::from_text(element_oid, element)
+                }
+                other => other,
+            },
+            None => TypeIo::from_text(element_oid, element),
+        })
+        .map_err(map_type_io_error)
+}
+
+/// `array_out(anyarray)`: renders an array using PostgreSQL's text format.
+fn array_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Array(_)) => TypeIo::to_text(&args[0])
+            .map(Datum::Text)
+            .map_err(map_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected array, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing array argument".into())),
+    }
+}
+
+/// `enum_in(text, oid)`: parses an enum label for the given enum type OID.
+fn enum_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let label = text_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    enum_from_label(oid, label)
+}
+
+/// `enum_out(anyenum)`: renders an enum value as its label.
+fn enum_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Enum { label, .. }) | Some(Datum::Text(label)) => {
+            Ok(Datum::Text(label.clone()))
+        }
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected enum, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing enum argument".into())),
+    }
+}
+
+/// Validates a parsed value against the domain resolved for `value`, falling
+/// back to the domain registered for `oid` and finally an unconstrained domain.
+fn validate_domain_value(value: Datum, oid: u32) -> Result<Datum, FuncError> {
+    let domain = lookup_domain(&value)
+        .or_else(|| lookup_domain(&Datum::Oid(oid)))
+        .unwrap_or_else(|| resolve_domain(&value));
+    cast_to_domain(&value, &domain)
+}
+
+/// `domain_in(text, oid, int4)`: parses a value over the base type `oid` and
+/// checks it against the domain returned by the installed hook.
+fn domain_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let oid = oid_arg(args, 1)?;
+    let typmod = typmod_arg(args, 2);
+    let value = match args.first() {
+        Some(Datum::Null) => return validate_domain_value(Datum::Null, oid),
+        Some(Datum::Text(text)) => match TypeIo::from_text_typmod(oid, text, typmod) {
+            Ok(value) => value,
+            Err(error) if error.sqlstate() == "42704" => {
+                let domain = lookup_domain(&Datum::Oid(oid))
+                    .ok_or_else(|| map_type_io_error(error))?;
+                let value = TypeIo::from_text_typmod(domain.base_oid, text, typmod)
+                    .map_err(map_type_io_error)?;
+                return cast_to_domain(&value, &domain);
+            }
+            Err(error) => return Err(map_type_io_error(error)),
+        },
+        Some(other) => {
+            return Err(FuncError::InvalidArgument(format!(
+                "expected text, got {}",
+                other.type_name()
+            )));
+        }
+        None => return Err(FuncError::InvalidArgument("missing text argument".into())),
+    };
+    validate_domain_value(value, oid)
+}
+
+/// `range_in(text, oid, int4)`: parses text for the given range type OID.
+fn range_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let datum = TypeIo::from_text(oid, text).map_err(map_type_io_error)?;
+    if !matches!(datum, Datum::Range(_)) {
+        return Err(FuncError::InvalidArgument(format!(
+            "type OID {oid} is not a range type"
+        )));
+    }
+    Ok(datum)
+}
+
+/// `range_out(anyrange)`: renders a range using PostgreSQL's text format.
+fn range_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Range(_)) => TypeIo::to_text(&args[0])
+            .map(Datum::Text)
+            .map_err(map_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected range, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument("missing range argument".into())),
+    }
+}
+
+/// `multirange_in(text, oid, int4)`: parses text for the given multirange type
+/// OID.
+fn multirange_in(args: &[Datum]) -> Result<Datum, FuncError> {
+    let text = text_arg(args, 0)?;
+    let oid = oid_arg(args, 1)?;
+    let datum = TypeIo::from_text(oid, text).map_err(map_type_io_error)?;
+    if !matches!(datum, Datum::Multirange(_)) {
+        return Err(FuncError::InvalidArgument(format!(
+            "type OID {oid} is not a multirange type"
+        )));
+    }
+    Ok(datum)
+}
+
+/// `multirange_out(anymultirange)`: renders a multirange using PostgreSQL's
+/// text format.
+fn multirange_out(args: &[Datum]) -> Result<Datum, FuncError> {
+    match args.first() {
+        Some(Datum::Multirange(_)) => TypeIo::to_text(&args[0])
+            .map(Datum::Text)
+            .map_err(map_type_io_error),
+        Some(other) => Err(FuncError::InvalidArgument(format!(
+            "expected multirange, got {}",
+            other.type_name()
+        ))),
+        None => Err(FuncError::InvalidArgument(
+            "missing multirange argument".into(),
+        )),
+    }
 }
 
 /// Shared implementation of every `<type>in` function.

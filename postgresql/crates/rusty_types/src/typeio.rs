@@ -418,6 +418,12 @@ impl TypeIo {
             OID_REGCLASS => Datum::RegClass(RegClass(reader.read_u32()?)),
             OID_REGTYPE => Datum::RegType(RegType(reader.read_u32()?)),
             OID_REGPROC => Datum::RegProc(RegProc(reader.read_u32()?)),
+            OID_REGPROCEDURE
+            | OID_REGOPER
+            | OID_REGOPERATOR
+            | OID_REGCONFIG
+            | OID_REGDICTIONARY
+            | OID_REGCOLLATION => Datum::Oid(reader.read_u32()?),
             OID_REGNAMESPACE => Datum::RegNamespace(RegNamespace(reader.read_u32()?)),
             OID_REGROLE => Datum::RegRole(RegRole(reader.read_u32()?)),
             OID_FLOAT4 => Datum::Float4(f32::from_bits(reader.read_u32()?)),
@@ -593,6 +599,12 @@ impl TypeIo {
             (OID_REGCLASS, Datum::RegClass(value)) => Ok(value.0.to_be_bytes().to_vec()),
             (OID_REGTYPE, Datum::RegType(value)) => Ok(value.0.to_be_bytes().to_vec()),
             (OID_REGPROC, Datum::RegProc(value)) => Ok(value.0.to_be_bytes().to_vec()),
+            (OID_REGPROCEDURE, Datum::Oid(value))
+            | (OID_REGOPER, Datum::Oid(value))
+            | (OID_REGOPERATOR, Datum::Oid(value))
+            | (OID_REGCONFIG, Datum::Oid(value))
+            | (OID_REGDICTIONARY, Datum::Oid(value))
+            | (OID_REGCOLLATION, Datum::Oid(value)) => Ok(value.to_be_bytes().to_vec()),
             (OID_REGNAMESPACE, Datum::RegNamespace(value)) => Ok(value.0.to_be_bytes().to_vec()),
             (OID_REGROLE, Datum::RegRole(value)) => Ok(value.0.to_be_bytes().to_vec()),
             (OID_FLOAT4, Datum::Float4(value)) => Ok(value.to_bits().to_be_bytes().to_vec()),
