@@ -384,6 +384,11 @@ pub(crate) struct DdlState {
     pub declared_types: BTreeMap<(u32, i16), u32>,
     /// Column default text per `(relation OID, attnum)`.
     pub defaults: BTreeMap<(u32, i16), String>,
+    /// Generated column expression text per `(relation OID, attnum)`.
+    pub generated_columns: BTreeMap<(u32, i16), String>,
+    /// Identity columns per `(relation OID, attnum)`, mapped to whether the
+    /// column is `GENERATED ALWAYS AS IDENTITY` (otherwise `BY DEFAULT`).
+    pub identity_columns: BTreeMap<(u32, i16), bool>,
     /// Rendered relation ACL (`aclitem[]` text) per relation OID.
     pub acls: BTreeMap<u32, String>,
     /// Rendered column ACL per `(relation OID, attnum)`.
@@ -874,6 +879,18 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 let expr = reader.string()?;
                 state.defaults.insert((relation, attnum), expr);
             }
+            b'H' => {
+                let relation = reader.u32()?;
+                let attnum = reader.i16()?;
+                let expr = reader.string()?;
+                state.generated_columns.insert((relation, attnum), expr);
+            }
+            b'I' => {
+                let relation = reader.u32()?;
+                let attnum = reader.i16()?;
+                let always = reader.bool()?;
+                state.identity_columns.insert((relation, attnum), always);
+            }
             b'K' => {
                 let oid = reader.u32()?;
                 let acl = reader.string()?;
@@ -1159,6 +1176,18 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         put_u32(&mut body, *relation);
         put_i16(&mut body, *attnum);
         put_str(&mut body, expr);
+    }
+    for ((relation, attnum), expr) in &state.generated_columns {
+        put_u8(&mut body, b'H');
+        put_u32(&mut body, *relation);
+        put_i16(&mut body, *attnum);
+        put_str(&mut body, expr);
+    }
+    for ((relation, attnum), always) in &state.identity_columns {
+        put_u8(&mut body, b'I');
+        put_u32(&mut body, *relation);
+        put_i16(&mut body, *attnum);
+        put_bool(&mut body, *always);
     }
     for (oid, acl) in &state.acls {
         put_u8(&mut body, b'K');

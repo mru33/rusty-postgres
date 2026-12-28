@@ -1364,6 +1364,45 @@ impl IndexStorage {
     }
 }
 
+/// A generated column evaluated for each modified row.
+#[derive(Clone, Debug)]
+struct GeneratedColumnDef {
+    /// Position of the column in the visible column order of the relation.
+    position: usize,
+    /// Column name, used in error messages.
+    name: String,
+    /// Generation expression text.
+    expression: String,
+    /// Target column type OID.
+    type_oid: u32,
+}
+
+/// Evaluates all generated columns of a row in place.
+fn evaluate_generated_columns(
+    defs: &[GeneratedColumnDef],
+    names: &[String],
+    row: &mut [Datum],
+) -> Result<(), DbError> {
+    for def in defs {
+        let value = eval_row_expr(&def.expression, names, row)?;
+        let value = if value.is_null() || value.type_oid() == def.type_oid {
+            value
+        } else {
+            cast(&value, def.type_oid)
+                .map_err(|error| DbError::new(error.sqlstate(), error.to_string()))?
+        };
+        if let Some(slot) = row.get_mut(def.position) {
+            *slot = value;
+        } else {
+            return Err(DbError::new(
+                sqlstate::INTERNAL_ERROR,
+                format!("generated column \"{}\" is missing from the row", def.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A `CHECK` constraint evaluated against each modified row.
 #[derive(Clone, Debug)]
 struct CheckConstraint {
@@ -1394,6 +1433,7 @@ impl CheckConstraint {
 struct RelationRuntime {
     method: AccessMethod,
     attnums: Vec<i16>,
+    names: Vec<String>,
     type_oids: Vec<u32>,
     defaults: Vec<Option<String>>,
 }
@@ -1535,6 +1575,7 @@ struct HeapStore {
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
     check_constraints: BTreeMap<u32, Vec<CheckConstraint>>,
+    generated_columns: BTreeMap<u32, Vec<GeneratedColumnDef>>,
     relation_runtime: BTreeMap<u32, RelationRuntime>,
     foreign_keys: Vec<ForeignKeyDef>,
     sequence_rows: BTreeMap<u32, Vec<Vec<Datum>>>,
@@ -2133,16 +2174,38 @@ impl HeapStore {
         Ok(raw_tid)
     }
 
+    fn compute_generated_columns(
+        &self,
+        oid: Oid,
+        row: &mut [Datum],
+    ) -> Result<(), DbError> {
+        let Some(defs) = self.generated_columns.get(&oid.value()) else {
+            return Ok(());
+        };
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .relation_runtime
+            .get(&oid.value())
+            .map(|runtime| runtime.names.as_slice())
+            .unwrap_or(&[]);
+        evaluate_generated_columns(defs, names, row)
+    }
+
     fn apply_insert_row(
         &mut self,
         oid: Oid,
         method: AccessMethod,
         row: &[Datum],
-    ) -> Result<(), DbError> {
-        self.check_row_constraints(oid, row)?;
-        self.check_unique(oid, row, None)?;
-        self.check_row_foreign_keys(oid, row)?;
-        self.storage_insert(oid, method, row)
+    ) -> Result<Vec<Datum>, DbError> {
+        let mut row = row.to_vec();
+        self.compute_generated_columns(oid, &mut row)?;
+        self.check_row_constraints(oid, &row)?;
+        self.check_unique(oid, &row, None)?;
+        self.check_row_foreign_keys(oid, &row)?;
+        self.storage_insert(oid, method, &row)?;
+        Ok(row)
     }
 
     fn apply_update_at(
@@ -2152,14 +2215,16 @@ impl HeapStore {
         raw_tid: Option<u64>,
         old: &[Datum],
         new: Vec<Datum>,
-    ) -> Result<(), DbError> {
+    ) -> Result<Vec<Datum>, DbError> {
+        let mut new = new;
+        self.compute_generated_columns(oid, &mut new)?;
         self.check_row_constraints(oid, &new)?;
         self.check_unique(oid, &new, raw_tid)?;
         self.check_row_foreign_keys(oid, &new)?;
         self.check_parent_update_restrict(oid, old, &new)?;
         self.storage_update_at(oid, method, raw_tid, old, &new)?;
         self.run_parent_update_actions(oid, old, &new)?;
-        Ok(())
+        Ok(new)
     }
 
     fn apply_delete_at(
@@ -2174,11 +2239,11 @@ impl HeapStore {
         self.run_parent_delete_actions(oid, row)
     }
 
-    fn insert_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
+    fn insert_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<Vec<Datum>, DbError> {
         let oid = self.sink_oid;
-        self.apply_insert_row(oid, method, row)?;
+        let stored = self.apply_insert_row(oid, method, row)?;
         self.inserted += 1;
-        Ok(())
+        Ok(stored)
     }
 
     fn update_row(
@@ -2186,15 +2251,15 @@ impl HeapStore {
         method: AccessMethod,
         old: &[Datum],
         new: Vec<Datum>,
-    ) -> Result<(), DbError> {
+    ) -> Result<Vec<Datum>, DbError> {
         let oid = self.sink_oid;
         let raw_tid = match method {
             AccessMethod::Heap => encode_heap_tid(self.find_heap_tid_in(oid, old, true)?),
             AccessMethod::Columnar => encode_row_id(self.find_columnar_row_id_in(oid, old, true)?),
         };
-        self.apply_update_at(oid, method, Some(raw_tid), old, new)?;
+        let stored = self.apply_update_at(oid, method, Some(raw_tid), old, new)?;
         self.updated += 1;
-        Ok(())
+        Ok(stored)
     }
 
     fn delete_row(&mut self, method: AccessMethod, row: &[Datum]) -> Result<(), DbError> {
@@ -2656,19 +2721,22 @@ impl TableSink for HeapSink {
 
     fn insert(&mut self, rows: &[Vec<Datum>]) -> Result<Vec<Vec<Datum>>, ExecError> {
         let mut store = self.store.borrow_mut();
+        let mut stored = Vec::with_capacity(rows.len());
         for row in rows {
-            store.insert_row(self.method, row).map_err(exec_from_db)?;
+            stored.push(
+                store
+                    .insert_row(self.method, row)
+                    .map_err(exec_from_db)?,
+            );
         }
-        Ok(rows.to_vec())
+        Ok(stored)
     }
 
     fn update(&mut self, old: &[Datum], new: Vec<Datum>) -> Result<Vec<Datum>, ExecError> {
         let mut store = self.store.borrow_mut();
-        let returned = new.clone();
         store
             .update_row(self.method, old, new)
-            .map_err(exec_from_db)?;
-        Ok(returned)
+            .map_err(exec_from_db)
     }
 
     fn delete(&mut self, row: &[Datum]) -> Result<Vec<Datum>, ExecError> {
@@ -2688,8 +2756,7 @@ impl TableSink for HeapSink {
         }
         let mut store = self.store.borrow_mut();
         let oid = store.sink_oid;
-        let stored = new.clone();
-        store
+        let stored = store
             .apply_update_at(oid, self.method, Some(tid.raw()), old, new)
             .map_err(exec_from_db)?;
         store.updated += 1;
@@ -3725,6 +3792,8 @@ impl EngineInner {
         relation.options = method.catalog_options();
         let mut attributes: Vec<Attribute> = Vec::new();
         let mut declared_types: Vec<(i16, u32)> = Vec::new();
+        let mut generated_requests: Vec<(i16, String, Expr)> = Vec::new();
+        let mut identity_requests: Vec<(i16, String, bool)> = Vec::new();
         let mut unique_requests: Vec<(String, Vec<rusty_sql::ast::Ident>, bool)> = Vec::new();
         let mut check_requests: Vec<(Option<String>, String, String, Vec<i16>)> = Vec::new();
         let mut foreign_key_requests: Vec<(
@@ -3850,17 +3919,78 @@ impl EngineInner {
                         }
                         ColumnConstraintKind::NotNull
                         | ColumnConstraintKind::Null
-                        | ColumnConstraintKind::Default(_) => {}
-                        other => {
-                            return Err(DbError::feature_not_supported(&format!(
-                                "column constraint {}",
-                                constraint_name(other)
-                            )));
+                        | ColumnConstraintKind::Default(_)
+                        | ColumnConstraintKind::Collate(_) => {}
+                        ColumnConstraintKind::Generated { expr, stored } => {
+                            if !*stored {
+                                return Err(DbError::new(
+                                    sqlstate::FEATURE_NOT_SUPPORTED,
+                                    "generated columns with VIRTUAL are not supported",
+                                ));
+                            }
+                            generated_requests.push((
+                                attnum,
+                                column.name.value.clone(),
+                                expr.clone(),
+                            ));
+                        }
+                        ColumnConstraintKind::Identity { always } => {
+                            identity_requests.push((
+                                attnum,
+                                column.name.value.clone(),
+                                *always,
+                            ));
                         }
                     }
                 }
                 attributes.push(attribute);
             }
+        }
+
+        if !generated_requests.is_empty() {
+            let columns: Vec<(String, i16)> = attributes
+                .iter()
+                .filter(|attribute| !attribute.dropped)
+                .map(|attribute| (attribute.name.clone(), attribute.attnum))
+                .collect();
+            let generated_attnums: BTreeSet<i16> = generated_requests
+                .iter()
+                .map(|(attnum, _, _)| *attnum)
+                .collect();
+            for (attnum, column_name, expression) in &generated_requests {
+                validate_generated_expression(
+                    expression,
+                    *attnum,
+                    column_name,
+                    &columns,
+                    &generated_attnums,
+                )?;
+            }
+        }
+
+        for (attnum, column_name, always) in &identity_requests {
+            let attribute = attributes
+                .iter_mut()
+                .find(|attribute| attribute.attnum == *attnum)
+                .ok_or_else(|| {
+                    DbError::new(
+                        sqlstate::INTERNAL_ERROR,
+                        format!("identity column \"{column_name}\" is missing"),
+                    )
+                })?;
+            let default = self.create_identity_sequence(
+                namespace,
+                &name,
+                column_name,
+                owner,
+                oid,
+                *attnum,
+                attribute.type_oid.value(),
+                xid,
+                command_id,
+            )?;
+            attribute.default_expr = Some(default);
+            self.ddl.identity_columns.insert((oid.value(), *attnum), *always);
         }
 
         for constraint in &create.constraints {
@@ -4000,6 +4130,12 @@ impl EngineInner {
                     .defaults
                     .insert((oid.value(), attribute.attnum), default.clone());
             }
+        }
+        for (attnum, _, expression) in &generated_requests {
+            self.ddl.generated_columns.insert(
+                (oid.value(), *attnum),
+                rusty_sql::deparse_expr(expression),
+            );
         }
         for (explicit, base_name, expression, columns) in check_requests {
             let constraint_name = match explicit {
@@ -4273,18 +4409,18 @@ impl EngineInner {
                 ColumnConstraintKind::Default(expr) => {
                     attribute.default_expr = Some(rusty_sql::deparse_expr(expr));
                 }
-                other => {
-                    if !matches!(
-                        other,
-                        ColumnConstraintKind::PrimaryKey
-                            | ColumnConstraintKind::Unique
-                            | ColumnConstraintKind::Check(_)
-                            | ColumnConstraintKind::References(_)
-                    ) {
-                        return Err(DbError::feature_not_supported(&format!(
-                            "column constraint {}",
-                            constraint_name(other)
-                        )));
+                ColumnConstraintKind::PrimaryKey
+                | ColumnConstraintKind::Unique
+                | ColumnConstraintKind::Check(_)
+                | ColumnConstraintKind::References(_) => {}
+                ColumnConstraintKind::Collate(collation) => validate_collation_name(collation)?,
+                ColumnConstraintKind::Identity { .. } => attribute.not_null = true,
+                ColumnConstraintKind::Generated { stored, .. } => {
+                    if !*stored {
+                        return Err(DbError::new(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "generated columns with VIRTUAL are not supported",
+                        ));
                     }
                 }
             }
@@ -4332,6 +4468,55 @@ impl EngineInner {
         checks_by_relation
     }
 
+    /// Collects the generated column definitions of every relation for DML.
+    fn collect_generated_columns(&self) -> BTreeMap<u32, Vec<GeneratedColumnDef>> {
+        let mut generated = BTreeMap::new();
+        for relation in self.catalog.relations() {
+            let defs = self.generated_columns_of(relation);
+            if !defs.is_empty() {
+                generated.insert(relation.oid.value(), defs);
+            }
+        }
+        generated
+    }
+
+    /// Builds the generated column definitions of one relation.
+    fn generated_columns_of(&self, relation: &Relation) -> Vec<GeneratedColumnDef> {
+        let mut defs = Vec::new();
+        for (position, attribute) in relation.visible_attributes().enumerate() {
+            if let Some(expression) = self
+                .ddl
+                .generated_columns
+                .get(&(relation.oid.value(), attribute.attnum))
+            {
+                defs.push(GeneratedColumnDef {
+                    position,
+                    name: attribute.name.clone(),
+                    expression: expression.clone(),
+                    type_oid: attribute.type_oid.value(),
+                });
+            }
+        }
+        defs
+    }
+
+    /// Computes the generated columns of one row of a relation in place.
+    fn compute_generated_columns_row(
+        &self,
+        relation: &Relation,
+        row: &mut [Datum],
+    ) -> Result<(), DbError> {
+        let defs = self.generated_columns_of(relation);
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = relation
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        evaluate_generated_columns(&defs, &names, row)
+    }
+
     /// Collects the method, column layout and defaults of every relation for
     /// foreign key enforcement during DML.
     fn collect_relation_runtime(&self) -> BTreeMap<u32, RelationRuntime> {
@@ -4348,6 +4533,10 @@ impl EngineInner {
                     attnums: visible
                         .iter()
                         .map(|attribute| attribute.attnum)
+                        .collect(),
+                    names: visible
+                        .iter()
+                        .map(|attribute| attribute.name.clone())
                         .collect(),
                     type_oids: visible
                         .iter()
@@ -6328,6 +6517,205 @@ impl EngineInner {
         }
     }
 
+    /// Rejects explicit values supplied for `GENERATED ALWAYS AS IDENTITY`
+    /// columns before `DEFAULT` markers are expanded.
+    fn check_identity_insert(&self, statement: &Statement) -> Result<(), DbError> {
+        let Statement::Insert(insert) = statement else {
+            return Ok(());
+        };
+        let Ok(relation) = self.resolve_relation(&insert.table) else {
+            return Ok(());
+        };
+        let attrs: Vec<&Attribute> = relation.visible_attributes().collect();
+        let identity: Vec<&Attribute> = attrs
+            .iter()
+            .copied()
+            .filter(|attribute| {
+                self.ddl
+                    .identity_columns
+                    .get(&(relation.oid.value(), attribute.attnum))
+                    == Some(&true)
+            })
+            .collect();
+        if identity.is_empty() {
+            return Ok(());
+        }
+        let reject = |name: &str| {
+            Err(DbError::new(
+                "428C9",
+                format!("cannot insert a non-DEFAULT value into column \"{name}\""),
+            ))
+        };
+        if insert.columns.is_empty() {
+            match &insert.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for (position, attribute) in attrs.iter().enumerate() {
+                            if !identity.iter().any(|candidate| candidate.attnum == attribute.attnum) {
+                                continue;
+                            }
+                            if let Some(expr) = row.get(position)
+                                && !matches!(expr.kind, ExprKind::Default)
+                            {
+                                return reject(&attribute.name);
+                            }
+                        }
+                    }
+                }
+                InsertSource::Select(_) | InsertSource::DefaultValues => {}
+            }
+        } else {
+            let positions: Vec<(usize, &Attribute)> = identity
+                .iter()
+                .filter_map(|attribute| {
+                    insert
+                        .columns
+                        .iter()
+                        .position(|column| column.value == attribute.name)
+                        .map(|position| (position, *attribute))
+                })
+                .collect();
+            match &insert.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for (position, attribute) in &positions {
+                            if let Some(expr) = row.get(*position)
+                                && !matches!(expr.kind, ExprKind::Default)
+                            {
+                                return reject(&attribute.name);
+                            }
+                        }
+                    }
+                }
+                InsertSource::Select(_) => {
+                    if let Some((_, attribute)) = positions.first() {
+                        return reject(&attribute.name);
+                    }
+                }
+                InsertSource::DefaultValues => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects explicit non-DEFAULT values for generated columns in a
+    /// normalized `INSERT`.
+    fn check_generated_insert(&self, insert: &rusty_sql::ast::InsertStmt) -> Result<(), DbError> {
+        let Ok(relation) = self.resolve_relation(&insert.table) else {
+            return Ok(());
+        };
+        let attrs: Vec<&Attribute> = relation.visible_attributes().collect();
+        let generated: Vec<&Attribute> = attrs
+            .iter()
+            .copied()
+            .filter(|attribute| {
+                self.ddl
+                    .generated_columns
+                    .contains_key(&(relation.oid.value(), attribute.attnum))
+            })
+            .collect();
+        if generated.is_empty() {
+            return Ok(());
+        }
+        let reject = |name: &str| {
+            Err(DbError::new(
+                "428C9",
+                format!("cannot insert a non-DEFAULT value into column \"{name}\""),
+            ))
+        };
+        if insert.columns.is_empty() {
+            if let InsertSource::Values(rows) = &insert.source {
+                for row in rows {
+                    for attribute in &generated {
+                        let Some(position) = attrs
+                            .iter()
+                            .position(|candidate| candidate.attnum == attribute.attnum)
+                        else {
+                            continue;
+                        };
+                        if let Some(expr) = row.get(position)
+                            && !matches!(expr.kind, ExprKind::Default)
+                        {
+                            return reject(&attribute.name);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let positions: Vec<(usize, &Attribute)> = generated
+            .iter()
+            .filter_map(|attribute| {
+                insert
+                    .columns
+                    .iter()
+                    .position(|column| column.value == attribute.name)
+                    .map(|position| (position, *attribute))
+            })
+            .collect();
+        if positions.is_empty() {
+            return Ok(());
+        }
+        match &insert.source {
+            InsertSource::Values(rows) => {
+                for row in rows {
+                    for (position, attribute) in &positions {
+                        if let Some(expr) = row.get(*position)
+                            && !matches!(expr.kind, ExprKind::Default)
+                        {
+                            return reject(&attribute.name);
+                        }
+                    }
+                }
+            }
+            InsertSource::Select(_) => {
+                if let Some((_, attribute)) = positions.first() {
+                    return reject(&attribute.name);
+                }
+            }
+            InsertSource::DefaultValues => {}
+        }
+        Ok(())
+    }
+
+    /// Rejects explicit updates to generated columns and `GENERATED ALWAYS`
+    /// identity columns.
+    fn check_generated_update(&self, update: &rusty_sql::ast::UpdateStmt) -> Result<(), DbError> {
+        let Ok(relation) = self.resolve_relation(&update.table) else {
+            return Ok(());
+        };
+        for assignment in &update.assignments {
+            let Some(name) = assignment
+                .target
+                .last()
+                .map(|ident| ident.value.as_str())
+            else {
+                continue;
+            };
+            let Ok(attribute) = relation.attribute(name) else {
+                continue;
+            };
+            let generated = self
+                .ddl
+                .generated_columns
+                .contains_key(&(relation.oid.value(), attribute.attnum));
+            let always_identity = self
+                .ddl
+                .identity_columns
+                .get(&(relation.oid.value(), attribute.attnum))
+                == Some(&true);
+            if (generated || always_identity)
+                && !matches!(assignment.value.kind, ExprKind::Default)
+            {
+                return Err(DbError::new(
+                    "428C9",
+                    format!("column \"{name}\" can only be updated to DEFAULT"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Fills omitted INSERT columns and expands `DEFAULT` markers using the
     /// relation's column defaults (including domain defaults).
     fn normalize_insert(&self, statement: &Statement) -> Result<Statement, DbError> {
@@ -7857,7 +8245,64 @@ impl EngineInner {
                             }
                         }
                     }
+                    let mut generated_expression: Option<String> = None;
+                    let mut identity_always: Option<bool> = None;
+                    for constraint in &column.constraints {
+                        match &constraint.kind {
+                            ColumnConstraintKind::Generated { expr, stored } => {
+                                if !*stored {
+                                    return Err(DbError::new(
+                                        sqlstate::FEATURE_NOT_SUPPORTED,
+                                        "generated columns with VIRTUAL are not supported",
+                                    ));
+                                }
+                                let mut columns: Vec<(String, i16)> = relation
+                                    .visible_attributes()
+                                    .map(|attribute| {
+                                        (attribute.name.clone(), attribute.attnum)
+                                    })
+                                    .collect();
+                                columns.push((column.name.value.clone(), attnum));
+                                let mut generated_attnums: BTreeSet<i16> = self
+                                    .ddl
+                                    .generated_columns
+                                    .iter()
+                                    .filter(|((relation_oid, _), _)| {
+                                        *relation_oid == oid.value()
+                                    })
+                                    .map(|((_, generated_attnum), _)| *generated_attnum)
+                                    .collect();
+                                generated_attnums.insert(attnum);
+                                validate_generated_expression(
+                                    expr,
+                                    attnum,
+                                    &column.name.value,
+                                    &columns,
+                                    &generated_attnums,
+                                )?;
+                                generated_expression =
+                                    Some(rusty_sql::deparse_expr(expr));
+                            }
+                            ColumnConstraintKind::Identity { always } => {
+                                let default = self.create_identity_sequence(
+                                    relation.namespace,
+                                    &relation.name,
+                                    &column.name.value,
+                                    relation.owner,
+                                    oid,
+                                    attnum,
+                                    attribute.type_oid.value(),
+                                    xid,
+                                    command_id,
+                                )?;
+                                attribute.default_expr = Some(default);
+                                identity_always = Some(*always);
+                            }
+                            _ => {}
+                        }
+                    }
                     if attribute.not_null
+                        && generated_expression.is_none()
                         && self.relation_has_rows(oid, snapshot, xid)?
                         && attribute.default_expr.is_none()
                     {
@@ -7907,6 +8352,16 @@ impl EngineInner {
                         self.ddl
                             .defaults
                             .insert((oid.value(), attnum), default.clone());
+                    }
+                    if let Some(expression) = &generated_expression {
+                        self.ddl
+                            .generated_columns
+                            .insert((oid.value(), attnum), expression.clone());
+                    }
+                    if let Some(always) = identity_always {
+                        self.ddl
+                            .identity_columns
+                            .insert((oid.value(), attnum), always);
                     }
                     self.insert_attribute_row(oid, &attribute, xid, command_id)?;
                     if let Some(default) = &attribute.default_expr {
@@ -8780,6 +9235,8 @@ impl EngineInner {
         self.delete_attrdef_row(oid, attnum, snapshot, xid, command_id)?;
         self.ddl.declared_types.remove(&(oid.value(), attnum));
         self.ddl.defaults.remove(&(oid.value(), attnum));
+        self.ddl.generated_columns.remove(&(oid.value(), attnum));
+        self.ddl.identity_columns.remove(&(oid.value(), attnum));
         self.update_class_row(oid, snapshot, xid, command_id)?;
         if self.relations.contains_key(&oid.value()) {
             let new_relation = self
@@ -8850,6 +9307,7 @@ impl EngineInner {
                     row.push(Datum::Null);
                 }
             }
+            self.compute_generated_columns_row(new_relation, &mut row)?;
             new_rows.push(row);
         }
         if let Some(storage) = self.relations.remove(&oid.value()) {
@@ -9009,6 +9467,12 @@ impl EngineInner {
             .retain(|(relation, _), _| *relation != oid.value());
         self.ddl
             .defaults
+            .retain(|(relation, _), _| *relation != oid.value());
+        self.ddl
+            .generated_columns
+            .retain(|(relation, _), _| *relation != oid.value());
+        self.ddl
+            .identity_columns
             .retain(|(relation, _), _| *relation != oid.value());
         self.ddl
             .table_checks
@@ -13973,7 +14437,24 @@ impl EngineInner {
         let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
         let mut sequence = SequenceMeta::new(oid.value());
         self.apply_sequence_options(&mut sequence, &create.options, true)?;
-        let mut relation = Relation::new(oid, &name, namespace, RelKind::Sequence, owner)
+        self.insert_sequence_relation(&name, namespace, owner, sequence, xid, command_id)?;
+        self.persist_relations()?;
+        self.persist_ddl()?;
+        Ok(QueryResult::command("CREATE SEQUENCE"))
+    }
+
+    /// Adds a sequence relation to the catalog, its system rows and DDL state.
+    fn insert_sequence_relation(
+        &mut self,
+        name: &str,
+        namespace: Oid,
+        owner: Oid,
+        sequence: SequenceMeta,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<Oid, DbError> {
+        let oid = Oid::new(sequence.oid);
+        let mut relation = Relation::new(oid, name, namespace, RelKind::Sequence, owner)
             .map_err(catalog_error)?;
         for (index, (column_name, type_oid)) in [
             ("last_value", oid::OID_INT8),
@@ -13992,12 +14473,78 @@ impl EngineInner {
                 .map_err(catalog_error)?,
             );
         }
-        self.catalog.add_relation(relation).map_err(catalog_error)?;
+        self.catalog
+            .add_relation(relation)
+            .map_err(catalog_error)?;
         self.write_relation_rows(oid, xid, command_id)?;
         self.ddl.sequences.insert(oid.value(), sequence);
-        self.persist_relations()?;
-        self.persist_ddl()?;
-        Ok(QueryResult::command("CREATE SEQUENCE"))
+        Ok(oid)
+    }
+
+    /// Creates the implicit sequence of an identity column and returns the
+    /// default expression text for the column.
+    #[allow(clippy::too_many_arguments)]
+    fn create_identity_sequence(
+        &mut self,
+        namespace: Oid,
+        table_name: &str,
+        column_name: &str,
+        owner: Oid,
+        table_oid: Oid,
+        attnum: i16,
+        type_oid: u32,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<String, DbError> {
+        let oid = self.catalog.allocate_oid().map_err(catalog_error)?;
+        let mut sequence = SequenceMeta::new(oid.value());
+        let cast_suffix = match type_oid {
+            oid::OID_INT2 => {
+                sequence.data_type = oid::OID_INT2;
+                sequence.max_value = i64::from(i16::MAX);
+                "::smallint"
+            }
+            oid::OID_INT4 => {
+                sequence.data_type = oid::OID_INT4;
+                sequence.max_value = i64::from(i32::MAX);
+                "::integer"
+            }
+            oid::OID_INT8 => {
+                sequence.data_type = oid::OID_INT8;
+                sequence.max_value = i64::MAX;
+                ""
+            }
+            _ => {
+                return Err(DbError::new(
+                    "42804",
+                    "identity column type must be smallint, integer, or bigint",
+                ));
+            }
+        };
+        sequence.owned_by = Some((table_oid.value(), attnum));
+        let base_name = format!("{table_name}_{column_name}_seq");
+        let mut sequence_name = base_name.clone();
+        let mut suffix = 1u32;
+        while self.catalog.relation_in(namespace, &sequence_name).is_ok() {
+            sequence_name = format!("{base_name}{suffix}");
+            suffix += 1;
+        }
+        let schema_name = self
+            .catalog
+            .namespace_by_oid(namespace)
+            .map(|namespace| namespace.name.clone())
+            .unwrap_or_else(|_| "public".to_owned());
+        self.insert_sequence_relation(
+            &sequence_name,
+            namespace,
+            owner,
+            sequence,
+            xid,
+            command_id,
+        )?;
+        Ok(format!(
+            "nextval('{schema_name}.{sequence_name}'::regclass){cast_suffix}"
+        ))
     }
 
     fn apply_sequence_options(
@@ -15129,7 +15676,14 @@ impl EngineInner {
         session_id: i32,
     ) -> Result<QueryResult, DbError> {
         self.reject_system_modification(statement)?;
+        self.check_identity_insert(statement)?;
+        if let Statement::Update(update) = statement {
+            self.check_generated_update(update)?;
+        }
         let statement = self.normalize_insert(statement)?;
+        if let Statement::Insert(insert) = &statement {
+            self.check_generated_insert(insert)?;
+        }
         let statement = self.rewrite_sequence_statement(&statement, session_id)?;
         if let Statement::Insert(insert) = &statement
             && let Ok(relation) = self.resolve_relation(&insert.table)
@@ -15340,6 +15894,7 @@ impl EngineInner {
             .collect();
         let virtual_rows = self.information_schema_rows();
         let check_constraints = self.collect_check_constraints();
+        let generated_columns = self.collect_generated_columns();
         let relation_runtime = self.collect_relation_runtime();
         let foreign_keys = self.collect_foreign_keys(&relation_runtime);
         let relations = std::mem::take(&mut self.relations);
@@ -15352,6 +15907,7 @@ impl EngineInner {
             relations,
             indexes,
             check_constraints,
+            generated_columns,
             relation_runtime,
             foreign_keys,
             sequence_rows,
@@ -15684,7 +16240,13 @@ impl EngineInner {
                 })
                 .collect::<Result<_, DbError>>()?
         };
-        for full in rows {
+        for mut full in rows {
+            let relation = self
+                .catalog
+                .relation_by_oid(relation_oid)
+                .map_err(catalog_error)?
+                .clone();
+            self.compute_generated_columns_row(&relation, &mut full)?;
             self.check_row_check_constraints(relation_oid, &full)?;
             self.check_unique_direct(relation_oid, &full, None)?;
             let mut raw_tid = {
@@ -17090,6 +17652,462 @@ fn statement_name(statement: &Statement) -> &'static str {
         Statement::Merge(_) => "MERGE",
         Statement::Empty(_) => "empty statement",
         _ => "statement",
+    }
+}
+
+/// Validates a column `COLLATE` clause.
+///
+/// The engine does not store a per-column collation: the built-in collations
+/// all use the same comparison behaviour, so known names are accepted and
+/// unknown ones are rejected like PostgreSQL does.
+fn validate_collation_name(collation: &ObjectName) -> Result<(), DbError> {
+    let parts: Vec<&str> = collation.parts.iter().map(|part| part.value.as_str()).collect();
+    let name = parts.last().copied().unwrap_or("");
+    let qualified_ok = parts.len() <= 1
+        || (parts.len() == 2 && parts[0].eq_ignore_ascii_case("pg_catalog"));
+    let known = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "c" | "posix" | "default" | "ucs_basic" | "c.utf-8" | "c.utf8"
+    );
+    if qualified_ok && known {
+        Ok(())
+    } else {
+        Err(DbError::new(
+            "42704",
+            format!(
+                "collation \"{}\" for encoding \"UTF8\" does not exist",
+                parts.join(".")
+            ),
+        ))
+    }
+}
+
+/// Returns whether a function name is a built-in aggregate.
+fn is_generation_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "array_agg"
+            | "string_agg"
+            | "json_agg"
+            | "jsonb_agg"
+            | "json_object_agg"
+            | "jsonb_object_agg"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "mode"
+    )
+}
+
+/// Validates a generated column expression against the table's columns.
+fn validate_generated_expression(
+    expr: &Expr,
+    owner_attnum: i16,
+    owner_name: &str,
+    columns: &[(String, i16)],
+    generated_attnums: &BTreeSet<i16>,
+) -> Result<(), DbError> {
+    match &expr.kind {
+        ExprKind::ColumnRef(reference) => {
+            let name = reference
+                .parts
+                .last()
+                .map(|part| part.value.as_str())
+                .unwrap_or("");
+            let Some((_, attnum)) = columns.iter().find(|(column, _)| column == name) else {
+                return Err(DbError::undefined_column(name));
+            };
+            if *attnum == owner_attnum {
+                return Err(DbError::new(
+                    "42P17",
+                    format!("generated column \"{owner_name}\" cannot reference itself"),
+                ));
+            }
+            if generated_attnums.contains(attnum) {
+                return Err(DbError::new(
+                    "42P17",
+                    format!(
+                        "generated column \"{owner_name}\" references another generated column \"{name}\""
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        ExprKind::Subquery(_)
+        | ExprKind::Exists(_)
+        | ExprKind::ArraySubquery(_)
+        | ExprKind::InSubquery { .. } => Err(DbError::new(
+            "0A000",
+            "cannot use subquery in column generation expression",
+        )),
+        ExprKind::Function(call) => {
+            if call.over.is_some() {
+                return Err(DbError::new(
+                    "42P20",
+                    "window functions are not allowed in column generation expression",
+                ));
+            }
+            let name = call
+                .name
+                .parts
+                .last()
+                .map(|part| part.value.to_ascii_lowercase())
+                .unwrap_or_default();
+            if is_generation_aggregate(&name) {
+                return Err(DbError::new(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "aggregate functions are not allowed in column generation expression",
+                ));
+            }
+            for arg in &call.args {
+                let rusty_sql::ast::FunctionArg::Expr(arg) = arg;
+                validate_generated_expression(
+                    arg,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            for item in call.order_by.iter().chain(call.within_group.iter()) {
+                validate_generated_expression(
+                    &item.expr,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            if let Some(filter) = &call.filter {
+                validate_generated_expression(
+                    filter,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::IsNull { expr: inner, .. }
+        | ExprKind::IsBool { expr: inner, .. }
+        | ExprKind::FieldAccess { expr: inner, .. }
+        | ExprKind::Collate { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Nested(inner) => validate_generated_expression(
+            inner,
+            owner_attnum,
+            owner_name,
+            columns,
+            generated_attnums,
+        ),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::IsDistinctFrom { left, right, .. }
+        | ExprKind::NullIf { left, right } => {
+            validate_generated_expression(
+                left,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                right,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )
+        }
+        ExprKind::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            validate_generated_expression(
+                inner,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                low,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                high,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )
+        }
+        ExprKind::InList {
+            expr: inner, list, ..
+        } => {
+            validate_generated_expression(
+                inner,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            for item in list {
+                validate_generated_expression(
+                    item,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_generated_expression(
+                inner,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                pattern,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            if let Some(escape) = escape {
+                validate_generated_expression(
+                    escape,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Case(case) => {
+            if let Some(operand) = &case.operand {
+                validate_generated_expression(
+                    operand,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            for branch in &case.whens {
+                validate_generated_expression(
+                    &branch.condition,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+                validate_generated_expression(
+                    &branch.result,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            if let Some(else_result) = &case.else_result {
+                validate_generated_expression(
+                    else_result,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Subscript {
+            expr: inner,
+            lower,
+            upper,
+            ..
+        } => {
+            validate_generated_expression(
+                inner,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            if let Some(lower) = lower {
+                validate_generated_expression(
+                    lower,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            if let Some(upper) = upper {
+                validate_generated_expression(
+                    upper,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Grouping(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => {
+            for item in items {
+                validate_generated_expression(
+                    item,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::AnyAll(anyall) => {
+            validate_generated_expression(
+                &anyall.left,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            match &anyall.right {
+                rusty_sql::ast::AnyAllRight::Array(inner) => validate_generated_expression(
+                    inner,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                ),
+                rusty_sql::ast::AnyAllRight::Subquery(_) => Err(DbError::new(
+                    "0A000",
+                    "cannot use subquery in column generation expression",
+                )),
+            }
+        }
+        ExprKind::Interval(interval) => {
+            if let Some(precision) = &interval.precision {
+                validate_generated_expression(
+                    precision,
+                    owner_attnum,
+                    owner_name,
+                    columns,
+                    generated_attnums,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::JsonFunction(function) => {
+            validate_generated_expression(
+                &function.context,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                &function.path,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            for behavior in [&function.on_empty, &function.on_error]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(expr) = &behavior.expr {
+                    validate_generated_expression(
+                        expr,
+                        owner_attnum,
+                        owner_name,
+                        columns,
+                        generated_attnums,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ExprKind::JsonTable(table) => {
+            validate_generated_expression(
+                &table.context,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            validate_generated_expression(
+                &table.path,
+                owner_attnum,
+                owner_name,
+                columns,
+                generated_attnums,
+            )?;
+            for column in &table.columns {
+                if let Some(path) = &column.path {
+                    validate_generated_expression(
+                        path,
+                        owner_attnum,
+                        owner_name,
+                        columns,
+                        generated_attnums,
+                    )?;
+                }
+                for behavior in [&column.on_empty, &column.on_error]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(expr) = &behavior.expr {
+                        validate_generated_expression(
+                            expr,
+                            owner_attnum,
+                            owner_name,
+                            columns,
+                            generated_attnums,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Literal(_)
+        | ExprKind::CurrentDate
+        | ExprKind::CurrentTime(_)
+        | ExprKind::CurrentTimestamp(_)
+        | ExprKind::LocalTime(_)
+        | ExprKind::LocalTimestamp(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::TypedLiteral(_)
+        | ExprKind::Default
+        | ExprKind::Error => Ok(()),
     }
 }
 
