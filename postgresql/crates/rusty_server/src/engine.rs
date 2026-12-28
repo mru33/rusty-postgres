@@ -83,7 +83,7 @@ use rusty_sql::ast::{
     CreatePublicationStmt, CreateRoleStmt, CreateSchemaStmt, CreateSequenceStmt,
     CreateSubscriptionStmt, CreateTableAsStmt, CreateTableStmt, CreateTablespaceStmt, AlterTablespaceStmt, AlterTablespaceAction,
     CreateTransformStmt, CreateTriggerStmt, CreateTypeStmt, CreateViewStmt, DoStmt, DropObjectType, DropStmt, Expr,
-    ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantStmt, GrantTarget, Ident, IndexColumn,
+    ExprKind, FromItem, FromRelation, FunctionParamMode, GrantObjects, GrantPrivilege, GrantStmt, GrantTarget, Ident, IndexColumn,
     InsertSource, Literal, ObjectName, PolicyCommand, RoleSpec,
     PublicationTarget, RawOption, RoleOption, SelectBody, SelectItem, SelectItemKind, SelectStmt,
     SequenceOptionKind, SetValue, SimpleSelect, Statement, TruncateStmt, LockStmt, TypeName,
@@ -3733,7 +3733,7 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Checks the table privileges `statement` needs for `user`.
+    /// Checks the schema and table privileges `statement` needs for `user`.
     fn check_table_privileges(
         &self,
         statement: &Statement,
@@ -3746,14 +3746,40 @@ impl EngineInner {
         if self.catalog.is_superuser(role_oid) {
             return Ok(());
         }
+        self.check_create_schema_privileges(statement, role_oid)?;
         let mut checks = Vec::new();
         collect_statement_privileges(statement, &mut checks);
+        let column_needs = collect_statement_column_needs_map(self, statement);
+        let mut checked_schemas: BTreeMap<Oid, bool> = BTreeMap::new();
         for (name, privilege) in checks {
             let Ok(relation) = self.resolve_relation(&name) else {
                 continue;
             };
             if relation.is_system() || is_virtual_relation(relation.oid) {
                 continue;
+            }
+            let namespace_oid = relation.namespace;
+            let schema_allowed = if let Some(allowed) = checked_schemas.get(&namespace_oid) {
+                *allowed
+            } else {
+                let allowed = self.schema_has_privilege(
+                    role_oid,
+                    namespace_oid,
+                    CatalogPrivilege::Usage,
+                )?;
+                checked_schemas.insert(namespace_oid, allowed);
+                allowed
+            };
+            if !schema_allowed {
+                let schema_name = self
+                    .catalog
+                    .namespace_by_oid(namespace_oid)
+                    .map(|namespace| namespace.name.clone())
+                    .unwrap_or_default();
+                return Err(DbError::new(
+                    "42501",
+                    format!("permission denied for schema {schema_name}"),
+                ));
             }
             let relation_oid = relation.oid;
             let relation_name = relation.name.clone();
@@ -3765,14 +3791,141 @@ impl EngineInner {
                     privilege,
                 )
                 .unwrap_or(false);
-            if !allowed {
-                return Err(DbError::new(
-                    "42501",
-                    format!("permission denied for table {relation_name}"),
-                ));
+            if allowed {
+                continue;
             }
+            if matches!(
+                privilege,
+                CatalogPrivilege::Select | CatalogPrivilege::Insert | CatalogPrivilege::Update
+            ) && self.column_privileges_allow(
+                role_oid,
+                relation_oid,
+                privilege,
+                column_needs
+                    .get(&(relation_oid.value(), privilege.bit())),
+            ) {
+                continue;
+            }
+            return Err(DbError::new(
+                "42501",
+                format!("permission denied for table {relation_name}"),
+            ));
         }
         Ok(())
+    }
+
+    /// Checks whether `role_oid` has `privilege` on a namespace, skipping
+    /// PostgreSQL's built-in and temporary schemas.
+    fn schema_has_privilege(
+        &self,
+        role_oid: Oid,
+        namespace_oid: Oid,
+        privilege: CatalogPrivilege,
+    ) -> Result<bool, DbError> {
+        let Ok(namespace) = self.catalog.namespace_by_oid(namespace_oid) else {
+            return Ok(true);
+        };
+        if is_system_schema_name(&namespace.name) {
+            return Ok(true);
+        }
+        self.catalog
+            .has_privilege(
+                role_oid,
+                ObjectAddress::new(PG_NAMESPACE_RELATION, namespace_oid),
+                privilege,
+            )
+            .map_err(catalog_error)
+    }
+
+    /// Checks the schema CREATE privilege needed by object-creating statements.
+    fn check_create_schema_privileges(
+        &self,
+        statement: &Statement,
+        role_oid: Oid,
+    ) -> Result<(), DbError> {
+        let name = match statement {
+            Statement::CreateTable(create) if !create.temporary => &create.name,
+            Statement::CreateTableAs(create) if !create.temporary => &create.name,
+            Statement::CreateView(create) if !create.temporary => &create.name,
+            Statement::CreateMaterializedView(create) => &create.name,
+            Statement::CreateSequence(create) if !create.temporary => &create.name,
+            Statement::CreateType(create) => &create.name,
+            Statement::CreateDomain(create) => &create.name,
+            Statement::CreateFunction(create) => &create.name,
+            Statement::CreateIndex(create) => {
+                let Ok(relation) = self.resolve_relation(&create.table) else {
+                    return Ok(());
+                };
+                if relation.is_system() || is_virtual_relation(relation.oid) {
+                    return Ok(());
+                }
+                let namespace_oid = relation.namespace;
+                if self.schema_has_privilege(
+                    role_oid,
+                    namespace_oid,
+                    CatalogPrivilege::Create,
+                )? {
+                    return Ok(());
+                }
+                let schema_name = self
+                    .catalog
+                    .namespace_by_oid(namespace_oid)
+                    .map(|namespace| namespace.name.clone())
+                    .unwrap_or_default();
+                return Err(DbError::new(
+                    "42501",
+                    format!("permission denied for schema {schema_name}"),
+                ));
+            }
+            _ => return Ok(()),
+        };
+        let namespace_oid = self.resolve_namespace(name)?;
+        if self.schema_has_privilege(role_oid, namespace_oid, CatalogPrivilege::Create)? {
+            return Ok(());
+        }
+        let schema_name = self
+            .catalog
+            .namespace_by_oid(namespace_oid)
+            .map(|namespace| namespace.name.clone())
+            .unwrap_or_default();
+        Err(DbError::new(
+            "42501",
+            format!("permission denied for schema {schema_name}"),
+        ))
+    }
+
+    /// Returns whether every required column carries `privilege` for `role_oid`.
+    fn column_privileges_allow(
+        &self,
+        role_oid: Oid,
+        relation_oid: Oid,
+        privilege: CatalogPrivilege,
+        needs: Option<&ColumnNeeds>,
+    ) -> bool {
+        let Some(needs) = needs else {
+            return false;
+        };
+        if needs.all || needs.columns.is_empty() {
+            return false;
+        }
+        let Ok(relation) = self.catalog.relation_by_oid(relation_oid) else {
+            return false;
+        };
+        needs.columns.iter().all(|column| {
+            let Ok(attribute) = relation.attribute(column) else {
+                return false;
+            };
+            let Ok(attnum) = u32::try_from(attribute.attnum) else {
+                return false;
+            };
+            self.catalog
+                .has_privilege(
+                    role_oid,
+                    ObjectAddress::with_sub_id(PG_ATTRIBUTE_RELATION, relation_oid, attnum),
+                    privilege,
+                )
+                .unwrap_or(false)
+        })
     }
 
     /// Returns the relations a statement reads and writes.
@@ -13589,6 +13742,7 @@ impl EngineInner {
                 ("oid", Datum::Oid(namespace.oid.value())),
                 ("nspname", Datum::Text(namespace.name.clone())),
                 ("nspowner", Datum::Oid(namespace.owner.value())),
+                ("nspacl", acl_datum(&namespace.acl)),
             ],
             xid,
             command_id,
@@ -15516,13 +15670,19 @@ impl EngineInner {
         if grant.admin_option || grant.inherit_option.is_some() || grant.set_option.is_some() {
             return Err(DbError::feature_not_supported("GRANT/REVOKE options"));
         }
-        let (privilege_specs, object_names, is_sequence) = match &grant.target {
+        enum GrantObjectKind {
+            Table,
+            Sequence,
+            Schema,
+        }
+        let (privilege_specs, object_names, object_kind) = match &grant.target {
             GrantTarget::Privileges {
                 privileges,
                 objects,
             } => match objects {
-                GrantObjects::Tables(names) => (privileges, names, false),
-                GrantObjects::Sequences(names) => (privileges, names, true),
+                GrantObjects::Tables(names) => (privileges, names, GrantObjectKind::Table),
+                GrantObjects::Sequences(names) => (privileges, names, GrantObjectKind::Sequence),
+                GrantObjects::Schemas(names) => (privileges, names, GrantObjectKind::Schema),
                 _ => {
                     return Err(DbError::feature_not_supported(
                         "GRANT/REVOKE object kind",
@@ -15579,6 +15739,24 @@ impl EngineInner {
                 "GRANT/REVOKE requires a grantee",
             ));
         }
+        if matches!(object_kind, GrantObjectKind::Schema) {
+            self.grant_revoke_schemas(
+                grant,
+                privilege_specs,
+                object_names,
+                &grantees,
+                grantor,
+                snapshot,
+                xid,
+                command_id,
+            )?;
+            return Ok(QueryResult::command(if grant.revoke {
+                "REVOKE"
+            } else {
+                "GRANT"
+            }));
+        }
+        let is_sequence = matches!(object_kind, GrantObjectKind::Sequence);
 
         // Resolve relations and column targets before mutating anything.
         #[allow(clippy::type_complexity)]
@@ -15697,6 +15875,82 @@ impl EngineInner {
         } else {
             "GRANT"
         }))
+    }
+
+    /// Executes `GRANT`/`REVOKE` for schema privileges.
+    #[allow(clippy::too_many_arguments)]
+    fn grant_revoke_schemas(
+        &mut self,
+        grant: &GrantStmt,
+        privilege_specs: &[GrantPrivilege],
+        object_names: &[ObjectName],
+        grantees: &[Oid],
+        grantor: Oid,
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+    ) -> Result<(), DbError> {
+        let mut resolved: Vec<Namespace> = Vec::with_capacity(object_names.len());
+        for name in object_names {
+            let schema_name = name
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            let namespace = self
+                .catalog
+                .namespace(&schema_name)
+                .map_err(|_| {
+                    DbError::new(
+                        "3F000",
+                        format!("schema \"{schema_name}\" does not exist"),
+                    )
+                })?
+                .clone();
+            resolved.push(namespace);
+        }
+        let mut entries: Vec<CatalogPrivileges> = Vec::new();
+        if privilege_specs.is_empty() {
+            entries.push(all_schema_privileges());
+        }
+        for spec in privilege_specs {
+            if !spec.columns.is_empty() {
+                return Err(DbError::new(
+                    sqlstate::SYNTAX_ERROR,
+                    format!("invalid privilege type {} for column privileges", spec.name),
+                ));
+            }
+            entries.push(schema_privileges(&spec.name)?);
+        }
+        for namespace in resolved {
+            let mut updated = namespace.clone();
+            for grantee in grantees {
+                for privileges in &entries {
+                    self.apply_acl(&mut updated.acl, *grantee, grantor, *privileges, grant);
+                }
+            }
+            let oid = updated.oid;
+            self.catalog
+                .replace_namespace(updated.clone())
+                .map_err(catalog_error)?;
+            if updated.acl.is_empty() {
+                self.ddl.namespace_acls.remove(&oid.value());
+            } else {
+                self.ddl
+                    .namespace_acls
+                    .insert(oid.value(), updated.acl.to_text());
+            }
+            self.delete_system_row_by_oid(
+                PG_NAMESPACE_RELATION,
+                oid.value(),
+                snapshot,
+                xid,
+                command_id,
+            )?;
+            self.insert_namespace_row(&updated, xid, command_id)?;
+        }
+        self.persist_ddl()?;
+        Ok(())
     }
 
     /// Executes `GRANT`/`REVOKE` role membership.
@@ -17990,7 +18244,10 @@ impl EngineInner {
     /// Rewrites `pg_class`/`pg_attribute` ACL rows so persisted DDL ACLs are
     /// visible through the system catalogs after restart.
     fn sync_acl_system_rows(&mut self) -> Result<(), DbError> {
-        if self.ddl.acls.is_empty() && self.ddl.column_acls.is_empty() {
+        if self.ddl.acls.is_empty()
+            && self.ddl.column_acls.is_empty()
+            && self.ddl.namespace_acls.is_empty()
+        {
             return Ok(());
         }
         let xid = self.next_xid;
@@ -18024,6 +18281,21 @@ impl EngineInner {
             if let Some(attribute) = attribute {
                 self.update_attribute_row(oid, &attribute, &snapshot, xid, command_id)?;
             }
+        }
+        let ns_oids: Vec<u32> = self.ddl.namespace_acls.keys().copied().collect();
+        for oid_value in ns_oids {
+            let Ok(namespace) = self.catalog.namespace_by_oid(Oid::new(oid_value)) else {
+                continue;
+            };
+            let namespace = namespace.clone();
+            self.delete_system_row_by_oid(
+                PG_NAMESPACE_RELATION,
+                oid_value,
+                &snapshot,
+                xid,
+                command_id,
+            )?;
+            self.insert_namespace_row(&namespace, xid, command_id)?;
         }
         Ok(())
     }
@@ -25503,6 +25775,1294 @@ fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
     }
 }
 
+/// Column-level privileges required for one `(relation OID, privilege)`.
+#[derive(Clone, Debug, Default)]
+struct ColumnNeeds {
+    /// The table-level privilege is required because a column reference could
+    /// not be resolved safely.
+    all: bool,
+    /// Column names that need the privilege.
+    columns: BTreeSet<String>,
+}
+
+/// One relation visible in a query scope for resolving column references.
+#[derive(Clone, Debug)]
+struct LocalRelation {
+    oid: Oid,
+    alias: Option<String>,
+    table_name: String,
+    columns: Vec<String>,
+}
+
+/// Returns whether a namespace is one of PostgreSQL's built-in schemas.
+fn is_system_schema_name(name: &str) -> bool {
+    matches!(name, "pg_catalog" | "information_schema" | "pg_toast")
+        || name.starts_with("pg_toast_temp")
+        || name.starts_with("pg_temp")
+}
+
+fn column_needs_entry(
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+    oid: Oid,
+    privilege: CatalogPrivilege,
+) -> &mut ColumnNeeds {
+    out.entry((oid.value(), privilege.bit())).or_default()
+}
+
+fn mark_local_relation_all(
+    local: &LocalRelation,
+    privilege: CatalogPrivilege,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    let entry = column_needs_entry(out, local.oid, privilege);
+    if local.columns.is_empty() {
+        entry.all = true;
+    } else {
+        for column in &local.columns {
+            entry.columns.insert(column.clone());
+        }
+    }
+}
+
+fn mark_all_locals_all(
+    locals: &[LocalRelation],
+    privilege: CatalogPrivilege,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    for local in locals {
+        column_needs_entry(out, local.oid, privilege).all = true;
+    }
+}
+
+fn record_column_reference(
+    column: &ColumnRef,
+    privilege: CatalogPrivilege,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    if locals.is_empty() {
+        return;
+    }
+    let Some(name) = column.parts.last() else {
+        mark_all_locals_all(locals, privilege, out);
+        return;
+    };
+    if has_unknown {
+        mark_all_locals_all(locals, privilege, out);
+        return;
+    }
+    if column.parts.len() >= 2 {
+        let qualifier = &column.parts[column.parts.len() - 2].value;
+        let mut matches = locals.iter().filter(|local| match &local.alias {
+            Some(alias) => alias == qualifier,
+            None => &local.table_name == qualifier,
+        });
+        let first = matches.next();
+        let second = matches.next();
+        if let Some(local) = first
+            && second.is_none()
+        {
+            column_needs_entry(out, local.oid, privilege)
+                .columns
+                .insert(name.value.clone());
+        } else {
+            mark_all_locals_all(locals, privilege, out);
+        }
+        return;
+    }
+    if locals.len() == 1 {
+        column_needs_entry(out, locals[0].oid, privilege)
+            .columns
+            .insert(name.value.clone());
+        return;
+    }
+    let matches: Vec<&LocalRelation> = locals
+        .iter()
+        .filter(|local| local.columns.iter().any(|column| column == &name.value))
+        .collect();
+    if matches.len() == 1 {
+        column_needs_entry(out, matches[0].oid, privilege)
+            .columns
+            .insert(name.value.clone());
+    } else {
+        mark_all_locals_all(locals, privilege, out);
+    }
+}
+
+fn record_wildcard(
+    qualifier: Option<&ObjectName>,
+    privilege: CatalogPrivilege,
+    locals: &[LocalRelation],
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    if locals.is_empty() {
+        return;
+    }
+    if let Some(qualifier) = qualifier {
+        let qualifier = qualifier
+            .parts
+            .last()
+            .map(|part| part.value.as_str())
+            .unwrap_or_default();
+        let matches: Vec<&LocalRelation> = locals
+            .iter()
+            .filter(|local| match &local.alias {
+                Some(alias) => alias == qualifier,
+                None => local.table_name == qualifier,
+            })
+            .collect();
+        if matches.len() == 1 {
+            mark_local_relation_all(matches[0], privilege, out);
+        } else {
+            mark_all_locals_all(locals, privilege, out);
+        }
+        return;
+    }
+    for local in locals {
+        mark_local_relation_all(local, privilege, out);
+    }
+}
+
+fn local_relation_for(relation: &Relation, alias: Option<String>) -> LocalRelation {
+    LocalRelation {
+        oid: relation.oid,
+        alias,
+        table_name: relation.name.clone(),
+        columns: relation
+            .visible_attributes()
+            .map(|attribute| attribute.name.clone())
+            .collect(),
+    }
+}
+
+fn collect_statement_column_needs_map(
+    engine: &EngineInner,
+    statement: &Statement,
+) -> BTreeMap<(u32, u32), ColumnNeeds> {
+    let mut out = BTreeMap::new();
+    let ctes = BTreeSet::new();
+    collect_statement_column_needs(engine, statement, &ctes, &mut out);
+    out
+}
+
+fn collect_statement_column_needs(
+    engine: &EngineInner,
+    statement: &Statement,
+    inherited_ctes: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    match statement {
+        Statement::Select(select) => {
+            collect_select_column_needs(engine, select, inherited_ctes, out);
+        }
+        Statement::Insert(insert) => {
+            let mut cte_names = inherited_ctes.clone();
+            if let Some(with) = &insert.with {
+                for cte in &with.ctes {
+                    cte_names.insert(cte.name.value.clone());
+                }
+                for cte in &with.ctes {
+                    collect_statement_column_needs(engine, &cte.query, &cte_names, out);
+                }
+            }
+            let target = engine
+                .resolve_relation(&insert.table)
+                .ok()
+                .filter(|relation| {
+                    !relation.is_system() && !is_virtual_relation(relation.oid)
+                })
+                .cloned();
+            if let Some(relation) = &target {
+                let alias = insert.alias.as_ref().map(|alias| alias.value.clone());
+                let local = local_relation_for(relation, alias);
+                if insert.columns.is_empty() {
+                    let entry = column_needs_entry(out, relation.oid, CatalogPrivilege::Insert);
+                    for attribute in relation.visible_attributes() {
+                        entry.columns.insert(attribute.name.clone());
+                    }
+                    if entry.columns.is_empty() {
+                        entry.all = true;
+                    }
+                } else {
+                    let entry = column_needs_entry(out, relation.oid, CatalogPrivilege::Insert);
+                    for column in &insert.columns {
+                        entry.columns.insert(column.value.clone());
+                    }
+                }
+                let locals = vec![local];
+                collect_select_items_column_needs(
+                    engine,
+                    &insert.returning,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    false,
+                    &cte_names,
+                    out,
+                );
+                if let Some(conflict) = &insert.on_conflict {
+                    if let Some(expr) = &conflict.target_where {
+                        collect_expr_column_needs(
+                            engine,
+                            expr,
+                            CatalogPrivilege::Select,
+                            &locals,
+                            false,
+                            &cte_names,
+                            out,
+                        );
+                    }
+                    if let rusty_sql::ast::ConflictAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } = &conflict.action
+                    {
+                        for assignment in assignments {
+                            collect_expr_column_needs(
+                                engine,
+                                &assignment.value,
+                                CatalogPrivilege::Select,
+                                &locals,
+                                false,
+                                &cte_names,
+                                out,
+                            );
+                        }
+                        if let Some(expr) = where_clause {
+                            collect_expr_column_needs(
+                                engine,
+                                expr,
+                                CatalogPrivilege::Select,
+                                &locals,
+                                false,
+                                &cte_names,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            match &insert.source {
+                InsertSource::Select(select) => {
+                    collect_select_column_needs(engine, select, &cte_names, out);
+                }
+                InsertSource::Values(rows) => {
+                    let empty: Vec<LocalRelation> = Vec::new();
+                    for row in rows {
+                        for expr in row {
+                            collect_expr_column_needs(
+                                engine,
+                                expr,
+                                CatalogPrivilege::Select,
+                                &empty,
+                                false,
+                                &cte_names,
+                                out,
+                            );
+                        }
+                    }
+                }
+                InsertSource::DefaultValues => {}
+            }
+        }
+        Statement::Update(update) => {
+            let mut cte_names = inherited_ctes.clone();
+            if let Some(with) = &update.with {
+                for cte in &with.ctes {
+                    cte_names.insert(cte.name.value.clone());
+                }
+                for cte in &with.ctes {
+                    collect_statement_column_needs(engine, &cte.query, &cte_names, out);
+                }
+            }
+            let target = engine
+                .resolve_relation(&update.table)
+                .ok()
+                .filter(|relation| {
+                    !relation.is_system() && !is_virtual_relation(relation.oid)
+                })
+                .cloned();
+            let mut locals = Vec::new();
+            let mut has_unknown = false;
+            if let Some(relation) = &target {
+                let alias = update.alias.as_ref().map(|alias| alias.value.clone());
+                locals.push(local_relation_for(relation, alias));
+            }
+            collect_local_relations_from_items(
+                engine,
+                &update.from,
+                &cte_names,
+                &mut locals,
+                &mut has_unknown,
+                out,
+            );
+            if let Some(relation) = &target {
+                let entry = column_needs_entry(out, relation.oid, CatalogPrivilege::Update);
+                for assignment in &update.assignments {
+                    if let Some(column) = assignment.target.last() {
+                        entry.columns.insert(column.value.clone());
+                    }
+                }
+                for assignment in &update.assignments {
+                    collect_expr_column_needs(
+                        engine,
+                        &assignment.value,
+                        CatalogPrivilege::Select,
+                        &locals,
+                        has_unknown,
+                        &cte_names,
+                        out,
+                    );
+                    for subscript in &assignment.subscripts {
+                        if let Some(expr) = &subscript.lower {
+                            collect_expr_column_needs(
+                                engine,
+                                expr,
+                                CatalogPrivilege::Select,
+                                &locals,
+                                has_unknown,
+                                &cte_names,
+                                out,
+                            );
+                        }
+                        if let Some(expr) = &subscript.upper {
+                            collect_expr_column_needs(
+                                engine,
+                                expr,
+                                CatalogPrivilege::Select,
+                                &locals,
+                                has_unknown,
+                                &cte_names,
+                                out,
+                            );
+                        }
+                    }
+                }
+                if let Some(expr) = &update.selection {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        CatalogPrivilege::Select,
+                        &locals,
+                        has_unknown,
+                        &cte_names,
+                        out,
+                    );
+                }
+                collect_select_items_column_needs(
+                    engine,
+                    &update.returning,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            collect_join_constraint_column_needs(
+                engine,
+                &update.from,
+                CatalogPrivilege::Select,
+                &locals,
+                has_unknown,
+                &cte_names,
+                out,
+            );
+        }
+        Statement::Delete(delete) => {
+            let mut cte_names = inherited_ctes.clone();
+            if let Some(with) = &delete.with {
+                for cte in &with.ctes {
+                    cte_names.insert(cte.name.value.clone());
+                }
+                for cte in &with.ctes {
+                    collect_statement_column_needs(engine, &cte.query, &cte_names, out);
+                }
+            }
+            let target = engine
+                .resolve_relation(&delete.table)
+                .ok()
+                .filter(|relation| {
+                    !relation.is_system() && !is_virtual_relation(relation.oid)
+                })
+                .cloned();
+            let mut locals = Vec::new();
+            let mut has_unknown = false;
+            if let Some(relation) = &target {
+                let alias = delete.alias.as_ref().map(|alias| alias.value.clone());
+                locals.push(local_relation_for(relation, alias));
+            }
+            collect_local_relations_from_items(
+                engine,
+                &delete.using,
+                &cte_names,
+                &mut locals,
+                &mut has_unknown,
+                out,
+            );
+            if target.is_some() {
+                collect_select_items_column_needs(
+                    engine,
+                    &delete.returning,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+        }
+        Statement::Explain(explain) => {
+            collect_statement_column_needs(engine, &explain.statement, inherited_ctes, out);
+        }
+        Statement::Copy(copy) => {
+            if let Some(query) = &copy.query {
+                collect_select_column_needs(engine, query, inherited_ctes, out);
+            }
+            if let Some(statement) = &copy.statement {
+                collect_statement_column_needs(engine, statement, inherited_ctes, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_select_column_needs(
+    engine: &EngineInner,
+    select: &SelectStmt,
+    inherited_ctes: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    let mut cte_names = inherited_ctes.clone();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            cte_names.insert(cte.name.value.clone());
+        }
+        for cte in &with.ctes {
+            collect_statement_column_needs(engine, &cte.query, &cte_names, out);
+        }
+    }
+    match &select.body {
+        SelectBody::Simple(simple) => {
+            let mut locals = Vec::new();
+            let mut has_unknown = false;
+            collect_local_relations_from_items(
+                engine,
+                &simple.from,
+                &cte_names,
+                &mut locals,
+                &mut has_unknown,
+                out,
+            );
+            if let Some(distinct) = &simple.distinct
+                && let Some(on) = &distinct.on
+            {
+                for expr in on {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        CatalogPrivilege::Select,
+                        &locals,
+                        has_unknown,
+                        &cte_names,
+                        out,
+                    );
+                }
+            }
+            collect_select_items_column_needs(
+                engine,
+                &simple.targets,
+                CatalogPrivilege::Select,
+                &locals,
+                has_unknown,
+                &cte_names,
+                out,
+            );
+            collect_join_constraint_column_needs(
+                engine,
+                &simple.from,
+                CatalogPrivilege::Select,
+                &locals,
+                has_unknown,
+                &cte_names,
+                out,
+            );
+            if let Some(selection) = &simple.selection {
+                collect_expr_column_needs(
+                    engine,
+                    selection,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            for group in &simple.group_by {
+                collect_group_by_column_needs(
+                    engine,
+                    group,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            if let Some(having) = &simple.having {
+                collect_expr_column_needs(
+                    engine,
+                    having,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            for item in &select.order_by {
+                collect_expr_column_needs(
+                    engine,
+                    &item.expr,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            if let Some(limit) = &select.limit {
+                collect_expr_column_needs(
+                    engine,
+                    limit,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            if let Some(offset) = &select.offset {
+                collect_expr_column_needs(
+                    engine,
+                    offset,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            if let Some(fetch) = &select.fetch
+                && let Some(count) = &fetch.count
+            {
+                collect_expr_column_needs(
+                    engine,
+                    count,
+                    CatalogPrivilege::Select,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+            for window in &simple.window {
+                collect_window_spec_column_needs(
+                    engine,
+                    &window.spec,
+                    &locals,
+                    has_unknown,
+                    &cte_names,
+                    out,
+                );
+            }
+        }
+        SelectBody::SetOp(set) => {
+            collect_select_body_column_needs(engine, &set.left, &cte_names, out);
+            collect_select_body_column_needs(engine, &set.right, &cte_names, out);
+        }
+        SelectBody::Nested(nested) => {
+            collect_select_column_needs(engine, nested, &cte_names, out);
+        }
+        SelectBody::Values { rows, .. } => {
+            let empty: Vec<LocalRelation> = Vec::new();
+            for row in rows {
+                for expr in row {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        CatalogPrivilege::Select,
+                        &empty,
+                        false,
+                        &cte_names,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_select_body_column_needs(
+    engine: &EngineInner,
+    body: &SelectBody,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    match body {
+        SelectBody::Simple(simple) => {
+            let wrapper = SelectStmt {
+                with: None,
+                body: SelectBody::Simple(simple.clone()),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                fetch: None,
+                locking: Vec::new(),
+                span: simple.span,
+            };
+            collect_select_column_needs(engine, &wrapper, cte_names, out);
+        }
+        SelectBody::SetOp(set) => {
+            collect_select_body_column_needs(engine, &set.left, cte_names, out);
+            collect_select_body_column_needs(engine, &set.right, cte_names, out);
+        }
+        SelectBody::Nested(nested) => {
+            collect_select_column_needs(engine, nested, cte_names, out);
+        }
+        SelectBody::Values { rows, .. } => {
+            let empty: Vec<LocalRelation> = Vec::new();
+            for row in rows {
+                for expr in row {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        CatalogPrivilege::Select,
+                        &empty,
+                        false,
+                        cte_names,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_local_relations_from_items(
+    engine: &EngineInner,
+    items: &[FromItem],
+    cte_names: &BTreeSet<String>,
+    locals: &mut Vec<LocalRelation>,
+    has_unknown: &mut bool,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    for item in items {
+        collect_local_relations_from_relation(
+            engine,
+            &item.relation,
+            cte_names,
+            locals,
+            has_unknown,
+            out,
+        );
+        for join in &item.joins {
+            collect_local_relations_from_relation(
+                engine,
+                &join.relation,
+                cte_names,
+                locals,
+                has_unknown,
+                out,
+            );
+        }
+    }
+}
+
+fn collect_local_relations_from_relation(
+    engine: &EngineInner,
+    relation: &FromRelation,
+    cte_names: &BTreeSet<String>,
+    locals: &mut Vec<LocalRelation>,
+    has_unknown: &mut bool,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    match relation {
+        FromRelation::Table { name, alias, .. } => {
+            let table_name = name
+                .parts
+                .last()
+                .map(|part| part.value.clone())
+                .unwrap_or_default();
+            if cte_names.contains(&table_name) {
+                *has_unknown = true;
+                return;
+            }
+            match engine.resolve_relation(name) {
+                Ok(relation)
+                    if !relation.is_system() && !is_virtual_relation(relation.oid) =>
+                {
+                    locals.push(local_relation_for(
+                        relation,
+                        alias.as_ref().map(|alias| alias.name.value.clone()),
+                    ));
+                }
+                _ => *has_unknown = true,
+            }
+        }
+        FromRelation::Subquery { query, .. } => {
+            collect_select_column_needs(engine, query, cte_names, out);
+            *has_unknown = true;
+        }
+        FromRelation::Function { call, .. } => {
+            let empty: Vec<LocalRelation> = Vec::new();
+            collect_expr_column_needs(
+                engine,
+                call,
+                CatalogPrivilege::Select,
+                &empty,
+                false,
+                cte_names,
+                out,
+            );
+            *has_unknown = true;
+        }
+        FromRelation::TableSample { relation, .. } => {
+            collect_local_relations_from_relation(
+                engine, relation, cte_names, locals, has_unknown, out,
+            );
+        }
+        FromRelation::RowsFrom { functions, .. } => {
+            let empty: Vec<LocalRelation> = Vec::new();
+            for call in functions {
+                collect_expr_column_needs(
+                    engine,
+                    call,
+                    CatalogPrivilege::Select,
+                    &empty,
+                    false,
+                    cte_names,
+                    out,
+                );
+            }
+            *has_unknown = true;
+        }
+        FromRelation::Join { item, .. } => {
+            collect_local_relations_from_items(
+                engine,
+                std::slice::from_ref(item.as_ref()),
+                cte_names,
+                locals,
+                has_unknown,
+                out,
+            );
+        }
+    }
+}
+
+fn collect_join_constraint_column_needs(
+    engine: &EngineInner,
+    items: &[FromItem],
+    privilege: CatalogPrivilege,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    let visit_relation = |relation: &FromRelation,
+                                out: &mut BTreeMap<(u32, u32), ColumnNeeds>| {
+        if let FromRelation::Join { item, .. } = relation {
+            for join in &item.joins {
+                match &join.constraint {
+                    rusty_sql::ast::JoinConstraint::On(expr) => {
+                        collect_expr_column_needs(
+                            engine, expr, privilege, locals, has_unknown, cte_names, out,
+                        );
+                    }
+                    rusty_sql::ast::JoinConstraint::Using(columns) => {
+                        for column in columns {
+                            record_column_reference(
+                                &ColumnRef {
+                                    parts: vec![column.clone()],
+                                },
+                                privilege,
+                                locals,
+                                has_unknown,
+                                out,
+                            );
+                        }
+                    }
+                    rusty_sql::ast::JoinConstraint::None => {}
+                }
+            }
+        }
+    };
+    for item in items {
+        visit_relation(&item.relation, out);
+        for join in &item.joins {
+            match &join.constraint {
+                rusty_sql::ast::JoinConstraint::On(expr) => {
+                    collect_expr_column_needs(
+                        engine, expr, privilege, locals, has_unknown, cte_names, out,
+                    );
+                }
+                rusty_sql::ast::JoinConstraint::Using(columns) => {
+                    for column in columns {
+                        record_column_reference(
+                            &ColumnRef {
+                                parts: vec![column.clone()],
+                            },
+                            privilege,
+                            locals,
+                            has_unknown,
+                            out,
+                        );
+                    }
+                }
+                rusty_sql::ast::JoinConstraint::None => {}
+            }
+            visit_relation(&join.relation, out);
+        }
+    }
+}
+
+fn collect_group_by_column_needs(
+    engine: &EngineInner,
+    group: &rusty_sql::ast::GroupByItem,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    match &group.kind {
+        rusty_sql::ast::GroupByItemKind::Expr(expr) => {
+            collect_expr_column_needs(
+                engine,
+                expr,
+                CatalogPrivilege::Select,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+        }
+        rusty_sql::ast::GroupByItemKind::GroupingSets(items)
+        | rusty_sql::ast::GroupByItemKind::Rollup(items)
+        | rusty_sql::ast::GroupByItemKind::Cube(items) => {
+            for item in items {
+                collect_group_by_column_needs(
+                    engine, item, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        rusty_sql::ast::GroupByItemKind::Empty => {}
+    }
+}
+
+fn collect_select_items_column_needs(
+    engine: &EngineInner,
+    items: &[SelectItem],
+    privilege: CatalogPrivilege,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    for item in items {
+        match &item.kind {
+            SelectItemKind::Expr(expr) => {
+                collect_expr_column_needs(
+                    engine, expr, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+            SelectItemKind::Wildcard { qualifier } => {
+                record_wildcard(qualifier.as_ref(), privilege, locals, out);
+            }
+        }
+    }
+}
+
+fn collect_window_spec_column_needs(
+    engine: &EngineInner,
+    spec: &rusty_sql::ast::WindowSpec,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    for expr in &spec.partition_by {
+        collect_expr_column_needs(
+            engine,
+            expr,
+            CatalogPrivilege::Select,
+            locals,
+            has_unknown,
+            cte_names,
+            out,
+        );
+    }
+    for item in &spec.order_by {
+        collect_expr_column_needs(
+            engine,
+            &item.expr,
+            CatalogPrivilege::Select,
+            locals,
+            has_unknown,
+            cte_names,
+            out,
+        );
+    }
+    if let Some(frame) = &spec.frame {
+        for bound in std::iter::once(&frame.start).chain(frame.end.as_ref()) {
+            match bound {
+                rusty_sql::ast::FrameBound::Preceding(expr)
+                | rusty_sql::ast::FrameBound::Following(expr) => {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        CatalogPrivilege::Select,
+                        locals,
+                        has_unknown,
+                        cte_names,
+                        out,
+                    );
+                }
+                rusty_sql::ast::FrameBound::UnboundedPreceding
+                | rusty_sql::ast::FrameBound::CurrentRow
+                | rusty_sql::ast::FrameBound::UnboundedFollowing => {}
+            }
+        }
+    }
+}
+
+fn collect_expr_column_needs(
+    engine: &EngineInner,
+    expr: &Expr,
+    privilege: CatalogPrivilege,
+    locals: &[LocalRelation],
+    has_unknown: bool,
+    cte_names: &BTreeSet<String>,
+    out: &mut BTreeMap<(u32, u32), ColumnNeeds>,
+) {
+    match &expr.kind {
+        ExprKind::ColumnRef(column) => {
+            record_column_reference(column, privilege, locals, has_unknown, out);
+        }
+        ExprKind::Subquery(select)
+        | ExprKind::Exists(select)
+        | ExprKind::ArraySubquery(select) => {
+            collect_select_column_needs(engine, select, cte_names, out);
+        }
+        ExprKind::InSubquery { expr, subquery, .. } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_select_column_needs(engine, subquery, cte_names, out);
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsNull { expr, .. }
+        | ExprKind::IsBool { expr, .. }
+        | ExprKind::IsJson { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::FieldAccess { expr, .. }
+        | ExprKind::Collate { expr, .. } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::Nested(expr) => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_column_needs(
+                engine, left, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, right, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::IsDistinctFrom { left, right, .. } => {
+            collect_expr_column_needs(
+                engine, left, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, right, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, low, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, high, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::InList { expr, list, .. } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+            for item in list {
+                collect_expr_column_needs(
+                    engine, item, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, pattern, privilege, locals, has_unknown, cte_names, out,
+            );
+            if let Some(escape) = escape {
+                collect_expr_column_needs(
+                    engine, escape, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        ExprKind::Case(case) => {
+            if let Some(operand) = &case.operand {
+                collect_expr_column_needs(
+                    engine, operand, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+            for branch in &case.whens {
+                collect_expr_column_needs(
+                    engine,
+                    &branch.condition,
+                    privilege,
+                    locals,
+                    has_unknown,
+                    cte_names,
+                    out,
+                );
+                collect_expr_column_needs(
+                    engine,
+                    &branch.result,
+                    privilege,
+                    locals,
+                    has_unknown,
+                    cte_names,
+                    out,
+                );
+            }
+            if let Some(else_result) = &case.else_result {
+                collect_expr_column_needs(
+                    engine,
+                    else_result,
+                    privilege,
+                    locals,
+                    has_unknown,
+                    cte_names,
+                    out,
+                );
+            }
+        }
+        ExprKind::Subscript {
+            expr,
+            lower,
+            upper,
+            ..
+        } => {
+            collect_expr_column_needs(
+                engine, expr, privilege, locals, has_unknown, cte_names, out,
+            );
+            if let Some(lower) = lower {
+                collect_expr_column_needs(
+                    engine, lower, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+            if let Some(upper) = upper {
+                collect_expr_column_needs(
+                    engine, upper, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        ExprKind::Function(call) => {
+            for arg in &call.args {
+                let rusty_sql::ast::FunctionArg::Expr(expr) = arg;
+                collect_expr_column_needs(
+                    engine, expr, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+            for item in call.order_by.iter().chain(call.within_group.iter()) {
+                collect_expr_column_needs(
+                    engine,
+                    &item.expr,
+                    privilege,
+                    locals,
+                    has_unknown,
+                    cte_names,
+                    out,
+                );
+            }
+            if let Some(filter) = &call.filter {
+                collect_expr_column_needs(
+                    engine, filter, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+            if let Some(over) = &call.over {
+                match over.as_ref() {
+                    rusty_sql::ast::WindowRef::Named(_) => {}
+                    rusty_sql::ast::WindowRef::Spec(spec) => {
+                        collect_window_spec_column_needs(
+                            engine, spec, locals, has_unknown, cte_names, out,
+                        );
+                    }
+                }
+            }
+        }
+        ExprKind::Coalesce(items)
+        | ExprKind::Greatest(items)
+        | ExprKind::Least(items)
+        | ExprKind::Grouping(items)
+        | ExprKind::Array(items)
+        | ExprKind::Row(items) => {
+            for item in items {
+                collect_expr_column_needs(
+                    engine, item, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        ExprKind::NullIf { left, right } => {
+            collect_expr_column_needs(
+                engine, left, privilege, locals, has_unknown, cte_names, out,
+            );
+            collect_expr_column_needs(
+                engine, right, privilege, locals, has_unknown, cte_names, out,
+            );
+        }
+        ExprKind::AnyAll(any_all) => {
+            collect_expr_column_needs(
+                engine,
+                &any_all.left,
+                privilege,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+            match &any_all.right {
+                rusty_sql::ast::AnyAllRight::Array(expr) => {
+                    collect_expr_column_needs(
+                        engine, expr, privilege, locals, has_unknown, cte_names, out,
+                    );
+                }
+                rusty_sql::ast::AnyAllRight::Subquery(select) => {
+                    collect_select_column_needs(engine, select, cte_names, out);
+                }
+            }
+        }
+        ExprKind::Interval(literal) => {
+            if let Some(precision) = &literal.precision {
+                collect_expr_column_needs(
+                    engine, precision, privilege, locals, has_unknown, cte_names, out,
+                );
+            }
+        }
+        ExprKind::JsonFunction(json) => {
+            collect_expr_column_needs(
+                engine,
+                &json.context,
+                privilege,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+            collect_expr_column_needs(
+                engine,
+                &json.path,
+                privilege,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+            for behavior in [&json.on_empty, &json.on_error].into_iter().flatten() {
+                if let Some(expr) = &behavior.expr {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        privilege,
+                        locals,
+                        has_unknown,
+                        cte_names,
+                        out,
+                    );
+                }
+            }
+        }
+        ExprKind::JsonTable(table) => {
+            collect_expr_column_needs(
+                engine,
+                &table.context,
+                privilege,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+            collect_expr_column_needs(
+                engine,
+                &table.path,
+                privilege,
+                locals,
+                has_unknown,
+                cte_names,
+                out,
+            );
+            for column in &table.columns {
+                if let Some(path) = &column.path {
+                    collect_expr_column_needs(
+                        engine,
+                        path,
+                        privilege,
+                        locals,
+                        has_unknown,
+                        cte_names,
+                        out,
+                    );
+                }
+            }
+            for behavior in [&table.on_error].into_iter().flatten() {
+                if let Some(expr) = &behavior.expr {
+                    collect_expr_column_needs(
+                        engine,
+                        expr,
+                        privilege,
+                        locals,
+                        has_unknown,
+                        cte_names,
+                        out,
+                    );
+                }
+            }
+        }
+        ExprKind::Literal(_)
+        | ExprKind::CurrentDate
+        | ExprKind::CurrentTime(_)
+        | ExprKind::CurrentTimestamp(_)
+        | ExprKind::LocalTime(_)
+        | ExprKind::LocalTimestamp(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::TypedLiteral(_)
+        | ExprKind::Default
+        | ExprKind::Error => {}
+    }
+}
+
 /// Collects the table privileges one statement needs.
 fn collect_statement_privileges(
     statement: &Statement,
@@ -25674,6 +27234,27 @@ fn collect_returning_privileges(
 
 fn undefined_relation(name: &str) -> DbError {
     DbError::new("42P01", format!("relation \"{name}\" does not exist"))
+}
+
+/// All schema privileges `ALL PRIVILEGES` (or an empty list) expands to.
+fn all_schema_privileges() -> CatalogPrivileges {
+    let mut result = CatalogPrivileges::NONE;
+    result.insert(CatalogPrivilege::Usage);
+    result.insert(CatalogPrivilege::Create);
+    result
+}
+
+/// Maps one parsed privilege name to a schema privilege set.
+fn schema_privileges(name: &str) -> Result<CatalogPrivileges, DbError> {
+    match name {
+        "ALL" => Ok(all_schema_privileges()),
+        "USAGE" => Ok(CatalogPrivileges::from_bits(CatalogPrivilege::Usage.bit())),
+        "CREATE" => Ok(CatalogPrivileges::from_bits(CatalogPrivilege::Create.bit())),
+        _ => Err(DbError::new(
+            "0A000",
+            format!("invalid privilege type {name} for schema"),
+        )),
+    }
 }
 
 /// All privileges `ALL PRIVILEGES` (or an empty list) expands to.
@@ -26352,6 +27933,15 @@ fn apply_rel_acls_to_catalog(catalog: &mut Catalog, ddl: &DdlState) {
                 }
             }
             let _ = catalog.replace_relation(relation);
+        }
+    }
+    for (oid, text) in &ddl.namespace_acls {
+        let Ok(mut namespace) = catalog.namespace_by_oid(Oid::new(*oid)).map(Clone::clone) else {
+            continue;
+        };
+        if let Ok(acl) = Acl::parse(text) {
+            namespace.acl = acl;
+            let _ = catalog.replace_namespace(namespace);
         }
     }
 }
