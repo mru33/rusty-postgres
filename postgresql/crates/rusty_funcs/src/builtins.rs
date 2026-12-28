@@ -13,6 +13,7 @@ use crate::encoding;
 use crate::error::FuncError;
 use crate::function::{FunctionKind, Implementation, Volatility, WindowKind};
 use crate::geometry;
+use crate::hash;
 use crate::hooks;
 use crate::jsonb;
 use crate::jsonpath;
@@ -61,6 +62,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     typeio_binary::register(registry)?;
     typeio_funcs::register(registry)?;
     geometry::register(registry)?;
+    hash::register(registry)?;
     hooks::register(registry)?;
     privilege::register(registry)?;
     keywords::register(registry)?;
