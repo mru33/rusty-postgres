@@ -42,6 +42,8 @@ pub enum AggregateKind {
     /// `jsonb_agg(expr)`: builds a JSONB array, keeping SQL `NULL` as JSON
     /// `null`.
     JsonbAgg,
+    /// `jsonb_agg_strict(expr)`: builds a JSONB array, skipping SQL `NULL`.
+    JsonbAggStrict,
     /// `array_agg(expr)`: collects values, including `NULL` elements.
     ArrayAgg,
     /// `range_agg(range_or_multirange)`: merges ranges into a multirange.
@@ -70,12 +72,34 @@ pub enum AggregateKind {
     BitAnd,
     /// `bit_or(expr)`: bitwise OR of integer values.
     BitOr,
+    /// `bit_xor(expr)`: bitwise XOR of integer values.
+    BitXor,
     /// `json_agg(expr)`: collects values into a JSON array.
     JsonAgg,
+    /// `json_agg_strict(expr)`: collects non-`NULL` values into a JSON array.
+    JsonAggStrict,
     /// `xmlagg(expr)`: concatenates XML values.
     XmlAgg,
     /// `json_objectagg(key, value)`: a JSON object aggregate.
     JsonObjectAgg,
+    /// `json_object_agg_strict(key, value)`: builds a JSON object, skipping
+    /// pairs whose value is `NULL`.
+    JsonObjectAggStrict,
+    /// `jsonb_object_agg_strict(key, value)`: builds a JSONB object, skipping
+    /// pairs whose value is `NULL`.
+    JsonbObjectAggStrict,
+    /// `json_object_agg_unique(key, value)`: builds a JSON object, rejecting
+    /// duplicate keys.
+    JsonObjectAggUnique,
+    /// `jsonb_object_agg_unique(key, value)`: builds a JSONB object, rejecting
+    /// duplicate keys.
+    JsonbObjectAggUnique,
+    /// `json_object_agg_unique_strict(key, value)`: builds a JSON object,
+    /// skipping `NULL` values and rejecting duplicate keys.
+    JsonObjectAggUniqueStrict,
+    /// `jsonb_object_agg_unique_strict(key, value)`: builds a JSONB object,
+    /// skipping `NULL` values and rejecting duplicate keys.
+    JsonbObjectAggUniqueStrict,
     /// `any_value(expr)`: the first non-`NULL` value.
     AnyValue,
     /// `percentile_disc(fractions)`: per-fraction discrete percentiles.
@@ -432,11 +456,51 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
     )?;
     aggregate(
         registry,
+        "bit_xor",
+        &[OID_INT2],
+        OID_INT2,
+        true,
+        AggregateKind::BitXor,
+    )?;
+    aggregate(
+        registry,
+        "bit_xor",
+        &[OID_INT4],
+        OID_INT4,
+        true,
+        AggregateKind::BitXor,
+    )?;
+    aggregate(
+        registry,
+        "bit_xor",
+        &[OID_INT8],
+        OID_INT8,
+        true,
+        AggregateKind::BitXor,
+    )?;
+    aggregate(
+        registry,
         "json_agg",
         &[OID_ANY],
-        rusty_types::oid::OID_JSON,
+        OID_JSON,
         false,
         AggregateKind::JsonAgg,
+    )?;
+    aggregate(
+        registry,
+        "json_agg_strict",
+        &[OID_ANY],
+        OID_JSON,
+        false,
+        AggregateKind::JsonAggStrict,
+    )?;
+    aggregate(
+        registry,
+        "jsonb_agg_strict",
+        &[OID_ANY],
+        OID_JSONB,
+        false,
+        AggregateKind::JsonbAggStrict,
     )?;
     aggregate(
         registry,
@@ -478,6 +542,40 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         false,
         AggregateKind::JsonObjectAgg,
     )?;
+    for (name, kind, ret) in [
+        (
+            "json_object_agg_strict",
+            AggregateKind::JsonObjectAggStrict,
+            OID_JSON,
+        ),
+        (
+            "jsonb_object_agg_strict",
+            AggregateKind::JsonbObjectAggStrict,
+            OID_JSONB,
+        ),
+        (
+            "json_object_agg_unique",
+            AggregateKind::JsonObjectAggUnique,
+            OID_JSON,
+        ),
+        (
+            "jsonb_object_agg_unique",
+            AggregateKind::JsonbObjectAggUnique,
+            OID_JSONB,
+        ),
+        (
+            "json_object_agg_unique_strict",
+            AggregateKind::JsonObjectAggUniqueStrict,
+            OID_JSON,
+        ),
+        (
+            "jsonb_object_agg_unique_strict",
+            AggregateKind::JsonbObjectAggUniqueStrict,
+            OID_JSONB,
+        ),
+    ] {
+        aggregate(registry, name, &[OID_TEXT, OID_ANY], ret, false, kind)?;
+    }
     aggregate(
         registry,
         "any_value",
@@ -564,9 +662,17 @@ enum State {
     /// Value frequencies for `mode`.
     Mode(Vec<(Datum, usize)>),
     /// Bitwise accumulator.
-    Bits { value: Option<i64>, wide: bool },
+    Bits {
+        value: Option<i64>,
+        width: Option<BitWidth>,
+    },
     /// Collected JSON values for `json_agg`.
     Json(Vec<rusty_types::json::JsonValue>),
+    /// Collected JSON object entries, plus every key seen for uniqueness.
+    JsonObject {
+        entries: Vec<(String, rusty_types::json::JsonValue)>,
+        keys: Vec<String>,
+    },
     /// Concatenated XML text.
     Xml(String),
     /// First non-null value.
@@ -578,6 +684,28 @@ enum State {
     },
     /// An aggregate whose execution is not supported.
     Unsupported,
+}
+
+/// The integer width of a bitwise aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitWidth {
+    /// `int2` (`smallint`).
+    Int2,
+    /// `int4` (`integer`).
+    Int4,
+    /// `int8` (`bigint`).
+    Int8,
+}
+
+impl BitWidth {
+    /// Returns the wider of two widths.
+    fn widen(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Int8, _) | (_, Self::Int8) => Self::Int8,
+            (Self::Int4, _) | (_, Self::Int4) => Self::Int4,
+            _ => Self::Int2,
+        }
+    }
 }
 
 /// The typed multirange being built by `range_agg`.
@@ -622,7 +750,7 @@ impl AggregateState {
                 first: true,
                 valid: true,
             },
-            AggregateKind::JsonbAgg => State::Jsonb(Vec::new()),
+            AggregateKind::JsonbAgg | AggregateKind::JsonbAggStrict => State::Jsonb(Vec::new()),
             AggregateKind::ArrayAgg => State::Array(Vec::new()),
             AggregateKind::RangeAgg => State::Range(None),
             AggregateKind::Stddev
@@ -641,13 +769,22 @@ impl AggregateState {
                 fraction: None,
             },
             AggregateKind::Mode => State::Mode(Vec::new()),
-            AggregateKind::BitAnd | AggregateKind::BitOr => State::Bits {
+            AggregateKind::BitAnd | AggregateKind::BitOr | AggregateKind::BitXor => State::Bits {
                 value: None,
-                wide: false,
+                width: None,
             },
-            AggregateKind::JsonAgg => State::Json(Vec::new()),
+            AggregateKind::JsonAgg | AggregateKind::JsonAggStrict => State::Json(Vec::new()),
             AggregateKind::XmlAgg => State::Xml(String::new()),
             AggregateKind::JsonObjectAgg => State::Unsupported,
+            AggregateKind::JsonObjectAggStrict
+            | AggregateKind::JsonbObjectAggStrict
+            | AggregateKind::JsonObjectAggUnique
+            | AggregateKind::JsonbObjectAggUnique
+            | AggregateKind::JsonObjectAggUniqueStrict
+            | AggregateKind::JsonbObjectAggUniqueStrict => State::JsonObject {
+                entries: Vec::new(),
+                keys: Vec::new(),
+            },
             AggregateKind::AnyValue => State::AnyValue(None),
             AggregateKind::PercentileDiscArray => State::PercentileArray {
                 values: Vec::new(),
@@ -778,15 +915,11 @@ impl AggregateState {
             }
             State::Jsonb(values) => {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
-                let json = rusty_types::jsonb::to_jsonb(value).map_err(|error| match error {
-                    rusty_types::JsonError::Unsupported => {
-                        FuncError::Unsupported("jsonb number is outside the supported range".into())
-                    }
-                    _ => FuncError::InvalidArgument(format!(
-                        "invalid input syntax for type json: \"{value}\""
-                    )),
-                })?;
-                values.push(json.into_value());
+                if kind == AggregateKind::JsonbAggStrict && value.is_null() {
+                    return Ok(());
+                }
+                let json = value_to_json(value)?;
+                values.push(json);
             }
             State::Array(values) => {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
@@ -856,33 +989,62 @@ impl AggregateState {
             }
             State::Bits {
                 value: current,
-                wide,
+                width,
             } => {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
-                let (number, is_wide) = match value {
+                let (number, input_width) = match value {
                     Datum::Null => return Ok(()),
-                    Datum::Int4(value) => (i64::from(*value), false),
-                    Datum::Int8(value) => (*value, true),
+                    Datum::Int2(value) => (i64::from(*value), BitWidth::Int2),
+                    Datum::Int4(value) => (i64::from(*value), BitWidth::Int4),
+                    Datum::Int8(value) => (*value, BitWidth::Int8),
                     other => return Err(wrong_type("integer", other)),
                 };
-                *wide |= is_wide;
+                *width = Some(match *width {
+                    Some(existing) => existing.widen(input_width),
+                    None => input_width,
+                });
                 *current = Some(match (*current, kind) {
                     (Some(previous), AggregateKind::BitOr) => previous | number,
+                    (Some(previous), AggregateKind::BitXor) => previous ^ number,
                     (Some(previous), _) => previous & number,
                     (None, _) => number,
                 });
             }
             State::Json(values) => {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
-                let json = rusty_types::jsonb::to_jsonb(value).map_err(|error| match error {
-                    rusty_types::JsonError::Unsupported => {
-                        FuncError::Unsupported("jsonb number is outside the supported range".into())
+                if kind == AggregateKind::JsonAggStrict && value.is_null() {
+                    return Ok(());
+                }
+                let json = value_to_json(value)?;
+                values.push(json);
+            }
+            State::JsonObject { entries, keys } => {
+                let key = args.first().ok_or_else(|| missing_argument("key"))?;
+                let value = args.get(1).ok_or_else(|| missing_argument("value"))?;
+                let key = match key {
+                    Datum::Text(key) => key.clone(),
+                    Datum::Null => {
+                        return Err(FuncError::NullValueNotAllowed(
+                            "null value not allowed for object key".into(),
+                        ));
                     }
-                    _ => FuncError::InvalidArgument(format!(
-                        "invalid input syntax for type json: \"{value}\""
-                    )),
-                })?;
-                values.push(json.into_value());
+                    other => return Err(wrong_type("text", other)),
+                };
+                let skip = is_json_object_strict(kind) && value.is_null();
+                if is_json_object_unique(kind) {
+                    if keys.iter().any(|existing| existing == &key) {
+                        return Err(FuncError::DuplicateJsonObjectKey(format!(
+                            "duplicate JSON object key value: {}",
+                            rusty_types::json::JsonValue::String(key)
+                        )));
+                    }
+                    keys.push(key.clone());
+                }
+                if skip {
+                    return Ok(());
+                }
+                let json = value_to_json(value)?;
+                entries.push((key, json));
             }
             State::Xml(buffer) => {
                 let value = args.first().ok_or_else(|| missing_argument("value"))?;
@@ -1040,10 +1202,13 @@ impl AggregateState {
                 }
                 Ok(best.map_or(Datum::Null, |(value, _)| value))
             }
-            State::Bits { value, wide } => Ok(match value {
+            State::Bits { value, width } => Ok(match value {
                 None => Datum::Null,
-                Some(value) if wide => Datum::Int8(value),
-                Some(value) => Datum::Int4(value as i32),
+                Some(value) => match width.unwrap_or(BitWidth::Int4) {
+                    BitWidth::Int2 => Datum::Int2(value as i16),
+                    BitWidth::Int4 => Datum::Int4(value as i32),
+                    BitWidth::Int8 => Datum::Int8(value),
+                },
             }),
             State::Json(values) => {
                 if values.is_empty() {
@@ -1051,6 +1216,21 @@ impl AggregateState {
                 } else {
                     Ok(Datum::Json(
                         rusty_types::json::JsonValue::Array(values).to_string(),
+                    ))
+                }
+            }
+            State::JsonObject { entries, .. } => {
+                if entries.is_empty() {
+                    Ok(Datum::Null)
+                } else if is_json_object_jsonb(kind) {
+                    let object = rusty_types::jsonb::Jsonb::from_value(
+                        rusty_types::json::JsonValue::Object(entries),
+                    )
+                    .map_err(|_| FuncError::InvalidArgument("invalid jsonb".into()))?;
+                    Ok(Datum::Jsonb(object.to_string()))
+                } else {
+                    Ok(Datum::Json(
+                        rusty_types::json::JsonValue::Object(entries).to_string(),
                     ))
                 }
             }
@@ -1408,6 +1588,52 @@ fn add_numeric(left: Numeric, right: &Numeric) -> Result<Accumulator, FuncError>
 /// Converts a numeric to `f64` for mixed floating-point accumulation.
 fn numeric_as_f64(value: &Numeric) -> f64 {
     value.to_string().parse().unwrap_or(f64::NAN)
+}
+
+/// Converts an aggregate input value to its JSON representation.
+fn value_to_json(value: &Datum) -> Result<rusty_types::json::JsonValue, FuncError> {
+    rusty_types::jsonb::to_jsonb(value)
+        .map(rusty_types::jsonb::Jsonb::into_value)
+        .map_err(|error| match error {
+            rusty_types::JsonError::Unsupported => {
+                FuncError::Unsupported("jsonb number is outside the supported range".into())
+            }
+            _ => FuncError::InvalidArgument(format!(
+                "invalid input syntax for type json: \"{value}\""
+            )),
+        })
+}
+
+/// Returns whether a JSON object aggregate skips `NULL` values.
+fn is_json_object_strict(kind: AggregateKind) -> bool {
+    matches!(
+        kind,
+        AggregateKind::JsonObjectAggStrict
+            | AggregateKind::JsonbObjectAggStrict
+            | AggregateKind::JsonObjectAggUniqueStrict
+            | AggregateKind::JsonbObjectAggUniqueStrict
+    )
+}
+
+/// Returns whether a JSON object aggregate rejects duplicate keys.
+fn is_json_object_unique(kind: AggregateKind) -> bool {
+    matches!(
+        kind,
+        AggregateKind::JsonObjectAggUnique
+            | AggregateKind::JsonbObjectAggUnique
+            | AggregateKind::JsonObjectAggUniqueStrict
+            | AggregateKind::JsonbObjectAggUniqueStrict
+    )
+}
+
+/// Returns whether a JSON object aggregate produces `jsonb`.
+fn is_json_object_jsonb(kind: AggregateKind) -> bool {
+    matches!(
+        kind,
+        AggregateKind::JsonbObjectAggStrict
+            | AggregateKind::JsonbObjectAggUnique
+            | AggregateKind::JsonbObjectAggUniqueStrict
+    )
 }
 
 /// Builds an error for a missing aggregate argument.
