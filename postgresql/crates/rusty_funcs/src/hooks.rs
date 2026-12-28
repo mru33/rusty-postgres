@@ -94,9 +94,15 @@ pub(crate) fn resolve_enum(value: &Datum) -> Result<EnumType, FuncError> {
     let resolver = *ENUM_RESOLVER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    resolver
-        .and_then(|resolve| resolve(value))
-        .ok_or_else(|| FuncError::UndefinedType("type \"enum\" does not exist".into()))
+    if let Some(definition) = resolver.and_then(|resolve| resolve(value)) {
+        return Ok(definition);
+    }
+    if let Some(data) = crate::introspect::catalog_introspect()
+        && let Some(definition) = data.enum_for_datum(value)
+    {
+        return Ok(definition);
+    }
+    Err(FuncError::UndefinedType("type \"enum\" does not exist".into()))
 }
 
 /// Parses an enum label for the type `oid`, validating it against the

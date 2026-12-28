@@ -990,6 +990,26 @@ impl Deparser {
     }
 
     fn function_call(&mut self, call: &FunctionCall) {
+        if call.name.parts.len() == 1
+            && call.name.parts[0].value.eq_ignore_ascii_case("extract")
+            && call.args.len() == 2
+            && !call.distinct
+            && !call.star
+            && let FunctionArg::Expr(field) = &call.args[0]
+            && let ExprKind::Literal(Literal::String(field_name)) = &field.kind
+        {
+            self.kw("EXTRACT");
+            self.push_char('(');
+            self.push(field_name);
+            self.space();
+            self.kw("FROM");
+            self.space();
+            if let FunctionArg::Expr(source) = &call.args[1] {
+                self.expr(source);
+            }
+            self.push_char(')');
+            return;
+        }
         self.object_name(&call.name);
         self.push_char('(');
         if call.star {

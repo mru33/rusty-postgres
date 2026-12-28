@@ -50,11 +50,17 @@ const MICROS_PER_DAY: i64 = 86_400_000_000;
 /// [`FuncError::Overflow`] when the value does not fit the target type, and
 /// [`FuncError::InvalidArgument`] when the text or value is malformed.
 pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
-    if value.is_null() {
-        return Ok(Datum::Null);
-    }
     if target_oid == OID_ANY || value.type_oid() == target_oid {
         return Ok(value.clone());
+    }
+    if value.is_null() {
+        if let Ok(definition) = crate::hooks::resolve_enum(&Datum::Oid(target_oid)) {
+            return Ok(Datum::Enum {
+                oid: definition.oid,
+                label: String::new(),
+            });
+        }
+        return Ok(Datum::Null);
     }
     match target_oid {
         OID_TEXT => to_text(value),
@@ -116,7 +122,22 @@ pub fn cast(value: &Datum, target_oid: u32) -> Result<Datum, FuncError> {
         OID_TSVECTOR => to_tsvector(value),
         OID_TSQUERY => to_tsquery(value),
         OID_XML => to_xml(value),
-        _ => Err(undefined_cast(value, target_oid)),
+        _ => {
+            if let Ok(definition) = crate::hooks::resolve_enum(&Datum::Oid(target_oid)) {
+                let label = match value {
+                    Datum::Enum { label, .. } | Datum::Text(label) => label.as_str(),
+                    other => return Err(undefined_cast(other, target_oid)),
+                };
+                definition
+                    .validate_label(label)
+                    .map_err(|error| FuncError::InvalidTextRepresentation(error.to_string()))?;
+                return Ok(Datum::Enum {
+                    oid: definition.oid,
+                    label: label.to_owned(),
+                });
+            }
+            Err(undefined_cast(value, target_oid))
+        }
     }
 }
 

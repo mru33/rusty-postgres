@@ -2943,12 +2943,13 @@ impl<'a> Parser<'a> {
             "extract" => {
                 let field = self.parse_word_ident()?;
                 let field_span = field.span;
+                let field = field.value.to_ascii_lowercase();
                 self.expect_keyword(Keyword::From)?;
                 let source = self.parse_expr()?;
                 self.expect_punct(Punct::RightParen)?;
                 Ok(Some(vec![
                     arg(Expr {
-                        kind: ExprKind::ColumnRef(ColumnRef { parts: vec![field] }),
+                        kind: ExprKind::Literal(crate::ast::Literal::String(field)),
                         span: field_span,
                     }),
                     arg(source),
@@ -10024,6 +10025,7 @@ fn keyword_can_be_name(keyword: Keyword) -> bool {
             | Keyword::View
             | Keyword::Explain
             | Keyword::Set
+            | Keyword::Mode
     )
 }
 

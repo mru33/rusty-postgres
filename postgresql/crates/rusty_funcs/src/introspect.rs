@@ -7,6 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use rusty_types::catalog::EnumType;
+use rusty_types::datum::Datum;
+
 /// Plain-data snapshot used by catalog introspection functions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogIntrospectData {
@@ -18,6 +21,50 @@ pub struct CatalogIntrospectData {
     pub constraintdefs: BTreeMap<u32, String>,
     /// Default expressions keyed by `(relation OID, column attnum)`.
     pub column_defaults: BTreeMap<(u32, i16), String>,
+    /// Enum labels in sort order, keyed by enum type OID.
+    pub enums: BTreeMap<u32, Vec<String>>,
+    /// Enum type OID keyed by unqualified type name.
+    pub enum_names: BTreeMap<String, u32>,
+}
+
+impl CatalogIntrospectData {
+    /// Returns the enum definition with the given OID.
+    #[must_use]
+    pub fn enum_by_oid(&self, oid: u32) -> Option<EnumType> {
+        let labels = self.enums.get(&oid)?;
+        Some(EnumType {
+            oid,
+            labels: labels.clone(),
+        })
+    }
+
+    /// Returns the enum type OID with the given name.
+    #[must_use]
+    pub fn enum_oid_by_name(&self, name: &str) -> Option<u32> {
+        let name = name.trim().to_ascii_lowercase();
+        if let Some(oid) = self.enum_names.get(&name) {
+            return Some(*oid);
+        }
+        let short = name.rsplit('.').next().unwrap_or(&name);
+        self.enum_names.get(short).copied()
+    }
+
+    /// Resolves the enum definition a datum belongs to.
+    #[must_use]
+    pub fn enum_for_datum(&self, value: &Datum) -> Option<EnumType> {
+        match value {
+            Datum::Enum { oid, .. } | Datum::Oid(oid) => self.enum_by_oid(*oid),
+            Datum::Text(label) => self
+                .enums
+                .iter()
+                .find(|(_, labels)| labels.iter().any(|candidate| candidate == label))
+                .map(|(oid, labels)| EnumType {
+                    oid: *oid,
+                    labels: labels.clone(),
+                }),
+            _ => None,
+        }
+    }
 }
 
 type CatalogIntrospectProvider = fn() -> Option<Arc<CatalogIntrospectData>>;

@@ -8,10 +8,12 @@
 use rusty_types::datum::Datum;
 use rusty_types::numeric::Numeric;
 use rusty_types::oid::{
-    OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATEMULTIRANGE, OID_DATERANGE, OID_FLOAT4, OID_FLOAT8,
-    OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8, OID_INT8MULTIRANGE,
-    OID_INT8RANGE, OID_INVALID, OID_NAME, OID_NUMERIC, OID_NUMMULTIRANGE, OID_NUMRANGE,
-    OID_PG_LSN, OID_TEXT, OID_TSMULTIRANGE, OID_TSRANGE, OID_TSTZMULTIRANGE, OID_TSTZRANGE,
+    OID_BOOL, OID_BYTEA, OID_CHAR, OID_DATE, OID_DATEMULTIRANGE, OID_DATERANGE, OID_FLOAT4,
+    OID_FLOAT8, OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE, OID_INT8,
+    OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID, OID_NAME, OID_NUMERIC,
+    OID_NUMMULTIRANGE, OID_NUMRANGE, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSRANGE, OID_TSTZMULTIRANGE,
+    OID_TSTZRANGE,
 };
 
 use crate::error::ExecError;
@@ -184,7 +186,7 @@ impl Vector {
     /// natural type.
     #[must_use]
     pub fn constant(value: Datum, len: usize) -> Self {
-        if value.is_null() {
+        if value.is_null() && !matches!(value, Datum::Enum { .. }) {
             return Self::Null(len);
         }
         let single = [value];
@@ -316,6 +318,12 @@ impl Vector {
                 _ => None,
             })?)),
             OID_PG_LSN
+            | OID_DATE
+            | OID_TIME
+            | OID_TIMETZ
+            | OID_TIMESTAMP
+            | OID_TIMESTAMPTZ
+            | OID_INTERVAL
             | OID_INT4RANGE
             | OID_INT8RANGE
             | OID_NUMRANGE
@@ -339,6 +347,21 @@ impl Vector {
                     })
                     .collect(),
             )),
+            _ if values
+                .iter()
+                .any(|value| matches!(value, Datum::Enum { .. })) =>
+            {
+                Ok(Self::Datum(
+                    values
+                        .iter()
+                        .map(|value| match value {
+                            Datum::Enum { .. } => Some(value.clone()),
+                            other if other.is_null() => None,
+                            other => Some(other.clone()),
+                        })
+                        .collect(),
+                ))
+            }
             _ => Ok(Self::Text(collect(values, |value| {
                 Some(datum_text(value))
             })?)),
