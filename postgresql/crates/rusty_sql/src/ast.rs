@@ -1928,6 +1928,10 @@ pub struct CreateFunctionStmt {
     pub args: Vec<FunctionParameter>,
     /// Optional `RETURNS type`.
     pub returns: Option<TypeName>,
+    /// Whether `RETURNS SETOF` was written.
+    pub returns_set: bool,
+    /// Columns from `RETURNS TABLE (...)`, empty otherwise.
+    pub returns_table: Vec<ColumnDef>,
     /// Optional `LANGUAGE name`.
     pub language: Option<Ident>,
     /// The function body, from `AS '...'` or `AS $$...$$`.
