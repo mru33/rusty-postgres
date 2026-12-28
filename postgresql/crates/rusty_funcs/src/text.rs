@@ -1180,13 +1180,29 @@ fn substring_similar(args: &[Datum]) -> Result<Datum, FuncError> {
     }
 }
 
-/// Translates a `SIMILAR TO` pattern to an unanchored regular expression.
+/// Translates a `substring(... SIMILAR pattern ESCAPE escape)` pattern to an
+/// anchored regular expression.
+///
+/// The escape character followed by a double quote toggles a capturing
+/// group, as specified by SQL for this form of `substring`: the text matched
+/// between the two markers is returned.
 fn similar_pattern_to_regex(pattern: &str, escape: Option<char>) -> Result<String, FuncError> {
-    let mut out = String::new();
+    let mut out = String::from("^(?:");
     let mut characters = pattern.chars();
+    let mut in_class = false;
+    let mut in_capture = false;
     while let Some(character) = characters.next() {
         if Some(character) == escape {
             match characters.next() {
+                Some('"') if !in_class => {
+                    if in_capture {
+                        out.push(')');
+                        in_capture = false;
+                    } else {
+                        out.push('(');
+                        in_capture = true;
+                    }
+                }
                 Some(literal) => push_regex_escaped(&mut out, literal),
                 None => {
                     return Err(FuncError::InvalidArgument(
@@ -1194,15 +1210,31 @@ fn similar_pattern_to_regex(pattern: &str, escape: Option<char>) -> Result<Strin
                     ));
                 }
             }
+        } else if in_class {
+            if character == ']' {
+                in_class = false;
+            }
+            out.push(character);
         } else {
             match character {
                 '%' => out.push_str(".*"),
                 '_' => out.push('.'),
-                '|' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' => out.push(character),
+                '[' => {
+                    in_class = true;
+                    out.push('[');
+                }
+                '(' => out.push_str("(?:"),
+                '|' | '*' | '+' | '?' | ')' | ']' | '{' | '}' => out.push(character),
                 other => push_regex_escaped(&mut out, other),
             }
         }
     }
+    if in_capture {
+        return Err(FuncError::InvalidArgument(
+            "invalid SIMILAR TO pattern".into(),
+        ));
+    }
+    out.push_str(")$");
     Ok(out)
 }
 

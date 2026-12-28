@@ -164,7 +164,17 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Query, Planne
 fn expression_output_name(expr: &Expr) -> String {
     match expr {
         Expr::Var(var) => var.name.clone(),
-        Expr::Func { name, .. } => name.clone(),
+        Expr::Func { name, .. } => match name.as_str() {
+            "json_array_from_array" | "json_array_from_array_absent_on_null" => {
+                "json_array".to_owned()
+            }
+            "json_arrayagg_strict" => "json_arrayagg".to_owned(),
+            "json_objectagg_strict" => "json_objectagg".to_owned(),
+            "json_object_absent_on_null" | "json_object_absent_on_null_without_unique_keys" => {
+                "json_object".to_owned()
+            }
+            _ => name.clone(),
+        },
         Expr::JsonFunction { kind, .. } => kind.sql_name().to_owned(),
         Expr::Aggregate(aggregate) => aggregate.name.clone(),
         Expr::Cast { expr, .. } => expression_output_name(expr),
@@ -1545,6 +1555,118 @@ struct FromFunctionResult {
     values: Vec<Datum>,
 }
 
+/// Builds the `VALUES`-backed range-table entry for a set of already
+/// evaluated constant set-returning function results.
+fn from_functions_constant_rte(
+    evaluated: Vec<FromFunctionResult>,
+    default_alias: String,
+    with_ordinality: bool,
+    alias: &Option<Alias>,
+    rtable: &mut Vec<RangeTblEntry>,
+    span: Span,
+) -> Result<JoinTree, PlannerError> {
+    let mut columns: Vec<(String, u32)> = evaluated
+        .iter()
+        .map(|function| (function.name.clone(), function.type_oid))
+        .collect();
+    if with_ordinality {
+        columns.push(("ordinality".to_owned(), OID_INT8));
+    }
+    let row_count = evaluated
+        .iter()
+        .map(|function| function.values.len())
+        .max()
+        .unwrap_or(0);
+    let mut rows = Vec::with_capacity(row_count);
+    for row_index in 0..row_count {
+        let mut row = Vec::with_capacity(columns.len());
+        for function in &evaluated {
+            row.push(
+                function
+                    .values
+                    .get(row_index)
+                    .cloned()
+                    .unwrap_or(Datum::Null),
+            );
+        }
+        if with_ordinality {
+            row.push(Datum::Int8(i64::try_from(row_index + 1).unwrap_or(i64::MAX)));
+        }
+        rows.push(row);
+    }
+    let target_list: Vec<TargetEntry> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| TargetEntry {
+            resno: offset + 1,
+            name: name.clone(),
+            expr: Expr::Var(Var {
+                varno: 1,
+                varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+                relation: String::new(),
+                name: name.clone(),
+                var_type: *type_oid,
+                varlevelsup: 0,
+            }),
+        })
+        .collect();
+    let mut value_rows = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut constants = Vec::with_capacity(row.len());
+        for (value, (_, type_oid)) in row.iter().zip(&columns) {
+            constants.push(datum_to_const_expr(value, *type_oid)?);
+        }
+        value_rows.push(constants);
+    }
+    let subquery = SelectQuery {
+        rtable: Vec::new(),
+        jointree: JoinTree::Empty,
+        target_list,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        sort_clause: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+        set_op: None,
+        values: Some(value_rows),
+        ctes: Vec::new(),
+    };
+    let index = rtable.len() + 1;
+    let resolved_columns: Vec<ResolvedColumn> = columns
+        .iter()
+        .enumerate()
+        .map(|(offset, (name, type_oid))| ResolvedColumn {
+            name: name.clone(),
+            attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
+            type_oid: *type_oid,
+            not_null: false,
+            hidden_from_star: false,
+        })
+        .collect();
+    let mut rte = RangeTblEntry {
+        rte_index: index,
+        alias: default_alias.clone(),
+        relation_name: default_alias,
+        namespace_name: String::new(),
+        relation_oid: rusty_catalog::Oid::INVALID,
+        relkind: RelKind::Table,
+        columns: resolved_columns,
+        subquery: Some(Box::new(subquery)),
+        cte: None,
+        function: None,
+    };
+    if let Some(alias) = alias {
+        apply_alias(&mut rte, alias)?;
+    }
+    sync_subquery_column_names(&mut rte);
+    push_rte(rtable, rte, position(span))?;
+    Ok(JoinTree::RangeTblRef(index))
+}
+
 /// Analyzes a `FROM` item consisting of one or more set-returning function
 /// calls.
 ///
@@ -1575,6 +1697,51 @@ fn analyze_from_functions(
             feature: "set-returning functions in FROM".to_owned(),
             position: position(span),
         });
+    }
+    if functions.len() == 1
+        && !lateral
+        && let ExprKind::Function(call) = &functions[0].kind
+        && function_basename(&call.name) == "unnest"
+        && call.args.len() > 1
+    {
+        let mut levels: Vec<&[RangeTblEntry]> = Vec::with_capacity(outer.len() + 1);
+        levels.push(rtable);
+        levels.extend_from_slice(outer);
+        let ctx = Ctx::new(catalog, &[], &levels);
+        let mut evaluated = Vec::with_capacity(call.args.len());
+        for arg in &call.args {
+            let FunctionArg::Expr(arg_expr) = arg;
+            let analyzed = analyze_expr(arg_expr, &ctx, false)?;
+            let Some(datum) = eval_constant_expression(&analyzed)? else {
+                return Err(PlannerError::Unsupported {
+                    feature: "multi-argument unnest with non-constant arguments".to_owned(),
+                    position: position(call.span),
+                });
+            };
+            let type_oid = infer_from_function_type(
+                &datum,
+                analyzed.expr_type(),
+                std::slice::from_ref(&analyzed),
+            );
+            let values = match datum {
+                Datum::Array(items) => items,
+                Datum::Null => Vec::new(),
+                other => vec![other],
+            };
+            evaluated.push(FromFunctionResult {
+                name: "unnest".to_owned(),
+                type_oid,
+                values,
+            });
+        }
+        return from_functions_constant_rte(
+            evaluated,
+            "unnest".to_owned(),
+            with_ordinality,
+            alias,
+            rtable,
+            span,
+        );
     }
     let mut analyzed_functions = Vec::with_capacity(functions.len());
     {
@@ -1633,111 +1800,19 @@ fn analyze_from_functions(
                 }
             })
             .collect();
-        let mut columns: Vec<(String, u32)> = evaluated
-            .iter()
-            .map(|function| (function.name.clone(), function.type_oid))
-            .collect();
-        if with_ordinality {
-            columns.push(("ordinality".to_owned(), OID_INT8));
-        }
-        let row_count = evaluated
-            .iter()
-            .map(|function| function.values.len())
-            .max()
-            .unwrap_or(0);
-        let mut rows = Vec::with_capacity(row_count);
-        for row_index in 0..row_count {
-            let mut row = Vec::with_capacity(columns.len());
-            for function in &evaluated {
-                row.push(
-                    function
-                        .values
-                        .get(row_index)
-                        .cloned()
-                        .unwrap_or(Datum::Null),
-                );
-            }
-            if with_ordinality {
-                row.push(Datum::Int8(i64::try_from(row_index + 1).unwrap_or(i64::MAX)));
-            }
-            rows.push(row);
-        }
-        let target_list: Vec<TargetEntry> = columns
-            .iter()
-            .enumerate()
-            .map(|(offset, (name, type_oid))| TargetEntry {
-                resno: offset + 1,
-                name: name.clone(),
-                expr: Expr::Var(Var {
-                    varno: 1,
-                    varattno: i16::try_from(offset + 1).unwrap_or(i16::MAX),
-                    relation: String::new(),
-                    name: name.clone(),
-                    var_type: *type_oid,
-                    varlevelsup: 0,
-                }),
-            })
-            .collect();
-        let mut value_rows = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut constants = Vec::with_capacity(row.len());
-            for (value, (_, type_oid)) in row.iter().zip(&columns) {
-                constants.push(datum_to_const_expr(value, *type_oid)?);
-            }
-            value_rows.push(constants);
-        }
-        let subquery = SelectQuery {
-            rtable: Vec::new(),
-            jointree: JoinTree::Empty,
-            target_list,
-            where_clause: None,
-            group_by: Vec::new(),
-            grouping_sets: Vec::new(),
-            having: None,
-            sort_clause: Vec::new(),
-            limit: None,
-            offset: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            set_op: None,
-            values: Some(value_rows),
-            ctes: Vec::new(),
-        };
-        let default_alias = if evaluated.len() == 1 {
-            evaluated[0].name.clone()
+        let default_alias = if analyzed_functions.len() == 1 {
+            analyzed_functions[0].name.clone()
         } else {
             "rows".to_owned()
         };
-        let index = rtable.len() + 1;
-        let resolved_columns: Vec<ResolvedColumn> = columns
-            .iter()
-            .enumerate()
-            .map(|(offset, (name, type_oid))| ResolvedColumn {
-                name: name.clone(),
-                attnum: i16::try_from(offset + 1).unwrap_or(i16::MAX),
-                type_oid: *type_oid,
-                not_null: false,
-                hidden_from_star: false,
-            })
-            .collect();
-        let mut rte = RangeTblEntry {
-            rte_index: index,
-            alias: default_alias.clone(),
-            relation_name: default_alias,
-            namespace_name: String::new(),
-            relation_oid: rusty_catalog::Oid::INVALID,
-            relkind: RelKind::Table,
-            columns: resolved_columns,
-            subquery: Some(Box::new(subquery)),
-            cte: None,
-            function: None,
-        };
-        if let Some(alias) = alias {
-            apply_alias(&mut rte, alias)?;
-        }
-        sync_subquery_column_names(&mut rte);
-        push_rte(rtable, rte, position(span))?;
-        return Ok(JoinTree::RangeTblRef(index));
+        return from_functions_constant_rte(
+            evaluated,
+            default_alias,
+            with_ordinality,
+            alias,
+            rtable,
+            span,
+        );
     }
 
     let mut columns: Vec<(String, u32)> = analyzed_functions
@@ -2065,6 +2140,7 @@ fn from_function_error(error: rusty_funcs::FuncError, position: Option<usize>) -
     let sqlstate = match &error {
         rusty_funcs::FuncError::UndefinedFunction { .. } => SqlState::UndefinedFunction,
         rusty_funcs::FuncError::UndefinedCast { .. } => SqlState::DatatypeMismatch,
+        rusty_funcs::FuncError::InvalidArgument(_) => SqlState::InvalidParameterValue,
         _ => SqlState::FeatureNotSupported,
     };
     PlannerError::Message {
@@ -3662,6 +3738,9 @@ fn is_aggregate_name(name: &str) -> bool {
                 | "json_object_agg"
                 | "jsonb_object_agg"
                 | "json_objectagg"
+                | "json_objectagg_strict"
+                | "json_arrayagg"
+                | "json_arrayagg_strict"
                 | "jsonb_objectagg"
                 | "json_object_agg_strict"
                 | "jsonb_object_agg_strict"
@@ -3694,6 +3773,7 @@ fn is_two_argument_aggregate(name: &str) -> bool {
             | "json_object_agg"
             | "jsonb_object_agg"
             | "json_objectagg"
+            | "json_objectagg_strict"
             | "jsonb_objectagg"
             | "json_object_agg_strict"
             | "jsonb_object_agg_strict"
@@ -3768,7 +3848,8 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
                 .unwrap_or(rusty_types::oid::OID_TEXT_ARRAY)
         }
         "string_agg" => OID_TEXT,
-        "json_agg" | "json_object_agg" | "json_objectagg" | "json_agg_strict"
+        "json_agg" | "json_agg_strict" | "json_arrayagg" | "json_arrayagg_strict"
+        | "json_objectagg" | "json_objectagg_strict" | "json_object_agg"
         | "json_object_agg_strict" | "json_object_agg_unique"
         | "json_object_agg_unique_strict" => OID_JSON,
         "jsonb_agg" | "jsonb_object_agg" | "jsonb_objectagg" | "jsonb_agg_strict"

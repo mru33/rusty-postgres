@@ -252,6 +252,7 @@ struct Parser<'a> {
     diagnostics: Vec<Diagnostic>,
     error_budget: usize,
     too_many_errors: bool,
+    stop_at_json_absent: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -265,6 +266,7 @@ impl<'a> Parser<'a> {
             diagnostics: Vec::new(),
             error_budget: ERROR_BUDGET,
             too_many_errors: false,
+            stop_at_json_absent: false,
         }
     }
 
@@ -1451,6 +1453,13 @@ impl<'a> Parser<'a> {
             return Ok(Some(self.parse_alias_ident()?));
         }
         if self.is_ident_like(0) {
+            // `ABSENT ON NULL` after a JSON_ARRAY subquery belongs to the
+            // JSON constructor, not to the subquery's select list.
+            if self.word_at(0).as_deref() == Some("absent")
+                && self.word_at(1).as_deref() == Some("on")
+            {
+                return Ok(None);
+            }
             return Ok(Some(self.parse_ident()?));
         }
         Ok(None)
@@ -1963,12 +1972,24 @@ impl<'a> Parser<'a> {
                 let start = expr.span.start;
                 self.advance();
                 let right = self.parse_like_level()?;
-                expr = Self::binary(
-                    BinaryOp::Other("overlaps".to_owned()),
-                    expr,
-                    right,
-                    self.span_from(start),
-                );
+                let (ExprKind::Row(mut left_items), ExprKind::Row(right_items)) =
+                    (expr.kind, right.kind)
+                else {
+                    return Err(ParseError::new(
+                        "OVERLAPS requires two row values",
+                        start,
+                        "overlaps",
+                    ));
+                };
+                if left_items.len() != 2 || right_items.len() != 2 {
+                    return Err(ParseError::new(
+                        "OVERLAPS requires rows with two fields",
+                        start,
+                        "overlaps",
+                    ));
+                }
+                left_items.extend(right_items);
+                expr = Self::system_function("overlaps", left_items, self.span_from(start));
                 continue;
             }
             let op = match self.peek_operator().as_deref() {
@@ -2931,25 +2952,41 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::LeftParen)?;
-        if name.parts.len() == 1
-            && let Some(args) = self.parse_special_function_args(&name.parts[0].value)?
-        {
-            let span = self.span_from(start);
-            return Ok(Expr {
-                kind: ExprKind::Function(FunctionCall {
-                    name,
-                    args,
-                    distinct: false,
-                    star: false,
-                    variadic: false,
-                    order_by: Vec::new(),
-                    within_group: Vec::new(),
-                    filter: None,
-                    over: None,
-                    span,
-                }),
-                span,
-            });
+        if name.parts.len() == 1 {
+            let base = name.parts[0].value.clone();
+            if matches!(
+                base.as_str(),
+                "json_object" | "json_array" | "json_objectagg" | "json_arrayagg"
+            ) {
+                let base_span = name.parts[0].span;
+                let (result_name, args, order_by) = self.parse_json_constructor_args(&base)?;
+                let call_name = if result_name == base {
+                    name
+                } else {
+                    ObjectName {
+                        parts: vec![Ident {
+                            value: result_name,
+                            quoted: false,
+                            span: base_span,
+                        }],
+                        span: name.span,
+                    }
+                };
+                return self.finish_function_call(
+                    call_name, args, false, false, false, order_by, start,
+                );
+            }
+            if base == "make_interval" {
+                let args = self.parse_make_interval_args(start)?;
+                return self.finish_function_call(
+                    name, args, false, false, false, Vec::new(), start,
+                );
+            }
+            if let Some(args) = self.parse_special_function_args(&base)? {
+                return self.finish_function_call(
+                    name, args, false, false, false, Vec::new(), start,
+                );
+            }
         }
         let mut distinct = false;
         let mut star = false;
@@ -2980,6 +3017,22 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_punct(Punct::RightParen)?;
+        self.finish_function_call(name, args, distinct, star, variadic, order_by, start)
+    }
+
+    /// Parses the trailing `WITHIN GROUP`, `FILTER` and `OVER` clauses of a
+    /// function call and builds its expression.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_function_call(
+        &mut self,
+        name: ObjectName,
+        args: Vec<FunctionArg>,
+        distinct: bool,
+        star: bool,
+        variadic: bool,
+        order_by: Vec<OrderByItem>,
+        start: usize,
+    ) -> Result<Expr, ParseError> {
         let within_group = if self.eat_keyword(Keyword::Within) {
             self.expect_keyword(Keyword::Group)?;
             self.expect_punct(Punct::LeftParen)?;
@@ -3027,6 +3080,307 @@ impl<'a> Parser<'a> {
             }),
             span,
         })
+    }
+
+    /// Returns whether the next tokens begin a named argument (`name => expr`
+    /// or `name := expr`).
+    fn starts_named_argument(&self) -> bool {
+        if !self.is_ident_like(0) {
+            return false;
+        }
+        match &self.token_at(1).kind {
+            TokenKind::Operator(op) if op == "=>" => true,
+            TokenKind::Punct(Punct::Colon) => matches!(
+                &self.token_at(2).kind,
+                TokenKind::Operator(op) if op == "="
+            ),
+            _ => false,
+        }
+    }
+
+    /// Parses the argument list of `make_interval`, supporting PostgreSQL's
+    /// named-argument notation (`days => 2`, `days := 2`) by placing every
+    /// argument in its positional slot and filling omitted parameters with 0.
+    fn parse_make_interval_args(&mut self, start: usize) -> Result<Vec<FunctionArg>, ParseError> {
+        const PARAMETERS: [&str; 7] = [
+            "years", "months", "weeks", "days", "hours", "mins", "secs",
+        ];
+        let mut positional: Vec<Expr> = Vec::new();
+        let mut named: Vec<Option<Expr>> = vec![None; PARAMETERS.len()];
+        let mut has_named = false;
+        if !self.check_punct(Punct::RightParen) {
+            loop {
+                if self.starts_named_argument() {
+                    has_named = true;
+                    let parameter = self.parse_word_ident()?;
+                    if !self.eat_operator("=>") {
+                        self.expect_punct(Punct::Colon)?;
+                        if !self.eat_operator("=") {
+                            return Err(self.syntax_error());
+                        }
+                    }
+                    let index = PARAMETERS
+                        .iter()
+                        .position(|candidate| *candidate == parameter.value)
+                        .ok_or_else(|| {
+                            ParseError::new(
+                                format!(
+                                    "function make_interval has no parameter named \"{}\"",
+                                    parameter.value
+                                ),
+                                parameter.span.start,
+                                parameter.value.clone(),
+                            )
+                        })?;
+                    if named[index].is_some() {
+                        return Err(ParseError::new(
+                            format!("argument name \"{}\" used more than once", parameter.value),
+                            parameter.span.start,
+                            parameter.value.clone(),
+                        ));
+                    }
+                    named[index] = Some(self.parse_expr()?);
+                } else {
+                    let value = self.parse_expr()?;
+                    if has_named {
+                        return Err(self.syntax_error());
+                    }
+                    positional.push(value);
+                }
+                if !self.eat_punct(Punct::Comma) || self.check_punct(Punct::RightParen) {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(Punct::RightParen)?;
+        if !has_named {
+            return Ok(positional.into_iter().map(FunctionArg::Expr).collect());
+        }
+        if positional.len() > PARAMETERS.len() {
+            return Err(self.syntax_error());
+        }
+        for (index, value) in positional.into_iter().enumerate() {
+            if named[index].is_some() {
+                return Err(self.syntax_error());
+            }
+            named[index] = Some(value);
+        }
+        let span = self.span_from(start);
+        let mut args = Vec::with_capacity(PARAMETERS.len());
+        for value in named {
+            let value = value.unwrap_or_else(|| Expr {
+                kind: ExprKind::Literal(Literal::Number("0".to_owned())),
+                span,
+            });
+            args.push(FunctionArg::Expr(value));
+        }
+        Ok(args)
+    }
+
+    /// Returns whether the next tokens begin an `ON NULL` clause of a SQL/JSON
+    /// constructor.
+    fn check_json_on_null_clause(&self) -> bool {
+        (self.check_word("null") || self.check_word("absent"))
+            && self.word_at(1).as_deref() == Some("on")
+    }
+
+    /// Returns whether the next tokens begin a `UNIQUE KEYS` clause of a
+    /// SQL/JSON constructor.
+    fn check_json_unique_clause(&self) -> bool {
+        self.check_keyword(Keyword::With) || self.check_keyword(Keyword::Without)
+    }
+
+    /// Parses the `{ NULL | ABSENT } ON NULL` and `{ WITH | WITHOUT } UNIQUE
+    /// [KEYS]` clauses of a SQL/JSON constructor.
+    fn parse_json_constructor_clauses(
+        &mut self,
+        absent_on_null: &mut bool,
+        unique_keys: &mut bool,
+    ) -> Result<(), ParseError> {
+        loop {
+            if self.check_json_on_null_clause() {
+                let absent = self.eat_word("absent");
+                if !absent {
+                    let _ = self.eat_word("null");
+                }
+                self.expect_word("on")?;
+                self.expect_keyword(Keyword::Null)?;
+                *absent_on_null = absent;
+            } else if self.eat_keyword(Keyword::With) {
+                self.expect_keyword(Keyword::Unique)?;
+                let _ = self.eat_word("keys");
+                *unique_keys = true;
+            } else if self.eat_keyword(Keyword::Without) {
+                self.expect_keyword(Keyword::Unique)?;
+                let _ = self.eat_word("keys");
+                *unique_keys = false;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses the argument list of a SQL/JSON constructor. The caller has
+    /// already consumed `(`. Returns the function to call, its arguments and
+    /// any `ORDER BY` written inside an aggregate's argument list.
+    fn parse_json_constructor_args(
+        &mut self,
+        base: &str,
+    ) -> Result<(String, Vec<FunctionArg>, Vec<OrderByItem>), ParseError> {
+        let mut absent_on_null = false;
+        let mut unique_keys = true;
+        let mut args: Vec<Expr> = Vec::new();
+        let mut order_by = Vec::new();
+        match base {
+            "json_object" => {
+                loop {
+                    if self.check_punct(Punct::RightParen)
+                        || self.check_json_on_null_clause()
+                        || self.check_json_unique_clause()
+                    {
+                        break;
+                    }
+                    let key = self.parse_expr()?;
+                    if args.is_empty() && self.check_punct(Punct::RightParen) {
+                        args.push(key);
+                        break;
+                    }
+                    if self.eat_punct(Punct::Colon) || self.eat_word("value") {
+                        let value = self.parse_expr()?;
+                        args.push(key);
+                        args.push(value);
+                    } else if self.eat_punct(Punct::Comma) {
+                        let value = self.parse_expr()?;
+                        args.push(key);
+                        args.push(value);
+                    } else {
+                        return Err(self.syntax_error());
+                    }
+                    if self.eat_punct(Punct::Comma) {
+                        continue;
+                    }
+                    if !self.check_punct(Punct::RightParen)
+                        && !self.check_json_on_null_clause()
+                        && !self.check_json_unique_clause()
+                    {
+                        return Err(self.syntax_error());
+                    }
+                }
+                self.parse_json_constructor_clauses(&mut absent_on_null, &mut unique_keys)?;
+                self.expect_punct(Punct::RightParen)?;
+                let name = match (absent_on_null, unique_keys) {
+                    (false, true) => "json_object",
+                    (false, false) => "json_object_without_unique_keys",
+                    (true, true) => "json_object_absent_on_null",
+                    (true, false) => "json_object_absent_on_null_without_unique_keys",
+                };
+                Ok((
+                    name.to_owned(),
+                    args.into_iter().map(FunctionArg::Expr).collect(),
+                    Vec::new(),
+                ))
+            }
+            "json_array" => {
+                if self.looks_like_select() {
+                    let previous = self.stop_at_json_absent;
+                    self.stop_at_json_absent = true;
+                    let query = self.parse_select_stmt();
+                    self.stop_at_json_absent = previous;
+                    let query = query?;
+                    let span = query.span;
+                    self.parse_json_constructor_clauses(&mut absent_on_null, &mut unique_keys)?;
+                    self.expect_punct(Punct::RightParen)?;
+                    let name = if absent_on_null {
+                        "json_array_from_array_absent_on_null"
+                    } else {
+                        "json_array_from_array"
+                    };
+                    return Ok((
+                        name.to_owned(),
+                        vec![FunctionArg::Expr(Expr {
+                            kind: ExprKind::ArraySubquery(Box::new(query)),
+                            span,
+                        })],
+                        Vec::new(),
+                    ));
+                }
+                loop {
+                    if self.check_punct(Punct::RightParen)
+                        || self.check_json_on_null_clause()
+                        || self.check_json_unique_clause()
+                    {
+                        break;
+                    }
+                    args.push(self.parse_expr()?);
+                    if !self.eat_punct(Punct::Comma) {
+                        break;
+                    }
+                }
+                self.parse_json_constructor_clauses(&mut absent_on_null, &mut unique_keys)?;
+                self.expect_punct(Punct::RightParen)?;
+                let name = if absent_on_null {
+                    "json_array_absent_on_null"
+                } else {
+                    "json_array"
+                };
+                Ok((
+                    name.to_owned(),
+                    args.into_iter().map(FunctionArg::Expr).collect(),
+                    Vec::new(),
+                ))
+            }
+            "json_objectagg" => {
+                let key = self.parse_expr()?;
+                if self.eat_punct(Punct::Colon) || self.eat_word("value") {
+                    let value = self.parse_expr()?;
+                    args.push(key);
+                    args.push(value);
+                } else if self.eat_punct(Punct::Comma) {
+                    let value = self.parse_expr()?;
+                    args.push(key);
+                    args.push(value);
+                } else {
+                    return Err(self.syntax_error());
+                }
+                if self.eat_keyword(Keyword::Order) {
+                    self.expect_keyword(Keyword::By)?;
+                    order_by = self.parse_order_by_list()?;
+                }
+                self.parse_json_constructor_clauses(&mut absent_on_null, &mut unique_keys)?;
+                self.expect_punct(Punct::RightParen)?;
+                let name = if absent_on_null {
+                    "json_objectagg_strict"
+                } else {
+                    "json_objectagg"
+                };
+                Ok((
+                    name.to_owned(),
+                    args.into_iter().map(FunctionArg::Expr).collect(),
+                    order_by,
+                ))
+            }
+            "json_arrayagg" => {
+                args.push(self.parse_expr()?);
+                if self.eat_keyword(Keyword::Order) {
+                    self.expect_keyword(Keyword::By)?;
+                    order_by = self.parse_order_by_list()?;
+                }
+                self.parse_json_constructor_clauses(&mut absent_on_null, &mut unique_keys)?;
+                self.expect_punct(Punct::RightParen)?;
+                let name = if absent_on_null {
+                    "json_arrayagg_strict"
+                } else {
+                    "json_arrayagg"
+                };
+                Ok((
+                    name.to_owned(),
+                    args.into_iter().map(FunctionArg::Expr).collect(),
+                    order_by,
+                ))
+            }
+            _ => Err(self.syntax_error()),
+        }
     }
 
     /// Parses the PostgreSQL-specific argument syntax of `EXTRACT`,
@@ -3747,7 +4101,8 @@ impl<'a> Parser<'a> {
     // -- type names --------------------------------------------------------
 
     fn parse_type_name(&mut self) -> Result<TypeName, ParseError> {
-        self.parse_type_name_with_stop(|_| false)
+        let stop_at_json_absent = self.stop_at_json_absent;
+        self.parse_type_name_with_stop(move |word| stop_at_json_absent && word == "absent")
     }
 
     /// Parses a possibly schema-qualified type name without modifiers or
