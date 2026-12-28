@@ -133,6 +133,7 @@ pub mod server;
 mod session;
 pub mod state;
 mod stats;
+mod system_views;
 mod user_functions;
 pub mod version;
 

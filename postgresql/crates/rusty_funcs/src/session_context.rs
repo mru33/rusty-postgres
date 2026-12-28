@@ -81,6 +81,6 @@ pub fn set_session_context(context: Option<SessionContext>) {
 }
 
 /// Returns the session context installed on the current thread.
-pub(crate) fn session_context() -> Option<SessionContext> {
+pub fn session_context() -> Option<SessionContext> {
     SESSION_CONTEXT.with(|slot| slot.borrow().clone())
 }

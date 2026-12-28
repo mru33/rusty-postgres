@@ -1,0 +1,525 @@
+//! Virtual `pg_catalog` views exposing commonly queried catalog metadata.
+//!
+//! The views are registered as read-only system relations in the catalog so
+//! they can be resolved, planned and joined like ordinary relations. Their rows
+//! are generated from the live catalog and DDL state at scan time.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusty_catalog::{
+    Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, Oid, RelKind, Relation, RelationOptions,
+};
+use rusty_types::Datum;
+use rusty_types::catalog::RegType;
+use rusty_types::oid;
+
+use crate::ddl::DdlState;
+use crate::guc::{GUC_DEFINITIONS, GucMap, definition as guc_definition};
+
+const PG_TABLES_OID: u32 = 13_400;
+const PG_VIEWS_OID: u32 = 13_401;
+const PG_MATVIEWS_OID: u32 = 13_402;
+const PG_INDEXES_OID: u32 = 13_403;
+const PG_ROLES_OID: u32 = 13_404;
+const PG_SETTINGS_OID: u32 = 13_405;
+const PG_SEQUENCES_OID: u32 = 13_406;
+const PG_OPERATOR_OID: u32 = 13_407;
+const PG_OPCLASS_OID: u32 = 13_408;
+const PG_CAST_OID: u32 = 13_409;
+
+/// One column of a virtual catalog view.
+struct ViewColumn {
+    name: &'static str,
+    type_oid: u32,
+}
+
+/// A virtual catalog view backed by generated rows.
+struct ViewRelation {
+    oid: u32,
+    name: &'static str,
+    columns: &'static [ViewColumn],
+}
+
+const fn column(name: &'static str, type_oid: u32) -> ViewColumn {
+    ViewColumn { name, type_oid }
+}
+
+const PG_TABLES_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("tablename", oid::OID_NAME),
+    column("tableowner", oid::OID_NAME),
+    column("tablespace", oid::OID_NAME),
+    column("hasindexes", oid::OID_BOOL),
+    column("hasrules", oid::OID_BOOL),
+    column("hastriggers", oid::OID_BOOL),
+    column("rowsecurity", oid::OID_BOOL),
+];
+
+const PG_VIEWS_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("viewname", oid::OID_NAME),
+    column("viewowner", oid::OID_NAME),
+    column("definition", oid::OID_TEXT),
+];
+
+const PG_MATVIEWS_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("matviewname", oid::OID_NAME),
+    column("matviewowner", oid::OID_NAME),
+    column("tablespace", oid::OID_NAME),
+    column("hasindexes", oid::OID_BOOL),
+    column("ispopulated", oid::OID_BOOL),
+    column("definition", oid::OID_TEXT),
+];
+
+const PG_INDEXES_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("tablename", oid::OID_NAME),
+    column("indexname", oid::OID_NAME),
+    column("tablespace", oid::OID_NAME),
+    column("indexdef", oid::OID_TEXT),
+];
+
+const PG_ROLES_COLUMNS: &[ViewColumn] = &[
+    column("rolname", oid::OID_NAME),
+    column("rolsuper", oid::OID_BOOL),
+    column("rolinherit", oid::OID_BOOL),
+    column("rolcreaterole", oid::OID_BOOL),
+    column("rolcreatedb", oid::OID_BOOL),
+    column("rolcanlogin", oid::OID_BOOL),
+    column("rolreplication", oid::OID_BOOL),
+    column("rolbypassrls", oid::OID_BOOL),
+    column("rolconnlimit", oid::OID_INT4),
+    column("rolpassword", oid::OID_TEXT),
+    column("rolvaliduntil", oid::OID_TIMESTAMPTZ),
+    column("rolconfig", oid::OID_TEXT_ARRAY),
+    column("oid", oid::OID_OID),
+];
+
+const PG_SETTINGS_COLUMNS: &[ViewColumn] = &[
+    column("name", oid::OID_TEXT),
+    column("setting", oid::OID_TEXT),
+    column("unit", oid::OID_TEXT),
+    column("category", oid::OID_TEXT),
+    column("short_desc", oid::OID_TEXT),
+    column("extra_desc", oid::OID_TEXT),
+    column("context", oid::OID_TEXT),
+    column("vartype", oid::OID_TEXT),
+    column("source", oid::OID_TEXT),
+    column("min_val", oid::OID_TEXT),
+    column("max_val", oid::OID_TEXT),
+    column("enumvals", oid::OID_TEXT_ARRAY),
+    column("boot_val", oid::OID_TEXT),
+    column("reset_val", oid::OID_TEXT),
+    column("sourcefile", oid::OID_TEXT),
+    column("sourceline", oid::OID_INT4),
+    column("pending_restart", oid::OID_BOOL),
+];
+
+const PG_SEQUENCES_COLUMNS: &[ViewColumn] = &[
+    column("schemaname", oid::OID_NAME),
+    column("sequencename", oid::OID_NAME),
+    column("sequenceowner", oid::OID_NAME),
+    column("data_type", oid::OID_REGTYPE),
+    column("start_value", oid::OID_INT8),
+    column("min_value", oid::OID_INT8),
+    column("max_value", oid::OID_INT8),
+    column("increment_by", oid::OID_INT8),
+    column("cycle", oid::OID_BOOL),
+    column("cache_size", oid::OID_INT8),
+    column("last_value", oid::OID_INT8),
+];
+
+const PG_OPERATOR_COLUMNS: &[ViewColumn] = &[
+    column("oid", oid::OID_OID),
+    column("oprname", oid::OID_NAME),
+    column("oprleft", oid::OID_OID),
+    column("oprright", oid::OID_OID),
+    column("oprresult", oid::OID_OID),
+    column("oprcom", oid::OID_OID),
+    column("oprnegate", oid::OID_OID),
+    column("oprcode", oid::OID_REGPROC),
+    column("oprrest", oid::OID_REGPROC),
+    column("oprjoin", oid::OID_REGPROC),
+];
+
+const PG_OPCLASS_COLUMNS: &[ViewColumn] = &[
+    column("oid", oid::OID_OID),
+    column("opcmethod", oid::OID_OID),
+    column("opcname", oid::OID_NAME),
+    column("opcnamespace", oid::OID_OID),
+    column("opcowner", oid::OID_OID),
+    column("opcfamily", oid::OID_OID),
+    column("opcintype", oid::OID_OID),
+    column("opcdefault", oid::OID_BOOL),
+    column("opckeytype", oid::OID_OID),
+];
+
+const PG_CAST_COLUMNS: &[ViewColumn] = &[
+    column("oid", oid::OID_OID),
+    column("castsource", oid::OID_OID),
+    column("casttarget", oid::OID_OID),
+    column("castfunc", oid::OID_OID),
+    column("castcontext", oid::OID_CHAR),
+    column("castmethod", oid::OID_CHAR),
+];
+
+const VIEW_RELATIONS: &[ViewRelation] = &[
+    ViewRelation {
+        oid: PG_TABLES_OID,
+        name: "pg_tables",
+        columns: PG_TABLES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_VIEWS_OID,
+        name: "pg_views",
+        columns: PG_VIEWS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_MATVIEWS_OID,
+        name: "pg_matviews",
+        columns: PG_MATVIEWS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_INDEXES_OID,
+        name: "pg_indexes",
+        columns: PG_INDEXES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_ROLES_OID,
+        name: "pg_roles",
+        columns: PG_ROLES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_SETTINGS_OID,
+        name: "pg_settings",
+        columns: PG_SETTINGS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_SEQUENCES_OID,
+        name: "pg_sequences",
+        columns: PG_SEQUENCES_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_OPERATOR_OID,
+        name: "pg_operator",
+        columns: PG_OPERATOR_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_OPCLASS_OID,
+        name: "pg_opclass",
+        columns: PG_OPCLASS_COLUMNS,
+    },
+    ViewRelation {
+        oid: PG_CAST_OID,
+        name: "pg_cast",
+        columns: PG_CAST_COLUMNS,
+    },
+];
+
+/// Returns `true` when `oid` is one of the virtual `pg_catalog` views.
+pub(crate) fn is_virtual_view(oid: Oid) -> bool {
+    VIEW_RELATIONS.iter().any(|view| view.oid == oid.value())
+}
+
+/// Installs the virtual `pg_catalog` views into the catalog so they can be
+/// resolved, planned and joined.
+pub(crate) fn install(catalog: &mut Catalog) -> Result<(), CatalogError> {
+    let namespace = catalog.namespace("pg_catalog")?.oid;
+    for view in VIEW_RELATIONS {
+        if catalog.relation_by_oid(Oid::new(view.oid)).is_ok() {
+            continue;
+        }
+        let mut relation = Relation::new(
+            Oid::new(view.oid),
+            view.name,
+            namespace,
+            RelKind::Table,
+            BOOTSTRAP_SUPERUSER,
+        )?;
+        relation.options = RelationOptions::heap();
+        for (index, column) in view.columns.iter().enumerate() {
+            let attnum = i16::try_from(index + 1).unwrap_or(i16::MAX);
+            relation.add_attribute(Attribute::new(
+                column.name,
+                Oid::new(column.type_oid),
+                attnum,
+            )?)?;
+        }
+        catalog.add_relation(relation)?;
+    }
+    Ok(())
+}
+
+fn role_name(catalog: &Catalog, oid: Oid) -> String {
+    catalog
+        .role_by_oid(oid)
+        .map(|role| role.name.clone())
+        .unwrap_or_else(|_| oid.value().to_string())
+}
+
+fn schema_name(catalog: &Catalog, relation: &Relation) -> Option<String> {
+    catalog
+        .namespace_by_oid(relation.namespace)
+        .ok()
+        .map(|namespace| namespace.name.clone())
+}
+
+fn tablespace_datum(ddl: &DdlState, tablespace: Oid) -> Datum {
+    match tablespace.value() {
+        0 => Datum::Null,
+        1663 => Datum::Text("pg_default".to_owned()),
+        1664 => Datum::Text("pg_global".to_owned()),
+        oid => ddl
+            .tablespaces
+            .get(&oid)
+            .map(|meta| Datum::Text(meta.name.clone()))
+            .unwrap_or(Datum::Null),
+    }
+}
+
+fn has_indexes(catalog: &Catalog, relation: Oid) -> bool {
+    catalog.indexes_on(relation).next().is_some()
+}
+
+fn has_triggers(ddl: &DdlState, relation: Oid) -> bool {
+    ddl.triggers
+        .values()
+        .any(|trigger| trigger.relation == relation.value())
+}
+
+fn is_generated_catalog_relation(oid: Oid) -> bool {
+    is_virtual_view(oid)
+        || crate::stats::builtin_relation(oid.value()).is_some()
+        || crate::engine::is_information_schema_relation(oid)
+}
+
+/// Generates the rows of every virtual `pg_catalog` view.
+pub(crate) fn rows(catalog: &Catalog, ddl: &DdlState) -> BTreeMap<u32, Vec<Vec<Datum>>> {
+    let mut out = BTreeMap::new();
+
+    let mut relations: Vec<&Relation> = catalog.relations().collect();
+    relations.sort_by(|left, right| {
+        let left_key = (schema_name(catalog, left), left.name.clone());
+        let right_key = (schema_name(catalog, right), right.name.clone());
+        left_key.cmp(&right_key)
+    });
+
+    let mut tables_rows = Vec::new();
+    let mut views_rows = Vec::new();
+    let mut matviews_rows = Vec::new();
+    for relation in &relations {
+        if is_generated_catalog_relation(relation.oid) {
+            continue;
+        }
+        let Some(schema) = schema_name(catalog, relation) else {
+            continue;
+        };
+        let owner = role_name(catalog, relation.owner);
+        match relation.relkind {
+            RelKind::Table | RelKind::PartitionedTable => {
+                tables_rows.push(vec![
+                    Datum::Text(schema),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Text(owner),
+                    tablespace_datum(ddl, relation.options.tablespace),
+                    Datum::Bool(has_indexes(catalog, relation.oid)),
+                    Datum::Bool(false),
+                    Datum::Bool(has_triggers(ddl, relation.oid)),
+                    Datum::Bool(relation.row_security),
+                ]);
+            }
+            RelKind::View => {
+                let definition = ddl
+                    .views
+                    .get(&relation.oid.value())
+                    .map(|view| view.query.clone())
+                    .unwrap_or_default();
+                views_rows.push(vec![
+                    Datum::Text(schema),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Text(owner),
+                    Datum::Text(definition),
+                ]);
+            }
+            RelKind::MaterializedView => {
+                let (ispopulated, definition) = match ddl.views.get(&relation.oid.value()) {
+                    Some(view) => (view.populated, view.query.clone()),
+                    None => (true, String::new()),
+                };
+                matviews_rows.push(vec![
+                    Datum::Text(schema),
+                    Datum::Text(relation.name.clone()),
+                    Datum::Text(owner),
+                    tablespace_datum(ddl, relation.options.tablespace),
+                    Datum::Bool(has_indexes(catalog, relation.oid)),
+                    Datum::Bool(ispopulated),
+                    Datum::Text(definition),
+                ]);
+            }
+            _ => {}
+        }
+    }
+    out.insert(PG_TABLES_OID, tables_rows);
+    out.insert(PG_VIEWS_OID, views_rows);
+    out.insert(PG_MATVIEWS_OID, matviews_rows);
+
+    let mut index_rows = Vec::new();
+    let mut indexes: Vec<_> = catalog.indexes().collect();
+    indexes.sort_by(|left, right| {
+        let left_key = (
+            catalog
+                .relation_by_oid(left.relation)
+                .ok()
+                .and_then(|relation| schema_name(catalog, relation)),
+            left.name.clone(),
+            left.oid.value(),
+        );
+        let right_key = (
+            catalog
+                .relation_by_oid(right.relation)
+                .ok()
+                .and_then(|relation| schema_name(catalog, relation)),
+            right.name.clone(),
+            right.oid.value(),
+        );
+        left_key.cmp(&right_key)
+    });
+    for index in indexes {
+        let Ok(table) = catalog.relation_by_oid(index.relation) else {
+            continue;
+        };
+        if !matches!(
+            table.relkind,
+            RelKind::Table | RelKind::MaterializedView | RelKind::PartitionedTable
+        ) {
+            continue;
+        }
+        let Some(schema) = schema_name(catalog, table) else {
+            continue;
+        };
+        let tablespace = catalog
+            .relation_by_oid(index.oid)
+            .map(|relation| tablespace_datum(ddl, relation.options.tablespace))
+            .unwrap_or(Datum::Null);
+        let definition = catalog.indexdef(index.oid).unwrap_or_default();
+        index_rows.push(vec![
+            Datum::Text(schema),
+            Datum::Text(table.name.clone()),
+            Datum::Text(index.name.clone()),
+            tablespace,
+            Datum::Text(definition),
+        ]);
+    }
+    out.insert(PG_INDEXES_OID, index_rows);
+
+    let mut roles: Vec<_> = catalog.roles().collect();
+    roles.sort_by_key(|role| role.oid.value());
+    let roles_rows = roles
+        .into_iter()
+        .map(|role| {
+            vec![
+                Datum::Text(role.name.clone()),
+                Datum::Bool(role.superuser),
+                Datum::Bool(role.inherit),
+                Datum::Bool(role.create_role),
+                Datum::Bool(role.create_db),
+                Datum::Bool(role.login),
+                Datum::Bool(role.replication),
+                Datum::Bool(role.bypass_rls),
+                Datum::Int4(role.connection_limit),
+                Datum::Text("********".to_owned()),
+                Datum::Null,
+                Datum::Null,
+                Datum::Oid(role.oid.value()),
+            ]
+        })
+        .collect();
+    out.insert(PG_ROLES_OID, roles_rows);
+
+    let session_settings: BTreeMap<String, String> = match rusty_funcs::session_context() {
+        Some(context) => context.settings.into_iter().collect(),
+        None => GucMap::with_defaults()
+            .settings()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+    };
+    let mut setting_names: BTreeSet<String> = GUC_DEFINITIONS
+        .iter()
+        .map(|def| def.name.to_owned())
+        .collect();
+    setting_names.extend(session_settings.keys().cloned());
+    let settings_rows = setting_names
+        .into_iter()
+        .map(|name| {
+            let setting = session_settings
+                .get(&name)
+                .cloned()
+                .or_else(|| guc_definition(&name).map(|def| def.default_value.to_owned()))
+                .unwrap_or_default();
+            vec![
+                Datum::Text(name),
+                Datum::Text(setting.clone()),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Text("user".to_owned()),
+                Datum::Text("string".to_owned()),
+                Datum::Text("default".to_owned()),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Text(setting.clone()),
+                Datum::Text(setting),
+                Datum::Null,
+                Datum::Null,
+                Datum::Bool(false),
+            ]
+        })
+        .collect();
+    out.insert(PG_SETTINGS_OID, settings_rows);
+
+    let mut sequence_rows: Vec<(String, String, Vec<Datum>)> = Vec::new();
+    for meta in ddl.sequences.values() {
+        let Ok(relation) = catalog.relation_by_oid(Oid::new(meta.oid)) else {
+            continue;
+        };
+        let Some(schema) = schema_name(catalog, relation) else {
+            continue;
+        };
+        let owner = role_name(catalog, relation.owner);
+        let last_value = if meta.is_called {
+            Datum::Int8(meta.last_value)
+        } else {
+            Datum::Null
+        };
+        sequence_rows.push((
+            schema.clone(),
+            relation.name.clone(),
+            vec![
+                Datum::Text(schema),
+                Datum::Text(relation.name.clone()),
+                Datum::Text(owner),
+                Datum::RegType(RegType(meta.data_type)),
+                Datum::Int8(meta.start),
+                Datum::Int8(meta.min_value),
+                Datum::Int8(meta.max_value),
+                Datum::Int8(meta.increment),
+                Datum::Bool(meta.cycle),
+                Datum::Int8(meta.cache),
+                last_value,
+            ],
+        ));
+    }
+    sequence_rows.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    out.insert(
+        PG_SEQUENCES_OID,
+        sequence_rows.into_iter().map(|(_, _, row)| row).collect(),
+    );
+
+    out.insert(PG_OPERATOR_OID, Vec::new());
+    out.insert(PG_OPCLASS_OID, Vec::new());
+    out.insert(PG_CAST_OID, Vec::new());
+    out
+}
