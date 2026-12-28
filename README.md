@@ -90,14 +90,14 @@ Current measured result (2026-12-28):
 
 | Area | rusty-postgres | PostgreSQL 18 reference | Parity |
 | --- | ---: | ---: | ---: |
-| Built-in functions/operators (distinct names) | 563 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) | 20.2% |
+| Built-in functions/operators (distinct names) | 657 | 2782 distinct names (PG18 `pg_proc`: 3397 entries including overloads) | 23.6% |
 | SQL statement types handled by server | 89 / 90 | 90 statement types currently modeled in our AST | 98.9% |
-| Server end-to-end tests (`#[test]`) | 152 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
+| Server end-to-end tests (`#[test]`) | 154 | PostgreSQL-shaped behavior checks (command tags, SQLSTATEs, results) where covered | n/a |
 | Utility/DDL command e2e tests | 72 | Command-surface smoke/behavior checks | n/a |
 
 PostgreSQL reference numbers come from the official PostgreSQL 18 catalog source (`pg_proc.dat`, `REL_18_0`).
 
-Recent parity additions: text search dictionary/configuration/parser/template commands, extension commands, foreign data wrapper/server/user mapping commands, foreign table/import foreign schema commands, operator class/family commands, event trigger, operator, aggregate, transform, conversion, access method.
+Recent parity additions: standard math functions, clock/session/hashing functions (SHA-2, UUID, `parse_ident`, `unistr`), privilege checks (`has_*_privilege`), relation/database size helpers, WAL/LSN and relation metadata functions, `CURRENT_DATE`/`CURRENT_TIME`/`CURRENT_TIMESTAMP`/`LOCALTIME`/`LOCALTIMESTAMP` expressions, text search dictionary/configuration/parser/template commands, extension commands, foreign data wrapper/server/user mapping commands, foreign table/import foreign schema commands, operator class/family commands, event trigger, operator, aggregate, transform, conversion, access method.
 
 ### What this means
 
