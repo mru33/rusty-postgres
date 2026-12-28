@@ -2420,6 +2420,89 @@ fn resolve_column_ref(ctx: &Ctx<'_>, column_ref: &ColumnRef) -> Result<Var, Plan
     }
 }
 
+/// Resolves a single-part name as a whole-row reference to a range-table
+/// entry whose alias or relation name matches it.
+///
+/// Only consulted after ordinary column resolution found no column, so a
+/// column with the same name as a table always wins.
+fn resolve_whole_row<'a>(
+    ctx: &'a Ctx<'_>,
+    column_ref: &ColumnRef,
+) -> Option<(usize, &'a RangeTblEntry)> {
+    let parts = &column_ref.parts;
+    if parts.len() != 1 {
+        return None;
+    }
+    let name = parts[0].value.as_str();
+    for (level, rtable) in ctx.levels.iter().enumerate() {
+        let mut matches = rtable
+            .iter()
+            .filter(|rte| rte.alias == name || rte.relation_name == name);
+        if let Some(rte) = matches.next() {
+            if matches.next().is_none() {
+                return Some((level, rte));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Builds the `Var` for one column of a range-table entry at a given
+/// nesting level.
+fn whole_row_var(rte: &RangeTblEntry, column: &ResolvedColumn, level: usize) -> Var {
+    Var {
+        varno: rte.rte_index,
+        relation: rte.alias.clone(),
+        varattno: column.attnum,
+        name: column.name.clone(),
+        var_type: column.type_oid,
+        varlevelsup: level,
+    }
+}
+
+/// Builds the whole-row expression of a range-table entry as a composite
+/// text value, in attribute order.
+fn whole_row_expr(rte: &RangeTblEntry, level: usize) -> Expr {
+    let fields = rte
+        .columns
+        .iter()
+        .map(|column| Expr::Var(whole_row_var(rte, column, level)))
+        .collect();
+    Expr::Composite {
+        fields,
+        result_type: OID_TEXT,
+    }
+}
+
+/// Recognizes a SQL expression that refers to a whole row of a range-table
+/// entry.
+///
+/// Returns `Ok(None)` when the expression is not a single-part column
+/// reference, or when it resolves to an ordinary column (columns take
+/// precedence over whole-row references).
+fn whole_row_of_sql_expr(
+    ctx: &Ctx<'_>,
+    expr: &SqlExpr,
+) -> Result<Option<(usize, RangeTblEntry)>, PlannerError> {
+    let inner = match &expr.kind {
+        ExprKind::Nested(inner) => inner.as_ref(),
+        _ => expr,
+    };
+    let ExprKind::ColumnRef(column_ref) = &inner.kind else {
+        return Ok(None);
+    };
+    if column_ref.parts.len() != 1 {
+        return Ok(None);
+    }
+    match resolve_column_ref(ctx, column_ref) {
+        Ok(_) => Ok(None),
+        Err(PlannerError::UndefinedColumn { .. }) => Ok(resolve_whole_row(ctx, column_ref)
+            .map(|(level, rte)| (level, rte.clone()))),
+        Err(error) => Err(error),
+    }
+}
+
 /// Attribute number PostgreSQL gives the `tableoid` system column.
 const TABLEOID_ATTNUM: i16 = -7;
 
@@ -2585,7 +2668,17 @@ fn analyze_expr(
             }
             let var = match resolve_returning_column(ctx, column_ref)? {
                 Some(var) => var,
-                None => resolve_column_ref(ctx, column_ref)?,
+                None => match resolve_column_ref(ctx, column_ref) {
+                    Ok(var) => var,
+                    Err(error) => {
+                        if matches!(error, PlannerError::UndefinedColumn { .. })
+                            && let Some((level, rte)) = resolve_whole_row(ctx, column_ref)
+                        {
+                            return Ok(whole_row_expr(rte, level));
+                        }
+                        return Err(error);
+                    }
+                },
             };
             // `tableoid` of a plain relation is a constant; a relation with
             // inheritance children exposes it as a real subquery column.
@@ -2691,10 +2784,25 @@ fn analyze_expr(
         ExprKind::IsNull {
             expr: inner,
             negated,
-        } => Ok(Expr::IsNull {
-            expr: Box::new(analyze_expr(inner, ctx, allow_aggregates)?),
-            negated: *negated,
-        }),
+        } => {
+            if let Some((level, rte)) = whole_row_of_sql_expr(ctx, inner)? {
+                // PostgreSQL treats a whole row as NULL only when all of its
+                // fields are NULL; a row value lets the executor apply that.
+                let fields = rte
+                    .columns
+                    .iter()
+                    .map(|column| Expr::Var(whole_row_var(&rte, column, level)))
+                    .collect();
+                return Ok(Expr::IsNull {
+                    expr: Box::new(Expr::Row(fields)),
+                    negated: *negated,
+                });
+            }
+            Ok(Expr::IsNull {
+                expr: Box::new(analyze_expr(inner, ctx, allow_aggregates)?),
+                negated: *negated,
+            })
+        }
         ExprKind::IsBool {
             expr: inner,
             value,
@@ -3125,6 +3233,17 @@ fn analyze_expr(
             })
         }
         ExprKind::FieldAccess { expr: inner, field } => {
+            // `(t).a` on a whole-row reference is just the field column of
+            // the range-table entry.
+            if let Some((level, rte)) = whole_row_of_sql_expr(ctx, inner)? {
+                let Some(column) = rte.column(&field.value) else {
+                    return Err(PlannerError::UndefinedColumn {
+                        name: field.value.clone(),
+                        position: position(field.span),
+                    });
+                };
+                return Ok(Expr::Var(whole_row_var(&rte, column, level)));
+            }
             let base = analyze_expr(inner, ctx, allow_aggregates)?;
             let composite = composite_type_of_expr(ctx, &base)
                 .or_else(|| match &inner.kind {
@@ -4043,6 +4162,37 @@ fn analyze_function(
             feature: format!("ORDER BY inside function \"{name}\""),
             position,
         });
+    }
+
+    // `row_to_json(t)`, `to_json(t)` and `to_jsonb(t)` on a whole-row
+    // reference build a JSON object from the relation's columns.
+    if matches!(name.as_str(), "row_to_json" | "to_json" | "to_jsonb")
+        && !call.star
+        && !call.distinct
+        && call.filter.is_none()
+        && call.args.len() == 1
+    {
+        let FunctionArg::Expr(arg) = &call.args[0];
+        if let Some((level, rte)) = whole_row_of_sql_expr(ctx, arg)? {
+            let mut args = Vec::with_capacity(rte.columns.len() * 2);
+            for column in &rte.columns {
+                args.push(Expr::Const(Const {
+                    value: ConstValue::String(column.name.clone()),
+                    const_type: OID_TEXT,
+                }));
+                args.push(Expr::Var(whole_row_var(&rte, column, level)));
+            }
+            let binary = name == "to_jsonb";
+            return Ok(Expr::Func {
+                name: if binary {
+                    "jsonb_build_object".to_owned()
+                } else {
+                    "json_build_object".to_owned()
+                },
+                args,
+                result_type: if binary { OID_JSONB } else { OID_JSON },
+            });
+        }
     }
 
     // Scalar functions.
@@ -5584,7 +5734,7 @@ fn analyze_target_list(
                 let analyzed = analyze_expr(expr, ctx, allow_aggregates)?;
                 let name = match &item.alias {
                     Some(alias) => alias.value.clone(),
-                    None => output_name(&analyzed),
+                    None => output_name_for(&analyzed, expr),
                 };
                 entries.push(TargetEntry {
                     resno: 0,
@@ -5826,6 +5976,47 @@ fn expand_star(
 
 fn output_name(expr: &Expr) -> String {
     expression_output_name(expr)
+}
+
+/// The default output column name, falling back to the SQL expression when
+/// analysis rewrote it to a form whose expression name is not the written
+/// name (a whole-row `t` becomes a composite, and `row_to_json(t)` becomes a
+/// JSON object constructor).
+fn output_name_for(analyzed: &Expr, raw: &SqlExpr) -> String {
+    let derived = output_name(analyzed);
+    let rewritten_json = matches!(
+        analyzed,
+        Expr::Func { name, .. }
+            if name == "json_build_object" || name == "jsonb_build_object"
+    ) && matches!(
+        &raw.kind,
+        ExprKind::Function(call)
+            if matches!(
+                function_basename(&call.name).as_str(),
+                "row_to_json" | "to_json" | "to_jsonb"
+            )
+    );
+    if derived == "?column?" || rewritten_json {
+        if let Some(name) = sql_expr_output_name(raw) {
+            return name;
+        }
+    }
+    derived
+}
+
+/// The name PostgreSQL derives from a written SQL expression.
+fn sql_expr_output_name(expr: &SqlExpr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::ColumnRef(column_ref) => {
+            column_ref.parts.last().map(|part| part.value.clone())
+        }
+        ExprKind::Function(call) => call.name.last().map(|part| part.value.clone()),
+        ExprKind::Cast { expr, .. } | ExprKind::Collate { expr, .. } => {
+            sql_expr_output_name(expr)
+        }
+        ExprKind::Nested(inner) => sql_expr_output_name(inner),
+        _ => None,
+    }
 }
 
 fn analyze_group_by(
