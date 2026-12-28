@@ -907,8 +907,8 @@ impl ExecNode for NestedLoopNode {
 
 /// Collects the outer parameters a correlated subquery scan needs.
 fn collect_lateral_params(plan: &Plan, out: &mut Vec<Var>) {
-    if let Plan::SubqueryScan(node) = plan {
-        if node.correlated {
+    match plan {
+        Plan::SubqueryScan(node) if node.correlated => {
             for param in &node.params {
                 if !out.contains(param) {
                     out.push(param.clone());
@@ -916,6 +916,15 @@ fn collect_lateral_params(plan: &Plan, out: &mut Vec<Var>) {
             }
             return;
         }
+        Plan::FunctionScan(node) => {
+            for param in &node.params {
+                if !out.contains(param) {
+                    out.push(param.clone());
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     for child in plan.children() {
         collect_lateral_params(child, out);

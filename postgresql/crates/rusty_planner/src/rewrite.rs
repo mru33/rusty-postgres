@@ -73,6 +73,7 @@ mod tests {
             }],
             subquery: None,
             cte: None,
+            function: None,
         }
     }
 

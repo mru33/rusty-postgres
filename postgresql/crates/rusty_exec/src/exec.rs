@@ -862,6 +862,7 @@ impl Compiler<'_> {
             Plan::Grouping(node) => operators::grouping::compile(self, node),
             Plan::Result(node) => operators::result::compile(self, node),
             Plan::Values(node) => operators::values::compile(self, node),
+            Plan::FunctionScan(node) => operators::function_scan::compile(self, node),
             Plan::WindowAgg(node) => operators::misc::compile_window_agg(self, node),
             Plan::CreateTable(node) => operators::misc::compile_create_table(self, node),
             Plan::Insert(node) => operators::dml::compile_insert(self, node),
@@ -1118,6 +1119,7 @@ impl Compiler<'_> {
             Plan::Grouping(node) => Ok(Layout::from_grouping(node)),
             Plan::Result(_) => Ok(Layout::empty()),
             Plan::Values(node) => Ok(Layout::from_columns(&node.schema)),
+            Plan::FunctionScan(node) => Ok(Layout::from_scan(node.rte_index, &node.schema)),
             Plan::WindowAgg(node) => {
                 let input = self.layout_of(&node.input)?;
                 Ok(Layout::from_window_agg(&input, node))

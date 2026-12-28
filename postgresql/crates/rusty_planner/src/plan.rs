@@ -531,6 +531,37 @@ pub struct ValuesPlan {
     pub stats: NodeStats,
 }
 
+/// One set-returning function call evaluated by a [`FunctionScanPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionCallPlan {
+    /// Function name.
+    pub name: String,
+    /// Argument expressions, already analyzed (outer references keep their
+    /// `varlevelsup`).
+    pub args: Vec<Expr>,
+}
+
+/// A scan of set-returning functions in `FROM`, evaluated when the node runs.
+///
+/// The node is re-executed per outer row when it is correlated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionScanPlan {
+    /// 1-based range-table index.
+    pub rte_index: usize,
+    /// Effective alias shown by `EXPLAIN`.
+    pub alias: String,
+    /// Function calls, in `ROWS FROM` order.
+    pub functions: Vec<FunctionCallPlan>,
+    /// Whether `WITH ORDINALITY` was written.
+    pub with_ordinality: bool,
+    /// Outer variables the scan needs, when correlated.
+    pub params: Vec<crate::query::Var>,
+    /// Output schema.
+    pub schema: Vec<PlanColumn>,
+    /// Cost and cardinality.
+    pub stats: NodeStats,
+}
+
 /// One window function computed by a [`WindowAggPlan`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowFuncPlan {
@@ -815,6 +846,8 @@ pub enum Plan {
     Result(ResultPlan),
     /// Values scan.
     Values(ValuesPlan),
+    /// Set-returning function scan.
+    FunctionScan(FunctionScanPlan),
     /// Window aggregation.
     WindowAgg(WindowAggPlan),
     /// Create table.
@@ -876,6 +909,7 @@ impl Plan {
             Self::RecursiveUnion(node) => &node.schema,
             Self::Result(node) => &node.schema,
             Self::Values(node) => &node.schema,
+            Self::FunctionScan(node) => &node.schema,
             Self::WindowAgg(node) => &node.schema,
             Self::CreateTable(node) => &node.columns,
             Self::CreateSchema(_)
@@ -953,6 +987,7 @@ impl Plan {
             Self::RecursiveUnion(node) => node.stats,
             Self::Result(node) => node.stats,
             Self::Values(node) => node.stats,
+            Self::FunctionScan(node) => node.stats,
             Self::WindowAgg(node) => node.stats,
             Self::CreateTable(node) => node.stats,
             Self::CreateSchema(node) => node.stats,
@@ -1000,6 +1035,7 @@ impl Plan {
             Self::RecursiveUnion(_) => "Recursive Union",
             Self::Result(_) => "Result",
             Self::Values(_) => "Values Scan",
+            Self::FunctionScan(_) => "Function Scan",
             Self::WindowAgg(_) => "WindowAgg",
             Self::CreateTable(_) => "Create Table",
             Self::CreateSchema(_) => "Create Schema",
@@ -1026,7 +1062,8 @@ impl Plan {
             | Self::IndexOnlyScan(_)
             | Self::BitmapIndexScan(_)
             | Self::Result(_)
-            | Self::Values(_) => Vec::new(),
+            | Self::Values(_)
+            | Self::FunctionScan(_) => Vec::new(),
             Self::WindowAgg(node) => vec![&node.input],
             Self::CreateTable(_)
             | Self::CreateSchema(_)

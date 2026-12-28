@@ -25,16 +25,17 @@ use crate::cost::{Cost, CostModel, RelationStats, estimate_groups, join_selectiv
 use crate::error::PlannerError;
 use crate::index::{IndexDescriptor, IndexRegistry, PathKey};
 use crate::plan::{
-    AppendPlan, BitmapHeapScan, BitmapIndexScan, CteScanPlan, DeletePlan, Filter, Gather,
-    GroupingPlan, HashAggregate, HashJoin, IndexOnlyScan, IndexScan, InitPlan, InsertPlan, Limit,
-    MergeJoin, MergePlan, NestedLoopJoin, NodeStats, Plan, PlanColumn, Project, RecursiveUnionPlan,
-    ResultPlan, SeqScan, SetOpPlan, SetOpStrategy, Sort, SubPlan, SubqueryScan, Unique, UpdatePlan,
-    ValuesPlan, WindowAggPlan, WindowFuncPlan, WorkTableScanPlan, concat_schema, schema_width,
+    AppendPlan, BitmapHeapScan, BitmapIndexScan, CteScanPlan, DeletePlan, Filter, FunctionCallPlan,
+    FunctionScanPlan, Gather, GroupingPlan, HashAggregate, HashJoin, IndexOnlyScan, IndexScan,
+    InitPlan, InsertPlan, Limit, MergeJoin, MergePlan, NestedLoopJoin, NodeStats, Plan, PlanColumn,
+    Project, RecursiveUnionPlan, ResultPlan, SeqScan, SetOpPlan, SetOpStrategy, Sort, SubPlan,
+    SubqueryScan, Unique, UpdatePlan, ValuesPlan, WindowAggPlan, WindowFuncPlan, WorkTableScanPlan,
+    concat_schema, schema_width,
 };
 use crate::query::{
-    AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, InsertQuery,
-    InsertSource, JoinTree, JoinType, MergeQuery, OpKind, Query, RangeTblEntry, SelectQuery,
-    SortGroupClause, TargetEntry, UpdateQuery, Var, WindowFrame, WindowFrameExclusion,
+    AnyAllQuantifier, Assignment, BoolOp, Const, ConstValue, DeleteQuery, Expr, FromFunction,
+    InsertQuery, InsertSource, JoinTree, JoinType, MergeQuery, OpKind, Query, RangeTblEntry,
+    SelectQuery, SortGroupClause, TargetEntry, UpdateQuery, Var, WindowFrame, WindowFrameExclusion,
     WindowFrameMode, WindowFuncExpr,
 };
 
@@ -372,6 +373,10 @@ impl<'a> Planner<'a> {
         if rte.cte.is_some() {
             return self.cte_scan(rte, filters);
         }
+        if let Some(function) = &rte.function {
+            let scan = self.function_scan(rte, function);
+            return Ok(apply_filters(scan, filters, &self.model));
+        }
         if rte.subquery.is_some() {
             return self.subquery_scan(rte, filters);
         }
@@ -655,6 +660,36 @@ impl<'a> Planner<'a> {
             return Ok(apply_filters(scan, filters, &self.model));
         }
         self.subquery_scan(rte, filters)
+    }
+
+    /// Plans a range-table entry that scans set-returning functions in `FROM`.
+    fn function_scan(&self, rte: &RangeTblEntry, function: &FromFunction) -> Plan {
+        let schema: Vec<PlanColumn> = rte
+            .columns
+            .iter()
+            .map(|column| PlanColumn::new(&column.name, column.type_oid))
+            .collect();
+        let width = schema_width(&schema).max(1);
+        let params = from_function_params(function);
+        let functions: Vec<FunctionCallPlan> = function
+            .functions
+            .iter()
+            .map(|call| FunctionCallPlan {
+                name: call.name.clone(),
+                args: call.args.clone(),
+            })
+            .collect();
+        let rows = 100.0;
+        let cost = Cost::new(0.0, rows * self.model.cpu_tuple_cost);
+        Plan::FunctionScan(FunctionScanPlan {
+            rte_index: rte.rte_index,
+            alias: rte.alias.clone(),
+            functions,
+            with_ordinality: function.with_ordinality,
+            params,
+            schema,
+            stats: NodeStats::new(cost, rows, width),
+        })
     }
 
     /// Plans a range-table entry that is a subquery in `FROM`.
@@ -2546,6 +2581,9 @@ fn collect_plan_rtes(plan: &Plan, out: &mut BTreeSet<usize>) {
         Plan::Update(node) => collect_plan_rtes(&node.input, out),
         Plan::Delete(node) => collect_plan_rtes(&node.input, out),
         Plan::Merge(node) => collect_plan_rtes(&node.input, out),
+        Plan::FunctionScan(node) => {
+            out.insert(node.rte_index);
+        }
         Plan::Result(_) | Plan::Values(_) => {}
     }
 }
@@ -2642,9 +2680,28 @@ fn frame_cost_factor(frame: &WindowFrame) -> f64 {
 /// enclosing query level (a correlated `LATERAL` subquery or a correlated
 /// `FROM` subquery in a subplan).
 fn rte_is_correlated(rte: &RangeTblEntry) -> bool {
-    rte.subquery
-        .as_deref()
-        .is_some_and(|subquery| subquery_correlation(subquery).0)
+    rte.function.is_some()
+        || rte
+            .subquery
+            .as_deref()
+            .is_some_and(|subquery| subquery_correlation(subquery).0)
+}
+
+/// Returns the level-1 outer variables referenced by a `FROM` function scan.
+fn from_function_params(function: &FromFunction) -> Vec<Var> {
+    let mut vars = Vec::new();
+    for call in &function.functions {
+        for arg in &call.args {
+            arg.collect_vars(&mut vars);
+        }
+    }
+    let mut params: Vec<Var> = vars
+        .into_iter()
+        .filter(|var| var.varlevelsup == 1)
+        .collect();
+    params.sort_by_key(|var| (var.varno, var.varattno));
+    params.dedup_by_key(|var| (var.varno, var.varattno));
+    params
 }
 
 /// Returns `true` when a plan contains a correlated subquery scan.

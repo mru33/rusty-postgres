@@ -33,6 +33,27 @@ pub struct RangeTblEntry {
     pub subquery: Option<Box<SelectQuery>>,
     /// When this entry scans a common table expression, its metadata.
     pub cte: Option<CteRef>,
+    /// When this entry scans set-returning functions in `FROM`, the calls.
+    pub function: Option<FromFunction>,
+}
+
+/// One analyzed set-returning function call in a `FROM` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromFunctionCall {
+    /// Function name (the unqualified basename).
+    pub name: String,
+    /// Analyzed argument expressions.
+    pub args: Vec<Expr>,
+}
+
+/// A `FROM` item that scans one or more set-returning function calls at
+/// execution time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromFunction {
+    /// The function calls, in `ROWS FROM` order.
+    pub functions: Vec<FromFunctionCall>,
+    /// Whether `WITH ORDINALITY` was written.
+    pub with_ordinality: bool,
 }
 
 /// A reference from a range-table entry to a common table expression.
@@ -469,6 +490,8 @@ pub enum Expr {
     },
     /// A scalar subquery `(SELECT ...)`.
     ScalarSubquery(Box<SelectQuery>),
+    /// An `ARRAY(SELECT ...)` constructor.
+    ArraySubquery(Box<SelectQuery>),
     /// `EXISTS (SELECT ...)`.
     Exists(Box<SelectQuery>),
     /// `expr [NOT] IN (SELECT ...)`.
@@ -577,6 +600,13 @@ impl Expr {
                 .target_list
                 .first()
                 .map_or(crate::types::OID_UNKNOWN, TargetEntry::type_oid),
+            Self::ArraySubquery(query) => {
+                let element = query
+                    .target_list
+                    .first()
+                    .map_or(crate::types::OID_UNKNOWN, TargetEntry::type_oid);
+                rusty_types::typeio::array_type_oid(element).unwrap_or(element)
+            }
             Self::Exists(_)
             | Self::InSubquery { .. }
             | Self::AnyAllSubquery { .. }
@@ -649,7 +679,7 @@ impl Expr {
             Self::AnyAllArray { left, array, .. } => {
                 left.contains_aggregate() || array.contains_aggregate()
             }
-            Self::ScalarSubquery(_) | Self::Exists(_) => false,
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => false,
             Self::WindowFunc(window) => window
                 .expressions()
                 .iter()
@@ -786,7 +816,7 @@ impl Expr {
                 left.collect_vars(out);
                 array.collect_vars(out);
             }
-            Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => {}
             Self::WindowFunc(window) => {
                 for expr in window.expressions() {
                     expr.collect_vars(out);
@@ -911,7 +941,7 @@ impl Expr {
                 left.collect_non_aggregate_vars(out);
                 array.collect_non_aggregate_vars(out);
             }
-            Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => {}
             Self::WindowFunc(window) => {
                 for expr in window.expressions() {
                     expr.collect_non_aggregate_vars(out);
@@ -948,6 +978,7 @@ impl Expr {
     pub fn collect_subqueries<'a>(&'a self, out: &mut Vec<(&'a SelectQuery, SubPlanKind)>) {
         match self {
             Self::ScalarSubquery(query) => out.push((query, SubPlanKind::Scalar)),
+            Self::ArraySubquery(query) => out.push((query, SubPlanKind::Array)),
             Self::Exists(query) => out.push((query, SubPlanKind::Exists)),
             Self::InSubquery { expr, subquery, .. } => {
                 expr.collect_subqueries(out);
@@ -1225,7 +1256,7 @@ impl Expr {
                 left.collect_aggregates(out);
                 array.collect_aggregates(out);
             }
-            Self::ScalarSubquery(_) | Self::Exists(_) => {}
+            Self::ScalarSubquery(_) | Self::ArraySubquery(_) | Self::Exists(_) => {}
             Self::WindowFunc(window) => {
                 for expr in window.expressions() {
                     expr.collect_aggregates(out);
@@ -1387,6 +1418,7 @@ impl Expr {
             }
             Self::WindowFunc(_)
             | Self::ScalarSubquery(_)
+            | Self::ArraySubquery(_)
             | Self::Exists(_)
             | Self::Var(_)
             | Self::Const(_)
@@ -1876,6 +1908,8 @@ impl SetOperationKind {
 pub enum SubPlanKind {
     /// A scalar subquery.
     Scalar,
+    /// An `ARRAY(SELECT ...)` subquery.
+    Array,
     /// `EXISTS (...)`.
     Exists,
     /// `x IN (SELECT ...)`.

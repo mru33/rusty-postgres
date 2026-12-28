@@ -169,6 +169,7 @@ fn node_label(plan: &Plan) -> String {
         Plan::RecursiveUnion(_) => "Recursive Union".to_owned(),
         Plan::Result(_) => "Result".to_owned(),
         Plan::Values(_) => "Values Scan on \"*VALUES*\"".to_owned(),
+        Plan::FunctionScan(node) => format!("Function Scan on {}", node.alias),
         Plan::WindowAgg(_) => "WindowAgg".to_owned(),
         Plan::CreateTable(node) => format!("Create Table on {}", node.relation_name),
         Plan::CreateSchema(node) => format!("Create Schema {}", node.name),
@@ -254,7 +255,7 @@ fn node_details(plan: &Plan) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         )],
-        Plan::Limit(_) | Plan::Values(_) => Vec::new(),
+        Plan::Limit(_) | Plan::Values(_) | Plan::FunctionScan(_) => Vec::new(),
         Plan::WindowAgg(node) => {
             let mut details = Vec::new();
             if !node.partition_by.is_empty() {
@@ -796,6 +797,7 @@ pub fn render_expr(expr: &Expr) -> String {
                 .join(", ")
         ),
         Expr::ScalarSubquery(_) => "(SubPlan)".to_owned(),
+        Expr::ArraySubquery(_) => "ARRAY(SubPlan)".to_owned(),
         Expr::Exists(_) => "(SubPlan)".to_owned(),
         Expr::InSubquery { expr, negated, .. } => format!(
             "({} {} (SubPlan))",
