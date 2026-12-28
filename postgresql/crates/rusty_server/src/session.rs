@@ -1215,6 +1215,7 @@ impl Session {
             .engine
             .clone()
             .ok_or_else(|| DbError::feature_not_supported("COPY without a data directory"))?;
+        self.txn.user = self.state.effective_user();
         match (&copy.direction, &copy.target) {
             (CopyDirection::From, CopyTarget::Stdin) => {
                 if let Some(data) = &copy.data {

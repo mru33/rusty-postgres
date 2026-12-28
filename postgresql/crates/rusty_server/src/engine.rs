@@ -38,7 +38,7 @@ use std::thread;
 
 use rusty_catalog::{
     Acl, Attribute, BOOTSTRAP_SUPERUSER, Catalog, CatalogError, CatalogStore, DatabaseEntry,
-    ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind, IndexEntry, Namespace, Oid, PG_ATTRDEF_RELATION,
+    ENCODING_UTF8, ForeignKeyAction, FunctionEntry, FunctionKind, IndexEntry, Namespace, ObjectAddress, Oid, PG_ATTRDEF_RELATION,
     PG_ATTRIBUTE_RELATION, PG_AUTHID_RELATION, PG_CLASS_RELATION, PG_DATABASE_RELATION,
     PG_DESCRIPTION_RELATION, PG_ENUM_RELATION, PG_INDEX_RELATION, PG_INHERITS_RELATION,
     PG_LANGUAGE_RELATION, PG_NAMESPACE_RELATION, PG_PARTITIONED_TABLE_RELATION, PG_POLICY_RELATION,
@@ -3243,6 +3243,12 @@ impl EngineInner {
             }
             return (context, Err(error));
         }
+        if let Err(error) = self.check_table_privileges(&statement, &context.user) {
+            if !context.explicit {
+                context.clear();
+            }
+            return (context, Err(error));
+        }
         let write = is_write(&statement);
         let (implicit, command_id, snapshot) = match self.begin_statement(&mut context, write) {
             Ok(prepared) => prepared,
@@ -3398,6 +3404,48 @@ impl EngineInner {
             }
             for relation in &writes {
                 ssi.write_relation(xid, relation.value())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the table privileges `statement` needs for `user`.
+    fn check_table_privileges(
+        &self,
+        statement: &Statement,
+        user: &str,
+    ) -> Result<(), DbError> {
+        let Ok(role) = self.catalog.role(user) else {
+            return Ok(());
+        };
+        let role_oid = role.oid;
+        if self.catalog.is_superuser(role_oid) {
+            return Ok(());
+        }
+        let mut checks = Vec::new();
+        collect_statement_privileges(statement, &mut checks);
+        for (name, privilege) in checks {
+            let Ok(relation) = self.resolve_relation(&name) else {
+                continue;
+            };
+            if relation.is_system() || is_virtual_relation(relation.oid) {
+                continue;
+            }
+            let relation_oid = relation.oid;
+            let relation_name = relation.name.clone();
+            let allowed = self
+                .catalog
+                .has_privilege(
+                    role_oid,
+                    ObjectAddress::new(PG_CLASS_RELATION, relation_oid),
+                    privilege,
+                )
+                .unwrap_or(false);
+            if !allowed {
+                return Err(DbError::new(
+                    "42501",
+                    format!("permission denied for table {relation_name}"),
+                ));
             }
         }
         Ok(())
@@ -14425,8 +14473,15 @@ impl EngineInner {
                     ));
                 }
             },
-            GrantTarget::Roles(_) => {
-                return Err(DbError::feature_not_supported("GRANT/REVOKE role membership"));
+            GrantTarget::Roles(roles) => {
+                return self.grant_revoke_roles(
+                    grant,
+                    roles,
+                    snapshot,
+                    xid,
+                    command_id,
+                    user,
+                );
             }
         };
 
@@ -14586,6 +14641,145 @@ impl EngineInner {
         } else {
             "GRANT"
         }))
+    }
+
+    /// Executes `GRANT`/`REVOKE` role membership.
+    fn grant_revoke_roles(
+        &mut self,
+        grant: &GrantStmt,
+        roles: &[RoleSpec],
+        snapshot: &Snapshot,
+        xid: TransactionId,
+        command_id: CommandId,
+        user: &str,
+    ) -> Result<QueryResult, DbError> {
+        if roles
+            .iter()
+            .chain(grant.grantees.iter())
+            .any(|spec| matches!(spec, RoleSpec::Public))
+        {
+            return Err(DbError::feature_not_supported(
+                "GRANT/REVOKE role membership",
+            ));
+        }
+        let grantor = self
+            .catalog
+            .role(user)
+            .map(|role| role.oid)
+            .unwrap_or(BOOTSTRAP_SUPERUSER);
+        let mut target_roles = Vec::new();
+        for spec in roles {
+            let oid = self.resolve_role_spec(spec, user, grantor)?;
+            if !target_roles.contains(&oid) {
+                target_roles.push(oid);
+            }
+        }
+        let mut members = Vec::new();
+        for spec in &grant.grantees {
+            let oid = self.resolve_role_spec(spec, user, grantor)?;
+            if !members.contains(&oid) {
+                members.push(oid);
+            }
+        }
+        if target_roles.is_empty() || members.is_empty() {
+            return Err(DbError::new(
+                sqlstate::SYNTAX_ERROR,
+                "GRANT/REVOKE requires a role and grantee",
+            ));
+        }
+        for role in &target_roles {
+            for member in &members {
+                if grant.revoke {
+                    let removed = self
+                        .catalog
+                        .revoke_role(*role, *member)
+                        .map_err(catalog_error)?;
+                    if let Some(entry) = removed {
+                        self.delete_system_row_by_oid(
+                            rusty_catalog::PG_AUTH_MEMBERS_RELATION,
+                            entry.oid.value(),
+                            snapshot,
+                            xid,
+                            command_id,
+                        )?;
+                        self.ddl.auth_members.remove(&entry.oid.value());
+                    }
+                } else {
+                    let existing = self.catalog.auth_member(*role, *member).copied();
+                    let entry = self
+                        .catalog
+                        .grant_role(*role, *member)
+                        .map_err(catalog_error)?;
+                    if let Some(entry) = entry {
+                        if existing.is_some() {
+                            self.delete_system_row_by_oid(
+                                rusty_catalog::PG_AUTH_MEMBERS_RELATION,
+                                entry.oid.value(),
+                                snapshot,
+                                xid,
+                                command_id,
+                            )?;
+                        }
+                        self.insert_system_row(
+                            rusty_catalog::PG_AUTH_MEMBERS_RELATION,
+                            &[
+                                ("oid", Datum::Oid(entry.oid.value())),
+                                ("roleid", Datum::Oid(entry.role.value())),
+                                ("member", Datum::Oid(entry.member.value())),
+                                ("grantor", Datum::Oid(entry.grantor.value())),
+                                ("admin_option", Datum::Bool(entry.admin_option)),
+                                ("inherit_option", Datum::Bool(entry.inherit_option)),
+                                ("set_option", Datum::Bool(entry.set_option)),
+                            ],
+                            xid,
+                            command_id,
+                        )?;
+                        self.ddl.auth_members.insert(entry.oid.value(), entry);
+                    }
+                }
+            }
+        }
+        self.persist_ddl()?;
+        Ok(QueryResult::command(if grant.revoke {
+            "REVOKE"
+        } else {
+            "GRANT"
+        }))
+    }
+
+    fn resolve_role_spec(
+        &self,
+        spec: &RoleSpec,
+        user: &str,
+        fallback: Oid,
+    ) -> Result<Oid, DbError> {
+        match spec {
+            RoleSpec::Public => {
+                Err(DbError::feature_not_supported(
+                    "GRANT/REVOKE role membership",
+                ))
+            }
+            RoleSpec::CurrentUser | RoleSpec::SessionUser => {
+                Ok(self.catalog.role(user).map(|role| role.oid).unwrap_or(fallback))
+            }
+            RoleSpec::Name(name) => {
+                if name.value.is_empty() {
+                    return Err(DbError::new(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "role \"\" does not exist",
+                    ));
+                }
+                self.catalog
+                    .role(&name.value)
+                    .map(|role| role.oid)
+                    .map_err(|_| {
+                        DbError::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            format!("role \"{}\" does not exist", name.value),
+                        )
+                    })
+            }
+        }
     }
 
     fn apply_acl(
@@ -18468,6 +18662,14 @@ impl EngineInner {
         statement: &CopyStmt,
         data: &[u8],
     ) -> (TxnContext, Result<u64, DbError>) {
+        if let Err(error) =
+            self.check_table_privileges(&Statement::Copy(statement.clone()), &context.user)
+        {
+            if !context.explicit {
+                context.clear();
+            }
+            return (context, Err(error));
+        }
         let (implicit, command_id, _) = match self.begin_statement(&mut context, true) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -18488,6 +18690,14 @@ impl EngineInner {
         mut context: TxnContext,
         statement: &CopyStmt,
     ) -> (TxnContext, Result<(Vec<u8>, u64), DbError>) {
+        if let Err(error) =
+            self.check_table_privileges(&Statement::Copy(statement.clone()), &context.user)
+        {
+            if !context.explicit {
+                context.clear();
+            }
+            return (context, Err(error));
+        }
         let (implicit, _, snapshot) = match self.begin_statement(&mut context, false) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -21995,6 +22205,166 @@ fn collect_expr_relations(expr: &Expr, out: &mut Vec<ObjectName>) {
     }
 }
 
+/// Collects the table privileges one statement needs.
+fn collect_statement_privileges(
+    statement: &Statement,
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    match statement {
+        Statement::Select(select) => collect_select_privileges(select, out),
+        Statement::Insert(insert) => {
+            out.push((insert.table.clone(), CatalogPrivilege::Insert));
+            collect_with_privileges(&insert.with, out);
+            if let InsertSource::Select(select) = &insert.source {
+                collect_select_privileges(select, out);
+            }
+            if let Some(conflict) = &insert.on_conflict {
+                if let Some(expr) = &conflict.target_where {
+                    collect_expr_privileges(expr, out);
+                }
+                if let rusty_sql::ast::ConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } = &conflict.action
+                {
+                    for assignment in assignments {
+                        collect_expr_privileges(&assignment.value, out);
+                    }
+                    if let Some(expr) = where_clause {
+                        collect_expr_privileges(expr, out);
+                    }
+                }
+            }
+            collect_returning_privileges(&insert.returning, out);
+        }
+        Statement::Update(update) => {
+            out.push((update.table.clone(), CatalogPrivilege::Update));
+            if update.selection.is_some()
+                || !update.from.is_empty()
+                || !update.returning.is_empty()
+            {
+                out.push((update.table.clone(), CatalogPrivilege::Select));
+            }
+            collect_with_privileges(&update.with, out);
+            collect_from_privileges(&update.from, out);
+            for assignment in &update.assignments {
+                collect_expr_privileges(&assignment.value, out);
+                for subscript in &assignment.subscripts {
+                    if let Some(expr) = &subscript.lower {
+                        collect_expr_privileges(expr, out);
+                    }
+                    if let Some(expr) = &subscript.upper {
+                        collect_expr_privileges(expr, out);
+                    }
+                }
+            }
+            if let Some(expr) = &update.selection {
+                collect_expr_privileges(expr, out);
+            }
+            collect_returning_privileges(&update.returning, out);
+        }
+        Statement::Delete(delete) => {
+            out.push((delete.table.clone(), CatalogPrivilege::Delete));
+            if !delete.returning.is_empty() {
+                out.push((delete.table.clone(), CatalogPrivilege::Select));
+            }
+            collect_with_privileges(&delete.with, out);
+            collect_from_privileges(&delete.using, out);
+            if let Some(expr) = &delete.selection {
+                collect_expr_privileges(expr, out);
+            }
+            collect_returning_privileges(&delete.returning, out);
+        }
+        Statement::Truncate(truncate) => {
+            for table in &truncate.tables {
+                out.push((table.clone(), CatalogPrivilege::Truncate));
+            }
+        }
+        Statement::Copy(copy) => {
+            match copy.direction {
+                rusty_sql::ast::CopyDirection::From => {
+                    if let Some(table) = &copy.table {
+                        out.push((table.clone(), CatalogPrivilege::Insert));
+                    }
+                }
+                rusty_sql::ast::CopyDirection::To => {
+                    if let Some(table) = &copy.table {
+                        out.push((table.clone(), CatalogPrivilege::Select));
+                    }
+                    if let Some(query) = &copy.query {
+                        collect_select_privileges(query, out);
+                    }
+                }
+            }
+            if let Some(statement) = &copy.statement {
+                collect_statement_privileges(statement, out);
+            }
+            if let Some(expr) = &copy.where_clause {
+                collect_expr_privileges(expr, out);
+            }
+        }
+        Statement::Explain(explain) => {
+            collect_statement_privileges(&explain.statement, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_select_privileges(
+    select: &SelectStmt,
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    let mut names = Vec::new();
+    collect_select_relations(select, &mut names);
+    for name in names {
+        out.push((name, CatalogPrivilege::Select));
+    }
+}
+
+fn collect_with_privileges(
+    with: &Option<rusty_sql::ast::WithClause>,
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    if let Some(with) = with {
+        for cte in &with.ctes {
+            collect_statement_privileges(&cte.query, out);
+        }
+    }
+}
+
+fn collect_from_privileges(
+    items: &[FromItem],
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    let mut names = Vec::new();
+    collect_from_items(items, &mut names);
+    for name in names {
+        out.push((name, CatalogPrivilege::Select));
+    }
+}
+
+fn collect_expr_privileges(
+    expr: &Expr,
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    let mut names = Vec::new();
+    collect_expr_relations(expr, &mut names);
+    for name in names {
+        out.push((name, CatalogPrivilege::Select));
+    }
+}
+
+fn collect_returning_privileges(
+    returning: &[rusty_sql::ast::SelectItem],
+    out: &mut Vec<(ObjectName, CatalogPrivilege)>,
+) {
+    for item in returning {
+        if let rusty_sql::ast::SelectItemKind::Expr(expr) = &item.kind {
+            collect_expr_privileges(expr, out);
+        }
+    }
+}
+
 fn undefined_relation(name: &str) -> DbError {
     DbError::new("42P01", format!("relation \"{name}\" does not exist"))
 }
@@ -22496,6 +22866,13 @@ fn apply_ddl_metadata_to_catalog(catalog: &mut Catalog, ddl: &DdlState) -> Resul
         catalog
             .replace_role(meta.entry.clone())
             .map_err(catalog_error)?;
+    }
+    for membership in ddl.auth_members.values() {
+        if catalog.auth_member(membership.role, membership.member).is_none() {
+            catalog
+                .add_auth_member(*membership)
+                .map_err(catalog_error)?;
+        }
     }
     for (oid, statistics) in &ddl.relation_statistics {
         catalog.set_relation_statistics(Oid::new(*oid), statistics.clone());
