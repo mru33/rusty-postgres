@@ -223,6 +223,17 @@ enum UndoEntry {
     Delete { oid: u32, tid: u64 },
 }
 
+impl UndoEntry {
+    /// The relation OID the entry belongs to.
+    fn relation_oid(&self) -> u32 {
+        match self {
+            Self::Insert { oid, .. }
+            | Self::Update { oid, .. }
+            | Self::Delete { oid, .. } => *oid,
+        }
+    }
+}
+
 /// Row-level undo history keyed by `(xid, command_id)`.
 #[derive(Debug, Default)]
 struct UndoLog {
@@ -239,8 +250,15 @@ impl UndoLog {
     }
 
     /// Removes and returns, in reverse chronological order, every entry of
-    /// `xid` from commands newer than `command_id`.
-    fn take_after(&mut self, xid: u32, command_id: u32) -> Vec<UndoEntry> {
+    /// `xid` from commands newer than `command_id`, skipping entries whose
+    /// relation storage was restored by a DDL backup taken at or before the
+    /// entry's command.
+    fn take_after_with_ddl(
+        &mut self,
+        xid: u32,
+        command_id: u32,
+        table_restore_commands: &BTreeMap<u32, u32>,
+    ) -> Vec<UndoEntry> {
         let keys: Vec<(u32, u32)> = self
             .entries
             .keys()
@@ -250,10 +268,19 @@ impl UndoLog {
             .copied()
             .collect();
         let mut entries = Vec::new();
-        for key in keys.into_iter().rev() {
-            if let Some(mut command_entries) = self.entries.remove(&key) {
-                command_entries.reverse();
-                entries.extend(command_entries);
+        for (entry_xid, entry_command) in keys.into_iter().rev() {
+            let Some(mut command_entries) = self.entries.remove(&(entry_xid, entry_command)) else {
+                continue;
+            };
+            command_entries.reverse();
+            for entry in command_entries {
+                if let Some(restore_command) =
+                    table_restore_commands.get(&entry.relation_oid())
+                    && entry_command >= *restore_command
+                {
+                    continue;
+                }
+                entries.push(entry);
             }
         }
         entries
@@ -272,6 +299,74 @@ struct PendingRelation {
     xid: u32,
     /// Command id of the creating statement.
     command_id: u32,
+}
+
+/// Catalog and engine DDL metadata captured so DDL can be rolled back.
+#[derive(Clone)]
+struct DdlMetaSnapshot {
+    catalog: Catalog,
+    ddl: DdlState,
+}
+
+/// One physical storage change recorded for DDL rollback.
+#[derive(Debug)]
+enum FileUndoAction {
+    /// The original path was moved to `backup`; undo moves it back.
+    Backup { path: PathBuf, backup: PathBuf },
+    /// The path was created at or after the snapshot; undo removes it.
+    Remove { path: PathBuf },
+}
+
+/// One journaled file operation belonging to a transaction command.
+#[derive(Debug)]
+struct FileUndo {
+    /// Command id that made the change.
+    command_id: u32,
+    /// Relation or index OID owning the storage, when known.
+    object_oid: Option<u32>,
+    /// Whether this action restores a table's own storage, which invalidates
+    /// row undo entries recorded after the backup.
+    table_storage: bool,
+    action: FileUndoAction,
+}
+
+/// Transactional DDL state of one explicit transaction.
+struct TxnDdlState {
+    /// State at the first write of the transaction.
+    base: DdlMetaSnapshot,
+    /// State at each savepoint, keyed by the savepoint command id.
+    savepoints: BTreeMap<u32, DdlMetaSnapshot>,
+    /// Physical file changes in chronological order.
+    file_undos: Vec<FileUndo>,
+    /// Counter used to name backup files.
+    next_backup_id: u64,
+}
+
+impl TxnDdlState {
+    fn new(base: DdlMetaSnapshot) -> Self {
+        Self {
+            base,
+            savepoints: BTreeMap::new(),
+            file_undos: Vec::new(),
+            next_backup_id: 0,
+        }
+    }
+
+    /// Command id of the newest savepoint, or zero without savepoints.
+    fn epoch(&self) -> u32 {
+        self.savepoints.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// Returns whether `path` was already journaled in the current epoch.
+    fn journaled_in_epoch(&self, path: &Path, epoch: u32) -> bool {
+        self.file_undos.iter().any(|undo| {
+            undo.command_id > epoch
+                && match &undo.action {
+                    FileUndoAction::Backup { path: existing, .. }
+                    | FileUndoAction::Remove { path: existing } => existing == path,
+                }
+        })
+    }
 }
 
 /// Per-session sequence state used by `currval` and `lastval`.
@@ -588,6 +683,11 @@ enum Request {
         command_id: u32,
         reply: SyncSender<(TxnContext, Result<(), DbError>)>,
     },
+    SnapshotSavepoint {
+        context: TxnContext,
+        command_id: u32,
+        reply: SyncSender<Result<(), DbError>>,
+    },
     Describe {
         statement: Statement,
         session: SessionContext,
@@ -692,6 +792,13 @@ pub(crate) struct EngineInner {
     /// with the creating transaction and command. They are hidden from other
     /// transactions until that transaction commits.
     pending_relations: BTreeMap<u32, PendingRelation>,
+    /// Catalog snapshots and physical storage backups for DDL executed inside
+    /// explicit transactions, keyed by transaction id.
+    ddl_transactions: BTreeMap<u32, TxnDdlState>,
+    /// Suppresses recording DDL undo while rolling changes back.
+    ddl_undo_suppressed: bool,
+    /// Command id of the statement currently executing.
+    current_command_id: u32,
     /// Row-level undo history for savepoint rollbacks.
     undo: Rc<RefCell<UndoLog>>,
     /// Whether the statement currently executing should record undo entries.
@@ -1082,6 +1189,9 @@ impl Engine {
             temp_on_commit: BTreeMap::new(),
             temp_create_xids: BTreeMap::new(),
             pending_relations: BTreeMap::new(),
+            ddl_transactions: BTreeMap::new(),
+            ddl_undo_suppressed: false,
+            current_command_id: 0,
             undo: Rc::new(RefCell::new(UndoLog::default())),
             track_undo: false,
             current_xid: TransactionId::INVALID,
@@ -1213,6 +1323,29 @@ impl Engine {
         let (updated, result) = reply_rx.recv().map_err(|_| engine_gone())?;
         *context = updated;
         result
+    }
+
+    /// Captures the DDL state at a savepoint so `ROLLBACK TO SAVEPOINT` can
+    /// restore catalog changes made after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] when the engine is no longer running.
+    pub(crate) fn snapshot_savepoint(
+        &self,
+        context: &TxnContext,
+        command_id: u32,
+    ) -> Result<(), DbError> {
+        if !context.open {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = sync_channel(0);
+        self.send(Request::SnapshotSavepoint {
+            context: context.clone(),
+            command_id,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv().map_err(|_| engine_gone())?
     }
 
     /// Returns the database then role parameter defaults for a new session.
@@ -1499,6 +1632,17 @@ fn engine_loop(requests: Receiver<Request>) {
                     None => (context, Err(engine_gone())),
                 };
                 let _ = reply.send(outcome);
+            }
+            Request::SnapshotSavepoint {
+                context,
+                command_id,
+                reply,
+            } => {
+                let result = match inner.as_mut() {
+                    Some(inner) => inner.snapshot_savepoint(&context, command_id),
+                    None => Err(engine_gone()),
+                };
+                let _ = reply.send(result);
             }
             Request::Describe {
                 statement,
@@ -3815,6 +3959,7 @@ impl EngineInner {
             self.invalidate_plan_cache();
         }
         self.current_xid = TransactionId::INVALID;
+        self.current_command_id = 0;
         (context, result)
     }
 
@@ -3832,7 +3977,9 @@ impl EngineInner {
         if write && context.xid.is_none() {
             context.xid = Some(self.assign_xid()?);
         }
+        self.begin_ddl_tracking(context, write);
         context.command_id = context.command_id.saturating_add(1);
+        self.current_command_id = context.command_id;
         let command_id = CommandId::from_u32(context.command_id);
         let snapshot = match (
             &context.snapshot,
@@ -4354,6 +4501,7 @@ impl EngineInner {
         self.undo.borrow_mut().clear_xid(entry.xid);
         self.temp_create_xids
             .retain(|_, created| *created != entry.xid);
+        self.finish_ddl_transaction(entry.xid);
         Ok(QueryResult::command("COMMIT PREPARED"))
     }
 
@@ -4389,9 +4537,372 @@ impl EngineInner {
         self.transactions
             .locks
             .release_owner(LockOwner::transaction(0, entry.xid));
-        self.rollback_pending_relations(entry.xid)?;
+        self.rollback_ddl_transaction(entry.xid)?;
         self.undo.borrow_mut().clear_xid(entry.xid);
         Ok(QueryResult::command("ROLLBACK PREPARED"))
+    }
+
+    /// Takes a snapshot of the catalog and engine DDL metadata.
+    fn take_ddl_meta_snapshot(&self) -> DdlMetaSnapshot {
+        DdlMetaSnapshot {
+            catalog: self.catalog.clone(),
+            ddl: self.ddl.clone(),
+        }
+    }
+
+    /// Starts journaling DDL for an explicit transaction on its first write.
+    fn begin_ddl_tracking(&mut self, context: &TxnContext, write: bool) {
+        if !context.explicit || !write {
+            return;
+        }
+        let Some(xid) = context.xid else {
+            return;
+        };
+        let raw = xid.as_u32();
+        if !self.ddl_transactions.contains_key(&raw) {
+            let snapshot = self.take_ddl_meta_snapshot();
+            self.ddl_transactions.insert(raw, TxnDdlState::new(snapshot));
+        }
+    }
+
+    /// Captures the DDL state at a savepoint.
+    fn snapshot_savepoint(
+        &mut self,
+        context: &TxnContext,
+        command_id: u32,
+    ) -> Result<(), DbError> {
+        if !context.explicit {
+            return Ok(());
+        }
+        let Some(xid) = context.xid else {
+            return Ok(());
+        };
+        let raw = xid.as_u32();
+        if !self.ddl_transactions.contains_key(&raw) {
+            let snapshot = self.take_ddl_meta_snapshot();
+            self.ddl_transactions.insert(raw, TxnDdlState::new(snapshot));
+        }
+        let snapshot = self.take_ddl_meta_snapshot();
+        if let Some(state) = self.ddl_transactions.get_mut(&raw) {
+            state.savepoints.insert(command_id, snapshot);
+        }
+        Ok(())
+    }
+
+    /// Returns the active DDL transaction id, if DDL changes should be
+    /// journaled for rollback.
+    fn ddl_undo_xid(&self) -> Option<u32> {
+        if self.ddl_undo_suppressed {
+            return None;
+        }
+        let xid = self.current_xid;
+        if xid == TransactionId::INVALID {
+            return None;
+        }
+        let raw = xid.as_u32();
+        self.ddl_transactions.contains_key(&raw).then_some(raw)
+    }
+
+    /// Allocates a path for one backup file of `xid`.
+    fn next_backup_path(&mut self, xid: u32) -> Result<PathBuf, DbError> {
+        let dir = self
+            .data_dir
+            .join("global")
+            .join("rollback")
+            .join(xid.to_string());
+        fs::create_dir_all(&dir).map_err(|error| io_error(&dir, &error))?;
+        let state = self.ddl_transactions.get_mut(&xid).ok_or_else(|| {
+            DbError::new(
+                sqlstate::INTERNAL_ERROR,
+                "missing DDL transaction state for backup",
+            )
+        })?;
+        state.next_backup_id += 1;
+        Ok(dir.join(state.next_backup_id.to_string()))
+    }
+
+    /// Journals a storage path before it is changed or deleted.
+    ///
+    /// With `copy` the original remains in place and is copied, which is used
+    /// for catalog heaps that keep being written in place. Otherwise the path
+    /// is renamed to the backup location.
+    fn journal_path(
+        &mut self,
+        path: &Path,
+        object_oid: Option<u32>,
+        table_storage: bool,
+        copy: bool,
+    ) -> Result<(), DbError> {
+        let Some(xid) = self.ddl_undo_xid() else {
+            return Ok(());
+        };
+        let command_id = self.current_command_id;
+        {
+            let state = self.ddl_transactions.get(&xid).ok_or_else(|| {
+                DbError::new(
+                    sqlstate::INTERNAL_ERROR,
+                    "missing DDL transaction state for backup",
+                )
+            })?;
+            if state.journaled_in_epoch(path, state.epoch()) {
+                return Ok(());
+            }
+        }
+        let action = if path.exists() {
+            let backup = self.next_backup_path(xid)?;
+            if copy {
+                copy_path(path, &backup)?;
+            } else {
+                fs::rename(path, &backup).map_err(|error| io_error(path, &error))?;
+            }
+            FileUndoAction::Backup {
+                path: path.to_path_buf(),
+                backup,
+            }
+        } else {
+            FileUndoAction::Remove {
+                path: path.to_path_buf(),
+            }
+        };
+        if let Some(state) = self.ddl_transactions.get_mut(&xid) {
+            state.file_undos.push(FileUndo {
+                command_id,
+                object_oid,
+                table_storage,
+                action,
+            });
+        }
+        Ok(())
+    }
+
+    /// Journals all storage paths of a table before it is rewritten, cleared
+    /// or dropped.
+    fn backup_relation_storage_files(&mut self, oid: u32) -> Result<(), DbError> {
+        if self.ddl_undo_xid().is_none() {
+            return Ok(());
+        }
+        let main = relation_path(&self.data_dir, oid);
+        self.journal_path(&main, Some(oid), true, false)?;
+        for suffix in [".fsm", ".vm", ".toast"] {
+            let fork = PathBuf::from(format!("{}{suffix}", main.display()));
+            self.journal_path(&fork, Some(oid), true, false)?;
+        }
+        let columnar = columnar_path(&self.data_dir, oid);
+        self.journal_path(&columnar, Some(oid), true, false)?;
+        let wal = relation_wal_path(&self.data_dir, oid);
+        self.journal_path(&wal, Some(oid), true, false)?;
+        Ok(())
+    }
+
+    /// Journals one index file before it is rewritten or dropped.
+    fn backup_index_file(&mut self, oid: u32) -> Result<(), DbError> {
+        if self.ddl_undo_xid().is_none() {
+            return Ok(());
+        }
+        let path = index_path(&self.data_dir, oid);
+        self.journal_path(&path, Some(oid), false, false)
+    }
+
+    /// Journals the storage of a catalog relation before it is modified in
+    /// place by a DDL statement.
+    fn backup_system_storage(&mut self, relation_oid: Oid) -> Result<(), DbError> {
+        if self.ddl_undo_xid().is_none() {
+            return Ok(());
+        }
+        let path = if let Some(TableStorage::Heap(table)) = self.relations.get(&relation_oid.value()) {
+            let _ = table.flush();
+            table.path().to_path_buf()
+        } else if self
+            .catalog
+            .relation_by_oid(relation_oid)
+            .is_ok_and(|relation| relation.is_system())
+        {
+            self.data_dir
+                .join("base")
+                .join("1")
+                .join(relation_oid.value().to_string())
+        } else {
+            relation_path(&self.data_dir, relation_oid.value())
+        };
+        self.journal_path(&path, Some(relation_oid.value()), false, true)?;
+        for suffix in [".fsm", ".vm", ".toast"] {
+            let fork = PathBuf::from(format!("{}{suffix}", path.display()));
+            self.journal_path(&fork, Some(relation_oid.value()), false, true)?;
+        }
+        Ok(())
+    }
+
+    /// Restores the catalog and DDL snapshot for `xid`, and applies journaled
+    /// file changes newer than `target` (all changes when `target` is `None`).
+    ///
+    /// Returns, per table OID, the earliest command id whose storage was
+    /// restored, so row undo entries after it can be skipped.
+    fn restore_ddl_snapshot(
+        &mut self,
+        xid: u32,
+        target: Option<u32>,
+    ) -> Result<BTreeMap<u32, u32>, DbError> {
+        let (snapshot, actions) = {
+            let Some(state) = self.ddl_transactions.get_mut(&xid) else {
+                return Ok(BTreeMap::new());
+            };
+            let snapshot = match target {
+                Some(command_id) => state
+                    .savepoints
+                    .get(&command_id)
+                    .cloned()
+                    .unwrap_or_else(|| state.base.clone()),
+                None => state.base.clone(),
+            };
+            let mut actions = Vec::new();
+            while let Some(last) = state.file_undos.last() {
+                let in_range = match target {
+                    Some(command_id) => last.command_id > command_id,
+                    None => true,
+                };
+                if !in_range {
+                    break;
+                }
+                if let Some(action) = state.file_undos.pop() {
+                    actions.push(action);
+                }
+            }
+            if let Some(command_id) = target {
+                state.savepoints.retain(|&cmd, _| cmd <= command_id);
+            }
+            (snapshot, actions)
+        };
+        if target.is_none() {
+            self.ddl_transactions.remove(&xid);
+        }
+        self.catalog = snapshot.catalog;
+        self.ddl = snapshot.ddl;
+        let mut table_restore_commands: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut touched_oids: BTreeSet<u32> = BTreeSet::new();
+        let mut restored_system_paths: BTreeMap<u32, PathBuf> = BTreeMap::new();
+        for undo in actions {
+            if let Some(oid) = undo.object_oid {
+                touched_oids.insert(oid);
+            }
+            if undo.table_storage
+                && let Some(oid) = undo.object_oid
+            {
+                table_restore_commands
+                    .entry(oid)
+                    .and_modify(|existing: &mut u32| *existing = (*existing).min(undo.command_id))
+                    .or_insert(undo.command_id);
+            }
+            match undo.action {
+                FileUndoAction::Backup { path, backup } => {
+                    let exists_in_restored_state = undo.object_oid.is_none_or(|oid| {
+                        self.catalog.relation_by_oid(Oid::new(oid)).is_ok()
+                            || self.catalog.index_by_oid(Oid::new(oid)).is_ok()
+                    });
+                    remove_path(&path);
+                    if exists_in_restored_state {
+                        if backup.exists() {
+                            fs::rename(&backup, &path)
+                                .map_err(|error| io_error(&backup, &error))?;
+                        }
+                        if let Some(oid) = undo.object_oid
+                            && self
+                                .catalog
+                                .relation_by_oid(Oid::new(oid))
+                                .is_ok_and(|relation| relation.is_system())
+                            && !matches!(
+                                path.extension().and_then(|ext| ext.to_str()),
+                                Some("fsm" | "vm" | "toast")
+                            )
+                        {
+                            restored_system_paths.insert(oid, path);
+                        }
+                    } else {
+                        remove_path(&backup);
+                    }
+                }
+                FileUndoAction::Remove { path } => remove_path(&path),
+            }
+        }
+        {
+            let catalog = &self.catalog;
+            self.relations.retain(|oid, _| {
+                catalog.relation_by_oid(Oid::new(*oid)).is_ok()
+                    && !touched_oids.contains(oid)
+            });
+        }
+        for (oid, path) in restored_system_paths {
+            if path.exists() {
+                let table = HeapTable::open(&path).map_err(heap_error)?;
+                self.relations
+                    .insert(oid, TableStorage::Heap(Box::new(table)));
+            }
+        }
+        {
+            let catalog = &self.catalog;
+            self.indexes
+                .retain(|oid, _| catalog.index_by_oid(Oid::new(*oid)).is_ok());
+        }
+        if target.is_none() {
+            self.remove_backup_dir(xid);
+        }
+        Ok(table_restore_commands)
+    }
+
+    /// Deletes the backup directory of a finished transaction.
+    fn remove_backup_dir(&self, xid: u32) {
+        let dir = self
+            .data_dir
+            .join("global")
+            .join("rollback")
+            .join(xid.to_string());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Finishes DDL journaling on commit: backups become permanent changes.
+    fn finish_ddl_transaction(&mut self, xid: u32) {
+        if self.ddl_transactions.remove(&xid).is_some() {
+            self.remove_backup_dir(xid);
+        }
+    }
+
+    /// Rebuilds every index of the restored catalog from its relation rows.
+    fn rebuild_indexes_from_catalog(&mut self, xid: TransactionId) -> Result<(), DbError> {
+        let entries: Vec<IndexEntry> = self.catalog.indexes().cloned().collect();
+        self.indexes.clear();
+        for entry in &entries {
+            let path = index_path(&self.data_dir, entry.oid.value());
+            let btree = BTreeIndex::create(&path, entry.unique).map_err(index_error)?;
+            self.indexes.insert(
+                entry.oid.value(),
+                IndexStorage::from_entry(entry.clone(), btree, &self.catalog),
+            );
+        }
+        let relation_oids: BTreeSet<u32> =
+            entries.iter().map(|entry| entry.relation.value()).collect();
+        let snapshot = self.snapshot(CommandId::MAX);
+        for oid in relation_oids {
+            self.rebuild_indexes_for_relation(Oid::new(oid), &snapshot, xid)?;
+        }
+        Ok(())
+    }
+
+    /// Restores all DDL changes of `xid` when the transaction rolls back.
+    fn rollback_ddl_transaction(&mut self, xid: u32) -> Result<(), DbError> {
+        if !self.ddl_transactions.contains_key(&xid) {
+            return self.rollback_pending_relations(xid);
+        }
+        let previous = self.ddl_undo_suppressed;
+        self.ddl_undo_suppressed = true;
+        let result = (|| -> Result<(), DbError> {
+            self.rollback_pending_relations(xid)?;
+            self.restore_ddl_snapshot(xid, None)?;
+            self.rebuild_indexes_from_catalog(TransactionId::INVALID)?;
+            self.persist_relations()?;
+            self.persist_ddl()?;
+            Ok(())
+        })();
+        self.ddl_undo_suppressed = previous;
+        result
     }
 
     /// Drops the relations created by an uncommitted transaction that is
@@ -4451,7 +4962,7 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Undoes row changes and relation creations made after a savepoint.
+    /// Undoes row changes, relation creations and DDL made after a savepoint.
     fn rollback_to_savepoint(
         &mut self,
         context: &TxnContext,
@@ -4460,43 +4971,58 @@ impl EngineInner {
         let Some(xid) = context.xid else {
             return Ok(());
         };
-        let entries = self
-            .undo
-            .borrow_mut()
-            .take_after(xid.as_u32(), command_id);
-        if !entries.is_empty() {
-            let abort_xid = self.assign_xid()?;
-            let mut affected: BTreeSet<u32> = BTreeSet::new();
-            let mut failure: Option<DbError> = None;
-            for entry in entries {
-                let result = self.undo_row_entry(entry, abort_xid, &mut affected);
-                if let Err(error) = result {
-                    failure = Some(error);
-                    break;
+        let has_ddl_state = self.ddl_transactions.contains_key(&xid.as_u32());
+        let previous_suppressed = self.ddl_undo_suppressed;
+        self.ddl_undo_suppressed = true;
+        let result = (|| -> Result<(), DbError> {
+            self.rollback_pending_relations_after(xid.as_u32(), command_id)?;
+            let table_restore_commands =
+                self.restore_ddl_snapshot(xid.as_u32(), Some(command_id))?;
+            let entries = self.undo.borrow_mut().take_after_with_ddl(
+                xid.as_u32(),
+                command_id,
+                &table_restore_commands,
+            );
+            if !entries.is_empty() {
+                let abort_xid = self.assign_xid()?;
+                let mut affected: BTreeSet<u32> = BTreeSet::new();
+                let mut failure: Option<DbError> = None;
+                for entry in entries {
+                    let result = self.undo_row_entry(entry, abort_xid, &mut affected);
+                    if let Err(error) = result {
+                        failure = Some(error);
+                        break;
+                    }
                 }
-            }
-            self.clog
-                .set_status(abort_xid, TransactionStatus::Aborted)
-                .map_err(mvcc_error)?;
-            self.active.remove(&abort_xid.as_u32());
-            self.clog.checkpoint().map_err(mvcc_error)?;
-            write_next_xid(&self.next_xid_path, self.next_xid)?;
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if !affected.is_empty() {
-                let snapshot =
-                    self.snapshot(CommandId::from_u32(command_id.saturating_add(1)));
-                for oid in affected {
-                    let relation_oid = Oid::new(oid);
-                    if self.catalog.relation_by_oid(relation_oid).is_ok() {
-                        self.rebuild_indexes_for_relation(relation_oid, &snapshot, xid)?;
+                self.clog
+                    .set_status(abort_xid, TransactionStatus::Aborted)
+                    .map_err(mvcc_error)?;
+                self.active.remove(&abort_xid.as_u32());
+                self.clog.checkpoint().map_err(mvcc_error)?;
+                write_next_xid(&self.next_xid_path, self.next_xid)?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if !has_ddl_state && !affected.is_empty() {
+                    let snapshot =
+                        self.snapshot(CommandId::from_u32(command_id.saturating_add(1)));
+                    for oid in affected {
+                        let relation_oid = Oid::new(oid);
+                        if self.catalog.relation_by_oid(relation_oid).is_ok() {
+                            self.rebuild_indexes_for_relation(relation_oid, &snapshot, xid)?;
+                        }
                     }
                 }
             }
-        }
-        self.rollback_pending_relations_after(xid.as_u32(), command_id)?;
-        Ok(())
+            if has_ddl_state {
+                self.rebuild_indexes_from_catalog(xid)?;
+                self.persist_relations()?;
+                self.persist_ddl()?;
+            }
+            Ok(())
+        })();
+        self.ddl_undo_suppressed = previous_suppressed;
+        result
     }
 
     /// Applies one inverse row operation and records its relation as affected.
@@ -4646,6 +5172,7 @@ impl EngineInner {
         if let Some(xid) = context.xid {
             self.temp_create_xids
                 .retain(|_, created| *created != xid.as_u32());
+            self.finish_ddl_transaction(xid.as_u32());
         }
         Ok(())
     }
@@ -4667,7 +5194,7 @@ impl EngineInner {
             self.transactions
                 .locks
                 .release_owner(LockOwner::transaction(context.backend_pid, xid.as_u32()));
-            self.rollback_pending_relations(xid.as_u32())?;
+            self.rollback_ddl_transaction(xid.as_u32())?;
             self.undo.borrow_mut().clear_xid(xid.as_u32());
         }
         self.rollback_temporary_creations(context.xid)?;
@@ -7443,6 +7970,7 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<(), DbError> {
+        self.backup_system_storage(relation_oid)?;
         let names: Vec<String> = self
             .catalog
             .relation_by_oid(relation_oid)
@@ -7480,6 +8008,7 @@ impl EngineInner {
         xid: TransactionId,
         command_id: CommandId,
     ) -> Result<u64, DbError> {
+        self.backup_system_storage(relation_oid)?;
         let tids = {
             let table = ensure_storage(
                 &mut self.relations,
@@ -9133,6 +9662,7 @@ impl EngineInner {
         }
 
         let path = index_path(&self.data_dir, index_oid.value());
+        self.journal_path(&path, Some(index_oid.value()), false, false)?;
         let btree = BTreeIndex::create(&path, create.unique).map_err(index_error)?;
         let mut storage = IndexStorage::from_entry(entry, btree, &self.catalog);
 
@@ -9535,7 +10065,10 @@ impl EngineInner {
         let relation = relation.clone();
         let method = AccessMethod::from_name(&relation.options.access_method);
         let column_count = relation.visible_attributes().count();
-        self.relations.remove(&oid.value());
+        if let Some(TableStorage::Heap(table)) = self.relations.remove(&oid.value()) {
+            let _ = table.flush();
+        }
+        self.backup_relation_storage_files(oid.value())?;
         match method {
             AccessMethod::Heap => {
                 let path = relation_path(&self.data_dir, oid.value());
@@ -9563,6 +10096,7 @@ impl EngineInner {
             .map(|index| index.entry.oid.value())
             .collect();
         for index_oid in index_oids {
+            self.backup_index_file(index_oid)?;
             if let Some(index) = self.indexes.get_mut(&index_oid) {
                 index.rows.clear();
                 let path = index_path(&self.data_dir, index_oid);
@@ -11959,6 +12493,10 @@ impl EngineInner {
             new_rows.push(row);
         }
         if let Some(storage) = self.relations.remove(&oid.value()) {
+            if let TableStorage::Heap(table) = &storage {
+                let _ = table.flush();
+            }
+            self.backup_relation_storage_files(oid.value())?;
             match storage {
                 TableStorage::Heap(_) => {
                     let path = relation_path(&self.data_dir, oid.value());
@@ -12022,6 +12560,7 @@ impl EngineInner {
                 continue;
             };
             let path = index_path(&self.data_dir, index_oid);
+            self.backup_index_file(index_oid)?;
             let _ = fs::remove_file(&path);
             let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
             index.rows.clear();
@@ -12063,6 +12602,7 @@ impl EngineInner {
     ) -> Result<(), DbError> {
         if let Some(index) = self.indexes.remove(&oid) {
             self.stats.unregister_relation(oid);
+            self.backup_index_file(oid)?;
             let _ = fs::remove_file(index_path(&self.data_dir, oid));
             self.remove_index_rows(Oid::new(oid), snapshot, xid, command_id)?;
             let _ = self.catalog.drop_index(index.entry.oid);
@@ -12136,6 +12676,10 @@ impl EngineInner {
         });
         self.ddl.relation_statistics.remove(&oid.value());
         if let Some(storage) = self.relations.remove(&oid.value()) {
+            if let TableStorage::Heap(table) = &storage {
+                let _ = table.flush();
+            }
+            self.backup_relation_storage_files(oid.value())?;
             match storage {
                 TableStorage::Heap(_) => {
                     let path = relation_path(&self.data_dir, oid.value());
@@ -17904,6 +18448,10 @@ impl EngineInner {
             .clone();
         let method = AccessMethod::from_name(&relation.options.access_method);
         if let Some(storage) = self.relations.remove(&oid.value()) {
+            if let TableStorage::Heap(table) = &storage {
+                let _ = table.flush();
+            }
+            self.backup_relation_storage_files(oid.value())?;
             match storage {
                 TableStorage::Heap(_) => {
                     let path = relation_path(&self.data_dir, oid.value());
@@ -19270,6 +19818,7 @@ impl EngineInner {
                 continue;
             };
             let path = index_path(&self.data_dir, oid);
+            self.backup_index_file(oid)?;
             let _ = fs::remove_file(&path);
             let mut btree = BTreeIndex::create(&path, index.entry.unique).map_err(index_error)?;
             let rows = self.relation_rows_for_index(index.entry.relation, snapshot, xid)?;
@@ -21846,8 +22395,11 @@ impl EngineInner {
             }
         };
         let xid = context.xid.unwrap_or(TransactionId::INVALID);
+        self.current_xid = xid;
         let result = self.reindex(target, &snapshot, xid);
         self.end_statement(&mut context, implicit, result.is_ok());
+        self.current_xid = TransactionId::INVALID;
+        self.current_command_id = 0;
         (context, result)
     }
 
@@ -29804,6 +30356,34 @@ fn io_error(path: &Path, error: &std::io::Error) -> DbError {
         sqlstate::INTERNAL_ERROR,
         format!("i/o error on {}: {error}", path.display()),
     )
+}
+
+/// Copies a file or directory tree to `destination`.
+fn copy_path(source: &Path, destination: &Path) -> Result<(), DbError> {
+    let metadata = fs::metadata(source).map_err(|error| io_error(source, &error))?;
+    if metadata.is_dir() {
+        fs::create_dir_all(destination).map_err(|error| io_error(destination, &error))?;
+        for entry in fs::read_dir(source).map_err(|error| io_error(source, &error))? {
+            let entry = entry.map_err(|error| io_error(source, &error))?;
+            copy_path(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(source, destination).map_err(|error| io_error(source, &error))?;
+    }
+    Ok(())
+}
+
+/// Removes a file or directory if it exists.
+fn remove_path(path: &Path) {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
 }
 
 fn catalog_error(error: CatalogError) -> DbError {
