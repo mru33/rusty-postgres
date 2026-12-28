@@ -569,6 +569,8 @@ pub struct WindowFuncPlan {
     pub name: String,
     /// Argument expressions.
     pub args: Vec<Expr>,
+    /// Optional `FILTER (WHERE ...)` expression.
+    pub filter: Option<Box<Expr>>,
     /// Whether the argument was `*`.
     pub star: bool,
     /// The function's frame.

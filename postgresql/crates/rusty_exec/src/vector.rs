@@ -13,7 +13,7 @@ use rusty_types::oid::{
     OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID, OID_NAME, OID_NUMERIC,
     OID_NUMMULTIRANGE, OID_NUMRANGE, OID_PG_LSN, OID_TEXT, OID_TIME, OID_TIMESTAMP,
     OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSRANGE, OID_TSTZMULTIRANGE,
-    OID_TSTZRANGE, OID_VARBIT,
+    OID_TSTZRANGE, OID_VARBIT, OID_XML,
 };
 
 use crate::error::ExecError;
@@ -337,7 +337,8 @@ impl Vector {
             | OID_NUMMULTIRANGE
             | OID_DATEMULTIRANGE
             | OID_TSMULTIRANGE
-            | OID_TSTZMULTIRANGE => Ok(Self::Datum(
+            | OID_TSTZMULTIRANGE
+            | OID_XML => Ok(Self::Datum(
                 values
                     .iter()
                     .map(|value| {

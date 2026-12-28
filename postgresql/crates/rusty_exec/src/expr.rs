@@ -112,7 +112,7 @@ impl Layout {
                 args: function.args.clone(),
                 distinct: false,
                 star: function.star,
-                filter: None,
+                filter: function.filter.clone(),
                 partition_by: node.partition_by.clone(),
                 order_by: node.order_by.clone(),
                 frame: function.frame.clone(),

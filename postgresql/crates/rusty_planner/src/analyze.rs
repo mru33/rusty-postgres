@@ -33,13 +33,15 @@ use rusty_sql::ast::{
 };
 use rusty_types::datum::Datum;
 use rusty_types::oid::{
-    OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2,
-    OID_INT4, OID_INT8, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB, OID_JSONPATH, OID_MACADDR,
-    OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_OID, OID_PG_LSN, OID_REGCLASS,
-    OID_REGCOLLATION, OID_REGCONFIG, OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER,
-    OID_REGOPERATOR, OID_REGPROC, OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TIME,
-    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSQUERY, OID_TSVECTOR, OID_UUID, OID_VARBIT,
-    OID_XML,
+    OID_BIT, OID_BOOL, OID_BYTEA, OID_CIDR, OID_DATE, OID_DATEMULTIRANGE, OID_DATERANGE,
+    OID_FLOAT4, OID_FLOAT8, OID_INET, OID_INT2, OID_INT4, OID_INT4MULTIRANGE, OID_INT4RANGE,
+    OID_INT8, OID_INT8MULTIRANGE, OID_INT8RANGE, OID_INTERVAL, OID_INVALID, OID_JSON, OID_JSONB,
+    OID_JSONPATH, OID_MACADDR, OID_MACADDR8, OID_MONEY, OID_NAME, OID_NUMERIC, OID_NUMMULTIRANGE,
+    OID_NUMRANGE, OID_OID, OID_PG_LSN, OID_REGCLASS, OID_REGCOLLATION, OID_REGCONFIG,
+    OID_REGDICTIONARY, OID_REGNAMESPACE, OID_REGOPER, OID_REGOPERATOR, OID_REGPROC,
+    OID_REGPROCEDURE, OID_REGROLE, OID_REGTYPE, OID_TEXT, OID_TIME, OID_TIMESTAMP,
+    OID_TIMESTAMPTZ, OID_TIMETZ, OID_TSMULTIRANGE, OID_TSQUERY, OID_TSRANGE, OID_TSTZRANGE,
+    OID_TSVECTOR, OID_UUID, OID_VARBIT, OID_XML,
 };
 
 use crate::error::{PlannerError, SqlState};
@@ -3467,10 +3469,35 @@ fn is_aggregate_name(name: &str) -> bool {
                 | "max"
                 | "array_agg"
                 | "string_agg"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+                | "bit_and"
+                | "bit_or"
+                | "bit_xor"
+                | "stddev"
+                | "stddev_pop"
+                | "stddev_samp"
+                | "variance"
+                | "var_pop"
+                | "var_samp"
+                | "corr"
+                | "covar_pop"
+                | "covar_samp"
                 | "json_agg"
                 | "jsonb_agg"
+                | "json_agg_strict"
+                | "jsonb_agg_strict"
                 | "json_object_agg"
                 | "jsonb_object_agg"
+                | "json_objectagg"
+                | "jsonb_objectagg"
+                | "json_object_agg_strict"
+                | "jsonb_object_agg_strict"
+                | "json_object_agg_unique"
+                | "jsonb_object_agg_unique"
+                | "json_object_agg_unique_strict"
+                | "jsonb_object_agg_unique_strict"
                 | "regr_count"
                 | "regr_avgx"
                 | "regr_avgy"
@@ -3480,7 +3507,81 @@ fn is_aggregate_name(name: &str) -> bool {
                 | "regr_slope"
                 | "regr_intercept"
                 | "regr_r2"
+                | "xmlagg"
+                | "any_value"
+                | "range_agg"
+                | "multirange_agg"
+                | "range_intersect_agg"
         )
+}
+
+/// Aggregates that take exactly two arguments.
+fn is_two_argument_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "string_agg"
+            | "json_object_agg"
+            | "jsonb_object_agg"
+            | "json_objectagg"
+            | "jsonb_objectagg"
+            | "json_object_agg_strict"
+            | "jsonb_object_agg_strict"
+            | "json_object_agg_unique"
+            | "jsonb_object_agg_unique"
+            | "json_object_agg_unique_strict"
+            | "jsonb_object_agg_unique_strict"
+            | "corr"
+            | "covar_pop"
+            | "covar_samp"
+            | "regr_count"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_sxx"
+            | "regr_syy"
+            | "regr_sxy"
+            | "regr_slope"
+            | "regr_intercept"
+            | "regr_r2"
+    )
+}
+
+/// Aggregates whose arguments must be numeric.
+fn aggregate_requires_numeric(name: &str) -> bool {
+    matches!(
+        name,
+        "sum"
+            | "avg"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+            | "corr"
+            | "covar_pop"
+            | "covar_samp"
+            | "regr_count"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_sxx"
+            | "regr_syy"
+            | "regr_sxy"
+            | "regr_slope"
+            | "regr_intercept"
+            | "regr_r2"
+    )
+}
+
+/// Maps a range type OID to its multirange type OID.
+fn multirange_type_oid(range_type: u32) -> Option<u32> {
+    match range_type {
+        OID_INT4RANGE => Some(OID_INT4MULTIRANGE),
+        OID_INT8RANGE => Some(OID_INT8MULTIRANGE),
+        OID_NUMRANGE => Some(OID_NUMMULTIRANGE),
+        OID_DATERANGE => Some(OID_DATEMULTIRANGE),
+        OID_TSRANGE | OID_TSTZRANGE => Some(OID_TSMULTIRANGE),
+        _ => None,
+    }
 }
 
 fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
@@ -3496,8 +3597,12 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
                 .unwrap_or(rusty_types::oid::OID_TEXT_ARRAY)
         }
         "string_agg" => OID_TEXT,
-        "json_agg" | "json_object_agg" => OID_JSON,
-        "jsonb_agg" | "jsonb_object_agg" => OID_JSONB,
+        "json_agg" | "json_object_agg" | "json_objectagg" | "json_agg_strict"
+        | "json_object_agg_strict" | "json_object_agg_unique"
+        | "json_object_agg_unique_strict" => OID_JSON,
+        "jsonb_agg" | "jsonb_object_agg" | "jsonb_objectagg" | "jsonb_agg_strict"
+        | "jsonb_object_agg_strict" | "jsonb_object_agg_unique"
+        | "jsonb_object_agg_unique_strict" => OID_JSONB,
         "sum" => match arg_type {
             OID_INT2 | OID_INT4 => OID_INT8,
             OID_INT8 | OID_NUMERIC => OID_NUMERIC,
@@ -3512,7 +3617,19 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
                 OID_NUMERIC
             }
         }
-        "min" | "max" => arg_type,
+        "min" | "max" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => arg_type,
+        "bool_and" | "bool_or" | "every" => OID_BOOL,
+        "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
+            if matches!(arg_type, OID_FLOAT4 | OID_FLOAT8) {
+                OID_FLOAT8
+            } else {
+                OID_NUMERIC
+            }
+        }
+        "corr" | "covar_pop" | "covar_samp" => OID_FLOAT8,
+        "xmlagg" => OID_XML,
+        "range_agg" | "multirange_agg" => multirange_type_oid(arg_type).unwrap_or(arg_type),
+        "range_intersect_agg" => arg_type,
         "regr_count" => OID_INT8,
         "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope"
         | "regr_intercept" | "regr_r2" => OID_FLOAT8,
@@ -3816,21 +3933,7 @@ fn analyze_function(
                     position,
                 });
             }
-        } else if matches!(
-            name.as_str(),
-            "json_object_agg"
-                | "jsonb_object_agg"
-                | "string_agg"
-                | "regr_count"
-                | "regr_avgx"
-                | "regr_avgy"
-                | "regr_sxx"
-                | "regr_syy"
-                | "regr_sxy"
-                | "regr_slope"
-                | "regr_intercept"
-                | "regr_r2"
-        ) {
+        } else if is_two_argument_aggregate(&name) {
             if args.len() != 2 {
                 return Err(PlannerError::Syntax {
                     message: format!("{name} must have exactly two arguments"),
@@ -3842,21 +3945,17 @@ fn analyze_function(
                 message: format!("{name} must have exactly one argument"),
                 position,
             });
-        } else if !crate::types::is_numeric(args[0].expr_type())
-            && args[0].expr_type() != OID_UNKNOWN
-            && name != "min"
-            && name != "max"
-            && name != "array_agg"
-            && name != "json_agg"
-            && name != "jsonb_agg"
-        {
-            return Err(PlannerError::TypeMismatch {
-                message: format!(
-                    "function {name}({}) does not exist",
-                    type_name(args[0].expr_type())
-                ),
-                position,
-            });
+        }
+        if aggregate_requires_numeric(&name) {
+            for arg in &args {
+                let arg_type = arg.expr_type();
+                if !crate::types::is_numeric(arg_type) && arg_type != OID_UNKNOWN {
+                    return Err(PlannerError::TypeMismatch {
+                        message: format!("function {name}({}) does not exist", type_name(arg_type)),
+                        position,
+                    });
+                }
+            }
         }
         let filter = match &call.filter {
             Some(filter) => {
@@ -4109,12 +4208,6 @@ fn analyze_window_function(
     let order_by = analyze_order_by(&order_by_items, &definitions, &[], false)?;
     let frame = analyze_window_frame(frame_clause.as_ref(), &order_by, &definitions)?;
 
-    if call.filter.is_some() {
-        return Err(PlannerError::Unsupported {
-            feature: format!("FILTER on window function \"{name}\""),
-            position,
-        });
-    }
     if call.distinct {
         return Err(PlannerError::Unsupported {
             feature: format!("DISTINCT in window function \"{name}\""),
@@ -4128,6 +4221,14 @@ fn analyze_window_function(
             FunctionArg::Expr(expr) => args.push(analyze_expr(expr, &arguments, true)?),
         }
     }
+    let filter = match &call.filter {
+        Some(filter) => {
+            let filter_ctx = no_window.in_clause(Clause::Filter);
+            let analyzed = analyze_expr(filter, &filter_ctx, false)?;
+            Some(Box::new(analyze_boolean(analyzed, filter.span, "FILTER")?))
+        }
+        None => None,
+    };
     let result_type =
         window_result_type(&name, &args, call.star).ok_or_else(|| PlannerError::Unsupported {
             feature: format!("window function \"{name}\""),
@@ -4139,7 +4240,7 @@ fn analyze_window_function(
         args,
         distinct: false,
         star: call.star,
-        filter: None,
+        filter,
         partition_by,
         order_by,
         frame,
