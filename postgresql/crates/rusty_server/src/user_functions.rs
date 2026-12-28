@@ -116,7 +116,7 @@ impl Expander<'_, '_> {
         if depth >= MAX_FUNCTION_DEPTH {
             return Err(DbError::new("54001", "stack depth limit exceeded"));
         }
-        let call = call.clone();
+        let call = self.with_defaults(call, &meta)?;
         let replacement = self.expand_call(&call, &meta, depth)?;
         expr.kind = replacement;
         Ok(())
@@ -129,12 +129,20 @@ impl Expander<'_, '_> {
         } else {
             None
         };
-        let mut found: Option<FunctionMeta> = None;
+        let mut exact: Option<FunctionMeta> = None;
+        let mut with_defaults: Option<FunctionMeta> = None;
         for meta in self.functions.values() {
             if meta.is_procedure || meta.entry.name != function_name {
                 continue;
             }
-            if meta.entry.arg_types.len() != arg_count {
+            let parameter_count = meta.entry.arg_types.len();
+            let is_exact = parameter_count == arg_count;
+            let matches_defaults = arg_count < parameter_count
+                && meta.arg_defaults.len() >= parameter_count
+                && meta.arg_defaults[arg_count..parameter_count]
+                    .iter()
+                    .all(Option::is_some);
+            if !is_exact && !matches_defaults {
                 continue;
             }
             if let Some(schema) = schema {
@@ -145,15 +153,50 @@ impl Expander<'_, '_> {
                     continue;
                 }
             }
-            let replace = match &found {
+            let slot = if is_exact {
+                &mut exact
+            } else {
+                &mut with_defaults
+            };
+            let replace = match slot.as_ref() {
                 Some(existing) => meta.entry.oid.value() < existing.entry.oid.value(),
                 None => true,
             };
             if replace {
-                found = Some(meta.clone());
+                *slot = Some(meta.clone());
             }
         }
-        found
+        exact.or(with_defaults)
+    }
+
+    fn with_defaults(
+        &self,
+        call: &FunctionCall,
+        meta: &FunctionMeta,
+    ) -> Result<FunctionCall, DbError> {
+        let parameter_count = meta.entry.arg_types.len();
+        if call.args.len() >= parameter_count {
+            return Ok(call.clone());
+        }
+        let mut filled = call.clone();
+        for index in call.args.len()..parameter_count {
+            let default_sql = meta
+                .arg_defaults
+                .get(index)
+                .and_then(|default| default.as_deref())
+                .ok_or_else(|| {
+                    DbError::new(
+                        "42883",
+                        format!(
+                            "function {}({}) does not exist",
+                            meta.entry.name, call.args.len()
+                        ),
+                    )
+                })?;
+            let expression = parse_default_expression(default_sql)?;
+            filled.args.push(FunctionArg::Expr(expression));
+        }
+        Ok(filled)
     }
 
     fn lookup_srf(&self, name: &ObjectName, arg_count: usize) -> Option<FunctionMeta> {
@@ -438,9 +481,15 @@ impl Expander<'_, '_> {
                 alias,
             } => {
                 let user_srf = match &call.kind {
-                    ExprKind::Function(func_call) => self
+                    ExprKind::Function(func_call) => match self
                         .lookup_srf(&func_call.name, func_call.args.len())
-                        .map(|meta| (meta, func_call.clone())),
+                    {
+                        Some(meta) => {
+                            let filled = self.with_defaults(func_call, &meta)?;
+                            Some((meta, filled))
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
                 let Some((meta, func_call)) = user_srf else {
@@ -740,6 +789,30 @@ fn cast_result(kind: ExprKind, span: Span, meta: &FunctionMeta) -> ExprKind {
             span,
         },
     }
+}
+
+fn parse_default_expression(sql: &str) -> Result<Expr, DbError> {
+    let statements = rusty_sql::parse_sql(&format!("SELECT {sql}")).map_err(|error| {
+        DbError::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("{} at or near \"{}\"", error.message, error.near),
+        )
+    })?;
+    for statement in statements {
+        if let Statement::Select(select) = statement
+            && let SelectBody::Simple(simple) = select.body
+            && let Some(item) = simple.targets.into_iter().next()
+        {
+            match item.kind {
+                SelectItemKind::Expr(expr) => return Ok(expr),
+                SelectItemKind::Wildcard { .. } => break,
+            }
+        }
+    }
+    Err(DbError::new(
+        sqlstate::INTERNAL_ERROR,
+        "invalid stored function default expression",
+    ))
 }
 
 fn parse_sql_function_body(body: &str) -> Result<SelectStmt, DbError> {

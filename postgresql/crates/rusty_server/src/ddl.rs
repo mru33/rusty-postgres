@@ -22,7 +22,9 @@ pub(crate) const DDL_FILE: &str = "ddl.catalog";
 /// Magic that starts the DDL metadata file.
 const DDL_MAGIC: &[u8; 8] = b"RUSTYDDL";
 /// Version of the DDL metadata layout.
-const DDL_VERSION: u32 = 3;
+const DDL_VERSION: u32 = 4;
+/// Oldest DDL metadata layout that can still be read.
+const DDL_MIN_VERSION: u32 = 3;
 
 /// The kind of a user-defined type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +138,8 @@ pub(crate) struct FunctionMeta {
     pub returns_set: bool,
     /// Output columns of `RETURNS TABLE (...)`, as `(name, type OID)`.
     pub returns_table: Vec<(String, u32)>,
+    /// Deparsed default expressions aligned with input arguments.
+    pub arg_defaults: Vec<Option<String>>,
 }
 
 /// Metadata of a view or materialized view.
@@ -611,7 +615,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
             .try_into()
             .unwrap_or([0; 4]),
     );
-    if version != DDL_VERSION {
+    if !(DDL_MIN_VERSION..=DDL_VERSION).contains(&version) {
         return Err(corrupt(&format!("unsupported version {version}")));
     }
     let mut reader = Reader::new(&body[DDL_MAGIC.len() + 4..]);
@@ -722,6 +726,16 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                 for _ in 0..table_count {
                     returns_table.push((reader.string()?, reader.u32()?));
                 }
+                let arg_defaults = if version >= 4 {
+                    let default_count = reader.u32()? as usize;
+                    let mut defaults = Vec::with_capacity(default_count);
+                    for _ in 0..default_count {
+                        defaults.push(reader.opt_string()?);
+                    }
+                    defaults
+                } else {
+                    Vec::new()
+                };
                 let mut entry = FunctionEntry::new(
                     rusty_catalog::Oid::new(oid),
                     &name,
@@ -746,6 +760,7 @@ pub(crate) fn read_ddl_state(path: &Path) -> Result<DdlState, DbError> {
                         is_procedure,
                         returns_set,
                         returns_table,
+                        arg_defaults,
                     },
                 );
             }
@@ -1165,6 +1180,10 @@ pub(crate) fn write_ddl_state(path: &Path, state: &DdlState) -> Result<(), DbErr
         for (name, type_oid) in &entry.returns_table {
             put_str(&mut body, name);
             put_u32(&mut body, *type_oid);
+        }
+        put_u32(&mut body, entry.arg_defaults.len() as u32);
+        for default in &entry.arg_defaults {
+            put_opt_str(&mut body, default.as_deref());
         }
     }
     for entry in state.views.values() {

@@ -1223,7 +1223,7 @@ impl Session {
                     out.extend(command_complete(&format!("COPY {count}")));
                     return Ok(false);
                 }
-                let columns = engine.copy_columns(copy)?;
+                let columns = engine.copy_columns(copy, self.state.backend_pid)?;
                 out.extend(copy_in_response(CopyFormat::Text, &vec![0; columns]));
                 self.copy_in = Some(CopyInState {
                     statement: copy.clone(),
@@ -1232,7 +1232,7 @@ impl Session {
                 Ok(true)
             }
             (CopyDirection::To, CopyTarget::Stdout) => {
-                let columns = engine.copy_columns(copy)?;
+                let columns = engine.copy_columns(copy, self.state.backend_pid)?;
                 let (data, count) = engine.copy_to(&mut self.txn, copy)?;
                 out.extend(copy_out_response(CopyFormat::Text, &vec![0; columns]));
                 for chunk in data.chunks(COPY_CHUNK) {
@@ -2683,7 +2683,8 @@ fn select_needs_engine(select: &rusty_sql::ast::SelectStmt) -> bool {
     }
     match &select.body {
         SelectBody::Simple(simple) => {
-            !simple.from.is_empty()
+            simple.into.is_some()
+                || !simple.from.is_empty()
                 || simple.selection.is_some()
                 || !simple.group_by.is_empty()
                 || simple.having.is_some()
