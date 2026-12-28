@@ -1,7 +1,7 @@
 //! XML functions.
 
 use rusty_types::datum::Datum;
-use rusty_types::oid::{OID_BOOL, OID_TEXT, OID_XML};
+use rusty_types::oid::{OID_BOOL, OID_INT4, OID_NAME, OID_REGCLASS, OID_TEXT, OID_XML};
 use rusty_types::xml::{Xml, xmlparse_document};
 
 use crate::error::FuncError;
@@ -78,6 +78,30 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         true,
         xpath,
     )?;
+    const TABLE_ARGS: &[u32] = &[OID_REGCLASS, OID_BOOL, OID_BOOL, OID_TEXT];
+    const QUERY_ARGS: &[u32] = &[OID_TEXT, OID_BOOL, OID_BOOL, OID_TEXT];
+    const SCHEMA_ARGS: &[u32] = &[OID_NAME, OID_BOOL, OID_BOOL, OID_TEXT];
+    const DATABASE_ARGS: &[u32] = &[OID_BOOL, OID_BOOL, OID_TEXT];
+    const CURSOR_ARGS: &[u32] = &[OID_TEXT, OID_INT4, OID_BOOL, OID_BOOL, OID_TEXT];
+    const CURSOR_SCHEMA_ARGS: &[u32] = &[OID_TEXT, OID_BOOL, OID_BOOL, OID_TEXT];
+    for (name, args) in [
+        ("table_to_xml", TABLE_ARGS),
+        ("table_to_xmlschema", TABLE_ARGS),
+        ("table_to_xml_and_xmlschema", TABLE_ARGS),
+        ("query_to_xml", QUERY_ARGS),
+        ("query_to_xmlschema", QUERY_ARGS),
+        ("query_to_xml_and_xmlschema", QUERY_ARGS),
+        ("schema_to_xml", SCHEMA_ARGS),
+        ("schema_to_xmlschema", SCHEMA_ARGS),
+        ("schema_to_xml_and_xmlschema", SCHEMA_ARGS),
+        ("database_to_xml", DATABASE_ARGS),
+        ("database_to_xmlschema", DATABASE_ARGS),
+        ("database_to_xml_and_xmlschema", DATABASE_ARGS),
+        ("cursor_to_xml", CURSOR_ARGS),
+        ("cursor_to_xmlschema", CURSOR_SCHEMA_ARGS),
+    ] {
+        scalar(registry, name, args, OID_XML, false, xml_table_function_stub)?;
+    }
     for (args, function) in [
         (
             &[OID_TEXT, OID_XML][..],
@@ -96,6 +120,14 @@ pub(crate) fn register(registry: &mut Registry) -> Result<(), FuncError> {
         scalar(registry, "xpath_exists", args, OID_BOOL, true, function)?;
     }
     Ok(())
+}
+
+/// Placeholder for the `*_to_xml` functions, which are evaluated by the
+/// server engine before planning when they need catalog or query access.
+fn xml_table_function_stub(_: &[Datum]) -> Result<Datum, FuncError> {
+    Err(FuncError::Unsupported(
+        "XML table functions require the server engine".into(),
+    ))
 }
 
 /// Extracts a text argument.

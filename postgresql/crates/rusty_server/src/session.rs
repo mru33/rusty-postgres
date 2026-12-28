@@ -2659,7 +2659,10 @@ fn needs_engine(statement: &Statement) -> bool {
         {
             true
         }
-        Statement::Select(select) => select_needs_engine(select),
+        Statement::Select(select) => {
+            select_needs_engine(select)
+                || crate::xml_table_functions::statement_uses_function(statement)
+        }
         _ => false,
     }
 }

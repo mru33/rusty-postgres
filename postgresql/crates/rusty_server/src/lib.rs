@@ -135,6 +135,7 @@ pub mod state;
 mod stats;
 mod system_views;
 mod user_functions;
+pub(crate) mod xml_table_functions;
 pub mod version;
 
 pub use config::{CliAction, CliError, Config, USAGE, parse_args};

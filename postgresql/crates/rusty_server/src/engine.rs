@@ -517,10 +517,10 @@ enum Request {
     },
 }
 
-struct EngineInner {
+pub(crate) struct EngineInner {
     data_dir: PathBuf,
     stats: StatsHandle,
-    catalog: Catalog,
+    pub(crate) catalog: Catalog,
     transactions: Arc<SharedTransactions>,
     relations: BTreeMap<u32, TableStorage>,
     indexes: BTreeMap<u32, IndexStorage>,
@@ -3321,6 +3321,15 @@ impl EngineInner {
             &self.ddl.functions,
             &self.catalog,
             &mut expanded,
+        )?;
+        crate::xml_table_functions::expand_statement(
+            self,
+            &mut expanded,
+            snapshot,
+            xid,
+            batch_size,
+            session_id,
+            database,
         )?;
         let statement = &expanded;
         match statement {
@@ -6558,7 +6567,7 @@ impl EngineInner {
         registry
     }
 
-    fn resolve_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
+    pub(crate) fn resolve_relation(&self, name: &ObjectName) -> Result<&Relation, DbError> {
         match name.parts.len() {
             1 => self
                 .catalog
@@ -15651,7 +15660,7 @@ impl EngineInner {
 
     // -- SELECT -------------------------------------------------------------
 
-    fn select(
+    pub(crate) fn select(
         &mut self,
         statement: &Statement,
         params: &[rusty_types::Datum],

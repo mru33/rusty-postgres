@@ -3313,6 +3313,15 @@ fn is_aggregate_name(name: &str) -> bool {
                 | "jsonb_agg"
                 | "json_object_agg"
                 | "jsonb_object_agg"
+                | "regr_count"
+                | "regr_avgx"
+                | "regr_avgy"
+                | "regr_sxx"
+                | "regr_syy"
+                | "regr_sxy"
+                | "regr_slope"
+                | "regr_intercept"
+                | "regr_r2"
         )
 }
 
@@ -3346,6 +3355,9 @@ fn aggregate_result_type(name: &str, args: &[Expr]) -> u32 {
             }
         }
         "min" | "max" => arg_type,
+        "regr_count" => OID_INT8,
+        "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_slope"
+        | "regr_intercept" | "regr_r2" => OID_FLOAT8,
         _ => OID_UNKNOWN,
     }
 }
@@ -3648,7 +3660,18 @@ fn analyze_function(
             }
         } else if matches!(
             name.as_str(),
-            "json_object_agg" | "jsonb_object_agg" | "string_agg"
+            "json_object_agg"
+                | "jsonb_object_agg"
+                | "string_agg"
+                | "regr_count"
+                | "regr_avgx"
+                | "regr_avgy"
+                | "regr_sxx"
+                | "regr_syy"
+                | "regr_sxy"
+                | "regr_slope"
+                | "regr_intercept"
+                | "regr_r2"
         ) {
             if args.len() != 2 {
                 return Err(PlannerError::Syntax {
