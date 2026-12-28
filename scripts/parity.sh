@@ -2,9 +2,12 @@
 set -euo pipefail
 
 # Functional parity snapshot: rusty-postgres vs PostgreSQL 18.
-# It compares visible surface (registered functions/operators, handled SQL
-# statement types) and test-backed coverage. It is not a proof of full
-# behavioral equivalence.
+# Compares the registered built-in function/operator names with the official
+# PostgreSQL 18 catalog sources checked into scripts/reference/:
+#   scripts/reference/pg18_pg_proc_names.txt    (pg_proc.dat, distinct proname)
+#   scripts/reference/pg18_operator_names.txt   (pg_operator.dat, distinct oprname)
+# It also reports server statement wiring and test-backed coverage.
+# This is a surface snapshot, not a proof of behavioral equivalence.
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -15,15 +18,25 @@ if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -d "$HOME/rusty_postgres/verify-target" ]
 fi
 export CARGO_INCREMENTAL=0
 
+mkdir -p "$root/tmp"
 cargo run -q -p rusty_funcs --example list_functions 2>/dev/null | sort -u > "$root/tmp/parity_fn_names.txt" || true
 
 python3 - "$root/tmp/parity_fn_names.txt" <<'PY'
 import re, glob, sys
 
-names = [line.strip() for line in open(sys.argv[1]) if line.strip()]
-our_fn = len(names)
-our_named = sum(1 for n in names if re.match(r'^[a-z_][a-z0-9_]*$', n))
-our_ops = our_fn - our_named
+registered = [line.strip() for line in open(sys.argv[1]) if line.strip()]
+pg_proc = [line.strip() for line in open('scripts/reference/pg18_pg_proc_names.txt') if line.strip()]
+pg_ops = [line.strip() for line in open('scripts/reference/pg18_operator_names.txt') if line.strip()]
+
+pg_proc_set = set(pg_proc)
+pg_ops_set = set(pg_ops)
+reg_set = set(registered)
+
+matched_proc = reg_set & pg_proc_set
+extras = sorted(reg_set - pg_proc_set)
+our_ops = sorted(n for n in registered if n in pg_ops_set)
+matched_ops = sorted(set(our_ops) & pg_ops_set)
+missing_ops = sorted(pg_ops_set - set(our_ops))
 
 ast=open('postgresql/crates/rusty_sql/src/ast.rs').read()
 m=re.search(r'pub enum Statement \{(.*?)\n\}', ast, re.S)
@@ -38,19 +51,13 @@ for p in glob.glob('postgresql/crates/rusty_server/tests/*.rs'):
     server_tests += open(p).read().count('#[test]')
 utility_tests=open('postgresql/crates/rusty_server/tests/utility_e2e.rs').read().count('#[test]')
 
-# PostgreSQL 18 reference values from official source:
-# https://raw.githubusercontent.com/postgres/postgres/REL_18_0/src/include/catalog/pg_proc.dat
-# (measured 2026-12-28: 3397 pg_proc entries, 2782 distinct proname values)
-pg18_proc_entries = 3397
-pg18_distinct = 2782
-
 def pct(matched, total):
     return f"{matched * 100.0 / total:.1f}%" if total else "n/a"
 
 rows = [
-    ("Built-in functions/operators (distinct names)", str(our_fn), f"{pg18_distinct} distinct ({pg18_proc_entries} pg_proc entries)", pct(our_fn, pg18_distinct)),
-    ("  - named functions", str(our_named), "included in the total above", "n/a"),
-    ("  - operators", str(our_ops), "included in the total above", "n/a"),
+    ("Built-in functions (pg_proc names matched)", str(len(matched_proc)), f"{len(pg_proc)} distinct proname values in PG18 pg_proc", pct(len(matched_proc), len(pg_proc))),
+    ("Registered names not in PG18 pg_proc", str(len(extras)), "n/a (includes operators and aliases)", "n/a"),
+    ("  - operator names matched", str(len(matched_ops)), f"{len(pg_ops)} distinct PG18 pg_operator names", pct(len(matched_ops), len(pg_ops))),
     ("SQL statement types handled by server", f"{len(wired)} / {len(variants)}", f"{len(variants)} modeled in our AST", pct(len(wired), len(variants))),
     ("Server end-to-end tests (#[test])", str(server_tests), "behavior checks (no PG test count)", "n/a"),
     ("Utility/DDL command e2e tests", str(utility_tests), "command-surface checks (no PG test count)", "n/a"),
@@ -59,8 +66,8 @@ rows = [
 print("rusty-postgres vs PostgreSQL 18 (functional parity snapshot)")
 print("=" * 64)
 print()
-print("Percent = rusty-postgres surface / PostgreSQL 18 reference surface.")
-print(f"In plain terms: {our_fn} of {pg18_distinct} PostgreSQL 18 function/operator names exist ({pct(our_fn, pg18_distinct)}), and {len(wired)} of {len(variants)} SQL statement types are handled ({pct(len(wired), len(variants))}).")
+print("Percent = matched / PostgreSQL 18 reference.")
+print(f"In plain terms: rusty-postgres implements {len(matched_proc)} of {len(pg_proc)} PostgreSQL 18 built-in function names ({pct(len(matched_proc), len(pg_proc))}), plus {len(extras)} extra registered names (of which {len(our_ops)} are PostgreSQL operators), and handles {len(wired)} of {len(variants)} SQL statement types ({pct(len(wired), len(variants))}).")
 print()
 headers = ("Area", "rusty-postgres", "PostgreSQL 18", "Parity")
 widths = [max(len(h), max(len(r[i]) for r in rows)) for i,h in enumerate(headers)]
@@ -70,9 +77,12 @@ print("-+-".join('-'*w for w in widths))
 for r in rows:
     print(fmt(r))
 print()
-print("Reference: PostgreSQL 18 pg_proc.dat (REL_18_0), counted by proname.")
+print("Reference files: scripts/reference/pg18_pg_proc_names.txt and scripts/reference/pg18_operator_names.txt")
+print("Regenerate reference files from:")
+print("  https://raw.githubusercontent.com/postgres/postgres/REL_18_0/src/include/catalog/pg_proc.dat")
+print("  https://raw.githubusercontent.com/postgres/postgres/REL_18_0/src/include/catalog/pg_operator.dat")
 print("Notes:")
+print("- 'Matched' means the same name exists in rusty-postgres' registry; it does not prove identical overloads or semantics.")
 print("- 'Handled/wired' means the server has a dispatch/engine/session path; it may be partial.")
-print("- Function count is registered name surface, not full overload/signature parity.")
 print("- Passing tests indicate covered cases match expected PostgreSQL behavior, not all cases.")
 PY
