@@ -1377,16 +1377,28 @@ fn numeric_ge(args: &[Datum]) -> Result<Datum, FuncError> {
 fn numeric_larger(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = numeric_arg(args, 0)?;
     let right = numeric_arg(args, 1)?;
-    let result = if left > right { left } else { right };
-    Ok(Datum::Numeric(result.clone()))
+    let result = if left.is_nan() || right.is_nan() {
+        Numeric::nan()
+    } else if left > right {
+        left.clone()
+    } else {
+        right.clone()
+    };
+    Ok(Datum::Numeric(result))
 }
 
 /// `numeric_smaller(numeric, numeric)`.
 fn numeric_smaller(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = numeric_arg(args, 0)?;
     let right = numeric_arg(args, 1)?;
-    let result = if left < right { left } else { right };
-    Ok(Datum::Numeric(result.clone()))
+    let result = if left.is_nan() {
+        right.clone()
+    } else if right.is_nan() || left < right {
+        left.clone()
+    } else {
+        right.clone()
+    };
+    Ok(Datum::Numeric(result))
 }
 
 /// `float4abs(float4)`.
@@ -1398,14 +1410,26 @@ fn float4abs(args: &[Datum]) -> Result<Datum, FuncError> {
 fn float4larger(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = float4_arg(args, 0)?;
     let right = float4_arg(args, 1)?;
-    Ok(Datum::Float4(if left > right { left } else { right }))
+    Ok(Datum::Float4(if left.is_nan() || right.is_nan() {
+        f32::NAN
+    } else if left > right {
+        left
+    } else {
+        right
+    }))
 }
 
 /// `float4smaller(float4, float4)`.
 fn float4smaller(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = float4_arg(args, 0)?;
     let right = float4_arg(args, 1)?;
-    Ok(Datum::Float4(if left < right { left } else { right }))
+    Ok(Datum::Float4(if left.is_nan() {
+        right
+    } else if right.is_nan() || left < right {
+        left
+    } else {
+        right
+    }))
 }
 
 /// `float4up(float4)`.
@@ -1422,14 +1446,26 @@ fn float8abs(args: &[Datum]) -> Result<Datum, FuncError> {
 fn float8larger(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = float8_arg(args, 0)?;
     let right = float8_arg(args, 1)?;
-    Ok(Datum::Float8(if left > right { left } else { right }))
+    Ok(Datum::Float8(if left.is_nan() || right.is_nan() {
+        f64::NAN
+    } else if left > right {
+        left
+    } else {
+        right
+    }))
 }
 
 /// `float8smaller(float8, float8)`.
 fn float8smaller(args: &[Datum]) -> Result<Datum, FuncError> {
     let left = float8_arg(args, 0)?;
     let right = float8_arg(args, 1)?;
-    Ok(Datum::Float8(if left < right { left } else { right }))
+    Ok(Datum::Float8(if left.is_nan() {
+        right
+    } else if right.is_nan() || left < right {
+        left
+    } else {
+        right
+    }))
 }
 
 /// `float8up(float8)`.

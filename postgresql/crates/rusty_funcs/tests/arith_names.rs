@@ -515,8 +515,7 @@ fn float_and_integer_helper_functions() {
         Datum::Float8(1.5)
     );
 
-    // NaN ordering: comparisons are false, so larger/smaller return the right
-    // operand unless the left is strictly greater/less.
+    // PostgreSQL orders NaN above every other float value.
     assert_eq!(
         call(
             &registry,
@@ -531,6 +530,23 @@ fn float_and_integer_helper_functions() {
             &registry,
             "float8larger",
             &[Datum::Float8(f64::NAN), Datum::Float8(1.5)]
+        )
+        .to_string(),
+        "NaN"
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "float8smaller",
+            &[Datum::Float8(f64::NAN), Datum::Float8(1.5)]
+        ),
+        Datum::Float8(1.5)
+    );
+    assert_eq!(
+        call(
+            &registry,
+            "float8smaller",
+            &[Datum::Float8(1.5), Datum::Float8(f64::NAN)]
         ),
         Datum::Float8(1.5)
     );

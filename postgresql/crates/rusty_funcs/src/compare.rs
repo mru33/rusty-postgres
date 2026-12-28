@@ -78,8 +78,8 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         &[OID_INT2, OID_INT2],
         OID_INT2,
         None,
-        Some("int2larger"),
-        Some("int2smaller"),
+        None,
+        None,
     )?;
     register_predicates(
         registry,
@@ -98,8 +98,8 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         &[OID_INT4, OID_INT4],
         OID_INT4,
         None,
-        Some("int4larger"),
-        Some("int4smaller"),
+        None,
+        None,
     )?;
     register_predicates(
         registry,
@@ -118,8 +118,8 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         &[OID_INT8, OID_INT8],
         OID_INT8,
         None,
-        Some("int8larger"),
-        Some("int8smaller"),
+        None,
+        None,
     )?;
     register_predicates(
         registry,
@@ -138,8 +138,8 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         &[OID_FLOAT4, OID_FLOAT4],
         OID_FLOAT4,
         None,
-        Some("float4larger"),
-        Some("float4smaller"),
+        None,
+        None,
     )?;
     register_predicates(
         registry,
@@ -158,30 +158,9 @@ fn register_concrete_comparisons(registry: &mut Registry) -> Result<(), FuncErro
         &[OID_FLOAT8, OID_FLOAT8],
         OID_FLOAT8,
         None,
-        Some("float8larger"),
-        Some("float8smaller"),
+        None,
+        None,
     )?;
-    register_predicates(
-        registry,
-        &[OID_NUMERIC, OID_NUMERIC],
-        &[
-            ("numeric_eq", eq),
-            ("numeric_ne", ne),
-            ("numeric_lt", lt),
-            ("numeric_le", le),
-            ("numeric_gt", gt),
-            ("numeric_ge", ge),
-        ],
-    )?;
-    register_ordering(
-        registry,
-        &[OID_NUMERIC, OID_NUMERIC],
-        OID_NUMERIC,
-        Some("numeric_cmp"),
-        Some("numeric_larger"),
-        Some("numeric_smaller"),
-    )?;
-
     for (args, names) in [
         (
             &[OID_INT2, OID_INT4][..],
