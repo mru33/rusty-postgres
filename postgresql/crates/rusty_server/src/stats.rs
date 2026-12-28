@@ -16,12 +16,13 @@
 //! rows are produced by [`StatsShared::rows_for`] when the executor scans
 //! them. See [`BUILTIN_RELATIONS`] for the installed set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusty_catalog::{Attribute, Catalog, CatalogError, Oid, RelKind, Relation, RelationOptions};
+use rusty_funcs::stats::{DatabaseStat, RelationStat, SessionStat, StatsSnapshot};
 use rusty_types::catalog::Xid;
 use rusty_types::datetime::TimestampTz;
 use rusty_types::datum::Datum;
@@ -74,6 +75,12 @@ fn timestamp_tz(time: SystemTime) -> TimestampTz {
 /// Renders a duration in milliseconds as PostgreSQL does for timing columns.
 fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
+}
+
+/// Converts an optional wall-clock instant to microseconds since the
+/// PostgreSQL epoch.
+fn stat_micros(time: Option<SystemTime>) -> Option<i64> {
+    time.map(|time| timestamp_tz(time).micros())
 }
 
 /// One tracked database.
@@ -682,6 +689,133 @@ impl StatsShared {
         {
             session.wait_event_type = None;
             session.wait_event = None;
+        }
+    }
+
+    /// Captures a plain snapshot of the live statistics for the
+    /// `pg_stat_get_*` functions.
+    pub(crate) fn snapshot(&self) -> StatsSnapshot {
+        let data = self.lock();
+        let databases = data
+            .databases
+            .iter()
+            .map(|(oid, entry)| {
+                let counters = &entry.counters;
+                DatabaseStat {
+                    oid: *oid,
+                    xact_commit: counters.xact_commit as i64,
+                    xact_rollback: counters.xact_rollback as i64,
+                    blks_read: counters.blks_read as i64,
+                    blks_hit: counters.blks_hit as i64,
+                    tup_returned: counters.tup_returned as i64,
+                    tup_fetched: counters.tup_fetched as i64,
+                    tup_inserted: counters.tup_inserted as i64,
+                    tup_updated: counters.tup_updated as i64,
+                    tup_deleted: counters.tup_deleted as i64,
+                    conflicts: counters.conflicts as i64,
+                    temp_files: counters.temp_files as i64,
+                    temp_bytes: counters.temp_bytes as i64,
+                    deadlocks: counters.deadlocks as i64,
+                    blk_read_time: counters.blk_read_time,
+                    blk_write_time: counters.blk_write_time,
+                    sessions: counters.sessions as i64,
+                    sessions_abandoned: counters.sessions_abandoned as i64,
+                    sessions_fatal: counters.sessions_fatal as i64,
+                    sessions_killed: counters.sessions_killed as i64,
+                    stats_reset: stat_micros(counters.stats_reset),
+                }
+            })
+            .collect();
+
+        let mut relation_oids: BTreeSet<u32> = data.relations.keys().copied().collect();
+        relation_oids.extend(data.tables.keys().copied());
+        relation_oids.extend(data.indexes.keys().copied());
+        let relations = relation_oids
+            .into_iter()
+            .map(|oid| {
+                let is_index = data.relations.get(&oid).map_or_else(
+                    || data.indexes.contains_key(&oid) && !data.tables.contains_key(&oid),
+                    |relation| relation.is_index,
+                );
+                if is_index {
+                    let counters = data.indexes.get(&oid).cloned().unwrap_or_default();
+                    RelationStat {
+                        oid,
+                        numscans: counters.idx_scan as i64,
+                        tuples_returned: counters.idx_tup_read as i64,
+                        tuples_fetched: counters.idx_tup_fetch as i64,
+                        tuples_inserted: 0,
+                        tuples_updated: 0,
+                        tuples_deleted: 0,
+                        blocks_fetched: 0,
+                        blocks_hit: 0,
+                        lastscan: stat_micros(counters.last_idx_scan),
+                        live_tuples: 0,
+                        dead_tuples: 0,
+                    }
+                } else {
+                    let counters = data.tables.get(&oid).cloned().unwrap_or_default();
+                    let lastscan = match (counters.last_seq_scan, counters.last_idx_scan) {
+                        (Some(seq), Some(idx)) => Some(seq.max(idx)),
+                        (seq, idx) => seq.or(idx),
+                    };
+                    RelationStat {
+                        oid,
+                        numscans: (counters.seq_scan + counters.idx_scan) as i64,
+                        tuples_returned: counters.seq_tup_read as i64,
+                        tuples_fetched: counters.idx_tup_fetch as i64,
+                        tuples_inserted: counters.n_tup_ins as i64,
+                        tuples_updated: counters.n_tup_upd as i64,
+                        tuples_deleted: counters.n_tup_del as i64,
+                        blocks_fetched: (counters.blocks_read + counters.blocks_hit) as i64,
+                        blocks_hit: counters.blocks_hit as i64,
+                        lastscan: stat_micros(lastscan),
+                        live_tuples: counters.live_tuples,
+                        dead_tuples: 0,
+                    }
+                }
+            })
+            .collect();
+
+        let sessions = data
+            .sessions
+            .values()
+            .map(|session| SessionStat {
+                pid: session.pid,
+                database_oid: session.datid,
+                user_oid: session.usesysid,
+                activity: session.query.clone(),
+                state: session.state.to_owned(),
+                backend_start: stat_micros(Some(session.backend_start)),
+                xact_start: stat_micros(session.xact_start),
+                query_start: stat_micros(session.query_start),
+                state_change: stat_micros(Some(session.state_change)),
+                client_addr: session.client_addr.map(|address| address.to_string()),
+                client_port: session.client_port,
+                wait_event_type: session.wait_event_type.map(str::to_owned),
+                wait_event: session.wait_event.map(str::to_owned),
+            })
+            .collect();
+
+        let function_calls = data
+            .functions
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    entry.calls as i64,
+                    millis(entry.total_time),
+                    millis(entry.self_time),
+                )
+            })
+            .collect();
+
+        StatsSnapshot {
+            started: stat_micros(Some(data.started)),
+            databases,
+            relations,
+            sessions,
+            function_calls,
         }
     }
 

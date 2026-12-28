@@ -29,6 +29,7 @@ use crate::range;
 use crate::registry::{OID_ANY, Registry};
 use crate::session;
 use crate::size;
+use crate::stat_funcs;
 use crate::text;
 use crate::textsearch;
 use crate::typeinfo;
@@ -75,6 +76,7 @@ pub(crate) fn register_all(registry: &mut Registry) -> Result<(), FuncError> {
     aggregate::register(registry)?;
     register_windows(registry)?;
     crate::sequence::register(registry)?;
+    stat_funcs::register(registry)?;
     Ok(())
 }
 

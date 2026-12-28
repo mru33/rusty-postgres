@@ -319,6 +319,10 @@ impl Engine {
         stats: StatsHandle,
     ) -> Result<EngineInner, DbError> {
         set_catalog_introspect_dir(Some(&data_dir));
+        let stats_for_provider = std::sync::Arc::clone(&stats);
+        let provider: rusty_funcs::StatsProvider =
+            std::sync::Arc::new(move || stats_for_provider.snapshot());
+        rusty_funcs::set_stats_provider(Some(provider));
         for directory in ["base", "global", "pg_wal", "pg_xact"] {
             let path = data_dir.join(directory);
             fs::create_dir_all(&path).map_err(|error| io_error(&path, &error))?;
